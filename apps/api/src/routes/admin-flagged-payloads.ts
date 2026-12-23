@@ -12,10 +12,12 @@ import {
 	db,
 	desc,
 	eq,
+	gt,
 	invalidateOrganizationsCache,
 	isNotNull,
 	isNull,
 	lt,
+	not,
 	or,
 	sql,
 	tables,
@@ -85,13 +87,15 @@ const flaggedPayloadSchema = z.object({
 	payloadBytes: z.number(),
 	payloadTruncated: z.boolean(),
 	imageCount: z.number(),
-	// SHA-256 and PDQ of each image; null on rows flagged before they were
-	// recorded.
+	// SHA-256, MD5 and PDQ of each image; null on rows flagged before they
+	// were recorded. Older rows have no `md5`.
 	imageHashes: z
 		.array(
 			z.object({
 				index: z.number(),
+				media: z.literal("video").optional(),
 				sha256: z.string().optional(),
+				md5: z.string().optional(),
 				urlSha256: z.string().optional(),
 				mimeType: z.string().optional(),
 				bytes: z.number().optional(),
@@ -102,7 +106,8 @@ const flaggedPayloadSchema = z.object({
 			}),
 		)
 		.nullable(),
-	// The image bytes are kept, encrypted (the request fired a minor signal).
+	// The image bytes are kept, encrypted (OpenAI scored a minor signal, or
+	// image or video screening flagged one).
 	imagesStored: z.boolean(),
 	expiresAt: z.string(),
 	reportedAt: z.string().nullable(),
@@ -205,6 +210,41 @@ async function findMetadata(id: string) {
 	return row;
 }
 
+/**
+ * - text_only: matched on text, no image in the request.
+ * - image_attached: matched on text, an image attached but not matched.
+ * - image: matched on an image.
+ * - not_recorded: rows from before input types were recorded.
+ */
+const FLAG_SOURCES = [
+	"text_only",
+	"image_attached",
+	"image",
+	"not_recorded",
+] as const;
+
+function flagSourceCondition(source: (typeof FLAG_SOURCES)[number]): SQL {
+	const matchedImage = sql`${payload.matchedInputTypes} @> '["image"]'::jsonb`;
+	switch (source) {
+		case "image":
+			return matchedImage;
+		case "not_recorded":
+			return isNull(payload.matchedInputTypes);
+		case "image_attached":
+			return and(
+				isNotNull(payload.matchedInputTypes),
+				not(matchedImage),
+				gt(payload.imageCount, 0),
+			)!;
+		case "text_only":
+			return and(
+				isNotNull(payload.matchedInputTypes),
+				not(matchedImage),
+				eq(payload.imageCount, 0),
+			)!;
+	}
+}
+
 const listFlaggedPayloads = createRoute({
 	method: "get",
 	path: "/content-filter/flagged-payloads",
@@ -215,6 +255,8 @@ const listFlaggedPayloads = createRoute({
 			group: z.enum(CONTENT_FILTER_BLOCK_GROUPS).optional(),
 			provider: z.string().trim().min(1).optional(),
 			model: z.string().trim().min(1).optional(),
+			// What the deciding classifier matched on (see FLAG_SOURCES).
+			source: z.enum(FLAG_SOURCES).optional(),
 			limit: z.coerce.number().int().min(1).max(100).default(50).optional(),
 			offset: z.coerce.number().int().min(0).default(0).optional(),
 		}),
@@ -262,6 +304,9 @@ adminFlaggedPayloads.openapi(listFlaggedPayloads, async (c) => {
 	if (query.model) {
 		conditions.push(eq(payload.model, query.model));
 	}
+	if (query.source) {
+		conditions.push(flagSourceCondition(query.source));
+	}
 	const where = conditions.length > 0 ? and(...conditions) : undefined;
 
 	await logPlatformAuditEvent({
@@ -278,6 +323,7 @@ adminFlaggedPayloads.openapi(listFlaggedPayloads, async (c) => {
 				...(query.group ? { group: query.group } : {}),
 				...(query.provider ? { provider: query.provider } : {}),
 				...(query.model ? { model: query.model } : {}),
+				...(query.source ? { source: query.source } : {}),
 			},
 		},
 	});

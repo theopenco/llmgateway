@@ -1,9 +1,11 @@
+import { EventSourceParserStream } from "eventsource-parser/stream";
 import { NextResponse } from "next/server";
 
 import { getUser } from "@/lib/getUser";
 import { resolvePlaygroundKey } from "@/lib/playground-key";
 import { readJsonBody } from "@/lib/read-json-body";
 
+import { getModelAudioConfig } from "@llmgateway/shared/audio-generation-config";
 import { forwardedIpHeaders } from "@llmgateway/shared/client-ip";
 import { getGatewayApiBaseUrl } from "@llmgateway/shared/gateway-url";
 import { LOUNGE_SOURCE } from "@llmgateway/shared/lounge-source";
@@ -41,6 +43,8 @@ function getSpeechErrorMessage(body: unknown, fallback: string): string {
 }
 
 export async function POST(req: Request) {
+	const budgetMs = (maxDuration - 2) * 1000;
+	const deadline = Date.now() + budgetMs;
 	const bodyPromise = readJsonBody<AudioRequestBody>(req);
 	const user = await getUser();
 	if (!user) {
@@ -77,16 +81,23 @@ export async function POST(req: Request) {
 	}
 
 	const noFallback = req.headers.get("x-no-fallback");
+	const format =
+		body.response_format ||
+		(getModelAudioConfig(body.model).availableFormats.includes("mp3")
+			? "mp3"
+			: "wav");
 
 	// Abort just under maxDuration so a hung gateway connection surfaces as a
 	// 504 instead of an opaque function timeout. Long TTS inputs can take well
 	// over a minute, so the timeout stays generous.
 	const controller = new AbortController();
-	const timeout = setTimeout(() => controller.abort(), 110_000);
+	const timeout = setTimeout(
+		() => controller.abort(),
+		Math.max(0, deadline - Date.now()),
+	);
 
-	let response: Response;
 	try {
-		response = await fetch(`${getGatewayApiBaseUrl()}/audio/speech`, {
+		const response = await fetch(`${getGatewayApiBaseUrl()}/audio/speech`, {
 			method: "POST",
 			headers: {
 				"Content-Type": "application/json",
@@ -97,28 +108,44 @@ export async function POST(req: Request) {
 			},
 			body: JSON.stringify({
 				model: body.model,
+				stream_format: "sse",
 				input: body.input,
 				...(body.voice ? { voice: body.voice } : {}),
-				...(body.response_format
-					? { response_format: body.response_format }
-					: {}),
+				response_format: format,
 				...(body.speed !== undefined ? { speed: body.speed } : {}),
 				...(body.instructions ? { instructions: body.instructions } : {}),
 			}),
 			signal: controller.signal,
 		});
+		if (
+			response.ok &&
+			response.headers.get("content-type")?.includes("text/event-stream")
+		) {
+			return NextResponse.json(await readSpeech(response, format));
+		}
+		return await audioResponse(response);
 	} catch (error) {
-		if (error instanceof DOMException && error.name === "AbortError") {
+		if (
+			controller.signal.aborted ||
+			(error instanceof DOMException && error.name === "AbortError")
+		) {
 			return NextResponse.json(
 				{ error: "Speech generation timed out" },
 				{ status: 504 },
 			);
 		}
-		throw error;
+		return NextResponse.json(
+			{
+				error:
+					"The speech response was interrupted. Check your usage before retrying.",
+			},
+			{ status: 502 },
+		);
 	} finally {
 		clearTimeout(timeout);
 	}
-
+}
+async function audioResponse(response: Response) {
 	if (!response.ok) {
 		const text = await response.text();
 		let parsed: unknown = null;
@@ -141,4 +168,61 @@ export async function POST(req: Request) {
 	return NextResponse.json({
 		audio: { base64: buffer.toString("base64"), mediaType },
 	});
+}
+
+const audioTypes: Record<string, string> = {
+	mp3: "audio/mpeg",
+	pcm: "audio/pcm",
+	wav: "audio/wav",
+	opus: "audio/opus",
+	aac: "audio/aac",
+	flac: "audio/flac",
+};
+async function readSpeech(response: Response, format: string) {
+	if (!response.body) {
+		throw new Error("Missing audio");
+	}
+	const chunks: Buffer[] = [];
+	const reader = response.body
+		.pipeThrough(new TextDecoderStream())
+		.pipeThrough(new EventSourceParserStream())
+		.getReader();
+	try {
+		while (true) {
+			const { done, value } = await reader.read();
+			if (done || value.data === "[DONE]") {
+				throw new Error("Incomplete audio");
+			}
+			const event = JSON.parse(value.data);
+			if (
+				event.type === "speech.audio.delta" &&
+				typeof event.audio === "string"
+			) {
+				const chunk = Buffer.from(event.audio, "base64");
+				if (chunk.length) {
+					chunks.push(chunk);
+				}
+			} else if (event.type === "speech.audio.done") {
+				if (!chunks.length) {
+					throw new Error("Missing audio");
+				}
+				const amount = event.usage?.cost;
+				const cost =
+					typeof amount === "number" && Number.isFinite(amount) && amount >= 0
+						? amount
+						: undefined;
+				return {
+					audio: {
+						base64: Buffer.concat(chunks).toString("base64"),
+						mediaType: audioTypes[format] ?? "audio/mpeg",
+					},
+					cost,
+				};
+			} else if (event.type === "error") {
+				throw new Error("Speech generation failed");
+			}
+		}
+	} finally {
+		await reader.cancel();
+	}
 }

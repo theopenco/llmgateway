@@ -1,0 +1,48 @@
+{
+  "type": "diff",
+  "version": "9",
+  "dialect": "postgres",
+  "id": "8cbab645-2c59-4c0f-9b45-b6deec61fa19",
+  "prevIds": [
+    "4dc01a1c-ed5d-4d4f-bbc8-e387a484da39",
+    "5a91dd82-9372-4d69-9690-1e69d8711fe7"
+  ],
+  "footprints": [
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "model_provider_mapping",
+        "max_chat_input_images"
+      ],
+      "writes": [
+        "s|col|public.model_provider_mapping.max_chat_input_images",
+        "n|col|public.model_provider_mapping.max_chat_input_images",
+        "e|col|public.model_provider_mapping.max_chat_input_images"
+      ],
+      "reads": [
+        "n|tbl|public.model_provider_mapping",
+        "n|sch|public"
+      ]
+    }
+  ],
+  "deltas": [
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "model_provider_mapping",
+        "name": "max_chat_input_images",
+        "type": "integer",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    }
+  ]
+}

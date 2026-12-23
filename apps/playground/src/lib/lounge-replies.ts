@@ -1,5 +1,6 @@
 import { Chat } from "@ai-sdk/react";
 import { DefaultChatTransport } from "ai";
+import { toast } from "sonner";
 
 import type { ChatOnFinishCallback, UIMessage } from "ai";
 
@@ -28,9 +29,12 @@ export interface ReplyView {
 	onIdle: () => void;
 }
 
+export type RetrySave = (() => void) | "conflict" | null;
+
 export interface LoungeSession {
 	readonly chat: Chat<UIMessage>;
-	getRetrySave: () => (() => void) | null;
+	regenerate: Chat<UIMessage>["regenerate"];
+	getRetrySave: () => RetrySave;
 	subscribeSave: (listener: () => void) => () => void;
 	/** Hands the session to the view showing it; it outlives its views. */
 	bind: (view: ReplyView) => void;
@@ -67,8 +71,16 @@ const replies = new Map<
 // Who is signed in to this tab, once a view has loaded them: the owner of a
 // reply its view could not name.
 let signedIn: string | undefined;
-// Sessions from a request until its reply is saved, a temporary chat's
-// included.
+
+export function hasAssistantOutput(message: UIMessage): boolean {
+	return message.parts.some((part) =>
+		part.type === "text" || part.type === "reasoning"
+			? part.text.trim().length > 0
+			: part.type !== "step-start" &&
+				!("state" in part && part.state === "input-streaming"),
+	);
+}
+
 const requesting = new Set<LoungeSession>();
 
 export function createLoungeSession(): LoungeSession {
@@ -78,10 +90,11 @@ export function createLoungeSession(): LoungeSession {
 	let owner: string | undefined;
 	let stops = 0;
 	let saving = false;
-	let retrySave: (() => void) | null = null;
+	let beforeRetry: UIMessage[] | undefined;
+	let retrySave: RetrySave = null;
 	let retryTimer: ReturnType<typeof setTimeout> | undefined;
 	const listeners = new Set<() => void>();
-	const setRetrySave = (retry: (() => void) | null) => {
+	const setRetrySave = (retry: RetrySave) => {
 		clearTimeout(retryTimer);
 		retrySave = retry;
 		listeners.forEach((listener) => listener());
@@ -111,11 +124,11 @@ export function createLoungeSession(): LoungeSession {
 						void attempt(false);
 					}
 				};
-				setRetrySave(retry);
 				const status =
 					error instanceof Error && "status" in error
 						? Number(error.status)
 						: 0;
+				setRetrySave(status === 409 ? "conflict" : retry);
 				if (automatic && (!status || status >= 500 || status === 429)) {
 					retryTimer = setTimeout(retry, 1500);
 				}
@@ -137,15 +150,33 @@ export function createLoungeSession(): LoungeSession {
 	const session: LoungeSession = {
 		chat: new Chat<UIMessage>({
 			transport: new DefaultChatTransport({
-				fetch: (input, init) => {
+				fetch: async (input, init) => {
 					requesting.add(session);
-					return fetch(input, init);
+					const response = await fetch(input, init);
+					if (response.headers.get("x-lounge-connectors") === "unavailable") {
+						toast.warning(
+							"Replying without connectors. Open Connectors to check your connections.",
+						);
+					}
+					return response;
 				},
 			}),
 			onError: (failure) => {
 				error = failure;
 			},
 			onFinish: async (result) => {
+				const original = beforeRetry;
+				beforeRetry = undefined;
+				if (
+					original &&
+					(result.isError ||
+						result.isDisconnect ||
+						(!result.isAbort && result.finishReason === undefined) ||
+						!hasAssistantOutput(result.message))
+				) {
+					session.chat.messages = original;
+					result = { ...result, messages: original, isError: true };
+				}
 				const end = { result, reply, error, save };
 				error = null;
 				try {
@@ -158,6 +189,18 @@ export function createLoungeSession(): LoungeSession {
 				}
 			},
 		}),
+		regenerate: async (options) => {
+			const messages = session.chat.messages;
+			beforeRetry =
+				messages.at(-1)?.role === "assistant" ? messages : undefined;
+			try {
+				await session.chat.regenerate(options);
+			} finally {
+				if (beforeRetry === messages) {
+					beforeRetry = undefined;
+				}
+			}
+		},
 		getRetrySave: () => retrySave,
 		subscribeSave: (listener) => {
 			listeners.add(listener);

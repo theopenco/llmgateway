@@ -1,7 +1,7 @@
 ---
 id: "1"
 slug: "terms"
-date: "2026-12-16"
+date: "2026-12-23"
 title: "Terms Of Use"
 description: "Terms of Use for LLM Gateway: account eligibility, billing and credits, AI outputs, acceptable use, warranties, liability, and dispute resolution."
 ---
@@ -9,7 +9,7 @@ description: "Terms of Use for LLM Gateway: account eligibility, billing and cre
 # Terms of Use
 
 **Effective Date:** June 11, 2026  
-**Last Updated:** December 16, 2026
+**Last Updated:** December 23, 2026
 
 Welcome to **LLM Gateway** (“we”, “our”, or “us”), operated by **Polar Lights LLC**, 16192 Coastal Highway, Lewes, DE 19958, United States. These Terms of Use (“Terms”) form a binding legal agreement between you (“you” or “Customer”) and LLM Gateway and govern your access to and use of the LLM Gateway platform, including our website **[llmgateway.io](https://llmgateway.io)**, APIs, SDKs, dashboards, and any related products or services (collectively, the “Service”).
 
@@ -114,12 +114,13 @@ You are solely responsible for your use of the Service and any content you submi
 
 **Screening.** We screen requests, including text, images, and tool calls, with automated classifiers to detect content that violates these Terms, such as child sexual exploitation, sexual content, cyber abuse and malware, violence and weapons, self-harm, hate and harassment, fraud, and other illicit activity. The classifiers are our own self-hosted models, which run in our infrastructure, and third-party moderation services listed on our [Sub-processor page](https://llmgateway.io/legal/sub-processors). A request may be sent to a moderation service even when it is routed to a different AI provider. Screening applies to every plan, including Enterprise, is used only for trust and safety, and is never used to train models. We may block a request that is flagged; which categories are blocked can depend on your plan and on the AI provider serving the request. For every screened request we store the classifier verdict (the categories and scores, not the content) with the request metadata.
 
-**Flagged content we keep.** When the classifier that decides a request's outcome flags it for abuse, such as child sexual exploitation, sexual content, or cyber abuse, we may keep an encrypted copy of it, whether or not it was blocked. We may also keep one when a request that contains images shows signs of sexual content involving a minor to any of our classifiers. We decide at our discretion which categories of flagged content we keep, and may change them at any time.
+**Flagged content we keep.** When the classifier that decides a request's outcome flags it for abuse, such as child sexual exploitation, sexual content, or cyber abuse, we may keep an encrypted copy of it, whether or not it was blocked. We may also keep one when a request that contains images shows signs of sexual content involving a minor to any of our classifiers, or when our screening flags an image or video (for example, because it matches a list of known child sexual abuse material). We decide at our discretion which categories of flagged content we keep, and may change them at any time.
 
-- **What is kept:** the request's text and tool calls, up to a size limit, with older messages dropped first. Images, audio, and files we recognize are kept as a hash and metadata such as type and size, images also as a perceptual hash, and image links are kept without their credentials or query string. When a request that contains images shows signs of sexual content involving a minor, its images, including linked ones, are kept as well, encrypted and up to a size limit.
+- **What is kept:** the request's text and tool calls, up to a size limit, with older messages dropped first. Images, audio, and files we recognize are kept as a hash and metadata such as type and size, images also as a perceptual hash, and image links are kept without their credentials or query string. When a request that contains images shows signs of sexual content involving a minor, or our screening flags an image or video, its images or the flagged videos, including linked ones, are kept as well, encrypted and up to a size limit.
 - **Retention settings:** this applies regardless of your organization's data retention setting. While a zero-data-retention policy is active, only requests flagged for child sexual exploitation are kept.
 - **Enterprise:** we do not keep flagged content for organizations on the Enterprise plan unless their signed agreement provides for it (see Section 16).
 - **Access:** only a limited set of authorized staff with full administrative access can review these copies, and every access is logged.
+- **Image and video hashes:** we may also record hashes of the images and videos a request sends or generates (never the files), for 30 days, to check them later against lists of known child sexual abuse material. This does not apply to the EU endpoint, to the Enterprise plan, or while a zero-data-retention policy is active.
 - **Deletion:** we generally delete copies automatically after **90 days**. A copy we report to the National Center for Missing & Exploited Children (NCMEC) is kept for **one year after the report**, as 18 U.S.C. § 2258A requires. We may keep a copy longer where the law requires it, or where reasonably necessary to investigate abuse, to protect the Service, our AI providers, or others from harm, or to establish, exercise, or defend legal claims. This applies even if you delete your account.
 
 **Reporting.** We report apparent child sexual abuse material to NCMEC, which may make it available to law enforcement. We may report other unlawful activity, such as cyber attacks, credible threats of violence, terrorism, or fraud, to law enforcement where the law requires or permits, and we may share request identifiers and account information with the AI provider whose model served a request to investigate abuse it reports to us or we report to it. We may make these reports, and preserve related account information, without notice to you.

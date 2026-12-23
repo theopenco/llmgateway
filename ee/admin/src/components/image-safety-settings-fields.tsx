@@ -24,17 +24,18 @@ export interface ImageSafetySettings {
 export const DEFAULT_IMAGE_SAFETY: ImageSafetySettings = {
 	enabled: false,
 	enforce: false,
-	sendImages: true,
+	sendImages: false,
 	timeoutMs: 1500,
 	failMode: "open",
 	allowInEu: false,
 };
 
-const FAIL_MODE_LABELS: Record<ImageSafetySettings["failMode"], string> = {
-	open: "Let the request through",
-	closed_low_trust: "Refuse for strict-level organizations",
-	closed: "Refuse every request",
-};
+export const FAIL_MODE_LABELS: Record<ImageSafetySettings["failMode"], string> =
+	{
+		open: "Let the request through",
+		closed_low_trust: "Refuse for strict-level organizations",
+		closed: "Refuse every request",
+	};
 
 /**
  * Image safety settings: hashing in the gateway, screening by the internal
@@ -62,9 +63,10 @@ export function ImageSafetySettingsFields({
 			<legend className="px-1 text-sm font-medium">Image safety</legend>
 			<p className="text-xs text-muted-foreground">
 				Images are hashed in the gateway and screened by the internal moderation
-				service before any other classifier or the provider sees them. Which
-				hash lists and classifiers it consults is configured in the service.
-				Needs <code>LLM_MODERATION_URL</code> on the gateway; off otherwise.
+				service before any other classifier or the provider sees them. Videos
+				have their own section below. How content is checked is configured in
+				the service. Needs <code>LLM_MODERATION_URL</code> on the gateway; off
+				otherwise.
 			</p>
 
 			{eu && (
@@ -102,7 +104,7 @@ export function ImageSafetySettingsFields({
 				disabled={off}
 				onChange={(sendImages) => set({ sendImages })}
 				label="Send image bytes"
-				description="Classifiers need the image; hash lists need only the PDQ and SHA-256 hashes, which are always sent."
+				description="Image hashes are always sent. On, the image goes too; some checks in the service need it and cannot run without it."
 			/>
 
 			<div className="flex flex-wrap gap-4">
@@ -155,7 +157,7 @@ export function ImageSafetySettingsFields({
 	);
 }
 
-function SwitchRow({
+export function SwitchRow({
 	id,
 	checked,
 	disabled,

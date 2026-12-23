@@ -84,6 +84,8 @@ The endpoint returns responses in Anthropic's message format:
 
 `metadata` is the same gateway object `/v1/chat/completions` returns: it names the provider, model and region that served the request, and lists every attempt in `routing` when a fallback happened (see [Routing Transparency](/features/routing#routing-transparency)). On streaming responses it is attached to the `message_delta` event.
 
+When a non-Anthropic model refuses (an OpenAI `refusal`), the refusal text comes back as a `text` block and `stop_reason` is `refusal`. Check `stop_reason` before parsing structured output.
+
 ### Request Format
 
 `/v1/messages` expects Anthropic Messages requests and always answers in Anthropic's format. Because the two formats share `model` and `messages`, an OpenAI Chat Completions body can reach this endpoint by accident — and since unknown parameters are ignored rather than rejected, the request succeeds and returns an Anthropic response body that OpenAI SDKs cannot read. If your client reports an empty completion here, check that it is pointed at `/v1/chat/completions`.

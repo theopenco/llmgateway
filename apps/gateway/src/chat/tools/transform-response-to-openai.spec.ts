@@ -28,6 +28,89 @@ vi.mock("@llmgateway/logger", () => ({
 }));
 
 describe("transformResponseToOpenai", () => {
+	const transformRefusal = (json: Record<string, unknown>, refusal: string) =>
+		transformResponseToOpenai(
+			"openai",
+			"gpt-5-mini",
+			json,
+			null,
+			null,
+			"stop",
+			10,
+			5,
+			15,
+			null,
+			null,
+			null,
+			[],
+			"openai/gpt-5-mini",
+			"openai",
+			"gpt-5-mini",
+			null,
+			false,
+			null,
+			null,
+			"",
+			undefined,
+			null,
+			null,
+			null,
+			null,
+			null,
+			null,
+			undefined,
+			{ refusal },
+		);
+
+	test("emits a Responses API refusal as message.refusal with null content", () => {
+		const response = transformRefusal(
+			{
+				id: "resp_refusal",
+				created_at: 1,
+				output: [
+					{
+						type: "message",
+						content: [{ type: "refusal", refusal: "I can't help." }],
+					},
+				],
+			},
+			"I can't help.",
+		);
+		expect(response.choices[0].message).toEqual({
+			role: "assistant",
+			content: null,
+			refusal: "I can't help.",
+		});
+		expect(response.choices[0].finish_reason).toBe("stop");
+	});
+
+	test("keeps message.refusal on a chat completions passthrough", () => {
+		const response = transformRefusal(
+			{
+				id: "chatcmpl-refusal",
+				object: "chat.completion",
+				created: 1,
+				model: "gpt-4o-mini",
+				choices: [
+					{
+						index: 0,
+						message: {
+							role: "assistant",
+							content: null,
+							refusal: "I can't help.",
+						},
+						finish_reason: "stop",
+					},
+				],
+			},
+			"I can't help.",
+		);
+		expect(response.choices[0].message).toMatchObject({
+			content: null,
+			refusal: "I can't help.",
+		});
+	});
+
 	test("includes Responses API images in Meta chat output", () => {
 		const images = [
 			{

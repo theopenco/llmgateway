@@ -36,6 +36,7 @@
 		"@react-navigation/native-stack": "7.19.1",
 		"@tanstack/react-query": "5.90.5",
 		"better-auth": "1.7.16",
+		"nanoid": "3.3.18",
 		"openapi-fetch": "0.15.0",
 		"openapi-react-query": "0.5.1",
 		"react": "19.3.1",
@@ -78,7 +79,7 @@
 		"openapi-typescript": "7.10.1",
 		"prettier": "^3.9.6",
 		"react-test-renderer": "19.3.0",
-		"typescript": "5.9.2",
+		"typescript": "7.1.2",
 		"worker": "workspace:*",
 		"@babel/plugin-transform-export-namespace-from": "7.29.7",
 		"playground": "workspace:*"

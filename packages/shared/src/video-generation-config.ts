@@ -24,8 +24,8 @@ export interface VideoCatalogMapping extends VideoPricing {
  * this figure against the org's spend counters at submission and gates
  * submission on it; the Lounge shows the same number before generating.
  * Resolves the rate the way billing does (resolution key, then the default
- * tier) but prefers the audio-inclusive (higher) rate: overestimating is the
- * safe direction, and finalization settles the exact cost.
+ * tier). Reservations use the audio-inclusive rate. Only an explicit silent
+ * preview uses the video-only rate; finalization settles the exact cost.
  */
 export function estimateVideoCostUsd(
 	pricing: VideoPricing,
@@ -33,15 +33,16 @@ export function estimateVideoCostUsd(
 	durationSeconds: number,
 	inputImageCount: number,
 	inputVideoDurationSeconds = 0,
+	includeAudio = true,
 ): number {
 	let outputCost = new Decimal(0);
 	const perSecondPrice = pricing.perSecondPrice;
 	if (perSecondPrice) {
 		const candidates = [
-			`${resolution}_audio`,
+			...(includeAudio ? [`${resolution}_audio`] : []),
 			`${resolution}_video`,
 			resolution,
-			"default_audio",
+			...(includeAudio ? ["default_audio"] : []),
 			"default_video",
 			"default",
 		];
@@ -81,6 +82,27 @@ export function estimateVideoCostUsd(
 export interface VideoCatalogModel {
 	id: string;
 	mappings: VideoCatalogMapping[];
+}
+
+/**
+ * `perSecondPrice` keys in the order billing tries them: the reference-video
+ * rate when the request carries one, then the rate for the requested audio
+ * setting at each resolution, then the plain resolution rate.
+ */
+export function videoPerSecondPriceKeys(
+	resolutions: readonly string[],
+	includesAudio: boolean | null,
+	hasVideoInput = false,
+): string[] {
+	const suffixed = (suffix: string) =>
+		resolutions.map((resolution) => `${resolution}_${suffix}`);
+	return [
+		...(hasVideoInput ? suffixed("video_input") : []),
+		...(includesAudio === null
+			? []
+			: suffixed(includesAudio ? "audio" : "video")),
+		...resolutions,
+	];
 }
 
 function parseVideoModel(modelId: string) {
@@ -733,6 +755,11 @@ function isKlingOmniVideoModel(canonicalModelId: string): boolean {
 	return canonicalModelId === "kling-v3-0-omni";
 }
 
+/** Whether adding a reference video turns the output silent. */
+export function isVideoReferenceInputSilent(modelId: string): boolean {
+	return isKlingOmniVideoModel(parseVideoModel(modelId).canonicalModelId);
+}
+
 function isLumaRayVideoModel(canonicalModelId: string): boolean {
 	return canonicalModelId === "luma-ray-3-2";
 }
@@ -840,11 +867,20 @@ export function getSelectedVideoMappings(
 	);
 }
 
-function mappingSupportsVideoRequest(
-	mapping: VideoCatalogMapping,
+export function mappingSupportsVideoRequest(
+	mapping: Pick<
+		VideoCatalogMapping,
+		| "modelId"
+		| "providerId"
+		| "supportedVideoSizes"
+		| "supportedVideoDurationsSeconds"
+	> &
+		Partial<
+			Pick<VideoCatalogMapping, "supportedVideoDurationsSecondsImageToVideo">
+		>,
 	inputMode: VideoInputMode,
 	size: VideoSize,
-	duration: VideoDuration,
+	duration: number,
 ): boolean {
 	if (
 		mapping.supportedVideoSizes?.length &&
@@ -914,7 +950,8 @@ function mappingSupportsVideoRequest(
 		if (mapping.providerId === "atlascloud") {
 			return (
 				isVeedFabricVideoModel(mapping.modelId) ||
-				isKlingOmniVideoModel(mapping.modelId)
+				(isKlingOmniVideoModel(mapping.modelId) &&
+					getVideoResolution(size) !== "4k")
 			);
 		}
 
@@ -1084,6 +1121,7 @@ export function estimateVideoSelectionCostUsd(
 	duration: VideoDuration,
 	inputImageCount: number,
 	inputVideoCount = 0,
+	includeAudio?: (modelId: string) => boolean,
 ): number | null {
 	if (selectedModels.length === 0) {
 		return null;
@@ -1107,6 +1145,7 @@ export function estimateVideoSelectionCostUsd(
 					duration,
 					inputImageCount,
 					estimateVideoInputDurationSeconds(mapping, inputVideoCount > 0),
+					includeAudio?.(modelId),
 				),
 			);
 		if (estimates.length === 0) {
@@ -1142,15 +1181,35 @@ export function mergeVideoModelResults<T extends VideoModelResultSnapshot>(
 	existing: T[],
 	incoming: T[],
 ): T[] {
-	return incoming.map((next, index) => {
-		const current =
-			existing[index]?.modelId === next.modelId
-				? existing[index]
-				: existing.find((model) => model.modelId === next.modelId);
-		return current && videoModelResultRank(current) > videoModelResultRank(next)
-			? current
-			: next;
+	if (!existing.length) {
+		return incoming;
+	}
+	const results = existing.slice();
+	const slots = new Map<string, number>();
+	existing.forEach((result, index) => {
+		if (result.jobId) {
+			slots.set(result.jobId, index);
+		}
 	});
+	incoming.forEach((next, index) => {
+		const known =
+			next.jobId && existing[index]?.jobId !== next.jobId
+				? slots.get(next.jobId)
+				: undefined;
+		const slot = known ?? index;
+		const current = results[slot];
+		if (
+			!current ||
+			current.modelId !== next.modelId ||
+			(current.jobId && current.jobId !== next.jobId)
+		) {
+			return;
+		}
+		if (videoModelResultRank(current) <= videoModelResultRank(next)) {
+			results[slot] = next;
+		}
+	});
+	return results;
 }
 const GOOGLE_AI_STUDIO_FILE_NAME_PATTERN = /^files\/[A-Za-z0-9_-]+$/;
 

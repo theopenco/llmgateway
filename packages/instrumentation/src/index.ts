@@ -178,4 +178,8 @@ export {
 	type DbPoolStats,
 	managedKeySelectionsTotal,
 	managedKeySelectionDegradedTotal,
+	imageHashImagesTotal,
+	imageHashRowsTotal,
+	imageHashQueueDepth,
+	videoHashVideosTotal,
 } from "./metrics.js";

@@ -72,6 +72,25 @@ describe("api-key-health", () => {
 			expect(isKeyHealthy("LLM_ANTHROPIC_API_KEY", 0)).toBe(false);
 		});
 
+		it.each([408, 424])("should count a %i against the key", (status) => {
+			reportKeyError("LLM_AZURE_API_KEY", 0, status);
+			reportKeyError("LLM_AZURE_API_KEY", 0, status);
+			reportKeyError("LLM_AZURE_API_KEY", 0, status);
+			expect(isKeyHealthy("LLM_AZURE_API_KEY", 0)).toBe(false);
+			expect(getKeyMetrics("LLM_AZURE_API_KEY", 0).permanentlyBlacklisted).toBe(
+				false,
+			);
+		});
+
+		it("should count an Azure deployment without quota against the key", () => {
+			const body =
+				'{"error":{"message":"Insufficient quota available for instant inference."}}';
+			reportKeyError("LLM_AZURE_API_KEY", 0, 400, body);
+			reportKeyError("LLM_AZURE_API_KEY", 0, 400, body);
+			reportKeyError("LLM_AZURE_API_KEY", 0, 400, body);
+			expect(isKeyHealthy("LLM_AZURE_API_KEY", 0)).toBe(false);
+		});
+
 		it("should not permanently blacklist an out-of-funds key", () => {
 			reportKeyError("LLM_TENCENT_API_KEY", 0, 402);
 			expect(
@@ -309,14 +328,15 @@ describe("api-key-health", () => {
 			});
 		});
 
-		it("should still track 404 and 429 for uptime routing", () => {
+		it("should still track 404, 409 and 429 for uptime routing", () => {
 			reportKeyError("LLM_OPENAI_API_KEY", 0, 404);
+			reportKeyError("LLM_OPENAI_API_KEY", 0, 409);
 			reportKeyError("LLM_OPENAI_API_KEY", 0, 429);
 
 			expect(getKeyMetrics("LLM_OPENAI_API_KEY", 0)).toMatchObject({
 				uptime: 0,
-				totalRequests: 2,
-				consecutiveErrors: 2,
+				totalRequests: 3,
+				consecutiveErrors: 3,
 				permanentlyBlacklisted: false,
 			});
 		});

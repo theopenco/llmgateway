@@ -5,6 +5,7 @@ import {
 	DEFAULT_CONTENT_FILTER_SETTINGS,
 	DEFAULT_IMAGE_SAFETY_SETTINGS,
 	DEFAULT_EU_CONTENT_FILTER_SETTINGS,
+	DEFAULT_VIDEO_SAFETY_SETTINGS,
 	GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE,
 	GATEWAY_CONTENT_FILTER_MESSAGE,
 	getGatewayContentFilterMessage,
@@ -40,8 +41,11 @@ describe("parseContentFilterSettings", () => {
 			preserveFlaggedImages: false,
 			preserveImagesMinorsThreshold: 0.9,
 			hashFlaggedPayloadImages: false,
+			storeImageHashes: false,
+			storeVideoHashes: false,
 			childSafetyReview: defaultChildSafetyReviewSettings(),
 			imageSafety: DEFAULT_IMAGE_SAFETY_SETTINGS,
+			videoSafety: DEFAULT_VIDEO_SAFETY_SETTINGS,
 			lowTrustSexualImages: defaultLowTrustSexualImagesSettings(),
 		});
 		expect(parseContentFilterSettings(null)).toEqual(
@@ -80,8 +84,11 @@ describe("parseContentFilterSettings", () => {
 			preserveFlaggedImages: false,
 			preserveImagesMinorsThreshold: 0.9,
 			hashFlaggedPayloadImages: false,
+			storeImageHashes: false,
+			storeVideoHashes: false,
 			childSafetyReview: defaultChildSafetyReviewSettings(),
 			imageSafety: DEFAULT_IMAGE_SAFETY_SETTINGS,
+			videoSafety: DEFAULT_VIDEO_SAFETY_SETTINGS,
 			lowTrustSexualImages: defaultLowTrustSexualImagesSettings(),
 		});
 	});
@@ -124,6 +131,56 @@ describe("parseContentFilterSettings", () => {
 			parseContentFilterSettings(JSON.stringify({ sampleRatePercent: 250 })),
 		).toEqual(DEFAULT_CONTENT_FILTER_SETTINGS);
 	});
+
+	test("screen images, send image bytes and screen videos are off by default", () => {
+		expect(DEFAULT_CONTENT_FILTER_SETTINGS.imageSafety.enabled).toBe(false);
+		expect(DEFAULT_CONTENT_FILTER_SETTINGS.imageSafety.sendImages).toBe(false);
+		expect(DEFAULT_CONTENT_FILTER_SETTINGS.videoSafety.enabled).toBe(false);
+		expect(parseContentFilterSettings("{}").videoSafety.enabled).toBe(false);
+	});
+
+	test("a stored image safety record keeps its settings; video stays off", () => {
+		// Shapes saved by the admin form before video screening existed.
+		const stored = [
+			{
+				enabled: true,
+				enforce: true,
+				timeoutMs: 1500,
+				failMode: "open",
+				allowInEu: false,
+			},
+			{
+				enabled: true,
+				enforce: false,
+				sendImages: true,
+				timeoutMs: 2000,
+				failMode: "closed",
+				allowInEu: true,
+			},
+			{
+				enabled: true,
+				enforce: true,
+				sendImages: false,
+				timeoutMs: 1500,
+				failMode: "closed_low_trust",
+				allowInEu: false,
+			},
+		];
+		for (const imageSafety of stored) {
+			const parsed = parseContentFilterSettings(
+				JSON.stringify({ imageSafety }),
+			).imageSafety;
+			expect(parsed).toEqual({
+				// Bytes go only where the record turned them on.
+				sendImages: false,
+				...imageSafety,
+			});
+			// Video screening is new and separate: off until someone turns it on.
+			expect(
+				parseContentFilterSettings(JSON.stringify({ imageSafety })).videoSafety,
+			).toEqual(DEFAULT_VIDEO_SAFETY_SETTINGS);
+		}
+	});
 });
 
 describe("EU content filter settings", () => {
@@ -135,6 +192,8 @@ describe("EU content filter settings", () => {
 		preserveFlaggedPayloadsEnterprise: false,
 		preserveFlaggedImages: false,
 		hashFlaggedPayloadImages: false,
+		storeImageHashes: false,
+		storeVideoHashes: false,
 	};
 
 	test("defaults to off with the internal classifier only", () => {
@@ -313,6 +372,19 @@ describe("structured guardrail types", () => {
 		JSON.stringify(["guardrail_violation"]),
 	])("ignores a token outside a parsed error type: %s", (text) => {
 		expect(isContentFilterErrorText(text)).toBe(false);
+	});
+});
+
+describe("video safety's file switch", () => {
+	const sendVideos = (videoSafety: object) =>
+		parseContentFilterSettings(JSON.stringify({ videoSafety })).videoSafety
+			.sendVideos;
+
+	test("stays on for screening saved before it existed, off otherwise", () => {
+		expect(sendVideos({ enabled: true, timeoutMs: 5000 })).toBe(true);
+		expect(sendVideos({ enabled: true, sendVideos: false })).toBe(false);
+		expect(sendVideos({ enabled: false })).toBe(false);
+		expect(sendVideos({})).toBe(false);
 	});
 });
 

@@ -11,26 +11,25 @@ interface PersonalOrgUser {
 // Get or create the personal organization for a user (DevPass).
 // Uses a transaction to ensure atomicity when creating org, membership, and project.
 export async function getOrCreatePersonalOrg(user: PersonalOrgUser) {
-	const userOrgs = await db.query.userOrganization.findMany({
-		where: {
-			userId: user.id,
-		},
-		with: {
-			organization: true,
-		},
-	});
-
-	const existingPersonalOrg = userOrgs.find(
-		(uo) => uo.organization?.kind === "devpass",
-	);
-
-	if (existingPersonalOrg?.organization) {
-		return existingPersonalOrg.organization;
+	const existingPersonalOrg = await findPersonalOrg(db, user.id);
+	if (existingPersonalOrg) {
+		return existingPersonalOrg;
 	}
 
 	await assertNotChildSafetyRestricted(user.id, "create_organization");
 
 	return await db.transaction(async (tx) => {
+		// Serialize first-time creation per user so concurrent callers cannot
+		// each create a DevPass org.
+		await tx.execute(
+			sql`SELECT pg_advisory_xact_lock(hashtext(${`devpass-org:${user.id}`}))`,
+		);
+
+		const personalOrg = await findPersonalOrg(tx, user.id);
+		if (personalOrg) {
+			return personalOrg;
+		}
+
 		const [newOrg] = await tx
 			.insert(tables.organization)
 			.values({
@@ -40,7 +39,7 @@ export async function getOrCreatePersonalOrg(user: PersonalOrgUser) {
 				// DevPass never retains request/response payloads — only metadata.
 				// There is no setting to opt in.
 				retentionLevel: "none",
-				riskFlagged: await isUserHighRisk(user.id),
+				riskFlagged: await isUserHighRisk(user.id, tx),
 			})
 			.returning();
 
@@ -58,6 +57,20 @@ export async function getOrCreatePersonalOrg(user: PersonalOrgUser) {
 
 		return newOrg;
 	});
+}
+
+async function findPersonalOrg(
+	database: Pick<typeof db, "query">,
+	userId: string,
+) {
+	const userOrgs = await database.query.userOrganization.findMany({
+		where: { userId },
+		with: { organization: true },
+	});
+	return (
+		userOrgs.find((uo) => uo.organization?.kind === "devpass")?.organization ??
+		null
+	);
 }
 
 // Get or create the dedicated "Chat" organization for a user. This backs

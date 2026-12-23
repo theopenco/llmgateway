@@ -4,6 +4,15 @@ import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
 import {
+	ACCOUNT_LIMIT_MODES,
+	BRAKE_MODES,
+	getSignInProtectionEnvOverrides,
+	getStoredSignInProtection,
+	setSignInProtection,
+	VERIFICATION_MODES,
+} from "@/auth/sign-in-protection-settings.js";
+import { getReservedSignupDomains } from "@/auth/signup-domain-guard.js";
+import {
 	cancelOrganizationSubscriptions,
 	getCancelledOrganizationPlanState,
 	isTerminalSubscriptionError,
@@ -29,6 +38,7 @@ import {
 	setContentFilterSettings,
 	setEuContentFilterSettings,
 } from "@/lib/content-filter-settings.js";
+import { resetLowBalanceBaseline } from "@/lib/credit-alerts.js";
 import {
 	CREDIT_PURCHASE_BLOCK_SETTING_ID,
 	isCreditPurchaseBlockEnabled,
@@ -191,6 +201,7 @@ import {
 	REFUND_TRANSACTION_TYPES,
 	DISCOUNT_EXCLUDABLE_COST_TYPES,
 	type DiscountExcludableCostType,
+	isHeldByChildSafetyReview,
 } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 import {
@@ -210,12 +221,12 @@ import {
 	CONTENT_FILTER_BLOCK_GROUPS,
 	CONTENT_FILTER_INTERNAL_SCOPES,
 	CHILD_SAFETY_MIN_THRESHOLD,
-	CHILD_SAFETY_REVIEW_BLOCK_REASON,
 	childSafetyReviewSettingsSchema,
 	contentFilterSettingsSchema,
 	lowTrustSexualImagesSettingsSchema,
 	euContentFilterSettingsInputSchema,
 	imageSafetySettingsSchema,
+	videoSafetySettingsSchema,
 	DAILY_VERIFICATION_CATALOGUE_SETTING_ID,
 	getOrgContentFilterTier,
 	getOrgSpendTier,
@@ -3380,23 +3391,23 @@ admin.openapi(getOrganizationMetrics, async (c) => {
 					),
 				...modeSplitFields(projectHourlyStats),
 				inputTokens:
-					sql<number>`COALESCE(SUM(CAST(${projectHourlyStats.inputTokens} AS INTEGER)), 0)`.as(
+					sql<string>`COALESCE(SUM(CAST(${projectHourlyStats.inputTokens} AS NUMERIC)), 0)`.as(
 						"inputTokens",
 					),
 				outputTokens:
-					sql<number>`COALESCE(SUM(CAST(${projectHourlyStats.outputTokens} AS INTEGER)), 0)`.as(
+					sql<string>`COALESCE(SUM(CAST(${projectHourlyStats.outputTokens} AS NUMERIC)), 0)`.as(
 						"outputTokens",
 					),
 				cachedTokens:
-					sql<number>`COALESCE(SUM(CAST(${projectHourlyStats.cachedTokens} AS INTEGER)), 0)`.as(
+					sql<string>`COALESCE(SUM(CAST(${projectHourlyStats.cachedTokens} AS NUMERIC)), 0)`.as(
 						"cachedTokens",
 					),
 				cacheWriteTokens:
-					sql<number>`COALESCE(SUM(CAST(${projectHourlyStats.cacheWriteTokens} AS INTEGER)), 0)`.as(
+					sql<string>`COALESCE(SUM(CAST(${projectHourlyStats.cacheWriteTokens} AS NUMERIC)), 0)`.as(
 						"cacheWriteTokens",
 					),
 				totalTokens:
-					sql<number>`COALESCE(SUM(CAST(${projectHourlyStats.totalTokens} AS INTEGER)), 0)`.as(
+					sql<string>`COALESCE(SUM(CAST(${projectHourlyStats.totalTokens} AS NUMERIC)), 0)`.as(
 						"totalTokens",
 					),
 				totalCost:
@@ -4260,23 +4271,23 @@ admin.openapi(getProjectMetrics, async (c) => {
 				),
 			...modeSplitFields(projectHourlyStats),
 			inputTokens:
-				sql<number>`COALESCE(SUM(CAST(${projectHourlyStats.inputTokens} AS INTEGER)), 0)`.as(
+				sql<string>`COALESCE(SUM(CAST(${projectHourlyStats.inputTokens} AS NUMERIC)), 0)`.as(
 					"inputTokens",
 				),
 			outputTokens:
-				sql<number>`COALESCE(SUM(CAST(${projectHourlyStats.outputTokens} AS INTEGER)), 0)`.as(
+				sql<string>`COALESCE(SUM(CAST(${projectHourlyStats.outputTokens} AS NUMERIC)), 0)`.as(
 					"outputTokens",
 				),
 			cachedTokens:
-				sql<number>`COALESCE(SUM(CAST(${projectHourlyStats.cachedTokens} AS INTEGER)), 0)`.as(
+				sql<string>`COALESCE(SUM(CAST(${projectHourlyStats.cachedTokens} AS NUMERIC)), 0)`.as(
 					"cachedTokens",
 				),
 			cacheWriteTokens:
-				sql<number>`COALESCE(SUM(CAST(${projectHourlyStats.cacheWriteTokens} AS INTEGER)), 0)`.as(
+				sql<string>`COALESCE(SUM(CAST(${projectHourlyStats.cacheWriteTokens} AS NUMERIC)), 0)`.as(
 					"cacheWriteTokens",
 				),
 			totalTokens:
-				sql<number>`COALESCE(SUM(CAST(${projectHourlyStats.totalTokens} AS INTEGER)), 0)`.as(
+				sql<string>`COALESCE(SUM(CAST(${projectHourlyStats.totalTokens} AS NUMERIC)), 0)`.as(
 					"totalTokens",
 				),
 			totalCost:
@@ -6717,14 +6728,20 @@ const contentFilterSettingsResponseSchema = z
 		moderateEmbeddings: z.boolean(),
 		blockGroups: z.array(z.enum(CONTENT_FILTER_BLOCK_GROUPS)).nullable(),
 		csamScoreThreshold: z.number(),
+		// Null: same as `csamScoreThreshold`.
+		csamBlockScoreThreshold: z.number().nullable(),
+		lowTrustImageMinorsThreshold: z.number().nullable(),
 		preserveFlaggedPayloads: z.boolean(),
 		preserveFlaggedPayloadsEnterprise: z.boolean(),
 		preserveFlaggedGroups: z.array(z.enum(CONTENT_FILTER_BLOCK_GROUPS)),
 		preserveFlaggedImages: z.boolean(),
 		preserveImagesMinorsThreshold: z.number(),
 		hashFlaggedPayloadImages: z.boolean(),
+		storeImageHashes: z.boolean(),
+		storeVideoHashes: z.boolean(),
 		childSafetyReview: childSafetyReviewSettingsSchema,
 		imageSafety: imageSafetySettingsSchema,
+		videoSafety: videoSafetySettingsSchema,
 		lowTrustSexualImages: lowTrustSexualImagesSettingsSchema,
 		providers: z.array(
 			z.object({
@@ -6771,6 +6788,8 @@ const updateContentFilterSettingsRoute = createRoute({
 							.optional(),
 						preserveFlaggedImages: z.boolean().optional(),
 						hashFlaggedPayloadImages: z.boolean().optional(),
+						storeImageHashes: z.boolean().optional(),
+						storeVideoHashes: z.boolean().optional(),
 						preserveImagesMinorsThreshold: z
 							.number()
 							.min(CHILD_SAFETY_MIN_THRESHOLD)
@@ -6778,7 +6797,11 @@ const updateContentFilterSettingsRoute = createRoute({
 							.optional(),
 						childSafetyReview: childSafetyReviewSettingsSchema.optional(),
 						imageSafety: imageSafetySettingsSchema.optional(),
+						videoSafety: videoSafetySettingsSchema.optional(),
 						lowTrustSexualImages: lowTrustSexualImagesSettingsSchema.optional(),
+						// Null clears the value back to `csamScoreThreshold`.
+						csamBlockScoreThreshold: z.number().min(0).max(1).nullish(),
+						lowTrustImageMinorsThreshold: z.number().min(0).max(1).nullish(),
 					}),
 				},
 			},
@@ -6793,6 +6816,14 @@ const updateContentFilterSettingsRoute = createRoute({
 		},
 	},
 });
+
+/** Omitted keeps the stored value; null clears it. */
+function keepOrClear(
+	input: number | null | undefined,
+	stored: number | undefined,
+): number | undefined {
+	return input === undefined ? stored : (input ?? undefined);
+}
 
 function contentFilterSettingsResponse(settings: ContentFilterSettings) {
 	return {
@@ -6809,6 +6840,8 @@ function contentFilterSettingsResponse(settings: ContentFilterSettings) {
 		moderateEmbeddings: settings.moderateEmbeddings,
 		blockGroups: settings.blockGroups,
 		csamScoreThreshold: settings.csamScoreThreshold,
+		csamBlockScoreThreshold: settings.csamBlockScoreThreshold ?? null,
+		lowTrustImageMinorsThreshold: settings.lowTrustImageMinorsThreshold ?? null,
 		preserveFlaggedPayloads: settings.preserveFlaggedPayloads,
 		preserveFlaggedPayloadsEnterprise:
 			settings.preserveFlaggedPayloadsEnterprise,
@@ -6816,8 +6849,11 @@ function contentFilterSettingsResponse(settings: ContentFilterSettings) {
 		preserveFlaggedImages: settings.preserveFlaggedImages,
 		preserveImagesMinorsThreshold: settings.preserveImagesMinorsThreshold,
 		hashFlaggedPayloadImages: settings.hashFlaggedPayloadImages,
+		storeImageHashes: settings.storeImageHashes,
+		storeVideoHashes: settings.storeVideoHashes,
 		childSafetyReview: settings.childSafetyReview,
 		imageSafety: settings.imageSafety,
+		videoSafety: settings.videoSafety,
 		lowTrustSexualImages: settings.lowTrustSexualImages,
 		providers: listContentFilterProviders(settings),
 	};
@@ -6849,10 +6885,21 @@ admin.openapi(updateContentFilterSettingsRoute, async (c) => {
 			stored.preserveImagesMinorsThreshold,
 		hashFlaggedPayloadImages:
 			input.hashFlaggedPayloadImages ?? stored.hashFlaggedPayloadImages,
+		storeImageHashes: input.storeImageHashes ?? stored.storeImageHashes,
+		storeVideoHashes: input.storeVideoHashes ?? stored.storeVideoHashes,
 		childSafetyReview: input.childSafetyReview ?? stored.childSafetyReview,
 		imageSafety: input.imageSafety ?? stored.imageSafety,
+		videoSafety: input.videoSafety ?? stored.videoSafety,
 		lowTrustSexualImages:
 			input.lowTrustSexualImages ?? stored.lowTrustSexualImages,
+		csamBlockScoreThreshold: keepOrClear(
+			input.csamBlockScoreThreshold,
+			stored.csamBlockScoreThreshold,
+		),
+		lowTrustImageMinorsThreshold: keepOrClear(
+			input.lowTrustImageMinorsThreshold,
+			stored.lowTrustImageMinorsThreshold,
+		),
 	});
 	return c.json(contentFilterSettingsResponse(settings));
 });
@@ -7109,6 +7156,87 @@ admin.openapi(updateForceThreeDSecure, async (c) => {
 	await setForcedThreeDSecureMode(mode);
 
 	return c.json(await forceThreeDSecureState());
+});
+
+// --- Sign-in protection ---
+
+const signInProtectionModesSchema = z.object({
+	accountLimit: z.enum(ACCOUNT_LIMIT_MODES),
+	brake: z.enum(BRAKE_MODES),
+	verification: z.enum(VERIFICATION_MODES),
+	newDeviceAlerts: z.boolean(),
+	reservedDomains: z.boolean(),
+});
+
+const signInProtectionSchema = z
+	.object({
+		// The stored admin setting.
+		stored: signInProtectionModesSchema.extend({
+			verificationSince: z.string().nullable(),
+		}),
+		// Env variables that override the stored setting, per measure.
+		envOverrides: signInProtectionModesSchema.partial(),
+		// Email verification needs the hosted mail setup; self-hosted ignores it.
+		hosted: z.boolean(),
+		// What `reservedDomains` reserves when on.
+		reservedSignupDomains: z.array(z.string()),
+	})
+	.openapi({});
+
+async function signInProtectionState() {
+	const { verificationSince: _since, ...envOverrides } =
+		getSignInProtectionEnvOverrides();
+	return {
+		stored: await getStoredSignInProtection(),
+		envOverrides,
+		hosted: process.env.HOSTED === "true",
+		reservedSignupDomains: getReservedSignupDomains(true),
+	};
+}
+
+const getSignInProtectionRoute = createRoute({
+	method: "get",
+	path: "/settings/sign-in-protection",
+	request: {},
+	responses: {
+		200: {
+			content: {
+				"application/json": { schema: signInProtectionSchema },
+			},
+			description: "Sign-in protection measures and their modes.",
+		},
+	},
+});
+
+const updateSignInProtectionRoute = createRoute({
+	method: "put",
+	path: "/settings/sign-in-protection",
+	request: {
+		body: {
+			content: {
+				"application/json": {
+					schema: signInProtectionModesSchema.partial().openapi({}),
+				},
+			},
+		},
+	},
+	responses: {
+		200: {
+			content: {
+				"application/json": { schema: signInProtectionSchema },
+			},
+			description: "Updated sign-in protection.",
+		},
+	},
+});
+
+admin.openapi(getSignInProtectionRoute, async (c) => {
+	return c.json(await signInProtectionState());
+});
+
+admin.openapi(updateSignInProtectionRoute, async (c) => {
+	await setSignInProtection(c.req.valid("json"));
+	return c.json(await signInProtectionState());
 });
 
 // --- Model error-rate Discord alerts ---
@@ -9482,6 +9610,8 @@ admin.openapi(manualCreditsRoute, async (c) => {
 			.where(eq(tables.organization.id, orgId))
 			.returning({ credits: tables.organization.credits });
 
+		await resetLowBalanceBaseline(tx, orgId, creditAmount.toString());
+
 		return {
 			txn,
 			updatedCredits: String(updatedOrg.credits),
@@ -10410,23 +10540,25 @@ admin.openapi(setOrganizationStatusRoute, async (c) => {
 	if (status === "deleted") {
 		assertOrganizationDeletable(org);
 	}
-	// Lifted only through the review queue, which audits the decision.
-	if (
-		status === "active" &&
-		org.blockReason === CHILD_SAFETY_REVIEW_BLOCK_REASON
-	) {
-		throw new HTTPException(409, {
-			message:
-				"Organization is suspended pending child-safety review; restore it from the review queue",
-		});
-	}
 
 	const cancelledSubscriptionIds =
 		status === "deleted" ? await cancelOrganizationSubscriptions(org) : [];
 
 	const updateOrganization = async (
-		executor: Pick<typeof db, "update">,
+		executor: Pick<typeof db, "insert" | "select" | "update">,
 	): Promise<void> => {
+		// Lifted only through the review queue, which audits the decision. The
+		// case decides, not the stored reason: a block overwrites that, and it
+		// outlives the case when the organization was disabled.
+		if (
+			status === "active" &&
+			(await isHeldByChildSafetyReview(executor, orgId))
+		) {
+			throw new HTTPException(409, {
+				message:
+					"A child-safety review case holds this organization suspended, so it cannot be re-enabled here. Restore or dismiss the case in the child-safety review queue first.",
+			});
+		}
 		await executor
 			.update(tables.organization)
 			.set({
@@ -10441,7 +10573,7 @@ admin.openapi(setOrganizationStatusRoute, async (c) => {
 		if (status === "active" && org.status !== "active") {
 			await withEnterpriseSeatsForActivation(orgId, updateOrganization);
 		} else {
-			await updateOrganization(db);
+			await db.transaction(updateOrganization);
 		}
 	} catch (error) {
 		if (error instanceof EnterpriseSeatLimitError) {

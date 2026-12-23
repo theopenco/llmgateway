@@ -11,6 +11,7 @@ import { db } from "@llmgateway/db";
 import { providers } from "@llmgateway/models";
 import {
 	DEFAULT_IMAGE_SAFETY_SETTINGS,
+	DEFAULT_VIDEO_SAFETY_SETTINGS,
 	defaultChildSafetyReviewSettings,
 	defaultLowTrustSexualImagesSettings,
 	EU_CONTENT_FILTER_SETTING_ID,
@@ -123,8 +124,11 @@ describe("admin content filter settings", () => {
 			preserveFlaggedImages: false,
 			preserveImagesMinorsThreshold: 0.9,
 			hashFlaggedPayloadImages: false,
+			storeImageHashes: false,
+			storeVideoHashes: false,
 			childSafetyReview: defaultChildSafetyReviewSettings(),
 			imageSafety: DEFAULT_IMAGE_SAFETY_SETTINGS,
+			videoSafety: DEFAULT_VIDEO_SAFETY_SETTINGS,
 			lowTrustSexualImages: defaultLowTrustSexualImagesSettings(),
 		});
 	});
@@ -165,10 +169,62 @@ describe("admin content filter settings", () => {
 		expect((await save({ imageSafety })).status).toBe(200);
 		expect((await save({})).status).toBe(200);
 		expect((await getContentFilterSettings()).imageSafety).toEqual(imageSafety);
+		// Video safety is saved on its own; image safety is untouched.
+		const videoSafety = {
+			...DEFAULT_VIDEO_SAFETY_SETTINGS,
+			enabled: true,
+			failMode: "closed",
+		};
+		expect((await save({ videoSafety })).status).toBe(200);
+		expect((await save({})).status).toBe(200);
+		expect(await getContentFilterSettings()).toMatchObject({
+			videoSafety,
+			imageSafety,
+		});
 		// Floored like the child-safety thresholds.
 		expect((await save({ preserveImagesMinorsThreshold: 0.1 })).status).toBe(
 			400,
 		);
+	});
+
+	test("sets, keeps and clears the child-safety block and image gate bars", async () => {
+		const save = (extra: Record<string, unknown>) =>
+			app.request("/admin/settings/content-filter", {
+				method: "PUT",
+				headers: { Cookie: cookie, "Content-Type": "application/json" },
+				body: JSON.stringify({
+					enabled: true,
+					providerIds: [],
+					sampleRatePercent: 100,
+					enforce: false,
+					enforceEnterprise: false,
+					...extra,
+				}),
+			});
+
+		const unset = await save({});
+		expect(await unset.json()).toMatchObject({
+			csamBlockScoreThreshold: null,
+			lowTrustImageMinorsThreshold: null,
+		});
+		const set = await save({
+			csamBlockScoreThreshold: 0.2,
+			lowTrustImageMinorsThreshold: 0.3,
+		});
+		expect(await set.json()).toMatchObject({
+			csamBlockScoreThreshold: 0.2,
+			lowTrustImageMinorsThreshold: 0.3,
+		});
+		expect((await save({})).status).toBe(200);
+		expect(await getContentFilterSettings()).toMatchObject({
+			csamBlockScoreThreshold: 0.2,
+			lowTrustImageMinorsThreshold: 0.3,
+		});
+		expect((await save({ csamBlockScoreThreshold: null })).status).toBe(200);
+		const cleared = await getContentFilterSettings();
+		expect(cleared.csamBlockScoreThreshold).toBeUndefined();
+		expect(cleared.lowTrustImageMinorsThreshold).toBe(0.3);
+		expect((await save({ csamBlockScoreThreshold: 1.5 })).status).toBe(400);
 	});
 
 	test("stores the low-trust sexual image policy and keeps it when a save omits it", async () => {

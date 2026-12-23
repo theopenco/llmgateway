@@ -1494,7 +1494,7 @@ export async function validateLogByRequestId(requestId: string) {
 }
 
 export async function beforeAllHook() {
-	await clearCache();
+	await clearCache({ keepLogQueue: true });
 
 	// Set up shared test data that all tests can use - use ON CONFLICT DO NOTHING to avoid duplicate key errors
 	await db
@@ -1623,7 +1623,7 @@ function providerEnvOptionsForTests(
 }
 
 export async function beforeEachHook() {
-	await clearCache();
+	await clearCache({ keepLogQueue: true });
 }
 
 describe("e2e", getConcurrentTestOptions(), () => {

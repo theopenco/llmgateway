@@ -36,7 +36,6 @@ import type { GalleryImage, GalleryItem } from "@/lib/image-gen";
 
 interface ImageGalleryProps {
 	items: GalleryItem[];
-	comparisonMode: boolean;
 	onSuggestionClick?: (prompt: string) => void;
 	onUseAsReference?: (image: GalleryImage) => void;
 	onInsertPrompt?: (prompt: string) => void;
@@ -96,7 +95,7 @@ const GalleryImageTile = memo(
 							className={
 								isSvg
 									? "h-64 w-full object-contain p-6"
-									: "h-full w-full object-cover"
+									: "h-full w-full object-contain"
 							}
 						/>
 					</ImageZoom>
@@ -111,7 +110,7 @@ const GalleryImageTile = memo(
 						SVG
 					</Badge>
 				)}
-				<div className="absolute top-2 right-2 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100">
+				<div className="absolute top-2 right-2">
 					<Button
 						variant="secondary"
 						size="icon"
@@ -276,12 +275,11 @@ function ModelError({ message }: { message: string }) {
 	);
 }
 
-// Per-tile download names: "<prompt>-2.png" in single mode, and
-// "<prompt>-<model>-2.png" when several models are compared.
-function tileStem(item: GalleryItem, modelId: string, index: number) {
+function tileStem(item: GalleryItem, slot: number, index: number) {
+	const { modelId, images } = item.models[slot];
 	const stem = imageFileStem(item.prompt);
-	const suffix = item.models.length > 1 ? `-${modelSlug(modelId)}` : "";
-	const images = item.models.find((m) => m.modelId === modelId)?.images ?? [];
+	const suffix =
+		item.models.length > 1 ? `-${slot + 1}-${modelSlug(modelId)}` : "";
 	return images.length > 1 || suffix ? `${stem}${suffix}-${index + 1}` : stem;
 }
 
@@ -296,10 +294,10 @@ function ItemActions({
 }) {
 	const [isZipping, setIsZipping] = useState(false);
 	const firstImage = item.models[0]?.images[0];
-	const entries: ZipEntry[] = item.models.flatMap((model) =>
+	const entries: ZipEntry[] = item.models.flatMap((model, slot) =>
 		model.images.map((image, index) => ({
 			image,
-			stem: tileStem(item, model.modelId, index),
+			stem: tileStem(item, slot, index),
 		})),
 	);
 
@@ -388,7 +386,7 @@ function SingleModeItem({
 						<GalleryImageTile
 							key={idx}
 							image={image}
-							stem={tileStem(item, model.modelId, idx)}
+							stem={tileStem(item, 0, idx)}
 						/>
 					))}
 					{model.isLoading && <Skeleton className="h-64 rounded-lg" />}
@@ -426,8 +424,8 @@ function ComparisonModeItem({
 							: "grid-cols-1 md:grid-cols-2 lg:grid-cols-3"
 				}`}
 			>
-				{item.models.map((model) => (
-					<div key={model.modelId} className="space-y-2">
+				{item.models.map((model, slot) => (
+					<div key={slot} className="space-y-2">
 						<Badge variant="outline" className="text-xs">
 							{model.modelName}
 						</Badge>
@@ -447,7 +445,7 @@ function ComparisonModeItem({
 									<GalleryImageTile
 										key={idx}
 										image={image}
-										stem={tileStem(item, model.modelId, idx)}
+										stem={tileStem(item, slot, idx)}
 										modelName={model.modelName}
 									/>
 								))}
@@ -470,7 +468,6 @@ function ComparisonModeItem({
 
 export function ImageGallery({
 	items,
-	comparisonMode,
 	onSuggestionClick,
 	onUseAsReference,
 	onInsertPrompt,
@@ -483,7 +480,7 @@ export function ImageGallery({
 		<div className="space-y-8">
 			{items.map((item) => (
 				<div key={item.id} id={`gallery-${item.id}`}>
-					{comparisonMode ? (
+					{item.models.length > 1 ? (
 						<ComparisonModeItem
 							item={item}
 							onUseAsReference={onUseAsReference}

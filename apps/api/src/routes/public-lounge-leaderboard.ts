@@ -1,6 +1,7 @@
 import { OpenAPIHono } from "@hono/zod-openapi";
 import { z } from "zod";
 
+import { loungeLeaderboardKey } from "@/lib/lounge-leaderboard-key.js";
 import { cachedPublicResponse } from "@/lib/public-response-cache.js";
 import { createRoute } from "@/utils/create-route.js";
 import { getLoungeLevel } from "@/utils/lounge-points.js";
@@ -24,6 +25,7 @@ export const publicLoungeLeaderboard = new OpenAPIHono<ServerTypes>();
 const loungeLeaderboardEntrySchema = z.object({
 	rank: z.number(),
 	username: z.string(),
+	leaderboardKey: z.string(),
 	name: z.string().nullable(),
 	image: z.string().nullable(),
 	points: z.number(),
@@ -65,7 +67,7 @@ const LEADERBOARD_REFRESH_MS = 5 * 60 * 1000;
 publicLoungeLeaderboard.openapi(getLoungeLeaderboard, async (c) => {
 	const { limit } = c.req.valid("query");
 	const { entries } = await cachedPublicResponse(
-		"lounge-leaderboard:top100",
+		"lounge-leaderboard:top100:v3",
 		{ refreshAfterMs: LEADERBOARD_REFRESH_MS },
 		async () => await loadLoungeLeaderboard(LEADERBOARD_SIZE),
 	);
@@ -114,8 +116,9 @@ async function loadLoungeLeaderboard(take: number) {
 			const { level, title } = getLoungeLevel(points);
 			return {
 				rank: Number(row.rank),
-				username: row.username as string,
-				name: row.name,
+				username: row.username!,
+				leaderboardKey: loungeLeaderboardKey(row.userId, row.username!),
+				name: row.name && !/[<>]|^\s*[=+@]/.test(row.name) ? row.name : null,
 				image: row.profileHidePicture ? null : row.image,
 				points,
 				level,

@@ -146,7 +146,8 @@ function getDctMatrix(): Float32Array {
 	if (!dctMatrix) {
 		const n = DOWNSAMPLE_DIMENSION;
 		dctMatrix = new Float32Array(16 * n);
-		const scale = Math.sqrt(2 / n);
+		// A float in the reference: rounding it changes the matrix in the last bit.
+		const scale = f(Math.sqrt(2 / n));
 		const step = Math.PI / 2 / n;
 		for (let i = 0; i < 16; i++) {
 			const row = i * n;

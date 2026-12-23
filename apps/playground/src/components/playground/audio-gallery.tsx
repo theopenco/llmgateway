@@ -13,35 +13,51 @@ import {
 	audioStudioSuggestions,
 	sampleSuggestions,
 } from "@/lib/hero-suggestions";
+import { formatAudioCost } from "@/lib/studio-rate";
 
 import type { AudioGalleryItem, GeneratedAudio } from "@/lib/audio-gen";
 
 interface AudioGalleryProps {
+	music?: boolean;
 	items: AudioGalleryItem[];
-	comparisonMode: boolean;
 	onSuggestionClick?: (prompt: string) => void;
 }
 
 const GalleryAudio = memo(
-	({ audio, modelName }: { audio: GeneratedAudio; modelName?: string }) => (
-		<div className="flex items-center gap-2 rounded-lg border p-3">
-			<Audio
-				base64={audio.base64}
-				mediaType={audio.mediaType}
-				aria-label={modelName ? `${modelName} audio` : "Generated audio"}
-				className="min-w-0 flex-1"
-			/>
-			<Button
-				variant="secondary"
-				size="icon"
-				className="h-8 w-8 shrink-0"
-				aria-label={
-					modelName ? `Download ${modelName} audio` : "Download audio"
-				}
-				onClick={() => downloadAudio(audio)}
-			>
-				<Download className="h-4 w-4" />
-			</Button>
+	({
+		audio,
+		modelName,
+		cost,
+	}: {
+		audio: GeneratedAudio;
+		modelName?: string;
+		cost?: number;
+	}) => (
+		<div className="space-y-1">
+			<div className="flex items-center gap-2 rounded-lg border p-3">
+				<Audio
+					base64={audio.base64}
+					mediaType={audio.mediaType}
+					aria-label={modelName ? `${modelName} audio` : "Generated audio"}
+					className="min-w-0 flex-1"
+				/>
+				<Button
+					variant="secondary"
+					size="icon"
+					className="h-8 w-8 shrink-0"
+					aria-label={
+						modelName ? `Download ${modelName} audio` : "Download audio"
+					}
+					onClick={() => downloadAudio(audio)}
+				>
+					<Download className="h-4 w-4" />
+				</Button>
+			</div>
+			<p className="text-xs text-muted-foreground tabular-nums">
+				{cost === undefined
+					? "Cost unavailable"
+					: "Clip cost: " + formatAudioCost(cost)}
+			</p>
 		</div>
 	),
 );
@@ -52,15 +68,27 @@ function LoadingSkeleton() {
 
 function EmptyState({
 	onSuggestionClick,
+	music,
 }: {
+	music?: boolean;
 	onSuggestionClick?: (prompt: string) => void;
 }) {
 	const [suggestions, setSuggestions] = useState<readonly string[] | null>(
 		null,
 	);
 	useEffect(
-		() => setSuggestions(sampleSuggestions(audioStudioSuggestions, 6)),
-		[],
+		() =>
+			setSuggestions(
+				music
+					? [
+							"Warm piano and upright bass, slow jazz at 70 BPM",
+							"Bright funk bass, handclaps and a brass chorus",
+							"Soft ambient synth pads, no percussion",
+							"A short acoustic guitar theme for a travel podcast",
+						]
+					: sampleSuggestions(audioStudioSuggestions, 6),
+			),
+		[music],
 	);
 
 	return (
@@ -68,7 +96,9 @@ function EmptyState({
 			<AudioLines className="h-16 w-16 text-muted-foreground/30 mb-6" />
 			<h3 className="text-lg font-medium mb-2">No audio yet</h3>
 			<p className="text-sm text-muted-foreground mb-8 max-w-md">
-				Enter the text you want to hear and click Generate to get started.
+				{music
+					? "Describe a track or start with a music idea."
+					: "Enter the text you want to hear and click Generate to get started."}
 			</p>
 			<AnimatePresence>
 				{suggestions ? (
@@ -134,7 +164,11 @@ function SingleModeItem({ item }: { item: AudioGalleryItem }) {
 				<LoadingSkeleton />
 			) : model.audio ? (
 				<div className="max-w-xl">
-					<GalleryAudio audio={model.audio} modelName={model.modelName} />
+					<GalleryAudio
+						audio={model.audio}
+						modelName={model.modelName}
+						cost={model.cost}
+					/>
 				</div>
 			) : null}
 		</div>
@@ -148,11 +182,12 @@ function ComparisonModeItem({ item }: { item: AudioGalleryItem }) {
 				<p className="text-sm text-muted-foreground truncate flex-1">
 					{item.prompt}
 				</p>
-				{item.voice && (
+				{item.voice && !item.models.some((model) => model.voice) && (
 					<Badge variant="outline" className="text-xs shrink-0">
 						{item.voice}
 					</Badge>
 				)}
+
 				<span className="text-xs text-muted-foreground shrink-0">
 					{new Date(item.timestamp).toLocaleTimeString()}
 				</span>
@@ -170,6 +205,7 @@ function ComparisonModeItem({ item }: { item: AudioGalleryItem }) {
 					<div key={`${model.modelId}-${idx}`} className="space-y-2">
 						<Badge variant="outline" className="text-xs">
 							{model.modelName}
+							{model.voice ? " · " + model.voice : ""}
 						</Badge>
 						{model.error ? (
 							<div className="flex items-center gap-2 p-4 rounded-lg border border-destructive/50 bg-destructive/5">
@@ -179,7 +215,11 @@ function ComparisonModeItem({ item }: { item: AudioGalleryItem }) {
 						) : model.isLoading ? (
 							<LoadingSkeleton />
 						) : model.audio ? (
-							<GalleryAudio audio={model.audio} modelName={model.modelName} />
+							<GalleryAudio
+								audio={model.audio}
+								modelName={model.modelName}
+								cost={model.cost}
+							/>
 						) : null}
 					</div>
 				))}
@@ -190,18 +230,18 @@ function ComparisonModeItem({ item }: { item: AudioGalleryItem }) {
 
 export function AudioGallery({
 	items,
-	comparisonMode,
+	music,
 	onSuggestionClick,
 }: AudioGalleryProps) {
 	if (items.length === 0) {
-		return <EmptyState onSuggestionClick={onSuggestionClick} />;
+		return <EmptyState music={music} onSuggestionClick={onSuggestionClick} />;
 	}
 
 	return (
 		<div className="space-y-8">
 			{items.map((item) => (
 				<div key={item.id} id={`gallery-${item.id}`}>
-					{comparisonMode ? (
+					{item.models.length > 1 ? (
 						<ComparisonModeItem item={item} />
 					) : (
 						<SingleModeItem item={item} />

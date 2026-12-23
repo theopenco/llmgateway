@@ -184,6 +184,7 @@ describe("Lounge connector chat", () => {
 							{
 								type: "finish",
 								finishReason: { unified: "stop", raw: undefined },
+								providerMetadata: { llmgateway: { usage: { cost: 0.02 } } },
 								usage,
 							},
 						],
@@ -202,6 +203,9 @@ describe("Lounge connector chat", () => {
 						{
 							id: "assistant-message",
 							role: "assistant",
+							metadata: {
+								usage: { totalCost: 0.01, inputTokens: 3, outputTokens: 4 },
+							},
 							parts: [
 								{
 									type: "dynamic-tool",
@@ -222,6 +226,14 @@ describe("Lounge connector chat", () => {
 			);
 			const content = await response.text();
 			expect(content).toContain("Done");
+			const finish = content
+				.split("\n")
+				.find((line) => line.includes('"type":"finish"'))!;
+			expect(JSON.parse(finish.slice(6)).messageMetadata.usage).toMatchObject({
+				totalCost: 0.03,
+				inputTokens: 4,
+				outputTokens: 5,
+			});
 			const executions = fixture.api.mock.calls.filter(
 				([path]) => path === "/connectors/{connectorId}/tools/{toolName}",
 			);
@@ -280,6 +292,75 @@ describe("Lounge connector chat", () => {
 		});
 		expect((await POST(request())).status).toBe(409);
 	});
+	it.each([409, 503, "offline"])(
+		"warns and answers a fresh prompt without unavailable tools (%s)",
+		async (failure) => {
+			if (typeof failure === "number") {
+				fixture.api.mockResolvedValue({
+					response: new Response(null, { status: failure }),
+				});
+			} else {
+				fixture.api.mockRejectedValue(new TypeError("Offline"));
+			}
+			fixture.model = new MockLanguageModelV4({
+				doStream: async ({ tools }) => {
+					expect(tools ?? []).toHaveLength(0);
+					return {
+						stream: simulateReadableStream({
+							chunks: [
+								{ type: "text-start", id: "t" },
+								{ type: "text-delta", id: "t", delta: "Plain answer" },
+								{ type: "text-end", id: "t" },
+								{
+									type: "finish",
+									finishReason: { unified: "stop", raw: undefined },
+									usage,
+								},
+							],
+							chunkDelayInMs: null,
+						}),
+					};
+				},
+			});
+			const response = await POST(request({ allow_connector_fallback: true }));
+			expect(response.status).toBe(200);
+			expect(response.headers.get("x-lounge-connectors")).toBe("unavailable");
+			expect(await response.text()).toContain("Plain answer");
+			expect(fixture.api).toHaveBeenCalledTimes(1);
+		},
+	);
+
+	it.each([401, 403, 429])(
+		"does not downgrade authorization or rate-limit failures (%i)",
+		async (status) => {
+			fixture.api.mockResolvedValue({
+				response: new Response(null, { status }),
+			});
+			expect(
+				(await POST(request({ allow_connector_fallback: true }))).status,
+			).toBe(status);
+		},
+	);
+
+	it("does not drop an approval turn when a connector is paused", async () => {
+		fixture.api.mockResolvedValue({
+			response: new Response(null, { status: 409 }),
+		});
+		const response = await POST(
+			request({
+				allow_connector_fallback: true,
+				messages: [
+					{
+						id: "approval",
+						role: "assistant",
+						parts: [{ type: "text", text: "Pending" }],
+					},
+				],
+			}),
+		);
+		expect(response.status).toBe(409);
+	});
+
 	it("rejects a malformed JSON body with 400", async () => {
 		const response = await POST(
 			new Request("http://localhost/api/chat", {

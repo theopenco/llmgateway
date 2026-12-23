@@ -13,6 +13,10 @@ describe("getFinishReasonFromError", () => {
 		expect(getFinishReasonFromError(429)).toBe("upstream_error");
 	});
 
+	it("returns upstream_error for a 409 conflict", () => {
+		expect(getFinishReasonFromError(409, "Conflict")).toBe("upstream_error");
+	});
+
 	it("returns upstream_error for 404 not found", () => {
 		expect(getFinishReasonFromError(404)).toBe("upstream_error");
 	});
@@ -133,6 +137,31 @@ describe("getFinishReasonFromError", () => {
 		expect(getFinishReasonFromError(400, "Insufficient Balance")).toBe(
 			"gateway_error",
 		);
+	});
+
+	it.each([
+		[408, "Reading the request body timed out"],
+		[424, "Failed Dependency"],
+	])("returns upstream_error for %i", (status, text) => {
+		expect(getFinishReasonFromError(status, text)).toBe("upstream_error");
+	});
+
+	it.each([
+		[400, "Invalid request body"],
+		[400, "Your prompt mentions a quota and a timeout"],
+		[413, "Request body too large"],
+		[422, "Unprocessable Entity"],
+	])("keeps client_error for %i %s", (status, text) => {
+		expect(getFinishReasonFromError(status, text)).toBe("client_error");
+	});
+
+	it("returns gateway_error for an Azure deployment without quota on 400", () => {
+		expect(
+			getFinishReasonFromError(
+				400,
+				'{"error":{"message":"Insufficient quota available for instant inference."}}',
+			),
+		).toBe("gateway_error");
 	});
 
 	it("returns gateway_error for Fireworks monthly spending limit", () => {

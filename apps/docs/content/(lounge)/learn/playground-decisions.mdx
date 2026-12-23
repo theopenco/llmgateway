@@ -40,13 +40,15 @@ The option and level counts are the studio's limits; the API itself accepts up t
 
 ## Reading the Results
 
-Each answer card shows the value a program would act on in bold, then a bar per option or level with its probability. Choice and rating answers also show the model's confidence. A question the model declines comes back as **Refused** while the others are still answered.
+Each answer card shows the value a program would act on in bold, then a bar per option or level with its probability. Choice and rating answers also show the model's confidence, which can differ from the probability assigned to the top option. A question the model declines comes back as **Refused** while the others are still answered.
 
 Use **cURL** on a result to copy the run as a `/v1/decisions` request (attached images are replaced by a placeholder data URL), or **JSON** to see the raw answers exactly as the API returns them.
 
 ## Comparison Mode
 
 Enable comparison mode to run the same input and questions on up to three decision models at once and see their probabilities side by side. Images are only offered when every selected model accepts them.
+
+Turning off comparison keeps all the saved answers visible. Reopening the run or reloading the page won’t turn comparison back on. Your next request goes to one model.
 
 ## History
 

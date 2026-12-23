@@ -15,6 +15,7 @@ import { getProviderDefinition } from "@llmgateway/models";
 import { extractBedrockSafeguardResults } from "./anthropic-safeguards.js";
 import { calculatePromptTokensFromMessages } from "./calculate-prompt-tokens.js";
 import { extractImages, isGoogleOutputImagePart } from "./extract-images.js";
+import { extractSvgImages } from "./extract-svg-images.js";
 import {
 	adjustGoogleCandidateTokens,
 	extractBedrockCacheCreationDetails,
@@ -1058,6 +1059,7 @@ export function transformStreamingToOpenai(
 		case "meta":
 		case "meta-contributor":
 		case "aws-mantle":
+		case "quiver":
 		case "perplexity":
 		case "openai": {
 			// Perplexity's Agent API streams the same `response.*` events, so it
@@ -1181,6 +1183,7 @@ export function transformStreamingToOpenai(
 					case "response.output_item.done":
 					case "response.content_part.done":
 					case "response.output_text.done":
+					case "response.refusal.done":
 					case "response.reasoning_summary_text.done":
 					case "response.reasoning_summary_part.done":
 					case "response.reasoning_text.done":
@@ -1243,6 +1246,16 @@ export function transformStreamingToOpenai(
 								}
 							}
 						}
+						const svgImages =
+							usedProvider === "quiver" &&
+							data.type === "response.output_item.done" &&
+							doneItem?.type === "message"
+								? extractSvgImages(
+										doneItem.content
+											?.map((part: { text?: string }) => part?.text ?? "")
+											.join(""),
+									)
+								: [];
 						const encryptedReasoning =
 							data.type === "response.output_item.done" &&
 							doneItem?.type === "reasoning" &&
@@ -1272,6 +1285,15 @@ export function transformStreamingToOpenai(
 										...(encryptedReasoning && {
 											reasoning_details: encryptedReasoning,
 										}),
+										// Arrow streams a commentary message, then the answer as a
+										// fenced SVG block, which must open on its own line.
+										...(usedProvider === "quiver" &&
+											data.type === "response.output_item.done" &&
+											doneItem?.type === "message" &&
+											doneItem.phase === "commentary" && {
+												content: "\n\n",
+											}),
+										...(svgImages.length > 0 && { images: svgImages }),
 										...(data.type === "response.output_item.done" &&
 											doneItem?.type === "message" &&
 											typeof doneItem.phase === "string" && {
@@ -1314,9 +1336,8 @@ export function transformStreamingToOpenai(
 						};
 						break;
 
-					case "response.content_part.added":
-					case "response.output_text.delta":
-					case "response.text.delta":
+					case "response.refusal.delta":
+						// A refusal goes to `delta.refusal`, never `delta.content`.
 						transformedData = {
 							id: data.response?.id ?? `chatcmpl-${Date.now()}`,
 							object: "chat.completion.chunk",
@@ -1328,7 +1349,7 @@ export function transformStreamingToOpenai(
 									index: 0,
 									delta: {
 										role: "assistant",
-										content: data.delta ?? data.part?.text ?? "",
+										refusal: typeof data.delta === "string" ? data.delta : "",
 									},
 									finish_reason: null,
 								},
@@ -1336,6 +1357,42 @@ export function transformStreamingToOpenai(
 							usage: null,
 						};
 						break;
+
+					case "response.content_part.added":
+					case "response.output_text.delta":
+					case "response.text.delta": {
+						const refusalPart =
+							data.type === "response.content_part.added" &&
+							data.part?.type === "refusal";
+						const partRefusal =
+							refusalPart && typeof data.part.refusal === "string"
+								? data.part.refusal
+								: "";
+						transformedData = {
+							id: data.response?.id ?? `chatcmpl-${Date.now()}`,
+							object: "chat.completion.chunk",
+							created:
+								data.response?.created_at ?? Math.floor(Date.now() / 1000),
+							model: usedModel,
+							choices: [
+								{
+									index: 0,
+									delta: refusalPart
+										? {
+												role: "assistant",
+												...(partRefusal && { refusal: partRefusal }),
+											}
+										: {
+												role: "assistant",
+												content: data.delta ?? data.part?.text ?? "",
+											},
+									finish_reason: null,
+								},
+							],
+							usage: null,
+						};
+						break;
+					}
 
 					case "response.function_call_arguments.delta":
 						// Streaming function call arguments from Responses API
@@ -1826,14 +1883,6 @@ export function transformStreamingToOpenai(
 			}
 			break;
 		}
-
-		case "runpod":
-			transformedData = transformOpenaiStreaming(
-				{ ...data, usage: data.usage ?? data.choices?.[0]?.usage },
-				usedModel,
-				supportsReasoning,
-			);
-			break;
 
 		case "mistral":
 		case "novita":

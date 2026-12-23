@@ -16,6 +16,8 @@ export interface AudioGalleryItem {
 		modelId: string;
 		modelName: string;
 		audio: GeneratedAudio | null;
+		cost?: number;
+		voice?: string;
 		error?: string;
 		isLoading: boolean;
 	}[];
@@ -148,7 +150,16 @@ const ELEVENLABS_VOICES = [
 	"Bill",
 ];
 
+// The neutral presets; the web studio lists every voice from the catalogue.
+const VOXTRAL_VOICES = [
+	"en_paul_neutral",
+	"gb_jane_neutral",
+	"gb_oliver_neutral",
+	"fr_marie_neutral",
+];
+
 export interface AudioModelConfig {
+	music?: boolean;
 	voices: string[];
 	defaultVoice: string;
 	availableFormats: AudioFormat[];
@@ -161,6 +172,45 @@ export interface AudioModelConfig {
 export function getModelAudioConfig(model: string): AudioModelConfig {
 	const lower = model.toLowerCase();
 
+	if (lower.includes("orpheus-") || lower.includes("qwen3-tts-")) {
+		const together = lower.includes("qwen3-tts-");
+		const voices = together
+			? [
+					"vivian",
+					"serena",
+					"ryan",
+					"aiden",
+					"dylan",
+					"eric",
+					"ono_anna",
+					"sohee",
+					"uncle_fu",
+				]
+			: lower.includes("arabic-saudi")
+				? ["fahad", "abdullah", "sultan", "lulwa", "noura", "aisha"]
+				: ["troy", "autumn", "diana", "hannah", "austin", "daniel"];
+		return {
+			voices,
+			defaultVoice: voices[0],
+			availableFormats: together ? ["wav", "mp3"] : ["wav"],
+			defaultFormat: "wav",
+			supportsSpeed: false,
+			availableSpeeds: [],
+			supportsInstructions: false,
+		};
+	}
+	if (lower.includes("chatterbox") || lower.includes("voxtral")) {
+		const voices = lower.includes("chatterbox") ? ["default"] : VOXTRAL_VOICES;
+		return {
+			voices,
+			defaultVoice: voices[0],
+			availableFormats: ["mp3", "wav", "opus", "flac"],
+			defaultFormat: "mp3",
+			supportsSpeed: false,
+			availableSpeeds: [],
+			supportsInstructions: false,
+		};
+	}
 	if (lower.includes("eleven")) {
 		return {
 			voices: ELEVENLABS_VOICES,
@@ -179,8 +229,12 @@ export function getModelAudioConfig(model: string): AudioModelConfig {
 	if (lower.includes("lyria")) {
 		// Music models take the prompt only and return a single native format:
 		// WAV for Lyria 2, MP3 for Lyria 3.
-		const format: AudioFormat = lower.includes("lyria-002") ? "wav" : "mp3";
+		const format: AudioFormat =
+			lower.includes("lyria-002") || lower.split("/").at(-1) === "lyria-2"
+				? "wav"
+				: "mp3";
 		return {
+			music: true,
 			voices: [],
 			defaultVoice: "",
 			availableFormats: [format],

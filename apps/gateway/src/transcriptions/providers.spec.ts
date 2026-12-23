@@ -6,6 +6,9 @@ import {
 	getGeminiAudioMimeType,
 	getTranscriptionHeaders,
 	normalizeTranscriptionResponse,
+	buildTranscriptionForm,
+	getTranscriptionUpstreamPath,
+	getUnsupportedTranscriptionParam,
 } from "./providers.js";
 
 describe("Gemini transcription provider", () => {
@@ -209,5 +212,67 @@ describe("Qwen-Audio-ASR transcription provider", () => {
 		expect(
 			extractTranscriptionTokenUsage("alibaba", { output: {} }),
 		).toBeNull();
+	});
+});
+
+describe("Mistral Voxtral transcription provider", () => {
+	test("maps url, language and keyterms onto the multipart form", () => {
+		expect(getTranscriptionUpstreamPath("mistral")).toBe(
+			"/v1/audio/transcriptions",
+		);
+		const form = buildTranscriptionForm(
+			"mistral",
+			"voxtral-mini-transcribe-3-1",
+			{
+				language: "fr",
+				diarize: false,
+				fillerWords: false,
+				keyterms: ["LLM Gateway", "Voxtral"],
+				url: "https://example.com/a.mp3",
+			},
+		);
+		expect([...form.entries()]).toEqual([
+			["model", "voxtral-mini-transcribe-3-1"],
+			["language", "fr"],
+			["context_bias", "LLM Gateway"],
+			["context_bias", "Voxtral"],
+			["file_url", "https://example.com/a.mp3"],
+		]);
+	});
+
+	test("rejects filler_words", () => {
+		const options = { diarize: true, fillerWords: true, keyterms: ["x"] };
+		expect(getUnsupportedTranscriptionParam("mistral", options)).toBe(
+			"filler_words",
+		);
+		expect(
+			getUnsupportedTranscriptionParam("mistral", {
+				...options,
+				fillerWords: false,
+			}),
+		).toBeNull();
+	});
+
+	test("normalizes an undiarized response without segments", () => {
+		const raw = {
+			model: "voxtral-mini-transcribe-3-1",
+			text: " Hi there. ",
+			language: null,
+			segments: [],
+			usage: {
+				prompt_audio_seconds: 3,
+				prompt_tokens: 9,
+				completion_tokens: 11,
+				total_tokens: 395,
+			},
+		};
+		expect(normalizeTranscriptionResponse("mistral", raw)).toEqual({
+			text: "Hi there.",
+			language: undefined,
+			duration: 3,
+			words: [],
+		});
+		// Voxtral bills by audio duration, not tokens.
+		expect(extractTranscriptionTokenUsage("mistral", raw)).toBeNull();
 	});
 });

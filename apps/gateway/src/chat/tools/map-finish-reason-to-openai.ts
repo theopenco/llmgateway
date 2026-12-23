@@ -37,6 +37,14 @@ export function mapFinishReasonToOpenai(
 		return "length";
 	}
 
+	// Claude models after 5.5 stop with `schema_enforcement_failed` when
+	// structured output or a strict tool call never matched its schema. The
+	// output is cut short or missing, so report it as incomplete: "stop" would
+	// tell clients the JSON is safe to parse.
+	if (finishReason === "schema_enforcement_failed") {
+		return "length";
+	}
+
 	// Mistral stops with `model_length` and Z.ai (direct or through Novita) with
 	// `sensitive`. The provider parsers already map them, but `chat.ts` keeps the
 	// raw upstream reason for logging and passes it here for the final chunk

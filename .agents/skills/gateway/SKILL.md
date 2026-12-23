@@ -49,9 +49,50 @@ retain ordered degradation for the request and use the existing uptime-aware
 selector. Import counters in low-level helpers from
 `@llmgateway/instrumentation/metrics` to avoid initializing tracing.
 
+`provider_key.traffic_scope` splits managed credentials between customers and the
+gateway's own calls. `listManagedProviderKeys` hides internal-only rows unless
+`traffic` is passed; only `resolveContentFilterCredential` passes it. It tries
+internal-only credentials first, then the shared ones, because an unchecked
+request is worse than sharing. A caller reports the upstream answer with
+`reportContentFilterCredentialResult`, because no customer traffic tracks the
+health of an internal-only credential.
+
 ## Errors
 
 Keep `apps/gateway/src/chat/tools/get-finish-reason-from-error.ts` conservative.
+
+A provider's 409 or 429 should never reach the customer as 409/429; only LLM
+Gateway's own limits answer 429. In chat a provider 409 or 429 is
+`upstream_error` (`getFinishReasonFromError`), so the gateway retries and falls
+back; with nothing left, non-streaming chat answers 500 or 502 "All provider
+attempts failed", and streaming chat sends an SSE `error` event. That is
+intended. A request pinned to a provider we switched off (cap of 0) is our
+failure too: 5xx naming the pin (`pinned-provider-error.ts`), never a 429.
+Exception: a blocked safety identifier is `client_error` whatever the status
+(see below) and is never retried.
+
+The non-chat endpoints (moderations, embeddings, speech, transcriptions, OCR,
+rerank, search, decisions) rotate to the provider's other keys, then pass the
+terminal upstream answer through `providerAccountErrorResponse`
+(`lib/provider-account-errors.ts`). On a platform key anything classed
+`gateway_error` or `upstream_error` answers 5xx with neutral text (4xx becomes
+502); a client error that mentions keys, billing or projects keeps its status
+but loses the text. On a customer's own key an account error is a 502 with the
+provider's text. Real client errors pass through, as does a 403 for a raw voice
+id the customer sent. `Retry-After` on the 502 means throttled: the batch worker
+requeues without counting the attempt, so keep it off other 502s.
+`x-should-retry: false` stops pointless SDK retries. New endpoints call the
+helper the same way. Not yet aligned: chat, which still returns the provider's
+text on platform keys.
+
+`/v1/videos` does the same once key rotation and provider fallback are
+exhausted. `fetchUpstreamJson` throws `UpstreamVideoError` with the upstream
+headers and raw body, also for an error inside an HTTP 200; a provider with its
+own shape for those passes a reader (`readMinimaxVideoError`). The route writes
+the log row itself, because the rejection log skips 5xx answers. Fal and Kling
+preview submissions rotate only on 401, 403 or our own key cap, since any other
+failure may already be charged.
+
 Generic 4xx wording such as "X is not supported for this model" or
 `unsupported_content_type` stays a client error: users sending wrong requests
 produce the same text, and reclassifying it triggers pointless fallback. When a
@@ -118,7 +159,7 @@ the verdict, and `applyLowTrustImageGate` marks the deciding evaluation blocked
 
 Every classifier fails open. OpenAI moderation retries a network error or 5xx
 once, and a 429 twice on another key when one exists, logging retried attempts
-at `warn`. Final failures log at `contentFilterErrorLogLevel`: `warn` for a 4xx
+at `warn`; a rejected internal-only key is swapped once. Final failures log at `contentFilterErrorLogLevel`: `warn` for a 4xx
 other than 401/403, else `error`. Each moderation call rotates over every
 managed OpenAI key (`rotateEveryCall`), whatever its selection strategy; text
 verdicts are cached per chunk in Redis

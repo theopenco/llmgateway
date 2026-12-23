@@ -77,6 +77,22 @@ describe("POST /api/decisions", () => {
 		);
 		expect(badQuestion.status).toBe(400);
 		expect((await badQuestion.json()).error).toMatch(/two named options/);
+		const blankThird = await POST(
+			request({
+				model: "m",
+				input: "hello",
+				questions: [
+					{
+						type: "choice",
+						name: "",
+						instructions: "x",
+						choices: [{ value: "a" }, { value: "b" }, { value: "" }],
+					},
+				],
+			}),
+		);
+		expect(blankThird.status).toBe(400);
+		expect((await blankThird.json()).error).toMatch(/name or remove option 3/i);
 
 		const malformed = await POST(
 			request({ model: "m", input: "hello", questions: [{ type: "choice" }] }),

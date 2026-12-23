@@ -42,33 +42,6 @@ describe("calculateCosts", () => {
 		expect(result.estimatedCost).toBe(false); // Not estimated
 	});
 
-	it.each([
-		{ prompt: 90, completion: 40, reasoning: 24, cached: 0, cost: 0.00087 },
-		{
-			prompt: 22612,
-			completion: 38,
-			reasoning: 22,
-			cached: 22528,
-			cost: 0.0075804,
-		},
-	])("matches Runpod usage with $cached cached tokens", async (usage) => {
-		const result = await calculateCosts(
-			"kimi-k3",
-			"runpod",
-			null,
-			usage.prompt,
-			usage.completion,
-			usage.cached,
-			undefined,
-			usage.reasoning,
-		);
-
-		expect(result.totalCost).toBeCloseTo(usage.cost, 10);
-		expect(result.cachedInputCost).toBeCloseTo(usage.cached * 0.3e-6, 10);
-		expect(result.outputCost).toBeCloseTo(usage.completion * 15e-6, 10);
-		expect(result.estimatedCost).toBe(false);
-	});
-
 	it("should calculate costs with null token counts but provided text", async () => {
 		const result = await calculateCosts(
 			"gpt-4",
@@ -814,6 +787,37 @@ describe("calculateCosts", () => {
 			);
 
 			expect(result.cachedInputCost).toBeCloseTo(cachedInputCost, 10);
+		},
+	);
+
+	it.each([
+		["claude-opus-5-6", "anthropic", null, 4, 20, 0.2],
+		["claude-opus-5-6", "azure-anthropic", null, 4, 20, 0.2],
+		["claude-opus-5-6", "aws-bedrock", "global", 4, 20, 0.2],
+		["claude-opus-5-6", "aws-bedrock", "us", 4.4, 22, 0.22],
+		["claude-opus-5-6", "vertex-anthropic", "global", 4, 20, 0.2],
+		["claude-opus-5-6", "vertex-anthropic", "eu", 4.4, 22, 0.22],
+		["claude-sonnet-5-6", "anthropic", null, 2, 10, 0.1],
+		["claude-sonnet-5-6", "azure-anthropic", null, 2, 10, 0.1],
+		["claude-sonnet-5-6", "aws-bedrock", "global", 2, 10, 0.1],
+		["claude-sonnet-5-6", "aws-bedrock", "us", 2.2, 11, 0.11],
+		["claude-sonnet-5-6", "vertex-anthropic", "global", 2, 10, 0.1],
+		["claude-sonnet-5-6", "vertex-anthropic", "eu", 2.2, 11, 0.11],
+	] as const)(
+		"bills %s on %s:%s at the published rates",
+		async (model, provider, region, input, output, cached) => {
+			const result = await calculateCosts(
+				model,
+				provider,
+				region,
+				2_000_000,
+				1_000_000,
+				1_000_000,
+			);
+
+			expect(result.inputCost).toBeCloseTo(input, 10);
+			expect(result.outputCost).toBeCloseTo(output, 10);
+			expect(result.cachedInputCost).toBeCloseTo(cached, 10);
 		},
 	);
 
@@ -2589,6 +2593,37 @@ describe("calculateCosts", () => {
 		expect(result.outputCost).toBeCloseTo(0.032);
 		expect(result.totalCost).toBeCloseTo(0.032);
 	});
+
+	it.each([
+		["arrow-2.5", 0.11939],
+		["arrow-2.5-telos", 0.179085],
+	] as const)(
+		"bills %s cache writes at their own rate",
+		async (model, total) => {
+			// Live usage: 2512 input (2502 written to cache), 5342 output.
+			const result = await calculateCosts(
+				model,
+				"quiver",
+				null,
+				2512,
+				5342,
+				0,
+				undefined,
+				5295,
+				0,
+				undefined,
+				0,
+				null,
+				null,
+				undefined,
+				null,
+				null,
+				{ cacheWriteTokens: 2502 },
+			);
+
+			expect(result.totalCost).toBeCloseTo(total, 8);
+		},
+	);
 
 	it("bills Muse at its flat per-image price", async () => {
 		const result = await calculateCosts(

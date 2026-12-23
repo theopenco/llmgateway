@@ -1,3 +1,5 @@
+import { isMappingDeactivated } from "@llmgateway/shared/deactivation";
+
 import type { ApiModel } from "@/lib/fetch-models";
 
 const MODEL_PREFERENCE_COOKIE_MAX_AGE = 60 * 60 * 24 * 365;
@@ -75,5 +77,51 @@ export function isRetiredModelPreference(
 				mapping.deactivatedAt !== null &&
 				new Date(mapping.deactivatedAt) <= now,
 		)
+	);
+}
+
+export const DEFAULT_CANVAS_MODEL = "anthropic/claude-sonnet-5-5";
+
+export function activeStudioModels(models: readonly ApiModel[]) {
+	return models.flatMap((model) => {
+		const mappings = model.mappings.filter(
+			(m) => m.status === "active" && !isMappingDeactivated(m),
+		);
+		return mappings.length ? [{ ...model, mappings }] : [];
+	});
+}
+
+export function resolveStudioModels(
+	preferences: readonly (string | null | undefined)[],
+	models: readonly ApiModel[],
+): string[] {
+	const available = new Set<string>();
+	for (const model of activeStudioModels(models)) {
+		available.add(model.id);
+		for (const mapping of model.mappings) {
+			const route = mapping.providerId + "/" + model.id;
+			available.add(route);
+			if (mapping.region) {
+				available.add(route + ":" + mapping.region);
+			}
+		}
+	}
+	for (const saved of preferences) {
+		const selected = saved?.split(",").filter((id) => available.has(id)) ?? [];
+		if (selected.length) {
+			return selected.slice(0, 3);
+		}
+	}
+	const first = available.values().next().value;
+	return first ? [first] : [];
+}
+
+export function resolveCanvasModel(
+	stored: string | null | undefined,
+	models: ApiModel[],
+): string {
+	return (
+		resolveStudioModels([stored, DEFAULT_CANVAS_MODEL], models)[0] ??
+		DEFAULT_CANVAS_MODEL
 	);
 }

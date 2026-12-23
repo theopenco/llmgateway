@@ -17,6 +17,7 @@ import {
 	tearDownSoleMemberOrganizations,
 } from "@/lib/account-deletion.js";
 import { requestEmailChange } from "@/lib/email-change.js";
+import { loungeLeaderboardKey } from "@/lib/lounge-leaderboard-key.js";
 import {
 	deleteResendContact,
 	updateResendContact,
@@ -53,6 +54,7 @@ const publicUserSchema = z.object({
 	adminRole: z.enum(["admin", "support", "viewer"]).nullable(),
 	username: z.string().nullable(),
 	profilePublic: z.boolean(),
+	leaderboardKey: z.string().optional(),
 	profileHidePicture: z.boolean(),
 	bio: z.string().nullable(),
 	githubUsername: z.string().nullable(),
@@ -132,6 +134,14 @@ function toPublicUser(
 		adminRole,
 		username: userRecord.username,
 		profilePublic: userRecord.profilePublic,
+		...(userRecord.profilePublic && userRecord.username
+			? {
+					leaderboardKey: loungeLeaderboardKey(
+						userRecord.id,
+						userRecord.username,
+					),
+				}
+			: {}),
 		profileHidePicture: userRecord.profileHidePicture,
 		bio: userRecord.bio,
 		githubUsername: userRecord.githubUsername,

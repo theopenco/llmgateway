@@ -87,6 +87,7 @@ interface VideoControlsProps {
 	// Estimated cost of one generation across the models it will run on; null
 	// when a selected model has no eligible mapping or no pricing.
 	estimatedCostUsd: number | null;
+	balanceLabel?: string;
 	isGenerating: boolean;
 	onGenerate: () => void;
 	imageInputRequired?: boolean;
@@ -130,6 +131,7 @@ export function VideoControls({
 	supportedVideoSizes,
 	supportedVideoDurations,
 	estimatedCostUsd,
+	balanceLabel,
 	isGenerating,
 	onGenerate,
 	imageInputRequired,
@@ -854,6 +856,8 @@ export function VideoControls({
 							title={estimateTitle}
 						>
 							≈ {formatEstimate(estimatedCostUsd)}
+							{balanceLabel && ` · ${balanceLabel}`}
+							<small className="block">Final charge on completion</small>
 						</span>
 					)}
 					<Button

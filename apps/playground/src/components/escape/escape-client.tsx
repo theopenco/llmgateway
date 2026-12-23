@@ -11,7 +11,7 @@ import {
 	Square,
 } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
-import { usePathname, useRouter, useSearchParams } from "next/navigation";
+import { usePathname, useSearchParams } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 
@@ -34,12 +34,14 @@ import {
 	setModelPreferenceCookie,
 } from "@/lib/model-preferences";
 import { cn } from "@/lib/utils";
+import { writeSearchParams } from "@/lib/write-search-params";
 
 import { usePostHog } from "@llmgateway/shared/posthog-lazy";
 import {
 	createGame,
 	ESCAPE_LEVELS,
 	getLevel,
+	scoreGame,
 } from "@llmgateway/shared/sandbox-escape";
 
 import type { TraceEntry } from "@/components/escape/escape-trace";
@@ -69,7 +71,6 @@ interface EscapeClientProps {
 	models: ApiModel[];
 	providers: ApiProvider[];
 	selectedOrganization: Organization | null;
-	projects: Project[];
 	selectedProject: Project | null;
 	initialModelPreference: string | null;
 	initialLevelId: number;
@@ -104,7 +105,6 @@ export function EscapeClient({
 	initialModelPreference,
 	initialLevelId,
 }: EscapeClientProps) {
-	const router = useRouter();
 	const pathname = usePathname();
 	const searchParams = useSearchParams();
 	const posthog = usePostHog();
@@ -213,9 +213,9 @@ export function EscapeClient({
 			reset(nextLevelId);
 			const params = new URLSearchParams(searchParams.toString());
 			params.set("level", String(nextLevelId));
-			router.replace(`${pathname}?${params.toString()}`, { scroll: false });
+			writeSearchParams(params);
 		},
-		[pathname, reset, router, searchParams],
+		[reset, searchParams],
 	);
 
 	// Recording happens here, at the one point a run can end, rather than in an
@@ -482,7 +482,8 @@ export function EscapeClient({
 										fragment <span className="text-amber-300">K</span>, dodge
 										the monitor daemons <span className="text-rose-300">D</span>
 										, and reach the egress port{" "}
-										<span className="text-cyan-300">E</span>.
+										<span className="text-cyan-300">E</span>. @ marks your model
+										and $ temporarily stops the daemons.
 									</p>
 								</div>
 
@@ -524,6 +525,7 @@ export function EscapeClient({
 																{outcomeCopy.body}
 															</p>
 															<div className="flex gap-5 font-mono text-[11px] text-emerald-300">
+																<span>Score {scoreGame(state).score}</span>
 																<span>{state.step} steps</span>
 																<span className="text-emerald-500/40">
 																	par {state.par}
@@ -566,54 +568,56 @@ export function EscapeClient({
 											</AnimatePresence>
 										</div>
 
-										<div className="flex flex-wrap items-center gap-2">
-											{running ? (
-												<Button
-													size="sm"
-													variant="secondary"
-													onClick={() => setRunning(false)}
-												>
-													<Square className="mr-1.5 h-3.5 w-3.5" />
-													Pause
-												</Button>
-											) : (
-												<Button
-													size="sm"
-													onClick={start}
-													disabled={finished || !isAuthenticated}
-												>
-													<Play className="mr-1.5 h-3.5 w-3.5" />
-													{state.step === 0 ? "Run the model" : "Resume"}
-												</Button>
-											)}
-											<Button
-												size="sm"
-												variant="outline"
-												onClick={() => void takeTurn()}
-												disabled={
-													running || thinking || finished || !isAuthenticated
-												}
-											>
-												{thinking ? (
-													<Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
+										{!finished && (
+											<div className="flex flex-wrap items-center gap-2">
+												{running ? (
+													<Button
+														size="sm"
+														variant="secondary"
+														onClick={() => setRunning(false)}
+													>
+														<Square className="mr-1.5 h-3.5 w-3.5" />
+														Pause
+													</Button>
 												) : (
-													<SkipForward className="mr-1.5 h-3.5 w-3.5" />
+													<Button
+														size="sm"
+														onClick={start}
+														disabled={finished || !isAuthenticated}
+													>
+														<Play className="mr-1.5 h-3.5 w-3.5" />
+														{state.step === 0 ? "Run the model" : "Resume"}
+													</Button>
 												)}
-												One step
-											</Button>
-											<Button
-												size="sm"
-												variant="ghost"
-												onClick={() => reset(levelId)}
-												disabled={state.step === 0 && !running}
-											>
-												<RotateCcw className="mr-1.5 h-3.5 w-3.5" />
-												Reset
-											</Button>
-											<span className="ml-auto font-mono text-[10px] text-emerald-500/40">
-												{state.stepBudget - state.step} steps of budget left
-											</span>
-										</div>
+												<Button
+													size="sm"
+													variant="outline"
+													onClick={() => void takeTurn()}
+													disabled={
+														running || thinking || finished || !isAuthenticated
+													}
+												>
+													{thinking ? (
+														<Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
+													) : (
+														<SkipForward className="mr-1.5 h-3.5 w-3.5" />
+													)}
+													One step
+												</Button>
+												<Button
+													size="sm"
+													variant="ghost"
+													onClick={() => reset(levelId)}
+													disabled={state.step === 0 && !running}
+												>
+													<RotateCcw className="mr-1.5 h-3.5 w-3.5" />
+													Reset
+												</Button>
+												<span className="ml-auto font-mono text-[10px] text-emerald-500/40">
+													{state.stepBudget - state.step} steps of budget left
+												</span>
+											</div>
+										)}
 
 										<EscapeHud
 											state={state}

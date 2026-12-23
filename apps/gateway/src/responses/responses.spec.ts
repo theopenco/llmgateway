@@ -1,5 +1,7 @@
 import { describe, it, expect, vi } from "vitest";
 
+import { completionsRequestSchema } from "@/chat/schemas/completions.js";
+
 import { responsesRequestSchema } from "./schemas.js";
 import {
 	convertChatResponseToResponses,
@@ -2962,5 +2964,214 @@ describe("Responses usage carries the prompt's cache writes and audio", () => {
 		);
 
 		expect(result.usage!.input_tokens_details).toEqual({ cached_tokens: 0 });
+	});
+});
+
+describe("model refusals in Responses output", () => {
+	it("returns a non-streaming refusal as a refusal content part", () => {
+		const result = convertChatResponseToResponses(
+			{
+				id: "chatcmpl-1",
+				choices: [
+					{
+						index: 0,
+						message: {
+							role: "assistant",
+							content: null,
+							refusal: "I can't help with that.",
+						},
+						finish_reason: "stop",
+					},
+				],
+			},
+			"openai/gpt-4o-mini",
+		);
+
+		expect(result.status).toBe("completed");
+		expect(result.output).toHaveLength(1);
+		const item = result.output[0] as any;
+		expect(item.type).toBe("message");
+		expect(item.content).toEqual([
+			{ type: "refusal", refusal: "I can't help with that." },
+		]);
+	});
+
+	it("streams a refusal delta as refusal events and a refusal output item", () => {
+		const state = createStreamingState("gpt-4o-mini");
+		const events = [
+			...processStreamChunk(
+				{ choices: [{ delta: { refusal: "I can't " } }] },
+				state,
+			),
+			...processStreamChunk(
+				{ choices: [{ delta: { refusal: "help." } }] },
+				state,
+			),
+			...processStreamChunk(
+				{ choices: [{ delta: {}, finish_reason: "stop" }] },
+				state,
+			),
+			...createCompletionEvents(state),
+		];
+
+		const parsed = events.map((e) => JSON.parse(e.data));
+		const deltas = parsed.filter((e) => e.type === "response.refusal.delta");
+		expect(deltas.map((e) => e.delta).join("")).toBe("I can't help.");
+		expect(parsed.some((e) => e.type === "response.output_text.delta")).toBe(
+			false,
+		);
+		const done = parsed.find((e) => e.type === "response.refusal.done");
+		expect(done.refusal).toBe("I can't help.");
+
+		const completed = parsed.find((e) => e.type === "response.completed");
+		expect(completed.response.output).toHaveLength(1);
+		expect(completed.response.output[0].content).toEqual([
+			{ type: "refusal", refusal: "I can't help." },
+		]);
+	});
+
+	it("replays a refusal from an earlier turn as assistant text", () => {
+		const refusal = { type: "refusal", refusal: "I can't help." };
+		const parsed = responsesRequestSchema.parse({
+			model: "gpt-5",
+			input: [
+				{ type: "message", role: "user", content: "hi" },
+				{ type: "message", role: "assistant", content: [refusal] },
+				{
+					type: "function_call",
+					call_id: "call_1",
+					name: "lookup",
+					arguments: "{}",
+				},
+				{ type: "message", role: "assistant", content: [refusal] },
+				{ type: "function_call_output", call_id: "call_1", output: "ok" },
+			],
+		});
+
+		const messages = convertResponsesInputToMessages(parsed.input);
+
+		expect(messages[1].content).toEqual([
+			{ type: "text", text: "I can't help." },
+		]);
+		expect(messages[2].content).toBe("I can't help.");
+		expect(
+			completionsRequestSchema.safeParse({ model: "gpt-5", messages }).success,
+		).toBe(true);
+	});
+
+	it("keeps text and a refusal from the same chunk in separate items", () => {
+		const state = createStreamingState("gpt-4o-mini");
+		const events = [
+			...processStreamChunk(
+				{ choices: [{ delta: { content: "Partial.", refusal: "I can't." } }] },
+				state,
+			),
+			...processStreamChunk(
+				{ choices: [{ delta: {}, finish_reason: "stop" }] },
+				state,
+			),
+			...createCompletionEvents(state),
+		];
+
+		const parsed = events.map((e) => JSON.parse(e.data));
+		expect(
+			parsed
+				.filter((e) => e.type === "response.output_text.delta")
+				.map((e) => e.delta),
+		).toEqual(["Partial."]);
+		expect(
+			parsed
+				.filter((e) => e.type === "response.refusal.delta")
+				.map((e) => e.delta),
+		).toEqual(["I can't."]);
+		const completed = parsed.find((e) => e.type === "response.completed");
+		expect(
+			completed.response.output.map((item: any) => item.content[0].type),
+		).toEqual(["output_text", "refusal"]);
+	});
+
+	it("attaches a mixed chunk's citations to its text item", () => {
+		const state = createStreamingState("gpt-4o-mini");
+		const events = [
+			...processStreamChunk(
+				{
+					choices: [
+						{
+							delta: {
+								content: "Partial.",
+								refusal: "I can't.",
+								annotations: [
+									{
+										type: "url_citation",
+										url_citation: { url: "https://example.com" },
+									},
+								],
+							},
+						},
+					],
+				},
+				state,
+			),
+			...processStreamChunk(
+				{ choices: [{ delta: {}, finish_reason: "stop" }] },
+				state,
+			),
+			...createCompletionEvents(state),
+		];
+
+		const parsed = events.map((e) => JSON.parse(e.data));
+		const textItemId = parsed.find(
+			(e) => e.type === "response.output_text.delta",
+		).item_id;
+		const added = parsed.filter(
+			(e) => e.type === "response.output_text.annotation.added",
+		);
+		expect(added.map((e) => e.item_id)).toEqual([textItemId]);
+		const completed = parsed.find((e) => e.type === "response.completed");
+		expect(completed.response.output[0].content[0].annotations).toHaveLength(1);
+	});
+
+	it("emits no text annotation for a late annotation on a refusal item", () => {
+		const state = createStreamingState("gpt-4o-mini");
+		const events = [
+			...processStreamChunk(
+				{ choices: [{ delta: { refusal: "I can't help." } }] },
+				state,
+			),
+			...processStreamChunk(
+				{
+					choices: [
+						{
+							delta: {
+								annotations: [
+									{
+										type: "url_citation",
+										url_citation: { url: "https://example.com" },
+									},
+								],
+							},
+						},
+					],
+				},
+				state,
+			),
+			...processStreamChunk(
+				{ choices: [{ delta: {}, finish_reason: "stop" }] },
+				state,
+			),
+			...createCompletionEvents(state),
+		];
+
+		const parsed = events.map((e) => JSON.parse(e.data));
+		expect(
+			parsed.some((e) => e.type === "response.output_text.annotation.added"),
+		).toBe(false);
+		const completed = parsed.find((e) => e.type === "response.completed");
+		const message = completed.response.output.find(
+			(item: any) => item.type === "message",
+		);
+		expect(message.content).toEqual([
+			{ type: "refusal", refusal: "I can't help." },
+		]);
 	});
 });

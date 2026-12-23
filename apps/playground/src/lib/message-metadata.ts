@@ -1,16 +1,19 @@
+import { readReplyUsage } from "@llmgateway/shared/lounge-stream";
+
+import type { ReplyUsage } from "@llmgateway/shared/lounge-stream";
+
 export interface PlaygroundMessageMetadata extends Record<string, unknown> {
 	usedModel?: string;
+	firstTextMs?: number;
+	durationMs?: number;
+	stopped?: boolean;
+	connectorsUnavailable?: boolean;
 	requestId?: string;
 	discount?: number;
 	logId?: string;
 	organizationId?: string;
 	projectId?: string;
-	usage?: {
-		inputTokens?: number;
-		cachedInputTokens?: number;
-		outputTokens?: number;
-		totalCost?: number;
-	};
+	usage?: ReplyUsage;
 }
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
@@ -34,31 +37,33 @@ export function parsePlaygroundMessageMetadata(
 		return undefined;
 	}
 
-	const usageValue = value.usage;
-	const usage = isRecord(usageValue)
-		? {
-				inputTokens: readNumber(usageValue.inputTokens),
-				cachedInputTokens: readNumber(usageValue.cachedInputTokens),
-				outputTokens: readNumber(usageValue.outputTokens),
-				totalCost: readNumber(usageValue.totalCost),
-			}
-		: undefined;
+	const usage = readReplyUsage(value.usage);
 
 	const metadata: PlaygroundMessageMetadata = {
 		usedModel: readString(value.usedModel),
+		firstTextMs: readNumber(value.firstTextMs),
+		durationMs: readNumber(value.durationMs),
+		...(value.stopped === true ? { stopped: true } : {}),
+		...(value.connectorsUnavailable === true
+			? { connectorsUnavailable: true }
+			: {}),
 		requestId: readString(value.requestId),
 		discount: readNumber(value.discount),
 		logId: readString(value.logId) ?? readString(value.log_id),
 		organizationId:
 			readString(value.organizationId) ?? readString(value.organization_id),
 		projectId: readString(value.projectId) ?? readString(value.project_id),
-		...(usage &&
-		Object.values(usage).some((usageItem) => usageItem !== undefined)
-			? { usage }
-			: {}),
+		...(usage ? { usage } : {}),
 	};
 
-	if (!metadata.usedModel && !metadata.usage) {
+	if (
+		!metadata.usedModel &&
+		!metadata.usage &&
+		!metadata.stopped &&
+		!metadata.connectorsUnavailable &&
+		metadata.firstTextMs === undefined &&
+		metadata.durationMs === undefined
+	) {
 		return undefined;
 	}
 

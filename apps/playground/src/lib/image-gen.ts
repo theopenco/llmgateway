@@ -1,12 +1,12 @@
 import { describeGatewayError } from "@/lib/gateway-error";
 
-import { getModelImageConfig } from "@llmgateway/shared";
+import { getModelImageConfig } from "@llmgateway/shared/image-generation-config";
 
 export {
 	getModelImageConfig,
 	GPT_IMAGE_SIZES,
 	type AspectRatio,
-} from "@llmgateway/shared";
+} from "@llmgateway/shared/image-generation-config";
 
 export interface GeneratedImage {
 	base64: string;
@@ -58,6 +58,20 @@ export function isSvgMediaType(mediaType: string | undefined): boolean {
 	return mediaType === "image/svg+xml";
 }
 
+// What may precede the root element, as in the gateway's format check.
+const SVG_PROLOG = /^(?:\s+|<\?xml[^>]*\?>|<!--[\s\S]*?-->|<!DOCTYPE[^>]*>)*/i;
+
+/** The AI SDK sniffs raster signatures only and labels an SVG a PNG. */
+export function generatedImageMediaType(image: {
+	base64: string;
+	mediaType?: string;
+}): string {
+	const head = atob(image.base64.slice(0, 2048)).replace(/^\xEF\xBB\xBF/, "");
+	return /^<svg[\s/>]/i.test(head.replace(SVG_PROLOG, ""))
+		? "image/svg+xml"
+		: image.mediaType || "image/png";
+}
+
 export function historyInputImage(
 	apiUrl: string,
 	itemId: string,
@@ -90,6 +104,7 @@ export interface GalleryItem {
 	models: {
 		modelId: string;
 		modelName: string;
+		imageSize?: string;
 		images: GalleryImage[];
 		// Number of images still expected while a generation is in flight.
 		imageCount?: number;

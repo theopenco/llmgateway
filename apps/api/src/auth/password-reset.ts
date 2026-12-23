@@ -99,6 +99,42 @@ async function createVerifiedSession(
 	});
 }
 
+// The credential password hash an endpoint call signed in with (matched when
+// its session was created) or wrote (change, reset), for sign-in protection.
+// Keyed by the call's own result, which its after hooks get as
+// `ctx.context.returned`: that holds for a direct `auth.api` call without a
+// request (PUT /user/password) and keeps nested calls apart.
+// An earlier after hook that replaces the result makes this miss silently.
+const credentialHashes = new WeakMap<object, string>();
+
+/** The password hash the endpoint call that returned this signed in with or set. */
+export function credentialHashOf(returned: unknown): string | undefined {
+	return returned && typeof returned === "object"
+		? credentialHashes.get(returned)
+		: undefined;
+}
+
+function recordCredentialHash(returned: unknown, hash: string | undefined) {
+	if (hash && returned && typeof returned === "object") {
+		credentialHashes.set(returned, hash);
+	}
+}
+
+/** The context's password hasher, handing each hash it makes to `capture`. */
+function capturingHash(
+	password: AuthContext["password"],
+	capture: (hash: string) => void,
+): AuthContext["password"] {
+	return {
+		...password,
+		hash: async (value: string) => {
+			const hash = await password.hash(value);
+			capture(hash);
+			return hash;
+		},
+	};
+}
+
 function forwardHeaders(target: Headers, source: Headers) {
 	for (const [name, value] of source) {
 		if (name !== "set-cookie") {
@@ -128,8 +164,12 @@ export function serializedPasswordReset({
 				async (ctx) => {
 					let newSession:
 						Parameters<AuthContext["setNewSession"]>[0] | undefined;
+					let written: string | undefined;
 					const context = {
 						...ctx.context,
+						password: capturingHash(ctx.context.password, (hash) => {
+							written = hash;
+						}),
 						setNewSession: (
 							session: Parameters<AuthContext["setNewSession"]>[0],
 						) => {
@@ -164,6 +204,7 @@ export function serializedPasswordReset({
 					if (newSession) {
 						ctx.context.setNewSession(newSession);
 					}
+					recordCredentialHash(result.response, written);
 					forwardHeaders(ctx.responseHeaders, result.headers);
 					return result.response;
 				},
@@ -254,6 +295,7 @@ export function serializedPasswordReset({
 						returnHeaders: true,
 						returnStatus: false,
 					});
+					recordCredentialHash(result.response, verifiedPassword);
 					forwardHeaders(ctx.responseHeaders, result.headers);
 					return result.response;
 				},
@@ -268,17 +310,27 @@ export function serializedPasswordReset({
 								where: { identifier: `reset-password:${token}` },
 							})
 						: undefined;
-					return await withUserTransaction(
+					let written: string | undefined;
+					const context = {
+						...ctx.context,
+						password: capturingHash(ctx.context.password, (hash) => {
+							written = hash;
+						}),
+					};
+					const result = await withUserTransaction(
 						verification?.value,
-						ctx.context,
+						context,
 						() =>
 							resetPassword({
 								...ctx,
+								context,
 								asResponse: false,
 								returnHeaders: false,
 								returnStatus: false,
 							}),
 					);
+					recordCredentialHash(result, written);
+					return result;
 				},
 			),
 			requestPasswordReset: createAuthEndpoint(

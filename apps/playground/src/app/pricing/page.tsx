@@ -3,6 +3,7 @@ import { cookies } from "next/headers";
 import { BackToChatLink } from "@/components/back-to-chat-link";
 import { ChatBillingHistory } from "@/components/pricing/chat-billing-history";
 import { ChatPricingPlans } from "@/components/pricing/chat-pricing-plans";
+import { getConfig } from "@/lib/config-server";
 import { getUser } from "@/lib/getUser";
 
 import {
@@ -33,6 +34,7 @@ export const metadata: Metadata = {
 export default async function PricingPage() {
 	// Without a session cookie /user/me is a guaranteed 401, so signed-out
 	// visitors and crawlers skip that round trip before this static page.
+	const { uiUrl, docsUrl } = getConfig();
 	const cookieStore = await cookies();
 	const hasSessionCookie =
 		cookieStore.has("better-auth.session_token") ||
@@ -50,15 +52,14 @@ export default async function PricingPage() {
 					<span aria-hidden className="h-px w-8 bg-lounge-gold/50" />
 				</p>
 				<h1 className="font-display text-4xl font-semibold tracking-tight sm:text-6xl">
-					Three ways to chat.
-					<br />
-					One credit balance.
+					Lounge memberships
 				</h1>
 				<p className="mx-auto mt-5 max-w-2xl text-base text-muted-foreground sm:text-lg">
 					Starter includes everyday chat models and the media studios for $
 					{CHAT_PLAN_PRICES.starter} a month. Plus adds frontier chat models for
 					${CHAT_PLAN_PRICES.plus}. Pro covers the same models as Plus with a
-					larger allowance.
+					larger allowance. You can also use your organization’s pay-as-you-go
+					credits without a membership.
 				</p>
 			</header>
 
@@ -98,6 +99,22 @@ export default async function PricingPage() {
 			</section>
 
 			{user && <ChatBillingHistory />}
+			<section className="mx-auto mt-10 max-w-3xl rounded-xl border p-5 text-sm">
+				<h2 className="text-lg font-semibold">Using Lounge with a team?</h2>
+				<p className="mt-2 text-muted-foreground">
+					Memberships are individual. Pay-as-you-go top-ups don’t expire.
+					Organization credits are shared with API usage. Depending on your
+					organization’s log settings, members with activity log access may see
+					prompts and replies.
+				</p>
+				<div className="mt-3 flex flex-wrap gap-4 underline underline-offset-4">
+					<a href={`${uiUrl}/dashboard`}>Manage your organization</a>
+					<a href={`${uiUrl}/enterprise`}>Enterprise and SSO</a>
+					<a href={`${uiUrl}/legal/privacy`}>Privacy</a>
+					<a href={`${uiUrl}/legal/terms`}>Terms</a>
+					<a href={`${docsUrl}/lounge`}>Help</a>
+				</div>
+			</section>
 		</main>
 	);
 }

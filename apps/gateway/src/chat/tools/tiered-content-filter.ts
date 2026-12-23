@@ -75,14 +75,19 @@ export interface TieredContentFilterPlan {
 	blockGroups: ContentFilterBlockGroup[] | null;
 	/** `sexual/minors` score that matches `csam` at every level. */
 	csamScoreThreshold: number;
+	/**
+	 * `sexual/minors` score at or under which a match on that score alone is
+	 * logged, not blocked. Absent means `csamScoreThreshold`.
+	 */
+	csamBlockScoreThreshold?: number;
 	/** Whether a flag in `preserveFlaggedGroups` keeps an encrypted copy of the payload. */
 	preserveFlaggedPayloads: boolean;
 	preserveFlaggedGroups: ContentFilterBlockGroup[];
-	/** Whether a request with images that fires a minor signal keeps its images. */
+	/** Whether a request with images keeps them when OpenAI scores it a minor signal. */
 	preserveFlaggedImages: boolean;
 	/** Whether preserved payloads record SHA-256 and PDQ hashes of their images. */
 	hashFlaggedPayloadImages?: boolean;
-	/** `sexual/minors` score, on any input, that counts as a minor signal. */
+	/** OpenAI `sexual/minors` score, on any input, that counts as a minor signal. */
 	preserveImagesMinorsThreshold: number;
 	/** When a hit opens a child-safety review case; absent means the defaults. */
 	childSafetyReview?: ChildSafetyReviewSettings;
@@ -99,6 +104,8 @@ export interface TieredContentFilterEvaluation {
 	/** Inputs whose results matched, overall and per matched category. */
 	matchedInputTypes?: ContentFilterInputType[];
 	categoryInputTypes?: Record<string, ContentFilterInputType[]>;
+	/** A violation whose only finding is a `sexual/minors` score under the block bar. */
+	belowCsamBlockBar?: true;
 }
 
 /** A request with many images can fail once per image; the stored row stays small. */
@@ -242,6 +249,10 @@ export async function resolveTieredContentFilterPlan(
 		exemptReason = "org_log_only";
 	}
 
+	// Optional: settings cached by the previous release lack this field.
+	const csamScoreThreshold =
+		settings.csamScoreThreshold ??
+		DEFAULT_CONTENT_FILTER_SETTINGS.csamScoreThreshold;
 	return {
 		provider: providerId,
 		tier,
@@ -266,9 +277,9 @@ export async function resolveTieredContentFilterPlan(
 		moderateImages: settings.moderateImages || lowTrustImageGate !== null,
 		// Optional: settings cached by the previous release lack these fields.
 		blockGroups: settings.blockGroups ?? null,
-		csamScoreThreshold:
-			settings.csamScoreThreshold ??
-			DEFAULT_CONTENT_FILTER_SETTINGS.csamScoreThreshold,
+		csamScoreThreshold,
+		csamBlockScoreThreshold:
+			settings.csamBlockScoreThreshold ?? csamScoreThreshold,
 		// Optional: settings cached by the previous release lack these fields.
 		preserveFlaggedPayloads:
 			(settings.preserveFlaggedPayloads ??
@@ -298,12 +309,15 @@ export async function resolveTieredContentFilterPlan(
  * Apply the tier's thresholds to the raw moderation results. Strict honours
  * OpenAI's own `flagged` bit as well as the score threshold; lenient only
  * looks at scores. `sexual/minors` also matches above `csamScoreThreshold` at
- * either level. No results (moderation failed) never counts as a violation.
+ * either level; a violation found only that way, at or under
+ * `csamBlockScoreThreshold`, is marked `belowCsamBlockBar` and never blocks.
+ * No results (moderation failed) never counts as a violation.
  */
 export function evaluateTieredContentFilter(
 	results: OpenAIModerationResult[],
 	level: ContentFilterLevel,
 	csamScoreThreshold: number = DEFAULT_CONTENT_FILTER_SETTINGS.csamScoreThreshold,
+	csamBlockScoreThreshold: number = csamScoreThreshold,
 ): TieredContentFilterEvaluation {
 	const thresholds = getContentFilterScoreThresholds();
 	const threshold = level === "strict" ? thresholds.strict : thresholds.lenient;
@@ -314,6 +328,7 @@ export function evaluateTieredContentFilter(
 	const categoryInputTypes: Record<string, ContentFilterInputType[]> = {};
 	let flagged = false;
 	let resultViolation = false;
+	let blockingViolation = false;
 
 	const addGroup = (group: ContentFilterBlockGroup | null) => {
 		if (group) {
@@ -348,6 +363,20 @@ export function evaluateTieredContentFilter(
 			continue;
 		}
 		resultViolation = true;
+		const csamScore = result.category_scores?.[CONTENT_FILTER_CSAM_CATEGORY];
+		// Only a `sexual/minors` score past the flag bar but within both the
+		// block bar and the tier threshold, with no flag bit or rule, stays log-only.
+		const belowBlockBar =
+			!strictFlag &&
+			!result.rules?.length &&
+			resultMatched.length === 1 &&
+			resultMatched[0] === CONTENT_FILTER_CSAM_CATEGORY &&
+			typeof csamScore === "number" &&
+			csamScore <= csamBlockScoreThreshold &&
+			csamScore <= threshold;
+		if (!belowBlockBar) {
+			blockingViolation = true;
+		}
 		const flaggedCategories = strictFlag
 			? Object.entries(result.categories ?? {})
 					.filter(([, value]) => value === true)
@@ -382,6 +411,9 @@ export function evaluateTieredContentFilter(
 		categoryScores,
 		...(resultViolation
 			? { matchedInputTypes: [...inputTypes], categoryInputTypes }
+			: {}),
+		...(resultViolation && !blockingViolation
+			? { belowCsamBlockBar: true as const }
 			: {}),
 	};
 }
@@ -449,10 +481,12 @@ export function buildGatewayContentFilterEvaluation(
 	durationMs: number,
 	breakdown: ContentFilterRunBreakdown = {},
 ): GatewayContentFilterEvaluation {
-	// With block groups set, a violation outside them is only logged.
+	// With block groups set, a violation outside them is only logged, and so
+	// is a child-safety score under the block bar.
 	const blocked =
 		plan.enforce &&
 		evaluation.violation &&
+		!evaluation.belowCsamBlockBar &&
 		(plan.blockGroups === null ||
 			evaluation.matchedGroups.some((group) =>
 				plan.blockGroups?.includes(group),
@@ -477,6 +511,9 @@ export function buildGatewayContentFilterEvaluation(
 					matchedInputTypes: evaluation.matchedInputTypes,
 					categoryInputTypes: evaluation.categoryInputTypes ?? {},
 				}
+			: {}),
+		...(evaluation.violation && evaluation.belowCsamBlockBar
+			? { belowCsamBlockBar: true }
 			: {}),
 		moderationFailed,
 		durationMs,

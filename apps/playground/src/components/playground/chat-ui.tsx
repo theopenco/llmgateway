@@ -28,6 +28,8 @@ import {
 	Undo2,
 	XIcon,
 	Zap,
+	Download,
+	Flag,
 } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { useRouter } from "next/navigation";
@@ -73,6 +75,7 @@ import {
 	PromptInputTextarea,
 	PromptInputToolbar,
 	PromptInputTools,
+	usePromptInputAttachments,
 } from "@/components/ai-elements/prompt-input";
 import {
 	Source,
@@ -112,24 +115,31 @@ import {
 import { useOrganization } from "@/hooks/useOrganization";
 import { useSkills, type Skill } from "@/hooks/useSkills";
 import { useAppConfig } from "@/lib/config";
+import { downloadText } from "@/lib/download-text";
 import {
 	getRandomHeroSuggestionGroups,
 	type HeroSuggestionGroup,
 	type HeroSuggestions,
 } from "@/lib/hero-suggestions";
-import { getModelImageConfig, GPT_IMAGE_SIZES } from "@/lib/image-gen";
+import {
+	getModelImageConfig,
+	GPT_IMAGE_SIZES,
+	isSvgMediaType,
+} from "@/lib/image-gen";
 import { parseImagePartToDataUrl } from "@/lib/image-utils";
 import {
 	parsePlaygroundMessageMetadata,
 	type PlaygroundMessageMetadata,
 } from "@/lib/message-metadata";
 import { getFallbackReasoningEffortOptions } from "@/lib/model-utils";
+import { parseStoredImages } from "@/lib/stored-parts";
 import { cn } from "@/lib/utils";
 
 import { LOUNGE_STREAM_INTERRUPTED_MESSAGE } from "@llmgateway/shared/lounge-stream";
 import { formatNumber } from "@llmgateway/shared/number-format";
 
-import type { ReasoningEffortOption } from "@/lib/fetch-models";
+import type { ReasoningEffortOption, ApiModel } from "@/lib/fetch-models";
+import type { RetrySave } from "@/lib/lounge-replies";
 import type { PropsWithChildren } from "react";
 
 const REASONING_EFFORT_LABELS: Record<ReasoningEffortOption, string> = {
@@ -196,6 +206,8 @@ type ToolApprovalHandler = (id: string, approved: boolean) => Promise<void>;
 interface ChatUIProps {
 	onToolApproval?: ToolApprovalHandler;
 	messages: UIMessage[];
+	models?: ApiModel[];
+	savedMessages?: SavedMessage[];
 	supportsImages: boolean;
 	supportsAudio: boolean;
 	supportsDocuments: boolean;
@@ -302,7 +314,7 @@ interface ChatUIProps {
 	ocrPending?: boolean;
 	isLoading?: boolean;
 	turnPending: boolean;
-	retrySave?: (() => void) | null;
+	retrySave?: RetrySave;
 	error?: string | null;
 	interrupted?: boolean;
 	finishReason?: string | null;
@@ -390,6 +402,8 @@ function extractMessageParts(parts: any[]): ExtractedParts {
 
 function getFinishReasonLabel(reason: string): string {
 	switch (reason) {
+		case "stopped":
+			return "Stopped";
 		case "interrupted":
 			return LOUNGE_STREAM_INTERRUPTED_MESSAGE;
 		case "length":
@@ -464,7 +478,9 @@ function getMessageImageClass(
 
 function MessageMetadataPopover({
 	metadata,
+	modelName,
 }: {
+	modelName?: string;
 	metadata: PlaygroundMessageMetadata;
 }) {
 	const { organization, isLoading, isError } = useOrganization();
@@ -484,11 +500,17 @@ function MessageMetadataPopover({
 		["Cached input tokens", formatTokenCount(usage?.cachedInputTokens)],
 		["Output tokens", formatTokenCount(usage?.outputTokens)],
 		["Used model", metadata.usedModel ?? "-"],
+		...(metadata.firstTextMs !== undefined
+			? [["First text", `${formatNumber(metadata.firstTextMs)} ms`]]
+			: []),
+		...(metadata.durationMs !== undefined
+			? [["Generation time", `${formatNumber(metadata.durationMs)} ms`]]
+			: []),
 	] as const;
 	// Which model answered and what it cost, readable without opening the
 	// popover.
 	const summary = [
-		metadata.usedModel?.split("/").pop(),
+		modelName ?? metadata.usedModel?.split("/").pop(),
 		usage?.totalCost === undefined ? undefined : formatCost(usage.totalCost),
 	]
 		.filter(Boolean)
@@ -505,14 +527,14 @@ function MessageMetadataPopover({
 									? `Show response metadata: ${summary}`
 									: "Show response metadata"
 							}
-							className="relative h-9 min-w-9 gap-1.5 p-1.5 text-muted-foreground hover:text-foreground"
+							className="relative min-h-9 h-auto min-w-9 max-w-full gap-1.5 p-1.5 text-muted-foreground hover:text-foreground"
 							size="sm"
 							type="button"
 							variant="ghost"
 						>
 							<Info aria-hidden className="size-3" />
 							{summary ? (
-								<span className="max-w-48 truncate text-xs font-normal">
+								<span className="max-w-72 whitespace-normal text-left text-xs font-normal break-words">
 									{summary}
 								</span>
 							) : null}
@@ -604,9 +626,7 @@ function MessageTool({
 }: PropsWithChildren<{ state: ToolUIPart["state"] }>) {
 	const [open, setOpen] = useState(state === "approval-requested");
 	useEffect(() => {
-		if (state === "approval-requested") {
-			setOpen(true);
-		}
+		setOpen(state === "approval-requested");
 	}, [state]);
 	return (
 		<Tool open={open} onOpenChange={setOpen}>
@@ -619,23 +639,29 @@ function MessageTool({
 const AssistantMessage = memo(
 	({
 		message,
+		modelNames,
+		previous,
 		isLastMessage,
 		status,
 		regenerate,
 		busy,
 		isOcr,
 		finishReason,
+		error,
 		forkChat,
 		isForkingChat,
 		onToolApproval,
 	}: {
 		message: UIMessage;
+		modelNames?: Map<string, string>;
+		previous?: SavedMessage[];
 		isLastMessage: boolean;
 		status: string;
 		regenerate: () => void;
 		busy?: boolean;
 		isOcr?: boolean;
 		finishReason?: string | null;
+		error?: string | null;
 		forkChat?: () => void | Promise<void>;
 		isForkingChat?: boolean;
 		onToolApproval?: ToolApprovalHandler;
@@ -649,7 +675,7 @@ const AssistantMessage = memo(
 			() => parsePlaygroundMessageMetadata(message.metadata),
 			[message.metadata],
 		);
-		const textContent = textParts.join("");
+		const textContent = textParts.join("\n\n");
 
 		return (
 			<div className="message-item">
@@ -720,27 +746,7 @@ const AssistantMessage = memo(
 				) : null}
 
 				{imageParts.length > 0 ? (
-					<div className={getMessageImageGridClass(imageParts.length)}>
-						{imageParts.map((part: any, idx: number) => {
-							const { base64Only, mediaType } = parseImagePartToDataUrl(part);
-							if (!base64Only) {
-								return null;
-							}
-							return (
-								<ImageZoom key={idx}>
-									<Image
-										base64={base64Only}
-										mediaType={mediaType}
-										alt={part.name ?? "Generated image"}
-										className={getMessageImageClass(
-											imageParts.length,
-											"h-[400px] aspect-auto",
-										)}
-									/>
-								</ImageZoom>
-							);
-						})}
-					</div>
+					<ReplyImages imageParts={imageParts} />
 				) : isLastMessage && status === "streaming" ? (
 					<div className="mt-3">
 						<Loader />
@@ -762,22 +768,53 @@ const AssistantMessage = memo(
 					</Sources>
 				) : null}
 
-				{isLastMessage && finishReason && (
+				{metadata?.connectorsUnavailable && (
+					<p className="mt-2 text-xs text-muted-foreground">
+						Answered without connectors. Check Connectors before asking about
+						data from your apps.
+					</p>
+				)}
+				{metadata?.stopped && !finishReason && (
+					<p className="text-xs text-muted-foreground">Stopped</p>
+				)}
+				{isLastMessage && (error || finishReason) && (
 					<div
 						role="alert"
 						className="mt-2 flex items-center gap-2 rounded-md border border-yellow-200 bg-yellow-50 px-3 py-2 text-xs text-yellow-800 dark:border-yellow-800 dark:bg-yellow-950 dark:text-yellow-200"
 					>
 						<AlertTriangle className="size-3.5 shrink-0" />
-						<span>{getFinishReasonLabel(finishReason)}</span>
+						<span>
+							{error || (finishReason && getFinishReasonLabel(finishReason))}
+						</span>
 					</div>
 				)}
 
-				{(metadata || (isLastMessage && status !== "streaming")) && (
-					<Actions className="mt-2">
-						{metadata ? <MessageMetadataPopover metadata={metadata} /> : null}
-						{isLastMessage && status !== "streaming" ? (
+				{previous && (
+					<details className="mt-2 text-sm">
+						<summary className="cursor-pointer text-muted-foreground">
+							Previous replies ({previous.length})
+						</summary>
+						{previous.map((reply) => (
+							<PreviousReply key={reply.id} reply={reply} />
+						))}
+					</details>
+				)}
+				{(metadata ||
+					textContent ||
+					imageParts.length > 0 ||
+					isLastMessage) && (
+					<Actions className="mt-2 flex-wrap">
+						{metadata ? (
+							<MessageMetadataPopover
+								metadata={metadata}
+								modelName={modelNames?.get(
+									metadata.usedModel?.split("/").pop()?.split(":")[0] ?? "",
+								)}
+							/>
+						) : null}
+						{status !== "streaming" ? (
 							<>
-								{!isOcr ? (
+								{!isOcr && isLastMessage ? (
 									<Action
 										disabled={busy}
 										onClick={() => regenerate()}
@@ -803,22 +840,29 @@ const AssistantMessage = memo(
 										)}
 									</Action>
 								) : null}
-								<Action
-									onClick={async () => {
-										try {
-											await navigator.clipboard.writeText(textContent);
-											toast.success("Copied to clipboard");
-										} catch {
-											toast.error("Failed to copy to clipboard");
-										}
-									}}
-									label="Copy"
-									tooltip="Copy to clipboard"
-								>
-									<Copy className="size-3" />
-								</Action>
+								{textContent && (
+									<>
+										<Action
+											onClick={() => void copyText(textContent)}
+											label="Copy answer"
+											tooltip="Copy answer"
+										>
+											<Copy className="size-3" />
+										</Action>
+										<Action
+											label="Download answer"
+											tooltip="Download Markdown"
+											onClick={() =>
+												downloadText(textContent, "answer.md", "text/markdown")
+											}
+										>
+											<Download className="size-3" />
+										</Action>
+									</>
+								)}
 							</>
 						) : null}
+						{status !== "streaming" && <ReportReply messageId={message.id} />}
 					</Actions>
 				)}
 			</div>
@@ -893,12 +937,17 @@ const UserMessage = memo(
 						{isEditing ? (
 							<div className="flex w-full min-w-0 flex-col gap-3">
 								<Textarea
+									aria-label="Edit message"
 									value={editText}
 									disabled={isSaving}
 									onChange={(event) => setEditText(event.currentTarget.value)}
 									className="min-h-24 w-full min-w-0 resize-y bg-background text-foreground"
 									autoFocus
 								/>
+								<p className="text-xs text-muted-foreground">
+									If there are later replies, Lounge saves the previous version
+									as a separate chat before editing.
+								</p>
 								<div className="flex flex-wrap justify-end gap-2">
 									<Button
 										type="button"
@@ -930,7 +979,17 @@ const UserMessage = memo(
 								{textParts.map((t, idx) => (
 									// Keeps pasted code and line breaks as typed.
 									<div key={idx} className="whitespace-pre-wrap break-words">
-										{t}
+										{t.length > 1200 ? (
+											<details>
+												<summary className="cursor-pointer">
+													{t.slice(0, 240)}… Show full message (
+													{formatNumber(t.length)} characters)
+												</summary>
+												{t}
+											</details>
+										) : (
+											t
+										)}
 									</div>
 								))}
 							</>
@@ -1013,16 +1072,9 @@ const UserMessage = memo(
 								</Action>
 							) : null}
 							<Action
-								onClick={async () => {
-									try {
-										await navigator.clipboard.writeText(initialText);
-										toast.success("Copied to clipboard");
-									} catch {
-										toast.error("Failed to copy to clipboard");
-									}
-								}}
-								label="Copy"
-								tooltip="Copy to clipboard"
+								onClick={() => void copyText(initialText)}
+								label="Copy message"
+								tooltip="Copy message"
 							>
 								<Copy className="size-3" />
 							</Action>
@@ -1108,6 +1160,160 @@ function hasMarkdownImage(message: UIMessage) {
 	);
 }
 
+function ChatSubmit({
+	busy,
+	empty,
+	pending,
+}: {
+	busy: boolean;
+	empty: boolean;
+	pending: boolean;
+}) {
+	const { files } = usePromptInputAttachments();
+	return (
+		<PromptInputSubmit
+			status={pending ? "submitted" : "ready"}
+			disabled={busy || (empty && !files.length)}
+		/>
+	);
+}
+async function copyText(text: string) {
+	try {
+		await navigator.clipboard.writeText(text);
+		toast.success("Copied to clipboard");
+	} catch {
+		toast.error(
+			"Clipboard access is unavailable. Select the text to copy it manually.",
+			{
+				action: {
+					label: "Download",
+					onClick: () => downloadText(text, "message.md", "text/markdown"),
+				},
+			},
+		);
+	}
+}
+
+function ReportReply({ messageId }: { messageId: string }) {
+	const [note, setNote] = useState("");
+	const body = ["Lounge reply: " + messageId, note.trim()].join("\n\n");
+	return (
+		<Popover>
+			<PopoverTrigger asChild>
+				<Button
+					type="button"
+					variant="ghost"
+					size="sm"
+					className="size-9 p-1.5 text-muted-foreground"
+					aria-label="Report reply"
+					title="Report reply"
+				>
+					<Flag className="size-3" />
+				</Button>
+			</PopoverTrigger>
+			<PopoverContent
+				aria-label="Report reply"
+				className="w-80 max-w-[calc(100vw-2rem)] space-y-3 text-sm"
+			>
+				<label className="block font-medium">
+					What went wrong?
+					<textarea
+						className="mt-2 block w-full resize-y rounded-md border bg-background p-2 text-sm font-normal"
+						rows={3}
+						maxLength={500}
+						placeholder="Describe the issue without personal details"
+						value={note}
+						onChange={(event) => setNote(event.target.value)}
+					/>
+				</label>
+				<p className="text-xs text-muted-foreground">
+					Only your note and the reply ID go into the draft. Review it in your
+					email app before sending to contact@llmgateway.io.
+				</p>
+				<Button asChild size="sm">
+					<a
+						href={
+							"mailto:contact@llmgateway.io?subject=Lounge%20reply%20feedback&body=" +
+							encodeURIComponent(body)
+						}
+					>
+						Open email draft
+					</a>
+				</Button>
+			</PopoverContent>
+		</Popover>
+	);
+}
+
+interface SavedMessage {
+	id: string;
+	role: string;
+	content: string | null;
+	images?: string | null;
+	reasoning?: string | null;
+	metadata?: unknown;
+}
+function ReplyImages({
+	imageParts,
+}: {
+	imageParts: { name?: string; type: string }[];
+}) {
+	return (
+		<div className={getMessageImageGridClass(imageParts.length)}>
+			{imageParts.map((part, idx) => {
+				const { base64Only, mediaType } = parseImagePartToDataUrl(part);
+				if (!base64Only) {
+					return null;
+				}
+				return (
+					<ImageZoom key={idx}>
+						<Image
+							base64={base64Only}
+							mediaType={mediaType}
+							alt={part.name ?? "Generated image"}
+							className={getMessageImageClass(
+								imageParts.length,
+								// An icon's own size can be as small as 24px.
+								isSvgMediaType(mediaType)
+									? "h-[300px] p-4 object-contain"
+									: "max-h-[400px] object-contain",
+							)}
+						/>
+					</ImageZoom>
+				);
+			})}
+		</div>
+	);
+}
+function PreviousReply({ reply }: { reply: SavedMessage }) {
+	const images = useMemo(() => {
+		try {
+			return reply.images ? parseStoredImages(reply.images) : [];
+		} catch {
+			return [];
+		}
+	}, [reply.images]);
+	const cost = parsePlaygroundMessageMetadata(reply.metadata)?.usage?.totalCost;
+	return (
+		<div className="my-2 space-y-2 rounded-md border p-3 whitespace-pre-wrap break-words">
+			{reply.reasoning && (
+				<details>
+					<summary>Reasoning</summary>
+					{reply.reasoning}
+				</details>
+			)}
+			{reply.content}
+			{images.length > 0 && <ReplyImages imageParts={images} />}
+			{!images.length && !reply.reasoning && !reply.content && (
+				<span>Reply content unavailable</span>
+			)}
+			{cost !== undefined && (
+				<div className="text-xs text-muted-foreground">{formatCost(cost)}</div>
+			)}
+		</div>
+	);
+}
+
 // In document flow, not virtualized: no caller windows this list, and a
 // virtualizer's estimated offsets overlap every row in the server HTML until
 // hydration measures them. A boundary keeps a failed hydration to its message.
@@ -1150,6 +1356,8 @@ export function ReadOnlyChatMessages({ messages }: { messages: UIMessage[] }) {
 export const ChatUI = ({
 	onToolApproval,
 	messages,
+	models,
+	savedMessages,
 	supportsImages,
 	supportsAudio,
 	supportsDocuments,
@@ -1211,6 +1419,7 @@ export const ChatUI = ({
 		usesPixelDimensions,
 		availableSizes,
 		supportsQuality,
+		svgOnly,
 		availableQualities: qualityOptions,
 		supportsModeration,
 		availableModerations: moderationOptions,
@@ -1246,6 +1455,29 @@ export const ChatUI = ({
 		: visibleHeroSuggestionGroups.includes(activeGroup)
 			? activeGroup
 			: "Create";
+	const { docsUrl } = useAppConfig();
+	const priorReplies = useMemo(() => {
+		const previous = new Map<string, SavedMessage[]>();
+		let alternatives: SavedMessage[] = [];
+		const history = savedMessages ?? [];
+		for (let index = 0; index < history.length; index++) {
+			const msg = history[index];
+			if (msg.role !== "assistant") {
+				alternatives = [];
+				continue;
+			}
+			if (history[index + 1]?.role === "assistant") {
+				alternatives.push(msg);
+			} else if (alternatives.length) {
+				previous.set(msg.id, alternatives);
+			}
+		}
+		return previous;
+	}, [savedMessages]);
+	const modelNames = useMemo(
+		() => new Map(models?.map((model) => [model.id, model.name ?? model.id])),
+		[models],
+	);
 	const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 	const inputRef = useRef<HTMLDivElement | null>(null);
 	const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -1310,13 +1542,16 @@ export const ChatUI = ({
 	}, []);
 
 	useEffect(() => {
+		if (!floatingInput) {
+			return;
+		}
 		updateInputHeight();
 		const observer = new ResizeObserver(updateInputHeight);
 		if (inputRef.current) {
 			observer.observe(inputRef.current);
 		}
 		return () => observer.disconnect();
-	}, [updateInputHeight]);
+	}, [floatingInput, updateInputHeight]);
 
 	useEffect(() => {
 		if (!floatingInput) {
@@ -1360,6 +1595,61 @@ export const ChatUI = ({
 		isLoading || turnPending || isActive || ocrPending || !!retrySave;
 	const canEditUserMessages =
 		!isBusy && !isTemporaryChat && !!onEditUserMessage;
+
+	const replyCost = useMemo(() => {
+		if (isActive) {
+			return null;
+		}
+		const replies = new Map<string, PlaygroundMessageMetadata["usage"]>();
+		for (const message of [...(savedMessages ?? []), ...messages]) {
+			if (message.role !== "assistant") {
+				continue;
+			}
+			const usage = parsePlaygroundMessageMetadata(message.metadata)?.usage;
+			const saved = replies.get(message.id);
+			if (!saved) {
+				replies.set(message.id, usage);
+				continue;
+			}
+			if (!usage) {
+				continue;
+			}
+			const steps = Math.max(saved.steps ?? 1, usage.steps ?? 1);
+			const price =
+				usage.totalCost !== undefined &&
+				(saved.totalCost === undefined ||
+					(usage.steps ?? 1) >= (saved.steps ?? 1))
+					? usage
+					: saved;
+			replies.set(message.id, {
+				steps,
+				totalCost: price.totalCost,
+				pricedSteps: price.pricedSteps,
+			});
+		}
+		let total = 0;
+		let priced = 0;
+		let steps = 0;
+		replies.forEach((usage) => {
+			steps += usage?.steps ?? 1;
+			if (usage?.totalCost !== undefined) {
+				priced += usage.pricedSteps ?? 1;
+				total += usage.totalCost;
+			}
+		});
+		if (!priced) {
+			return null;
+		}
+		const label =
+			priced === steps
+				? "Chat total"
+				: "Cost for " + priced + " of " + steps + " requests";
+		return (
+			<span className="mr-2 inline-block font-medium tabular-nums text-foreground">
+				{label}: {formatCost(total)}
+			</span>
+		);
+	}, [isActive, messages, savedMessages]);
 
 	const toastSendError = (e: unknown) => {
 		toast.error(
@@ -1657,6 +1947,9 @@ export const ChatUI = ({
 								}}
 								className="overflow-hidden"
 							>
+								<p className="mb-4 text-center text-sm text-muted-foreground">
+									Chat with one model or compare replies side by side.
+								</p>
 								{visibleHeroSuggestionGroups.length > 1 ? (
 									<div className="mb-6 flex justify-center gap-2">
 										{visibleHeroSuggestionGroups.map((key) => (
@@ -1668,6 +1961,7 @@ export const ChatUI = ({
 														? "default"
 														: "secondary"
 												}
+												aria-pressed={activeSuggestionGroup === key}
 												onClick={() => setActiveGroup(key)}
 												className="rounded-full"
 											>
@@ -1723,6 +2017,8 @@ export const ChatUI = ({
 						<div
 							key={item.key}
 							data-index={item.index}
+							role="article"
+							aria-label={`${m.role === "user" ? "You" : "Assistant"}, message ${item.index + 1}`}
 							ref={virtualizer.measureElement}
 							className="px-4"
 							style={{
@@ -1736,6 +2032,14 @@ export const ChatUI = ({
 							{m.role === "assistant" ? (
 								<AssistantMessage
 									message={m}
+									previous={priorReplies.get(m.id)}
+									error={
+										isLastMessage && status === "error" && !interrupted
+											? error
+											: null
+									}
+									modelNames={modelNames}
+
 									isLastMessage={isLastMessage}
 									status={isLastMessage ? status : "ready"}
 									regenerate={regenerate}
@@ -1842,14 +2146,23 @@ export const ChatUI = ({
 						className="mb-2 flex items-center gap-2 rounded-md border bg-muted px-3 py-2 text-sm"
 					>
 						<AlertTriangle className="size-4 shrink-0" />
-						<span>Reply not saved. Keep this tab open.</span>
-						<button
-							type="button"
-							className="ml-auto shrink-0 font-medium underline"
-							onClick={retrySave}
-						>
-							Retry save
-						</button>
+						{retrySave === "conflict" ? (
+							<span>
+								This chat changed in another tab. Copy this reply, then reload
+								the page.
+							</span>
+						) : (
+							<>
+								<span>Reply not saved. Keep this tab open.</span>
+								<button
+									type="button"
+									className="ml-auto shrink-0 font-medium underline"
+									onClick={retrySave}
+								>
+									Retry save
+								</button>
+							</>
+						)}
 					</div>
 				)}
 				<PromptInput
@@ -1966,6 +2279,14 @@ export const ChatUI = ({
 												return `Add ${parts.join(", ")} or ${last}`;
 											})()}
 										/>
+										<p className="max-w-60 px-2 py-1.5 text-xs text-muted-foreground">
+											{supportsDocuments
+												? "Document support and size limits depend on the provider."
+												: "For documents, choose a model with the Documents / PDF filter."}
+											{!supportsWebSearch && !isOcr
+												? " For web results, use the Web Search filter."
+												: ""}
+										</p>
 									</PromptInputActionMenuContent>
 								</PromptInputActionMenu>
 							)}
@@ -1977,6 +2298,11 @@ export const ChatUI = ({
 							)}
 							{supportsWebSearch && (
 								<PromptInputButton
+									aria-label="Web search"
+									title={
+										webSearchEnabled ? "Turn off web search" : "Search the web"
+									}
+									aria-pressed={webSearchEnabled}
 									variant={webSearchEnabled ? "default" : "ghost"}
 									onClick={() => setWebSearchEnabled(!webSearchEnabled)}
 								>
@@ -2208,23 +2534,42 @@ export const ChatUI = ({
 								</>
 							)}
 							{supportsImageGen && usesPixelDimensions && !isGptImage && (
-								<Select
-									value={alibabaImageSize}
-									onValueChange={setAlibabaImageSize}
-								>
-									<SelectTrigger size="sm" className="min-w-[130px]">
-										<SelectValue placeholder="Image Size" />
-									</SelectTrigger>
-									<SelectContent>
-										{availableSizes.map((size) => (
-											<SelectItem key={size} value={size}>
-												{size}
-											</SelectItem>
-										))}
-									</SelectContent>
-								</Select>
+								<>
+									<Select
+										value={alibabaImageSize}
+										onValueChange={setAlibabaImageSize}
+									>
+										<SelectTrigger size="sm" className="min-w-[130px]">
+											<SelectValue placeholder="Image Size" />
+										</SelectTrigger>
+										<SelectContent>
+											{availableSizes.map((size) => (
+												<SelectItem key={size} value={size}>
+													{size}
+												</SelectItem>
+											))}
+										</SelectContent>
+									</Select>
+									{supportsQuality && (
+										<Select
+											value={imageQuality}
+											onValueChange={setImageQuality}
+										>
+											<SelectTrigger size="sm" className="min-w-[100px]">
+												<SelectValue placeholder="Quality" />
+											</SelectTrigger>
+											<SelectContent>
+												{qualityOptions.map((q) => (
+													<SelectItem key={q} value={q}>
+														{q.charAt(0).toUpperCase() + q.slice(1)}
+													</SelectItem>
+												))}
+											</SelectContent>
+										</Select>
+									)}
+								</>
 							)}
-							{supportsImageGen && (
+							{supportsImageGen && !svgOnly && (
 								<Select
 									value={String(imageCount)}
 									onValueChange={(val) =>
@@ -2253,13 +2598,10 @@ export const ChatUI = ({
 									}}
 								/>
 							) : (
-								<PromptInputSubmit
-									status={
-										!retrySave && (turnPending || ocrPending)
-											? "submitted"
-											: "ready"
-									}
-									disabled={isBusy}
+								<ChatSubmit
+									busy={isBusy}
+									empty={!text.trim()}
+									pending={!retrySave && (turnPending || ocrPending)}
 								/>
 							)}
 						</div>
@@ -2273,6 +2615,12 @@ export const ChatUI = ({
 					onClose={() => setSkillTriggerOpen(false)}
 				/>
 				<AnimatePresence initial={false}>
+					{!isTemporaryChat && messages.length > 0 && (
+						<p className="px-2 pt-1.5 text-center text-xs text-muted-foreground">
+							{replyCost}
+							AI can make mistakes. Check important information.
+						</p>
+					)}
 					{isTemporaryChat ? (
 						<motion.p
 							key="temporary-chat-disclosure"
@@ -2282,17 +2630,17 @@ export const ChatUI = ({
 							transition={{ duration: 0.16, ease: "easeOut" }}
 							className="px-1 pt-2 pb-3 text-center text-xs text-muted-foreground"
 						>
-							Some responses are saved for up to 72 hours before they are
-							deleted, read our{" "}
+							{replyCost}
+							This chat won’t appear in Lounge history. Billing, organization
+							activity logs and safety retention may still apply.{" "}
 							<a
-								href="https://llmgateway.io/legal/terms"
+								href={`${docsUrl}/learn/playground#temporary-chats`}
 								target="_blank"
 								rel="noopener noreferrer"
-								className="underline underline-offset-2 transition-colors hover:text-foreground"
+								className="underline underline-offset-2"
 							>
-								terms of use
-							</a>{" "}
-							for more details
+								What gets saved?
+							</a>
 						</motion.p>
 					) : null}
 				</AnimatePresence>
@@ -2300,6 +2648,24 @@ export const ChatUI = ({
 		</div>
 	);
 
+	const jumpToStart = isAtEnd &&
+		messages.at(-1)?.role === "assistant" &&
+		(virtualizer.scrollOffset ?? 0) > (virtualItems.at(-1)?.start ?? 0) + 48 &&
+		(virtualItems.at(-1)?.size ?? 0) > 500 && (
+			<Button
+				type="button"
+				size="sm"
+				variant="outline"
+				className="absolute top-2 right-4 z-10 rounded-full"
+				onClick={() =>
+					virtualizerRef.current.scrollToIndex(messages.length - 1, {
+						align: "start",
+					})
+				}
+			>
+				Start of reply
+			</Button>
+		);
 	const virtualScrollContextValue = useMemo(
 		() => ({ isAtEnd, scrollToEnd }),
 		[isAtEnd, scrollToEnd],
@@ -2314,6 +2680,7 @@ export const ChatUI = ({
 						className="flex-1 overflow-y-auto"
 						onScroll={handleScroll}
 						role="log"
+						aria-label="Conversation"
 						style={
 							messages.length > 0
 								? { paddingBottom: `${inputHeight + 16}px` }
@@ -2335,6 +2702,7 @@ export const ChatUI = ({
 							{messagesContent}
 						</div>
 					</div>
+					{jumpToStart}
 					<ConversationScrollButton />
 					{inputArea}
 				</div>
@@ -2350,6 +2718,7 @@ export const ChatUI = ({
 					className="flex-1 overflow-y-auto min-h-0"
 					onScroll={handleScroll}
 					role="log"
+					aria-label="Conversation"
 				>
 					<div
 						className={`mx-auto max-w-4xl relative ${
@@ -2366,6 +2735,7 @@ export const ChatUI = ({
 						{messagesContent}
 					</div>
 				</div>
+				{jumpToStart}
 				<ConversationScrollButton />
 				{inputArea}
 			</div>
@@ -2405,6 +2775,7 @@ function SkillPickerButton({
 	onSelectSkill?: (skill: Skill) => void;
 	activeSkills?: Skill[];
 }) {
+	const [open, setOpen] = useState(false);
 	const [createOpen, setCreateOpen] = useState(false);
 	const router = useRouter();
 	const { data } = useSkills();
@@ -2414,7 +2785,7 @@ function SkillPickerButton({
 
 	return (
 		<>
-			<Popover>
+			<Popover open={open} onOpenChange={setOpen}>
 				<PopoverTrigger asChild>
 					<PromptInputButton
 						variant={activeSkills.length > 0 ? "default" : "ghost"}
@@ -2423,7 +2794,11 @@ function SkillPickerButton({
 						<ScrollTextIcon size={16} />
 					</PromptInputButton>
 				</PopoverTrigger>
-				<PopoverContent align="start" className="w-64 p-1">
+				<PopoverContent
+					aria-label="Select a skill"
+					align="start"
+					className="w-64 p-1"
+				>
 					<div className="mb-1 flex items-center justify-between px-2 py-1">
 						<span className="text-xs font-medium text-muted-foreground">
 							Select a skill
@@ -2433,6 +2808,7 @@ function SkillPickerButton({
 								type="button"
 								className="rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"
 								aria-label="View all skills"
+								title="View all skills"
 								onClick={() => router.push("/skills")}
 							>
 								<ExternalLinkIcon className="h-3.5 w-3.5" />
@@ -2441,12 +2817,16 @@ function SkillPickerButton({
 								type="button"
 								className="rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"
 								aria-label="Create skill"
+								title="Create skill"
 								onClick={() => setCreateOpen(true)}
 							>
 								<PlusIcon className="h-3.5 w-3.5" />
 							</button>
 						</div>
 					</div>
+					<p className="px-2 py-1 text-xs text-muted-foreground">
+						Apply saved instructions to this chat.
+					</p>
 					{enabledSkills.length === 0 ? (
 						<p className="px-2 py-3 text-center text-xs text-muted-foreground">
 							No skills yet. Click + to create one.
@@ -2459,7 +2839,11 @@ function SkillPickerButton({
 									key={skill.id}
 									type="button"
 									className="flex w-full items-start gap-2 rounded-md px-2 py-2 text-left text-sm hover:bg-muted"
-									onClick={() => !isActive && onSelectSkill?.(skill)}
+									disabled={isActive}
+									onClick={() => {
+										onSelectSkill?.(skill);
+										setOpen(false);
+									}}
 								>
 									<ScrollTextIcon className="mt-0.5 h-3.5 w-3.5 shrink-0 text-muted-foreground" />
 									<div className="min-w-0 flex-1">

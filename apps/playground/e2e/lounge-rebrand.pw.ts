@@ -26,8 +26,10 @@ test("pricing page sells memberships, not plans", async ({ page }) => {
 	await expect(page.getByText("The Lounge · Membership")).toBeVisible();
 
 	const heading = page.getByRole("heading", { level: 1 });
-	await expect(heading).toContainText("Three ways to chat.");
-	await expect(heading).toContainText("One credit balance.");
+	await expect(heading).toContainText("Lounge memberships");
+	await expect(
+		page.getByRole("heading", { name: "Using Lounge with a team?" }),
+	).toBeVisible();
 	await expect(
 		page.getByText(/Starter includes everyday chat models/),
 	).toBeVisible();

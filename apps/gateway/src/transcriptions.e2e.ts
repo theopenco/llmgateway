@@ -3,11 +3,10 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import "dotenv/config";
-import { beforeAll, beforeEach, describe, expect, test } from "vitest";
+import { beforeAll, describe, expect, test } from "vitest";
 
 import {
 	beforeAllHook,
-	beforeEachHook,
 	generateTestRequestId,
 	getConcurrentTestOptions,
 	getTestOptions,
@@ -25,11 +24,13 @@ const FIXTURE_AUDIO_PATH = path.join(
 	"test-audio.wav",
 );
 
-// FULL_MODE adds Qwen-Audio-ASR's diarization and hotword (keyterm) options.
+// FULL_MODE adds Qwen-Audio-ASR's and Voxtral's diarization and keyterm
+// options.
+const DIARIZE_KEYTERM_PROVIDERS = new Set(["alibaba", "mistral"]);
 const transcriptionCases = transcriptionModels.flatMap((entry) => [
 	{ ...entry, capability: "file", params: [] as [string, string][] },
 	...(process.env.FULL_MODE === "true" &&
-	entry.provider.providerId === "alibaba"
+	DIARIZE_KEYTERM_PROVIDERS.has(entry.provider.providerId)
 		? [
 				{
 					...entry,
@@ -47,7 +48,8 @@ const transcriptionCases = transcriptionModels.flatMap((entry) => [
 
 describe("e2e transcriptions", getConcurrentTestOptions(), () => {
 	beforeAll(beforeAllHook);
-	beforeEach(beforeEachHook);
+	// No per-test Redis flush: transcriptions are not cached, and a flush from a
+	// test starting late deletes the log queue sibling cases are waiting on.
 
 	test("empty", () => {
 		expect(true).toBe(true);
@@ -113,6 +115,18 @@ describe("e2e transcriptions", getConcurrentTestOptions(), () => {
 				if (params.some(([key]) => key === "diarize")) {
 					expect(json.words.length).toBeGreaterThan(0);
 					expect(typeof json.words[0].speaker).toBe("number");
+				}
+			}
+			if (provider.providerId === "mistral") {
+				// Voxtral bills the metered seconds at the hourly audio rate.
+				const log = await waitForLogByRequestId(requestId);
+				expect(Number(log.cost)).toBeCloseTo(
+					(json.duration / 3600) * Number(provider.inputAudioHourPrice),
+					10,
+				);
+				if (params.some(([key]) => key === "diarize")) {
+					expect(json.segments.length).toBeGreaterThan(0);
+					expect(typeof json.segments[0].speaker).toBe("number");
 				}
 			}
 		},

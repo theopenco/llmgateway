@@ -15,13 +15,15 @@ import { Button } from "@/components/ui/button";
 import { SidebarProvider } from "@/components/ui/sidebar";
 import { useChatPlanStatus } from "@/hooks/useChatPlanStatus";
 import { useLiveOrganization } from "@/hooks/useOrganization";
+import { usePendingAudio, withAudioLock } from "@/hooks/usePendingAudio";
+import { useAudioHistory } from "@/hooks/usePlaygroundHistory";
 import {
-	useAudioHistory,
-	useSaveAudioHistory,
-} from "@/hooks/usePlaygroundHistory";
+	useStudioSelection,
+	replaceStudioItem,
+} from "@/hooks/useStudioModelUrl";
 import { useUser } from "@/hooks/useUser";
 import { getModelAudioConfig } from "@/lib/audio-gen";
-import { initialAudioModels } from "@/lib/audio-models";
+import { initialAudioModels, voiceForModel } from "@/lib/audio-models";
 import { playgroundProjectHeaders } from "@/lib/constants";
 import {
 	chatPlanCreditErrorMessage,
@@ -35,13 +37,15 @@ import {
 	setModelPreferenceCookie,
 } from "@/lib/model-preferences";
 import { shouldDisableFallback } from "@/lib/no-fallback";
+import { estimateAudioCost } from "@/lib/studio-rate";
 
 import { isOrganizationAdmin } from "@llmgateway/shared/organization-roles";
 import { usePostHog } from "@llmgateway/shared/posthog-lazy";
 
+import type { AudioBackup } from "@/hooks/usePendingAudio";
 import type { AudioFormat, AudioGalleryItem } from "@/lib/audio-gen";
 import type { ApiModel, ApiProvider } from "@/lib/fetch-models";
-import type { ComboboxModel, Organization, Project } from "@/lib/types";
+import type { Organization, Project } from "@/lib/types";
 
 // Opened on demand only; lazy loading keeps the Stripe top-up dialog and
 // @stripe/react-stripe-js out of the page's initial bundle. It renders
@@ -98,26 +102,40 @@ export default function AudioPageClient({
 		[models],
 	);
 
-	const mapped = useMemo(
+	const availableModels = useMemo(
 		() => mapModels(audioGenModels, providers),
 		[audioGenModels, providers],
 	);
-	const [availableModels] = useState<ComboboxModel[]>(mapped);
 
-	const [selectedModels, setSelectedModels] = useState<string[]>(() =>
-		initialAudioModels(
-			[
-				searchParams.get("model"),
-				getModelPreferenceCookie(AUDIO_MODEL_COOKIE) ?? initialModelPreference,
-			],
-			availableModels,
-		),
-	);
-	const [comparisonMode, setComparisonMode] = useState(
-		() => searchParams.get("compare") === "1",
+	const {
+		selectedModels,
+		comparisonMode,
+		handleModelChange,
+		handleAddModel,
+		handleRemoveModel,
+		handleComparisonModeChange,
+		restoreModels,
+		resetComparison,
+	} = useStudioSelection(
+		() =>
+			initialAudioModels(
+				[
+					searchParams.get("model"),
+					getModelPreferenceCookie(AUDIO_MODEL_COOKIE) ??
+						initialModelPreference,
+				],
+				availableModels,
+			),
+		audioGenModels,
 	);
 	const [prompt, setPrompt] = useState("");
-	const [activeItems, setActiveItems] = useState<AudioGalleryItem[]>([]);
+	const [runs, setActiveItems] = useState<
+		(AudioGalleryItem & { ownerId: string })[]
+	>([]);
+	const activeItems = useMemo(
+		() => runs.filter((item) => item.ownerId === user?.id),
+		[runs, user?.id],
+	);
 	const audioIdFromUrl = searchParams.get("id");
 	const [selectedItemId, setSelectedItemId] = useState<string | null>(
 		audioIdFromUrl,
@@ -125,15 +143,37 @@ export default function AudioPageClient({
 	const [isGenerating, setIsGenerating] = useState(false);
 	const [showTopUp, setShowTopUp] = useState(false);
 
-	// Audio config state
-	const [voice, setVoice] = useState<string>(() => {
-		const primaryModel = selectedModels[0] ?? "";
-		return getModelAudioConfig(primaryModel).defaultVoice;
-	});
-	const [audioFormat, setAudioFormat] = useState<AudioFormat>(() => {
-		const primaryModel = selectedModels[0] ?? "";
-		return getModelAudioConfig(primaryModel).defaultFormat;
-	});
+	const configFor = useCallback(
+		(selection: string) => {
+			const [provider, id] = selection.includes("/")
+				? selection.split("/")
+				: [undefined, selection];
+			const mapping = audioGenModels
+				.find((model) => model.id === id)
+				?.mappings.find((m) => !provider || m.providerId === provider);
+			const config = getModelAudioConfig(selection);
+			const voices = mapping?.supportedVoices;
+			if (!voices?.length) {
+				return config;
+			}
+			return {
+				...config,
+				voices,
+				defaultVoice: voices.includes(config.defaultVoice)
+					? config.defaultVoice
+					: voices[0],
+			};
+		},
+		[audioGenModels],
+	);
+	const primaryConfig = useMemo(
+		() => configFor(selectedModels[0] ?? ""),
+		[selectedModels, configFor],
+	);
+	const [voice, setVoice] = useState(primaryConfig.defaultVoice);
+	const [audioFormat, setAudioFormat] = useState<AudioFormat>(
+		primaryConfig.defaultFormat,
+	);
 	const [speed, setSpeed] = useState<number>(1);
 	const [instructions, setInstructions] = useState("");
 
@@ -146,9 +186,21 @@ export default function AudioPageClient({
 		isAuthenticated,
 		selectedOrganization?.id,
 	);
-	const { mutate: saveAudioHistory } = useSaveAudioHistory();
-	const savedItemIdsRef = useRef<Set<string>>(new Set());
-	const pendingSaveRef = useRef<{ localId: string; dbId: string } | null>(null);
+	const {
+		save: saveAudio,
+		backup,
+		discard,
+		pending,
+	} = usePendingAudio(user?.id, selectedOrganization?.id);
+
+	const focusedClip = useRef<string | null>(null);
+	const lastRestoredId = useRef<string | null>(null);
+	useEffect(
+		() => () => {
+			focusedClip.current = null;
+		},
+		[user?.id],
+	);
 
 	const galleryItems = useMemo<AudioGalleryItem[]>(() => {
 		const historical: AudioGalleryItem[] = (historyData?.items ?? []).map(
@@ -160,7 +212,12 @@ export default function AudioPageClient({
 				models: item.models.map((m) => ({ ...m, isLoading: false })),
 			}),
 		);
-		return [...activeItems, ...historical];
+		return [
+			...activeItems,
+			...historical.filter(
+				(item) => !activeItems.some((active) => active.id === item.id),
+			),
+		];
 	}, [activeItems, historyData]);
 
 	const displayItems = useMemo<AudioGalleryItem[]>(() => {
@@ -174,78 +231,28 @@ export default function AudioPageClient({
 		return [];
 	}, [activeItems, selectedItemId, galleryItems]);
 
-	// Auto-save completed active items to DB then remove from local state
-	useEffect(() => {
-		const done = activeItems.filter(
-			(item) =>
-				item.models.length > 0 &&
-				item.models.every((m) => !m.isLoading) &&
-				!savedItemIdsRef.current.has(item.id),
-		);
-		if (done.length === 0) {
-			return;
-		}
-		for (const item of done) {
-			savedItemIdsRef.current.add(item.id);
-			if (item.models.some((m) => m.audio !== null)) {
-				saveAudioHistory(
-					{
-						body: {
-							prompt: item.prompt,
-							organizationId: item.organizationId,
-							voice: item.voice,
-							models: item.models.map((m) => ({
-								modelId: m.modelId,
-								modelName: m.modelName,
-								audio: m.audio,
-								error: m.error,
-							})),
-						},
-					},
-					{
-						onSuccess: (data) => {
-							const newId = data.item.id;
-							setSelectedItemId(newId);
-							const params = new URLSearchParams(window.location.search);
-							params.set("id", newId);
-							router.replace(`${pathname}?${params.toString()}`, {
-								scroll: false,
-							});
-							pendingSaveRef.current = { localId: item.id, dbId: newId };
-						},
-						onError: () => {
-							savedItemIdsRef.current.delete(item.id);
-						},
-					},
-				);
-			} else {
-				setActiveItems((prev) => prev.filter((i) => i.id !== item.id));
+	const persistClip = useCallback(
+		async (item: AudioGalleryItem, stored: AudioBackup) => {
+			const savedId = await saveAudio(item, stored);
+			if (savedId && focusedClip.current === item.id) {
+				lastRestoredId.current = savedId;
+				setSelectedItemId(savedId);
+				replaceStudioItem(pathname, savedId);
+			} else if (savedId) {
+				toast.success("Audio saved to history");
 			}
-		}
-	}, [activeItems, saveAudioHistory, router, pathname]);
-
-	useEffect(() => {
-		const pending = pendingSaveRef.current;
-		if (!pending) {
-			return;
-		}
-		const found = historyData?.items.some((i) => i.id === pending.dbId);
-		if (found) {
-			setActiveItems((prev) => prev.filter((i) => i.id !== pending.localId));
-			pendingSaveRef.current = null;
-		}
-	}, [historyData]);
+			setActiveItems((current) =>
+				current.filter((clip) => clip.id !== item.id),
+			);
+		},
+		[saveAudio, pathname],
+	);
 
 	const returnUrl = useMemo(() => {
 		const search = searchParams.toString();
 		return search ? `${pathname}?${search}` : pathname;
 	}, [pathname, searchParams]);
 
-	// Ensure playground key
-	const pendingRef = useRef(0);
-	// Incremented for every generation (and on reset) so finally blocks from
-	// requests of an abandoned generation can't decrement the counter of the
-	// one currently running.
 	const generationIdRef = useRef(0);
 	const ensuredProjectRef = useRef<string | null>(null);
 	useEffect(() => {
@@ -277,33 +284,6 @@ export default function AudioPageClient({
 		void ensureKey();
 	}, [isAuthenticated, selectedOrganization, selectedProject]);
 
-	// Keep URL in sync with selected model(s)
-	useEffect(() => {
-		// Read current URL params directly to avoid stale searchParams closure
-		// and to prevent an infinite loop where router.replace produces a new
-		// searchParams reference that re-triggers this effect (each such cycle
-		// causes Next.js to refetch the RSC, re-hitting /orgs forever).
-		const currentParams = new URLSearchParams(window.location.search);
-		if (comparisonMode) {
-			currentParams.set("model", selectedModels.join(","));
-			currentParams.set("compare", "1");
-		} else {
-			const primary = selectedModels[0];
-			if (primary) {
-				currentParams.set("model", primary);
-			} else {
-				currentParams.delete("model");
-			}
-			currentParams.delete("compare");
-		}
-		const qs = currentParams.toString();
-		const nextUrl = `${pathname}${qs ? `?${qs}` : ""}`;
-		const currentUrl = `${window.location.pathname}${window.location.search}`;
-		if (nextUrl !== currentUrl) {
-			router.replace(nextUrl, { scroll: false });
-		}
-	}, [comparisonMode, pathname, router, selectedModels]);
-
 	useEffect(() => {
 		if (selectedModels.length > 0) {
 			setModelPreferenceCookie(AUDIO_MODEL_COOKIE, selectedModels.join(","));
@@ -318,34 +298,41 @@ export default function AudioPageClient({
 		// eslint-disable-next-line react-hooks/exhaustive-deps
 	}, [audioIdFromUrl]);
 
-	const restoredItemsRef = useRef<Set<string>>(new Set());
-
-	// Restore compare mode and selected models when loading a history item on page load.
-	// Uses a ref to run only once per item ID so history re-fetches don't clobber
-	// manual model changes the user makes while viewing a history item.
-	useEffect(() => {
-		if (!selectedItemId || activeItems.length > 0) {
-			return;
-		}
-		if (restoredItemsRef.current.has(selectedItemId)) {
-			return;
-		}
-		const item = galleryItems.find((i) => i.id === selectedItemId);
-		if (!item) {
-			return;
-		}
-		restoredItemsRef.current.add(selectedItemId);
-		const isCompare = item.models.length > 1;
-		setComparisonMode(isCompare);
-		setSelectedModels(item.models.map((m) => m.modelId));
-	}, [selectedItemId, activeItems, galleryItems]);
-
+	const restoreSelection = useCallback(
+		(item: AudioGalleryItem, open = false) => {
+			const music = !!getModelAudioConfig(item.models[0]?.modelId ?? "").music;
+			const matchesKind = (id: string) =>
+				!!getModelAudioConfig(id).music === music;
+			const restored = initialAudioModels(
+				[
+					item.models.map((model) => model.modelId).join(","),
+					selectedModels[0] && matchesKind(selectedModels[0])
+						? selectedModels[0]
+						: undefined,
+					availableModels.find((model) => matchesKind(model.id))?.id,
+				],
+				availableModels,
+			);
+			lastRestoredId.current = item.id;
+			const selection = restoreModels(restored, open ? item.id : undefined);
+			const savedVoice =
+				item.models.find((m) => m.modelId === selection[0])?.voice ??
+				item.voice;
+			if (
+				savedVoice &&
+				selection[0] &&
+				configFor(selection[0]).voices.includes(savedVoice)
+			) {
+				setVoice(savedVoice);
+			}
+		},
+		[availableModels, selectedModels, configFor, restoreModels],
+	);
 	// Reset voice/format/speed when the selected model changes and the current
 	// value isn't valid for the new model. Including the values themselves in
 	// deps would clobber the user's explicit selection on every re-render.
 	useEffect(() => {
-		const primaryModel = selectedModels[0] ?? "";
-		const config = getModelAudioConfig(primaryModel);
+		const config = primaryConfig;
 		if (!config.voices.includes(voice)) {
 			setVoice(config.defaultVoice);
 		}
@@ -359,7 +346,21 @@ export default function AudioPageClient({
 			setInstructions("");
 		}
 		// eslint-disable-next-line react-hooks/exhaustive-deps
-	}, [selectedModels]);
+	}, [primaryConfig]);
+
+	useEffect(() => {
+		if (!selectedItemId) {
+			lastRestoredId.current = null;
+			return;
+		}
+		if (activeItems.length || lastRestoredId.current === selectedItemId) {
+			return;
+		}
+		const item = galleryItems.find((i) => i.id === selectedItemId);
+		if (item) {
+			restoreSelection(item);
+		}
+	}, [selectedItemId, activeItems.length, galleryItems, restoreSelection]);
 
 	const getModelName = useCallback(
 		(modelId: string) => {
@@ -384,6 +385,7 @@ export default function AudioPageClient({
 			const effectivePrompt =
 				typeof overridePrompt === "string" ? overridePrompt : prompt;
 			if (
+				!user?.id ||
 				!effectivePrompt.trim() ||
 				selectedModels.length === 0 ||
 				isGenerating
@@ -391,6 +393,17 @@ export default function AudioPageClient({
 				return;
 			}
 
+			const modelsToGenerate = comparisonMode
+				? selectedModels
+				: selectedModels.slice(0, 1);
+			if (
+				modelsToGenerate.some(
+					(id) => !availableModels.some((model) => model.id === id),
+				)
+			) {
+				toast.error("Select an available audio model before generating.");
+				return;
+			}
 			const currentPrompt = effectivePrompt.trim();
 			setIsGenerating(true);
 			posthog.capture("playground_audio_generated", {
@@ -404,12 +417,11 @@ export default function AudioPageClient({
 			});
 
 			const itemId = crypto.randomUUID();
-			const modelsToGenerate = comparisonMode
-				? selectedModels
-				: selectedModels.slice(0, 1);
+			focusedClip.current = itemId;
 
 			// Create placeholder gallery item
-			const placeholderItem: AudioGalleryItem = {
+			const placeholderItem: AudioGalleryItem & { ownerId: string } = {
+				ownerId: user.id,
 				id: itemId,
 				prompt: currentPrompt,
 				timestamp: Date.now(),
@@ -429,140 +441,137 @@ export default function AudioPageClient({
 
 			// Fire requests independently — each updates gallery as audio arrives.
 			const generationId = ++generationIdRef.current;
-			pendingRef.current = modelsToGenerate.length;
-			let delivered = 0;
+			await withAudioLock(itemId, async () => {
+				const received = placeholderItem.models.slice();
+				let backedUp = Promise.resolve<AudioBackup>("memory");
+				const results = await Promise.all(
+					modelsToGenerate.map(async (modelId, slot) => {
+						const result = {
+							...placeholderItem.models[slot],
+							isLoading: false,
+						};
+						const noFallback = shouldDisableFallback(modelId);
+						// Models from different families support different voices, formats
+						// and speeds; fall back to each model's defaults when the shared
+						// selection isn't valid for it (relevant in comparison mode).
+						const config = configFor(modelId);
+						const modelVoice = voiceForModel(voice, config);
+						const modelFormat = config.availableFormats.includes(audioFormat)
+							? audioFormat
+							: config.defaultFormat;
+						try {
+							const response = await fetch("/api/audio", {
+								method: "POST",
+								headers: {
+									"Content-Type": "application/json",
+									...playgroundProjectHeaders(selectedProject?.id),
+									...(noFallback ? { "x-no-fallback": "true" } : {}),
+								},
+								body: JSON.stringify({
+									model: modelId,
+									input: currentPrompt,
+									voice: modelVoice,
+									response_format: modelFormat,
+									...(config.supportsSpeed &&
+									config.availableSpeeds.includes(speed) &&
+									speed !== 1
+										? { speed }
+										: {}),
+									...(config.supportsInstructions && instructions.trim()
+										? { instructions: instructions.trim() }
+										: {}),
+								}),
+							});
 
-			for (const modelId of modelsToGenerate) {
-				const noFallback = shouldDisableFallback(modelId);
-				// Models from different families support different voices, formats
-				// and speeds; fall back to each model's defaults when the shared
-				// selection isn't valid for it (relevant in comparison mode).
-				const config = getModelAudioConfig(modelId);
-				const modelVoice = config.voices.includes(voice)
-					? voice
-					: config.defaultVoice;
-				const modelFormat = config.availableFormats.includes(audioFormat)
-					? audioFormat
-					: config.defaultFormat;
-				void (async () => {
-					try {
-						const response = await fetch("/api/audio", {
-							method: "POST",
-							headers: {
-								"Content-Type": "application/json",
-								...playgroundProjectHeaders(selectedProject?.id),
-								...(noFallback ? { "x-no-fallback": "true" } : {}),
-							},
-							body: JSON.stringify({
-								model: modelId,
-								input: currentPrompt,
-								voice: modelVoice,
-								response_format: modelFormat,
-								...(config.supportsSpeed &&
-								config.availableSpeeds.includes(speed) &&
-								speed !== 1
-									? { speed }
-									: {}),
-								...(config.supportsInstructions && instructions.trim()
-									? { instructions: instructions.trim() }
-									: {}),
-							}),
-						});
+							if (!response.ok) {
+								const errorData = await response.json().catch(() => null);
+								const rawMessage =
+									errorData?.error ??
+									`HTTP ${response.status}: ${response.statusText}`;
+								throw new Error(
+									isChatPlanContext &&
+										isInsufficientCreditsError(response.status, rawMessage)
+										? chatPlanCreditErrorMessage(chatPlanSubscribed, "audio")
+										: organizationCreditErrorMessage(
+												rawMessage,
+												selectedOrganization?.role,
+												response.status,
+											),
+								);
+							}
 
-						if (!response.ok) {
-							const errorData = await response.json().catch(() => null);
-							const rawMessage =
-								errorData?.error ??
-								`HTTP ${response.status}: ${response.statusText}`;
-							throw new Error(
-								isChatPlanContext &&
-									isInsufficientCreditsError(response.status, rawMessage)
-									? chatPlanCreditErrorMessage(chatPlanSubscribed, "audio")
-									: organizationCreditErrorMessage(
-											rawMessage,
-											selectedOrganization?.role,
-											response.status,
-										),
-							);
-						}
+							const data = await response.json();
+							const generatedAudio = data.audio as
+								{ base64: string; mediaType: string } | undefined;
 
-						const data = await response.json();
-						const generatedAudio = data.audio as
-							{ base64: string; mediaType: string } | undefined;
-
-						if (!generatedAudio?.base64) {
-							throw new Error(
-								"The model did not generate any audio. Try a different model.",
-							);
-						}
-						delivered += 1;
-
-						setActiveItems((prev) =>
-							prev.map((item) => {
-								if (item.id !== itemId) {
-									return item;
-								}
-								return {
-									...item,
-									models: item.models.map((m) => {
-										if (m.modelId !== modelId) {
-											return m;
-										}
-										return {
-											...m,
-											audio: generatedAudio,
-											isLoading: false,
-										};
-									}),
-								};
-							}),
-						);
-					} catch (error) {
-						const errorMessage =
-							error instanceof Error
-								? error.message
-								: "Audio generation failed";
-						toast.error(errorMessage);
-						setActiveItems((prev) =>
-							prev.map((item) => {
-								if (item.id !== itemId) {
-									return item;
-								}
-								return {
-									...item,
-									models: item.models.map((m) => {
-										if (m.modelId !== modelId) {
-											return m;
-										}
-										return {
-											...m,
-											isLoading: false,
-											error: errorMessage,
-										};
-									}),
-								};
-							}),
-						);
-					} finally {
-						if (generationIdRef.current === generationId) {
-							pendingRef.current--;
-							if (pendingRef.current === 0) {
-								setIsGenerating(false);
-								// Nothing came back: the prompt returns for an edit or retry.
-								if (delivered === 0) {
-									setPrompt((current) => current || currentPrompt);
-								}
+							if (!generatedAudio?.base64) {
+								throw new Error(
+									"The model did not generate any audio. Try a different model.",
+								);
+							}
+							result.audio = generatedAudio;
+							result.voice = modelVoice || undefined;
+							result.cost = data.cost;
+						} catch (error) {
+							result.error =
+								error instanceof Error
+									? error.message
+									: "Audio generation failed";
+							if (focusedClip.current === itemId) {
+								toast.error(result.error);
 							}
 						}
+						received[slot] = result;
+						const snapshot = { ...placeholderItem, models: received.slice() };
+						if (received.some((model) => model.audio)) {
+							backedUp = backedUp.then((previous) =>
+								backup(snapshot, previous),
+							);
+							if (
+								(await backedUp) !== "complete" &&
+								(await backedUp) !== "reclaimed" &&
+								snapshot.models.some((model) => model.isLoading)
+							) {
+								toast.warning(
+									"Browser storage is unavailable. Download your audio before reloading.",
+								);
+							}
+						}
+						setActiveItems((current) =>
+							current.map((item) => (item.id === itemId ? snapshot : item)),
+						);
+						return result;
+					}),
+				);
+				const delivered = results.some((m) => m.audio);
+				if (generationIdRef.current === generationId) {
+					setIsGenerating(false);
+					if (!delivered) {
+						setPrompt((current) => current || currentPrompt);
 					}
-				})();
-			}
+				}
+				if (delivered) {
+					await persistClip(
+						{ ...placeholderItem, models: results },
+						await backedUp,
+					);
+				} else {
+					setActiveItems((current) =>
+						current.filter((item) => item.id !== itemId),
+					);
+				}
+			});
 		},
 		[
 			comparisonMode,
+			user?.id,
+			persistClip,
+			backup,
 			prompt,
 			selectedModels,
 			isGenerating,
+			availableModels,
+			configFor,
 			getModelName,
 			voice,
 			audioFormat,
@@ -576,41 +585,6 @@ export default function AudioPageClient({
 		],
 	);
 
-	const handleModelChange = useCallback((index: number, model: string) => {
-		setSelectedModels((prev) => {
-			const updated = [...prev];
-			updated[index] = model;
-			return updated;
-		});
-	}, []);
-
-	const handleAddModel = useCallback(() => {
-		if (selectedModels.length >= 3) {
-			return;
-		}
-		const first = audioGenModels[0];
-		setSelectedModels((prev) => [...prev, first?.id ?? ""]);
-	}, [selectedModels.length, audioGenModels]);
-
-	const handleRemoveModel = useCallback((index: number) => {
-		setSelectedModels((prev) => prev.filter((_, i) => i !== index));
-	}, []);
-
-	const handleComparisonModeChange = useCallback(
-		(enabled: boolean) => {
-			setComparisonMode(enabled);
-			if (enabled && selectedModels.length < 2) {
-				const second = audioGenModels[1] ?? audioGenModels[0];
-				if (second) {
-					setSelectedModels((prev) => [...prev, second.id]);
-				}
-			} else if (!enabled) {
-				setSelectedModels((prev) => prev.slice(0, 1));
-			}
-		},
-		[selectedModels.length, audioGenModels],
-	);
-
 	const handleSuggestionClick = useCallback(
 		(suggestion: string) => {
 			setPrompt(suggestion);
@@ -620,43 +594,31 @@ export default function AudioPageClient({
 	);
 
 	const handleNewChat = useCallback(() => {
+		focusedClip.current = null;
 		setActiveItems([]);
 		setSelectedItemId(null);
 		setPrompt("");
 		setInstructions("");
 		setIsGenerating(false);
-		setComparisonMode(false);
+		resetComparison();
 		generationIdRef.current++;
-		pendingRef.current = 0;
-		const params = new URLSearchParams(window.location.search);
-		params.delete("id");
-		const qs = params.toString();
-		router.replace(qs ? `${pathname}?${qs}` : pathname, { scroll: false });
-	}, [pathname, router]);
+	}, [resetComparison]);
 
 	const handleItemClick = useCallback(
 		(itemId: string) => {
-			if (activeItems.length > 0) {
+			if (
+				activeItems.some((item) => item.models.some((model) => model.isLoading))
+			) {
 				return;
 			}
+			focusedClip.current = null;
 			setSelectedItemId(itemId);
 			const item = galleryItems.find((i) => i.id === itemId);
 			if (item) {
-				restoredItemsRef.current.add(itemId);
-				const isCompare = item.models.length > 1;
-				setComparisonMode(isCompare);
-				setSelectedModels(item.models.map((m) => m.modelId));
+				restoreSelection(item, true);
 			}
-			const params = new URLSearchParams(window.location.search);
-			params.set("id", itemId);
-			if (item && item.models.length > 1) {
-				params.set("compare", "1");
-			} else {
-				params.delete("compare");
-			}
-			router.push(`${pathname}?${params.toString()}`, { scroll: false });
 		},
-		[activeItems, galleryItems, pathname, router],
+		[activeItems, galleryItems, restoreSelection],
 	);
 
 	const chatPlanCreditsRemaining =
@@ -664,21 +626,13 @@ export default function AudioPageClient({
 			? Number(chatPlanStatus.chatPlanCreditsRemaining)
 			: 0;
 	const billingOrganization = useLiveOrganization(selectedOrganization);
-	const isLowCredits = billingOrganization
-		? isChatPlanContext
-			? !!chatPlanStatus &&
-				Number(chatPlanStatus.regularCredits) + chatPlanCreditsRemaining < 1
-			: Number(billingOrganization.credits) < 1
-		: false;
-	// In the Chat plan context an out-of-credits state upsells the plans inline
-	// instead of a top-up banner.
-	const showPlanUpsell = isChatPlanContext && isLowCredits;
-	// With nothing left the plans replace the results, so a run would fail out
-	// of sight and take the prompt with it. A low balance can still pay.
+	const isLowCredits =
+		!!billingOrganization && Number(billingOrganization.credits) < 1;
 	const planExhausted =
 		isChatPlanContext &&
 		!!chatPlanStatus &&
 		Number(chatPlanStatus.regularCredits) + chatPlanCreditsRemaining <= 0;
+	const showPlanUpsell = planExhausted && displayItems.length === 0;
 	const explainPlanRequired = () => {
 		toast.error(chatPlanCreditErrorMessage(chatPlanSubscribed, "audio"));
 	};
@@ -720,7 +674,7 @@ export default function AudioPageClient({
 						onRemoveModel={handleRemoveModel}
 						comparisonMode={comparisonMode}
 						onComparisonModeChange={handleComparisonModeChange}
-						hideCompare={displayItems.length > 0}
+						comparisonDisabled={isGenerating}
 					/>
 					{isLowCredits &&
 						!isChatPlanContext &&
@@ -738,22 +692,89 @@ export default function AudioPageClient({
 								</Button>
 							</div>
 						)}
-					<AudioControls
-						prompt={prompt}
-						setPrompt={setPrompt}
-						selectedModels={selectedModels}
-						voice={voice}
-						setVoice={setVoice}
-						audioFormat={audioFormat}
-						setAudioFormat={setAudioFormat}
-						speed={speed}
-						setSpeed={setSpeed}
-						instructions={instructions}
-						setInstructions={setInstructions}
-						isGenerating={isGenerating}
-						onGenerate={planExhausted ? explainPlanRequired : generateAudio}
-					/>
+					<fieldset
+						disabled={!isAuthenticated}
+						className="min-w-0"
+						aria-label="Audio generation"
+					>
+						<AudioControls
+							config={primaryConfig}
+							balance={
+								selectedOrganization?.kind === "chat"
+									? "Chat plan"
+									: selectedOrganization?.name
+							}
+							rate={estimateAudioCost(
+								audioGenModels,
+								comparisonMode ? selectedModels : selectedModels.slice(0, 1),
+								prompt,
+								speed,
+								instructions,
+							)}
+							prompt={prompt}
+							setPrompt={setPrompt}
+							selectedModels={selectedModels}
+							voice={voice}
+							setVoice={setVoice}
+							audioFormat={audioFormat}
+							setAudioFormat={setAudioFormat}
+							speed={speed}
+							setSpeed={setSpeed}
+							instructions={instructions}
+							setInstructions={setInstructions}
+							isGenerating={isGenerating}
+							onGenerate={planExhausted ? explainPlanRequired : generateAudio}
+						/>
+					</fieldset>
 					<div className="flex-1 overflow-y-auto p-4">
+						{pending.map((entry) => (
+							<section
+								key={entry.item.id}
+								className="mx-auto mb-5 max-w-6xl space-y-3 rounded-lg border p-4"
+								aria-label="Unsaved audio"
+							>
+								<div className="flex flex-wrap items-center gap-2">
+									<div className="min-w-0 flex-1 basis-52">
+										<p role="status" className="text-sm font-medium">
+											Audio not saved to history
+										</p>
+										<p className="text-xs text-muted-foreground">
+											{entry.stored === "reclaimed" ? (
+												"Another tab recovered this recording. Download any clips you want to keep before leaving."
+											) : (
+												<>
+													{entry.stored === "complete"
+														? "A copy is in this browser."
+														: "Download before reloading. The full recording could not be stored in this browser."}{" "}
+													Retrying won’t generate or charge again.
+												</>
+											)}
+										</p>
+									</div>
+									{entry.stored !== "reclaimed" && (
+										<Button
+											size="sm"
+											disabled={entry.saving}
+											onClick={() => void persistClip(entry.item, entry.stored)}
+										>
+											{entry.saving ? "Saving…" : "Retry saving audio"}
+										</Button>
+									)}
+									<Button
+										size="sm"
+										variant="outline"
+										disabled={entry.saving}
+										onClick={() => void discard(entry)}
+									>
+										Discard
+									</Button>
+								</div>
+								<AudioGallery
+									items={[entry.item]}
+									onSuggestionClick={handleSuggestionClick}
+								/>
+							</section>
+						))}
 						{showPlanUpsell ? (
 							<ChatPlanUpsell
 								noun="audio"
@@ -762,11 +783,13 @@ export default function AudioPageClient({
 							/>
 						) : (
 							<div className="max-w-6xl mx-auto">
-								<AudioGallery
-									items={displayItems}
-									comparisonMode={comparisonMode}
-									onSuggestionClick={handleSuggestionClick}
-								/>
+								{(!pending.length || displayItems.length > 0) && (
+									<AudioGallery
+										music={primaryConfig.music}
+										items={displayItems}
+										onSuggestionClick={handleSuggestionClick}
+									/>
+								)}
 							</div>
 						)}
 					</div>

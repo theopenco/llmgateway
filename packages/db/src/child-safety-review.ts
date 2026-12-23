@@ -1,4 +1,16 @@
-import { and, eq, gt, gte, inArray, lt, ne, or, sql } from "drizzle-orm";
+import {
+	and,
+	eq,
+	gt,
+	gte,
+	inArray,
+	isNotNull,
+	lt,
+	ne,
+	notInArray,
+	or,
+	sql,
+} from "drizzle-orm";
 
 import { logger } from "@llmgateway/logger";
 import {
@@ -26,6 +38,103 @@ import type {
 import type { ChildSafetyHitPatternRule } from "@llmgateway/shared/child-safety-review";
 
 const RESOURCE_TYPE = "child_safety_review_case";
+
+/** Hits from a list match: confirmed CSAM first, then unconfirmed. */
+export const HASH_MATCH_TRIGGERS = [
+	"image_csam_match",
+	"video_csam_match",
+	"image_unconfirmed_match",
+	"video_unconfirmed_match",
+] as const;
+
+/**
+ * Hits a reviewer sees in the case but that never count toward the
+ * auto-suspension pattern: matches the screening service did not confirm.
+ */
+export const REVIEW_ONLY_TRIGGERS = [
+	"image_unconfirmed_match",
+	"video_unconfirmed_match",
+	"video_csam_match",
+] as const;
+
+/**
+ * The case row's id, always table-qualified: drizzle renders a bare column
+ * unqualified in a single-table select, where a hit subquery would read it as
+ * the hit's own id.
+ */
+const caseIdRef = sql`${childSafetyReviewCase}.${sql.identifier("id")}`;
+
+/**
+ * Changes only when a hit asks reviewers to be alerted again: a worker
+ * acknowledges its email only while this still equals what it read.
+ */
+export const childSafetyCaseAlertGeneration = sql<number>`(select count(*) from ${childSafetyReviewHit} as h where h.case_id = ${caseIdRef} and h.details @> '{"realert":true}')::int`;
+
+/**
+ * When reviewers were alerted before the pending alert: each hit that asks
+ * for a new alert records the last one. Null before the first alert.
+ */
+const childSafetyCasePreviousAlertAt = sql`(select max((h.details->>'previousAlertAt')::timestamptz) from ${childSafetyReviewHit} as h where h.case_id = ${caseIdRef} and h.details @> '{"realert":true}')`;
+
+/** Whether the case alerted reviewers before its pending alert. */
+export const childSafetyCaseAlertedBefore = sql<boolean>`(${childSafetyCasePreviousAlertAt} is not null)`;
+
+/**
+ * Distinct confirmed list-matched images the case first saw after its
+ * previous alert (all of them before the first alert).
+ */
+export const childSafetyCaseNewConfirmedImages = sql<number>`(select count(*) from (select min(h.created_at) as first_at from ${childSafetyReviewHit} as h cross join lateral jsonb_array_elements_text(case when jsonb_typeof(h.details->'alertKeys') = 'array' then h.details->'alertKeys' else '[]'::jsonb end) as k(key) where h.case_id = ${caseIdRef} and k.key like 'confirmed:%' group by split_part(k.key, ':', 2)) as images where images.first_at > coalesce(${childSafetyCasePreviousAlertAt} at time zone 'UTC', '-infinity'::timestamp))::int`;
+
+/** A confirmed match alerts reviewers again at most this often per case. */
+export const CHILD_SAFETY_REALERT_INTERVAL_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Identity of one list match for alerting: the image's fingerprint, the list
+ * and whether the service confirmed it. Stored on the hit as `alertKeys`.
+ */
+export function childSafetyMatchAlertKey(match: {
+	confirmed: boolean;
+	fingerprint: string;
+	source: string;
+}): string {
+	return `${match.confirmed ? "confirmed" : "unconfirmed"}:${match.fingerprint}:${match.source}`;
+}
+
+/**
+ * Whether a list match on an already open case alerts reviewers again: the
+ * first confirmed match on a list (also after unconfirmed ones), the first
+ * list match on a case opened by another hit, or a confirmed match once the
+ * interval since the last alert has passed. New images on a list already
+ * alerted only count toward the next alert, so a stream of known images
+ * cannot flood reviewers. Unconfirmed matches never re-alert a case that
+ * already holds a list match.
+ */
+export function shouldRealertChildSafetyCase(options: {
+	keys: readonly string[];
+	priorKeys: ReadonlySet<string>;
+	reviewersAlertedAt: Date | null;
+	now: Date;
+}): boolean {
+	const confirmedLists = (keys: Iterable<string>) =>
+		[...keys].flatMap((key) => {
+			const match = /^confirmed:[^:]*:(.*)$/.exec(key);
+			return match ? [match[1]!] : [];
+		});
+	const lists = confirmedLists(options.keys);
+	const priorLists = new Set(confirmedLists(options.priorKeys));
+	if (lists.some((list) => !priorLists.has(list))) {
+		return true;
+	}
+	if (options.priorKeys.size === 0 && options.keys.length > 0) {
+		return true;
+	}
+	return (
+		lists.length > 0 &&
+		options.reviewersAlertedAt !== null &&
+		options.now.getTime() - options.reviewersAlertedAt.getTime() >=
+			CHILD_SAFETY_REALERT_INTERVAL_MS
+	);
+}
 
 // A reviewer's dismissal or restore stands this long: later hits queue,
 // never suspend.
@@ -110,11 +219,20 @@ async function suspendOrganization(
 	return rows.length > 0;
 }
 
-/** Whether another case of the organization holds a suspension. */
-async function isHeldByAnotherCase(
+/** A confirmed case, or an open one with an automatic suspension. */
+const caseHoldsSuspension = or(
+	eq(childSafetyReviewCase.status, "suspended"),
+	and(
+		eq(childSafetyReviewCase.status, "open"),
+		isNotNull(childSafetyReviewCase.suspendedAt),
+	),
+);
+
+/** Whether a case of the organization, one aside, holds a suspension. */
+export async function isHeldByCase(
 	executor: Executor,
 	organizationId: string,
-	caseId: string,
+	exceptCaseId?: string,
 ): Promise<boolean> {
 	const c = childSafetyReviewCase;
 	const rows = await executor
@@ -123,18 +241,14 @@ async function isHeldByAnotherCase(
 		.where(
 			and(
 				eq(c.organizationId, organizationId),
-				ne(c.id, caseId),
-				or(
-					eq(c.status, "suspended"),
-					and(eq(c.status, "open"), sql`${c.suspendedAt} is not null`),
-				),
+				exceptCaseId ? ne(c.id, exceptCaseId) : undefined,
+				caseHoldsSuspension,
 			),
 		)
 		.limit(1);
 	return rows.length > 0;
 }
 
-/** Whether a reviewer cleared the organization (dismiss or restore) lately. */
 /**
  * Lock the organization row: serializes an automatic suspension against a
  * reviewer's decision, so each sees the other's committed result.
@@ -149,6 +263,23 @@ async function lockOrganization(
 		.where(eq(organization.id, organizationId))
 		.for("update");
 }
+
+/**
+ * Whether a review case holds the organization suspended: a confirmed one, or
+ * an open one with an automatic suspension. Decided by the case, because an
+ * admin block or disable overwrites or outlives the organization's own state.
+ * Locks the organization row, so a decision in flight counts: call it in the
+ * transaction that would make the organization active.
+ */
+export async function isHeldByChildSafetyReview(
+	tx: Executor,
+	organizationId: string,
+): Promise<boolean> {
+	await lockOrganization(tx, organizationId);
+	return await isHeldByCase(tx, organizationId);
+}
+
+/** Whether a reviewer cleared the organization (dismiss or restore) lately. */
 async function wasRecentlyCleared(
 	executor: Executor,
 	organizationId: string,
@@ -195,7 +326,8 @@ function startOfHour(date: Date): Date {
 }
 
 /**
- * Requests behind the case's hits, optionally only before `before`. Request
+ * Requests behind the case's hits that count toward auto-suspension (not
+ * `REVIEW_ONLY_TRIGGERS`), optionally only before `before`. Request
  * ids come from the caller, so they only merge records of different detectors
  * (one request reported twice); repeats from one detector stay separate, and
  * a reused id cannot hide repeated hits.
@@ -213,9 +345,11 @@ async function countCaseRequests(
 		})
 		.from(h)
 		.where(
-			before
-				? and(eq(h.caseId, caseId), lt(h.createdAt, before))
-				: eq(h.caseId, caseId),
+			and(
+				eq(h.caseId, caseId),
+				notInArray(h.trigger, [...REVIEW_ONLY_TRIGGERS]),
+				before ? lt(h.createdAt, before) : undefined,
+			),
 		)
 		.groupBy(h.requestId, h.source)
 		.as("per_source");
@@ -306,13 +440,76 @@ export async function openChildSafetyReviewCase(
 	evidence: ChildSafetyReviewEvidence,
 	options: {
 		autoSuspend?: boolean | ChildSafetyHitPatternRule;
+		/**
+		 * The hit is a list match with these alert keys
+		 * (`childSafetyMatchAlertKey`): an open case alerts reviewers again
+		 * when `shouldRealertChildSafetyCase` says so.
+		 */
+		matchAlertKeys?: readonly string[];
 		now?: Date;
 	} = {},
 ): Promise<OpenChildSafetyReviewCaseResult> {
 	const now = options.now ?? new Date();
 	const score = evidence.score ?? null;
+	const alertKeys = options.matchAlertKeys ?? [];
 	const result = await db.transaction(async (tx) => {
 		const c = childSafetyReviewCase;
+		let realert = false;
+		let previousAlertAt: Date | null = null;
+		if (alertKeys.length > 0 || options.autoSuspend) {
+			// Organization before case, as in every case writer. It serializes
+			// competing matches, also before any case exists to lock, and lets
+			// auto-suspension see a dismiss or restore in flight.
+			await lockOrganization(tx, evidence.organizationId);
+		}
+		if (alertKeys.length > 0) {
+			const [open] = await tx
+				.select({ id: c.id, reviewersAlertedAt: c.reviewersAlertedAt })
+				.from(c)
+				.where(
+					and(
+						eq(c.organizationId, evidence.organizationId),
+						eq(c.status, "open"),
+					),
+				)
+				.for("update");
+			if (open) {
+				const h = childSafetyReviewHit;
+				const prior = await tx
+					.selectDistinct({
+						key: sql<string>`jsonb_array_elements_text(${h.details}->'alertKeys')`,
+					})
+					.from(h)
+					.where(
+						and(
+							eq(h.caseId, open.id),
+							sql`jsonb_typeof(${h.details}->'alertKeys') = 'array'`,
+						),
+					);
+				// List matches from before alert keys existed count as unconfirmed.
+				const [legacy] = await tx
+					.select({ id: h.id })
+					.from(h)
+					.where(
+						and(
+							eq(h.caseId, open.id),
+							inArray(h.trigger, [...HASH_MATCH_TRIGGERS]),
+							sql`${h.details}->'alertKeys' is null`,
+						),
+					)
+					.limit(1);
+				realert = shouldRealertChildSafetyCase({
+					keys: alertKeys,
+					priorKeys: new Set([
+						...prior.map((row) => row.key),
+						...(legacy ? ["unconfirmed:legacy:legacy"] : []),
+					]),
+					reviewersAlertedAt: open.reviewersAlertedAt,
+					now,
+				});
+				previousAlertAt = open.reviewersAlertedAt;
+			}
+		}
 		// SET expressions read the row as it was, so the request only replaces
 		// the top one when its score beats the old maximum.
 		const [row] = await tx
@@ -333,6 +530,7 @@ export async function openChildSafetyReviewCase(
 					lastSeenAt: sql`greatest(${c.lastSeenAt}, excluded.last_seen_at)`,
 					maxScore: sql`greatest(${c.maxScore}, excluded.max_score)`,
 					topRequestId: sql`case when ${c.maxScore} is null or excluded.max_score > ${c.maxScore} then excluded.top_request_id else ${c.topRequestId} end`,
+					...(realert ? { reviewersAlertedAt: null } : {}),
 					updatedAt: now,
 				},
 			})
@@ -358,7 +556,17 @@ export async function openChildSafetyReviewCase(
 			provider: evidence.provider ?? null,
 			model: evidence.model ?? null,
 			score,
-			details: evidence.details ?? null,
+			details:
+				alertKeys.length > 0
+					? {
+							...evidence.details,
+							alertKeys: [...new Set(alertKeys)],
+							...(realert ? { realert: true } : {}),
+							...(realert && previousAlertAt
+								? { previousAlertAt: previousAlertAt.toISOString() }
+								: {}),
+						}
+					: (evidence.details ?? null),
 		});
 
 		const metadata: ChildSafetyReviewAuditMetadata = {
@@ -372,10 +580,6 @@ export async function openChildSafetyReviewCase(
 		}
 
 		let suspended = false;
-		if (options.autoSuspend) {
-			// Locked first, so a dismiss or restore in flight is seen.
-			await lockOrganization(tx, evidence.organizationId);
-		}
 		if (
 			options.autoSuspend &&
 			!(await wasRecentlyCleared(tx, evidence.organizationId, now)) &&
@@ -454,6 +658,14 @@ export async function decideChildSafetyReviewCase(
 	const rule = DECISIONS[decision];
 	const result = await db.transaction(async (tx) => {
 		const c = childSafetyReviewCase;
+		// Organization before case, as in every case writer.
+		const [owner] = await tx
+			.select({ organizationId: c.organizationId })
+			.from(c)
+			.where(eq(c.id, caseId));
+		if (owner) {
+			await lockOrganization(tx, owner.organizationId);
+		}
 		const [existing] = await tx
 			.select({
 				organizationId: c.organizationId,
@@ -472,7 +684,6 @@ export async function decideChildSafetyReviewCase(
 				`Case is ${existing.status}, expected ${rule.from}`,
 			);
 		}
-		await lockOrganization(tx, existing.organizationId);
 		// Lift only a suspension this case set, and only when no other case
 		// holds one.
 		let organizationChanged = false;
@@ -484,7 +695,7 @@ export async function decideChildSafetyReviewCase(
 			);
 		} else if (
 			existing.suspendedAt &&
-			!(await isHeldByAnotherCase(tx, existing.organizationId, caseId))
+			!(await isHeldByCase(tx, existing.organizationId, caseId))
 		) {
 			organizationChanged = await restoreOrganization(
 				tx,
@@ -531,10 +742,11 @@ export type ChildSafetyEvasionAttempt =
 	| "accept_owner_or_admin_invite";
 
 /**
- * The organization suspended for child-safety review in which the user is an
- * owner or admin, or null. While one exists the user may not create an
- * organization or become an owner or admin of another; restoring or
- * dismissing the case lifts it.
+ * The organization held suspended by a child-safety review case in which the
+ * user is an owner or admin, or null. While one exists the user may not create
+ * an organization or become an owner or admin of another; restoring or
+ * dismissing the case lifts it. The case decides, so an admin block or disable
+ * of the organization does not lift it.
  */
 export async function findChildSafetyRestriction(
 	userId: string,
@@ -546,12 +758,16 @@ export async function findChildSafetyRestriction(
 			organization,
 			eq(organization.id, userOrganization.organizationId),
 		)
+		.innerJoin(
+			childSafetyReviewCase,
+			eq(childSafetyReviewCase.organizationId, organization.id),
+		)
 		.where(
 			and(
 				eq(userOrganization.userId, userId),
 				inArray(userOrganization.role, ["owner", "admin"]),
-				eq(organization.status, "inactive"),
-				eq(organization.blockReason, CHILD_SAFETY_REVIEW_BLOCK_REASON),
+				ne(organization.status, "active"),
+				caseHoldsSuspension,
 			),
 		)
 		.limit(1);

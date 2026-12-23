@@ -26,12 +26,15 @@ import {
 } from "@llmgateway/db";
 import {
 	BATCH_ENDPOINTS,
+	expandVirtualModels,
 	getBatchEndpoints,
 	getInferenceLocation,
 	getRegionLabel,
+	getVirtualAliasName,
 	INFERENCE_LOCATIONS,
 	models as modelDefinitions,
 	providers as providerDefinitions,
+	type ModelDefinition,
 	type PeakPricing,
 	type ProviderModelMapping,
 } from "@llmgateway/models";
@@ -44,13 +47,17 @@ import {
 	type ModelSearchEntry,
 	type ModelSearchProvider,
 } from "@llmgateway/shared";
+import {
+	pickMediaMappingFields,
+	takesDiscounts,
+} from "@llmgateway/shared/media-pricing";
 
 import type { ServerTypes } from "@/vars.js";
 
 export const internalModels = new OpenAPIHono<ServerTypes>();
 
-const modelDefinitionsById = new Map<string, (typeof modelDefinitions)[number]>(
-	modelDefinitions.map((modelDefinition) => [
+const modelDefinitionsById = new Map(
+	(modelDefinitions as readonly ModelDefinition[]).map((modelDefinition) => [
 		modelDefinition.id,
 		modelDefinition,
 	]),
@@ -189,6 +196,28 @@ const modelProviderMappingSchema = z.object({
 	supportsVideoWithoutAudio: z.boolean().nullable(),
 	perSecondPrice: z.record(z.string(), z.string()).nullable(),
 	perImagePrice: z.record(z.string(), z.string()).nullable(),
+	// Image and video mappings only; absent where the mapping declares none.
+	videoOutputPrice: z
+		.union([z.string(), z.record(z.string(), z.string())])
+		.optional(),
+	cachedImageInputPrice: z.string().optional(),
+	imageOutputTokenEstimates: z.record(z.string(), z.number()).optional(),
+	perImagePriceByPixels: z
+		.array(z.object({ upToPixels: z.number(), price: z.string() }))
+		.optional(),
+	perInputImagePrice: z.string().optional(),
+	freeInputImages: z.number().optional(),
+	maxInputImages: z.number().optional(),
+	maxImagesPerRequest: z.number().optional(),
+	supportedImageResolutions: z.array(z.string()).optional(),
+	supportsTransparentBackground: z.boolean().optional(),
+	svgOutput: z.boolean().optional(),
+	svgOnly: z.boolean().optional(),
+	supportsVideoStartFrame: z.boolean().optional(),
+	supportsVideoEndFrame: z.boolean().optional(),
+	supportsVideoDraft: z.boolean().optional(),
+	supportsVideoAutoDuration: z.boolean().optional(),
+	videoDurationFollowsAudio: z.boolean().optional(),
 	pricingTiers: z.array(pricingTierSchema).nullable(),
 	peakPricing: peakPricingSchema.nullable(),
 	serviceTiers: z.array(z.string()).nullable(),
@@ -300,7 +329,8 @@ internalModels.openapi(getModelsRoute, async (c) => {
 						(provider) => provider.providerId === mapping.providerId,
 					) ?? null;
 			const publicDiscount =
-				mapping.deactivatedAt && mapping.deactivatedAt <= now
+				!takesDiscounts(model.output) ||
+				(mapping.deactivatedAt && mapping.deactivatedAt <= now)
 					? null
 					: getPublicDiscount(mapping.providerId, model.id);
 			return {
@@ -401,6 +431,7 @@ internalModels.openapi(getModelsRoute, async (c) => {
 							),
 						)
 					: null,
+				...pickMediaMappingFields(sharedMapping),
 				// Airside-owned rows bill one flat filed price pair; the gateway drops
 				// inherited tiers and peak windows, so the directory must too.
 				pricingTiers: (() => {
@@ -657,7 +688,7 @@ export function buildModelSearchEntries(
 			activeMappingsByModel.set(mapping.modelId, [mapping]);
 		}
 	}
-	return rows.models.flatMap((model) => {
+	const entries = rows.models.flatMap((model) => {
 		const active = activeMappingsByModel.get(model.id);
 		if (model.id === "custom" || !active) {
 			return [];
@@ -685,6 +716,13 @@ export function buildModelSearchEntries(
 			},
 		];
 	});
+	const expanded = expandVirtualModels(entries, getVirtualAliasName);
+	// An alias with its own row must not also match its target, or the two tie.
+	const ids = new Set(expanded.map((entry) => entry.id));
+	return expanded.map((entry) => ({
+		...entry,
+		aliases: entry.aliases.filter((alias) => !ids.has(alias)),
+	}));
 }
 
 internalModels.openapi(searchModelsRoute, async (c) => {

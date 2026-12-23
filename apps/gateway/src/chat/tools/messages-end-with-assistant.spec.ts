@@ -22,6 +22,40 @@ describe("messagesEndWithAssistant", () => {
 		).toBe(false);
 	});
 
+	it("ignores a trailing assistant turn that is dropped before sending", () => {
+		const [user, assistant] = messages("user", "assistant");
+		expect(
+			messagesEndWithAssistant([user, { ...assistant, content: " " }]),
+		).toBe(false);
+		expect(
+			messagesEndWithAssistant([
+				user,
+				{
+					...assistant,
+					content: "",
+					tool_calls: [
+						{
+							id: "call_1",
+							type: "function",
+							function: { name: "", arguments: "{}" },
+						},
+					],
+				},
+			]),
+		).toBe(false);
+	});
+
+	it("sees the assistant turn before a dropped one", () => {
+		const [user, assistant] = messages("user", "assistant");
+		expect(
+			messagesEndWithAssistant([
+				user,
+				assistant,
+				{ ...assistant, content: "" },
+			]),
+		).toBe(true);
+	});
+
 	it("handles an empty conversation", () => {
 		expect(messagesEndWithAssistant([])).toBe(false);
 	});

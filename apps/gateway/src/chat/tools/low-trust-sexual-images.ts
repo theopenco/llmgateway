@@ -75,8 +75,9 @@ export async function resolveLowTrustImageGate(
 	}
 	return {
 		sexualThreshold: policy.sexualThreshold,
-		// Optional: settings cached by an older release lack this field.
+		// Optional: settings cached by an older release lack these fields.
 		minorsThreshold:
+			settings.lowTrustImageMinorsThreshold ??
 			settings.csamScoreThreshold ??
 			DEFAULT_CONTENT_FILTER_SETTINGS.csamScoreThreshold,
 		checkPrompt: request.generatesImages,
@@ -181,7 +182,8 @@ export function applyLowTrustImageGate<
 	const group: ContentFilterBlockGroup = minors ? "csam" : "sexual";
 	const inputType: ContentFilterInputType =
 		block.trigger === "image_input" ? "image" : "text";
-	const evaluation = outcome.evaluation;
+	// The gate blocks, so a below-block-bar mark no longer describes the action.
+	const { belowCsamBlockBar: _belowBar, ...evaluation } = outcome.evaluation;
 	return {
 		...outcome,
 		evaluation: {

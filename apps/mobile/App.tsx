@@ -206,8 +206,10 @@ function Lounge({
 								onVoice={() => navigation.navigate("VoiceCalls")}
 								onNewChat={newChat}
 								single={route.params.single}
-								onOpenChat={(id) =>
-									navigation.push("Chat", { id, single: true })
+								onOpenChat={(id, exit) =>
+									exit
+										? navigation.replace("Chat", { id })
+										: navigation.push("Chat", { id, single: true })
 								}
 								knowledgeProjectId={route.params.knowledgeProjectId}
 								organizationId={organizationId}
@@ -222,8 +224,10 @@ function Lounge({
 								chatId={route.params.id}
 								organizationId={organizationId}
 								projectId={projectId}
-								onOpenChat={(id) =>
-									navigation.push("Chat", { id, single: true })
+								onOpenChat={(id, exit) =>
+									exit
+										? navigation.replace("Chat", { id })
+										: navigation.push("Chat", { id, single: true })
 								}
 							/>
 						)}

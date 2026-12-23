@@ -9,6 +9,7 @@ import {
 } from "vitest";
 
 import { app } from "@/app.js";
+import { settleVideoHashStore } from "@/chat/tools/video-hash-store.js";
 import { waitForPendingWork } from "@/lib/pending-work.js";
 import { createGatewayApiTestHarness } from "@/test-utils/gateway-api-test-harness.js";
 import { readAll, waitForLogByRequestId } from "@/test-utils/test-helpers.js";
@@ -953,6 +954,102 @@ describe("tiered gateway content filter", () => {
 			const res = await chat("image-safety-closed", withImage("closed"));
 			expect(res.status).toBe(503);
 			expect(moderationCalls).toBe(0);
+		});
+
+		describe("chat videos", () => {
+			const TEST_VIDEO = `data:video/mp4;base64,${Buffer.from([1, 2, 3, 4]).toString("base64")}`;
+			const withVideo = (requestId: string) => ({
+				messages: [
+					{
+						role: "user",
+						content: [
+							{ type: "text", text: `What happens? ${requestId}` },
+							{ type: "file", file: { file_data: TEST_VIDEO } },
+						],
+					},
+				],
+			});
+			// Image safety stays off: video screening has its own switch.
+			const videoSettings = (enabled: boolean) => ({
+				providerIds: ["llmgateway"],
+				videoSafety: {
+					enabled,
+					enforce: true,
+					sendVideos: false,
+					timeoutMs: 20_000,
+					failMode: "open" as const,
+					allowInEu: false,
+				},
+			});
+
+			test("a matched video blocks the request", async () => {
+				let calls = 0;
+				imageSafetyResponse = () => {
+					calls += 1;
+					return Response.json({
+						decision: "block",
+						videos: [{ index: 0, verdict: "match", category: "csam" }],
+						incomplete: false,
+					});
+				};
+				await harness.setContentFilterSettings(videoSettings(true));
+
+				const res = await chat("video-safety-block", withVideo("block"));
+				expect(res.status).toBe(200);
+				const json = await res.json();
+				expect(json.choices[0].finish_reason).toBe("content_filter");
+				expect(json.choices[0].message.content).toBe(
+					GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE,
+				);
+				expect(calls).toBe(1);
+				await waitForPendingWork(10_000);
+			});
+
+			test("a chat video's hashes are recorded, only with their switch on", async () => {
+				const stored = async (requestId: string) => {
+					await waitForPendingWork(10_000);
+					await settleVideoHashStore();
+					return await db.query.imageHashRecord.findMany({
+						where: { requestId: { eq: requestId } },
+					});
+				};
+				await harness.setContentFilterSettings({ storeImageHashes: true });
+				const off = await chat("video-hash-off", withVideo("hash-off"));
+				expect(off.status).toBe(200);
+				expect(await stored("video-hash-off")).toEqual([]);
+
+				await harness.setContentFilterSettings({ storeVideoHashes: true });
+				const on = await chat("video-hash-on", withVideo("hash-on"));
+				expect(on.status).toBe(200);
+				expect(await stored("video-hash-on")).toMatchObject([
+					{
+						media: "video",
+						endpoint: "chat",
+						direction: "input",
+						md5: "08d6c05a21512a79a1dfeb9d2a8f262f",
+						bytes: 4,
+					},
+				]);
+				await db
+					.delete(tables.imageHashRecord)
+					.where(eq(tables.imageHashRecord.requestId, "video-hash-on"));
+			});
+
+			test("videos are not screened with video safety off", async () => {
+				let calls = 0;
+				imageSafetyResponse = () => {
+					calls += 1;
+					return new Response("unexpected", { status: 500 });
+				};
+				await harness.setContentFilterSettings(videoSettings(false));
+
+				const res = await chat("video-safety-off", withVideo("off"));
+				expect(res.status).toBe(200);
+				expect((await res.json()).choices[0].finish_reason).not.toBe(
+					"content_filter",
+				);
+				expect(calls).toBe(0);
+			});
 		});
 
 		test("a clear image is moderated as before", async () => {

@@ -106,6 +106,9 @@ export const gatewayContentFilterEvaluationSchema = z.object({
 	categoryInputTypes: z
 		.record(z.string(), z.array(contentFilterInputTypeSchema))
 		.optional(),
+	// Set when the only finding was a `sexual/minors` score at or under the
+	// block bar: flagged and preserved, but `action` stays "logged".
+	belowCsamBlockBar: z.literal(true).optional(),
 	moderationFailed: z.boolean(),
 	// Absent on evaluations written before the classifier became selectable;
 	// those all ran on OpenAI moderation.

@@ -26,6 +26,7 @@ test.beforeEach(async ({ page, context, baseURL }) => {
 				...(await response.json()),
 				chatPlan: "pro",
 				chatPlanCreditsLimit: "60",
+				regularCredits: "0",
 				chatPlanCreditsRemaining: creditsLeft,
 			},
 		});
@@ -64,11 +65,11 @@ function reply(route: Route) {
 }
 
 // Sends a prompt whose reply stays in flight until the returned function runs.
-async function sendHeld(page: Page) {
+async function sendHeld(page: Page, respond = reply) {
 	const held = Promise.withResolvers<null>();
 	await page.route("**/api/chat", async (route) => {
 		await held.promise;
-		await reply(route);
+		await respond(route);
 	});
 	// The page can send once the signed-in user has loaded.
 	await expect(
@@ -665,6 +666,56 @@ test("leaving a chat reached by history spares another chat's panel", async ({
 	await expect(log.getByText(answer)).toHaveCount(2);
 });
 
+test("a delayed secondary send cannot clear the draft in another comparison", async ({
+	page,
+}) => {
+	await page.route("**/api/chat", reply);
+	const compare = "/?orgId=test-org-id&model=auto,auto&compare=1";
+	const boxes = page.getByPlaceholder("Message", { exact: true });
+	const create = async (prompt: string) => {
+		await page.goto(compare);
+		await expect(
+			page.getByRole("button", { name: /admin@example\.com/ }),
+		).toBeVisible();
+		await expect(boxes).toHaveCount(2);
+		await boxes.first().fill(prompt);
+		await expect(
+			page.getByRole("button", { name: "Submit", exact: true }).first(),
+		).toBeEnabled();
+		await boxes.first().press("Enter");
+		await expect(page.getByRole("log").getByText(answer)).toHaveCount(2, {
+			timeout: 15000,
+		});
+		await expect(
+			page.getByRole("switch", { name: "Comparison mode" }),
+		).toBeEnabled();
+		await expect(page).toHaveURL(/[?&]id=/);
+		return page.url();
+	};
+	const destination = await create("Destination conversation");
+	await create("Source conversation");
+	await page.getByRole("button", { name: "On", exact: true }).click();
+	const hold = Promise.withResolvers<Route>();
+	await page.route("**/chats/*/messages", (route) =>
+		isPromptSave(route.request()) ? hold.resolve(route) : route.fallback(),
+	);
+	await boxes.nth(1).fill("Delayed secondary question");
+	await expect(
+		page.getByRole("button", { name: "Submit", exact: true }).nth(1),
+	).toBeEnabled();
+	await boxes.nth(1).press("Enter");
+	const late = await hold.promise;
+	await page.evaluate((url) => history.pushState(null, "", url), destination);
+	await expect(
+		page.getByRole("log").getByText("Destination conversation"),
+	).toHaveCount(2);
+	await boxes.nth(1).fill("Unsent destination draft");
+	const finished = page.waitForResponse(isSavedReply);
+	await late.continue();
+	await finished;
+	await expect(boxes.nth(1)).toHaveValue("Unsent destination draft");
+});
+
 test("starting a new chat still stops every panel's reply", async ({
 	page,
 }) => {
@@ -705,6 +756,88 @@ test("comparison panels resume their replies too", async ({ page }) => {
 	await expect.poll(() => saved).toBe(2);
 	await page.reload();
 	await expect(page.getByRole("log").getByText(answer)).toHaveCount(2);
+});
+
+test("a delayed answer cannot attach to a prompt edited in another tab", async ({
+	page,
+}) => {
+	const saved = page.waitForResponse((response) =>
+		isPromptSave(response.request()),
+	);
+	const { release } = await sendHeld(page);
+	const prompt = await saved;
+	const { message } = await prompt.json();
+	const edit = await page.request.patch(prompt.url() + "/" + message.id, {
+		data: { revision: { content: "Revised in another tab" } },
+	});
+	expect(edit.ok()).toBe(true);
+	const stale = page.waitForResponse(isSavedReply);
+	release();
+	expect((await stale).status()).toBe(409);
+	await expect(
+		page.getByText(/This chat changed in another tab/),
+	).toBeVisible();
+	await expect(page.getByRole("log").getByText(answer)).toBeVisible();
+	await page.reload();
+	await expect(
+		page.getByRole("log").getByText("Revised in another tab"),
+	).toBeVisible();
+	await expect(page.getByRole("log").getByText(answer)).toHaveCount(0);
+});
+
+test("provider errors remain visible when the chat view has closed", async ({
+	page,
+}) => {
+	const { release } = await sendHeld(page, (route) =>
+		route.fulfill({
+			status: 503,
+			json: { error: "Background provider unavailable" },
+		}),
+	);
+	await page.getByRole("link", { name: /points · Lv/ }).click();
+	await expect(page).toHaveURL(/\/profile$/);
+	release();
+	await expect(
+		page.getByText("Background provider unavailable", { exact: false }),
+	).toBeVisible();
+});
+
+async function stubDecision(page: Page) {
+	await page.route("**/api/decisions", (route) => {
+		const { questions } = route.request().postDataJSON() as {
+			questions: { type: string; name: string }[];
+		};
+		return route.fulfill({
+			json: {
+				model: "typesafe/jev-1.13.0",
+				answers: questions.map(({ type, name }) => ({
+					type,
+					name,
+					probability: 0.9,
+					choice: "billing",
+					score: 1,
+					probabilities: [{ value: "billing", label: "Low", probability: 1 }],
+					confidence: 1,
+				})),
+				usage: { input_tokens: 321, output_tokens: 0, total_tokens: 321 },
+			},
+		});
+	});
+}
+
+test("the last fraction of membership credit can buy a visible decision", async ({
+	page,
+}) => {
+	creditsLeft = "0.25";
+	await stubDecision(page);
+	await page.goto("/decisions?model=jev-1.13.0");
+	await expect(membership(page)).toContainText("$0.25 of $60.00 left");
+	await page.getByRole("button", { name: /Triage a support ticket/ }).click();
+	creditsLeft = "0.00";
+	await page.getByRole("button", { name: "Decide" }).click();
+	await expect(membership(page)).toContainText("$0.00 of $60.00 left");
+	await expect(page.getByText("321 input tokens")).toBeVisible();
+	await expect(page.getByText(/upgrade to keep going/i)).toHaveCount(0);
 });
 
 // Lets a test move the seeded organization's balance the way billing would.
@@ -834,26 +967,7 @@ test("Escape follows the membership allowance and keeps organization credits sep
 
 test("a studio run refreshes the balance in its sidebar", async ({ page }) => {
 	const billed = await billOrganization(page);
-	await page.route("**/api/decisions", (route) => {
-		const { questions } = route.request().postDataJSON() as {
-			questions: { type: string; name: string }[];
-		};
-		return route.fulfill({
-			json: {
-				model: "typesafe/jev-1.13.0",
-				answers: questions.map(({ type, name }) => ({
-					type,
-					name,
-					probability: 0.9,
-					choice: "billing",
-					score: 1,
-					probabilities: [{ value: "billing", label: "Low", probability: 1 }],
-					confidence: 1,
-				})),
-				usage: { input_tokens: 321, output_tokens: 0, total_tokens: 321 },
-			},
-		});
-	});
+	await stubDecision(page);
 	await page.goto("/decisions?orgId=test-org-id&model=jev-1.13.0");
 	await page.getByRole("button", { name: /Triage a support ticket/ }).click();
 	const balance = page.getByRole("button", { name: /^Credits/ });

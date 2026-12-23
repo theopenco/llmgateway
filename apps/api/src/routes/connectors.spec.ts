@@ -304,6 +304,163 @@ describe("Lounge connector routes", () => {
 		expect(malformedSave.status).toBe(400);
 		expect(fetchSafeUserUrl).toHaveBeenCalledTimes(1);
 	});
+	it("withholds continuation until the last simultaneous tool call finishes", async () => {
+		await connect();
+		const chatResponse = await app.request("/chats", {
+			method: "POST",
+			headers: { Cookie: cookie, "Content-Type": "application/json" },
+			body: JSON.stringify({ title: "Two saved actions", model: "auto" }),
+		});
+		const { chat } = await chatResponse.json();
+		const part = {
+			type: "dynamic-tool",
+			toolName: "gmail__search_messages",
+			toolCallId: "race-call",
+			state: "approval-requested",
+			input: { query: "fixture" },
+			approval: { id: "race-approval", signature: "fixture-signature" },
+		};
+		await app.request(`/chats/${chat.id}/messages`, {
+			method: "POST",
+			headers: { Cookie: cookie, "Content-Type": "application/json" },
+			body: JSON.stringify({
+				id: "two-actions",
+				role: "assistant",
+				tools: JSON.stringify([part, { ...part, toolCallId: "second" }]),
+			}),
+		});
+		const approval = (call: string) =>
+			app.request("/connectors/gmail/tools/search_messages", {
+				method: "POST",
+				headers: {
+					Cookie: cookie,
+					"Content-Type": "application/json",
+					"x-tool-chat-id": chat.id,
+					"x-tool-message-id": "two-actions",
+					"x-tool-call-id": call,
+					"x-tool-approved": "true",
+				},
+				body: JSON.stringify({ input: part.input }),
+			});
+		let started!: () => void;
+		let finish!: (value: Response) => void;
+		const running = new Promise<null>((resolve) => {
+			started = () => resolve(null);
+		});
+		const result = new Promise<Response>((resolve) => {
+			finish = resolve;
+		});
+		vi.mocked(fetchSafeUserUrl).mockClear();
+		vi.mocked(fetchSafeUserUrl)
+			.mockImplementationOnce(async () => {
+				started();
+				return await result;
+			})
+			.mockResolvedValueOnce(Response.json({ messages: [] }));
+		const first = approval("race-call");
+		await running;
+		const second = await approval("second");
+		finish(Response.json({ messages: [] }));
+		expect((await first).status).toBe(200);
+		expect(second.status).toBe(409);
+		expect(await second.text()).toContain("still running");
+		expect(fetchSafeUserUrl).toHaveBeenCalledTimes(2);
+		const saved = await db.query.message.findFirst({
+			where: { id: "two-actions" },
+		});
+		expect(saved?.metadata?.toolContinuation).toBe(true);
+		expect(
+			JSON.parse(saved!.tools!).map(
+				(result: { state: string }) => result.state,
+			),
+		).toEqual(["output-available", "output-available"]);
+	});
+	it("keeps a completed tool in the saved version without continuing in the edited chat", async () => {
+		await connect();
+		const headers = { Cookie: cookie, "Content-Type": "application/json" };
+		const created = await app.request("/chats", {
+			method: "POST",
+			headers,
+			body: JSON.stringify({ title: "Edit during approval", model: "auto" }),
+		});
+		const { chat } = await created.json();
+		await db.insert(tables.message).values([
+			{
+				id: "before-edit",
+				chatId: chat.id,
+				role: "user",
+				content: "Find mail",
+				sequence: 1,
+			},
+			{
+				id: "approval-in-progress",
+				chatId: chat.id,
+				role: "assistant",
+				sequence: 2,
+				tools: JSON.stringify([
+					{
+						type: "dynamic-tool",
+						toolName: "gmail__search_messages",
+						toolCallId: "mail",
+						state: "approval-requested",
+						input: { query: "fixture" },
+						approval: { id: "approval", signature: "fixture-signature" },
+					},
+				]),
+			},
+		]);
+		let version: string | undefined;
+		vi.mocked(fetchSafeUserUrl).mockClear();
+		vi.mocked(fetchSafeUserUrl).mockImplementation(async () => {
+			const edit = await app.request(`/chats/${chat.id}/messages/before-edit`, {
+				method: "PATCH",
+				headers,
+				body: JSON.stringify({ revision: { content: "Revised" } }),
+			});
+			version = (await edit.json()).previousChatId;
+			const running = await db.query.message.findFirst({
+				where: { id: "approval-in-progress" },
+			});
+			expect(running?.metadata?.toolContinuation).toBe(false);
+			const reload = async () => {
+				const result = await app.request(`/chats/${version}`, { headers });
+				const chatData = await result.json();
+				return chatData.messages.at(-1)?.metadata?.toolContinuation;
+			};
+			expect(await reload()).toBe(false);
+			const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 600_000);
+			try {
+				expect(await reload()).toBe(true);
+			} finally {
+				clock.mockRestore();
+			}
+			return Response.json({ messages: [] });
+		});
+		const approve = () =>
+			app.request("/connectors/gmail/tools/search_messages", {
+				method: "POST",
+				headers: {
+					...headers,
+					"x-tool-message-id": "approval-in-progress",
+					"x-tool-call-id": "mail",
+					"x-tool-approved": "true",
+				},
+				body: JSON.stringify({ input: { query: "fixture" } }),
+			});
+		const response = await approve();
+		expect(response.status).toBe(409);
+		expect(await response.text()).toContain("previous version");
+		expect(version).toBeTruthy();
+		const saved = await db.query.message.findFirst({
+			where: { id: "approval-in-progress" },
+		});
+		expect(saved?.chatId).toBe(version);
+		expect(saved?.metadata?.toolContinuation).toBe(true);
+		expect(saved?.tools).toContain("output-available");
+		expect((await approve()).status).toBe(409);
+		expect(fetchSafeUserUrl).toHaveBeenCalledTimes(1);
+	});
+
 	it("keeps a failed persisted approval uncertain and claimed", async () => {
 		await connect();
 		const chatResponse = await app.request("/chats", {

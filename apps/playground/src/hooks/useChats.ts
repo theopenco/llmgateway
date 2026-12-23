@@ -60,6 +60,8 @@ export function useDataChat(chatId: string) {
 	const isOutdated = () => !!queryClient.getQueryState(queryKey)?.isInvalidated;
 	const options = api.queryOptions("get", "/chats/{id}", init, {
 		enabled: !!chatId,
+		refetchOnMount: (query) =>
+			query.state.data?.chat.comparisonEnabled ? "always" : true,
 		// An outdated copy is retried before the chat opens with it.
 		retry: (failureCount) => failureCount < 3 && isOutdated(),
 	});
@@ -69,7 +71,9 @@ export function useDataChat(chatId: string) {
 		...query,
 		// The cached copy was outdated by a save, such as a reply that finished
 		// while its chat was closed, and its replacement is still loading.
-		isRefreshing: query.isFetching && isOutdated(),
+		isRefreshing:
+			query.isFetching &&
+			(isOutdated() || query.data?.chat.comparisonEnabled === true),
 	};
 }
 
@@ -109,6 +113,9 @@ export function useUpdateChat({ silent = false }: { silent?: boolean } = {}) {
 		onSuccess: (_data, variables) => {
 			const queryKey = api.queryOptions("get", "/chats").queryKey;
 			void queryClient.invalidateQueries({ queryKey });
+			void queryClient.invalidateQueries({
+				queryKey: api.queryOptions("get", "/chats/search").queryKey,
+			});
 
 			// Also refresh the active chat detail (/chats/{id}) so views rendering
 			// it — e.g. the header title — pick up a silent update immediately.
@@ -121,7 +128,13 @@ export function useUpdateChat({ silent = false }: { silent?: boolean } = {}) {
 			}
 
 			if (!silent) {
-				toast("Chat updated successfully");
+				toast(
+					variables.body?.pinned === undefined
+						? "Chat updated"
+						: variables.body.pinned
+							? "Chat pinned"
+							: "Chat unpinned",
+				);
 			}
 		},
 		onError: (error) => {
@@ -314,6 +327,9 @@ export function useForkChat() {
 		onSuccess: () => {
 			const queryKey = api.queryOptions("get", "/chats").queryKey;
 			void queryClient.invalidateQueries({ queryKey });
+			void queryClient.invalidateQueries({
+				queryKey: api.queryOptions("get", "/chats/search").queryKey,
+			});
 		},
 		onError: (error) => {
 			toast.error(getErrorMessage(error));
@@ -353,7 +369,10 @@ export function useAddMessage() {
 					{ status: response.status },
 				);
 			}
-			return { message: saved };
+			return {
+				message: saved,
+				comparisonEnabled: data?.comparisonEnabled === true,
+			};
 		},
 		onSuccess: (_data, variables) => {
 			// Invalidate the chats list
@@ -392,6 +411,9 @@ export function useUpdateMessage() {
 		onSuccess: (_data, variables) => {
 			const chatsQueryKey = api.queryOptions("get", "/chats").queryKey;
 			void queryClient.invalidateQueries({ queryKey: chatsQueryKey });
+			void queryClient.invalidateQueries({
+				queryKey: api.queryOptions("get", "/chats/search").queryKey,
+			});
 
 			const chatId = variables.params?.path?.id;
 			if (chatId) {

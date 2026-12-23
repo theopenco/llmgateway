@@ -20,7 +20,9 @@ const UPSTREAM_PATHS: Partial<Record<string, string>> = {
 	"google-ai-studio": "/v1beta/interactions",
 	groq: "/v1/audio/transcriptions",
 	deepinfra: "/audio/transcriptions",
+	"prime-intellect": "/v1/audio/transcriptions",
 	alibaba: "/api/v1/services/aigc/multimodal-generation/generation",
+	mistral: "/v1/audio/transcriptions",
 };
 
 // Base URLs for providers whose shared default host serves a different API.
@@ -37,9 +39,10 @@ export function getTranscriptionDefaultBaseUrl(
 }
 
 // Providers serving Whisper behind OpenAI's /audio/transcriptions contract.
-const WHISPER_PROVIDERS = new Set(["groq", "deepinfra"]);
+const WHISPER_PROVIDERS = new Set(["groq", "deepinfra", "prime-intellect"]);
 
-// DeepInfra requires an uploaded `file`; Groq also fetches a `url` itself.
+// DeepInfra and Prime Intellect require an uploaded `file`; Groq also fetches
+// a `url` itself.
 const WHISPER_URL_PROVIDERS = new Set(["groq"]);
 
 // Instant-hotword weight for keyterms on Qwen-Audio-ASR (1-5; 5 is strongest
@@ -112,8 +115,11 @@ export function getUnsupportedTranscriptionParam(
 	if (providerId === "elevenlabs" && options.keyterms.length > 0) {
 		return "keyterm";
 	}
-	// Qwen-Audio-ASR has no filler-word control.
-	if (providerId === "alibaba" && options.fillerWords) {
+	// Qwen-Audio-ASR and Voxtral have no filler-word control.
+	if (
+		(providerId === "alibaba" || providerId === "mistral") &&
+		options.fillerWords
+	) {
 		return "filler_words";
 	}
 	if (WHISPER_PROVIDERS.has(providerId)) {
@@ -305,6 +311,28 @@ export function buildTranscriptionForm(
 		return form;
 	}
 
+	if (providerId === "mistral") {
+		form.append("model", upstreamModel);
+		if (language) {
+			form.append("language", language);
+		}
+		// Voxtral requires segment timestamps with diarization and rejects word
+		// granularity.
+		if (diarize) {
+			form.append("diarize", "true");
+			form.append("timestamp_granularities", "segment");
+		}
+		for (const term of keyterms) {
+			form.append("context_bias", term);
+		}
+		if (url) {
+			form.append("file_url", url);
+		} else if (file) {
+			form.append("file", file, file.name || "audio");
+		}
+		return form;
+	}
+
 	if (WHISPER_PROVIDERS.has(providerId)) {
 		form.append("model", upstreamModel);
 		// verbose_json carries the duration billing needs plus word timestamps.
@@ -323,6 +351,8 @@ export function buildTranscriptionForm(
 
 	// Option fields must precede the file in the multipart body — the upstream
 	// xAI /v1/stt endpoint ignores fields sent after `file` on streamed uploads.
+	// Without `model` xAI serves its current default, so pin the mapping's.
+	form.append("model", upstreamModel);
 	if (language) {
 		form.append("format", "true");
 		form.append("language", language);
@@ -653,6 +683,40 @@ function normalizeWhisperTranscription(
 	};
 }
 
+/**
+ * Map a Mistral Voxtral transcription onto the gateway's transcription shape.
+ * Voxtral has no word timestamps, so `words` stays empty; diarized responses
+ * keep their `segments` with numeric `speaker` ids. `duration` is
+ * `usage.prompt_audio_seconds`, the whole seconds Mistral meters.
+ */
+function normalizeMistralTranscription(
+	body: Record<string, unknown>,
+): Record<string, unknown> {
+	const segments = records(body.segments).flatMap((segment) => {
+		if (typeof segment.text !== "string") {
+			return [];
+		}
+		const speaker = parseSpeaker(segment.speaker_id);
+		return [
+			{
+				text: segment.text.trim(),
+				start: finiteNumber(segment.start),
+				end: finiteNumber(segment.end),
+				...(speaker !== undefined ? { speaker } : {}),
+			},
+		];
+	});
+	return {
+		text: typeof body.text === "string" ? body.text.trim() : "",
+		language: typeof body.language === "string" ? body.language : undefined,
+		duration: isRecord(body.usage)
+			? finiteNumber(body.usage.prompt_audio_seconds)
+			: undefined,
+		words: [],
+		...(segments.length > 0 ? { segments } : {}),
+	};
+}
+
 export function normalizeTranscriptionResponse(
 	providerId: string,
 	body: Record<string, unknown>,
@@ -665,6 +729,9 @@ export function normalizeTranscriptionResponse(
 	}
 	if (providerId === "alibaba") {
 		return normalizeDashScopeTranscription(body);
+	}
+	if (providerId === "mistral") {
+		return normalizeMistralTranscription(body);
 	}
 	if (WHISPER_PROVIDERS.has(providerId)) {
 		return normalizeWhisperTranscription(body);

@@ -1,7 +1,11 @@
 import { OpenAPIHono, z } from "@hono/zod-openapi";
 import { HTTPException } from "hono/http-exception";
 
-import { preserveAnsweredToolCalls } from "@/lib/connectors/tool-approval.js";
+import {
+	preserveAnsweredToolCalls,
+	copyToolHistory,
+	toolHistoryMetadata,
+} from "@/lib/connectors/tool-approval.js";
 import { hasActiveApiKey } from "@/lib/hasActiveApiKey.js";
 import { userHasOrganizationAccess } from "@/utils/authorization.js";
 import { createRoute } from "@/utils/create-route.js";
@@ -22,6 +26,8 @@ import {
 	sql,
 	or,
 	ilike,
+	lt,
+	lte,
 } from "@llmgateway/db";
 
 import type { ServerTypes } from "@/vars.js";
@@ -159,6 +165,7 @@ const updateChatSchema = z.object({
 	title: z.string().min(1).max(200).optional(),
 	model: z.string().min(1).optional(),
 	webSearch: z.boolean().optional(),
+	comparisonEnabled: z.boolean().optional(),
 	status: z.enum(["active", "archived"]).optional(),
 	pinned: z.boolean().optional(),
 });
@@ -172,6 +179,7 @@ const forkChatResponseSchema = z.object({
 const createMessageSchema = z
 	.object({
 		id: z.string().min(1).max(128).optional(),
+		replyToId: z.string().min(1).max(128).optional(),
 		role: z.enum(["user", "assistant", "system"]),
 		content: z.string().optional(),
 		images: z.string().optional(), // JSON string
@@ -197,7 +205,7 @@ const createMessageSchema = z
 		},
 	);
 
-const updateMessageSchema = z
+const editMessageFields = z
 	.object({
 		content: z.string().optional(),
 		images: z.string().optional(),
@@ -207,13 +215,36 @@ const updateMessageSchema = z
 		message: "Either content, images, or audios must be provided",
 	});
 
-async function enforceActiveChatLimit(userId: string) {
-	const isUnlimited = await hasActiveApiKey(userId);
+// Old servers reject a nested edit instead of silently ignoring a preservation flag.
+const updateMessageSchema = z.union([
+	z.object({ revision: editMessageFields }),
+	editMessageFields,
+]);
+
+type ChatTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
+
+async function withChatLock<T>(
+	userId: string,
+	write: (tx: ChatTransaction) => Promise<T>,
+) {
+	return await db.transaction(async (tx) => {
+		await tx.execute(
+			sql`SELECT pg_advisory_xact_lock(hashtext(${"chat-limit:" + userId}))`,
+		);
+		return await write(tx);
+	});
+}
+
+async function enforceActiveChatLimit(
+	userId: string,
+	database: ChatTransaction,
+) {
+	const isUnlimited = await hasActiveApiKey(userId, database);
 	if (isUnlimited) {
 		return;
 	}
 
-	const chatCount = await db
+	const chatCount = await database
 		.select({ count: count() })
 		.from(tables.chat)
 		.where(
@@ -575,58 +606,61 @@ chats.openapi(createChat, async (c) => {
 		}
 	}
 
-	if (body.parentChatId) {
-		const parentChat = await db.query.chat.findFirst({
-			where: {
-				id: { eq: body.parentChatId },
-				userId: { eq: user.id },
-				status: { eq: "active" },
-			},
-		});
-		if (!parentChat) {
-			throw new HTTPException(400, { message: "Invalid parentChatId" });
-		}
-		if (parentChat.parentChatId !== null) {
-			throw new HTTPException(400, { message: "Invalid parentChatId" });
-		}
-
-		const [childCount] = await db
-			.select({ count: count() })
-			.from(tables.chat)
-			.where(
-				and(
-					eq(tables.chat.parentChatId, body.parentChatId),
-					eq(tables.chat.status, "active"),
-				),
-			);
-
-		if (childCount.count >= 2) {
-			throw new HTTPException(400, {
-				message: "Comparison panel limit reached",
+	const [newChat] = await withChatLock(user.id, async (tx) => {
+		let organizationId = body.organizationId ?? null;
+		if (body.parentChatId) {
+			const parentChat = await tx.query.chat.findFirst({
+				where: {
+					id: { eq: body.parentChatId },
+					userId: { eq: user.id },
+					status: { eq: "active" },
+				},
 			});
+			if (!parentChat) {
+				throw new HTTPException(400, { message: "Invalid parentChatId" });
+			}
+			if (parentChat.parentChatId !== null) {
+				throw new HTTPException(400, { message: "Invalid parentChatId" });
+			}
+			organizationId = parentChat.organizationId;
+			const [childCount] = await tx
+				.select({ count: count() })
+				.from(tables.chat)
+				.where(
+					and(
+						eq(tables.chat.parentChatId, body.parentChatId),
+						eq(tables.chat.status, "active"),
+					),
+				);
+
+			if (childCount.count >= 2) {
+				throw new HTTPException(400, {
+					message: "Comparison panel limit reached",
+				});
+			}
 		}
-	}
 
-	// Check if user has reached the 3 chat limit (only for free users).
-	// Child comparison chats (parentChatId set) are excluded — they don't
-	// count against the quota since they're part of an existing session.
-	if (!body.parentChatId) {
-		await enforceActiveChatLimit(user.id);
-	}
+		// Check if user has reached the 3 chat limit (only for free users).
+		// Child comparison chats (parentChatId set) are excluded — they don't
+		// count against the quota since they're part of an existing session.
+		if (!body.parentChatId) {
+			await enforceActiveChatLimit(user.id, tx);
+		}
 
-	const [newChat] = await db
-		.insert(tables.chat)
-		.values({
-			title: body.title,
-			model: body.model,
-			userId: user.id,
-			organizationId: body.organizationId ?? null,
-			webSearch: body.webSearch ?? false,
-			comparisonEnabled: body.comparisonEnabled ?? false,
-			parentChatId: body.parentChatId ?? null,
-			projectId: body.projectId ?? null,
-		})
-		.returning();
+		return await tx
+			.insert(tables.chat)
+			.values({
+				title: body.title,
+				model: body.model,
+				userId: user.id,
+				organizationId,
+				webSearch: body.webSearch ?? false,
+				comparisonEnabled: body.comparisonEnabled ?? false,
+				parentChatId: body.parentChatId ?? null,
+				projectId: body.projectId ?? null,
+			})
+			.returning();
+	});
 
 	// Comparison panels create child chats; only the root chat earns points.
 	if (!newChat.parentChatId) {
@@ -673,6 +707,7 @@ const getChat = createRoute({
 						chat: chatSchema,
 						messages: z.array(messageSchema),
 						comparisonChatIds: z.array(z.string()),
+						savedComparisonChatIds: z.array(z.string()).optional(),
 					}),
 				},
 			},
@@ -793,11 +828,16 @@ chats.openapi(getChat, async (c) => {
 				reasoning: message.reasoning,
 				tools: message.tools ?? null,
 				sources: message.sources ?? null,
-				metadata: message.metadata ?? null,
+				metadata: toolHistoryMetadata(message.metadata),
 				sequence: message.sequence,
 				createdAt: message.createdAt.toISOString(),
 			})),
-			comparisonChatIds: comparisonChats.map((c) => c.id),
+			comparisonChatIds: chat.comparisonEnabled
+				? comparisonChats.map((c) => c.id)
+				: [],
+			...(!chat.comparisonEnabled && comparisonChats.length > 0
+				? { savedComparisonChatIds: comparisonChats.map((c) => c.id) }
+				: {}),
 		},
 		200,
 	);
@@ -842,43 +882,36 @@ chats.openapi(updateChat, async (c) => {
 	const { id } = c.req.valid("param");
 	const body = c.req.valid("json");
 
-	// Verify ownership
-	const [existingChat] = await db
-		.select()
-		.from(tables.chat)
-		.where(and(eq(tables.chat.id, id), eq(tables.chat.userId, user.id)));
+	const [updatedChat] = await withChatLock(user.id, async (tx) => {
+		const [existingChat] = await tx
+			.select()
+			.from(tables.chat)
+			.where(and(eq(tables.chat.id, id), eq(tables.chat.userId, user.id)));
 
-	if (!existingChat || existingChat.status === "deleted") {
-		throw new HTTPException(404, { message: "Chat not found" });
-	}
+		if (!existingChat || existingChat.status === "deleted") {
+			throw new HTTPException(404, { message: "Chat not found" });
+		}
 
-	if (
-		body.status === "active" &&
-		existingChat.status !== "active" &&
-		existingChat.parentChatId === null
-	) {
-		await enforceActiveChatLimit(user.id);
-	}
+		if (
+			body.status === "active" &&
+			existingChat.status !== "active" &&
+			existingChat.parentChatId === null
+		) {
+			await enforceActiveChatLimit(user.id, tx);
+		}
 
-	const isPinOnlyUpdate =
-		body.pinned !== undefined &&
-		body.title === undefined &&
-		body.model === undefined &&
-		body.webSearch === undefined &&
-		body.status === undefined;
+		const updateValues = {
+			...body,
+			updatedAt:
+				body.status === undefined ? sql`${tables.chat.updatedAt}` : new Date(),
+		};
 
-	const updateValues = isPinOnlyUpdate
-		? body
-		: {
-				...body,
-				updatedAt: new Date(),
-			};
-
-	const [updatedChat] = await db
-		.update(tables.chat)
-		.set(updateValues)
-		.where(eq(tables.chat.id, id))
-		.returning();
+		return await tx
+			.update(tables.chat)
+			.set(updateValues)
+			.where(eq(tables.chat.id, id))
+			.returning();
+	});
 
 	const [messageCount, [activeShare], activeOrgShares] = await Promise.all([
 		db
@@ -1536,10 +1569,9 @@ chats.openapi(forkSharedChat, async (c) => {
 		});
 	}
 
-	await enforceActiveChatLimit(user.id);
-
 	const messages = sharedMessageSnapshotSchema.parse(share.messages);
-	const newChat = await db.transaction(async (tx) => {
+	const newChat = await withChatLock(user.id, async (tx) => {
+		await enforceActiveChatLimit(user.id, tx);
 		const [createdChat] = await tx
 			.insert(tables.chat)
 			.values({
@@ -1621,6 +1653,66 @@ const forkChat = createRoute({
 	},
 });
 
+type ChatForkSource = Pick<
+	typeof tables.chat.$inferSelect,
+	"id" | "title" | "model" | "webSearch" | "organizationId" | "projectId"
+>;
+async function copyConversation(
+	tx: ChatTransaction,
+	chat: ChatForkSource,
+	userId: string,
+	throughSequence?: number,
+) {
+	const messages = await tx
+		.select({
+			role: tables.message.role,
+			content: tables.message.content,
+			images: tables.message.images,
+			audios: tables.message.audios,
+			documents: tables.message.documents,
+			reasoning: tables.message.reasoning,
+			tools: tables.message.tools,
+			sources: tables.message.sources,
+			metadata: tables.message.metadata,
+			sequence: tables.message.sequence,
+		})
+		.from(tables.message)
+		.where(
+			and(
+				eq(tables.message.chatId, chat.id),
+				throughSequence === undefined
+					? undefined
+					: lte(tables.message.sequence, throughSequence),
+			),
+		)
+		.orderBy(asc(tables.message.sequence))
+		.for("update");
+
+	const [createdChat] = await tx
+		.insert(tables.chat)
+		.values({
+			title: getForkedChatTitle(chat.title),
+			organizationId: chat.organizationId,
+			model: chat.model,
+			userId,
+			webSearch: chat.webSearch ?? false,
+			projectId: chat.projectId,
+		})
+		.returning();
+
+	if (messages.length > 0) {
+		await tx.insert(tables.message).values(
+			messages.map((message) => ({
+				...message,
+				tools: copyToolHistory(message.tools),
+				chatId: createdChat.id,
+			})),
+		);
+	}
+
+	return createdChat;
+}
+
 chats.openapi(forkChat, async (c) => {
 	const user = c.get("user");
 	if (!user) {
@@ -1634,6 +1726,7 @@ chats.openapi(forkChat, async (c) => {
 			title: tables.chat.title,
 			model: tables.chat.model,
 			webSearch: tables.chat.webSearch,
+			organizationId: tables.chat.organizationId,
 			projectId: tables.chat.projectId,
 		})
 		.from(tables.chat)
@@ -1650,56 +1743,9 @@ chats.openapi(forkChat, async (c) => {
 		return c.json({ message: "Chat not found" }, 404);
 	}
 
-	await enforceActiveChatLimit(user.id);
-
-	const messages = await db
-		.select({
-			role: tables.message.role,
-			content: tables.message.content,
-			images: tables.message.images,
-			audios: tables.message.audios,
-			documents: tables.message.documents,
-			reasoning: tables.message.reasoning,
-			tools: tables.message.tools,
-			sources: tables.message.sources,
-			metadata: tables.message.metadata,
-			sequence: tables.message.sequence,
-		})
-		.from(tables.message)
-		.where(eq(tables.message.chatId, chat.id))
-		.orderBy(asc(tables.message.sequence));
-
-	const newChat = await db.transaction(async (tx) => {
-		const [createdChat] = await tx
-			.insert(tables.chat)
-			.values({
-				title: getForkedChatTitle(chat.title),
-				model: chat.model,
-				userId: user.id,
-				webSearch: chat.webSearch ?? false,
-				projectId: chat.projectId,
-			})
-			.returning();
-
-		if (messages.length > 0) {
-			await tx.insert(tables.message).values(
-				messages.map((message) => ({
-					chatId: createdChat.id,
-					role: message.role,
-					content: message.content,
-					images: message.images,
-					audios: message.audios ?? null,
-					documents: message.documents ?? null,
-					reasoning: message.reasoning,
-					tools: message.tools,
-					sources: message.sources ?? null,
-					metadata: message.metadata ?? null,
-					sequence: message.sequence,
-				})),
-			);
-		}
-
-		return createdChat;
+	const newChat = await withChatLock(user.id, async (tx) => {
+		await enforceActiveChatLimit(user.id, tx);
+		return await copyConversation(tx, chat, user.id);
 	});
 
 	return c.json(
@@ -1785,11 +1831,18 @@ const addMessage = createRoute({
 		},
 	},
 	responses: {
+		409: {
+			description: "The prompt changed or the message id is unavailable",
+			content: {
+				"application/json": { schema: z.object({ message: z.string() }) },
+			},
+		},
 		201: {
 			content: {
 				"application/json": {
 					schema: z.object({
 						message: messageSchema,
+						comparisonEnabled: z.boolean(),
 					}),
 				},
 			},
@@ -1807,154 +1860,190 @@ chats.openapi(addMessage, async (c) => {
 	const { id } = c.req.valid("param");
 	const body = c.req.valid("json");
 
-	// Verify chat ownership
-	const [chat] = await db
-		.select()
-		.from(tables.chat)
-		.where(
-			and(
-				eq(tables.chat.id, id),
-				eq(tables.chat.userId, user.id),
-				eq(tables.chat.status, "active"),
-			),
-		);
+	const result = await withChatLock(user.id, async (tx) => {
+		const [chat] = await tx
+			.update(tables.chat)
+			.set({ updatedAt: new Date() })
+			.where(
+				and(
+					eq(tables.chat.id, id),
+					eq(tables.chat.userId, user.id),
+					eq(tables.chat.status, "active"),
+				),
+			)
+			.returning({
+				parentChatId: tables.chat.parentChatId,
+				comparisonEnabled: tables.chat.comparisonEnabled,
+			});
+		if (!chat) {
+			throw new HTTPException(404, { message: "Chat not found" });
+		}
 
-	if (!chat) {
-		throw new HTTPException(404, { message: "Chat not found" });
-	}
-
-	// A resumed assistant message (tool approval, reconnect) is sent again
-	// under the id the client already holds, so it replaces the stored row
-	// instead of appending a duplicate.
-	const resumeAssistantMessage = async (messageId: string) => {
-		const updated = await db.transaction(async (tx) => {
-			const [existing] = await tx
-				.select()
-				.from(tables.message)
-				.where(
-					and(
-						eq(tables.message.id, messageId),
-						eq(tables.message.chatId, id),
-						eq(tables.message.role, "assistant"),
-					),
-				)
-				.for("update");
-			if (!existing) {
-				return undefined;
+		if (body.role === "user" && chat.parentChatId) {
+			const parent = await tx.query.chat.findFirst({
+				columns: { comparisonEnabled: true },
+				where: { id: chat.parentChatId, userId: user.id, status: "active" },
+			});
+			if (!parent?.comparisonEnabled) {
+				throw new HTTPException(409, {
+					message:
+						"Comparison is off. Reopen the main chat and enable Compare before sending to this panel.",
+				});
 			}
-			const [saved] = await tx
-				.update(tables.message)
-				.set({
-					content: body.content,
-					images: body.images,
-					audios: body.audios,
-					documents: body.documents,
-					reasoning: body.reasoning,
-					tools: preserveAnsweredToolCalls(existing.tools, body.tools),
-					sources: body.sources,
-					metadata: body.metadata,
-				})
-				.where(eq(tables.message.id, messageId))
-				.returning();
-			return saved;
-		});
-		if (!updated) {
+		}
+		if (body.role === "assistant") {
+			const [existing] = body.id
+				? await tx
+						.select({
+							id: tables.message.id,
+							sequence: tables.message.sequence,
+							tools: tables.message.tools,
+							metadata: tables.message.metadata,
+						})
+						.from(tables.message)
+						.where(
+							and(
+								eq(tables.message.id, body.id),
+								eq(tables.message.chatId, id),
+								eq(tables.message.role, "assistant"),
+							),
+						)
+						.for("update")
+				: [];
+			if (body.replyToId || !existing) {
+				const [prompt] = await tx
+					.select({
+						id: tables.message.id,
+						metadata: tables.message.metadata,
+					})
+					.from(tables.message)
+					.where(
+						and(
+							eq(tables.message.chatId, id),
+							eq(tables.message.role, "user"),
+							existing
+								? lt(tables.message.sequence, existing.sequence)
+								: undefined,
+						),
+					)
+					.orderBy(desc(tables.message.sequence))
+					.limit(1);
+				const mustMatchPrompt =
+					body.replyToId !== undefined ||
+					prompt?.metadata?.revisedPrompt === true;
+				if (mustMatchPrompt && prompt?.id !== body.replyToId) {
+					throw new HTTPException(409, {
+						message: "The prompt changed before the reply was saved",
+					});
+				}
+			}
+			if (existing) {
+				if (
+					existing.metadata?.toolClaims &&
+					toolHistoryMetadata(existing.metadata)?.toolContinuation === false
+				) {
+					throw new HTTPException(409, {
+						message:
+							"A connector is still finishing this reply. Reopen the chat to continue.",
+					});
+				}
+				const [saved] = await tx
+					.update(tables.message)
+					.set({
+						content: body.content,
+						images: body.images,
+						audios: body.audios,
+						documents: body.documents,
+						reasoning: body.reasoning,
+						tools: preserveAnsweredToolCalls(existing.tools, body.tools),
+						sources: body.sources,
+						metadata: body.metadata && {
+							...(typeof existing.metadata?.toolContinuation === "boolean" && {
+								toolContinuation: existing.metadata.toolContinuation,
+							}),
+							...body.metadata,
+							...(existing.metadata?.usage && !body.metadata.usage
+								? { usage: existing.metadata.usage }
+								: {}),
+							...(existing.metadata?.movedToolHistory === true && {
+								movedToolHistory: true,
+							}),
+						},
+					})
+					.where(eq(tables.message.id, existing.id))
+					.returning();
+				return {
+					newMessage: saved,
+					comparisonEnabled: chat.comparisonEnabled,
+				};
+			}
+		}
+
+		// Check if user has unlimited access via API key
+		const isUnlimited = await hasActiveApiKey(user.id, tx);
+
+		// For free users, enforce the 1 prompt/answer limit per chat
+		if (!isUnlimited) {
+			const messageCount = await tx
+				.select({ count: count() })
+				.from(tables.message)
+				.where(eq(tables.message.chatId, id));
+
+			// If there are already 2 messages (1 user + 1 assistant), don't allow more
+			if (messageCount[0].count >= 2) {
+				throw new HTTPException(400, {
+					message: "MESSAGE_LIMIT_REACHED",
+				});
+			}
+		}
+
+		// Get next sequence number
+		const lastMessage = await tx
+			.select({ sequence: tables.message.sequence })
+			.from(tables.message)
+			.where(eq(tables.message.chatId, id))
+			.orderBy(desc(tables.message.sequence))
+			.limit(1);
+
+		const nextSequence = (lastMessage[0]?.sequence ?? 0) + 1;
+
+		const [inserted] = await tx
+			.insert(tables.message)
+			.values({
+				id: body.role === "assistant" ? body.id : undefined,
+				chatId: id,
+				role: body.role,
+				content: body.content ?? null,
+				images: body.images ?? null,
+				audios: body.audios ?? null,
+				documents: body.documents ?? null,
+				reasoning: body.reasoning ?? null,
+				tools: body.tools ?? null,
+				sources: body.sources ?? null,
+				metadata: body.metadata ?? null,
+				sequence: nextSequence,
+			})
+			.onConflictDoNothing({ target: tables.message.id })
+			.returning();
+		if (!inserted) {
 			throw new HTTPException(409, {
 				message: "Message id belongs to another chat",
 			});
 		}
-		await db
-			.update(tables.chat)
-			.set({ updatedAt: new Date() })
-			.where(eq(tables.chat.id, id));
-		return c.json(
-			{
-				message: {
-					...updated,
-					role: "assistant" as const,
-					createdAt: updated.createdAt.toISOString(),
-				},
-			},
-			201,
-		);
-	};
+		return {
+			newMessage: inserted,
+			comparisonEnabled: chat.comparisonEnabled,
+		};
+	});
 
-	if (body.id && body.role === "assistant") {
-		// Message ids are global, so an id from another chat must not reach
-		// the insert and surface as a unique-constraint error.
-		const existing = await db.query.message.findFirst({
-			where: { id: body.id },
-		});
-		if (existing) {
-			return await resumeAssistantMessage(existing.id);
-		}
-	}
-
-	// Check if user has unlimited access via API key
-	const isUnlimited = await hasActiveApiKey(user.id);
-
-	// For free users, enforce the 1 prompt/answer limit per chat
-	if (!isUnlimited) {
-		const messageCount = await db
-			.select({ count: count() })
-			.from(tables.message)
-			.where(eq(tables.message.chatId, id));
-
-		// If there are already 2 messages (1 user + 1 assistant), don't allow more
-		if (messageCount[0].count >= 2) {
-			throw new HTTPException(400, {
-				message: "MESSAGE_LIMIT_REACHED",
-			});
-		}
-	}
-
-	// Get next sequence number
-	const lastMessage = await db
-		.select({ sequence: tables.message.sequence })
-		.from(tables.message)
-		.where(eq(tables.message.chatId, id))
-		.orderBy(desc(tables.message.sequence))
-		.limit(1);
-
-	const nextSequence = (lastMessage[0]?.sequence ?? 0) + 1;
-
-	const [newMessage] = await db
-		.insert(tables.message)
-		.values({
-			id: body.role === "assistant" ? body.id : undefined,
-			chatId: id,
-			role: body.role,
-			content: body.content ?? null,
-			images: body.images ?? null,
-			audios: body.audios ?? null,
-			documents: body.documents ?? null,
-			reasoning: body.reasoning ?? null,
-			tools: body.tools ?? null,
-			sources: body.sources ?? null,
-			metadata: body.metadata ?? null,
-			sequence: nextSequence,
-		})
-		.onConflictDoNothing({ target: tables.message.id })
-		.returning();
-
-	// Two simultaneous resumes of the same id can both miss the lookup above;
-	// the one that loses the insert race updates the row the winner created.
-	if (!newMessage && body.id) {
-		return await resumeAssistantMessage(body.id);
-	}
-
-	// Update chat's updatedAt
-	await db
-		.update(tables.chat)
-		.set({ updatedAt: new Date() })
-		.where(eq(tables.chat.id, id));
-
+	const { newMessage, comparisonEnabled } = result;
 	if (body.role === "user") {
 		await awardLoungePoints(user.id, "chat_message");
 	}
 
 	return c.json(
 		{
+			comparisonEnabled,
 			message: {
 				id: newMessage.id,
 				role: newMessage.role as "user" | "assistant" | "system",
@@ -1995,6 +2084,7 @@ const updateMessage = createRoute({
 				"application/json": {
 					schema: z.object({
 						message: messageSchema,
+						previousChatId: z.string().optional(),
 					}),
 				},
 			},
@@ -2010,70 +2100,101 @@ chats.openapi(updateMessage, async (c) => {
 	}
 
 	const { id, messageId } = c.req.valid("param");
-	const body = c.req.valid("json");
+	const input = c.req.valid("json");
+	const body = "revision" in input ? input.revision : input;
 
-	const updatedMessage = await db.transaction(async (tx) => {
-		const [message] = await tx
-			.select({
-				id: tables.message.id,
-				role: tables.message.role,
-				sequence: tables.message.sequence,
-			})
-			.from(tables.message)
-			.innerJoin(tables.chat, eq(tables.message.chatId, tables.chat.id))
-			.where(
-				and(
-					eq(tables.chat.id, id),
-					eq(tables.chat.userId, user.id),
-					eq(tables.chat.status, "active"),
-					eq(tables.message.id, messageId),
-				),
-			)
-			.limit(1);
+	const { updatedMessage, previousChatId } = await withChatLock(
+		user.id,
+		async (tx) => {
+			const [message] = await tx
+				.select({
+					id: tables.message.id,
+					role: tables.message.role,
+					sequence: tables.message.sequence,
+					chat: tables.chat,
+					metadata: tables.message.metadata,
+				})
+				.from(tables.message)
+				.innerJoin(tables.chat, eq(tables.message.chatId, tables.chat.id))
+				.where(
+					and(
+						eq(tables.chat.id, id),
+						eq(tables.chat.userId, user.id),
+						eq(tables.chat.status, "active"),
+						eq(tables.message.id, messageId),
+					),
+				)
+				.limit(1)
+				.for("update");
 
-		if (!message) {
-			throw new HTTPException(404, { message: "Message not found" });
-		}
+			if (!message) {
+				throw new HTTPException(404, { message: "Message not found" });
+			}
 
-		if (message.role !== "user") {
-			throw new HTTPException(400, {
-				message: "Only user messages can be edited",
-			});
-		}
+			if (message.role !== "user") {
+				throw new HTTPException(400, {
+					message: "Only user messages can be edited",
+				});
+			}
 
-		await tx
-			.delete(tables.message)
-			.where(
-				and(
-					eq(tables.message.chatId, id),
-					gt(tables.message.sequence, message.sequence),
-				),
+			if (!("revision" in input) && message.metadata?.revisedPrompt === true) {
+				throw new HTTPException(409, {
+					message:
+						"This prompt was revised. Update Lounge before editing it again.",
+				});
+			}
+
+			const later = and(
+				eq(tables.message.chatId, id),
+				gt(tables.message.sequence, message.sequence),
 			);
+			let previousChatId: string | undefined;
+			const [reply] = await tx
+				.select({ id: tables.message.id })
+				.from(tables.message)
+				.where(later)
+				.limit(1);
+			if (reply) {
+				await enforceActiveChatLimit(user.id, tx);
+				previousChatId = (
+					await copyConversation(tx, message.chat, user.id, message.sequence)
+				).id;
+				await tx
+					.update(tables.message)
+					.set({
+						chatId: previousChatId,
+						metadata: sql`CASE WHEN ${tables.message.tools} IS NOT NULL THEN coalesce(${tables.message.metadata}, '{}'::jsonb) || '{"movedToolHistory":true}'::jsonb ELSE ${tables.message.metadata} END`,
+					})
+					.where(later);
+			}
 
-		const [updated] = await tx
-			.update(tables.message)
-			.set({
-				content: body.content ?? null,
-				images: body.images ?? null,
-				audios: body.audios ?? null,
-				reasoning: null,
-				tools: null,
-				sources: null,
-				metadata: null,
-				updatedAt: new Date(),
-			})
-			.where(eq(tables.message.id, messageId))
-			.returning();
+			const [updated] = await tx
+				.update(tables.message)
+				.set({
+					id: crypto.randomUUID(),
+					content: body.content ?? null,
+					images: body.images ?? null,
+					audios: body.audios ?? null,
+					reasoning: null,
+					tools: null,
+					sources: null,
+					metadata: "revision" in input ? { revisedPrompt: true } : null,
+					updatedAt: new Date(),
+				})
+				.where(eq(tables.message.id, messageId))
+				.returning();
 
-		await tx
-			.update(tables.chat)
-			.set({ updatedAt: new Date() })
-			.where(eq(tables.chat.id, id));
+			await tx
+				.update(tables.chat)
+				.set({ updatedAt: new Date() })
+				.where(eq(tables.chat.id, id));
 
-		return updated;
-	});
+			return { updatedMessage: updated, previousChatId };
+		},
+	);
 
 	return c.json({
+		previousChatId,
 		message: {
 			id: updatedMessage.id,
 			role: updatedMessage.role as "user" | "assistant" | "system",

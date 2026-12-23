@@ -1,3 +1,5 @@
+import { useState } from "react";
+
 import { api } from "@/api/client";
 import { Button, ErrorNotice, Loading, Screen } from "@/components/ui";
 import { Chat } from "@/screens/Chat";
@@ -11,21 +13,25 @@ export function Conversation(props: {
 	single?: boolean;
 	onVoice?: () => void;
 	onNewChat?: () => void;
-	onOpenChat: (id: string) => void;
+	onOpenChat: (id: string, exit?: boolean) => void;
 }) {
+	const [hasDraft, setHasDraft] = useState(false);
 	const snapshot = api.useQuery(
 		"get",
 		"/chats/{id}",
 		{
 			params: { path: { id: props.chatId ?? "" } },
 		},
-		{ enabled: !!props.chatId && !props.single },
+		{ enabled: !!props.chatId && !props.single, refetchOnMount: "always" },
 	);
 	if (props.chatId && !props.single) {
-		if (snapshot.isPending) {
+		if (
+			snapshot.isPending ||
+			(!snapshot.isFetchedAfterMount && snapshot.isFetching)
+		) {
 			return <Loading />;
 		}
-		if (snapshot.error) {
+		if (snapshot.error && !hasDraft) {
 			return (
 				<Screen>
 					<ErrorNotice error={snapshot.error} />
@@ -33,11 +39,8 @@ export function Conversation(props: {
 				</Screen>
 			);
 		}
-		if (
-			snapshot.data?.chat.comparisonEnabled ||
-			snapshot.data?.comparisonChatIds.length
-		) {
-			return <Comparison {...props} />;
+		if (hasDraft || snapshot.data?.chat.comparisonEnabled) {
+			return <Comparison {...props} onDraftChange={setHasDraft} />;
 		}
 	}
 	return <Chat {...props} />;

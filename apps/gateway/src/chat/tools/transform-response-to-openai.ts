@@ -13,7 +13,7 @@ import { formatUsedModelForDisplay } from "./resolve-provider-context.js";
 
 import type { RoutingAttempt } from "./retry-with-fallback.js";
 import type { Annotation, ImageObject, SearchResult } from "./types.js";
-import type { Provider } from "@llmgateway/models";
+import type { Provider, ReasoningEffort } from "@llmgateway/models";
 
 export interface CostData {
 	inputCost: number | null;
@@ -49,6 +49,15 @@ export interface ResponseMetadataExtras {
 	 */
 	usedServiceTier?: "flex" | "priority" | null;
 	/**
+	 * The reasoning effort the caller asked for and the one the request sent
+	 * upstream applied, which differ when the model does not take the requested
+	 * one. `applied` is null when nothing was sent and the provider default holds.
+	 */
+	reasoningEffort?: {
+		requested: ReasoningEffort;
+		applied: ReasoningEffort | null;
+	};
+	/**
 	 * True when the body is a gateway response-cache replay rather than a fresh
 	 * upstream call. Only emitted on hits, so a missing key means "not cached".
 	 */
@@ -74,6 +83,12 @@ export function toResponseMetadataExtras(
 			: {}),
 		...(extras.requestedServiceTier || extras.usedServiceTier
 			? { used_service_tier: extras.usedServiceTier ?? null }
+			: {}),
+		...(extras.reasoningEffort
+			? {
+					requested_reasoning_effort: extras.reasoningEffort.requested,
+					used_reasoning_effort: extras.reasoningEffort.applied,
+				}
 			: {}),
 		...(extras.cached ? { cached: true } : {}),
 	};
@@ -438,11 +453,16 @@ export function transformResponseToOpenai(
 	cacheCreation1hTokens: number | null = null,
 	audioInputTokens: number | null = null,
 	serviceTier?: string,
-	options?: { cacheThoughtSignatures?: boolean },
+	options?: {
+		cacheThoughtSignatures?: boolean;
+		/** Model refusal; emitted as `message.refusal`, `content` stays null. */
+		refusal?: string | null;
+	},
 	responseProvider: Provider = usedProvider,
 	searchResults: SearchResult[] | null = null,
 ) {
 	let transformedResponse = json;
+	const refusal = options?.refusal ?? null;
 	annotations = annotations ? toOpenAiAnnotations(annotations) : null;
 
 	const displayModel = () =>
@@ -793,6 +813,7 @@ export function transformResponseToOpenai(
 				choices: singleChoice(
 					{
 						content,
+						...(refusal && { refusal }),
 						...(reasoningContent !== null && {
 							reasoning: reasoningContent,
 						}),
@@ -829,6 +850,7 @@ export function transformResponseToOpenai(
 		case "meta":
 		case "meta-contributor":
 		case "aws-mantle":
+		case "quiver":
 		case "openai": {
 			// OpenAI / Azure / Meta Images API responses (e.g. gpt-image-2):
 			// { created: number, data: [{ b64_json?: string, url?: string }], usage?: {...} }
@@ -852,6 +874,7 @@ export function transformResponseToOpenai(
 					choices: singleChoice(
 						{
 							content,
+							...(refusal && { refusal }),
 							...(images && images.length > 0 && { images }),
 							...(reasoningContent !== null && {
 								reasoning: reasoningContent,

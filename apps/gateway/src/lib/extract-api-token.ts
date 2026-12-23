@@ -6,18 +6,26 @@ const MISSING_API_TOKEN_MESSAGE =
 	"Unauthorized: No API key provided. Expected 'Authorization: Bearer your-api-token' header or 'x-api-key: your-api-token' header";
 
 /**
+ * The token of an `Authorization: Bearer <token>` header. The scheme is
+ * case-insensitive; a header with anything after the token is malformed and
+ * yields nothing, so it can never pick a different key than x-api-key.
+ */
+export function parseBearerToken(
+	authorization: string | null | undefined,
+): string | null {
+	return /^bearer +(\S+)$/i.exec(authorization?.trim() ?? "")?.[1] ?? null;
+}
+
+/**
  * Parses an API token from Authorization or x-api-key headers. Every step of a
  * request must use this parser so they all resolve the same key.
  */
 export function parseApiTokenFromHeaders(
 	header: (name: string) => string | null | undefined,
 ): string | null {
-	const auth = header("Authorization");
-	if (auth) {
-		const split = auth.split("Bearer ");
-		if (split.length === 2 && split[1]) {
-			return split[1];
-		}
+	const bearer = parseBearerToken(header("Authorization"));
+	if (bearer) {
+		return bearer;
 	}
 
 	const xApiKey = header("x-api-key");

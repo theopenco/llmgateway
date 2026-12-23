@@ -4,6 +4,7 @@ import Link from "next/link";
 import { Badge } from "@/lib/components/badge";
 import { applyDiscount, discountFraction, perMillion } from "@/lib/discount";
 import { fetchModels, type ApiModel } from "@/lib/fetch-models";
+import { listMediaOffers, startingMediaPrice } from "@/lib/media-pricing";
 
 import {
 	providers as providerDefinitions,
@@ -79,9 +80,20 @@ export async function RelatedModels({
 			</div>
 			<div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
 				{related.map((model) => {
-					const maxContext = Math.max(
-						...activeMappings(model).map((p) => p.contextSize ?? 0),
+					const mediaOffers = listMediaOffers(
+						model.id,
+						model.output,
+						activeMappings(model),
 					);
+					const mediaPrice = startingMediaPrice(mediaOffers);
+					// A flat-priced media mapping only declares a nominal prompt limit.
+					const maxContext =
+						mediaOffers.length > 0 &&
+						mediaOffers.every(({ pricing }) => pricing.tokenRates.length === 0)
+							? 0
+							: Math.max(
+									...activeMappings(model).map((p) => p.contextSize ?? 0),
+								);
 					const minInput = startingPrice(model, "inputPrice");
 					const minOutput = startingPrice(model, "outputPrice");
 					const discount = Math.max(
@@ -107,9 +119,13 @@ export async function RelatedModels({
 								)}
 								{model.free ? (
 									<span>Free</span>
+								) : mediaPrice ? (
+									<span>{mediaPrice}</span>
 								) : (
+									// Zero token rates mean another unit, not a free model.
 									minInput !== null &&
-									minOutput !== null && (
+									minOutput !== null &&
+									minInput + minOutput > 0 && (
 										<span>
 											${minInput.toFixed(2)} in / ${minOutput.toFixed(2)} out
 											per 1M

@@ -127,6 +127,23 @@ describe("admin flagged payloads", () => {
 		expect(JSON.stringify(await platformAudit())).toContain('"group":"cyber"');
 	});
 
+	test("filters by what the classifier matched on", async () => {
+		const total = async (source: string) =>
+			(await (await request(`${BASE}?source=${source}`)).json()).total;
+		expect(await total("not_recorded")).toBe(1);
+		expect(await total("text_only")).toBe(0);
+		await db
+			.update(tables.contentFilterFlaggedPayload)
+			.set({ matchedInputTypes: ["text"], imageCount: 1 })
+			.where(eq(tables.contentFilterFlaggedPayload.id, ROW_ID));
+		expect(await total("image_attached")).toBe(1);
+		expect(await total("text_only")).toBe(0);
+		expect(await total("image")).toBe(0);
+		expect(JSON.stringify(await platformAudit())).toContain(
+			'"source":"image_attached"',
+		);
+	});
+
 	test("filters by provider and model and returns the billing email", async () => {
 		const all = await (await request(BASE)).json();
 		expect(all.items[0].organizationBillingEmail).toBe("flagged@test.example");
@@ -212,6 +229,22 @@ describe("admin flagged payloads", () => {
 			resourceId: ROW_ID,
 			metadata: { organizationId: ORG_ID, imageIndex: 0 },
 		});
+	});
+
+	test("returns a recorded MD5, and older entries without one still parse", async () => {
+		const imageHashes = [
+			{ index: 1, sha256: "ab", md5: "cd", pdq: "ef", stored: false },
+			// Stored before MD5 was recorded.
+			{ index: 0, sha256: "12", pdq: "34", stored: false },
+		];
+		await db
+			.update(tables.contentFilterFlaggedPayload)
+			.set({ imageCount: 2, imageHashes })
+			.where(eq(tables.contentFilterFlaggedPayload.id, ROW_ID));
+		const res = await request(`${BASE}/${ROW_ID}`);
+		expect(res.status).toBe(200);
+		const view = await res.json();
+		expect(view.item.imageHashes).toEqual(imageHashes);
 	});
 
 	test("returns 404 for images of a payload that kept none", async () => {

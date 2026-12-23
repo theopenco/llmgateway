@@ -6,7 +6,9 @@ import { fetchModels, fetchProviders } from "@/lib/fetch-models";
 import {
 	decodeModelPreference,
 	ESCAPE_MODEL_COOKIE,
+	isRetiredModelPreference,
 } from "@/lib/model-preferences";
+import { isGroupChatModel } from "@/lib/model-studio";
 import { fetchServerData } from "@/lib/server-api";
 
 import {
@@ -37,7 +39,7 @@ export default async function EscapePage({
 }) {
 	const { orgId, projectId, level } = await searchParams;
 	const cookieStore = await cookies();
-	const initialModelPreference = decodeModelPreference(
+	const storedModelPreference = decodeModelPreference(
 		cookieStore.get(ESCAPE_MODEL_COOKIE)?.value,
 	);
 
@@ -86,6 +88,51 @@ export default async function EscapePage({
 						: null,
 				),
 	]);
+
+	const escapeModels = models.filter(isGroupChatModel);
+	// Validate the saved pick before the catalogue is narrowed: a retired or
+	// unplayable model would pass the client's checks against the narrowed
+	// list and leave the game pinned to a model every move rejects. Drop the
+	// pick only when the full catalogue positively shows it cannot play a
+	// text game: present, excluded by the picker filter, and without text
+	// output. A pick missing from the catalogue may be newer than a stale or
+	// empty fallback copy, and one the picker merely hides (e.g. text+image)
+	// still plays; dropping either would make the client overwrite the
+	// preference cookie with the default.
+	const [preferenceTarget = ""] = (storedModelPreference ?? "").split(":");
+	const preferenceModelId = preferenceTarget.includes("/")
+		? preferenceTarget.split("/", 2)[1]
+		: preferenceTarget;
+	const preferenceModel = models.find(
+		(model) => model.id === preferenceModelId,
+	);
+	// Mirrors the gateway's /v1/chat/completions gate: an all-realtime model
+	// is rejected there, so every move would fail.
+	const realtimeOnly =
+		preferenceModel !== undefined &&
+		preferenceModel.mappings.length > 0 &&
+		preferenceModel.mappings.every(
+			(mapping) =>
+				mapping.realtime === true || mapping.realtimeTranscription === true,
+		);
+	const unplayable =
+		preferenceModel !== undefined &&
+		!isGroupChatModel(preferenceModel) &&
+		(!(preferenceModel.output?.includes("text") ?? true) || realtimeOnly);
+	const initialModelPreference =
+		storedModelPreference &&
+		!isRetiredModelPreference(storedModelPreference, models) &&
+		!unplayable
+			? storedModelPreference
+			: null;
+	// A preserved pick the picker filter merely hides (e.g. text+image) must
+	// still resolve to a label and stay selectable, so it rides along.
+	const pickerModels =
+		preferenceModel &&
+		initialModelPreference &&
+		!escapeModels.some((model) => model.id === preferenceModel.id)
+			? [...escapeModels, preferenceModel]
+			: escapeModels;
 
 	let initialProjectsData = (orgIdProjectsData ?? null) as {
 		projects: Project[];
@@ -156,10 +203,12 @@ export default async function EscapePage({
 				/>
 			) : null}
 			<EscapeClient
-				models={models}
+				// Pre-filtered server-side to text chat models, which is all the
+				// game can play, so the multi-MB catalogue never crosses the RSC
+				// boundary (same as the group chat page).
+				models={pickerModels}
 				providers={providers}
 				selectedOrganization={selectedOrganization}
-				projects={projects}
 				selectedProject={selectedProject}
 				initialModelPreference={initialModelPreference}
 				initialLevelId={initialLevelId}

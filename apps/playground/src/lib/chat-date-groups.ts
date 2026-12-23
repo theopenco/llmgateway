@@ -24,7 +24,11 @@ export function formatRelativeDate(
 	const days = differenceInCalendarDays(now, date);
 	if (days <= 0) {
 		const hours = Math.floor((now.getTime() - date.getTime()) / 3_600_000);
-		return hours < 1 ? "Just now" : `${hours}h ago`;
+		const minutes = Math.floor((now.getTime() - date.getTime()) / 60_000);
+		if (minutes < 1) {
+			return "Just now";
+		}
+		return hours < 1 ? `${minutes}m ago` : `${hours}h ago`;
 	}
 	return days === 1 ? DATE_GROUP_LABELS.yesterday : format(date, "MMM d");
 }

@@ -132,7 +132,7 @@ export function CreditsDisplay({
 								className={`h-4 w-4 ${hasNoCredits ? "text-destructive" : isLowCredits ? "text-yellow-500" : "text-muted-foreground"}`}
 							/>
 							<div className="flex flex-col">
-								<span className="text-sm font-medium">Credits</span>
+								<span className="text-sm font-medium">Credits · shared</span>
 								<span
 									className={`text-xs ${hasNoCredits ? "text-destructive" : isLowCredits ? "text-yellow-600" : "text-muted-foreground"}`}
 								>
@@ -140,8 +140,14 @@ export function CreditsDisplay({
 								</span>
 							</div>
 						</div>
-						<span className="text-xs text-muted-foreground">Add</span>
+						<span className="text-xs text-muted-foreground">Top up</span>
 					</button>
+					<Link
+						href="/pricing"
+						className="block px-2 text-xs text-muted-foreground underline-offset-2 hover:underline"
+					>
+						Plans and billing
+					</Link>
 					{topUpMounted && (
 						<TopUpCreditsDialog
 							open={showTopUp}

@@ -44,6 +44,7 @@ interface ChatCompletionsResponse {
 				preceding_tool_calls?: number;
 			}>;
 			refusal?: string | null;
+			refusal_before_content?: boolean;
 			annotations?: Array<Record<string, unknown>>;
 		};
 		finish_reason?: string | null;
@@ -270,6 +271,23 @@ function resolveServedServiceTier(
 			: "default";
 	}
 	return undefined;
+}
+
+/**
+ * Resolve the reasoning effort to report on a response: the one the gateway
+ * sent upstream (null when the provider default holds), or the requested one
+ * when the chat response does not say.
+ */
+export function resolveReasoningEffort(
+	metadata: Record<string, unknown> | undefined,
+	requested: string | null | undefined,
+): string | null {
+	if (metadata?.used_reasoning_effort === undefined) {
+		return requested ?? null;
+	}
+	return typeof metadata.used_reasoning_effort === "string"
+		? metadata.used_reasoning_effort
+		: null;
 }
 
 /**
@@ -513,6 +531,7 @@ export function convertChatResponseToResponses(
 	});
 
 	// Interleave messages and function calls back into their original order.
+	const messagesStart = output.length;
 	let nextMessage = 0;
 	const emitMessagesUpTo = (callsEmitted: number) => {
 		while (
@@ -544,6 +563,29 @@ export function convertChatResponseToResponses(
 	});
 	emitMessagesUpTo(Number.MAX_SAFE_INTEGER);
 
+	// A model refusal arrives as `refusal` instead of `content`; surface it as
+	// the Responses API `refusal` content part rather than an empty output.
+	if (typeof message?.refusal === "string" && message.refusal.trim() !== "") {
+		const refusalItem: ResponsesApiOutput = {
+			type: "message",
+			id: `msg_${shortid(24)}`,
+			role: "assistant",
+			content: [{ type: "refusal", refusal: message.refusal }],
+			status: "completed",
+		};
+		// A refusal the model sent ahead of its text goes before the text.
+		const firstMessage = message.refusal_before_content
+			? output.findIndex(
+					(item, index) => index >= messagesStart && item.type === "message",
+				)
+			: -1;
+		if (firstMessage === -1) {
+			output.push(refusalItem);
+		} else {
+			output.splice(firstMessage, 0, refusalItem);
+		}
+	}
+
 	for (const image of message?.images ?? []) {
 		const url = image.image_url?.url ?? image.url;
 		if (typeof url !== "string") {
@@ -551,6 +593,13 @@ export function convertChatResponseToResponses(
 		}
 		const base64 = getDataImageBase64(url);
 		if (!base64) {
+			continue;
+		}
+		// Arrow's drawing is already in the text as code.
+		if (
+			url.startsWith("data:image/svg+xml") &&
+			message?.content?.includes(Buffer.from(base64, "base64").toString("utf8"))
+		) {
 			continue;
 		}
 		output.push({
@@ -630,7 +679,10 @@ export function convertChatResponseToResponses(
 		top_logprobs: request?.top_logprobs ?? 0,
 		temperature: request?.temperature ?? 1,
 		reasoning: {
-			effort: request?.reasoning?.effort ?? null,
+			effort: resolveReasoningEffort(
+				chatResponse.metadata,
+				request?.reasoning?.effort,
+			),
 			summary: request?.reasoning?.summary ?? null,
 			...(request?.reasoning?.mode && { mode: request.reasoning.mode }),
 			// Only the validated effective context the provider applied is

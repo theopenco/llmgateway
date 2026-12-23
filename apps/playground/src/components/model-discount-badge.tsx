@@ -1,7 +1,7 @@
 import { Badge } from "@/components/ui/badge";
 
 import { discountFraction } from "@llmgateway/shared";
-import { isMappingDeactivated } from "@llmgateway/shared/components";
+import { isMappingDeactivated } from "@llmgateway/shared/deactivation";
 
 import type { ApiModelProviderMapping } from "@/lib/fetch-models";
 

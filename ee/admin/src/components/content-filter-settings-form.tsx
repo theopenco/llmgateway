@@ -22,6 +22,11 @@ import {
 	SelectValue,
 } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
+import {
+	DEFAULT_VIDEO_SAFETY,
+	VideoSafetySettingsFields,
+	type VideoSafetySettings,
+} from "@/components/video-safety-settings-fields";
 import { canWrite } from "@/lib/admin-role";
 import { useAdminRole } from "@/lib/admin-role-context";
 import { apiErrorMessage } from "@/lib/api-error";
@@ -210,14 +215,19 @@ interface ContentFilterSettingsFormProps {
 		moderateEmbeddings: boolean;
 		blockGroups: BlockGroup[] | null;
 		csamScoreThreshold: number;
+		csamBlockScoreThreshold?: number | null;
+		lowTrustImageMinorsThreshold?: number | null;
 		preserveFlaggedPayloads: boolean;
 		preserveFlaggedPayloadsEnterprise: boolean;
 		preserveFlaggedGroups: BlockGroup[];
 		preserveFlaggedImages: boolean;
 		preserveImagesMinorsThreshold: number;
 		hashFlaggedPayloadImages: boolean;
+		storeImageHashes?: boolean;
+		storeVideoHashes?: boolean;
 		childSafetyReview: ChildSafetyReviewSettings;
 		imageSafety: ImageSafetySettings;
+		videoSafety?: VideoSafetySettings;
 		lowTrustSexualImages: LowTrustSexualImagesSettings;
 		providers: ContentFilterProvider[];
 	};
@@ -278,6 +288,13 @@ export function ContentFilterSettingsForm({
 	const [csamThreshold, setCsamThreshold] = useState(
 		String(settings.csamScoreThreshold),
 	);
+	// Empty means "same as the flag bar".
+	const [csamBlockThreshold, setCsamBlockThreshold] = useState(
+		String(settings.csamBlockScoreThreshold ?? ""),
+	);
+	const [gateMinorsThreshold, setGateMinorsThreshold] = useState(
+		String(settings.lowTrustImageMinorsThreshold ?? ""),
+	);
 	const [preserveFlaggedPayloads, setPreserveFlaggedPayloads] = useState(
 		settings.preserveFlaggedPayloads,
 	);
@@ -293,12 +310,25 @@ export function ContentFilterSettingsForm({
 	const [hashImages, setHashImages] = useState(
 		settings.hashFlaggedPayloadImages,
 	);
+	// Null until edited, so another admin's newer value shows after a refresh and
+	// is never saved over.
+	const [imageHashesEdit, setImageHashesEdit] = useState<boolean | null>(null);
+	const storeImageHashes =
+		imageHashesEdit ?? settings.storeImageHashes ?? false;
+	const [videoHashesEdit, setVideoHashesEdit] = useState<boolean | null>(null);
+	const storeVideoHashes =
+		videoHashesEdit ?? settings.storeVideoHashes ?? false;
 	const [imagesMinorsThreshold, setImagesMinorsThreshold] = useState(
 		String(settings.preserveImagesMinorsThreshold),
 	);
-	const [imageSafety, setImageSafety] = useState<ImageSafetySettings>(
-		settings.imageSafety ?? DEFAULT_IMAGE_SAFETY,
-	);
+	const [imageSafety, setImageSafety] = useState<ImageSafetySettings>({
+		...DEFAULT_IMAGE_SAFETY,
+		...settings.imageSafety,
+	});
+	const [videoSafety, setVideoSafety] = useState<VideoSafetySettings>({
+		...DEFAULT_VIDEO_SAFETY,
+		...settings.videoSafety,
+	});
 	const [childSafetyEnabled, setChildSafetyEnabled] = useState(
 		settings.childSafetyReview.enabled,
 	);
@@ -420,6 +450,21 @@ export function ContentFilterSettingsForm({
 			setValidationError("CSAM score threshold must be between 0 and 1.");
 			return;
 		}
+		const optionalBar = (value: string) =>
+			value.trim() === "" ? null : Number(value);
+		const csamBlockScoreThreshold = optionalBar(csamBlockThreshold);
+		const lowTrustImageMinorsThreshold = optionalBar(gateMinorsThreshold);
+		const barValid = (bar: number | null) =>
+			bar === null || (Number.isFinite(bar) && bar >= 0 && bar <= 1);
+		if (
+			!eu &&
+			(!barValid(csamBlockScoreThreshold) ||
+				!barValid(lowTrustImageMinorsThreshold))
+		) {
+			mutation.reset();
+			setValidationError("Child-safety bars must be empty or 0 to 1.");
+			return;
+		}
 		// A disabled field is left out of the save, so the API keeps the stored
 		// value instead of failing validation or overwriting it.
 		const imagesThresholdEditable = preserveFlaggedPayloads && preserveImages;
@@ -448,6 +493,23 @@ export function ContentFilterSettingsForm({
 			setValidationError("Image safety timeout must be 200 to 10000 ms.");
 			return;
 		}
+		const videoTimeoutValid =
+			Number.isInteger(videoSafety.timeoutMs) &&
+			videoSafety.timeoutMs >= 1000 &&
+			videoSafety.timeoutMs <= 30_000;
+		const videoTimeoutEditable =
+			videoSafety.enabled && (!eu || videoSafety.allowInEu);
+		if (!videoTimeoutValid && videoTimeoutEditable) {
+			mutation.reset();
+			setValidationError("Video safety timeout must be 1000 to 30000 ms.");
+			return;
+		}
+		const savedVideoSafety = videoTimeoutValid
+			? videoSafety
+			: {
+					...videoSafety,
+					timeoutMs: (settings.videoSafety ?? DEFAULT_VIDEO_SAFETY).timeoutMs,
+				};
 		const savedImageSafety = timeoutValid
 			? imageSafety
 			: {
@@ -507,10 +569,13 @@ export function ContentFilterSettingsForm({
 			blockGroups: limitGroups ? blockGroups : null,
 			providerIds,
 			imageSafety: savedImageSafety,
+			videoSafety: savedVideoSafety,
 		};
 		const options = {
 			onSuccess: () => {
 				setEnforceEnterprise(savedEnforceEnterprise);
+				setImageHashesEdit(null);
+				setVideoHashesEdit(null);
 				setSavedLowTrust({ enabled: lowTrustEnabled, ...lowTrustNumbers });
 				setSaved(true);
 				router.refresh();
@@ -529,6 +594,15 @@ export function ContentFilterSettingsForm({
 					openaiScope,
 					moderateImages,
 					csamScoreThreshold,
+					// Sent only when changed, like the image settings below.
+					...(csamBlockScoreThreshold !==
+					(settings.csamBlockScoreThreshold ?? null)
+						? { csamBlockScoreThreshold }
+						: {}),
+					...(lowTrustImageMinorsThreshold !==
+					(settings.lowTrustImageMinorsThreshold ?? null)
+						? { lowTrustImageMinorsThreshold }
+						: {}),
 					preserveFlaggedPayloads,
 					preserveFlaggedPayloadsEnterprise:
 						preserveFlaggedPayloads && preserveEnterprise,
@@ -541,6 +615,8 @@ export function ContentFilterSettingsForm({
 					...(hashImages !== settings.hashFlaggedPayloadImages
 						? { hashFlaggedPayloadImages: hashImages }
 						: {}),
+					...(imageHashesEdit !== null ? { storeImageHashes } : {}),
+					...(videoHashesEdit !== null ? { storeVideoHashes } : {}),
 					...(imagesThresholdEditable &&
 					preserveImagesMinorsThreshold !==
 						settings.preserveImagesMinorsThreshold
@@ -721,6 +797,50 @@ export function ContentFilterSettingsForm({
 						</p>
 					</div>
 
+					<div className="space-y-2">
+						<Label htmlFor="content-filter-csam-block-threshold">
+							Child-safety block bar
+						</Label>
+						<Input
+							id="content-filter-csam-block-threshold"
+							className="w-32"
+							inputMode="decimal"
+							placeholder={csamThreshold}
+							value={csamBlockThreshold}
+							disabled={pending || readOnly}
+							onChange={(event) => {
+								setSaved(false);
+								setCsamBlockThreshold(event.target.value);
+							}}
+						/>
+						<p className="text-xs text-muted-foreground">
+							Requests whose only finding is a sexual/minors score at or under
+							this are flagged and kept for review but not blocked. Empty = same
+							as the flag bar.
+						</p>
+					</div>
+
+					<div className="space-y-2">
+						<Label htmlFor="content-filter-gate-minors-threshold">
+							Image gate minors bar
+						</Label>
+						<Input
+							id="content-filter-gate-minors-threshold"
+							className="w-32"
+							inputMode="decimal"
+							placeholder={csamThreshold}
+							value={gateMinorsThreshold}
+							disabled={pending || readOnly}
+							onChange={(event) => {
+								setSaved(false);
+								setGateMinorsThreshold(event.target.value);
+							}}
+						/>
+						<p className="text-xs text-muted-foreground">
+							Image gate minors bar. Empty = flag bar.
+						</p>
+					</div>
+
 					<div className="flex items-center gap-3">
 						<Switch
 							id="content-filter-preserve-flagged"
@@ -783,12 +903,15 @@ export function ContentFilterSettingsForm({
 						/>
 						<div className="space-y-0.5">
 							<Label htmlFor="content-filter-preserve-images">
-								Keep images on a minor signal
+								Keep images on a high OpenAI minors score
 							</Label>
 							<p className="text-xs text-muted-foreground">
-								Off by default. A request with images where any classifier,
-								shadows included, raises a minor signal is preserved with its
-								images, encrypted (up to 10 MiB).
+								Off by default. Keeps a request with its images, encrypted (up
+								to 8 images and 10 MiB), only when OpenAI scores
+								&quot;sexual/minors&quot; at the score below (0.9 by default) or
+								higher. Other classifiers never keep images, so without OpenAI
+								moderation nothing is kept here. Image and video safety findings
+								below keep their images, or videos up to 10 MiB, too.
 							</p>
 						</div>
 					</div>
@@ -811,6 +934,54 @@ export function ContentFilterSettingsForm({
 								Off by default. Preserved requests record SHA-256 and PDQ hashes
 								of their images, which fetches and decodes each image. Off, no
 								image is hashed or decoded.
+							</p>
+						</div>
+					</div>
+
+					<div className="flex items-center gap-3">
+						<Switch
+							id="content-filter-store-image-hashes"
+							checked={storeImageHashes}
+							disabled={pending || readOnly}
+							onCheckedChange={(checked) => {
+								setSaved(false);
+								setImageHashesEdit(checked);
+							}}
+						/>
+						<div className="space-y-0.5">
+							<Label htmlFor="content-filter-store-image-hashes">
+								Store image hashes
+							</Label>
+							<p className="text-xs text-muted-foreground">
+								Off by default. Records SHA-256, MD5 and PDQ of every image a
+								request sends or generates for 30 days, to match hash lists
+								later. Nothing is checked or sent anywhere. Skips the EU
+								gateway, zero data retention and Enterprise organizations; a
+								remote image is never fetched for it.
+							</p>
+						</div>
+					</div>
+
+					<div className="flex items-center gap-3">
+						<Switch
+							id="content-filter-store-video-hashes"
+							checked={storeVideoHashes}
+							disabled={pending || readOnly}
+							onCheckedChange={(checked) => {
+								setSaved(false);
+								setVideoHashesEdit(checked);
+							}}
+						/>
+						<div className="space-y-0.5">
+							<Label htmlFor="content-filter-store-video-hashes">
+								Store video hashes
+							</Label>
+							<p className="text-xs text-muted-foreground">
+								Off by default. Records SHA-256, SHA-1 and MD5 of every video a
+								request sends or generates (up to 256 MiB) for 30 days, to match
+								hash lists later. Nothing is checked. A linked or generated
+								video is downloaded once in the background and never kept. Same
+								exemptions as image hashes.
 							</p>
 						</div>
 					</div>
@@ -839,9 +1010,8 @@ export function ContentFilterSettingsForm({
 							}}
 						/>
 						<p className="text-xs text-muted-foreground">
-							OpenAI &quot;sexual/minors&quot; score, on any input, that counts
-							as a minor signal. An internal classifier child-safety rule, or
-							its minor flag with a sexual rule, always does.
+							OpenAI &quot;sexual/minors&quot; score, on any input, at or above
+							which a request keeps its images.
 						</p>
 					</div>
 
@@ -1327,6 +1497,17 @@ export function ContentFilterSettingsForm({
 				onChange={(value) => {
 					setSaved(false);
 					setImageSafety(value);
+				}}
+				disabled={pending || readOnly}
+				eu={eu}
+				fieldId={fieldId}
+			/>
+
+			<VideoSafetySettingsFields
+				value={videoSafety}
+				onChange={(value) => {
+					setSaved(false);
+					setVideoSafety(value);
 				}}
 				disabled={pending || readOnly}
 				eu={eu}

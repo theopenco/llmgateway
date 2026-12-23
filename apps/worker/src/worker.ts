@@ -44,6 +44,7 @@ import {
 	type LogInsertData,
 	type QueuedLogData,
 	lt,
+	lte,
 	ne,
 	or,
 	organization,
@@ -88,7 +89,12 @@ import {
 import { processNextBenchmarkRun } from "./services/benchmark-runs.js";
 import { processChildSafetyReviewEmails } from "./services/child-safety-review-emails.js";
 import {
+	paysOutsideStripe,
+	processCreditThresholdAlerts,
+} from "./services/credit-balance-alerts.js";
+import {
 	scheduleDailyModelVerifications,
+	scheduleImageLimitReverifications,
 	modelVerificationConcurrency,
 } from "./services/daily-model-verifications.js";
 import { checkFailingCredentialAlerts } from "./services/failing-credential-alerts.js";
@@ -108,6 +114,7 @@ import {
 	runSourceModelStatsBackfillStep,
 	runTenantStatsByokSplitBackfillStep,
 } from "./services/hourly-stats-backfill.js";
+import { cleanupExpiredImageHashRecords } from "./services/image-hash-record-retention.js";
 import { scheduleInferencePilot } from "./services/inference-pilot.js";
 import {
 	excludeLegalHoldOrganizations,
@@ -182,6 +189,7 @@ const AUTO_TOPUP_LOCK_KEY = "auto_topup_check";
 // A pending auto top-up younger than this blocks another one for the org.
 const PENDING_TOP_UP_WINDOW_MS = 60 * 60 * 1000;
 const CREDIT_PROCESSING_LOCK_KEY = "credit_processing";
+const alertTable = tables.creditBalanceAlert;
 // Provider-key statuses that can still spend, so the spend fuse covers them.
 const SPEND_FUSE_STATUSES = ["active", "pending_deletion"] as const;
 const DATA_RETENTION_LOCK_KEY = "data_retention_cleanup";
@@ -1931,7 +1939,42 @@ export async function batchProcessLogs(): Promise<number> {
 							credits: sql`${organization.credits} - ${costStr}`,
 						})
 						.where(eq(organization.id, orgId))
-						.returning({ credits: organization.credits });
+						.returning({
+							credits: organization.credits,
+							// A credit alert to re-arm: fired or pending (claimed), at or below
+							// the balance this debit started from. Same statement, so
+							// orgs without thresholds pay no extra round trip.
+							rearmCreditAlerts: sql<boolean>`exists (select 1 from ${alertTable} where ${alertTable.organizationId} = ${organization.id} and ${alertTable.threshold} <= ${organization.credits} + ${costStr}::numeric and (${alertTable.firedAt} is not null or ${alertTable.pendingBalance} is not null))`,
+						});
+
+					// Re-armed inside the debit's transaction, so it is ordered with
+					// every other debit of this organization by the row lock.
+					if (debited?.rearmCreditAlerts) {
+						await tx
+							.update(alertTable)
+							.set({
+								firedAt: null,
+								pendingBalance: null,
+								epoch: sql`${alertTable.epoch} + 1`,
+							})
+							.where(
+								and(
+									eq(alertTable.organizationId, orgId),
+									lte(
+										alertTable.threshold,
+										new Decimal(debited.credits || "0")
+											.plus(remainingCost)
+											.toString(),
+									),
+									or(
+										isNotNull(alertTable.firedAt),
+										// A claim always sets pendingBalance; a dead worker's
+										// leftover claimedAt must not re-arm on every debit.
+										isNotNull(alertTable.pendingBalance),
+									),
+								),
+							);
+					}
 
 					// The part of this debit a positive balance actually covered,
 					// derived from the row the debit left rather than the earlier
@@ -2279,7 +2322,7 @@ export async function batchProcessLogs(): Promise<number> {
 
 		// Async low-balance alert check (outside transaction, non-blocking)
 		if (deductedOrgIds.length > 0) {
-			void checkLowBalanceAlerts(deductedOrgIds);
+			trackBalanceAlertCheck(checkLowBalanceAlerts(deductedOrgIds));
 		}
 
 		// LLM SDK: enqueue end-user wallet low-balance webhooks (best-effort).
@@ -2314,15 +2357,38 @@ export async function batchProcessLogs(): Promise<number> {
 	return processedCount;
 }
 
+const pendingBalanceAlertChecks = new Set<Promise<void>>();
+
+function trackBalanceAlertCheck(check: Promise<void>): void {
+	pendingBalanceAlertChecks.add(check);
+	void check.finally(() => pendingBalanceAlertChecks.delete(check));
+}
+
+/** Resolves once every balance alert check started so far has settled. */
+export async function flushBalanceAlertChecks(): Promise<void> {
+	await Promise.all(pendingBalanceAlertChecks);
+}
+
+/**
+ * Runs after credits are deducted. Dollar thresholds load with the
+ * organization row (one query); a due one is sent from its stored state, so a
+ * check that fails or never runs is caught up by the next debit's. An
+ * organization with thresholds gets those instead of the percentage alerts.
+ */
 export async function checkLowBalanceAlerts(orgIds: string[]): Promise<void> {
 	try {
-		const orgs = await db
-			.select()
-			.from(organization)
-			.where(inArray(organization.id, orgIds));
+		const orgs = await db.query.organization.findMany({
+			where: { id: { in: orgIds } },
+			with: { creditBalanceAlerts: true },
+		});
 
 		for (const org of orgs) {
 			try {
+				if (org.creditBalanceAlerts.length > 0) {
+					await processCreditThresholdAlerts(org, org.creditBalanceAlerts);
+					continue;
+				}
+
 				// The whole point of these emails is "top up / enable auto-reload";
 				// an org whose auto top-up will refill it does not need either.
 				if (isAutoTopUpEffective(org)) {
@@ -2338,15 +2404,11 @@ export async function checkLowBalanceAlerts(orgIds: string[]): Promise<void> {
 				const ratio = currentBalance / lastTopUp;
 
 				if (ratio < 0.2) {
-					await enqueueLowBalanceEmail(
-						org.id,
-						"low_balance_20",
-						currentBalance,
-					);
+					await enqueueLowBalanceEmail(org, "low_balance_20", currentBalance);
 				}
 
 				if (ratio < 0.05) {
-					await enqueueLowBalanceEmail(org.id, "low_balance_5", currentBalance);
+					await enqueueLowBalanceEmail(org, "low_balance_5", currentBalance);
 				}
 			} catch (error) {
 				logger.error(
@@ -2364,10 +2426,11 @@ export async function checkLowBalanceAlerts(orgIds: string[]): Promise<void> {
 }
 
 async function enqueueLowBalanceEmail(
-	organizationId: string,
+	org: { id: string; plan: string },
 	emailType: "low_balance_20" | "low_balance_5",
 	currentBalance: number,
 ): Promise<void> {
+	const organizationId = org.id;
 	const email = await resolveVerifiedOrgRecipient(organizationId);
 	if (!email) {
 		return;
@@ -2388,7 +2451,7 @@ async function enqueueLowBalanceEmail(
 	// Checked before the dry-run log and the dedup insert so a suppressed
 	// recipient never burns this cycle's slot or emits a "sent" event.
 	if (!(await canSendFollowUp(email, "credit_alerts"))) {
-		logger.info("Low balance alert suppressed by email preferences", {
+		logger.info("Low balance alert skipped for ineligible recipient", {
 			emailType,
 			organizationId,
 		});
@@ -2415,6 +2478,7 @@ async function enqueueLowBalanceEmail(
 		currentBalance,
 		threshold,
 		organizationId,
+		invoiced: await paysOutsideStripe(org),
 	});
 
 	posthog.capture({
@@ -3375,6 +3439,14 @@ async function runDataRetentionLoop() {
 				} catch (error) {
 					logger.error(
 						"Error deleting expired flagged content filter payloads",
+						error instanceof Error ? error : new Error(String(error)),
+					);
+				}
+				try {
+					await cleanupExpiredImageHashRecords(new Date(), isStopRequested);
+				} catch (error) {
+					logger.error(
+						"Error deleting expired image hash records",
 						error instanceof Error ? error : new Error(String(error)),
 					);
 				}
@@ -4647,6 +4719,20 @@ export async function stopWorker(): Promise<boolean> {
 
 	logger.info("All worker loops have exited successfully");
 
+	// Balance alert checks run after a batch commits, outside the loops.
+	const drained = await Promise.race([
+		flushBalanceAlertChecks().then(() => true),
+		new Promise<boolean>((resolve) => {
+			setTimeout(
+				() => resolve(false),
+				Math.max(0, maxWaitTime - (Date.now() - startTime)),
+			).unref();
+		}),
+	]);
+	if (!drained) {
+		logger.warn("Balance alert checks still running at shutdown");
+	}
+
 	// Only set isWorkerRunning = false if all loops exited successfully
 	isWorkerRunning = false;
 	stopFailed = false;
@@ -4742,6 +4828,7 @@ async function runDailyModelVerificationLoop() {
 	try {
 		while (!isStopRequested()) {
 			for (const service of [
+				scheduleImageLimitReverifications,
 				scheduleDailyModelVerifications,
 				deliverModelVerificationRegressions,
 				deliverAirsideVerificationEmails,
