@@ -250,11 +250,21 @@ describe("model requests on keys of an unverified account", () => {
 				body: multipart ? multipart() : JSON.stringify(body),
 			});
 			expect(response.status).toBe(403);
-			expect(JSON.stringify(await response.json())).toContain(
-				KEY_EMAIL_NOT_VERIFIED_MESSAGE,
-			);
+			const refusal = JSON.stringify(await response.json());
+			expect(refusal).toContain(KEY_EMAIL_NOT_VERIFIED_MESSAGE);
+			expect(refusal).toContain(`"${EMAIL_NOT_VERIFIED_CODE}"`);
 		},
 	);
+
+	test("an expired key is refused as expired, not as on hold", async () => {
+		await setSetting({ unverifiedKeys: "enforce" });
+		await db
+			.update(tables.apiKey)
+			.set({ expiresAt: new Date(Date.now() - 60_000) })
+			.where(eq(tables.apiKey.id, "regular-key"));
+		await clearCache();
+		expect((await complete("regular")).status).toBe(401);
+	});
 
 	test("the account gate covers the Lounge key and leaves API keys working", async () => {
 		await setSetting({ unverifiedActions: "all" });

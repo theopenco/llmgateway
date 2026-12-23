@@ -1,3 +1,4 @@
+import { assertApiKeyNotExpired } from "@/lib/api-key-usage-limits.js";
 import {
 	findApiKeyByToken,
 	findKeyCreatorVerification,
@@ -16,8 +17,10 @@ import {
 	unverifiedActionVerdict,
 } from "@llmgateway/shared/unverified-accounts";
 
+import type { ApiKey } from "@llmgateway/db";
+
 interface Restriction {
-	apiKeyId: string;
+	key: ApiKey;
 	organizationId: string | undefined;
 	refuse: boolean;
 	message: string;
@@ -66,7 +69,7 @@ async function loadRestriction(token: string): Promise<Restriction | null> {
 	}
 	const refusedAsAction = verdict === "refuse";
 	return {
-		apiKeyId: key.id,
+		key,
 		organizationId,
 		refuse: refusedAsAction || keysMode === "enforce",
 		message: refusedAsAction
@@ -100,12 +103,14 @@ export async function assertKeyCreatorVerified(
 		return;
 	}
 	logger.warn("API key of an unverified account used", {
-		apiKeyId: restriction.apiKeyId,
+		apiKeyId: restriction.key.id,
 		organizationId: restriction.organizationId,
 		refused: restriction.refuse,
 		path,
 	});
 	if (restriction.refuse) {
+		// Verifying does not bring an expired key back, so that answer comes first.
+		assertApiKeyNotExpired(restriction.key);
 		throw new CodedHTTPException(403, {
 			message: restriction.message,
 			code: EMAIL_NOT_VERIFIED_CODE,

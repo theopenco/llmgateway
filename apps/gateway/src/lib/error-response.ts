@@ -196,7 +196,14 @@ export function renderGatewayError(
 ) {
 	const jsonStatus = status as ContentfulStatusCode;
 	if (c.req.path.startsWith("/v1/messages")) {
-		return c.json(buildAnthropicErrorBody({ message, status }), jsonStatus);
+		return c.json(
+			buildAnthropicErrorBody({
+				message,
+				status,
+				...(code && { details: { error_code: code } }),
+			}),
+			jsonStatus,
+		);
 	}
 	return c.json(buildOpenAIErrorBody({ message, status, code }), jsonStatus);
 }
