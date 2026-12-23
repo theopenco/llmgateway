@@ -209,6 +209,17 @@ export async function syncGrowthReplies(
 			replacedContact: replaced || (threads.get(id)?.replacedContact ?? false),
 		});
 	}
+	// Whether a bounce in a send's thread is the current contact's: the address
+	// it names, else whoever the thread was sent to.
+	const bouncedFor = (
+		message: CrmMailHeaders,
+		thread: { prospectId: string; replacedContact: boolean },
+	) =>
+		message.failedRecipients.length > 0
+			? message.failedRecipients
+					.map(mailboxKey)
+					.includes(mailboxKey(byId.get(thread.prospectId)!.contactEmail!))
+			: !thread.replacedContact;
 	const mailboxes = new Set(
 		integrations.map((row) => row.accountEmail.toLowerCase()),
 	);
@@ -255,6 +266,9 @@ export async function syncGrowthReplies(
 				const q = `{${batch.map((email) => `from:${email}`).join(" ")}} after:${Math.floor(since / 1000)} -in:spam -in:trash`;
 				const found = await searchGmailMessages(row, q);
 				for (const message of found.messages) {
+					if (message.from && isOwnAddress(message.from.email, mailboxes)) {
+						continue;
+					}
 					for (const prospect of byMailbox.get(
 						mailboxKey(message.from?.email ?? ""),
 					) ?? []) {
@@ -288,8 +302,7 @@ export async function syncGrowthReplies(
 					if (
 						message.from &&
 						!isOwnAddress(message.from.email, mailboxes) &&
-						// The old contact's address failed, not the current one.
-						!(message.bounce && t.replacedContact)
+						!(message.bounce && !bouncedFor(message, t))
 					) {
 						consider(
 							byId.get(t.prospectId)!,

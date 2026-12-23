@@ -55,8 +55,9 @@ with a 409 (`Send blocked: …`) when:
   colleague wrote;
 - the contact (matched by mailbox: case, `+tag` and Gmail dots ignored) was
   emailed in the last `OUTREACH_RECENT_CONTACT_DAYS` (default 3), unless they
-  answered since; for new outreach, anyone at the company counts, and a
-  dry-run Growth step does not;
+  answered since. An email counts for the people it went to, not for everyone
+  on its thread. For new outreach, anyone at the company counts. A dry-run
+  Growth step is no email;
 - a connected mailbox could not be checked.
 
 `override: { reason }` sends anyway; it is logged and noted on the account.
@@ -93,7 +94,9 @@ its CRM account, adding a cold prospect to the CRM as a lead. Auto-replies
 (by header only: `Auto-Submitted`, `X-Autoreply`, `X-Autorespond`,
 `Precedence: auto_reply` or a null `Return-Path`; a subject proves nothing)
 are noted on the prospect, not counted; a bounce marks the prospect bounced,
-unless the bounced send went to a contact the prospect has since replaced.
+unless it names another failed address (`X-Failed-Recipients`) or, naming none,
+the send went to a contact the prospect has since replaced. Our own mail is
+never a reply.
 An out-of-office without those headers counts as a reply on purpose: it only
 stops the sequence (and makes a cold prospect a CRM lead), and nothing is sent.
 The sync reads up to 1,000 messages per search. Past that it searches each

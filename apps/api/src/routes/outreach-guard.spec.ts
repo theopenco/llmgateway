@@ -1329,6 +1329,17 @@ describe("outreach send guard", () => {
 		await redisClient.del(key);
 	});
 
+	it("answers a send that went out even when Redis never answers the release", async () => {
+		fakeGmail([]);
+		const target = await prospect("cto@initech.dev", "Initech");
+		const release = vi
+			.spyOn(redisClient, "eval")
+			.mockReturnValue(new Promise(() => undefined));
+		expect((await growthSend(target.id)).status).toBe(200);
+		release.mockRestore();
+		await redisClient.del("outreach-lock:outreach-contact:cto@initech.dev");
+	});
+
 	it("treats an unsubscribe as covering +tag variants of the address", async () => {
 		fakeGmail([]);
 		await db
@@ -2563,6 +2574,11 @@ describe("outreach send guard", () => {
 			expect(accountEmailSend).not.toHaveBeenCalled();
 		});
 
+		const elsewhere = (m: FakeMessage): FakeMessage => ({
+			...m,
+			threadId: `t-${m.id}`,
+		});
+
 		const bounce = () =>
 			between("bounce", "mailer-daemon@googlemail.com", US, DAY);
 
@@ -2583,16 +2599,33 @@ describe("outreach send guard", () => {
 			expect(await statusOf(target.id)).toBe("bounced");
 		});
 
+		it.each([
+			{ failed: "cfo@globex.dev", status: "contacted" },
+			{ failed: THEM, status: "bounced" },
+		])(
+			"takes the failed address from the bounce: $failed leaves the contact $status",
+			async ({ failed, status }) => {
+				const target = await contacted(THEM, THEM);
+				fakeGmail([
+					{ ...bounce(), headers: { "X-Failed-Recipients": failed } },
+				]);
+				await sync();
+				expect(await statusOf(target.id)).toBe(status);
+			},
+		);
+
+		it("never takes our own mail for a reply", async () => {
+			const target = await contacted(US, US);
+			fakeGmail([elsewhere(between("ours", US, THEM, DAY))]);
+			expect(await sync()).toMatchObject({ checked: 1, matched: 0 });
+			expect(await statusOf(target.id)).toBe("contacted");
+		});
+
 		it("still stops the sequence when a replaced contact answers", async () => {
 			const target = await contacted("cfo@globex.dev", THEM);
 			fakeGmail([between("late-answer", THEM, US, DAY)]);
 			expect(await sync()).toMatchObject({ matched: 1 });
 			expect(await statusOf(target.id)).toBe("replied");
-		});
-
-		const elsewhere = (m: FakeMessage): FakeMessage => ({
-			...m,
-			threadId: `t-${m.id}`,
 		});
 
 		it("finds a reply behind a page of auto-replies", async () => {
@@ -2713,6 +2746,29 @@ describe("outreach send guard", () => {
 			]);
 			expect((await accountEmail()).status).toBe(200);
 			expect(accountEmailSend).toHaveBeenCalledTimes(1);
+		});
+
+		it("does not take an answer to a colleague in the thread for an answer to them", async () => {
+			await seedCustomer([
+				theirs("b1", Date.now() - SIX_DAYS, "Question"),
+				{ ...ours("b2", Date.now() - FIVE_DAYS), to: "ceo@umbrella.example" },
+			]);
+			const res = await accountEmail();
+			expect(res.status).toBe(409);
+			expect(await messageOf(res)).toContain(
+				"billing@umbrella.example wrote on",
+			);
+			expect(accountEmailSend).not.toHaveBeenCalled();
+		});
+
+		it("keeps the cooldown when a later email in the thread went to a colleague", async () => {
+			await seedCustomer([
+				ours("b1", Date.now() - DAY),
+				{ ...ours("b2", Date.now() - HOUR), to: "ceo@umbrella.example" },
+			]);
+			const res = await accountEmail();
+			expect(res.status).toBe(409);
+			expect(await messageOf(res)).toContain("wait 3 days between emails");
 		});
 
 		it("refuses a lost account and an unsubscribed customer's marketing first, override or not", async () => {

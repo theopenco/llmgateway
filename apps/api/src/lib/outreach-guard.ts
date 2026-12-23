@@ -1,4 +1,5 @@
 import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
+import { setTimeout as sleep } from "node:timers/promises";
 
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
@@ -6,8 +7,8 @@ import { z } from "zod";
 import {
 	GMAIL_INBOUND_REF,
 	isOwnAddress,
-	listGmailThreads,
 	searchGmailMessagePage,
+	searchGmailThreads,
 } from "@/lib/crm-integrations.js";
 
 import {
@@ -458,7 +459,7 @@ async function loadMailEvents(
 				}
 				const found = await Promise.all(
 					searches.map(([emails, domain, max]) =>
-						listGmailThreads(row, emails, domain, max),
+						searchGmailThreads(row, emails, domain, max),
 					),
 				);
 				for (const thread of found.flat()) {
@@ -466,27 +467,26 @@ async function loadMailEvents(
 						continue;
 					}
 					seen.add(thread.threadId);
-					// An auto-reply or bounce neither answers us nor undoes our email.
-					const last = thread.lastPersonal;
-					if (!last) {
-						continue;
-					}
-					const outbound =
-						!!last.from && isOwnAddress(last.from.email, mailboxes);
-					// A reply counts for its sender only; our email for everyone on
-					// the thread.
-					const contacts =
-						outbound || !last.from
-							? thread.participants
-									.map((p) => p.email)
+					for (const message of thread.messages) {
+						// An auto-reply or bounce neither answers us nor undoes our email.
+						if (!message.from || message.automated) {
+							continue;
+						}
+						const outbound = isOwnAddress(message.from.email, mailboxes);
+						// A reply counts for its sender; our email for those it went to,
+						// not for everyone else on the thread.
+						const contacts = outbound
+							? [...message.to, ...message.cc]
+									.map((a) => a.email)
 									.filter((email) => !isOwnAddress(email, mailboxes))
-							: [last.from.email];
-					events.push({
-						at: new Date(last.at),
-						direction: outbound ? "out" : "in",
-						contacts: contacts.map(mailboxKey),
-						where: row.accountEmail,
-					});
+							: [message.from.email];
+						events.push({
+							at: new Date(message.date),
+							direction: outbound ? "out" : "in",
+							contacts: contacts.map(mailboxKey),
+							where: row.accountEmail,
+						});
+					}
 				}
 			} catch (error) {
 				// Unchecked mail could hide a reply, so it blocks the send.
@@ -922,6 +922,7 @@ export async function enforceSendGuard(
 // Longer than a send's slowest path (token refresh, mailbox searches and the
 // send, each capped at 20 s), so the lock outlives the send it guards.
 const OUTREACH_LOCK_TTL_MS = 5 * 60_000;
+const RELEASE_TIMEOUT_MS = 2000;
 const RELEASE_LOCK = `if redis.call("get", KEYS[1]) == ARGV[1] then return redis.call("del", KEYS[1]) end return 0`;
 
 /**
@@ -962,18 +963,18 @@ export async function withOutreachLock<T>(
 		}
 		return await send();
 	} finally {
-		// In parallel, so a slow Redis delays a sent email's response once.
-		// A failed release must not turn a sent email into an error; the lock
-		// then expires with its TTL.
+		// In parallel and with a deadline, so a slow or silent Redis delays a sent
+		// email's response once and briefly. A failed release must not turn a sent
+		// email into an error; the lock then expires with its TTL.
 		const released = await Promise.allSettled(
 			held.map(
 				async (key) =>
-					await redisClient.eval(
-						RELEASE_LOCK,
-						1,
-						`outreach-lock:${key}`,
-						owner,
-					),
+					await Promise.race([
+						redisClient.eval(RELEASE_LOCK, 1, `outreach-lock:${key}`, owner),
+						sleep(RELEASE_TIMEOUT_MS, undefined, { ref: false }).then(() => {
+							throw new Error("Redis did not answer in time");
+						}),
+					]),
 			),
 		);
 		for (const [i, result] of released.entries()) {

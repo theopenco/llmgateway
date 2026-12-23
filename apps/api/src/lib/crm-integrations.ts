@@ -534,8 +534,6 @@ export interface CrmMailThreadSummary {
 	lastFrom: MailAddress | null;
 	// The last message is an auto-reply or bounce.
 	lastAutomated: boolean;
-	// The last message that is neither, ours or theirs.
-	lastPersonal: { at: string; from: MailAddress | null } | null;
 	participants: MailAddress[];
 	messageCount: number;
 	unread: boolean;
@@ -554,6 +552,7 @@ const METADATA_HEADERS = [
 	"Precedence",
 	"Content-Type",
 	"Return-Path",
+	"X-Failed-Recipients",
 ];
 
 /**
@@ -571,12 +570,13 @@ export function gmailQueryFor(
 	return `{${terms.join(" ")}} -in:spam -in:trash`;
 }
 
-export async function listGmailThreads(
+/** The newest threads with an account, each with its messages, oldest first. */
+export async function searchGmailThreads(
 	row: CrmIntegrationRow,
 	emails: string[],
 	domain?: string | null,
 	max = 20,
-): Promise<CrmMailThreadSummary[]> {
+): Promise<{ threadId: string; messages: CrmMailMessage[] }[]> {
 	if (!emails.length && !domain) {
 		return [];
 	}
@@ -606,13 +606,23 @@ export async function listGmailThreads(
 			})) as GmailThread;
 		}),
 	);
-	return threads.flatMap((thread) => {
-		const messages = (thread.messages ?? []).map(serializeMessage);
+	return threads.map((thread) => ({
+		threadId: thread.id,
+		messages: (thread.messages ?? []).map(serializeMessage),
+	}));
+}
+
+export async function listGmailThreads(
+	row: CrmIntegrationRow,
+	emails: string[],
+	domain?: string | null,
+): Promise<CrmMailThreadSummary[]> {
+	const threads = await searchGmailThreads(row, emails, domain);
+	return threads.flatMap(({ threadId, messages }) => {
 		const last = messages.at(-1);
 		if (!last) {
 			return [];
 		}
-		const personal = messages.filter((m) => !m.automated).at(-1);
 		const participants = new Map<string, MailAddress>();
 		for (const m of messages) {
 			for (const a of [m.from, ...m.to, ...m.cc]) {
@@ -625,15 +635,12 @@ export async function listGmailThreads(
 			{
 				integrationId: row.id,
 				mailbox: row.accountEmail,
-				threadId: thread.id,
+				threadId,
 				subject: messages.find((m) => m.subject)?.subject ?? "(no subject)",
 				snippet: last.snippet,
 				lastAt: last.date,
 				lastFrom: last.from,
 				lastAutomated: last.automated,
-				lastPersonal: personal
-					? { at: personal.date, from: personal.from }
-					: null,
 				participants: [...participants.values()],
 				messageCount: messages.length,
 				unread: messages.some((m) => m.unread),
@@ -663,6 +670,8 @@ export interface CrmMailHeaders {
 	date: string;
 	// A delivery failure report (mailer-daemon, postmaster, DSN).
 	bounce: boolean;
+	// The addresses a bounce names as failed; empty when it names none.
+	failedRecipients: string[];
 	// Sent by a machine on the person's behalf: out-of-office, auto-reply.
 	automatic: boolean;
 	// Either of the two: not a person writing.
@@ -715,6 +724,9 @@ function mailHeaders(message: GmailMessage): CrmMailHeaders {
 		subject: header(message, "Subject"),
 		date: new Date(Number(message.internalDate ?? 0)).toISOString(),
 		...machine,
+		failedRecipients: parseAddresses(
+			header(message, "X-Failed-Recipients"),
+		).map((a) => a.email),
 		automated: machine.automatic || machine.bounce,
 	};
 }
