@@ -1,2 +1,2 @@
--- No-op: filled in one provider's Airside claim, provider data that does not belong in migrations.
+-- No-op: filled in the Airside claim of one named provider, Runware; provider-specific data does not belong in migrations.
 SELECT 1;

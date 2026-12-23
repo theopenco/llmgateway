@@ -1,2 +1,2 @@
--- No-op: cleaned up rows of one removed provider, provider data that does not belong in migrations.
+-- No-op: hid the removed azure-ai-foundry provider and dropped its id and key options from saved settings; provider-specific data does not belong in migrations.
 SELECT 1;

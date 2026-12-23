@@ -1,2 +1,2 @@
--- No-op: filled in two providers' Airside claims, provider data that does not belong in migrations.
+-- No-op: filled in the Airside claims of two named providers, Consensus Protocol and Gonka24, and linked the first one's managed key; provider-specific data does not belong in migrations.
 SELECT 1;
