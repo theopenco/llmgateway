@@ -209,20 +209,36 @@ export async function syncGrowthReplies(
 			replacedContact: replaced || (threads.get(id)?.replacedContact ?? false),
 		});
 	}
-	// Whether a bounce in a send's thread is the current contact's: the address
-	// it names, else whoever the thread was sent to.
-	const bouncedFor = (
-		message: CrmMailHeaders,
-		thread: { prospectId: string; replacedContact: boolean },
-	) =>
-		message.failedRecipients.length > 0
-			? message.failedRecipients
-					.map(mailboxKey)
-					.includes(mailboxKey(byId.get(thread.prospectId)!.contactEmail!))
-			: !thread.replacedContact;
 	const mailboxes = new Set(
 		integrations.map((row) => row.accountEmail.toLowerCase()),
 	);
+	// Whether a bounce in a send's thread is the current contact's: the address
+	// it names, else only if we had mailed nobody but them there.
+	const bouncedFor = (
+		bounce: CrmMailHeaders,
+		thread: { prospectId: string; replacedContact: boolean },
+		messages: CrmMailHeaders[],
+	) => {
+		const contact = mailboxKey(byId.get(thread.prospectId)!.contactEmail!);
+		if (bounce.failedRecipients.length > 0) {
+			return bounce.failedRecipients.map(mailboxKey).includes(contact);
+		}
+		return (
+			!thread.replacedContact &&
+			messages
+				.filter(
+					(m) =>
+						m.date <= bounce.date &&
+						!!m.from &&
+						isOwnAddress(m.from.email, mailboxes),
+				)
+				.flatMap((m) => m.recipients)
+				.every(
+					(email) =>
+						mailboxKey(email) === contact || isOwnAddress(email, mailboxes),
+				)
+		);
+	};
 	const matches = new Map<string, ReplyMatch>();
 	const autoReplies = new Map<string, ReplyMatch>();
 	const consider = (
@@ -298,11 +314,12 @@ export async function syncGrowthReplies(
 				if (t.mailbox !== own) {
 					continue;
 				}
-				for (const message of await getGmailThreadHeaders(row, t.threadId)) {
+				const messages = await getGmailThreadHeaders(row, t.threadId);
+				for (const message of messages) {
 					if (
 						message.from &&
 						!isOwnAddress(message.from.email, mailboxes) &&
-						!(message.bounce && !bouncedFor(message, t))
+						!(message.bounce && !bouncedFor(message, t, messages))
 					) {
 						consider(
 							byId.get(t.prospectId)!,

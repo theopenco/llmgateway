@@ -2614,6 +2614,23 @@ describe("outreach send guard", () => {
 			},
 		);
 
+		it.each([
+			{ copied: "before", age: TWO_DAYS - HOUR, status: "contacted" },
+			{ copied: "only after", age: HOUR, status: "bounced" },
+		])(
+			"leaves the contact $status on a bounce that names nobody when a colleague was copied $copied it",
+			async ({ age, status }) => {
+				const target = await contacted(THEM, THEM);
+				fakeGmail([
+					between("first", US, THEM, TWO_DAYS),
+					between("copied", US, THEM, age, { Cc: "cfo@globex.dev" }),
+					bounce(),
+				]);
+				expect(await sync()).toMatchObject({ errors: [] });
+				expect(await statusOf(target.id)).toBe(status);
+			},
+		);
+
 		it("never takes our own mail for a reply", async () => {
 			const target = await contacted(US, US);
 			fakeGmail([elsewhere(between("ours", US, THEM, DAY))]);

@@ -544,6 +544,7 @@ const METADATA_HEADERS = [
 	"From",
 	"To",
 	"Cc",
+	"Bcc",
 	"Date",
 	"Message-ID",
 	"Auto-Submitted",
@@ -666,6 +667,8 @@ export interface CrmMailHeaders {
 	id: string;
 	threadId: string;
 	from: MailAddress | null;
+	// Everyone it was sent to: To, Cc and, on our own mail, Bcc.
+	recipients: string[];
 	subject: string;
 	date: string;
 	// A delivery failure report (mailer-daemon, postmaster, DSN).
@@ -721,6 +724,9 @@ function mailHeaders(message: GmailMessage): CrmMailHeaders {
 		id: message.id,
 		threadId: message.threadId,
 		from: parseAddresses(header(message, "From"))[0] ?? null,
+		recipients: ["To", "Cc", "Bcc"].flatMap((name) =>
+			parseAddresses(header(message, name)).map((a) => a.email),
+		),
 		subject: header(message, "Subject"),
 		date: new Date(Number(message.internalDate ?? 0)).toISOString(),
 		...machine,
