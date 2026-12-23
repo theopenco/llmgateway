@@ -814,7 +814,7 @@ When using model ID routing (without a provider prefix), LLMGateway automaticall
 Request → Provider A (500 error) → Provider B (200 OK) → Response
 ```
 
-Both streaming and non-streaming requests support automatic retry. A streaming request is retried when the provider fails before sending any output, including an error event or a dropped connection that follows only stream lifecycle events such as `response.created` or the start of a reasoning block with no visible text yet. On some providers the opening chunk already counts as output, even without text. A stream that the provider closes normally without any output is not retried on another provider, and neither is a failure after more than 4 MB of events without output. Until the first output arrives, the stream carries only keepalive comments. Once output has reached the client, a later error ends the stream instead.
+Both streaming and non-streaming requests support automatic retry. A streaming request is retried when the provider fails before sending any output, including an error event or a dropped connection that follows only stream lifecycle events such as `response.created` or the start of a reasoning block with no visible text yet. On some providers the opening chunk already counts as output, even without text. A failure is no longer retried after about 4 MB of events without output. Outside model chains (`models`), a stream that the provider closes normally without any output is not retried either. Until the first output arrives, the stream carries only keepalive comments. Once output has reached the client, a later error ends the stream instead.
 
 ### What Triggers a Retry
 
