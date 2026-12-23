@@ -50,6 +50,33 @@ export function loungeMessage(
 	return { id: message.id, role: message.role, parts };
 }
 
+/**
+ * Not every version of the API takes a system message inside a conversation,
+ * so the instructions open the first question instead.
+ */
+function leadWithInstructions(messages: LoungeMessage[]): LoungeMessage[] {
+	const instructions = messages.flatMap((message) =>
+		message.role === "system" ? message.parts : [],
+	);
+	if (!instructions.length) {
+		return messages;
+	}
+	const conversation = messages.filter((message) => message.role !== "system");
+	const first = conversation.findIndex((message) => message.role === "user");
+	return conversation.map((message, index) =>
+		index === first
+			? {
+					...message,
+					parts: [
+						{ type: "text", text: "Follow these instructions in every reply:" },
+						...instructions,
+						...message.parts,
+					],
+				}
+			: message,
+	);
+}
+
 function stringField(event: Record<string, unknown>, key: string) {
 	if (typeof event[key] !== "string") {
 		throw new Error("The model returned an invalid stream event.");
@@ -290,7 +317,7 @@ export async function generateLoungeReply({
 				client.POST("/lounge/chat", {
 					body: {
 						model,
-						messages,
+						messages: leadWithInstructions(messages),
 						connectors,
 						temperature: settings.temperature,
 						maxTokens: settings.maxTokens,

@@ -191,6 +191,54 @@ test("uses active connectors and the selected project's key", async () => {
 	);
 });
 
+test("instructions travel inside the first question", async () => {
+	jest.mocked(client.GET).mockResolvedValue({
+		data: {
+			connectors: [
+				{ id: "gmail", available: true, connected: true, enabled: true },
+			],
+		},
+		response: new Response(),
+	});
+	jest
+		.mocked(client.POST)
+		.mockResolvedValue({ data: "", response: new Response() });
+	const text = (value: string) => ({ type: "text", text: value });
+	await generateLoungeReply({
+		projectId: "project",
+		model: "auto",
+		messages: [
+			{ id: "system", role: "system", parts: [text("Skill: Short answers")] },
+			{ id: "one", role: "user", parts: [text("Hi")] },
+			{ id: "two", role: "assistant", parts: [text("Hello")] },
+			{ id: "three", role: "user", parts: [text("Any mail?")] },
+		],
+		settings: { systemPrompt: "", reasoningEffort: "auto", webSearch: false },
+		signal: new AbortController().signal,
+		onReply: jest.fn(),
+	});
+	expect(client.POST).toHaveBeenCalledWith(
+		"/lounge/chat",
+		expect.objectContaining({
+			body: expect.objectContaining({
+				messages: [
+					{
+						id: "one",
+						role: "user",
+						parts: [
+							text("Follow these instructions in every reply:"),
+							text("Skill: Short answers"),
+							text("Hi"),
+						],
+					},
+					{ id: "two", role: "assistant", parts: [text("Hello")] },
+					{ id: "three", role: "user", parts: [text("Any mail?")] },
+				],
+			}),
+		}),
+	);
+});
+
 describe("a key renewed by another device", () => {
 	const refused = new Error(
 		"The model could not complete this response. Please try again.",
