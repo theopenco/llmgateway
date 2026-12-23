@@ -256,11 +256,31 @@ function internalCallOutcome(
 }
 
 /**
+ * Count one upstream attempt of a call the gateway made for itself, for the
+ * credential dashboard. `status` 0 is a network error or timeout. Call it
+ * directly for an attempt that must not affect the credential's health.
+ */
+export function countInternalCall(
+	{ id }: Pick<ContentFilterCredential, "id">,
+	model: string,
+	status: number,
+	errorText?: string,
+): void {
+	if (id.startsWith(ENV_CREDENTIAL_ID_PREFIX)) {
+		return;
+	}
+	void recordInternalCredentialCall({
+		providerKeyId: id,
+		model,
+		outcome: internalCallOutcome(status, errorText),
+	});
+}
+
+/**
  * Report the upstream answer to a call the gateway made for itself. `status` 0
  * is a network error or timeout.
  *
- * Every managed credential gets the call counted under `model`, which is what
- * the credential dashboard shows for it. An internal-only one also has its
+ * Every managed credential gets the call counted under `model`. An internal-only one also has its
  * health tracked: customer traffic does that for a shared one, and without it
  * a revoked internal-only credential would keep being picked and every check
  * would fail. A 429 only starts a cooldown.
@@ -272,13 +292,7 @@ export function reportContentFilterCredentialResult(
 	errorText?: string,
 ): void {
 	const { id, internalOnly } = credential;
-	if (!id.startsWith(ENV_CREDENTIAL_ID_PREFIX)) {
-		void recordInternalCredentialCall({
-			providerKeyId: id,
-			model,
-			outcome: internalCallOutcome(status, errorText),
-		});
-	}
+	countInternalCall(credential, model, status, errorText);
 	if (!internalOnly) {
 		return;
 	}

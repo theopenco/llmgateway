@@ -42,7 +42,7 @@ export async function recordInternalCredentialCall({
 }: InternalCredentialCall): Promise<void> {
 	try {
 		const hour = Math.floor(now / HOUR_MS);
-		await redisClient
+		const results = await redisClient
 			.pipeline()
 			.hincrby(
 				INTERNAL_CREDENTIAL_CALLS_KEY,
@@ -52,6 +52,11 @@ export async function recordInternalCredentialCall({
 			)
 			.expire(INTERNAL_CREDENTIAL_CALLS_KEY, TTL_SECONDS)
 			.exec();
+		// A failed command resolves with its error instead of rejecting.
+		const failed = results?.find(([error]) => error)?.[0];
+		if (failed) {
+			throw failed;
+		}
 	} catch (error) {
 		logger.error("Failed to record internal credential call", error as Error);
 	}

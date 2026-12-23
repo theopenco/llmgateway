@@ -15,8 +15,11 @@ import {
 	resetContentFilterCredentialCooldowns,
 	resolveContentFilterCredential,
 } from "@/chat/tools/content-filter-credential.js";
+import { runInternalWebSearch } from "@/chat/tools/internal-web-search.js";
+import { classifyRequest } from "@/chat/tools/jev-request-classifier.js";
 import { checkOpenAIContentFilter } from "@/chat/tools/openai-content-filter.js";
 import { resolvePlatformCredential } from "@/chat/tools/resolve-platform-credential.js";
+import { planWebSearch } from "@/chat/tools/web-search-planner.js";
 
 import {
 	encryptProviderKeyForStorage,
@@ -51,6 +54,8 @@ import {
 	withModelRateLimitedManagedKeyIds,
 } from "./cached-queries.js";
 import { withManagedKeySelection } from "./managed-key-selection.js";
+
+import type { ClassifierRequestContext } from "@/chat/tools/log-classifier-usage.js";
 
 const ORG_ID = "test-org-managed-keys";
 
@@ -367,6 +372,99 @@ describe("managed credential traffic scope", () => {
 				[`shared|${outcome}|test-model`]: 1,
 			}),
 		);
+	});
+
+	describe("calls without an upstream answer", () => {
+		const upstreams = {
+			"google-ai-studio": {
+				model: "gemini-3.1-flash-lite",
+				call: () =>
+					planWebSearch([{ role: "user", content: "q" }], true, "req"),
+			},
+			perplexity: {
+				model: "perplexity-web-search",
+				call: () =>
+					runInternalWebSearch(
+						"perplexity",
+						["q"],
+						{ type: "web_search" },
+						"req",
+					),
+			},
+			typesafe: {
+				model: "jev-1.13.0",
+				call: () =>
+					classifyRequest(
+						{
+							messages: [{ role: "user", content: "q" }],
+							toolNames: [],
+							hasImages: false,
+							estimatedInputTokens: 1,
+							candidates: [{ id: "m", name: "M", band: "low" }],
+						},
+						{
+							requestId: "req",
+							project: { id: "project", organizationId: ORG_ID },
+							apiKey: { id: "key" },
+							requestedModel: "smart",
+						} as unknown as ClassifierRequestContext,
+					),
+			},
+		};
+		const fetchMock = vi.fn<typeof fetch>();
+
+		beforeEach(() => {
+			fetchMock.mockReset();
+			vi.stubGlobal("fetch", fetchMock);
+			vi.stubEnv("PERPLEXITY_SEARCH_API_KEY", "");
+		});
+		afterEach(() => {
+			vi.unstubAllGlobals();
+			vi.unstubAllEnvs();
+		});
+
+		it.each([
+			["google-ai-studio", 2],
+			["perplexity", 2],
+			["typesafe", 1],
+		] as const)("counts each network error on %s", async (provider, calls) => {
+			await insertManaged({ id: "key", provider });
+			fetchMock.mockRejectedValue(new TypeError("fetch failed"));
+			expect(await upstreams[provider].call()).toBeNull();
+			expect(fetchMock).toHaveBeenCalledTimes(calls);
+			await vi.waitFor(async () =>
+				expect(await internalCallCounts()).toEqual({
+					[`key|upstream_error|${upstreams[provider].model}`]: calls,
+				}),
+			);
+			// Counting is not health tracking: these never marked a key unhealthy.
+			expect(isTrackedKeyHealthy("key")).toBe(true);
+		});
+
+		it("counts a search retried after a 503 as two calls", async () => {
+			await insertManaged({ id: "key", provider: "perplexity" });
+			fetchMock
+				.mockResolvedValueOnce(new Response("busy", { status: 503 }))
+				.mockResolvedValueOnce(new Response('{"results":[]}'));
+			expect(await upstreams.perplexity.call()).not.toBeNull();
+			await vi.waitFor(async () =>
+				expect(await internalCallCounts()).toEqual({
+					"key|upstream_error|perplexity-web-search": 1,
+					"key|ok|perplexity-web-search": 1,
+				}),
+			);
+		});
+
+		it("counts an answer that cannot be parsed once", async () => {
+			await insertManaged({ id: "key", provider: "perplexity" });
+			fetchMock.mockResolvedValueOnce(new Response("not json"));
+			expect(await upstreams.perplexity.call()).toBeNull();
+			await vi.waitFor(async () =>
+				expect(await internalCallCounts()).toEqual({
+					"key|ok|perplexity-web-search": 1,
+				}),
+			);
+		});
 	});
 
 	it("counts nothing for an env credential, which has no dashboard row", async () => {

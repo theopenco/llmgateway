@@ -1,4 +1,4 @@
-import { afterAll, beforeEach, describe, expect, test } from "vitest";
+import { afterAll, beforeEach, describe, expect, test, vi } from "vitest";
 
 import {
 	flushInternalCredentialCalls,
@@ -7,6 +7,7 @@ import {
 } from "@llmgateway/actions";
 import { redisClient } from "@llmgateway/cache";
 import { db, eq, tables } from "@llmgateway/db";
+import { logger } from "@llmgateway/logger";
 
 import type { InternalCredentialCallOutcome } from "@llmgateway/actions";
 
@@ -86,6 +87,18 @@ describe("internal credential calls flush", () => {
 		await flushInternalCredentialCalls();
 
 		expect(await rows()).toEqual([[hour.toISOString(), model, 2, 0, 0, 1]]);
+	});
+
+	test("logs a failed Redis command without throwing", async () => {
+		const logged = vi.spyOn(logger, "error").mockImplementation(() => {});
+		try {
+			// The wrong type makes the command itself fail, not the connection.
+			await redisClient.set(INTERNAL_CREDENTIAL_CALLS_KEY, "x");
+			await record(["ok"]);
+			expect(logged).toHaveBeenCalledOnce();
+		} finally {
+			logged.mockRestore();
+		}
 	});
 
 	test("skips a malformed count instead of blocking the rest", async () => {

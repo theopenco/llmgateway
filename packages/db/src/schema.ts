@@ -8042,8 +8042,8 @@ export const providerKeyHourlyStats = snakeCase.table(
 // Calls the gateway makes for itself (content filter, request classifier, web
 // search) per credential, hour and model. They write no `log` row with a
 // providerKeyId, so providerKeyHourlyStats never includes them. Counted in Redis
-// and added here by the worker (`flushInternalCredentialCalls`). No cost: the
-// calls are free or billed as part of another request.
+// and added here by the worker (`flushInternalCredentialCalls`). Cost is
+// not attributed to the credential here.
 export const providerKeyInternalHourlyStats = snakeCase.table(
 	"provider_key_internal_hourly_stats",
 	{

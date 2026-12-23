@@ -1000,12 +1000,13 @@ function ProviderKeyErrorTypes({
 					<div>
 						<CardTitle>Error details</CardTitle>
 						<CardDescription className="mt-1 max-w-3xl">
-							{INCIDENT_BREAKDOWN_DESCRIPTION} Failed content filter calls are
-							listed under{" "}
+							{INCIDENT_BREAKDOWN_DESCRIPTION} The gateway&apos;s own calls are
+							not listed here; content filter calls that failed after retries
+							are under{" "}
 							<Link href="/content-filter/errors" className="underline">
 								content filter errors
 							</Link>
-							, not here.
+							.
 						</CardDescription>
 					</div>
 					<div className="flex flex-wrap items-center gap-2">
