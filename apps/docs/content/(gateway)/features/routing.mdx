@@ -822,7 +822,7 @@ Retries are triggered by failures classified as **provider-side or gateway-side 
 - **5xx errors** (500 Internal Server Error, 502 Bad Gateway, 503 Service Unavailable, etc.)
 - **Timeouts** (upstream provider took too long to respond)
 - **Connection failures** (network errors, DNS failures, etc.)
-- **Upstream rate limits** (a `429` from the provider)
+- **Upstream rate limits and conflicts** (a `429` or `409` from the provider)
 - **Upstream failures reported as a 4xx** — a `408` (the provider timed out reading the request) or a `424` (something the provider depends on failed)
 - **Provider account and mapping problems** — an upstream `401`/`403` (bad provider credentials), `402` (provider account out of funds or quota), `404`/`405` (model or endpoint mapping gap), and a few specific `400` bodies that indicate the same kinds of gateway-side problems
 
