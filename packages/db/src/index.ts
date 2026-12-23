@@ -41,6 +41,8 @@ export * from "./ttft.js";
 export * from "./webhook-helpers.js";
 
 export * from "drizzle-orm";
+// Lets other packages export a function that returns a subquery.
+export type { SubqueryWithSelection } from "drizzle-orm/pg-core";
 
 export const tables: typeof schema = {
 	...schema,
