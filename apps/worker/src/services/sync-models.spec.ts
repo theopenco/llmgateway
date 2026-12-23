@@ -177,6 +177,7 @@ describe("sync-models", () => {
 					inputPrice: "7e-6",
 					maxTemperature: null,
 					supportsDeveloperRole: null,
+					maxChatInputImages: 8,
 				})
 				.where(eq(modelProviderMapping.id, listedMappingId));
 			await db
@@ -191,6 +192,11 @@ describe("sync-models", () => {
 					externalId: "carrier-glm-5.3",
 					family: "glm",
 					status: "active",
+					// Set by an admin; the catalogue declares no limit here.
+					catalogueMetadata: { maxChatInputImages: 8, maxTemperature: 2 },
+					// The carrier's own tested limit, which the admin's overrides.
+					carrierMaxChatInputImages: 12,
+					imageLimitVerificationId: "sync-image-limit-run",
 				})
 				.returning();
 			listingId = listing.id;
@@ -297,6 +303,11 @@ describe("sync-models", () => {
 			expect(listing!.catalogueMetadata).toMatchObject({
 				maxTemperature: 1,
 				supportsDeveloperRole: false,
+				maxChatInputImages: 8,
+			});
+			expect(listing).toMatchObject({
+				carrierMaxChatInputImages: 12,
+				imageLimitVerificationId: "sync-image-limit-run",
 			});
 
 			const [listedMapping] = await db
@@ -307,6 +318,7 @@ describe("sync-models", () => {
 				source: "airside",
 				maxTemperature: 1,
 				supportsDeveloperRole: false,
+				maxChatInputImages: 8,
 			});
 			// The filed price stays the listing's own.
 			expect(Number(listedMapping!.inputPrice)).toBeCloseTo(7e-6);

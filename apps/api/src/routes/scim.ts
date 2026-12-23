@@ -127,8 +127,10 @@ async function rejectProvisioning(
 	user: { id: string; email: string },
 	operation: "create" | "activate",
 	error: EnterpriseSeatLimitError | null,
+	reason: "seat_limit" | "already_provisioned" | "email_unverified" = error
+		? "seat_limit"
+		: "already_provisioned",
 ): Promise<Response> {
-	const reason = error ? "seat_limit" : "already_provisioned";
 	logger.warn("SCIM: user provisioning rejected", {
 		organizationId: c.get("scimOrgId"),
 		userId: user.id,
@@ -150,9 +152,62 @@ async function rejectProvisioning(
 		targetUser: user,
 		metadata: { resourceName: user.email, operation, reason },
 	});
-	return error
-		? scimError(409, error.message, "tooMany")
-		: scimError(409, "User already provisioned in this organization");
+	if (error) {
+		return scimError(409, error.message, "tooMany");
+	}
+	return scimError(
+		409,
+		reason === "email_unverified"
+			? "The email address of the existing account is not confirmed. See https://docs.llmgateway.io/features/sso/okta#troubleshooting"
+			: "User already provisioned in this organization",
+	);
+}
+
+// Whether someone can use an account whose email was never confirmed. Accounts
+// created over SCIM have no sign-in method until their first SSO login. A login
+// from this organization's own SSO connection does not count, nor do sessions
+// started since; sessions do not record how they started, so older ones do.
+async function hasUnconfirmedSignIn(
+	userId: string,
+	organizationId: string,
+): Promise<boolean> {
+	const user = await db.query.user.findFirst({
+		where: { id: { eq: userId }, emailVerified: { eq: false } },
+		columns: { id: true },
+	});
+	if (!user) {
+		return false;
+	}
+	const [logins, passkey, session, ownProviders] = await Promise.all([
+		db.query.account.findMany({
+			where: { userId: { eq: userId } },
+			columns: { providerId: true, createdAt: true },
+		}),
+		db.query.passkey.findFirst({
+			where: { userId: { eq: userId } },
+			columns: { id: true },
+		}),
+		db.query.session.findFirst({
+			where: { userId: { eq: userId }, expiresAt: { gt: new Date() } },
+			orderBy: { createdAt: "asc" },
+			columns: { createdAt: true },
+		}),
+		db.query.ssoProvider.findMany({
+			where: { organizationId: { eq: organizationId } },
+			columns: { providerId: true },
+		}),
+	]);
+	const ownProviderIds = new Set(ownProviders.map((p) => p.providerId));
+	if (
+		passkey ||
+		logins.some((login) => !ownProviderIds.has(login.providerId))
+	) {
+		return true;
+	}
+	return (
+		session !== undefined &&
+		!logins.some((login) => login.createdAt <= session.createdAt)
+	);
 }
 
 function scimJson(body: unknown, status = 200) {
@@ -546,8 +601,8 @@ scim.post("/Users", async (c) => {
 		return await rejectProvisioning(c, user, "create", null);
 	}
 
-	// Existing accounts are still adopted as before (membership in this org
-	// grants nothing over the account itself); only new accounts depend on it.
+	// Decides whether a new account starts out confirmed; an existing one keeps
+	// its state and is checked by hasUnconfirmedSignIn below.
 	const onDomain = await isEmailOnOrganizationDomains(email, orgId);
 
 	const isNewUser = !user;
@@ -587,6 +642,15 @@ scim.post("/Users", async (c) => {
 	const active =
 		payload.active === undefined ? true : parseScimBoolean(payload.active);
 	if (active) {
+		if (!isNewUser && (await hasUnconfirmedSignIn(user.id, orgId))) {
+			return await rejectProvisioning(
+				c,
+				user,
+				"create",
+				null,
+				"email_unverified",
+			);
+		}
 		let membership: { id: string };
 		try {
 			[membership] = await withEnterpriseSeatForOrganization(
@@ -841,6 +905,18 @@ scim.put("/Users/:id", async (c) => {
 	// Activation provisions (or keeps) membership in this org — only then is it
 	// safe to mutate the shared user row, so a foreign token can't rename users
 	// in other orgs.
+	if (
+		!(await isMember(user.id, orgId)) &&
+		(await hasUnconfirmedSignIn(user.id, orgId))
+	) {
+		return await rejectProvisioning(
+			c,
+			user,
+			"activate",
+			null,
+			"email_unverified",
+		);
+	}
 	let membershipCreated: boolean;
 	try {
 		membershipCreated = await ensureMembership(
@@ -948,6 +1024,15 @@ scim.patch("/Users/:id", async (c) => {
 	}
 
 	if (active) {
+		if (!wasMember && (await hasUnconfirmedSignIn(user.id, orgId))) {
+			return await rejectProvisioning(
+				c,
+				user,
+				"activate",
+				null,
+				"email_unverified",
+			);
+		}
 		let membershipCreated: boolean;
 		try {
 			membershipCreated = await ensureMembership(user.id, orgId);

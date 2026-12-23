@@ -19,6 +19,7 @@ import { getEnterpriseLicenseStatus } from "@llmgateway/shared/enterprise-licens
 
 import { redisClient } from "./auth/config.js";
 import { app, healthChecker } from "./index.js";
+import { drainBackgroundTasks } from "./lib/background-tasks.js";
 import {
 	sendInstallationBeacon,
 	startDailyBeacon,
@@ -32,6 +33,8 @@ import type { Server } from "node:http";
 // Increase keepAliveTimeout from Node.js default of 5s to reduce 502 errors
 // from GCP Load Balancer reusing stale connections.
 const keepAliveTimeoutS = Number(process.env.KEEP_ALIVE_TIMEOUT_S) || 60;
+// How long shutdown waits for work started after an answer.
+const BACKGROUND_DRAIN_MS = 10_000;
 
 let sdk: NodeSDK | null = null;
 let metricsServer: Server | null = null;
@@ -171,6 +174,9 @@ const gracefulShutdown = async (signal: string, server: ServerType) => {
 		logger.info("Closing HTTP server");
 		await closeServer(server);
 		logger.info("HTTP server closed");
+
+		// Mail and checks sent after an answer still need the database and Redis.
+		await drainBackgroundTasks(BACKGROUND_DRAIN_MS);
 
 		if (metricsServer) {
 			metricsServer.close();

@@ -1549,6 +1549,7 @@ export const deepseekModels = [
 			{
 				providerId: "deepinfra",
 				externalId: "deepseek-ai/DeepSeek-V4-Flash-Vision-Exp",
+				maxChatInputImages: 30,
 				inputPrice: "0.44e-6",
 				// DeepInfra lists a cache-read rate but never reports cache hits
 				// for this model (cached_tokens stays 0), so caching is undeclared.
@@ -1579,6 +1580,8 @@ export const deepseekModels = [
 			{
 				providerId: "tencent",
 				externalId: "deepseek-v4.1-flash",
+				deprecatedAt: new Date("2026-12-21"),
+				deactivatedAt: new Date("2027-01-21T16:00:00Z"),
 				inputPrice: "0.15e-6",
 				outputPrice: "0.6e-6",
 				cachedInputPrice: "0.003e-6",
@@ -1681,6 +1684,8 @@ export const deepseekModels = [
 			{
 				providerId: "alibaba",
 				externalId: "deepseek-v4.1-flash",
+				deprecatedAt: new Date("2027-01-21T16:00:00Z"),
+				deactivatedAt: new Date("2027-01-21T16:00:00Z"),
 				inputPrice: "0.3e-6",
 				outputPrice: "1.2e-6",
 				cachedInputPrice: "0.006e-6",
@@ -1800,6 +1805,9 @@ export const deepseekModels = [
 			{
 				providerId: "deepinfra",
 				externalId: "deepseek-ai/DeepSeek-V4.1-Flash",
+				deprecatedAt: new Date("2027-01-21T16:00:00Z"),
+				deactivatedAt: new Date("2027-01-21T16:00:00Z"),
+				maxChatInputImages: 30,
 				inputPrice: "0.2e-6",
 				cachedInputPrice: "0.006e-6",
 				outputPrice: "0.6e-6",
@@ -1827,6 +1835,8 @@ export const deepseekModels = [
 			{
 				providerId: "fireworks",
 				externalId: "accounts/fireworks/models/deepseek-v4p1-flash",
+				deprecatedAt: new Date("2027-01-21T16:00:00Z"),
+				deactivatedAt: new Date("2027-01-21T16:00:00Z"),
 				inputPrice: "0.3e-6",
 				cachedInputPrice: "0.006e-6",
 				outputPrice: "1.2e-6",
@@ -1846,6 +1856,8 @@ export const deepseekModels = [
 			{
 				providerId: "together-ai",
 				externalId: "deepseek-ai/DeepSeek-V4.1-Flash",
+				deprecatedAt: new Date("2027-01-21T16:00:00Z"),
+				deactivatedAt: new Date("2027-01-21T16:00:00Z"),
 				inputPrice: "0.3e-6",
 				cachedInputPrice: "0.006e-6",
 				outputPrice: "1.2e-6",
@@ -1866,6 +1878,8 @@ export const deepseekModels = [
 			{
 				providerId: "novita",
 				externalId: "deepseek/deepseek-v4.1-flash",
+				deprecatedAt: new Date("2027-01-21T16:00:00Z"),
+				deactivatedAt: new Date("2027-01-21T16:00:00Z"),
 				inputPrice: "0.3e-6",
 				cachedInputPrice: "0.006e-6",
 				outputPrice: "1.2e-6",
@@ -1894,6 +1908,8 @@ export const deepseekModels = [
 			{
 				providerId: "baidu",
 				externalId: "deepseek-v4.1-flash",
+				deprecatedAt: new Date("2027-01-21T16:00:00Z"),
+				deactivatedAt: new Date("2027-01-21T16:00:00Z"),
 				inputPrice: "0.3e-6",
 				cachedInputPrice: "0.006e-6",
 				outputPrice: "1.2e-6",
@@ -1922,6 +1938,8 @@ export const deepseekModels = [
 			{
 				providerId: "inference.net",
 				externalId: "deepseek-v4.1-flash",
+				deprecatedAt: new Date("2027-01-21T16:00:00Z"),
+				deactivatedAt: new Date("2027-01-21T16:00:00Z"),
 				inputPrice: "0.3e-6",
 				cachedInputPrice: "0.007e-6",
 				outputPrice: "1e-6",
@@ -1953,6 +1971,7 @@ export const deepseekModels = [
 			{
 				providerId: "tencent",
 				externalId: "deepseek/deepseek-flash",
+				deactivatedAt: new Date("2026-12-22"),
 				inputPrice: "0.15e-6",
 				outputPrice: "0.6e-6",
 				cachedInputPrice: "0.003e-6",
@@ -2259,6 +2278,7 @@ export const deepseekModels = [
 			{
 				providerId: "deepinfra",
 				externalId: "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+				maxChatInputImages: 30,
 				inputPrice: "0.2e-6",
 				cachedInputPrice: "0.006e-6",
 				outputPrice: "0.6e-6",
@@ -2504,6 +2524,52 @@ export const deepseekModels = [
 				supportedToolChoicesWithThinkingDisabled: ["required", "function"],
 			},
 			{
+				providerId: "tencent",
+				externalId: "deepseek/deepseek-flash",
+				inputPrice: "0.15e-6",
+				outputPrice: "0.6e-6",
+				cachedInputPrice: "0.003e-6",
+				peakPricing: {
+					peak: {
+						inputPrice: "0.3e-6",
+						outputPrice: "1.2e-6",
+						cachedInputPrice: "0.006e-6",
+					},
+					offPeak: {
+						inputPrice: "0.15e-6",
+						outputPrice: "0.6e-6",
+						cachedInputPrice: "0.003e-6",
+					},
+					hoursUtc: [
+						[1, 4],
+						[6, 10],
+					],
+					offPeakDaysUtc: [0, 6],
+				},
+				requestPrice: "0",
+				contextSize: 1000000,
+				maxOutput: 393216,
+				streaming: true,
+				reasoning: true,
+				reasoningEfforts: [
+					"none",
+					"minimal",
+					"low",
+					"medium",
+					"high",
+					"xhigh",
+					"max",
+				],
+				vision: true,
+				requiresBase64Images: true,
+				tools: true,
+				supportedToolChoices: ["auto", "none"],
+				supportedToolChoicesWithThinkingDisabled: ["required", "function"],
+				supportsDeveloperRole: false,
+				jsonOutput: true,
+				jsonOutputSchema: false,
+			},
+			{
 				providerId: "inference.net",
 				externalId: "deepseek-v4.1-flash-1214",
 				inputPrice: "0.088e-6",
@@ -2527,6 +2593,7 @@ export const deepseekModels = [
 			{
 				providerId: "cloudflare",
 				externalId: "@cf/deepseek-ai/deepseek-v4.1-flash-1214",
+				maxChatInputImages: 32,
 				inputPrice: "0.3e-6",
 				cachedInputPrice: "0.006e-6",
 				outputPrice: "1.2e-6",
@@ -2555,6 +2622,7 @@ export const deepseekModels = [
 			{
 				providerId: "deepinfra",
 				externalId: "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+				maxChatInputImages: 30,
 				inputPrice: "0.2e-6",
 				cachedInputPrice: "0.006e-6",
 				outputPrice: "0.6e-6",

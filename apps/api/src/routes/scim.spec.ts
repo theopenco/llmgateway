@@ -511,6 +511,195 @@ describe("scim audit logging", () => {
 		});
 	});
 
+	describe("accounts with an unconfirmed email", () => {
+		const email = "erin@example.com";
+		const body = JSON.stringify({ userName: email, active: true });
+
+		async function insertSession(createdAt: Date) {
+			await db.insert(tables.session).values({
+				token: "existing-session",
+				userId: "existing-user",
+				createdAt,
+				expiresAt: new Date(Date.now() + 60_000),
+			});
+		}
+
+		async function insertSsoLogin(organizationId: string, createdAt: Date) {
+			const providerId = `sso-${organizationId}`;
+			await db.insert(tables.ssoProvider).values({
+				issuer: "https://idp.example.org",
+				domain: "example.org",
+				providerId,
+				organizationId,
+			});
+			await db.insert(tables.account).values({
+				accountId: email,
+				providerId,
+				userId: "existing-user",
+				createdAt,
+			});
+		}
+
+		async function insertAccount(options: {
+			emailVerified: boolean;
+			login?: "password" | "passkey" | "session";
+		}) {
+			await db.insert(tables.user).values({
+				id: "existing-user",
+				email,
+				name: "Erin",
+				emailVerified: options.emailVerified,
+			});
+			if (options.login === "password") {
+				await db.insert(tables.account).values({
+					accountId: "existing-user",
+					providerId: "credential",
+					userId: "existing-user",
+				});
+			}
+			if (options.login === "session") {
+				await insertSession(new Date());
+			}
+			if (options.login === "passkey") {
+				await db.insert(tables.passkey).values({
+					name: "key",
+					publicKey: "key",
+					userId: "existing-user",
+					credentialID: "credential",
+					counter: 0,
+				});
+			}
+		}
+
+		const send = {
+			POST: async () =>
+				await app.request("/scim/v2/Users", {
+					method: "POST",
+					headers: scimHeaders(),
+					body,
+				}),
+			PUT: async () =>
+				await app.request("/scim/v2/Users/existing-user", {
+					method: "PUT",
+					headers: scimHeaders(),
+					body,
+				}),
+			PATCH: async () =>
+				await app.request("/scim/v2/Users/existing-user", {
+					method: "PATCH",
+					headers: scimHeaders(),
+					body: JSON.stringify({
+						schemas: ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+						Operations: [{ op: "replace", value: { active: true } }],
+					}),
+				}),
+		};
+		const methods = ["POST", "PUT", "PATCH"] as const;
+		const logins = ["password", "passkey", "session"] as const;
+
+		test.each(
+			methods.flatMap((method) =>
+				logins.map((login) => [method, login] as const),
+			),
+		)(
+			"%s /Users asks for a confirmed email first (%s login)",
+			async (method, login) => {
+				await insertAccount({ emailVerified: false, login });
+
+				const response = await send[method]();
+
+				expect(response.status).toBe(409);
+				expect(
+					((await response.json()) as { detail: string }).detail,
+				).toContain("docs.llmgateway.io/features/sso/okta#troubleshooting");
+				expect(await getMembership("existing-user")).toBeUndefined();
+				const logs = await getProvisionFailures();
+				expect(logs).toHaveLength(1);
+				expect(logs[0]?.metadata).toMatchObject({
+					targetUserId: "existing-user",
+					operation: method === "POST" ? "create" : "activate",
+					reason: "email_unverified",
+				});
+
+				// The next sync succeeds once the user has confirmed the address.
+				await db
+					.update(tables.user)
+					.set({ emailVerified: true })
+					.where(eq(tables.user.id, "existing-user"));
+				expect((await send[method]()).ok).toBe(true);
+				expect((await getMembership("existing-user"))?.role).toBe("developer");
+			},
+		);
+
+		test.each(methods)(
+			"%s /Users adds an account without a sign-in method",
+			async (method) => {
+				await insertAccount({ emailVerified: false });
+
+				expect((await send[method]()).ok).toBe(true);
+				expect((await getMembership("existing-user"))?.role).toBe("developer");
+			},
+		);
+
+		describe.each(methods)("%s /Users with an SSO login", (method) => {
+			const loginAt = new Date(Date.now() - 60_000);
+
+			beforeEach(async () => {
+				await insertAccount({ emailVerified: false });
+			});
+
+			test("adds a user of the organization's own connection", async () => {
+				await insertSsoLogin(ORG_ID, loginAt);
+				await insertSession(new Date());
+
+				expect((await send[method]()).ok).toBe(true);
+				expect((await getMembership("existing-user"))?.role).toBe("developer");
+			});
+
+			test("asks for a confirmed email with another organization's connection", async () => {
+				await db
+					.insert(tables.organization)
+					.values({ id: "other-org", name: "Other", billingEmail: "o@e.org" });
+				await insertSsoLogin("other-org", loginAt);
+
+				expect((await send[method]()).status).toBe(409);
+			});
+
+			test("asks for a confirmed email when another login exists too", async () => {
+				await insertSsoLogin(ORG_ID, loginAt);
+				await db.insert(tables.account).values({
+					accountId: "existing-user",
+					providerId: "credential",
+					userId: "existing-user",
+				});
+
+				expect((await send[method]()).status).toBe(409);
+			});
+
+			test("asks for a confirmed email when a session is older than the login", async () => {
+				await insertSsoLogin(ORG_ID, loginAt);
+				await insertSession(new Date(loginAt.getTime() - 60_000));
+
+				expect((await send[method]()).status).toBe(409);
+			});
+		});
+
+		test.each(["PUT", "PATCH"] as const)(
+			"%s /Users keeps an existing member",
+			async (method) => {
+				await insertAccount({ emailVerified: false, login: "password" });
+				await db.insert(tables.userOrganization).values({
+					userId: "existing-user",
+					organizationId: ORG_ID,
+					role: "developer",
+				});
+
+				expect((await send[method]()).status).toBe(200);
+				expect(await getProvisionFailures()).toHaveLength(0);
+			},
+		);
+	});
+
 	test("POST /Groups logs scim.group.create", async () => {
 		const response = await app.request("/scim/v2/Groups", {
 			method: "POST",

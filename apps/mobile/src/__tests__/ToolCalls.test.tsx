@@ -53,8 +53,10 @@ test("saved results can be expanded", async () => {
 			]}
 		/>,
 	);
-	await userEvent
-		.setup()
-		.press(screen.getByRole("button", { name: "Show tool result" }));
+	await userEvent.setup().press(
+		screen.getByRole("button", {
+			name: "Show details for Gmail: search messages",
+		}),
+	);
 	expect(screen.getByText(/Demo result/)).toBeVisible();
 });

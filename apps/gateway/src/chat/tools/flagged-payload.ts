@@ -5,7 +5,7 @@ import { computeImagePdq, PdqBusyError } from "@/lib/image-pdq.js";
 import { trackPendingWork } from "@/lib/pending-work.js";
 
 import { processImageUrl } from "@llmgateway/actions";
-import { db, shortid, tables } from "@llmgateway/db";
+import { db, shortid, tables, toIndexedText } from "@llmgateway/db";
 import { logger, toError } from "@llmgateway/logger";
 import { CONTENT_FILTER_CSAM_CATEGORY } from "@llmgateway/shared";
 import {
@@ -14,6 +14,7 @@ import {
 	MAX_FLAGGED_PAYLOAD_BYTES,
 	MAX_FLAGGED_PAYLOAD_IMAGE_BYTES,
 	MAX_FLAGGED_PAYLOAD_IMAGES,
+	toFallbackPayloadClassifier,
 	type FlaggedPayload,
 	type FlaggedPayloadImage,
 	type FlaggedPayloadImageHash,
@@ -700,6 +701,16 @@ export function buildFlaggedPayload(
 	};
 }
 
+export interface FlaggedVideo extends Pick<
+	FlaggedPayloadImageHash,
+	"sha256" | "md5" | "urlSha256" | "mimeType" | "bytes" | "error"
+> {
+	/** Position among the request's videos, as in the finding's categories. */
+	index: number;
+	/** The file, when it is kept; the caller applies the size cap. */
+	data?: Buffer;
+}
+
 export interface StoreFlaggedPayloadOptions {
 	/** What flagged it: a tiered plan, or another detector in its shape. */
 	plan: Pick<
@@ -726,6 +737,8 @@ export interface StoreFlaggedPayloadOptions {
 	preloadedImages?: Map<string, { bytes: Buffer; mimeType?: string }>;
 	/** Image indices that caused the finding; kept before the newest others. */
 	priorityImageIndices?: readonly number[];
+	/** Videos that caused the finding, listed after the images. */
+	videos?: readonly FlaggedVideo[];
 	now?: Date;
 }
 
@@ -750,10 +763,21 @@ export async function storeFlaggedPayload(
 					options.priorityImageIndices,
 				)
 			: { hashes: [], images: [] };
+	for (const { index: videoIndex, data, ...video } of options.videos ?? []) {
+		const index = payload.imageCount + videoIndex;
+		hashes.push({ index, media: "video", ...video, stored: Boolean(data) });
+		if (data) {
+			images.push({
+				index,
+				mimeType: video.mimeType ?? "application/octet-stream",
+				data: data.toString("base64"),
+			});
+		}
+	}
 	await db.insert(tables.contentFilterFlaggedPayload).values({
 		id,
 		createdAt: now,
-		requestId: context.requestId,
+		requestId: toIndexedText(context.requestId),
 		organizationId: context.organizationId,
 		projectId: context.projectId,
 		apiKeyId: context.apiKeyId,
@@ -797,7 +821,8 @@ export async function storeFlaggedPayload(
 /**
  * Preserve the request when the deciding verdict matched a preserved group,
  * or, with its images, when it carries images and OpenAI scored it at the
- * minor-signal threshold. Runs detached from the request (tracked for graceful
+ * minor-signal threshold. A fallback verdict is preserved under the same rules,
+ * marked in `classifier`. Runs detached from the request (tracked for graceful
  * shutdown); a failure is logged and never affects the response.
  */
 export function preserveFlaggedContentFilterPayload(
@@ -833,20 +858,70 @@ export function preserveFlaggedContentFilterPayload(
 	if (keepImages && !groups.includes("csam")) {
 		groups.push("csam");
 	}
-	if (groups.length === 0) {
+	const store = (payload: PreservedPayload) =>
+		storeInBackground({ ...storeOptions, ...payload });
+	const { fallback } = options.evaluation;
+	const fallbackGroups =
+		fallback?.classifier === undefined
+			? []
+			: getPreservedFlaggedGroups(
+					plan,
+					fallback,
+					options.origin.zeroDataRetention,
+				);
+	if (fallback?.classifier === undefined || fallbackGroups.length === 0) {
+		if (groups.length > 0) {
+			store({ plan, evaluation: options.evaluation, groups, keepImages });
+		}
 		return;
 	}
+	const fallbackPayload = {
+		plan: {
+			...plan,
+			classifier: toFallbackPayloadClassifier(fallback.classifier),
+		},
+		evaluation: {
+			action: fallback.action,
+			matchedCategories: fallback.matchedCategories,
+			categoryScores: fallback.categoryScores,
+			// The fallback only ever reads the text verdict.
+			matchedInputTypes: ["text" as const],
+			categoryInputTypes: Object.fromEntries(
+				fallback.matchedCategories.map((category) => [
+					category,
+					["text" as const],
+				]),
+			),
+		},
+	};
+	if (!options.evaluation.violation) {
+		// One row: the deciding verdict flagged nothing of its own.
+		store({
+			...fallbackPayload,
+			groups: [...new Set([...fallbackGroups, ...groups])],
+			keepImages,
+		});
+		return;
+	}
+	// The deciding classifier flagged an image: its row stays as it is.
+	if (groups.length > 0) {
+		store({ plan, evaluation: options.evaluation, groups, keepImages });
+	}
+	store({ ...fallbackPayload, groups: fallbackGroups, keepImages: false });
+}
+
+type PreservedPayload = Pick<
+	StoreFlaggedPayloadOptions,
+	"plan" | "evaluation" | "groups"
+> & { keepImages: boolean };
+
+function storeInBackground(
+	options: Omit<StoreFlaggedPayloadOptions, "keepImages"> & PreservedPayload,
+): void {
+	const { groups, keepImages } = options;
 	void trackPendingWork(
 		Promise.resolve()
-			.then(
-				async () =>
-					await storeFlaggedPayload({
-						...storeOptions,
-						plan,
-						groups,
-						keepImages,
-					}),
-			)
+			.then(async () => await storeFlaggedPayload(options))
 			.then((id) => {
 				logger.info("gateway_content_filter_payload_preserved", {
 					requestId: options.context.requestId,

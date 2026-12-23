@@ -23,6 +23,7 @@ const MODEL_DOES_NOT_EXIST_PATTERNS = [
  * 5xx status codes indicate upstream provider errors
  * 429 status codes indicate upstream rate limiting (treated as upstream error)
  * 404 status codes indicate model/endpoint not found at provider (treated as upstream error)
+ * 408 and 424 status codes indicate a failure on the provider's side (treated as upstream error)
  * 401/403 status codes indicate authentication/authorization issues (gateway configuration errors)
  * 405 status codes indicate the upstream rejected the request method (gateway endpoint mapping error)
  * Other 4xx status codes indicate client errors
@@ -46,13 +47,21 @@ export function getFinishReasonFromError(
 		return "upstream_error";
 	}
 
-	// 429 is a rate limit from the upstream provider, not a client error
-	if (statusCode === 429) {
+	// 429 is a rate limit and 409 a conflict on the upstream provider account,
+	// not a client error: retry elsewhere, never pass the status through.
+	if (statusCode === 429 || statusCode === 409) {
 		return "upstream_error";
 	}
 
 	// 404 from upstream provider indicates model/endpoint not found at provider
 	if (statusCode === 404) {
+		return "upstream_error";
+	}
+
+	// 408: the upstream gave up reading a body the gateway sends in one piece.
+	// 424: something the upstream depends on failed. Neither is about the
+	// caller's request, and both can succeed on another key or provider.
+	if (statusCode === 408 || statusCode === 424) {
 		return "upstream_error";
 	}
 

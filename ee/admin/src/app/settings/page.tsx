@@ -7,6 +7,7 @@ import { DailyVerificationScopeToggle } from "@/components/daily-verification-sc
 import { ForceThreeDSecureForm } from "@/components/force-three-d-secure-form";
 import { ModelErrorRateAlertsForm } from "@/components/model-error-rate-alerts-form";
 import { SignInPrompt } from "@/components/sign-in-prompt";
+import { SignInProtectionForm } from "@/components/sign-in-protection-form";
 import { SystemBannerForm } from "@/components/system-banner-form";
 import {
 	Card,
@@ -22,6 +23,7 @@ import {
 	getDailyVerificationScope,
 	getForceThreeDSecure,
 	getModelErrorRateAlerts,
+	getSignInProtection,
 	getSystemBanner,
 } from "@/lib/admin-settings";
 
@@ -34,6 +36,7 @@ export default async function SettingsPage() {
 		systemBanner,
 		modelErrorRateAlerts,
 		dailyVerificationScope,
+		signInProtection,
 	] = await Promise.all([
 		getCreditPurchaseBlock(),
 		getBlockedSignupCountries(),
@@ -42,6 +45,7 @@ export default async function SettingsPage() {
 		getSystemBanner(),
 		getModelErrorRateAlerts(),
 		getDailyVerificationScope(),
+		getSignInProtection(),
 	]);
 
 	if (
@@ -51,7 +55,8 @@ export default async function SettingsPage() {
 		forceThreeDSecure === null ||
 		systemBanner === null ||
 		modelErrorRateAlerts === null ||
-		dailyVerificationScope === null
+		dailyVerificationScope === null ||
+		signInProtection === null
 	) {
 		return <SignInPrompt />;
 	}
@@ -113,6 +118,20 @@ export default async function SettingsPage() {
 					<DailyVerificationScopeToggle
 						includeCatalogue={dailyVerificationScope.includeCatalogue}
 					/>
+				</CardContent>
+			</Card>
+
+			<Card>
+				<CardHeader>
+					<CardTitle>Sign-in protection</CardTitle>
+					<CardDescription>
+						Defences against credential stuffing on email and password sign-in.
+						Devices and addresses that signed in to an account before are never
+						slowed or blocked. Environment variables override each switch.
+					</CardDescription>
+				</CardHeader>
+				<CardContent>
+					<SignInProtectionForm settings={signInProtection} />
 				</CardContent>
 			</Card>
 

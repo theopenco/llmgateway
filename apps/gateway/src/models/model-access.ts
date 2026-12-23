@@ -15,8 +15,10 @@ import {
 } from "@/lib/coding-models.js";
 import {
 	getActiveCompliancePolicy,
+	getOwnKeyProviders,
 	isModelIdCompliant,
 	isProviderIdCompliant,
+	ownKeyMayTrain,
 } from "@/lib/compliance.js";
 import { customModelToProviderMapping } from "@/lib/custom-model.js";
 import {
@@ -181,6 +183,11 @@ export async function filterAccessibleModels(
 		if (validation && !validation.allowed) {
 			continue;
 		}
+		const ownKeyProviders = getOwnKeyProviders(
+			wallet ? "credits" : project.mode,
+			providerKeys,
+			model.id,
+		);
 		const allowedProviders = [];
 		for (const provider of activeModel.providers) {
 			if (
@@ -192,12 +199,18 @@ export async function filterAccessibleModels(
 						...context,
 						effectiveProviders,
 						mappingDataPolicy: provider.dataPolicy,
+						ownKeyProviders,
 					})) ||
+				(options.noTraining &&
+					ownKeyProviders.has(provider.providerId) &&
+					ownKeyMayTrain(provider.providerId)) ||
 				(isDevPlan && !providerSupportsCachedInput(provider)) ||
 				(!wallet &&
 					project.mode === "api-keys" &&
 					provider.providerId !== "llmgateway" &&
-					!providerIds.has(provider.providerId))
+					!(
+						ownKeyMayTrain(provider.providerId) ? ownKeyProviders : providerIds
+					).has(provider.providerId))
 			) {
 				continue;
 			}

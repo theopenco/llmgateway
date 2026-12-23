@@ -62,3 +62,38 @@ describe("Tencent TokenHub January 2027 retirements", () => {
 		},
 	);
 });
+
+describe("Tencent TokenHub DeepSeek V4.1 Flash retirement", () => {
+	const deprecatedAt = new Date("2026-12-21");
+	const deactivatedAt = new Date("2027-01-21T16:00:00.000Z");
+
+	it("retires tencent/deepseek-v4.1-flash at Beijing midnight 2027-01-22", () => {
+		const tencent = mapping("deepseek-v4.1-flash", "tencent");
+
+		expect(tencent).toBeDefined();
+		expect(tencent?.externalId).toBe("deepseek-v4.1-flash");
+		expect(tencent?.deprecatedAt).toEqual(deprecatedAt);
+		expect(tencent?.deactivatedAt).toEqual(deactivatedAt);
+		expect(
+			isLiveMapping(
+				{ ...tencent!, deprecatedAt: undefined },
+				new Date(deactivatedAt.getTime() - 1),
+			),
+		).toBe(true);
+		expect(
+			isLiveMapping({ ...tencent!, deprecatedAt: undefined }, deactivatedAt),
+		).toBe(false);
+	});
+
+	it("keeps the dated versions on their own dates", () => {
+		for (const id of ["deepseek-v4.1-flash-1017", "deepseek-v4.1-flash-1214"]) {
+			const model = catalogue.find((entry) => entry.id === id);
+			expect(model?.providers.length, id).toBeGreaterThan(0);
+			for (const entry of model?.providers ?? []) {
+				expect(entry.deactivatedAt, `${id} on ${entry.providerId}`).not.toEqual(
+					deactivatedAt,
+				);
+			}
+		}
+	});
+});

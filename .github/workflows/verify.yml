@@ -57,7 +57,8 @@ jobs:
         continue-on-error: true
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: pnpm lint
+        # ESLint needs up to 5 GB per package; uncapped, a cold run exhausts the runner.
+        run: pnpm lint --concurrency=3
 
       - name: pnpm run setup && bash .github/start.sh
         env:

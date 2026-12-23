@@ -1,10 +1,18 @@
 # The Lounge for iOS
 
-Bare React Native app for Lounge by LLM Gateway. Payments remain on the web.
+Bare React Native app for Lounge by LLM Gateway. Payments remain on the web, and
+the app neither sells nor links to them (App Store rule 3.1.1).
 
-The app opens to chat, with conversations and tools in the sidebar. The composer
-supports attachments, editable dictation, and voice calls. Light and dark themes
-use the same neutral palette.
+The app opens to chat, with conversations and studios in the sidebar. The look
+follows the web Lounge: Fraunces headings, warm neutrals and gold, in light and
+dark. Menus, symbols, glass and haptics are native views in `ios/Lounge`, wrapped
+by `src/components/ui`. `pnpm --filter mobile marks` redraws the model marks from
+the shared web icons.
+
+Before anything reaches a model, `AIConsentGate` names what is shared and with
+whom, and asks. People can report any reply, picture, video, recording, shared
+conversation or public profile, hide it, and block profiles; reports go to the
+public abuse endpoint.
 
 From the repository root:
 
@@ -37,7 +45,7 @@ appearance using the mock upstream and gateway described below. With the video
 worker also running, `e2e/video-microphone.yaml` checks video refresh and replay,
 dictation, live transcription, and a Gemini voice call without restarting the app.
 
-`e2e/decisions.yaml` (Decision Studio presets, answers, cURL, history) and
+`e2e/decisions.yaml` (Decision Studio presets, answers, API request, history) and
 `e2e/image-svg.yaml` (SVG output from GPT Image 2.6) use the same mock upstream
 and gateway.
 
@@ -49,8 +57,8 @@ pnpm --filter mobile test:upstream
 pnpm --filter mobile test:gateway
 ```
 
-The launcher replaces environment provider credentials with OpenAI, xAI, and Gemini mocks at
-`GATEWAY_PORT + 8`. The flows select the seeded test organization. Stop both
+The launcher replaces environment provider credentials with OpenAI, xAI, Gemini and
+Mistral mocks at `GATEWAY_PORT + 8`. The flows select the seeded test organization. Stop both
 processes after testing.
 
 For `e2e/connectors.yaml`, start the API with `pnpm --filter mobile test:api`
@@ -106,108 +114,90 @@ Audio playback uses Audio API with FFmpeg for the studio's encoded formats.
 Its controls import Reanimated and Gesture Handler. The Audio API patch updates
 two C++ calls to Worklets 0.12's `runSync` API.
 
-## Previous release validation (1.0)
+## Redesign validation (1.1 build 16)
 
-These results cover the previous release. Rerun affected flows for the redesign.
+- Jest: 76 suites, 464 tests. ESLint, Prettier and TypeScript are clean.
+- Maestro: all 62 flows in `e2e/` pass on iOS 26 simulators (iPhone 17 Pro,
+  iPhone 17 Pro Max, iPad mini) against the isolated stack and its mocks.
 
-- Full repository build: 21 workspaces passed.
-- Repository unit suite before the UTC revenue fix: 7,102 passed, 2 skipped,
-  one admin date-range failure. After the fix, all five admin revenue tests pass
-  under Stockholm, Los Angeles, and UTC timezones.
-- Native tests: 331 passed; shared image configuration tests: 3 passed.
-- Chat message persistence tests: 5 passed, including tool-only replies.
-- Gateway speech tests: 20 passed.
-- Video configuration: 25 passed; gateway video and byte-range tests: 57 passed.
-- Signed Release build launched on the iOS simulator with local service URLs.
-- Maestro account flow: sign-in errors, session restoration, workspace switching,
-  project and skill persistence/deletion, profile access, and sign-out passed.
-- Native email lifecycle: signup, email verification, Safari password reset,
-  revoked sessions, rejected old passwords, deletion cancellation, permanent
-  deletion, and rejected sign-in after deletion passed.
-- Native browser sign-in: matching-code approval, session restoration after
-  process restart, sign-out, denial, new-code recovery, and browser cancellation
-  passed. Backend tests cover both native and CLI clients; browser tests also
-  cover SSO return-path recovery.
-- iPad browser signup: original verification email opened in Safari, matching-code
-  approval, native sign-in, process restart, and account deletion passed.
-- iPad maximum text size: model/provider selection, portrait and landscape
-  composer visibility, keyboard editing, and draft preservation on rotation passed.
-- Native workspace restoration: organization/project selection, chat billing and
-  history after restart, switching back to personal, and clearing the choice on
-  sign-out passed. An offline API required retry; an inactive saved project
-  required an explicit replacement. Both recovered without an automatic switch.
-- Maestro chat flow with a mock provider: generation, retry without duplicate
-  messages, pinning, restart persistence, archive/restore, and deletion passed.
-- Native chat controls: editing, forking, renaming, saved settings, temporary
-  conversations, reasoning, draft preservation, stopping, and attachment
-  persistence through restart/retry/edit passed.
-- Native history search: message text, restart persistence, archived results,
-  and restoring a match to active history passed.
-- Native projects: file import/retrieval, manual memory editing/deletion, automatic
-  learning across conversations and restart, file removal, project editing, and
-  keeping conversations without context after project deletion passed.
-- Native skills: cancel generation, review/edit a generated draft, save, restart,
-  enable/disable, edit instructions, and delete passed. Gateway probes verified
-  the expected instructions after each change.
-- Native connector management: system-browser sign-in/cancellation, restart
-  persistence, pause/resume, declined reconnection, and disconnect passed.
-- Native conversation tools: explicit search/read approval, rejection, pending
-  and completed history after restart, temporary history exclusion, and stopping
-  an approved request before restarting and continuing without replay passed.
-- Native model selection: provider pinning, favorites across restart, removing
-  favorites, and switching back to Auto passed.
-- Native citations: source links and web-search settings survived restart.
-- Native sharing: public links, fork permissions, pasted-link reading, revocation,
-  workspace snapshots, and forking into a conversation passed.
-- Native comparison: three models, synchronized history after restart, retrying
-  one model, opening its conversation, and stopping all models passed.
-- Primary comparison tools: approval/rejection, isolated child retries, saved
-  pending/completed requests after restart, and interrupted-action continuation
-  without replay passed. Stored final replies and tool states were also checked.
-- Native group discussion: five alternating turns, transcript sharing, starting
-  over, stopping, and continuing with the next model passed.
-- Native video checks with a mock provider: starting-frame generation, two-model
-  playback, restored jobs after restart, Files export, sharing, renaming, and
-  deletion passed. Exported MP4 bytes matched the generated fixture.
-- Native speech checks with a mock provider: voice/format/speed/instructions,
-  playback in all five formats, saved audio after restart, Files export, sharing,
-  renaming, and deletion passed. Exported WAV bytes matched the generated fixture.
-- Native live transcription with a local WebSocket upstream: automatic/manual
-  turns, mute, final-turn preservation, copy/clear, background shutdown, and
-  permission recovery through iOS Settings passed.
-- Native voice checks with local OpenAI and Gemini WebSocket upstreams: microphone
-  capture, replies, mute, saved audio replay/pause, OpenAI continuation, background
-  saving, transcript copy, restart restoration, rename, and deletion passed.
-- Native Canvas checks: streamed generation, interactive state, JSON editing,
-  invalid input/output recovery, templates, stopping, model restoration, reset,
-  PNG/PDF Files export, and both share sheets passed. Exported files were opened
-  and visually checked. WebKit also verified all four templates and bound input.
-- Native Escape checks: complete wins and timeout runs, saving/replay, model
-  restoration, turn stepping, scrubbing, sharing, pasted links, pause/background,
-  reset during a pending turn, level selection, rankings, and error recovery passed.
-- Native profile checks: public username opt-in, picture privacy, leaderboard
-  membership/removal/rejoining, level progress, streaks, activity points, and
-  persistence across restarts passed.
-- Native appearance checks: light/dark persistence through restart and sign-out,
-  system overrides, keyboard and Markdown colors, chat draft preservation, and
-  interactive Canvas state across a system theme change passed.
-- Native image checks with a mock provider: generation/editing, model comparison,
-  settings, history after restart, Files export/import, sharing, renaming, and
-  deletion passed. Exported PNG bytes matched the generated fixture.
-  The iOS 26 Files picker needs the coordinate taps documented in the flows.
-  Rerun the complete flows after later app changes.
+The flows cover:
 
-For `e2e/projects.yaml`, place the sample document in the dedicated simulator's Files storage first:
+- **Account:** sign-up, email confirmation, password reset, revoked sessions,
+  browser sign-in, consent, sign-out and deletion, on iPhone and iPad.
+- **Workspaces:** switching, restoring after a restart, an unreachable API and a
+  project that is gone.
+- **Chat:** streaming, stopping, retrying, editing, forking, settings, temporary
+  chats, attachments, sources, search, archive, sharing, pinned providers,
+  favorites and dictation.
+- **Projects and skills:** files, memories, generated and edited skills, and what
+  reaches the model after each change.
+- **Connected apps:** sign-in, pausing, approving, declining, never repeating a
+  request that was interrupted, in chats and comparisons, and chats with a skill.
+- **Studios:** pictures, vector pictures, video, speech in every format, canvas,
+  decisions, comparing models, history, and saving and sharing.
+- **Voice:** calls with OpenAI and Gemini models, live transcription, dictation, a
+  denied microphone, and the personal workspace, whose calls run in a regular one.
+- **Group discussion** and **Sandbox Escape**, with replays, links and rankings.
+- **Reporting:** a group reply, a call reply and a workspace conversation reach
+  the abuse queue with the right reference, and only that item is hidden.
+- **Profile and appearance:** the public leaderboard, light, dark and system, and
+  the largest text on iPad in both orientations.
+
+By hand, on builds 9 to 13: live models in every studio, a stack that answered the
+first tries of each call with a plain 503, the on-screen keyboard from iPhone SE to
+iPad, a small iPad window, and TestFlight on a Mac with Apple silicon.
+
+The call and transcription code of build 15 also ran from a script against
+production, with OpenAI and Gemini voices and recorded speech. Connected chats of
+build 16 ran against a stack that replaced the gateway key before every request, as a
+second device signing in would.
+
+Not checked: iPhone and iPad hardware, and iOS versions before 26.
+
+## Running the flows
+
+Simulators hide the on-screen keyboard once a test types. Bring it back first, then
+relaunch the app:
+
+```sh
+xcrun simctl spawn <device-id> defaults write com.apple.Preferences AutomaticMinimizationEnabled -bool NO
+```
+
+Turn password AutoFill off while the simulator is shut down. Otherwise iOS starts a
+Safari service at each sign-in, and Maestro's driver can hang or stop with it:
+
+```sh
+cd ~/Library/Developer/CoreSimulator/Devices/<device-id>/data
+for file in \
+  Containers/Shared/SystemGroup/systemgroup.com.apple.configurationprofiles/Library/ConfigurationProfiles/UserSettings.plist \
+  Library/UserConfigurationProfiles/EffectiveUserSettings.plist \
+  Library/UserConfigurationProfiles/PublicInfo/PublicEffectiveUserSettings.plist
+do
+  plutil -replace restrictedBool.allowPasswordAutoFill.value -bool NO "$file"
+done
+```
+
+Signing in renews the seeded member's gateway key, which ends a call or a
+transcription on another simulator. Run `voice*`, `transcription*`, `personal-voice`,
+`reporting`, `redesign` and `video-microphone` on one simulator at a time.
+
+`reporting.yaml` reads the abuse queue, so it needs `test:account-api`. The API takes
+five reports an hour from one address; between runs, delete
+`abuse_report_rate_limit:unknown` from the isolated Redis. For the same reason, delete
+`signup_rate_limit*` before repeating `accounts.yaml` or `ipad-browser-signup.yaml`.
+
+For `e2e/projects.yaml`, place the sample document in the simulator's Files first:
 
 ```sh
 pnpm exec tsx apps/mobile/e2e/prepare-projects.ts <simulator-device-id>
 ```
 
-Before `e2e/profile.yaml`, run `pnpm exec tsx apps/mobile/e2e/prepare-profile.ts` with `LOUNGE_API_URL` set
-to the isolated API to reset the seeded member's
-public username and privacy controls. Run the fixture again afterward. The flow
-checks opt-in, picture privacy, leaderboard removal/rejoining, points, and restart
-persistence; run it after `e2e/escape.yaml` so earned Escape points exist.
+Before and after `e2e/profile.yaml`, run
+`pnpm exec tsx apps/mobile/e2e/prepare-profile.ts` with `LOUNGE_API_URL` set to the
+isolated API to reset the seeded member's public username. Run the flow after
+`e2e/escape.yaml`, so there are points to rank, and delete
+`public-response:v1:lounge-leaderboard:top100:v3` from the isolated Redis first: the
+public ranking is cached for five minutes.
 
 Run appearance flows sequentially with the simulator's system appearance set
 using `xcrun simctl ui <device-id> appearance light` or `dark`:
@@ -217,7 +207,6 @@ using `xcrun simctl ui <device-id> appearance light` or `dark`:
 3. Light: `appearance-canvas-light.yaml`; then dark: `appearance-canvas-dark.yaml`.
 
 Do not relaunch between each pair: the second flow checks live state preservation.
-Pause expired mock connectors before the chat flow so it can generate a reply.
 
 Escape flows use `POST /mock/escape` on the isolated upstream with a JSON
 `mode`: `win` for `escape.yaml`, `slow` for `escape-controls.yaml`, `wait` for
@@ -227,8 +216,8 @@ before running `escape-recovery.yaml` without resetting the app. Run
 run; it verifies shared-link input and rejects links from other websites.
 
 Additional chat flows cover controls, streaming, sources, and sharing in
-`e2e/chat-*.yaml`. Run `e2e/images.yaml` before `e2e/chat-attachments.yaml`
-to place its generated PNG in Files.
+`e2e/chat-*.yaml`. Run `e2e/images.yaml` right before `e2e/chat-attachments.yaml`,
+which takes the newest file in Files.
 
 Run `workspace-offline.yaml` after `workspace-persistence.yaml` with the isolated
 API stopped; restart it before `workspace-retry.yaml`. For
@@ -266,46 +255,44 @@ interactions, and request diagnostics also cover analytics. Browser sign-in uses
 `ASWebAuthenticationSession`; PostHog runs on the website, with no native PostHog
 SDK. Signup-country collection also occurs through the account API.
 
-Billing opens the external website. App Store privacy labels additionally cover
-billing addresses, payment information, and purchase history from that flow.
+The app has no billing screens or links. The App Store privacy labels list the same
+data types as `ios/Lounge/PrivacyInfo.xcprivacy`; only the website collects billing data.
 Review the
 [privacy policy](https://llmgateway.io/legal/privacy) and Apple's
 [data-use definitions](https://developer.apple.com/documentation/bundleresources/describing-data-use-in-privacy-manifests)
 when changing collection or completing App Store Connect disclosures.
 
-`Info.plist` sets `ITSAppUsesNonExemptEncryption` to `NO`: the app links only
-standard-algorithm encryption (iOS TLS plus the OpenSSL bundled by the audio
-dependency) and the beta is not distributed in France, so Apple requires no
-export documentation. Revisit this before adding France or proprietary crypto.
+`Info.plist` sets `ITSAppUsesNonExemptEncryption` to `NO`: all traffic uses the TLS
+in iOS. The audio dependency also links OpenSSL, which the app never calls. Using it
+would need a French encryption declaration, because the listing includes France.
 
 ## Delivery checklist
 
 A checkbox requires observed behavior, not just a screen or passing type check.
-Checked items below record the previous 1.0 delivery; unchecked items need
-verification for the redesign.
+Checked items were seen working in the redesign, 1.1 build 16.
 
 - [x] Sign-in, secure session restoration, sign-out, signup/reset, account deletion
-- [ ] Chat: streaming, model selection/favorites, search, reasoning, attachments, web search, stop/retry/edit/fork, settings
-- [ ] History: synchronization, search, pin, archive, delete, public and organization sharing
+- [x] Chat: streaming, model selection/favorites, search, reasoning, attachments, web search, stop/retry/edit/fork, settings
+- [x] History: synchronization, search, pin, archive, delete, public and organization sharing
 - [x] Model comparison and group conversations
 - [x] Projects: instructions, files, retrieval, memory, associated chats
 - [x] Skills: create, edit, generate, enable, delete, apply in chat
 - [x] Connectors: connect, authorize, use in conversations, disconnect
 - [x] Image creation/editing, settings, multi-model comparison, history, save/share
-- [ ] Video creation, input frames, polling, playback, history, save/share
+- [x] Video creation, input frames, polling, playback, history, save/share
 - [x] Speech generation/transcription, playback, history
 - [x] Realtime voice calls and call history
 - [x] Canvas generation and interactive rendering
 - [x] Escape gameplay and saved runs
 - [x] Profile, points, levels, streaks, leaderboard
-- [ ] Organization switching, membership/usage, web-only payments
-- [ ] Accessibility, keyboard/safe-area handling, light/dark appearance
-- [ ] Component/unit tests, isolated backend tests, complete iOS e2e flows
+- [x] Organization switching, membership/usage, web-only payments
+- [x] Accessibility, keyboard/safe-area handling, light/dark appearance
+- [x] Component/unit tests, isolated backend tests, complete iOS e2e flows
 - [x] Production JavaScript bundle and signed simulator build
 - [x] Signed device archive
-- [ ] Recorded simulator demo
-- [x] TestFlight upload under the requested account (1.0 build 1)
-- [ ] TestFlight processing and export compliance confirmed in App Store Connect
+- [x] Recorded simulator demo
+- [x] TestFlight upload, processing and export compliance: 1.1 build 16, confirmed in App Store Connect
+- [x] Beta App Review: 1.1 build 16, approved for the public link
 
 Production configuration lives in `src/config.ts`. Do not publish credentials or
 local test recordings containing personal accounts. Test against seeded local data.

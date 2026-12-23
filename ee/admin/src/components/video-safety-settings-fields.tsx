@@ -17,6 +17,7 @@ import {
 export interface VideoSafetySettings {
 	enabled: boolean;
 	enforce: boolean;
+	sendVideos: boolean;
 	timeoutMs: number;
 	failMode: "open" | "closed_low_trust" | "closed";
 	allowInEu: boolean;
@@ -26,6 +27,7 @@ export interface VideoSafetySettings {
 export const DEFAULT_VIDEO_SAFETY: VideoSafetySettings = {
 	enabled: false,
 	enforce: false,
+	sendVideos: false,
 	timeoutMs: 20_000,
 	failMode: "open",
 	allowInEu: false,
@@ -74,7 +76,7 @@ export function VideoSafetySettingsFields({
 				disabled={disabled}
 				onChange={(enabled) => set({ enabled })}
 				label="Screen videos"
-				description="On, request videos (up to 64 MiB) and generated videos are sent to the moderation service as files. Off, videos are not screened."
+				description="On, the hashes of request and generated videos (up to 256 MiB) go to the moderation service, which matches exact copies of a listed file. A finding opens a review case, but never suspends an organization by itself. Off, videos are not screened."
 			/>
 
 			<SwitchRow
@@ -84,6 +86,15 @@ export function VideoSafetySettingsFields({
 				onChange={(enforce) => set({ enforce })}
 				label="Block on the service's decision"
 				description="Awaited before the provider call, and before a generated video is served. Off screens in the background and only records findings."
+			/>
+
+			<SwitchRow
+				id={fieldId("video-safety-send-videos")}
+				checked={value.sendVideos}
+				disabled={off}
+				onChange={(sendVideos) => set({ sendVideos })}
+				label="Send video files"
+				description="Off, only hashes are sent. On, the whole file goes (up to 64 MiB per request, held in memory), so the service can also check its frames."
 			/>
 
 			<div className="flex flex-wrap gap-4">

@@ -49,4 +49,28 @@ describe("fetchModels", () => {
 			},
 		]);
 	});
+
+	it("adds a named row for each virtual alias", async () => {
+		const target = {
+			id: "deepseek-v4.1-flash-1214",
+			name: "DeepSeek V4.1 Flash 1214",
+			status: "active",
+			mappings: [{ id: "spec-mapping", providerId: "deepseek" }],
+		};
+		vi.spyOn(globalThis, "fetch").mockResolvedValue(
+			new Response(JSON.stringify({ models: [target] })),
+		);
+
+		// Step past the memo the previous test filled.
+		vi.spyOn(Date, "now").mockReturnValue(Date.now() + 120_000);
+
+		expect(await fetchModels()).toMatchObject([
+			target,
+			{
+				id: "deepseek-v4.1-flash-latest",
+				name: "DeepSeek V4.1 Flash Latest",
+				mappings: target.mappings,
+			},
+		]);
+	});
 });

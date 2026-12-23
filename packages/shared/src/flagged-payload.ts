@@ -11,6 +11,27 @@ export const FLAGGED_PAYLOAD_RETENTION_DAYS = 90;
 /** 18 U.S.C. 2258A(h): report contents are preserved for one year after a report. */
 export const FLAGGED_PAYLOAD_REPORTED_RETENTION_DAYS = 365;
 
+const FALLBACK_CLASSIFIER_PREFIX = "fallback:";
+
+/** Stored `classifier` of a payload that a fallback verdict flagged. */
+export function toFallbackPayloadClassifier(classifier: string): string {
+	return `${FALLBACK_CLASSIFIER_PREFIX}${classifier}`;
+}
+
+/** Split a stored `classifier` into its name and whether it was the fallback. */
+export function parsePayloadClassifier(stored: string): {
+	classifier: string;
+	decidedByFallback: boolean;
+} {
+	const decidedByFallback = stored.startsWith(FALLBACK_CLASSIFIER_PREFIX);
+	return {
+		classifier: decidedByFallback
+			? stored.slice(FALLBACK_CLASSIFIER_PREFIX.length)
+			: stored,
+		decidedByFallback,
+	};
+}
+
 /** Cap on the stored plaintext; the oldest messages are dropped first. */
 export const MAX_FLAGGED_PAYLOAD_BYTES = 1024 * 1024;
 
@@ -96,14 +117,19 @@ export const MAX_FLAGGED_PAYLOAD_IMAGES = 8;
 /** Cap on the image bytes one flagged payload keeps; older images keep only hashes. */
 export const MAX_FLAGGED_PAYLOAD_IMAGE_BYTES = 10 * 1024 * 1024;
 
+/** Cap on the video bytes a video finding keeps; a larger video keeps only hashes. */
+export const MAX_FLAGGED_PAYLOAD_VIDEO_BYTES = 10 * 1024 * 1024;
+
 /** Why a flagged image has no PDQ hash or kept bytes. */
 export type FlaggedPayloadImageError =
 	"fetch_failed" | "decode_failed" | "over_size_cap" | "skipped_busy";
 
 /** One entry of `content_filter_flagged_payload.image_hashes`; never content. */
 export interface FlaggedPayloadImageHash {
-	/** Position among the request's images, in message order. */
+	/** Position among the request's images, in message order; videos follow. */
 	index: number;
+	/** Set for a video; absent for an image. */
+	media?: "video";
 	/** SHA-256 of the image bytes. */
 	sha256?: string;
 	/** MD5 of the image bytes; unset on rows stored before it was recorded. */

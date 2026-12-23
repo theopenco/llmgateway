@@ -43,6 +43,13 @@ import {
 	carrierAutoApprovesFares,
 } from "@/lib/airside-fares.js";
 import {
+	assertNoCatalogueImageLimit,
+	carrierImageLimitValue,
+	imageLimitSchema,
+	serializeImageLimit,
+	setCarrierImageLimit,
+} from "@/lib/airside-image-limit.js";
+import {
 	airsideModelMetadataSchema,
 	type AirsideModelMetadataInput,
 	diffMetadataChanges,
@@ -75,6 +82,7 @@ import {
 	staticCarrierProfile,
 } from "@/lib/airside-profile.js";
 import { lockRelistableListing } from "@/lib/airside-relist.js";
+import { isEmailConfirmed } from "@/lib/email-confirmed.js";
 import {
 	incidentErrorTypesSchema,
 	incidentsResponseSchema,
@@ -120,6 +128,7 @@ import {
 	hasPostQuantumTlsVerification,
 	DAILY_MODEL_VERIFICATION_PREFIX,
 	autoApprovedFilingFields,
+	isFullVerification,
 	materializeAirsideModel,
 	requiresInlineImages,
 	setAirsideModelServing,
@@ -166,7 +175,10 @@ import { assertProviderBaseUrlAllowed } from "./keys-provider.js";
 import { getStripe } from "./payments.js";
 
 import type { ServerTypes } from "@/vars.js";
-import type { ProviderModelVerificationTarget } from "@llmgateway/db";
+import type {
+	ProviderModelVerificationTarget,
+	SQLWrapper,
+} from "@llmgateway/db";
 import type { ProviderModelMapping } from "@llmgateway/models";
 
 /**
@@ -482,6 +494,8 @@ const modelSchema = z.object({
 	currentPricing: filingSchema.nullable(),
 	pendingFiling: filingSchema.nullable(),
 	latestVerification: modelVerificationSchema.nullable(),
+	// Images one chat request may carry.
+	imageLimit: imageLimitSchema,
 	inferenceProof: z
 		.object({
 			status: z.enum(tables.INFERENCE_PROOF_STATUSES),
@@ -652,6 +666,8 @@ async function credentialedProviderIds(
 			managed: { eq: true },
 			status: { notIn: [...REMOVED_PROVIDER_KEY_STATUSES] },
 			provider: { in: providerIds },
+			// The gateway's own checks only; serves no customer.
+			trafficScope: { ne: "internal" },
 		},
 		columns: { provider: true },
 	});
@@ -762,9 +778,13 @@ function modelEvidence() {
 			limit: 17,
 		},
 		modelVerifications: {
+			where: {
+				RAW: (run: { target: SQLWrapper }) => isFullVerification(run.target),
+			},
 			orderBy: { createdAt: "desc" },
 			limit: 1,
 		},
+		imageLimitVerification: true,
 	} as const;
 }
 function summarizeInferenceProofs(
@@ -808,6 +828,7 @@ function serializeModel(
 	row: DraftModelRow & {
 		priceFilings?: PriceFilingRow[];
 		modelVerifications?: ModelVerificationRow[];
+		imageLimitVerification?: ModelVerificationRow | null;
 		inferenceProofs?: (typeof tables.providerInferenceProof.$inferSelect)[];
 	},
 ) {
@@ -863,6 +884,7 @@ function serializeModel(
 		updatedAt: row.updatedAt.toISOString(),
 		currentPricing: approved ? serializeFiling(approved) : null,
 		pendingFiling: pending ? serializeFiling(pending) : null,
+		imageLimit: serializeImageLimit(row),
 		inferenceProof: summarizeInferenceProofs(row.inferenceProofs),
 		latestVerification: (() => {
 			const latest = [...(row.modelVerifications ?? [])].sort(
@@ -1025,7 +1047,7 @@ const listCompanies = createRoute({
 });
 
 /**
- * Attach crew invites addressed to this verified email: the invitee just
+ * Attach crew invites addressed to this confirmed email: the invitee just
  * signs up and opens the portal — no invite-email round trip. Safe to run on
  * every listing; the pending status and unique member index make it a no-op
  * after the first time.
@@ -1035,7 +1057,7 @@ async function attachPendingCrewInvites(user: {
 	email: string;
 	emailVerified: boolean;
 }) {
-	if (!user.emailVerified) {
+	if (!isEmailConfirmed(user)) {
 		return;
 	}
 	const invites = await db.query.providerCompanyInvite.findMany({
@@ -1892,7 +1914,7 @@ const inviteCrewMember = createRoute({
 				"application/json": {
 					schema: z.object({
 						// Exactly one is set: `member` when an account with that
-						// email already exists, `invite` when it has to wait.
+						// email exists and is confirmed, `invite` when it has to wait.
 						member: crewMemberSchema.nullable(),
 						invite: crewInviteSchema.nullable(),
 					}),
@@ -1969,6 +1991,20 @@ airside.openapi(inviteCrewMember, async (c) => {
 		existingUser ? "/login" : "/signup",
 		process.env.AIRSIDE_URL ?? "https://airside.llmgateway.io",
 	).toString();
+	// Like a new signup, an unverified account joins once its email is verified.
+	const verifiedUser =
+		existingUser && isEmailConfirmed(existingUser) ? existingUser : null;
+	let inviteAction = "Create an account and verify your email";
+	let resetHint = "";
+	if (verifiedUser) {
+		inviteAction = "Sign in";
+	} else if (existingUser) {
+		inviteAction = "Sign in and verify your email";
+		resetHint = `
+
+Don't remember this account? Reset its password first, then sign in and verify your email:
+${process.env.UI_URL ?? "https://llmgateway.io"}/forgot-password`;
+	}
 	const sendInvite = async () => {
 		try {
 			await sendTransactionalEmail({
@@ -1976,8 +2012,8 @@ airside.openapi(inviteCrewMember, async (c) => {
 				subject: `You've been invited to ${company.name} on AirSide`,
 				text: `You've been invited to join ${company.name} on AirSide.
 
-${existingUser ? "Sign in" : "Create an account and verify your email"} with ${email} to access the crew:
-${inviteUrl}
+${inviteAction} with ${email} to access the crew:
+${inviteUrl}${resetHint}
 
 If you weren't expecting this invitation, you can ignore this email.`,
 				strict: true,
@@ -1992,12 +2028,12 @@ If you weren't expecting this invitation, you can ignore this email.`,
 	};
 	try {
 		return await db.transaction(async (tx) => {
-			if (existingUser) {
+			if (verifiedUser) {
 				const [member] = await tx
 					.insert(tables.providerCompanyMember)
 					.values({
 						providerCompanyId: id,
-						userId: existingUser.id,
+						userId: verifiedUser.id,
 						role: "member",
 					})
 					.returning();
@@ -2007,8 +2043,8 @@ If you weren't expecting this invitation, you can ignore this email.`,
 						member: {
 							id: member.id,
 							role: member.role,
-							email: existingUser.email,
-							name: existingUser.name ?? null,
+							email: verifiedUser.email,
+							name: verifiedUser.name ?? null,
 							createdAt: member.createdAt.toISOString(),
 						},
 						invite: null,
@@ -2036,7 +2072,7 @@ If you weren't expecting this invitation, you can ignore this email.`,
 	} catch (err) {
 		if (isUniqueViolation(err)) {
 			throw new HTTPException(409, {
-				message: existingUser
+				message: verifiedUser
 					? "That person is already a crew member."
 					: "That email has already been invited.",
 			});
@@ -3827,6 +3863,87 @@ airside.openapi(updateModel, async (c) => {
 	});
 });
 
+const updateImageLimit = createRoute({
+	method: "put",
+	path: "/models/{id}/image-limit",
+	request: {
+		params: z.object({ id: z.string() }),
+		body: {
+			content: {
+				"application/json": {
+					schema: z
+						.object({ maxChatInputImages: carrierImageLimitValue.nullable() })
+						.strict(),
+				},
+			},
+		},
+	},
+	responses: {
+		200: {
+			content: {
+				"application/json": {
+					schema: z.object({ model: modelSchema }),
+				},
+			},
+			description:
+				"The model. A new limit is tested with one request carrying that many images and applies once it passes, without review; until then the previous limit stays. Null removes the carrier's limit at once.",
+		},
+	},
+});
+
+airside.openapi(updateImageLimit, async (c) => {
+	const user = requireVerifiedUser(c.get("user"));
+	const { id } = c.req.valid("param");
+	const { maxChatInputImages } = c.req.valid("json");
+	const model = await db.query.providerDraftModel.findFirst({
+		where: { id: { eq: id } },
+	});
+	if (!model) {
+		throw new HTTPException(404, { message: "Model not found" });
+	}
+	await requireCompanyMembership(user.id, model.providerCompanyId);
+	assertNoCatalogueImageLimit(model.providerId, model.modelName);
+	const target = draftVerificationTarget(model);
+	if (maxChatInputImages !== null) {
+		if (!model.vision || model.decisions) {
+			throw new HTTPException(400, {
+				message: "Only chat listings with vision take an image limit.",
+			});
+		}
+		const claim = await db.query.providerClaim.findFirst({
+			where: {
+				providerCompanyId: { eq: model.providerCompanyId },
+				providerId: { eq: model.providerId },
+				status: { eq: "active" },
+			},
+		});
+		if (!claim) {
+			throw new HTTPException(403, {
+				message: "The provider must have an active claim before verification.",
+			});
+		}
+		await resolveVerificationCredential(target, claim);
+	}
+	let updated: DraftModelRow;
+	try {
+		updated = await setCarrierImageLimit(
+			model,
+			maxChatInputImages,
+			target,
+			user.id,
+		);
+	} catch (error) {
+		if (isUniqueViolation(error)) {
+			throw new HTTPException(409, {
+				message:
+					"A verification for this mapping is already in progress. Set the limit once it finishes.",
+			});
+		}
+		throw error;
+	}
+	return c.json({ model: await serializeModelById(updated) });
+});
+
 const deleteModel = createRoute({
 	method: "delete",
 	path: "/models/{id}",
@@ -3888,6 +4005,7 @@ async function requirePassingPreflight(
 		where: {
 			draftModelId: { eq: model.id },
 			id: { notLike: dailyIds },
+			RAW: (run) => isFullVerification(run.target),
 			...(since ? { createdAt: { gte: since } } : {}),
 		},
 		orderBy: { createdAt: "desc" },
@@ -4113,7 +4231,8 @@ async function serializeModelById(row: DraftModelRow) {
 		where: { id: { eq: row.id } },
 		with: { priceFilings: true, ...modelEvidence() },
 	});
-	return serializeModel({ ...withRelations, ...row });
+	// The fresh row wins: the worker may have settled a test since the write.
+	return serializeModel({ ...row, ...withRelations });
 }
 
 airside.openapi(modelServiceRoute("pause"), async (c) => {

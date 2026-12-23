@@ -3,6 +3,7 @@ import { describeGatewayError } from "@/lib/gateway-error";
 import { getModelImageConfig } from "@llmgateway/shared/image-generation-config";
 
 export {
+	generatedImageMediaType,
 	getModelImageConfig,
 	GPT_IMAGE_SIZES,
 	type AspectRatio,

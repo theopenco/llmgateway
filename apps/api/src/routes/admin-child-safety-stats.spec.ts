@@ -247,7 +247,7 @@ describe("admin child-safety stats", () => {
 
 	test("backfills from stored payloads and hits, replacing on rerun", async () => {
 		const createdAt = new Date("2026-12-01T10:15:00Z");
-		await db.insert(tables.contentFilterFlaggedPayload).values({
+		const payload = {
 			createdAt,
 			requestId: "req-text",
 			organizationId: TEXT_ORG,
@@ -268,7 +268,16 @@ describe("admin child-safety stats", () => {
 			payloadBytes: 1,
 			imageCount: 1,
 			expiresAt: new Date("2027-03-01T00:00:00Z"),
-		});
+		} satisfies typeof tables.contentFilterFlaggedPayload.$inferInsert;
+		await db.insert(tables.contentFilterFlaggedPayload).values([
+			payload,
+			// The live count leaves fallback verdicts out too.
+			{
+				...payload,
+				requestId: "req-fallback",
+				classifier: "fallback:internal",
+			},
+		]);
 		const until = new Date("2026-12-02T00:00:00Z");
 		const rows = await computeChildSafetyBackfill(until);
 		expect(rows).toEqual([

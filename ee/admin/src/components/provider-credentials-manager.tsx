@@ -231,7 +231,7 @@ type EnvCredential = ProviderCredentialCatalogEntry["envCredentials"][number];
  * provider in one table. Read-only by nature: it can only be changed by
  * redeploying, so there is no edit/delete and it takes no part in reordering.
  * `superseded` marks it visibly unused once the provider has any managed
- * credential — the gateway then ignores every variable of that provider,
+ * credential for customers — the gateway then ignores every variable of that provider,
  * whatever audience or region the credential is scoped to.
  */
 function EnvCredentialRow({
@@ -432,6 +432,41 @@ function deletedCredentialDescription(credential: ProviderCredential): string {
 		: "Deleted: kept for its spend and request history only.";
 }
 
+type TrafficScope = ProviderCredential["trafficScope"];
+
+const TRAFFIC_SCOPES: Record<
+	TrafficScope,
+	{ label: string; description: string }
+> = {
+	all: {
+		label: "Everything",
+		description: "Serves customer requests and our own internal checks.",
+	},
+	customer: {
+		label: "Customer traffic only",
+		description:
+			"Never used for internal checks, not even as a fallback. Without another credential for those, the content filter lets requests through unchecked.",
+	},
+	internal: {
+		label: "Internal checks only",
+		description:
+			"Serves only our content filter, request classifier and gateway web search, never customers. While it is down or rate limited, checks fall back to credentials set to Everything.",
+	},
+};
+
+/**
+ * Whether the API refused a change because it leaves the content filter without
+ * a credential. Repeating it with `allowUncheckedRequests` goes ahead.
+ */
+function isUncheckedRequestsRefusal(error: unknown): boolean {
+	return (
+		typeof error === "object" &&
+		error !== null &&
+		"code" in error &&
+		error.code === "unchecked_requests"
+	);
+}
+
 /** Rotation position, or a dash for a credential the gateway skips. */
 function RotationPosition({
 	credential,
@@ -496,6 +531,15 @@ function ManagedCredentialCells({
 							? "Round robin"
 							: "Ordered"}
 					</Badge>
+					{credential.trafficScope === "all" ? null : (
+						<Badge
+							variant="secondary"
+							className="font-sans text-[11px]"
+							title={TRAFFIC_SCOPES[credential.trafficScope].description}
+						>
+							{TRAFFIC_SCOPES[credential.trafficScope].label}
+						</Badge>
+					)}
 					{credential.carrierKey ? (
 						<Badge
 							variant="secondary"
@@ -852,7 +896,10 @@ export function ProviderCredentialsManager({
 		const counts = new Map<string, VariantCounts>();
 		for (const credential of liveCredentials) {
 			// Dedicated credentials serve only their organizations, not an audience.
-			if (credential.dedicatedOrganizations.length > 0) {
+			if (
+				credential.dedicatedOrganizations.length > 0 ||
+				credential.trafficScope === "internal"
+			) {
 				continue;
 			}
 			const current = counts.get(credential.provider) ?? {
@@ -1008,13 +1055,16 @@ export function ProviderCredentialsManager({
 		[catalog],
 	);
 
-	// Providers with an ACTIVE managed credential. The gateway stops reading a
+	// Providers with an ACTIVE managed credential for customers. The gateway stops reading a
 	// provider's environment the moment it has one — whatever that credential's
 	// audience or region — so every env key of such a provider is unused.
 	const managedProviders = useMemo(() => {
 		const set = new Set<string>();
 		for (const credential of liveCredentials) {
-			if (credential.status === "active") {
+			if (
+				credential.status === "active" &&
+				credential.trafficScope !== "internal"
+			) {
 				set.add(credential.provider);
 			}
 		}
@@ -1131,7 +1181,14 @@ export function ProviderCredentialsManager({
 		if (!deleting) {
 			return;
 		}
-		deleteMutation.mutate({ params: { path: { id: deleting.id } } });
+		deleteMutation.mutate({
+			params: {
+				path: { id: deleting.id },
+				query: isUncheckedRequestsRefusal(deleteMutation.error)
+					? { allowUncheckedRequests: "true" }
+					: undefined,
+			},
+		});
 	}
 
 	return (
@@ -1448,6 +1505,7 @@ export function ProviderCredentialsManager({
 								)
 							: null
 					}
+					confirmUnchecked={isUncheckedRequestsRefusal(createMutation.error)}
 					onSubmit={(values) =>
 						createMutation.mutate({
 							body: {
@@ -1470,6 +1528,8 @@ export function ProviderCredentialsManager({
 									(org) => org.id,
 								),
 								dedicatedFallback: values.dedicatedFallback,
+								trafficScope: values.trafficScope,
+								allowUncheckedRequests: values.allowUncheckedRequests,
 							},
 						})
 					}
@@ -1493,6 +1553,7 @@ export function ProviderCredentialsManager({
 								)
 							: null
 					}
+					confirmUnchecked={isUncheckedRequestsRefusal(updateMutation.error)}
 					onSubmit={(values) =>
 						updateMutation.mutate({
 							params: { path: { id: editing.id } },
@@ -1519,6 +1580,8 @@ export function ProviderCredentialsManager({
 									(org) => org.id,
 								),
 								dedicatedFallback: values.dedicatedFallback,
+								trafficScope: values.trafficScope,
+								allowUncheckedRequests: values.allowUncheckedRequests,
 							},
 						})
 					}
@@ -1537,9 +1600,11 @@ export function ProviderCredentialsManager({
 					<DialogHeader>
 						<DialogTitle>Remove credential</DialogTitle>
 						<DialogDescription>
-							{deleting
-								? `Requests routed to ${deleting.provider} will use the remaining managed credentials, or its LLM_* environment variables if this was the last one.`
-								: null}
+							{deleting?.trafficScope === "internal"
+								? `Customer requests are not affected. Internal checks move to the ${deleting.provider} credentials left for them, if any.`
+								: deleting
+									? `Requests routed to ${deleting.provider} will use the remaining managed credentials, or its LLM_* environment variables if this was the last one.`
+									: null}
 						</DialogDescription>
 					</DialogHeader>
 					{deleteMutation.isError ? (
@@ -1562,7 +1627,9 @@ export function ProviderCredentialsManager({
 							{deleteMutation.isPending ? (
 								<Loader2 className="mr-1 h-4 w-4 animate-spin" />
 							) : null}
-							Remove
+							{isUncheckedRequestsRefusal(deleteMutation.error)
+								? "Remove anyway"
+								: "Remove"}
 						</Button>
 					</DialogFooter>
 				</DialogContent>
@@ -1596,6 +1663,9 @@ interface CredentialFormValues {
 	dedicatedOrganizations: DedicatedOrganization[];
 	/** Dedicated only: fall back to the shared fleet instead of locking to it. */
 	dedicatedFallback: boolean;
+	trafficScope: TrafficScope;
+	/** The admin confirmed leaving the content filter without a credential. */
+	allowUncheckedRequests: boolean;
 }
 
 const nonNegativeDecimalPattern = /^\d+(?:\.\d+)?$/;
@@ -1779,6 +1849,7 @@ function CredentialDialog({
 	onSubmit,
 	saving,
 	saveError,
+	confirmUnchecked,
 }: {
 	catalog: ProviderCredentialCatalogEntry[];
 	credential?: ProviderCredential;
@@ -1792,6 +1863,8 @@ function CredentialDialog({
 	saving: boolean;
 	/** Why the last save failed, cleared when the dialog opens. */
 	saveError: string | null;
+	/** The last save was refused for leaving the content filter uncovered. */
+	confirmUnchecked: boolean;
 }) {
 	const isEdit = credential !== undefined;
 	const [provider, setProvider] = useState(
@@ -1846,6 +1919,10 @@ function CredentialDialog({
 	const [dedicatedFallback, setDedicatedFallback] = useState(
 		credential?.dedicatedFallback ?? false,
 	);
+	const [trafficScope, setTrafficScope] = useState<TrafficScope>(
+		credential?.trafficScope ?? "all",
+	);
+	const isInternalOnly = trafficScope === "internal";
 	const [error, setError] = useState<string | null>(null);
 
 	// Self-test / verify-models probes run against the CURRENT form values (not
@@ -2163,6 +2240,8 @@ function CredentialDialog({
 			carrierKey,
 			dedicatedOrganizations,
 			dedicatedFallback,
+			trafficScope,
+			allowUncheckedRequests: confirmUnchecked,
 		});
 	}
 
@@ -2377,6 +2456,37 @@ function CredentialDialog({
 						</div>
 					) : null}
 
+					<div className="flex flex-col gap-2">
+						<Label htmlFor="traffic-scope">Used for</Label>
+						<Select
+							value={trafficScope}
+							onValueChange={(value) => {
+								setTrafficScope(value as TrafficScope);
+								// The API only accepts internal-only credentials unscoped.
+								if (value === "internal") {
+									setVariant("default");
+									setDedicatedOrganizations([]);
+								}
+							}}
+						>
+							<SelectTrigger id="traffic-scope">
+								<SelectValue />
+							</SelectTrigger>
+							<SelectContent>
+								{(Object.keys(TRAFFIC_SCOPES) as TrafficScope[]).map(
+									(value) => (
+										<SelectItem key={value} value={value}>
+											{TRAFFIC_SCOPES[value].label}
+										</SelectItem>
+									),
+								)}
+							</SelectContent>
+						</Select>
+						<p className="text-xs text-muted-foreground">
+							{TRAFFIC_SCOPES[trafficScope].description}
+						</p>
+					</div>
+
 					<div className="grid grid-cols-2 gap-3">
 						<div className="flex flex-col gap-2">
 							<Label htmlFor="selection-strategy">Selection strategy</Label>
@@ -2398,7 +2508,7 @@ function CredentialDialog({
 							<Select
 								value={variant}
 								onValueChange={(value) => setVariant(value as Variant)}
-								disabled={isDedicated}
+								disabled={isDedicated || isInternalOnly}
 							>
 								<SelectTrigger id="variant">
 									<SelectValue />
@@ -2415,15 +2525,17 @@ function CredentialDialog({
 								</SelectContent>
 							</Select>
 							<p className="text-xs text-muted-foreground">
-								{isDedicated
-									? "Serves only the dedicated organizations below, whatever their plan."
-									: variant === "default"
-										? "Serves every organization that has no credential for its own audience."
-										: `Serves only these organizations, the way ${
-												selectedEntry?.apiKeyEnvVar
-													? `${selectedEntry.apiKeyEnvVar}${VARIANT_ENV_SUFFIXES[variant]}`
-													: `an ${VARIANT_ENV_SUFFIXES[variant]} env var`
-											} would. They fall back to an "All organizations" credential when none is set here.`}
+								{isInternalOnly
+									? "Internal checks belong to no plan, so this stays on all organizations."
+									: isDedicated
+										? "Serves only the dedicated organizations below, whatever their plan."
+										: variant === "default"
+											? "Serves every organization that has no credential for its own audience."
+											: `Serves only these organizations, the way ${
+													selectedEntry?.apiKeyEnvVar
+														? `${selectedEntry.apiKeyEnvVar}${VARIANT_ENV_SUFFIXES[variant]}`
+														: `an ${VARIANT_ENV_SUFFIXES[variant]} env var`
+												} would. They fall back to an "All organizations" credential when none is set here.`}
 							</p>
 						</div>
 						<div className="flex flex-col gap-2">
@@ -2477,16 +2589,18 @@ function CredentialDialog({
 						</div>
 					</div>
 
-					<DedicatedOrganizationsField
-						value={dedicatedOrganizations}
-						onChange={(next) => {
-							setDedicatedOrganizations(next);
-							// The API only accepts dedicated credentials for every plan.
-							if (next.length > 0) {
-								setVariant("default");
-							}
-						}}
-					/>
+					{isInternalOnly ? null : (
+						<DedicatedOrganizationsField
+							value={dedicatedOrganizations}
+							onChange={(next) => {
+								setDedicatedOrganizations(next);
+								// The API only accepts dedicated credentials for every plan.
+								if (next.length > 0) {
+									setVariant("default");
+								}
+							}}
+						/>
+					)}
 					{isDedicated ? (
 						<div className="flex items-start gap-2">
 							<Switch
@@ -2839,6 +2953,7 @@ function CredentialDialog({
 						Cancel
 					</Button>
 					<Button
+						variant={confirmUnchecked ? "destructive" : "default"}
 						onClick={handleSubmit}
 						disabled={
 							saving ||
@@ -2848,6 +2963,7 @@ function CredentialDialog({
 					>
 						{saving ? <Loader2 className="mr-1 h-4 w-4 animate-spin" /> : null}
 						{isEdit ? "Save" : "Create"}
+						{confirmUnchecked ? " anyway" : ""}
 					</Button>
 				</DialogFooter>
 			</DialogContent>

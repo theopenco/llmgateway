@@ -42,6 +42,9 @@ describe("virtual models", () => {
 			virtualModelTarget: cut.id,
 			mappings,
 		});
+		expect(
+			expandVirtualModels([cut], getVirtualAliasName).map((m) => m.name),
+		).toEqual(["Jev 1.14", "Jev", "Jev Latest"]);
 		expect(expandVirtualModels(expanded)).toEqual(expanded);
 		expect(expandVirtualModels([{ id: "unknown" }])).toEqual([
 			{ id: "unknown" },

@@ -34,6 +34,7 @@ description: Build and change LLM Gateway Next.js frontends — apps/ui, apps/pl
 ## Display
 
 - Format counts and chart values with `formatNumber`, `formatCompactNumber`, and `formatChartValue` from `@llmgateway/shared/number-format`. Keep date, currency, and CSV formatting separate.
+- Show image and video prices through `getMediaPricing` from `@llmgateway/shared/media-pricing`, which follows the billing rules; never format the raw `perImagePrice` or `perSecondPrice` maps.
 - Format chart tooltip values with `ChartTooltipContent`'s `valueFormatter`; `formatter` replaces the whole row and drops series labels.
 - Chart tooltips list rows by value, largest first. `ChartTooltipContent` already does this; a custom tooltip must order its rows with `sortTooltipPayload` or `sortByValueDesc` from `@llmgateway/shared/chart-tooltip`.
 

@@ -1,6 +1,8 @@
 import { isMappingDeactivated } from "@llmgateway/shared/deactivation";
-
-import { applyDiscount } from "./discount";
+import {
+	getMediaPriceRange,
+	getMediaPricing,
+} from "@llmgateway/shared/media-pricing";
 
 import type { ApiModel, ApiModelProviderMapping } from "./fetch-models";
 
@@ -13,52 +15,12 @@ export interface ImageModelRow {
 	fromPrice: number | null;
 }
 
-function parsePrice(value: string | number | null | undefined): number | null {
-	if (value === null || value === undefined || value === "") {
-		return null;
-	}
-	const parsed = Number(value);
-	return Number.isFinite(parsed) ? parsed : null;
-}
-
-/**
- * Lowest price of one request for one image on a mapping: its cheapest flat
- * per-image tier, or its image-output token price times the smallest
- * resolution's token count, plus any flat request charge. Null when the price
- * depends on tokens alone.
- */
+/** Lowest price of one generated image on a mapping; null when only token rates are known. */
 export function mappingImagePrice(
-	mapping: Pick<
-		ApiModelProviderMapping,
-		| "perImagePrice"
-		| "imageOutputPrice"
-		| "imageOutputTokensByResolution"
-		| "requestPrice"
-		| "discount"
-	>,
+	mapping: ApiModelProviderMapping,
 ): number | null {
-	const requestPrice = parsePrice(mapping.requestPrice) ?? 0;
-	const flat = Object.values(mapping.perImagePrice ?? {})
-		.map(parsePrice)
-		.filter((price): price is number => price !== null);
-	const tokenPrice = parsePrice(mapping.imageOutputPrice);
-	const tokens = Object.values(
-		mapping.imageOutputTokensByResolution ?? {},
-	).filter((count) => Number.isFinite(count) && count > 0);
-
-	let imagePrice: number | null = null;
-	if (flat.length > 0) {
-		imagePrice = Math.min(...flat);
-	} else if (tokenPrice !== null && tokens.length > 0) {
-		imagePrice = tokenPrice * Math.min(...tokens);
-	} else if (requestPrice > 0) {
-		imagePrice = 0;
-	}
-	if (imagePrice === null) {
-		return null;
-	}
-	// A flat request charge is billed on top of the image itself.
-	return applyDiscount(imagePrice + requestPrice, mapping.discount);
+	const pricing = getMediaPricing(mapping, ["image"]);
+	return (pricing && getMediaPriceRange(pricing)?.min) ?? null;
 }
 
 /** Image models that can be routed today, cheapest first; unpriced ones last. */

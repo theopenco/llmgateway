@@ -1158,6 +1158,30 @@ export interface FindManagedProviderKeyOptions {
 	 * have `dedicatedFallback`); omitted means the shared fleet only.
 	 */
 	organizationId?: string;
+	/** Defaults to "customer", which never sees an internal-only credential. */
+	traffic?: ManagedKeyTraffic;
+}
+
+/**
+ * Who a managed-credential lookup is for: customer requests, or the calls the
+ * gateway makes itself.
+ */
+export type ManagedKeyTraffic = "customer" | "internal";
+
+/** Whether a credential serves only the gateway's own calls. */
+export function isInternalOnlyManagedKey(
+	key: Pick<ProviderKey, "trafficScope">,
+): boolean {
+	return key.trafficScope === "internal";
+}
+
+function managedKeyServesTraffic(
+	key: Pick<ProviderKey, "trafficScope">,
+	traffic: ManagedKeyTraffic,
+): boolean {
+	return traffic === "internal"
+		? key.trafficScope !== "customer"
+		: !isInternalOnlyManagedKey(key);
 }
 
 interface DedicatedScope {
@@ -1258,9 +1282,15 @@ export function narrowManagedKeysToVariant<
  * is no longer active (a reasoning pin to a key pending deletion).
  */
 export async function managedKeyServesOrganization(
-	key: Pick<DedicatedScope, "provider" | "dedicatedOrganizationIds">,
+	key: Pick<
+		ProviderKey,
+		"provider" | "dedicatedOrganizationIds" | "trafficScope"
+	>,
 	organizationId: string,
 ): Promise<boolean> {
+	if (isInternalOnlyManagedKey(key)) {
+		return false;
+	}
 	if (isDedicatedManagedKey(key)) {
 		return isDedicatedTo(key, organizationId);
 	}
@@ -1276,12 +1306,14 @@ export async function managedKeyServesOrganization(
  * use (cacheable; see {@link scopeManagedKeysToOrganization}). These rows are
  * the database-backed replacement for the `LLM_*` environment variables: they
  * are not owned by any organization and carry their own base URL, project,
- * region and other provider settings.
+ * region and other provider settings. Internal-only credentials are left out
+ * unless `traffic` asks for them.
  */
 export async function listManagedProviderKeys(
 	provider: string,
 	organizationId: string | undefined,
 	fresh = false,
+	traffic: ManagedKeyTraffic = "customer",
 ): Promise<ProviderKey[]> {
 	const load = async () =>
 		await (fresh ? uncachedDb : db)
@@ -1310,12 +1342,16 @@ export async function listManagedProviderKeys(
 				[providerKeyTableName],
 				load,
 			);
-	return scopeManagedKeysToOrganization(keys, organizationId);
+	return scopeManagedKeysToOrganization(
+		keys.filter((key) => managedKeyServesTraffic(key, traffic)),
+		organizationId,
+	);
 }
 
 /**
- * Whether the provider has any active managed credential at all — regardless of
- * variant, region or model restrictions.
+ * Whether the provider has any active managed credential for customers at all —
+ * regardless of variant, region or model restrictions. An internal-only
+ * credential does not count.
  *
  * Managed credentials do not sit alongside the provider's `LLM_*` environment
  * variables, they replace them: once a single one exists, the environment is
@@ -1433,13 +1469,19 @@ export async function listManagedProviderKeyCandidates(
 	provider: string,
 	options: Pick<
 		FindManagedProviderKeyOptions,
-		"variant" | "region" | "filter" | "organizationId" | "pinnedKeyId"
+		| "variant"
+		| "region"
+		| "filter"
+		| "organizationId"
+		| "pinnedKeyId"
+		| "traffic"
 	> = {},
 ): Promise<ProviderKey[]> {
 	const results = await listManagedProviderKeys(
 		provider,
 		options.organizationId,
 		options.pinnedKeyId !== undefined,
+		options.traffic,
 	);
 
 	const candidates = results.filter(
@@ -1526,6 +1568,7 @@ export interface ManagedProviderAvailability {
 	pinnedRegions: ReadonlyMap<string, ReadonlySet<string>>;
 }
 
+/** Customer routing only, so internal-only credentials are left out. */
 function listManagedProviderScopes() {
 	// Fetched whole and narrowed in memory so the request's variant stays out
 	// of the cache key, the same way findManagedProviderKey keeps variant,
@@ -1557,6 +1600,7 @@ function listManagedProviderScopes() {
 					and(
 						eq(providerKeyTable.status, "active"),
 						eq(providerKeyTable.managed, true),
+						ne(providerKeyTable.trafficScope, "internal"),
 					),
 				),
 	);
