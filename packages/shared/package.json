@@ -150,6 +150,11 @@
 			"import": "./dist/api-key-hash.js",
 			"default": "./dist/api-key-hash.js"
 		},
+		"./email-comparison": {
+			"types": "./dist/email-comparison.d.ts",
+			"import": "./dist/email-comparison.js",
+			"default": "./dist/email-comparison.js"
+		},
 		"./parse-env-list": {
 			"types": "./dist/parse-env-list.d.ts",
 			"import": "./dist/parse-env-list.js",

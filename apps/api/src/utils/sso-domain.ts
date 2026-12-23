@@ -2,7 +2,11 @@ import {
 	EnterpriseSeatLimitError,
 	withEnterpriseSeatForOrganization,
 } from "@/lib/enterprise-seats.js";
-import { findMemberRemoval } from "@/lib/member-removals.js";
+import {
+	claimRemovalReport,
+	endMemberRemoval,
+	findMemberRemoval,
+} from "@/lib/member-removals.js";
 import { licenseSeatDetail, notifyOrgLimit } from "@/lib/org-limit-alerts.js";
 import { isAutoJoinDomainTrusted } from "@/lib/sso-auto-join-domain.js";
 import { resolveDefaultProjectIds } from "@/lib/sso-default-projects.js";
@@ -100,26 +104,45 @@ async function joinOrganizationAsDeveloper(
 		return null;
 	}
 
-	if (await findMemberRemoval(organization.id, { id: userId, email })) {
+	const person = { id: userId, email };
+	const removal = await findMemberRemoval(organization.id, person);
+	if (removal) {
 		logger.info("Skipped auto-join for a removed member", {
 			userId,
 			organizationId: organization.id,
 		});
+		if (await claimRemovalReport(organization.id, person, removal)) {
+			await logAuditEvent({
+				organizationId: organization.id,
+				userId,
+				action: "team_member.auto_join_skipped",
+				resourceType: "team_member",
+				resourceId: userId,
+				metadata: {
+					...auditMetadata,
+					targetUserId: userId,
+					targetUserEmail: email,
+					reason: "removed_member",
+				},
+			});
+		}
 		return null;
 	}
 
 	const [membership] = await withEnterpriseSeatForOrganization(
 		organization.id,
 		userId,
-		async (tx) =>
-			await tx
+		async (tx) => {
+			await endMemberRemoval(tx, organization.id, person);
+			return await tx
 				.insert(tables.userOrganization)
 				.values({
 					userId,
 					organizationId: organization.id,
 					role: "developer",
 				})
-				.returning(),
+				.returning();
+		},
 	);
 
 	// Same default project grants as SSO/SCIM provisioning: the org's configured

@@ -1439,12 +1439,18 @@ team.openapi(removeMember, async (c) => {
 	}
 
 	await db.transaction(async (tx) => {
+		// Members who remove themselves leave; they may join again.
+		if (targetMember.userId !== authUser.id) {
+			await recordMemberRemoval(
+				tx,
+				organizationId,
+				targetMember.userId,
+				"team",
+			);
+		}
 		await tx
 			.delete(tables.userOrganization)
 			.where(eq(tables.userOrganization.id, memberId));
-		if (targetMember.user) {
-			await recordMemberRemoval(tx, organizationId, targetMember.user, "team");
-		}
 	});
 
 	// Revoke the removed member's API keys so their access actually stops; the

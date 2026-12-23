@@ -2,7 +2,7 @@
   "type": "diff",
   "version": "9",
   "dialect": "postgres",
-  "id": "1e567ed6-87be-4748-999f-fc1b65003fba",
+  "id": "dfc2401d-833d-4f61-a007-9dbdf7e13a5d",
   "prevIds": [
     "e49fe5b9-bbcd-4291-abe0-0de3e411f3c9",
     "344a226d-f8ea-4bbb-b293-19117f0ff488"
@@ -28,24 +28,43 @@
       ]
     },
     {
+      "statementType": "create_table",
+      "statementTarget": [
+        "table",
+        "public",
+        "user_former_mailbox"
+      ],
+      "writes": [
+        "s|tbl|public.user_former_mailbox",
+        "n|tbl|public.user_former_mailbox",
+        "e|tbl|public.user_former_mailbox",
+        "n|rel|public.user_former_mailbox",
+        "n|type|public.user_former_mailbox",
+        "n|rel|public.user_former_mailbox_pkey"
+      ],
+      "reads": [
+        "n|sch|public"
+      ]
+    },
+    {
       "statementType": "create_index",
       "statementTarget": [
         "index",
         "public",
         "organization_member_removal",
-        "organization_member_removal_organization_id_email_uidx"
+        "organization_member_removal_organization_id_mailbox_uidx"
       ],
       "writes": [
-        "s|idx|public.organization_member_removal_organization_id_email_uidx",
-        "n|idx|public.organization_member_removal_organization_id_email_uidx",
-        "e|idx|public.organization_member_removal_organization_id_email_uidx",
-        "n|rel|public.organization_member_removal_organization_id_email_uidx"
+        "s|idx|public.organization_member_removal_organization_id_mailbox_uidx",
+        "n|idx|public.organization_member_removal_organization_id_mailbox_uidx",
+        "e|idx|public.organization_member_removal_organization_id_mailbox_uidx",
+        "n|rel|public.organization_member_removal_organization_id_mailbox_uidx"
       ],
       "reads": [
         "n|tbl|public.organization_member_removal",
         "n|sch|public",
         "n|col|public.organization_member_removal.organization_id",
-        "n|col|public.organization_member_removal.email"
+        "n|col|public.organization_member_removal.mailbox_hash"
       ]
     },
     {
@@ -70,6 +89,27 @@
       ]
     },
     {
+      "statementType": "create_index",
+      "statementTarget": [
+        "index",
+        "public",
+        "user_former_mailbox",
+        "user_former_mailbox_user_id_mailbox_uidx"
+      ],
+      "writes": [
+        "s|idx|public.user_former_mailbox_user_id_mailbox_uidx",
+        "n|idx|public.user_former_mailbox_user_id_mailbox_uidx",
+        "e|idx|public.user_former_mailbox_user_id_mailbox_uidx",
+        "n|rel|public.user_former_mailbox_user_id_mailbox_uidx"
+      ],
+      "reads": [
+        "n|tbl|public.user_former_mailbox",
+        "n|sch|public",
+        "n|col|public.user_former_mailbox.user_id",
+        "n|col|public.user_former_mailbox.mailbox_hash"
+      ]
+    },
+    {
       "statementType": "create_fk",
       "statementTarget": [
         "table",
@@ -91,6 +131,29 @@
         "n|col|public.organization.id",
         "e|uniqueness|public.organization.id"
       ]
+    },
+    {
+      "statementType": "create_fk",
+      "statementTarget": [
+        "table",
+        "public",
+        "user_former_mailbox"
+      ],
+      "writes": [
+        "s|fk|public.user_former_mailbox.user_former_mailbox_user_id_user_id_fkey",
+        "n|fk|public.user_former_mailbox.user_former_mailbox_user_id_user_id_fkey",
+        "e|fk|public.user_former_mailbox.user_former_mailbox_user_id_user_id_fkey",
+        "n|con|public.user_former_mailbox.user_former_mailbox_user_id_user_id_fkey"
+      ],
+      "reads": [
+        "n|tbl|public.user_former_mailbox",
+        "n|sch|public",
+        "n|tbl|public.user",
+        "n|sch|public",
+        "n|col|public.user_former_mailbox.user_id",
+        "n|col|public.user.id",
+        "e|uniqueness|public.user.id"
+      ]
     }
   ],
   "deltas": [
@@ -99,6 +162,15 @@
       "row": {
         "schema": "public",
         "name": "organization_member_removal",
+        "isRlsEnabled": false,
+        "entityType": "tables"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "name": "user_former_mailbox",
         "isRlsEnabled": false,
         "entityType": "tables"
       }
@@ -175,7 +247,7 @@
         "name": "user_id",
         "type": "text",
         "typeSchema": null,
-        "notNull": true,
+        "notNull": false,
         "dimensions": 0,
         "default": null,
         "generated": null,
@@ -188,7 +260,7 @@
       "row": {
         "schema": "public",
         "table": "organization_member_removal",
-        "name": "email",
+        "name": "mailbox_hash",
         "type": "text",
         "typeSchema": null,
         "notNull": true,
@@ -220,7 +292,119 @@
       "row": {
         "schema": "public",
         "table": "organization_member_removal",
-        "name": "organization_member_removal_organization_id_email_uidx",
+        "name": "removed_at",
+        "type": "timestamp",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "organization_member_removal",
+        "name": "ended_at",
+        "type": "timestamp",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "organization_member_removal",
+        "name": "reported_at",
+        "type": "timestamp",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "user_former_mailbox",
+        "name": "id",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "user_former_mailbox",
+        "name": "created_at",
+        "type": "timestamp",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": "now()",
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "user_former_mailbox",
+        "name": "user_id",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "user_former_mailbox",
+        "name": "mailbox_hash",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "organization_member_removal",
+        "name": "organization_member_removal_organization_id_mailbox_uidx",
         "nameExplicit": true,
         "columns": [
           {
@@ -231,7 +415,7 @@
             "opclass": null
           },
           {
-            "value": "email",
+            "value": "mailbox_hash",
             "isExpression": false,
             "asc": true,
             "nullsFirst": false,
@@ -281,6 +465,37 @@
       "op": "create",
       "row": {
         "schema": "public",
+        "table": "user_former_mailbox",
+        "name": "user_former_mailbox_user_id_mailbox_uidx",
+        "nameExplicit": true,
+        "columns": [
+          {
+            "value": "user_id",
+            "isExpression": false,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          },
+          {
+            "value": "mailbox_hash",
+            "isExpression": false,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          }
+        ],
+        "isUnique": true,
+        "where": null,
+        "with": "",
+        "method": "btree",
+        "concurrently": false,
+        "entityType": "indexes"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
         "table": "organization_member_removal",
         "name": "organization_member_removal_LdKRoUTBMHhd_fkey",
         "nameExplicit": false,
@@ -301,8 +516,41 @@
       "op": "create",
       "row": {
         "schema": "public",
+        "table": "user_former_mailbox",
+        "name": "user_former_mailbox_user_id_user_id_fkey",
+        "nameExplicit": false,
+        "columns": [
+          "user_id"
+        ],
+        "schemaTo": "public",
+        "tableTo": "user",
+        "columnsTo": [
+          "id"
+        ],
+        "onUpdate": "NO ACTION",
+        "onDelete": "CASCADE",
+        "entityType": "fks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
         "table": "organization_member_removal",
         "name": "organization_member_removal_pkey",
+        "columns": [
+          "id"
+        ],
+        "nameExplicit": false,
+        "entityType": "pks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "user_former_mailbox",
+        "name": "user_former_mailbox_pkey",
         "columns": [
           "id"
         ],

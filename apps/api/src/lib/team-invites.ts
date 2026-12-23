@@ -3,6 +3,7 @@ import {
 	EnterpriseSeatLimitError,
 	withEnterpriseSeatForOrganization,
 } from "@/lib/enterprise-seats.js";
+import { endMemberRemoval, getMemberRemoval } from "@/lib/member-removals.js";
 import { licenseSeatDetail, notifyOrgLimit } from "@/lib/org-limit-alerts.js";
 import { resolveSeatLimit } from "@/lib/seat-limit.js";
 import { recomputeUserTeam } from "@/lib/sso-teams.js";
@@ -32,11 +33,13 @@ import { isProjectScopedRole } from "@llmgateway/shared/organization-roles";
  *
  * Errors are logged per invite instead of propagating — invite acceptance must
  * never break sign-in or provisioning.
+ *
+ * With an `organizationId`, only that organization's invite is accepted.
  */
-export async function acceptPendingInvitesForUser(user: {
-	id: string;
-	email: string;
-}): Promise<void> {
+export async function acceptPendingInvitesForUser(
+	user: { id: string; email: string },
+	organizationId?: string,
+): Promise<void> {
 	const email = user.email.trim().toLowerCase();
 	if (!email) {
 		return;
@@ -46,6 +49,7 @@ export async function acceptPendingInvitesForUser(user: {
 		where: {
 			email: { eq: email },
 			status: { eq: "pending" },
+			...(organizationId ? { organizationId: { eq: organizationId } } : {}),
 		},
 		with: {
 			organization: true,
@@ -99,6 +103,11 @@ export async function acceptPendingInvitesForUser(user: {
 			}
 
 			if (!existingMembership) {
+				const removal = await getMemberRemoval(invite.organizationId, user);
+				if (removal && invite.createdAt < removal.removedAt) {
+					continue;
+				}
+
 				const currentMembers = await db.query.userOrganization.findMany({
 					where: { organizationId: { eq: invite.organizationId } },
 					columns: { id: true },
@@ -126,15 +135,17 @@ export async function acceptPendingInvitesForUser(user: {
 				const [membership] = await withEnterpriseSeatForOrganization(
 					invite.organizationId,
 					user.id,
-					async (tx) =>
-						await tx
+					async (tx) => {
+						await endMemberRemoval(tx, invite.organizationId, user);
+						return await tx
 							.insert(tables.userOrganization)
 							.values({
 								userId: user.id,
 								organizationId: invite.organizationId,
 								role: invite.role,
 							})
-							.returning({ id: tables.userOrganization.id }),
+							.returning({ id: tables.userOrganization.id });
+					},
 				);
 
 				if (isProjectScopedRole(invite.role) && invite.projectIds?.length) {

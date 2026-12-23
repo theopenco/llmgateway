@@ -1,11 +1,20 @@
 import { hashPassword } from "better-auth/crypto";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
+import { redisClient } from "@/auth/config.js";
 import { app } from "@/index.js";
+import {
+	getEmailChangeConfirmationRateLimitKey,
+	getEmailChangeProofRateLimitKeys,
+	getEmailChangeRateLimitKeys,
+} from "@/lib/email-change.js";
 import { createTestUser, deleteAll } from "@/testing.js";
+import * as mail from "@/utils/email.js";
+import { autoJoinByEmailDomain } from "@/utils/sso-domain.js";
 
 import { db, eq, tables } from "@llmgateway/db";
 import { getApiKeyFingerprint } from "@llmgateway/shared/api-key-hash";
+import { getMailboxHashes } from "@llmgateway/shared/email-comparison";
 
 // Hoisted above the imports: the auth config reads these at module load.
 vi.hoisted(() => {
@@ -21,8 +30,13 @@ const DOMAIN = "removal-spec.dev";
 const IDP = `https://idp.${DOMAIN}`;
 const UI_URL = "http://localhost:3002";
 const email = `jane@${DOMAIN}`;
+const newEmail = `jane.new@${DOMAIN}`;
+// The address the sign-in providers and the directory vouch for.
+let identity = email;
 const password = "Password123!";
 const scimToken = "scim_removal_spec_token_0123456789";
+
+const EIGHT_DAYS_MS = 8 * 86_400_000;
 
 const encode = (value: unknown) =>
 	Buffer.from(JSON.stringify(value)).toString("base64url");
@@ -35,8 +49,8 @@ function providerAnswer(url: string): unknown {
 				access_token: "token",
 				token_type: "bearer",
 				id_token: `${encode({ alg: "none" })}.${encode({
-					sub: "google-jane",
-					email,
+					sub: identity === email ? "google-jane" : `google-${identity}`,
+					email: identity,
 					email_verified: true,
 					name: "Jane",
 				})}.x`,
@@ -47,9 +61,14 @@ function providerAnswer(url: string): unknown {
 		case "https://api.github.com/user":
 			return { id: 1, login: "jane" };
 		case "https://api.github.com/user/emails":
-			return [{ email, primary: true, verified: true }];
+			return [{ email: identity, primary: true, verified: true }];
 		case `${IDP}/userinfo`:
-			return { sub: "idp-jane", email, email_verified: true, name: "Jane" };
+			return {
+				sub: `idp-${identity}`,
+				email: identity,
+				email_verified: true,
+				name: "Jane",
+			};
 		default:
 			throw new Error(`Unexpected request to ${url}`);
 	}
@@ -111,7 +130,7 @@ const signInNames = Object.keys(signIns) as SignIn[];
 
 async function membership() {
 	const user = await db.query.user.findFirst({
-		where: { email: { eq: email } },
+		where: { email: { eq: identity } },
 		columns: { id: true },
 	});
 	return user
@@ -128,6 +147,7 @@ describe("return of a removed member", () => {
 	let ownerCookie = "";
 
 	beforeEach(async () => {
+		identity = email;
 		vi.spyOn(globalThis, "fetch").mockImplementation(async (input) =>
 			Response.json(
 				providerAnswer(input instanceof Request ? input.url : String(input)),
@@ -156,6 +176,7 @@ describe("return of a removed member", () => {
 
 	afterEach(async () => {
 		vi.restoreAllMocks();
+		vi.unstubAllEnvs();
 		await deleteAll();
 	});
 
@@ -221,14 +242,61 @@ describe("return of a removed member", () => {
 		expect(await membership()).toBeUndefined();
 	}
 
-	async function invite() {
+	async function invite(
+		role: "admin" | "developer" = "admin",
+		projectIds?: string[],
+	) {
 		const response = await post(
 			`/team/${ORG_ID}/members`,
-			{ email, role: "admin" },
+			{ email: identity, role, projectIds },
 			ownerCookie,
 		);
 		expect(response.status).toBe(200);
 	}
+
+	// Confirms the new address with the link that is mailed to it.
+	async function changeAddress(from: string, to: string) {
+		const user = await db.query.user.findFirst({
+			where: { email: { eq: from } },
+		});
+		const keys = [
+			...getEmailChangeRateLimitKeys(user!.id, to),
+			...getEmailChangeProofRateLimitKeys(user!.id, new Headers()),
+			getEmailChangeConfirmationRateLimitKey(new Headers()),
+		];
+		await redisClient.del(...keys);
+		const send = vi.spyOn(mail, "sendTransactionalEmail");
+		const login = await post("/auth/sign-in/email", { email: from, password });
+		const requested = await app.request("/user/me", {
+			method: "PATCH",
+			headers: {
+				"Content-Type": "application/json",
+				cookie: login.headers.getSetCookie().join("; "),
+			},
+			body: JSON.stringify({ email: to, currentPassword: password }),
+		});
+		expect(requested.status, await requested.clone().text()).toBe(200);
+		const text = send.mock.calls
+			.map(([message]) => message)
+			.filter((message) => message.to === to)
+			.at(-1)?.text;
+		const token = text?.match(/#([a-f0-9]{64})/)?.[1];
+		expect((await post("/user/email/confirm", { token })).status).toBe(200);
+		await redisClient.del(...keys);
+	}
+
+	const deleteAccount = (address: string) =>
+		db.delete(tables.user).where(eq(tables.user.email, address));
+	const removals = () =>
+		db.query.organizationMemberRemoval.findMany({
+			where: { organizationId: { eq: ORG_ID } },
+		});
+	const audited = (
+		action: "team_member.auto_join_skipped" | "scim.user.provision_failed",
+	) =>
+		db.query.auditLog.findMany({
+			where: { organizationId: { eq: ORG_ID }, action: { eq: action } },
+		});
 
 	async function scim(method: string, path = "", body?: object) {
 		return await app.request(`/scim/v2/Users${path}`, {
@@ -240,22 +308,23 @@ describe("return of a removed member", () => {
 			body: body && JSON.stringify(body),
 		});
 	}
-	const payload = {
-		userName: email,
-		emails: [{ value: email, primary: true }],
-	};
+	const payload = () => ({
+		userName: identity,
+		emails: [{ value: identity, primary: true }],
+	});
 	const patch = (active: boolean) => ({
 		Operations: [{ op: "replace", value: { active } }],
 	});
 	const syncs = {
-		POST: async () => await scim("POST", "", { ...payload, active: true }),
-		PUT: async () => await scim("PUT", "/jane", { ...payload, active: true }),
+		POST: async () => await scim("POST", "", { ...payload(), active: true }),
+		PUT: async () => await scim("PUT", "/jane", { ...payload(), active: true }),
 		PATCH: async () => await scim("PATCH", "/jane", patch(true)),
 	};
 	type Sync = keyof typeof syncs;
 	const syncNames = Object.keys(syncs) as Sync[];
 
-	const signedUp = () => db.$count(tables.user, eq(tables.user.email, email));
+	const signedUp = () =>
+		db.$count(tables.user, eq(tables.user.email, identity));
 
 	test.each(signInNames)(
 		"%s sign-in joins once, and after a removal only by invite",
@@ -294,19 +363,302 @@ describe("return of a removed member", () => {
 		},
 	);
 
-	test("a new address does not end a removal", async () => {
+	test("a removal is stored without the address", async () => {
+		await createAccount();
+		await syncs.POST();
+		await removeOnTeamPage();
+		const rows = await removals();
+		expect(rows).toHaveLength(1);
+		expect(rows[0]).toMatchObject({
+			userId: "jane",
+			source: "team",
+			mailboxHash: getMailboxHashes(email)[0],
+			endedAt: null,
+		});
+		expect(JSON.stringify(rows)).not.toContain(DOMAIN);
+	});
+
+	test.each(["Google", "SSO", "directory"] as const)(
+		"an address used before the removal is not added (%s)",
+		async (way) => {
+			await configure(way === "SSO" ? "SSO" : "Google");
+			await createAccount();
+			await syncs.POST();
+			await changeAddress(email, newEmail);
+			identity = newEmail;
+			await removeOnTeamPage();
+			await deleteAccount(newEmail);
+
+			identity = email;
+			if (way === "directory") {
+				expect((await syncs.POST()).status).toBe(409);
+				expect(await signedUp()).toBe(0);
+			} else {
+				await signIns[way]();
+				expect(await signedUp()).toBe(1);
+			}
+			expect(await membership()).toBeUndefined();
+		},
+	);
+
+	test("an earlier address counts while the account still exists", async () => {
+		await configure("Google");
+		await createAccount();
+		await syncs.POST();
+		await changeAddress(email, newEmail);
+		identity = newEmail;
+		await removeOnTeamPage();
+		await db.delete(tables.account).where(eq(tables.account.id, "jane-google"));
+
+		identity = email;
+		expect((await syncs.POST()).status).toBe(409);
+		await signIns.Google();
+		expect(await signedUp()).toBe(1);
+		expect(await membership()).toBeUndefined();
+	});
+
+	test("an address set after the removal is not added", async () => {
+		await configure("Google");
+		await createAccount();
+		await syncs.POST();
+		await removeOnTeamPage();
+		await changeAddress(email, newEmail);
+		await deleteAccount(newEmail);
+
+		identity = newEmail;
+		await signIns.Google();
+		expect(await signedUp()).toBe(1);
+		expect(await membership()).toBeUndefined();
+	});
+
+	test.each(["table", "audit log"])(
+		"addresses of one mailbox count as one person (%s)",
+		async (record) => {
+			await configure("Google");
+			await createAccount();
+			await syncs.POST();
+			await removeOnTeamPage();
+			if (record === "audit log") {
+				await db.delete(tables.organizationMemberRemoval);
+			}
+
+			identity = `jane+2@${DOMAIN}`;
+			await signIns.Google();
+			expect(await signedUp()).toBe(1);
+			expect(await membership()).toBeUndefined();
+
+			// An invitation is for the exact address.
+			identity = email;
+			await invite();
+			identity = `jane+2@${DOMAIN}`;
+			await signIns.Google();
+			expect(await membership()).toBeUndefined();
+			identity = email;
+			await signIns.Google();
+			expect((await membership())?.role).toBe("admin");
+		},
+	);
+
+	test.each<[string, () => Promise<void>]>([
+		["the Team page", removeOnTeamPage],
+		[
+			"the directory",
+			async () => {
+				expect((await scim("DELETE", "/jane")).status).toBe(204);
+			},
+		],
+	])("a removal by %s revokes pending invitations", async (_name, remove) => {
+		await configure("Google");
+		await createAccount();
+		await db.insert(tables.userOrganization).values({
+			userId: "jane",
+			organizationId: ORG_ID,
+			role: "developer",
+		});
+		await db.insert(tables.organizationInvite).values(
+			[email, `jane+2@${DOMAIN}`, `john@${DOMAIN}`].map((address) => ({
+				organizationId: ORG_ID,
+				email: address,
+				role: "admin" as const,
+				expiresAt: new Date(Date.now() + 86_400_000),
+			})),
+		);
+		await remove();
+		const invites = await db.query.organizationInvite.findMany({
+			orderBy: { email: "asc" },
+		});
+		expect(invites.map((entry) => entry.status)).toEqual([
+			"revoked",
+			"revoked",
+			"pending",
+		]);
+
+		await signIns.Google();
+		expect(await membership()).toBeUndefined();
+	});
+
+	test.each(syncNames)(
+		"directory sync (%s) applies the role and projects of an invitation",
+		async (sync) => {
+			await configure("SSO");
+			await createAccount();
+			await db.insert(tables.project).values(
+				["first", "invited"].map((id) => ({
+					id: `removal-${id}`,
+					name: id,
+					organizationId: ORG_ID,
+				})),
+			);
+			await syncs.POST();
+			await removeOnTeamPage();
+			await invite("developer", ["removal-invited"]);
+			expect((await syncs[sync]()).ok).toBe(true);
+			const member = await membership();
+			const projects = await db.query.userProject.findMany({
+				where: { userOrganizationId: { eq: member!.id } },
+			});
+			expect(projects.map((grant) => grant.projectId)).toEqual([
+				"removal-invited",
+			]);
+
+			await removeOnTeamPage();
+			await invite("admin");
+			expect((await syncs[sync]()).ok).toBe(true);
+			expect((await membership())?.role).toBe("admin");
+			await signIns.SSO();
+			expect((await membership())?.role).toBe("admin");
+		},
+	);
+
+	test("a newer removal in the audit log counts more than an older row", async () => {
+		await createAccount();
+		await syncs.POST();
+		expect((await scim("DELETE", "/jane")).status).toBe(204);
+		const [stored] = await removals();
+		await syncs.POST();
+		await removeOnTeamPage();
+		await db.delete(tables.organizationMemberRemoval);
+		await db.insert(tables.organizationMemberRemoval).values(stored);
+
+		expect((await syncs.POST()).status).toBe(409);
+		expect(await membership()).toBeUndefined();
+	});
+
+	test("members who remove themselves can join again", async () => {
 		await configure("Google");
 		await createAccount();
 		await signIns.Google();
+		const member = await membership();
+		await db
+			.update(tables.userOrganization)
+			.set({ role: "admin" })
+			.where(eq(tables.userOrganization.id, member!.id));
+		const login = await post("/auth/sign-in/email", { email, password });
+		const response = await app.request(
+			`/team/${ORG_ID}/members/${member!.id}`,
+			{
+				method: "DELETE",
+				headers: { cookie: login.headers.getSetCookie().join("; ") },
+			},
+		);
+		expect(response.status, await response.clone().text()).toBe(200);
+		expect(await membership()).toBeUndefined();
+
+		await signIns.Google();
+		expect((await membership())?.role).toBe("developer");
+	});
+
+	test.each(["an invitation", "the directory"])(
+		"a removal ends when %s adds the person",
+		async (way) => {
+			await configure("Google");
+			await createAccount();
+			await syncs.POST();
+			if (way === "an invitation") {
+				await removeOnTeamPage();
+				await invite();
+				await signIns.Google();
+			} else {
+				await scim("DELETE", "/jane");
+				await syncs.POST();
+			}
+			expect(await membership()).toBeDefined();
+			expect((await removals()).every((row) => row.endedAt)).toBe(true);
+
+			await deleteAccount(email);
+			await signIns.Google();
+			expect((await membership())?.role).toBe("developer");
+		},
+	);
+
+	test("the audit log says once per week that a person was not added", async () => {
+		await configure("Google");
+		await createAccount();
+		await syncs.POST();
 		await removeOnTeamPage();
-		const removal = await db.query.organizationMemberRemoval.findFirst();
-		expect(removal).toMatchObject({ userId: "jane", email, source: "team" });
+		await signIns.Google();
+		await signIns.Google();
+		expect((await syncs.POST()).status).toBe(409);
+		const [skipped, ...more] = await audited("team_member.auto_join_skipped");
+		expect(more).toEqual([]);
+		expect(skipped).toMatchObject({
+			resourceId: "jane",
+			metadata: {
+				targetUserId: "jane",
+				targetUserEmail: email,
+				reason: "removed_member",
+			},
+		});
+		expect(await audited("scim.user.provision_failed")).toEqual([]);
 
 		await db
 			.update(tables.organizationMemberRemoval)
-			.set({ email: `jane.old@${DOMAIN}` });
+			.set({ reportedAt: new Date(Date.now() - EIGHT_DAYS_MS) });
+		expect(
+			await Promise.all(
+				syncNames.map(async (sync) => (await syncs[sync]()).status),
+			),
+		).toEqual([409, 409, 409]);
+		expect(await audited("scim.user.provision_failed")).toHaveLength(1);
+		await signIns.Google();
+		expect(await audited("team_member.auto_join_skipped")).toHaveLength(1);
+	});
+
+	test("a changed address does not repeat the audit entry", async () => {
+		await configure("Google");
+		await createAccount();
+		await syncs.POST();
+		await removeOnTeamPage();
+		await signIns.Google();
+		await changeAddress(email, newEmail);
+		identity = newEmail;
 		await signIns.Google();
 		expect(await membership()).toBeUndefined();
+		expect(await audited("team_member.auto_join_skipped")).toHaveLength(1);
+	});
+
+	test("joining with a new invitation ends the removal", async () => {
+		await configure("Google");
+		await createAccount();
+		await syncs.POST();
+		await removeOnTeamPage();
+		await invite();
+		await autoJoinByEmailDomain({ userId: "jane", email, name: "Jane" });
+		expect((await membership())?.role).toBe("developer");
+		expect((await removals()).filter((row) => !row.endedAt)).toEqual([]);
+	});
+
+	test("a removal that is only in the audit log is reported once", async () => {
+		await createAccount();
+		await syncs.POST();
+		await removeOnTeamPage();
+		await db.delete(tables.organizationMemberRemoval);
+		expect(
+			await Promise.all(
+				syncNames.map(async (sync) => (await syncs[sync]()).status),
+			),
+		).toEqual([409, 409, 409]);
+		expect(await audited("scim.user.provision_failed")).toHaveLength(1);
 	});
 
 	test("a removal that is only in the audit log counts", async () => {
@@ -375,7 +727,7 @@ describe("return of a removed member", () => {
 		["PATCH", async () => await scim("PATCH", "/jane", patch(false)), true],
 		[
 			"PUT",
-			async () => await scim("PUT", "/jane", { ...payload, active: false }),
+			async () => await scim("PUT", "/jane", { ...payload(), active: false }),
 			true,
 		],
 		[
@@ -398,4 +750,77 @@ describe("return of a removed member", () => {
 			expect((await membership()) !== undefined).toBe(added);
 		},
 	);
+
+	const asOwner = (method: string, path: string, body?: object) =>
+		app.request(path, {
+			method,
+			headers: { "Content-Type": "application/json", cookie: ownerCookie },
+			body: body && JSON.stringify(body),
+		});
+
+	test.each<[string, () => Promise<Response>]>([
+		["its owner", async () => await asOwner("DELETE", `/orgs/${ORG_ID}`)],
+		[
+			"the deletion of its last account",
+			async () => await asOwner("DELETE", "/user/me"),
+		],
+		[
+			"an admin",
+			async () =>
+				await asOwner("PATCH", `/admin/organizations/${ORG_ID}/status`, {
+					status: "deleted",
+				}),
+		],
+		[
+			"an admin's block",
+			async () =>
+				await asOwner("POST", `/admin/organizations/${ORG_ID}/block`, {}),
+		],
+		[
+			"an admin's block of its only member",
+			async () => {
+				await createAccount();
+				await db
+					.update(tables.userOrganization)
+					.set({ userId: "jane" })
+					.where(eq(tables.userOrganization.organizationId, ORG_ID));
+				await db.insert(tables.userOrganization).values({
+					userId: "jane",
+					organizationId: "removal-blocked",
+					role: "owner",
+				});
+				return await asOwner(
+					"POST",
+					"/admin/organizations/removal-blocked/block",
+					{},
+				);
+			},
+		],
+	])("an organization closed by %s keeps no removals", async (_name, close) => {
+		vi.stubEnv("ADMIN_FULL_ACCESS_EMAILS", "admin@example.com");
+		await db.insert(tables.organization).values(
+			["removal-blocked", "removal-open"].map((id) => ({
+				id,
+				name: id,
+				billingEmail: `owner@${DOMAIN}`,
+			})),
+		);
+		await db.insert(tables.organizationMemberRemoval).values(
+			[ORG_ID, "removal-open"].map((organizationId) => ({
+				organizationId,
+				mailboxHash: "hash",
+				source: "team" as const,
+				removedAt: new Date(),
+			})),
+		);
+
+		const response = await close();
+		expect(response.status, await response.clone().text()).toBe(200);
+		const organization = await db.query.organization.findFirst({
+			where: { id: { eq: ORG_ID } },
+		});
+		expect(organization?.status).toBe("deleted");
+		const left = await db.query.organizationMemberRemoval.findMany();
+		expect(left.map((row) => row.organizationId)).toEqual(["removal-open"]);
+	});
 });

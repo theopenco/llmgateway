@@ -1792,9 +1792,10 @@ export const organizationInvite = snakeCase.table(
 	],
 );
 
-// The last removal of a person from an organization, kept after they return.
+// The last removal of a person from an organization, one row per known mailbox.
 // Auto-join skips non-members listed here. There is no reference to the user, so
-// that the row outlives a deleted account; the email then identifies the person.
+// that the row outlives a deleted account; the mailbox then identifies the
+// person. Rows go when the organization is closed.
 export const organizationMemberRemoval = snakeCase.table(
 	"organization_member_removal",
 	{
@@ -1807,20 +1808,45 @@ export const organizationMemberRemoval = snakeCase.table(
 		organizationId: text()
 			.notNull()
 			.references(() => organization.id, { onDelete: "cascade" }),
-		userId: text().notNull(),
-		// Stored lowercased.
-		email: text().notNull(),
+		// Null when only the mailbox is known.
+		userId: text(),
+		// `getMailboxHashes` of the address, never the address itself.
+		mailboxHash: text().notNull(),
 		// "directory" removals end when the directory (SCIM) activates the person.
 		source: text({ enum: ["team", "directory"] }).notNull(),
+		removedAt: timestamp().notNull(),
+		// Set once an invitation or the directory brought the person back.
+		endedAt: timestamp(),
+		// When the audit log last said that the person was not added.
+		reportedAt: timestamp(),
 	},
 	(table) => [
-		uniqueIndex("organization_member_removal_organization_id_email_uidx").on(
+		uniqueIndex("organization_member_removal_organization_id_mailbox_uidx").on(
 			table.organizationId,
-			table.email,
+			table.mailboxHash,
 		),
 		index("organization_member_removal_organization_id_user_id_idx").on(
 			table.organizationId,
 			table.userId,
+		),
+	],
+);
+
+// Mailboxes an account used before its address changed, as `getMailboxHashes`.
+export const userFormerMailbox = snakeCase.table(
+	"user_former_mailbox",
+	{
+		id: text().primaryKey().notNull().$defaultFn(shortid),
+		createdAt: timestamp().notNull().defaultNow(),
+		userId: text()
+			.notNull()
+			.references(() => user.id, { onDelete: "cascade" }),
+		mailboxHash: text().notNull(),
+	},
+	(table) => [
+		uniqueIndex("user_former_mailbox_user_id_mailbox_uidx").on(
+			table.userId,
+			table.mailboxHash,
 		),
 	],
 );
@@ -5579,6 +5605,7 @@ export const auditLogActions = [
 	"team_member.invite_accept",
 	"team_member.invite_revoke",
 	"team_member.auto_join",
+	"team_member.auto_join_skipped",
 	"team_member.iam_rule.create",
 	"team_member.iam_rule.update",
 	"team_member.iam_rule.delete",

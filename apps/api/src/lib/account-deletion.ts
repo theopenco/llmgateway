@@ -2,6 +2,7 @@ import { Decimal } from "decimal.js";
 import Stripe from "stripe";
 
 import { lockOrganizationMembership } from "@/lib/enterprise-seats.js";
+import { deleteMemberRemovals } from "@/lib/member-removals.js";
 import { getStripe } from "@/routes/payments.js";
 
 import {
@@ -343,6 +344,7 @@ export async function tearDownSoleMemberOrganizations(
 					...getCancelledOrganizationPlanState(now),
 				})
 				.where(eq(tables.organization.id, org.id));
+			await deleteMemberRemovals(tx, org.id);
 			return true;
 		});
 		if (!deleted) {
