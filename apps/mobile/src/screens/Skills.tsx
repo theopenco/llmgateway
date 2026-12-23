@@ -4,6 +4,7 @@ import { Alert, Text, View } from "react-native";
 
 import { api, queryClient } from "@/api/client";
 import { GenerateSkill } from "@/components/GenerateSkill";
+import { ReportSheet } from "@/components/ReportSheet";
 import { toast } from "@/components/Toast";
 import {
 	Button,
@@ -23,6 +24,7 @@ import {
 } from "@/components/ui";
 import { useHeaderActions } from "@/hooks/use-header-actions";
 import { pickSkill } from "@/lib/skill-file";
+import { createUuid } from "@/lib/uuid";
 
 import type { ActiveSkill } from "@/api/chat-context";
 import type { SkillDraft } from "@/lib/skill-file";
@@ -38,8 +40,14 @@ export function Skills({
 	onUse: (skill: ActiveSkill) => void;
 }) {
 	const list = api.useQuery("get", "/skills", {});
-	const [editing, setEditing] = useState<{ id?: string; draft: SkillDraft }>();
+	const [editing, setEditing] = useState<{
+		id?: string;
+		/** Names a draft that AI wrote in a report. */
+		written?: string;
+		draft: SkillDraft;
+	}>();
 	const [generating, setGenerating] = useState(false);
+	const [reporting, setReporting] = useState(false);
 	const refresh = () =>
 		queryClient.invalidateQueries({ queryKey: ["get", "/skills"] });
 	const saved = () => {
@@ -62,10 +70,10 @@ export function Skills({
 			}
 		},
 	});
-	const edit = (draft: SkillDraft, id?: string) => {
+	const edit = (draft: SkillDraft, id?: string, written?: string) => {
 		create.reset();
 		update.reset();
-		setEditing({ id, draft });
+		setEditing({ id, draft, written });
 	};
 	const change = (next: Partial<SkillDraft>) =>
 		setEditing(
@@ -217,7 +225,7 @@ export function Skills({
 				onCancel={() => setGenerating(false)}
 				onGenerated={(skill) => {
 					setGenerating(false);
-					edit(skill);
+					edit(skill, undefined, createUuid());
 				}}
 			/>
 			<Sheet
@@ -225,6 +233,17 @@ export function Skills({
 				title={editing?.id ? "Edit skill" : "New skill"}
 				closeLabel="Cancel"
 				onClose={() => setEditing(undefined)}
+				actions={
+					!!editing?.written && (
+						<IconButton
+							name="flag"
+							iconSize={18}
+							color="muted"
+							accessibilityLabel="Report this draft"
+							onPress={() => setReporting(true)}
+						/>
+					)
+				}
 				footer={
 					<Button
 						title="Save skill"
@@ -271,6 +290,24 @@ export function Skills({
 					style={{ minHeight: 220 }}
 				/>
 				<ErrorNotice error={create.error ?? update.error} />
+				<ReportSheet
+					subject={
+						reporting && editing?.written
+							? {
+									kind: "skill",
+									name: "AI skill draft",
+									reference: `skill:${editing.written}`,
+									excerpt: [
+										draft.name,
+										draft.description,
+										draft.instructions,
+									].join("\n\n"),
+								}
+							: undefined
+					}
+					onClose={() => setReporting(false)}
+					onHidden={() => setEditing(undefined)}
+				/>
 			</Sheet>
 		</Screen>
 	);

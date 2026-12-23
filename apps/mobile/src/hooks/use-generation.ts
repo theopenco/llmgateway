@@ -20,6 +20,7 @@ const losing = {
 export function useGeneration<T>(
 	/** The history list to refresh after a save. */
 	path: string,
+	/** Saves it. An id it answers with is the one history chose instead. */
 	store: (value: T, id: string) => Promise<unknown>,
 ) {
 	const [{ shown, unsaved }, setWork] = useState<{
@@ -31,11 +32,15 @@ export function useGeneration<T>(
 		// A change waits until the result it belongs to is in history.
 		scope: { id: path },
 		mutationFn: async (entry: Filed<T>) => {
-			await store(entry.value, entry.id);
+			const id = await store(entry.value, entry.id);
 			await queryClient.invalidateQueries({ queryKey: ["get", path] });
+			return typeof id === "string" ? id : entry.id;
 		},
-		onSuccess: (_, entry) =>
-			setWork((now) => (now.unsaved === entry ? { shown: now.shown } : now)),
+		onSuccess: (id, entry) =>
+			setWork((now) => ({
+				shown: now.shown?.id === entry.id ? { ...now.shown, id } : now.shown,
+				unsaved: now.unsaved === entry ? undefined : now.unsaved,
+			})),
 		// It may have left the screen while it was being saved.
 		onError: (_, entry) =>
 			setWork((now) =>

@@ -69,6 +69,17 @@ function failingOnce() {
 	return { store, fail: () => fail(new Error("Offline")) };
 }
 
+test("a result takes the name history chose for it", async () => {
+	const result = await studio(jest.fn(async () => "row"));
+	let id = "";
+	await act(async () => {
+		id = result.current.show("decision");
+	});
+	await act(async () => result.current.finish(id, "decision"));
+	await waitFor(() => expect(result.current.id).toBe("row"));
+	expect(result.current).toMatchObject({ current: "decision", unsaved: false });
+});
+
 test("a result the person hid does not come back when its save fails", async () => {
 	const { store, fail } = failingOnce();
 	const result = await studio(store);
