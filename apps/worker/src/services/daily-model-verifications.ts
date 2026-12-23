@@ -306,6 +306,13 @@ export async function scheduleImageLimitReverifications(): Promise<number> {
 					and(
 						eq(tables.providerDraftModel.id, listing.id),
 						eq(tables.providerDraftModel.carrierMaxChatInputImages, limit),
+						// Another replica may have tested this endpoint since the read.
+						listing.imageLimitFingerprint === null
+							? isNull(tables.providerDraftModel.imageLimitFingerprint)
+							: eq(
+									tables.providerDraftModel.imageLimitFingerprint,
+									listing.imageLimitFingerprint,
+								),
 					),
 				)
 				.for("no key update", { skipLocked: true });

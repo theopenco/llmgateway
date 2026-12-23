@@ -4216,7 +4216,8 @@ async function serializeModelById(row: DraftModelRow) {
 		where: { id: { eq: row.id } },
 		with: { priceFilings: true, ...modelEvidence() },
 	});
-	return serializeModel({ ...withRelations, ...row });
+	// The fresh row wins: the worker may have settled a test since the write.
+	return serializeModel({ ...row, ...withRelations });
 }
 
 airside.openapi(modelServiceRoute("pause"), async (c) => {

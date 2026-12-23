@@ -71,7 +71,7 @@ export function ImageLimitField({ model }: { model: AirsideModel }) {
 						inputMode="numeric"
 						placeholder="No limit"
 						value={value}
-						disabled={pending || save.isPending}
+						disabled={save.isPending}
 						aria-invalid={!valid}
 						aria-describedby="edit-image-limit-help edit-image-limit-status"
 						onChange={(event) => setValue(event.target.value)}
@@ -86,7 +86,12 @@ export function ImageLimitField({ model }: { model: AirsideModel }) {
 						type="button"
 						variant="outline"
 						data-testid="edit-image-limit-save"
-						disabled={!valid || unchanged || pending || save.isPending}
+						disabled={
+							!valid ||
+							unchanged ||
+							(pending && parsed !== null) ||
+							save.isPending
+						}
 						onClick={() =>
 							save.mutate({
 								params: { path: { id: model.id } },
@@ -94,7 +99,7 @@ export function ImageLimitField({ model }: { model: AirsideModel }) {
 							})
 						}
 					>
-						{pending || save.isPending ? (
+						{(pending && parsed !== null) || save.isPending ? (
 							<Loader2 className="size-4 animate-spin" aria-hidden />
 						) : null}
 						{parsed === null ? "Remove limit" : "Test and apply"}

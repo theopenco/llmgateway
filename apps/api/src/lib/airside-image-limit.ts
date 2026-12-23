@@ -145,6 +145,42 @@ async function assertTestAllowance(
 	}
 }
 
+/** Spares the endpoint a test nobody waits for and frees the listing's slot. */
+async function cancelQueuedTest(
+	tx: Parameters<Parameters<typeof cdb.transaction>[0]>[0],
+	verificationId: string | null,
+) {
+	if (!verificationId) {
+		return;
+	}
+	const run = await tx.query.providerModelVerification.findFirst({
+		where: { id: { eq: verificationId }, status: { eq: "queued" } },
+	});
+	if (!run) {
+		return;
+	}
+	const reason = "Cancelled: the image limit was removed.";
+	await tx
+		.update(tables.providerModelVerification)
+		.set({
+			status: "failed",
+			checks: run.checks.map((check) => ({
+				...check,
+				status: "skipped" as const,
+				feedback: reason,
+			})),
+			summary: reason,
+			completedAt: new Date(),
+		})
+		.where(
+			and(
+				eq(tables.providerModelVerification.id, run.id),
+				// The worker may have claimed it since the read.
+				eq(tables.providerModelVerification.status, "queued"),
+			),
+		);
+}
+
 /**
  * Sets the carrier's own image limit. A number only queues a test request with
  * that many images; the worker puts it in force when the test passes, and the
@@ -202,6 +238,8 @@ export async function setCarrierImageLimit(
 			.returning();
 		if (maxChatInputImages === null) {
 			await syncAirsideModelMetadata(updated, tx);
+			// After the mappings, the order the daily scheduler takes.
+			await cancelQueuedTest(tx, locked.imageLimitVerificationId);
 		}
 		return updated;
 	});

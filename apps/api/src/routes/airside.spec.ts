@@ -3981,6 +3981,10 @@ describe("airside provider portal", () => {
 		});
 		expect(await live()).toBeNull();
 		expect((await put(9)).status).toBe(409);
+		// Removing the limit cancels its queued test, so another can start.
+		const cancelled = await put(null);
+		expect((await cancelled.json()).model.imageLimit.test).toBeNull();
+		expect((await put(8)).status).toBe(200);
 		// The test proves only the limit, so it is no preflight.
 		expect((await imageLimit()).latestVerification?.checks ?? []).not.toEqual(
 			expect.arrayContaining([expect.objectContaining({ id: "image_limit" })]),
@@ -4040,8 +4044,8 @@ describe("airside provider portal", () => {
 		expect(await live()).toBe(8);
 		expect((await imageLimit()).imageLimit.test.status).toBe("failed");
 
-		// Two tests are used up; three more reach the daily allowance.
-		for (const value of [9, 10, 11]) {
+		// Three tests are used up; two more reach the daily allowance.
+		for (const value of [9, 10]) {
 			expect((await put(value)).status).toBe(200);
 			await settle(false, value);
 		}
