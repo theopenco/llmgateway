@@ -490,7 +490,13 @@ user.openapi(updateUser, async (c) => {
 
 	const [updatedUser] = await db
 		.update(tables.user)
-		.set({ ...updateData, updatedAt: new Date() })
+		.set({
+			...updateData,
+			// Sent back unchanged, so not written: it may have been taken down since.
+			...(userRecord.profilePublic &&
+				updateData.profilePublic && { profilePublic: undefined }),
+			updatedAt: new Date(),
+		})
 		.where(eq(tables.user.id, authUser.id))
 		.returning();
 

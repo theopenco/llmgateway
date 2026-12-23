@@ -140,6 +140,27 @@ describe("an unverified account without a password", () => {
 		expect(await user()).toMatchObject({ email: wrong, emailVerified: false });
 	});
 
+	test("does not publish a profile again that was taken down meanwhile", async () => {
+		await db
+			.update(tables.user)
+			.set({ username: "someone", profilePublic: true })
+			.where(eq(tables.user.id, userId));
+		vi.mocked(sendTransactionalEmail).mockImplementationOnce(async () => {
+			const down = { profilePublic: false };
+			expect((await send("PATCH", "/user/me", down, cookie)).status).toBe(200);
+			return true;
+		});
+		// The form sends the unchanged profile fields along.
+		const response = await send(
+			"PATCH",
+			"/user/me",
+			{ email: right, username: "someone", profilePublic: true },
+			cookie,
+		);
+		expect(response.status).toBe(200);
+		expect((await user()).profilePublic).toBe(false);
+	});
+
 	test("is told when mail to the new address is skipped", async () => {
 		// What a reserved domain gets in production.
 		vi.mocked(sendTransactionalEmail).mockResolvedValue(false);
