@@ -256,7 +256,11 @@ test("does not follow redirects from the management API origin", async () => {
 	const response = await POST(
 		new Request(
 			`http://localhost/api/proxy?url=${encodeURIComponent(target)}`,
-			{ method: "POST" },
+			{
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: '{"a":1}',
+			},
 		),
 	);
 	expect(response.status).toBe(200);
@@ -266,6 +270,7 @@ test("does not follow redirects from the management API origin", async () => {
 	}
 	expect(forwarded.url).toBe(target);
 	expect(forwarded.redirect).toBe("error");
+	expect(await forwarded.text()).toBe('{"a":1}');
 });
 test("rejects loopback origins in production", async () => {
 	vi.stubEnv("NODE_ENV", "production");
