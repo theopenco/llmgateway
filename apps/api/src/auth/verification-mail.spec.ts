@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
+import { redisClient } from "@/auth/config.js";
 import { setSignInProtection } from "@/auth/sign-in-protection-settings.js";
 import { drainBackgroundTasks } from "@/lib/background-tasks.js";
 import {
@@ -27,7 +28,7 @@ vi.mock("@llmgateway/shared/email", async (importOriginal) => ({
 }));
 
 // Not a reserved domain, which production mail skips.
-const email = `unverified-${Date.now()}@mail-test.dev`;
+let email: string;
 const NOT_SENT = "Verification email not sent";
 
 const refuseMail = () =>
@@ -53,6 +54,8 @@ describe("verification mail", () => {
 
 	beforeEach(async () => {
 		await deleteAll();
+		// Mail quotas in Redis outlive a test.
+		email = `unverified-${crypto.randomUUID()}@mail-test.dev`;
 		await createUnverifiedUser("unverified", email);
 		session = await openSession(email);
 		provider.send.mockReset().mockResolvedValue({ data: { id: "mail" } });
@@ -176,5 +179,27 @@ describe("verification mail", () => {
 		}
 		expect(notSent()).toHaveLength(4);
 		expect(notSent()[0]).toEqual([NOT_SENT, { flow: "sign-in" }]);
+	});
+
+	test("a refused mail gives nothing back to the next hour's quota", async () => {
+		await setSignInProtection({ verification: "all" });
+		const signIn = async () =>
+			await send("POST", "/auth/sign-in/email", {
+				email,
+				password: TEST_PASSWORD,
+			});
+		const before = await redisClient.keys("auth:sign-in:verification-email:*");
+		await signIn();
+		const [quota] = (
+			await redisClient.keys("auth:sign-in:verification-email:*")
+		).filter((key) => !before.includes(key));
+		// The hour ends while the provider is still answering.
+		await redisClient.expire(quota, 5);
+		provider.send.mockImplementation(async () => {
+			await redisClient.set(quota, 1, "EX", 60 * 60);
+			return { data: null, error: { name: "quota", message: "quota" } };
+		});
+		await signIn();
+		expect(await redisClient.get(quota)).toBe("1");
 	});
 });

@@ -1,6 +1,6 @@
 "use client";
 
-import { type FormEvent, useEffect, useState } from "react";
+import { type FormEvent, useEffect, useRef, useState } from "react";
 
 import { onEmailNotVerified } from "@/unverified-accounts-client.js";
 
@@ -91,7 +91,11 @@ export function EmailVerificationDialog({
 	const [password, setPassword] = useState("");
 	const [progress, setProgress] = useState<Progress>({ status: "idle" });
 
+	/** Raised whenever the view starts over, so a late answer finds no reader. */
+	const generation = useRef(0);
+
 	const show = (next: View) => {
+		generation.current++;
 		setView(next);
 		setPassword("");
 		setProgress({ status: "idle" });
@@ -100,6 +104,7 @@ export function EmailVerificationDialog({
 	useEffect(
 		() =>
 			onEmailNotVerified(() => {
+				generation.current++;
 				setView("resend");
 				setNewEmail("");
 				setPassword("");
@@ -116,20 +121,23 @@ export function EmailVerificationDialog({
 		failure: string,
 		action: (current: Account) => Promise<Progress>,
 	) => {
+		const started = generation.current;
 		setProgress({ status: "sending" });
+		let result: Progress;
 		try {
 			const current = await loadAccount(apiUrl);
 			setAccount(current);
-			setProgress(
-				current
-					? await action(current)
-					: {
-							status: "failed",
-							text: "Your session has ended. Please sign in again.",
-						},
-			);
+			result = current
+				? await action(current)
+				: {
+						status: "failed",
+						text: "Your session has ended. Please sign in again.",
+					};
 		} catch {
-			setProgress({ status: "failed", text: failure });
+			result = { status: "failed", text: failure };
+		}
+		if (generation.current === started) {
+			setProgress(result);
 		}
 	};
 
@@ -146,15 +154,21 @@ export function EmailVerificationDialog({
 
 	const handleChange = (event: FormEvent) => {
 		event.preventDefault();
-		void run(NOT_CHANGED, async ({ hasPassword }) => {
+		void run(NOT_CHANGED, async (current) => {
 			const email = newEmail.trim();
+			if (email.toLowerCase() === current.email.toLowerCase()) {
+				return {
+					status: "failed",
+					text: "That is already the address of your account.",
+				};
+			}
 			const response = await fetch(`${apiUrl}/user/me`, {
 				method: "PATCH",
 				credentials: "include",
 				headers: { "Content-Type": "application/json" },
 				body: JSON.stringify({
 					email,
-					...(hasPassword && { currentPassword: password }),
+					...(current.hasPassword && { currentPassword: password }),
 				}),
 			});
 			return response.ok

@@ -275,7 +275,7 @@ export async function requestEmailChange(
 			strict: user.emailVerified,
 			logSafe: true,
 		});
-		await sendTransactionalEmail({
+		const sent = await sendTransactionalEmail({
 			to: newEmail,
 			...(taken
 				? {
@@ -289,6 +289,10 @@ export async function requestEmailChange(
 			strict: true,
 			logSafe: true,
 		});
+		// Other environments only log mail and always report it as not sent.
+		if (!sent && process.env.NODE_ENV === "production") {
+			throw new Error("Mail to the new address was skipped");
+		}
 		const previewDirectory = process.env.EMAIL_CHANGE_PREVIEW_DIR;
 		if (process.env.NODE_ENV === "development" && previewDirectory && !taken) {
 			await mkdir(previewDirectory, { recursive: true, mode: 0o700 });

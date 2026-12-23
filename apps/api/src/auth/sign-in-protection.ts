@@ -649,36 +649,43 @@ function jsonResponse(
 	});
 }
 
+/** Takes a slot: how long its window still runs, or null when none is left. */
 async function consumeQuota(
 	redis: Redis,
 	key: string,
 	limit: number,
 	windowSeconds: number,
-): Promise<boolean> {
+): Promise<number | null> {
 	try {
 		const results = await redis
 			.multi()
 			.set(key, 0, "EX", windowSeconds, "NX")
 			.incr(key)
+			.pttl(key)
 			.exec();
 		const count = Number(results?.[1]?.[1] ?? 0);
-		return count <= limit;
+		return count <= limit ? Number(results?.[2]?.[1] ?? 0) : null;
 	} catch (error) {
 		logger.error(
 			"Sign-in email quota check failed",
 			error instanceof Error ? error : new Error(String(error)),
 		);
-		return false;
+		return null;
 	}
 }
 
-/** Gives a slot back; an expired key must not return without its TTL. */
-async function refundQuota(redis: Redis, key: string): Promise<void> {
+/** Gives a slot back, unless its window has ended: a later one runs longer. */
+async function refundQuota(
+	redis: Redis,
+	key: string,
+	windowLeftMs: number,
+): Promise<void> {
 	try {
 		await redis.eval(
-			"if redis.call('exists', KEYS[1]) == 1 then redis.call('decr', KEYS[1]) end",
+			"local left = redis.call('pttl', KEYS[1]) if left >= 0 and left <= tonumber(ARGV[1]) then redis.call('decr', KEYS[1]) end",
 			1,
 			key,
+			windowLeftMs,
 		);
 	} catch (error) {
 		logger.error(
@@ -1143,21 +1150,20 @@ export function signInProtection(
 							deleteSessionCookie(ctx);
 							let sent = true;
 							const quotaKey = `auth:sign-in:verification-email:${hashSignInEmail(user.email.toLowerCase())}`;
-							if (
-								await consumeQuota(
-									redis,
-									quotaKey,
-									VERIFICATION_EMAILS_PER_HOUR,
-									60 * 60,
-								)
-							) {
+							const windowLeftMs = await consumeQuota(
+								redis,
+								quotaKey,
+								VERIFICATION_EMAILS_PER_HOUR,
+								60 * 60,
+							);
+							if (windowLeftMs !== null) {
 								try {
 									await sendVerificationEmailFn(ctx, user);
 								} catch (error) {
 									// Still answer 403: the session is gone either way.
 									sent = false;
 									// Or a used-up quota would claim mails nobody got.
-									await refundQuota(redis, quotaKey);
+									await refundQuota(redis, quotaKey, windowLeftMs);
 									logger.error(
 										"Failed to send sign-in verification email",
 										error instanceof Error ? error : new Error(String(error)),
@@ -1240,7 +1246,7 @@ export function signInProtection(
 								`auth:sign-in:new-device-alert:${emailHash}:${ip ? getIpRateLimitBucket(ip) : "unknown"}`,
 								1,
 								DAY_SECONDS,
-							))
+							)) !== null
 						) {
 							void sendTransactionalEmail({
 								to: user.email,

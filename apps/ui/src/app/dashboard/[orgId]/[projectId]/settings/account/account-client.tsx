@@ -4,6 +4,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 
+import { extractErrorMessage } from "@/components/onboarding/completion-stream";
 import {
 	useAccountDeletionPreview,
 	useDeleteAccount,
@@ -153,8 +154,7 @@ export function AccountClient() {
 		} catch (error) {
 			toast({
 				title: "Error",
-				description:
-					error instanceof Error ? error.message : "An error occurred",
+				description: extractErrorMessage(error),
 				variant: "destructive",
 			});
 		}

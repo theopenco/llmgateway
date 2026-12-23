@@ -30,6 +30,7 @@ vi.mock(import("@/utils/email.js"), async (importOriginal) => ({
 
 const wrong = "typo@example.com";
 const right = "right@example.com";
+const HOUR_MS = 60 * 60 * 1000;
 
 describe("an unverified account without a password", () => {
 	let cookie: { Cookie: string };
@@ -73,6 +74,17 @@ describe("an unverified account without a password", () => {
 	});
 
 	test("corrects its address, verifies only by the link there, and signs in again", async () => {
+		await db.insert(tables.organization).values({
+			id: "inviting-org",
+			name: "Inviting",
+			billingEmail: "owner@example.com",
+		});
+		await db.insert(tables.organizationInvite).values({
+			organizationId: "inviting-org",
+			email: right,
+			role: "admin",
+			expiresAt: new Date(Date.now() + HOUR_MS),
+		});
 		expect((await correct()).status).toBe(200);
 		expect(await user()).toMatchObject({ email: wrong, emailVerified: false });
 		await expectRefused(await send("POST", "/projects", {}, cookie));
@@ -89,6 +101,15 @@ describe("an unverified account without a password", () => {
 		});
 		expect((await me.json()).user).toMatchObject({ id: userId, email: right });
 		expect(await db.query.user.findMany()).toHaveLength(1);
+		// That sign-in also joins the team that invited the corrected address.
+		expect(
+			await db.query.userOrganization.findFirst({
+				where: {
+					userId: { eq: userId },
+					organizationId: { eq: "inviting-org" },
+				},
+			}),
+		).toBeDefined();
 	});
 
 	test("needs a recent sign-in with the provider, not just a session", async () => {
@@ -114,6 +135,18 @@ describe("an unverified account without a password", () => {
 		expect(taken.status).toBe(200);
 		expect(token()).toBeUndefined();
 		expect(await user()).toMatchObject({ email: wrong, emailVerified: false });
+	});
+
+	test("is told when mail to the new address is skipped", async () => {
+		// What a reserved domain gets in production.
+		vi.mocked(sendTransactionalEmail).mockResolvedValue(false);
+		vi.stubEnv("NODE_ENV", "production");
+		vi.stubEnv("RESEND_API_KEY", "test");
+		vi.stubEnv("GATEWAY_API_KEY_HASH_SECRET", "test-hash-value");
+		const response = await correct();
+		expect(response.status).toBe(503);
+		expect((await response.json()).message).toContain("could not send");
+		expect(await db.query.verification.findMany()).toEqual([]);
 	});
 
 	test("cannot confirm an address somebody registered meanwhile", async () => {

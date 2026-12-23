@@ -627,10 +627,7 @@ async function oauthRegisterHandler(c: Context): Promise<Response> {
 			"API key required. Provide your LLM Gateway API key in the request body as 'api_key' or in Authorization header.",
 		);
 	}
-	// The middleware only sees a key sent in a header.
-	if (body.api_key) {
-		await assertKeyCreatorVerified(body.api_key, c.req.path);
-	}
+	await assertKeyCreatorVerified(apiKey, c.req.path);
 	if (!(await isUsableApiKey(apiKey))) {
 		return oauthError(
 			c,

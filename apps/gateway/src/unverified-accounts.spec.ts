@@ -3,7 +3,11 @@ import { createServer, request as httpRequest } from "node:http";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { encryptProviderKeyForStorage } from "@llmgateway/actions";
-import { redisClient } from "@llmgateway/cache";
+import {
+	recordDbFailure,
+	redisClient,
+	resetDbCircuit,
+} from "@llmgateway/cache";
 import { db, eq, tables } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
@@ -14,6 +18,7 @@ import {
 } from "@llmgateway/shared/unverified-accounts";
 
 import { app } from "./app.js";
+import { assertKeyCreatorVerified } from "./lib/unverified-account.js";
 import { createClientSecret } from "./realtime/client-secrets.js";
 import { attachRealtimeServer } from "./realtime/server.js";
 import { createGatewayApiTestHarness } from "./test-utils/gateway-api-test-harness.js";
@@ -310,6 +315,25 @@ describe("model requests on keys of an unverified account", () => {
 		await expectRefused(
 			await register({ Authorization: "Bearer regular-token" }, {}),
 		);
+		// The key it registers decides, not another one in the header.
+		await db.insert(tables.user).values({
+			id: "verified-user",
+			name: "Verified",
+			email: "verified@example.com",
+			emailVerified: true,
+		});
+		await db.insert(tables.apiKey).values({
+			id: "verified-key",
+			...hashApiKeyForStorage("verified-token"),
+			projectId: "project-id",
+			createdBy: "verified-user",
+			description: "verified",
+		});
+		const other = await register(
+			{ Authorization: "Bearer regular-token" },
+			{ api_key: "verified-token" },
+		);
+		expect(other.status).toBe(201);
 		// The tool calls the API back over HTTPS; send that to the same app.
 		vi.stubEnv("MCP_GATEWAY_URL", "https://gateway.test");
 		const realFetch = globalThis.fetch;
@@ -344,6 +368,36 @@ describe("model requests on keys of an unverified account", () => {
 		const answer = await call.text();
 		fetchSpy.mockRestore();
 		expect(answer).toContain(KEY_EMAIL_NOT_VERIFIED_MESSAGE);
+	});
+
+	test("an outage lets keys through, even on a last known enforcing setting", async () => {
+		await setSetting({ unverifiedKeys: "enforce" });
+		await expectRefused(await complete("regular"));
+		// Only the fallback copies are left, as when the query cache ran out.
+		await vi.waitFor(async () => {
+			const copies = (await redisClient.keys("swr:v2:*")).join();
+			expect(copies).toContain(SIGN_IN_PROTECTION_SETTING_ID);
+			expect(copies).toContain("userVerification:user-id");
+		});
+		const expired = (await redisClient.keys("*")).filter(
+			(name) => !name.startsWith("swr:"),
+		);
+		await redisClient.del(expired);
+		vi.stubEnv("DB_CIRCUIT_FAILURE_THRESHOLD", "1");
+		recordDbFailure(new Error("connect ECONNREFUSED"));
+		const warn = vi.spyOn(logger, "warn");
+		try {
+			await assertKeyCreatorVerified("regular-token", "/v1/chat/completions");
+			expect(warn).toHaveBeenCalledWith(
+				"serving SWR stale fallback",
+				expect.objectContaining({
+					key: expect.stringContaining(SIGN_IN_PROTECTION_SETTING_ID),
+				}),
+			);
+		} finally {
+			warn.mockRestore();
+			resetDbCircuit();
+		}
 	});
 
 	test("keep working on a self-hosted deployment whatever the setting says", async () => {

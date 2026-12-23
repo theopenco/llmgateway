@@ -330,6 +330,8 @@ off before removing it.
   and route.
 - **Requests on their existing API keys**: refuses model requests on keys an
   unverified account created, or only logs them with the key's organization ID.
+  Platform secret keys count too: they create no end-user sessions and credit no
+  wallets while refused.
   That organization can be a verified, paying one whose member created the key.
 
 A refused request gets a 403 with the code `email_not_verified`. An unverified

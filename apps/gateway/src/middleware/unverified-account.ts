@@ -9,7 +9,8 @@ import type { MiddlewareHandler } from "hono";
  * Applies {@link assertKeyCreatorVerified} to every request that starts work.
  * Reads, deletions and cancellations pass. An internal hop was checked with its
  * caller's request, MCP tools send theirs back through the API, and realtime
- * sockets are checked in preflight.
+ * sockets are checked in preflight. MCP registration takes its key from the
+ * body first and checks the one it registers.
  */
 export const unverifiedAccountMiddleware: MiddlewareHandler<
 	ServerTypes
@@ -17,6 +18,7 @@ export const unverifiedAccountMiddleware: MiddlewareHandler<
 	if (
 		c.req.method !== "POST" ||
 		c.req.path === "/mcp" ||
+		c.req.path === "/oauth/register" ||
 		c.req.path.endsWith("/cancel") ||
 		isInternalApiOrigin(c)
 	) {
