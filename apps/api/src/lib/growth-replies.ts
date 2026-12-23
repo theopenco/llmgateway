@@ -5,6 +5,7 @@ import {
 	isOwnAddress,
 	searchGmailMessages,
 } from "@/lib/crm-integrations.js";
+import { chunks } from "@/utils/chunks.js";
 
 import {
 	corporateDomain,
@@ -115,14 +116,6 @@ export interface ReplySyncResult {
 	bounced: number;
 	autoReplies: number;
 	errors: { mailbox: string; message: string }[];
-}
-
-function chunks<T>(items: T[], size: number): T[][] {
-	const out: T[][] = [];
-	for (let i = 0; i < items.length; i += size) {
-		out.push(items.slice(i, i + size));
-	}
-	return out;
 }
 
 export async function syncGrowthReplies(

@@ -133,12 +133,22 @@ function fakeGmail(
 			return Response.json({ id, threadId });
 		}
 		if (path === "/threads") {
+			// Newest first, one page at a time, like Gmail.
 			const ids = [
 				...new Set(
-					messages.filter((m) => matches(q, m)).map((m) => m.threadId),
+					messages
+						.filter((m) => matches(q, m))
+						.sort((a, b) => b.date - a.date)
+						.map((m) => m.threadId),
 				),
 			];
-			return Response.json({ threads: ids.map((id) => ({ id })) });
+			const max = Number(url.searchParams.get("maxResults") ?? 100);
+			const offset = Number(url.searchParams.get("pageToken") ?? 0);
+			const next = offset + max;
+			return Response.json({
+				threads: ids.slice(offset, next).map((id) => ({ id })),
+				...(next < ids.length ? { nextPageToken: String(next) } : {}),
+			});
 		}
 		if (path.startsWith("/threads/")) {
 			const id = decodeURIComponent(path.slice("/threads/".length));
@@ -380,13 +390,13 @@ describe("outreach send guard", () => {
 		goLive();
 		await seedSharedInbox();
 		await seedAccount({
-			id: "hooli.example",
+			id: "hooli.dev",
 			name: "Hooli",
 			stage: "lost",
-			contact: "cto@hooli.example",
+			contact: "cto@hooli.dev",
 		});
 		const mail = fakeGmail([]);
-		const target = await prospect("cto@hooli.example", "Hooli");
+		const target = await prospect("cto@hooli.dev", "Hooli");
 		const res = await growthSend(target.id, {
 			override: { reason: "They asked us to check back in December." },
 		});
@@ -394,7 +404,7 @@ describe("outreach send guard", () => {
 		expect(((await res.json()) as { mode: string }).mode).toBe("gmail");
 		expect(mail.sent).toHaveLength(1);
 		const note = await db.query.crmActivity.findFirst({
-			where: { accountId: "hooli.example", kind: "note" },
+			where: { accountId: "hooli.dev", kind: "note" },
 		});
 		expect(note?.subject).toBe("Send guard overridden");
 		expect(note?.body).toContain("Hooli is marked lost in the CRM.");
@@ -2653,6 +2663,98 @@ describe("outreach send guard", () => {
 			fakeGmail([elsewhere(between("ours", US, THEM, DAY))]);
 			expect(await sync()).toMatchObject({ checked: 1, matched: 0 });
 			expect(await statusOf(target.id)).toBe("contacted");
+		});
+
+		describe("before new outreach to a company", () => {
+			const COLLEAGUE = "cfo@globex.dev";
+			const OUTSIDER = "advisor@partner.dev";
+			const outreach = async (messages: FakeMessage[]) => {
+				await seedAccount({
+					id: "globex.dev",
+					name: "Globex",
+					stage: "lead",
+					contact: THEM,
+				});
+				fakeGmail(messages);
+				const target = await prospect(THEM, "Globex");
+				return await growthSend(target.id);
+			};
+			// `count` threads holding nothing but an automatic message from them.
+			const automatic = (count: number) =>
+				Array.from({ length: count }, (_, i) =>
+					elsewhere(between(`auto-${i}`, THEM, US, HOUR + i, ooo)),
+				);
+
+			it("does not take our email to an outsider for an answer to the company", async () => {
+				const res = await outreach([
+					between("first", US, THEM, TEN_DAYS),
+					between("question", COLLEAGUE, US, SIX_DAYS),
+					between("aside", US, OUTSIDER, FIVE_DAYS),
+				]);
+				expect(res.status).toBe(409);
+				expect(await messageOf(res)).toContain(`${COLLEAGUE} wrote on`);
+			});
+
+			it("takes our email to an outsider for an answer to that outsider", async () => {
+				const res = await outreach([
+					between("first", US, THEM, TEN_DAYS),
+					between("question", OUTSIDER, US, SIX_DAYS),
+					between("answer", US, OUTSIDER, FIVE_DAYS),
+				]);
+				expect(res.status).toBe(200);
+			});
+
+			it("keeps the company's cooldown when an outsider was emailed later", async () => {
+				const res = await outreach([
+					between("first", US, COLLEAGUE, DAY),
+					between("aside", US, OUTSIDER, HOUR),
+				]);
+				expect(res.status).toBe(409);
+				expect(await messageOf(res)).toContain(
+					`${COLLEAGUE} at Globex was emailed on`,
+				);
+			});
+
+			it("finds our last email behind newer threads that say nothing", async () => {
+				const res = await outreach([
+					between("first", US, THEM, DAY),
+					...automatic(12),
+				]);
+				expect(res.status).toBe(409);
+				expect(await messageOf(res)).toContain(`${THEM} was emailed on`);
+			});
+
+			it("asks for a look when too many threads say nothing", async () => {
+				const res = await outreach(automatic(60));
+				expect(res.status).toBe(409);
+				expect(await messageOf(res)).toContain(
+					`Could not check every recent thread with ${THEM} in ${US}`,
+				);
+			});
+
+			it("does not hold up outreach to someone we often write with", async () => {
+				const res = await outreach(
+					Array.from({ length: 60 }, (_, i) =>
+						elsewhere(between(`mail-${i}`, US, THEM, FIVE_DAYS + i)),
+					),
+				);
+				expect(res.status).toBe(200);
+			});
+		});
+
+		it("refuses a reserved test address on the Gmail route too", async () => {
+			await seedAccount({
+				id: "umbrella.example",
+				name: "Umbrella",
+				stage: "lead",
+				contact: "ceo@umbrella.example",
+			});
+			const mail = fakeGmail([]);
+			const target = await prospect("ceo@umbrella.example", "Umbrella");
+			const res = await growthSend(target.id);
+			expect(res.status).toBe(400);
+			expect(await messageOf(res)).toContain("reserved test address");
+			expect(mail.sent).toHaveLength(0);
 		});
 
 		it("still stops the sequence when a replaced contact answers", async () => {

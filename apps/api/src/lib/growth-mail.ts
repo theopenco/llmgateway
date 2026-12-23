@@ -151,6 +151,10 @@ export function isDefiniteRejection(
 	);
 }
 
+export function reservedAddressMessage(address: string): string {
+	return `${address} is a reserved test address and cannot receive email.`;
+}
+
 export async function sendOutreachEmail(
 	send: OutreachSend,
 ): Promise<{ mode: GrowthMailConfig["mode"]; messageId: string | null }> {
@@ -159,10 +163,7 @@ export async function sendOutreachEmail(
 		throw new OutreachSendError(config.problem, 503);
 	}
 	if (isReservedEmailAddress(send.to)) {
-		throw new OutreachSendError(
-			`${send.to} is a reserved test address and cannot receive email.`,
-			400,
-		);
+		throw new OutreachSendError(reservedAddressMessage(send.to), 400);
 	}
 	const optOut = outreachOptOut(send.to);
 	const text = `${send.text.trimEnd()}${optOut.footer}`;

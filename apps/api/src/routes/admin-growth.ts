@@ -17,6 +17,7 @@ import {
 	OUTREACH_EMAIL_CATEGORY,
 	outreachOptOut,
 	OutreachSendError,
+	reservedAddressMessage,
 	sendOutreachEmail,
 } from "@/lib/growth-mail.js";
 import {
@@ -54,6 +55,7 @@ import {
 } from "@/lib/outreach-guard.js";
 import { adminMiddleware } from "@/middleware/admin.js";
 import { createRoute } from "@/utils/create-route.js";
+import { isReservedEmailAddress } from "@/utils/email.js";
 
 import {
 	and,
@@ -1675,6 +1677,9 @@ async function deliverViaGmail(
 	},
 ): Promise<Delivery> {
 	const config = growthMailConfig();
+	if (isReservedEmailAddress(input.to)) {
+		throw new HTTPException(400, { message: reservedAddressMessage(input.to) });
+	}
 	// Dry run sends nothing on any route.
 	if (config.mode === "dry_run") {
 		return {

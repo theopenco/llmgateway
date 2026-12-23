@@ -571,15 +571,22 @@ export function gmailQueryFor(
 	return `{${terms.join(" ")}} -in:spam -in:trash`;
 }
 
-/** The newest threads with an account, each with its messages, oldest first. */
+/**
+ * One page of the threads with an account, latest first, each with its
+ * messages, oldest first.
+ */
 export async function searchGmailThreads(
 	row: CrmIntegrationRow,
 	emails: string[],
 	domain?: string | null,
 	max = 20,
-): Promise<{ threadId: string; messages: CrmMailMessage[] }[]> {
+	pageToken?: string,
+): Promise<{
+	threads: { threadId: string; messages: CrmMailMessage[] }[];
+	nextPageToken: string | null;
+}> {
 	if (!emails.length && !domain) {
-		return [];
+		return { threads: [], nextPageToken: null };
 	}
 	const mailboxDomain = row.accountEmail.split("@")[1];
 	const searchDomain = domain && domain !== mailboxDomain ? domain : null;
@@ -587,12 +594,14 @@ export async function searchGmailThreads(
 	const list = z
 		.object({
 			threads: z.array(z.object({ id: z.string() })).optional(),
+			nextPageToken: z.string().optional(),
 		})
 		.parse(
 			await gmailRequest(token, "/threads", {
 				query: new URLSearchParams({
 					q: gmailQueryFor(emails, searchDomain),
 					maxResults: String(max),
+					...(pageToken ? { pageToken } : {}),
 				}),
 			}),
 		);
@@ -607,10 +616,13 @@ export async function searchGmailThreads(
 			})) as GmailThread;
 		}),
 	);
-	return threads.map((thread) => ({
-		threadId: thread.id,
-		messages: (thread.messages ?? []).map(serializeMessage),
-	}));
+	return {
+		threads: threads.map((thread) => ({
+			threadId: thread.id,
+			messages: (thread.messages ?? []).map(serializeMessage),
+		})),
+		nextPageToken: list.nextPageToken ?? null,
+	};
 }
 
 export async function listGmailThreads(
@@ -618,7 +630,7 @@ export async function listGmailThreads(
 	emails: string[],
 	domain?: string | null,
 ): Promise<CrmMailThreadSummary[]> {
-	const threads = await searchGmailThreads(row, emails, domain);
+	const { threads } = await searchGmailThreads(row, emails, domain);
 	return threads.flatMap(({ threadId, messages }) => {
 		const last = messages.at(-1);
 		if (!last) {

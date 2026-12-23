@@ -5,11 +5,14 @@ import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
 import {
+	type CrmIntegrationRow,
+	type CrmMailMessage,
 	GMAIL_INBOUND_REF,
 	isOwnAddress,
 	searchGmailMessagePage,
 	searchGmailThreads,
 } from "@/lib/crm-integrations.js";
+import { chunks } from "@/utils/chunks.js";
 
 import {
 	type CrmAccountPerson,
@@ -317,17 +320,30 @@ export async function resolveOutreachAccounts(
 const ADDRESSES_PER_GMAIL_SEARCH = 25;
 const THREADS_PER_RECIPIENT = 5;
 
+interface ThreadSearch {
+	label: string;
+	emails: string[];
+	domain: string | null;
+	max: number;
+	// Whether mail since then already decides what the search is for.
+	settled: (since: number) => boolean;
+}
+
 interface MailEvent {
 	at: Date;
 	direction: "in" | "out";
 	// Mailbox keys of the other party.
 	contacts: string[];
+	// Whether it was with the recipients' company, not only with an outsider
+	// on the same thread.
+	company: boolean;
 	where: string;
 }
 
+/** Mail with the recipients and their companies, from every channel. */
 async function loadMailEvents(
-	recipients: string[],
-	accounts: OutreachAccount[],
+	{ recipients, accounts, purpose }: SendGuardInput,
+	cooldownStart: number,
 ): Promise<{ events: MailEvent[]; problems: string[] }> {
 	const recipientKeys = new Set(recipients.map(mailboxKey));
 	const keys = new Set([
@@ -407,6 +423,7 @@ async function loadMailEvents(
 				at: t.at,
 				direction: t.kind === "reply" ? "in" : "out",
 				contacts: [contact],
+				company: true,
 				where: "Growth outreach",
 			});
 		}
@@ -421,6 +438,7 @@ async function loadMailEvents(
 				at: a.at,
 				direction: a.ref?.startsWith(GMAIL_INBOUND_REF) ? "in" : "out",
 				contacts: contact ? [contact] : [],
+				company: true,
 				where: "the CRM feed",
 			});
 		}
@@ -432,62 +450,107 @@ async function loadMailEvents(
 	const others = [...new Set(accounts.flatMap((a) => a.emails))].filter(
 		(email) => !recipientKeys.has(mailboxKey(email)),
 	);
+	const companyDomains = accounts.flatMap((a) => a.domain ?? []);
+	const atCompany = (contact: string) =>
+		keys.has(contact) ||
+		companyDomains.some(
+			(d) => contact.endsWith(`@${d}`) || contact.endsWith(`.${d}`),
+		);
+	const noteThread = (row: CrmIntegrationRow, messages: CrmMailMessage[]) => {
+		for (const message of messages) {
+			// An auto-reply or bounce neither answers us nor undoes our email.
+			if (!message.from || message.automated) {
+				continue;
+			}
+			const outbound = isOwnAddress(message.from.email, mailboxes);
+			// A reply counts for its sender; our email for those it went to,
+			// not for everyone else on the thread.
+			const contacts = (
+				outbound
+					? [...message.to, ...message.cc]
+							.map((a) => a.email)
+							.filter((email) => !isOwnAddress(email, mailboxes))
+					: [message.from.email]
+			).map(mailboxKey);
+			events.push({
+				at: new Date(message.date),
+				direction: outbound ? "out" : "in",
+				contacts,
+				company: contacts.some(atCompany),
+				where: row.accountEmail,
+			});
+		}
+	};
+	const searches: ThreadSearch[] = [
+		// Each recipient alone (with its mailbox key), so its latest threads are
+		// never crowded out; then the rest of the accounts and domains.
+		...recipients.map((email) => ({
+			label: email,
+			emails: [...new Set([email, mailboxKey(email)])],
+			domain: null,
+			max: THREADS_PER_RECIPIENT,
+			// Only the cooldown needs the recipient's latest mail.
+			settled: (since: number) =>
+				since < cooldownStart ||
+				events.some(
+					(e) =>
+						e.at.getTime() >= since && e.contacts.includes(mailboxKey(email)),
+				),
+		})),
+		...[
+			...chunks(others, ADDRESSES_PER_GMAIL_SEARCH).map((emails) => ({
+				emails,
+				domain: null,
+			})),
+			...[...new Set(companyDomains)].map((domain) => ({ emails: [], domain })),
+		].map((search) => ({
+			...search,
+			label: accounts.map((a) => a.name).join(", "),
+			max: GMAIL_THREADS_CHECKED,
+			settled: (since: number) =>
+				!COMPANY_RULES[purpose] ||
+				events.some((e) => e.company && e.at.getTime() >= since),
+		})),
+	];
 	await Promise.all(
 		integrations.map(async (row) => {
 			try {
 				const seen = new Set<string>();
-				// Each recipient alone (with its mailbox key), so its latest threads
-				// are never crowded out; then the rest of the accounts and domains.
-				const searches: [string[], string | null, number][] = recipients.map(
-					(email) => [
-						[...new Set([email, mailboxKey(email)])],
-						null,
-						THREADS_PER_RECIPIENT,
-					],
-				);
-				for (let i = 0; i < others.length; i += ADDRESSES_PER_GMAIL_SEARCH) {
-					searches.push([
-						others.slice(i, i + ADDRESSES_PER_GMAIL_SEARCH),
-						null,
-						GMAIL_THREADS_CHECKED,
-					]);
-				}
-				for (const domain of new Set(accounts.map((a) => a.domain))) {
-					if (domain) {
-						searches.push([[], domain, GMAIL_THREADS_CHECKED]);
-					}
-				}
-				const found = await Promise.all(
-					searches.map(([emails, domain, max]) =>
-						searchGmailThreads(row, emails, domain, max),
-					),
-				);
-				for (const thread of found.flat()) {
-					if (seen.has(thread.threadId)) {
-						continue;
-					}
-					seen.add(thread.threadId);
-					for (const message of thread.messages) {
-						// An auto-reply or bounce neither answers us nor undoes our email.
-						if (!message.from || message.automated) {
-							continue;
+				await Promise.all(
+					searches.map(async ({ label, emails, domain, max, settled }) => {
+						let pageToken: string | undefined;
+						for (let page = 0; page < GMAIL_PAGES_CHECKED; page++) {
+							const found = await searchGmailThreads(
+								row,
+								emails,
+								domain,
+								max,
+								pageToken,
+							);
+							for (const { threadId, messages } of found.threads) {
+								if (!seen.has(threadId)) {
+									seen.add(threadId);
+									noteThread(row, messages);
+								}
+							}
+							// Threads left out are older than all of these, so they matter
+							// only while these show no mail that decides the check.
+							const since = Math.min(
+								...found.threads.flatMap(({ messages }) => {
+									const last = messages.at(-1);
+									return last ? [new Date(last.date).getTime()] : [];
+								}),
+							);
+							if (!found.nextPageToken || settled(since)) {
+								return;
+							}
+							pageToken = found.nextPageToken;
 						}
-						const outbound = isOwnAddress(message.from.email, mailboxes);
-						// A reply counts for its sender; our email for those it went to,
-						// not for everyone else on the thread.
-						const contacts = outbound
-							? [...message.to, ...message.cc]
-									.map((a) => a.email)
-									.filter((email) => !isOwnAddress(email, mailboxes))
-							: [message.from.email];
-						events.push({
-							at: new Date(message.date),
-							direction: outbound ? "out" : "in",
-							contacts: contacts.map(mailboxKey),
-							where: row.accountEmail,
-						});
-					}
-				}
+						problems.push(
+							`Could not check every recent thread with ${label} in ${row.accountEmail}; look there first.`,
+						);
+					}),
+				);
 			} catch (error) {
 				// Unchecked mail could hide a reply, so it blocks the send.
 				const message =
@@ -535,7 +598,8 @@ const NEWEST_MESSAGE_RULE: Record<SendPurpose, "shown" | "answered"> = {
 	reply: "shown",
 	transactional: "answered",
 };
-const COMPANY_ANSWERED_RULE: Record<SendPurpose, boolean> = {
+// Whether the whole company's mail counts, not only the recipient's.
+const COMPANY_RULES: Record<SendPurpose, boolean> = {
 	outreach: true,
 	reply: false,
 	transactional: false,
@@ -760,6 +824,8 @@ export async function sendGuardBlocks(
 			}
 		}
 	}
+	const days = recentContactDays();
+	const windowMs = days * DAY_MS;
 	const soft: string[] = [];
 	for (const account of accounts) {
 		if (account.stage === "lost") {
@@ -771,7 +837,7 @@ export async function sendGuardBlocks(
 		}
 	}
 	const [{ events, problems }, inbound] = await Promise.all([
-		loadMailEvents(recipients, accounts),
+		loadMailEvents({ ...input, recipients }, now.getTime() - windowMs),
 		newestInbound(recipients),
 	]);
 	soft.push(...new Set([...problems, ...inbound.problems]));
@@ -797,10 +863,17 @@ export async function sendGuardBlocks(
 			);
 		}
 	}
-	const lastOut = newest(events.filter((e) => e.direction === "out"));
-	// New outreach waits until anyone at the company who wrote since our last
-	// email to it has been answered.
-	const unanswered = COMPANY_ANSWERED_RULE[purpose]
+	// Our email answers whoever it went to and, sent to the company, everyone
+	// who wrote before it; one to an outsider on the thread does not.
+	const answered = (inbound: MailEvent) =>
+		events.some(
+			(e) =>
+				e.direction === "out" &&
+				(e.company || e.contacts.some((c) => inbound.contacts.includes(c))) &&
+				e.at.getTime() + CLOCK_SLACK_MS >= inbound.at.getTime(),
+		);
+	// New outreach waits until anyone who wrote since then has been answered.
+	const unanswered = COMPANY_RULES[purpose]
 		? newest(
 				events.filter(
 					(e) =>
@@ -809,8 +882,7 @@ export async function sendGuardBlocks(
 						// colleague's would still be unanswered.
 						(purpose === "outreach" ||
 							!e.contacts.some((c) => recipientKeys.includes(c))) &&
-						(!lastOut ||
-							e.at.getTime() > lastOut.at.getTime() + CLOCK_SLACK_MS),
+						!answered(e),
 				),
 			)
 		: undefined;
@@ -819,8 +891,6 @@ export async function sendGuardBlocks(
 			`${who(unanswered, recipientKeys)} wrote on ${unanswered.at.toISOString()} (${unanswered.where}) after our last email; answer them first.`,
 		);
 	}
-	const days = recentContactDays();
-	const windowMs = days * DAY_MS;
 	const recent = (e: MailEvent | undefined): e is MailEvent =>
 		days > 0 &&
 		!!e &&
@@ -841,7 +911,9 @@ export async function sendGuardBlocks(
 	// lead are not two separate first touches. Replies and account email
 	// answer someone, so only that person's own window applies.
 	const lastAtAccount =
-		accounts.length > 0 && purpose === "outreach" ? newest(events) : undefined;
+		accounts.length > 0 && COMPANY_RULES[purpose]
+			? newest(events.filter((e) => e.company))
+			: undefined;
 	if (recent(lastAtAccount) && !reported.has(lastAtAccount)) {
 		soft.push(
 			`${who(lastAtAccount, recipientKeys)} at ${accounts.map((a) => a.name).join(", ")} was emailed on ${lastAtAccount.at.toISOString()} (${lastAtAccount.where}); wait ${days} days between emails to one company.`,

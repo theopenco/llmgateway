@@ -50,15 +50,17 @@ with a 409 (`Send blocked: …`) when:
   not end the waiting period. The guard pages back through up to 100 of them
   per mailbox to find a person's own message, and refuses if it cannot. Account email (`/send-email`) has no compose view, so
   there the newest message must be older than our last email to that person;
-- for new outreach, anyone at the company wrote after our last email to it. A
-  reply to a person's own message or inquiry is not held up by what a
+- for new outreach, anyone at the company wrote after our last email to it; an
+  email to only an outsider on the thread is not one. A reply to a person's own message or inquiry is not held up by what a
   colleague wrote;
 - the contact (matched by mailbox: case, `+tag` and Gmail dots ignored) was
   emailed in the last `OUTREACH_RECENT_CONTACT_DAYS` (default 3), unless they
   answered since. An email counts for the people it went to, not for everyone
   on its thread. For new outreach, anyone at the company counts. A dry-run
   Growth step is no email;
-- a connected mailbox could not be checked.
+- a connected mailbox could not be checked, or its latest threads with the
+  contact or company (up to five pages) hold no mail that settles the points
+  above.
 
 `override: { reason }` sends anyway; it is logged and noted on the account.
 An email that went out but could not be added to the CRM feed returns 200
