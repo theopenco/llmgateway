@@ -121,6 +121,15 @@ export function getOwnKeyProviders(
 	);
 }
 
+/** Whether any active policy, organization or API key, blocks training. */
+export function blocksApiTraining(
+	policy: ActiveCompliancePolicy | undefined,
+): boolean {
+	return [policy, ...(policy?.allOf ?? [])].some(
+		(constraint) => constraint?.blockApiTraining === true,
+	);
+}
+
 /** Whether a customer's own key at the provider may be on a training account. */
 export function ownKeyMayTrain(providerId: string): boolean {
 	return (

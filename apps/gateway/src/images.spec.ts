@@ -1941,21 +1941,50 @@ describe("SVG-only models", () => {
 				);
 			});
 
-			test("keeps hybrid projects on the managed key, retries included", async () => {
-				await harness.setProjectMode("hybrid");
-				failUpstream = 1;
-				await post("/v1/chat/completions", chat);
+			describe.each([
+				["the organization", false],
+				["the organization and the API key", true],
+			])("under a policy on %s", (_, keyPolicy) => {
+				beforeEach(async () => {
+					if (keyPolicy) {
+						await db
+							.update(tables.apiKey)
+							.set({ providerCompliancePolicy: { enabled: true } })
+							.where(eq(tables.apiKey.id, "token-id"));
+					}
+				});
 
-				expect(upstreamKeys.length).toBeGreaterThan(0);
-				expect(new Set(upstreamKeys)).toEqual(new Set(["Bearer managed-key"]));
+				test("retries hybrid projects on managed keys only", async () => {
+					vi.stubEnv("LLM_QUIVER_API_KEY", "managed-key,managed-key-2");
+					await harness.setProjectMode("hybrid");
+					failUpstream = 1;
+					const { res, json } = await post("/v1/chat/completions", chat);
+
+					expect(res.status, JSON.stringify(json)).toBe(200);
+					expect(new Set(upstreamKeys)).toEqual(
+						new Set(["Bearer managed-key", "Bearer managed-key-2"]),
+					);
+				});
+
+				test("refuses it in api-keys mode", async () => {
+					await harness.setProjectMode("api-keys");
+					const { res, json } = await post("/v1/chat/completions", chat);
+
+					expect(res.status, JSON.stringify(json)).toBe(403);
+					expect(JSON.stringify(json)).toContain("your own QuiverAI key");
+					expect(upstreamKeys).toEqual([]);
+				});
 			});
 
-			test("sends nothing in api-keys mode", async () => {
-				await harness.setProjectMode("api-keys");
+			test("leaves it out of the logged key candidates", async () => {
+				await harness.setProjectMode("hybrid");
 				const { res } = await post("/v1/chat/completions", chat);
+				const log = await waitForLogByRequestId(
+					res.headers.get("x-request-id")!,
+				);
 
-				expect(res.status).toBe(400);
-				expect(upstreamKeys).toEqual([]);
+				expect(log.routingMetadata).toBeTruthy();
+				expect(log.routingMetadata?.eligibleProviderKeys).toBeUndefined();
 			});
 		});
 

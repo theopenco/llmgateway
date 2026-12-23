@@ -59,6 +59,7 @@ import {
 } from "@/lib/coding-models.js";
 import {
 	complianceBlockMessage,
+	blocksApiTraining,
 	getActiveCompliancePolicy,
 	getComplianceFailureReasons,
 	getEffectiveRetentionLevel,
@@ -69,6 +70,7 @@ import {
 	isZeroDataRetentionEnabled,
 	logComplianceBlock,
 	ownKeyBlockReason,
+	ownKeyMayTrain,
 	type ComplianceCheckContext,
 } from "@/lib/compliance.js";
 import { customModelToProviderMapping } from "@/lib/custom-model.js";
@@ -4607,6 +4609,7 @@ chat.openapi(completions, async (c) => {
 	// the org's required certifications/data policies, and block the request when
 	// none remain. Applied after every (re)computation of the IAM-filtered arrays.
 	const compliancePolicy = getActiveCompliancePolicy(organization, apiKey);
+	const blockApiTraining = blocksApiTraining(compliancePolicy);
 
 	const complianceContextFor = (
 		provider: ProviderModelMapping,
@@ -8086,7 +8089,7 @@ chat.openapi(completions, async (c) => {
 	const byokKeyFilter = buildByokKeyFilter(
 		usedInternalModel,
 		serviceTierKeyFilter,
-		compliancePolicy?.blockApiTraining,
+		blockApiTraining,
 	);
 	if (
 		project.mode === "credits" &&
@@ -8139,6 +8142,34 @@ chat.openapi(completions, async (c) => {
 		}
 
 		if (!providerKey) {
+			// An own key added after admission: refuse it like admission would.
+			if (
+				compliancePolicy &&
+				blockApiTraining &&
+				ownKeyMayTrain(usedProvider) &&
+				(await resolveEligibleProviderKeys({
+					projectMode: project.mode,
+					organizationId: project.organizationId,
+					provider: usedProvider,
+					usedInternalModel,
+					serviceTierKeyFilter,
+				}))
+			) {
+				await logComplianceBlock(project.organizationId, {
+					apiKeyId: apiKey.id,
+					model: requestedModel,
+				});
+				throw new HTTPException(403, {
+					message: complianceBlockMessage(
+						usedInternalModel,
+						ownKeyBlockReason(
+							[{ providerId: usedProvider }],
+							compliancePolicy,
+							complianceContext,
+						),
+					),
+				});
+			}
 			await assertProviderKeysNotRateLimited(
 				project.organizationId,
 				usedProvider,
@@ -8619,6 +8650,7 @@ chat.openapi(completions, async (c) => {
 					provider: usedProvider,
 					usedInternalModel,
 					serviceTierKeyFilter,
+					blockApiTraining,
 				})
 			: undefined,
 	]);
@@ -10556,7 +10588,7 @@ chat.openapi(completions, async (c) => {
 				// credential, so the waiver has to travel with the retry or the
 				// sponsored call 402s the moment the first provider misbehaves.
 				sponsoredOnboarding,
-				blockApiTraining: compliancePolicy?.blockApiTraining,
+				blockApiTraining,
 				stream: streamValue,
 				effectiveStream,
 				messages: replay.messages as BaseMessage[],
