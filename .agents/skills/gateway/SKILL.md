@@ -57,6 +57,14 @@ request is worse than sharing. A caller reports the upstream answer with
 `reportContentFilterCredentialResult`, because no customer traffic tracks the
 health of an internal-only credential.
 
+`spreadModerationKeys` (admin content filter setting, off by default) spreads
+OpenAI moderation, `/v1/moderations` included, over the eligible managed keys
+(`lib/moderation-key-spread.ts`). It changes only who goes first: tiers
+(internal-only, dedicated) and eligibility stay, a key is passed over while its
+429's `retry-after` runs and a healthy one is free, and with none free the usual
+order applies. Exclude a key with `excludedKeyIds`, never `filter`: filtering out
+every key of a variant falls back to the `default` ones.
+
 ## Errors
 
 Keep `apps/gateway/src/chat/tools/get-finish-reason-from-error.ts` conservative.

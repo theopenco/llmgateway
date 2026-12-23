@@ -5,10 +5,8 @@ import { createLogEntry } from "@/chat/tools/create-log-entry.js";
 import { extractCustomHeaders } from "@/chat/tools/extract-custom-headers.js";
 import { getFinishReasonFromError } from "@/chat/tools/get-finish-reason-from-error.js";
 import { getProviderEnv } from "@/chat/tools/get-provider-env.js";
-import {
-	getCredentialSetting,
-	resolvePlatformCredential,
-} from "@/chat/tools/resolve-platform-credential.js";
+import { parseRetryAfterMs } from "@/chat/tools/openai-content-filter.js";
+import { getCredentialSetting } from "@/chat/tools/resolve-platform-credential.js";
 import {
 	buildDevPlanCreditLimitError,
 	getAvailableCredits,
@@ -53,6 +51,12 @@ import { fetchProvider } from "@/lib/fetch-provider.js";
 import { throwIamException, validateRequestModelAccess } from "@/lib/iam.js";
 import { calculateDataStorageCost, insertLog } from "@/lib/logs.js";
 import { formatUsedModelForDisplay } from "@/lib/model-response-id.js";
+import {
+	getExcludedModerationEnvIndices,
+	markModerationKeyRateLimited,
+	moderationEnvKeyId,
+	resolveModerationCredential,
+} from "@/lib/moderation-key-spread.js";
 import { assertOrganizationUsable } from "@/lib/organization-access.js";
 import { providerAccountErrorResponse } from "@/lib/provider-account-errors.js";
 import { clientSafetyIdentifierFields } from "@/lib/safety-identifier.js";
@@ -523,7 +527,7 @@ moderations.openapi(createModeration, async (c): Promise<any> => {
 			"",
 		);
 
-		const platformCredential = await resolvePlatformCredential("openai", {
+		const platformCredential = await resolveModerationCredential({
 			selectionScope: upstreamModel,
 			variant: envVariant,
 			organizationId: project.organizationId,
@@ -552,7 +556,7 @@ moderations.openapi(createModeration, async (c): Promise<any> => {
 				"No API key set for provider. ",
 			);
 
-			const platformCredential = await resolvePlatformCredential("openai", {
+			const platformCredential = await resolveModerationCredential({
 				selectionScope: upstreamModel,
 				variant: envVariant,
 				organizationId: project.organizationId,
@@ -648,7 +652,7 @@ moderations.openapi(createModeration, async (c): Promise<any> => {
 		// transcriptions and OCR.
 		if (managedKey) {
 			triedManagedKeyIds.add(managedKey.id);
-			const next = await resolvePlatformCredential("openai", {
+			const next = await resolveModerationCredential({
 				selectionScope: upstreamModel,
 				variant: envVariant,
 				organizationId: project.organizationId,
@@ -674,7 +678,11 @@ moderations.openapi(createModeration, async (c): Promise<any> => {
 		try {
 			const envResult = getProviderEnv("openai", {
 				selectionScope: upstreamModel,
-				excludedIndices: triedEnvIndices,
+				excludedIndices: await getExcludedModerationEnvIndices(
+					envVarName,
+					upstreamModel,
+					triedEnvIndices,
+				),
 				variant: envVariant,
 			});
 			usedToken = envResult.token;
@@ -859,6 +867,17 @@ moderations.openapi(createModeration, async (c): Promise<any> => {
 						upstreamResponse.status,
 						upstreamText,
 					);
+				}
+				if (upstreamResponse.status === 429 && !providerKey) {
+					const limitedKeyId =
+						managedKey?.id ??
+						(envVarName && moderationEnvKeyId(envVarName, configIndex));
+					if (limitedKeyId) {
+						markModerationKeyRateLimited(
+							limitedKeyId,
+							parseRetryAfterMs(upstreamResponse.headers),
+						);
+					}
 				}
 
 				const finishReason = getFinishReasonFromError(

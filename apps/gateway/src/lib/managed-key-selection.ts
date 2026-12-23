@@ -32,6 +32,8 @@ interface SelectionOptions {
 	selectionScope?: string;
 	excludedKeyIds: ReadonlySet<string>;
 	advanceRoundRobin?: boolean;
+	/** Rotate over the eligible keys alone, so skipped keys leave no uneven gap. */
+	spreadEvenly?: boolean;
 }
 
 function poolKey(items: ManagedKey[], options: SelectionOptions): string {
@@ -161,6 +163,17 @@ export async function selectRotatedManagedKey<T extends ManagedKey>(
 	);
 	if (eligible.length === 0) {
 		return selectOrdered(available);
+	}
+	if (options.spreadEvenly) {
+		// One cursor per set of keys, whatever the scope: moderation model names
+		// come from the caller.
+		return await selectFromPool(
+			eligible,
+			eligible,
+			{ ...options, selectionScope: undefined },
+			selectOrdered,
+			false,
+		);
 	}
 	return await selectFromPool(eligible, items, options, selectOrdered, false);
 }

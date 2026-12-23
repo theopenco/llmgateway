@@ -1,6 +1,11 @@
 import { setTimeout as sleep } from "node:timers/promises";
 
 import { isEuGatewayMode } from "@/lib/eu-mode.js";
+import {
+	getRateLimitedModerationKeyIds,
+	isModerationKeySpreadEnabled,
+	markModerationKeyRateLimited,
+} from "@/lib/moderation-key-spread.js";
 import { isCancellationError, isTimeoutError } from "@/lib/timeout-config.js";
 
 import { getProviderHeaders } from "@llmgateway/actions";
@@ -649,6 +654,7 @@ async function runOpenAIContentFilterRequest(
 				credential.id,
 				result.retryAfterMs,
 			);
+			markModerationKeyRateLimited(credential.id, result.retryAfterMs);
 			retryAt.set(credential.id, Date.now() + (result.retryAfterMs ?? 0));
 		}
 		let next: ContentFilterCredential | undefined;
@@ -752,6 +758,9 @@ async function resolveOpenAIModerationCredential(
 		OPENAI_MODERATION_PATH,
 		OPENAI_MODERATION_MODEL,
 		avoidIds,
+		(await isModerationKeySpreadEnabled())
+			? { spreadPastIds: getRateLimitedModerationKeyIds() }
+			: {},
 	);
 }
 
