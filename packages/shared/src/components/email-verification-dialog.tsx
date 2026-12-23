@@ -96,6 +96,8 @@ export function EmailVerificationDialog({
 
 	/** Raised whenever the view starts over, so a late answer finds no reader. */
 	const generation = useRef(0);
+	/** Settles with the last action, so a correction is sent after what it corrects. */
+	const lastRun = useRef(Promise.resolve());
 
 	const show = (next: View) => {
 		generation.current++;
@@ -138,15 +140,27 @@ export function EmailVerificationDialog({
 	}, [progress]);
 
 	/** Runs an action that needs the account and words its failures. */
-	const run = async (
+	const run = (
+		failure: string,
+		action: (current: Account) => Promise<Progress>,
+	) => {
+		setProgress({ status: "sending" });
+		lastRun.current = runAfter(lastRun.current, failure, action);
+	};
+
+	const runAfter = async (
+		earlier: Promise<void>,
 		failure: string,
 		action: (current: Account) => Promise<Progress>,
 	) => {
 		const started = generation.current;
-		setProgress({ status: "sending" });
+		await earlier;
 		let result: Progress;
 		try {
 			const current = await loadAccount(apiUrl);
+			if (generation.current !== started) {
+				return;
+			}
 			setAccount(current);
 			result = current
 				? await action(current)
@@ -175,7 +189,7 @@ export function EmailVerificationDialog({
 
 	const handleChange = (event: FormEvent) => {
 		event.preventDefault();
-		void run(NOT_CHANGED, async (current) => {
+		run(NOT_CHANGED, async (current) => {
 			const email = newEmail.trim();
 			if (email.toLowerCase() === current.email.toLowerCase()) {
 				return {

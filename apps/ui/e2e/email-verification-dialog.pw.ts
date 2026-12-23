@@ -1,6 +1,6 @@
 import { expect, test } from "@playwright/test";
 
-import type { Page } from "@playwright/test";
+import type { Locator, Page } from "@playwright/test";
 
 const apiUrl = process.env.PW_API_URL ?? "http://localhost:4002";
 const address = "typo@example.com";
@@ -96,6 +96,86 @@ test("a sent change can be corrected right away", async ({ page }) => {
 	await expect(
 		dialog.getByText("Check right@example.com for a confirmation link"),
 	).toBeVisible();
+});
+
+/** Submits one address, goes back, and submits the corrected one. */
+async function correctPendingChange(
+	dialog: Locator,
+	pending: Promise<unknown>,
+) {
+	for (const email of ["rihgt@example.com", "right@example.com"]) {
+		await dialog.getByRole("button", { name: "Change email address" }).click();
+		await dialog.getByLabel("New email address").fill(email);
+		await dialog
+			.getByRole("button", { name: "Send confirmation link" })
+			.click();
+		if (email.startsWith("rihgt")) {
+			await pending;
+			await dialog.getByRole("button", { name: "Back" }).click();
+		}
+	}
+}
+
+test("a change left before it was sent is not sent later", async ({ page }) => {
+	const dialog = await openDialog(page);
+	const sent: string[] = [];
+	let answer: () => void = () => undefined;
+	const answered = new Promise<void>((resolve) => {
+		answer = resolve;
+	});
+	let loads = 0;
+	await page.route("**/user/me", async (route) => {
+		if (route.request().method() === "PATCH") {
+			sent.push(route.request().postDataJSON().email);
+		} else if (loads++ === 0) {
+			await answered;
+		}
+		await route.fallback();
+	});
+	await correctPendingChange(dialog, page.waitForRequest("**/user/me"));
+	answer();
+	await expect(
+		dialog.getByText("Check right@example.com for a confirmation link"),
+	).toBeVisible();
+	await page.waitForLoadState("networkidle");
+	expect(sent).toEqual(["right@example.com"]);
+});
+
+test("a corrected address is sent after the one before it", async ({
+	page,
+}) => {
+	const dialog = await openDialog(page);
+	const events: string[] = [];
+	let answer: () => void = () => undefined;
+	const answered = new Promise<void>((resolve) => {
+		answer = resolve;
+	});
+	await page.route("**/user/me", async (route) => {
+		if (route.request().method() === "PATCH") {
+			const { email } = route.request().postDataJSON();
+			events.push(`sent ${email}`);
+			if (email === "rihgt@example.com") {
+				await answered;
+				events.push(`answered ${email}`);
+			}
+		}
+		await route.fallback();
+	});
+	await correctPendingChange(
+		dialog,
+		page.waitForRequest((request) => request.method() === "PATCH"),
+	);
+	// Long enough for a request that does not wait to go out.
+	await page.waitForTimeout(500);
+	answer();
+	await expect(
+		dialog.getByText("Check right@example.com for a confirmation link"),
+	).toBeVisible();
+	expect(events).toEqual([
+		"sent rihgt@example.com",
+		"answered rihgt@example.com",
+		"sent right@example.com",
+	]);
 });
 
 test("the address cannot change while its request is pending", async ({
