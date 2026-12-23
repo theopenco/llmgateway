@@ -385,7 +385,7 @@ function TransferOwnershipDialog({
 					<p className="text-sm text-muted-foreground">
 						The account becomes the sole owner of {carrier.company.name}.
 						Current owners stay on as crew members. The email must belong to an
-						existing LLM Gateway account.
+						existing LLM Gateway account and be verified.
 					</p>
 					<div className="space-y-1">
 						<Label htmlFor="airside-owner-email">New owner email</Label>
