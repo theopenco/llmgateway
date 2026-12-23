@@ -166,7 +166,9 @@ export default async function FlaggedPayloadPage({
 						{item.endpoint} · {item.provider}/{item.model ?? "—"}
 					</div>
 					<div>
-						{item.classifier} · tier {item.tier} ({item.level}) · {item.action}
+						{item.classifier}
+						{item.decidedByFallback ? " (decided as fallback)" : ""} · tier{" "}
+						{item.tier} ({item.level}) · {item.action}
 					</div>
 					<div className="flex flex-wrap gap-1">
 						{item.matchedGroups.map((group) => (

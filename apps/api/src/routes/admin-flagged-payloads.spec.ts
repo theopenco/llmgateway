@@ -119,6 +119,23 @@ describe("admin flagged payloads", () => {
 		});
 	});
 
+	test("tells a fallback's payload from a deciding classifier's", async () => {
+		const item = async () =>
+			(await (await request(`${BASE}/${ROW_ID}`)).json()).item;
+		expect(await item()).toMatchObject({
+			classifier: "openai",
+			decidedByFallback: false,
+		});
+		await db
+			.update(tables.contentFilterFlaggedPayload)
+			.set({ classifier: "fallback:internal" })
+			.where(eq(tables.contentFilterFlaggedPayload.id, ROW_ID));
+		expect(await item()).toMatchObject({
+			classifier: "internal",
+			decidedByFallback: true,
+		});
+	});
+
 	test("filters by preserved category", async () => {
 		const csam = await (await request(`${BASE}?group=csam`)).json();
 		expect(csam.total).toBe(1);
