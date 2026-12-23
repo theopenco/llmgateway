@@ -3,12 +3,14 @@ import { Hono } from "hono";
 import { getApiBaseUrl } from "@/lib/api-url.js";
 import {
 	EnterpriseSeatLimitError,
+	lockOrganizationMembership,
 	withEnterpriseSeatForOrganization,
 } from "@/lib/enterprise-seats.js";
 import {
 	claimRemovalReport,
 	endMemberRemoval,
 	findMemberRemoval,
+	MemberRemovedError,
 	recordMemberRemoval,
 } from "@/lib/member-removals.js";
 import { licenseSeatDetail, notifyOrgLimit } from "@/lib/org-limit-alerts.js";
@@ -199,18 +201,38 @@ async function rejectRemovedMember(
 		: null;
 }
 
+// Why adding the person failed, as a response; other errors propagate.
+async function rejectFailedJoin(
+	c: Context<ScimVars>,
+	user: { id: string; email: string },
+	operation: "create" | "activate",
+	error: unknown,
+): Promise<Response> {
+	if (error instanceof EnterpriseSeatLimitError) {
+		return await rejectProvisioning(c, user, operation, error);
+	}
+	if (error instanceof MemberRemovedError) {
+		return await rejectProvisioning(c, user, operation, null, "removed_member");
+	}
+	throw error;
+}
+
 // The directory agrees that someone removed on the Team page is out, so its next
-// activation is a new decision and adds them again.
+// activation is a new decision and adds them again. Repeats the revocation of
+// their API keys in case an earlier one was interrupted.
 async function confirmRemovedMember(
 	organizationId: string,
 	user: { id: string; email: string },
 ): Promise<void> {
-	const removal = await findMemberRemoval(organizationId, user);
-	if (removal?.source === "team") {
-		await db.transaction(async (tx) => {
+	await revokeMemberApiKeys(user.id, organizationId);
+	await db.transaction(async (tx) => {
+		// An invitation may let them back in at the same time.
+		await lockOrganizationMembership(tx, organizationId);
+		const removal = await findMemberRemoval(organizationId, user, tx);
+		if (removal?.source === "team") {
 			await recordMemberRemoval(tx, organizationId, user.id, "directory");
-		});
-	}
+		}
+	});
 }
 
 // Whether someone can use an account whose email was never confirmed. Accounts
@@ -726,10 +748,7 @@ scim.post("/Users", async (c) => {
 		try {
 			await ensureMembership(user, orgId, payload.externalId);
 		} catch (error) {
-			if (error instanceof EnterpriseSeatLimitError) {
-				return await rejectProvisioning(c, user, "create", error);
-			}
-			throw error;
+			return await rejectFailedJoin(c, user, "create", error);
 		}
 
 		await logScimAudit(c, {
@@ -742,6 +761,8 @@ scim.post("/Users", async (c) => {
 
 		// Apply any role mapping in case the user is already referenced by a group.
 		await recomputeUserAccess(c, user.id, orgId);
+	} else {
+		await confirmRemovedMember(orgId, user);
 	}
 
 	// A SCIM-created user may never go through a signup flow, so honor any
@@ -845,7 +866,7 @@ async function ensureMembership(
 			organizationId,
 			userId,
 			async (tx) => {
-				await endMemberRemoval(tx, organizationId, user);
+				await endMemberRemoval(tx, organizationId, user, "directory");
 				return await tx
 					.insert(tables.userOrganization)
 					.values({
@@ -994,10 +1015,7 @@ scim.put("/Users/:id", async (c) => {
 	try {
 		membershipCreated = await ensureMembership(user, orgId, payload.externalId);
 	} catch (error) {
-		if (error instanceof EnterpriseSeatLimitError) {
-			return await rejectProvisioning(c, user, "activate", error);
-		}
-		throw error;
+		return await rejectFailedJoin(c, user, "activate", error);
 	}
 	if (membershipCreated) {
 		await logScimAudit(c, {
@@ -1115,10 +1133,7 @@ scim.patch("/Users/:id", async (c) => {
 		try {
 			membershipCreated = await ensureMembership(user, orgId);
 		} catch (error) {
-			if (error instanceof EnterpriseSeatLimitError) {
-				return await rejectProvisioning(c, user, "activate", error);
-			}
-			throw error;
+			return await rejectFailedJoin(c, user, "activate", error);
 		}
 		if (membershipCreated) {
 			await logScimAudit(c, {

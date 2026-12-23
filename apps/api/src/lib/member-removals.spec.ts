@@ -8,12 +8,18 @@ import {
 	getEmailChangeProofRateLimitKeys,
 	getEmailChangeRateLimitKeys,
 } from "@/lib/email-change.js";
+import { lockOrganizationMembership } from "@/lib/enterprise-seats.js";
+import { recordMemberRemoval } from "@/lib/member-removals.js";
+import { acceptPendingInvitesForUser } from "@/lib/team-invites.js";
 import { createTestUser, deleteAll } from "@/testing.js";
 import * as mail from "@/utils/email.js";
 import { autoJoinByEmailDomain } from "@/utils/sso-domain.js";
 
-import { db, eq, tables } from "@llmgateway/db";
-import { getApiKeyFingerprint } from "@llmgateway/shared/api-key-hash";
+import { db, eq, sql, tables } from "@llmgateway/db";
+import {
+	getApiKeyFingerprint,
+	hashApiKeyForStorage,
+} from "@llmgateway/shared/api-key-hash";
 import { getMailboxHashes } from "@llmgateway/shared/email-comparison";
 
 // Hoisted above the imports: the auth config reads these at module load.
@@ -726,6 +732,11 @@ describe("return of a removed member", () => {
 		["DELETE", async () => await scim("DELETE", "/jane"), true],
 		["PATCH", async () => await scim("PATCH", "/jane", patch(false)), true],
 		[
+			"an inactive POST",
+			async () => await scim("POST", "", { ...payload(), active: false }),
+			true,
+		],
+		[
 			"PUT",
 			async () => await scim("PUT", "/jane", { ...payload(), active: false }),
 			true,
@@ -748,6 +759,130 @@ describe("return of a removed member", () => {
 
 			expect((await syncs.POST()).ok).toBe(added);
 			expect((await membership()) !== undefined).toBe(added);
+		},
+	);
+
+	// Runs a change of the membership while `join` waits for its turn.
+	async function whileWaiting(
+		join: () => Promise<unknown>,
+		change: (tx: Parameters<typeof recordMemberRemoval>[0]) => Promise<void>,
+	) {
+		let joining: Promise<unknown> | undefined;
+		await db.transaction(async (tx) => {
+			await lockOrganizationMembership(tx, ORG_ID);
+			joining = join();
+			await vi.waitFor(
+				async () => {
+					const waiting = await db.execute<{ pid: number }>(
+						sql`SELECT pid FROM pg_locks WHERE locktype = 'advisory' AND NOT granted AND database = (SELECT oid FROM pg_database WHERE datname = current_database())`,
+					);
+					expect(waiting.rows).toHaveLength(1);
+				},
+				{ timeout: 3000 },
+			);
+			await change(tx);
+		});
+		return await joining;
+	}
+
+	test.each<[string, () => Promise<unknown>]>([
+		["Google sign-in", async () => await signIns.Google()],
+		...Object.entries(syncs),
+	])(
+		"%s does not add a person who is removed at the same time",
+		async (_name, join) => {
+			await configure("Google");
+			await createAccount();
+			await whileWaiting(join, async (tx) => {
+				await recordMemberRemoval(tx, ORG_ID, "jane", "team");
+			});
+			expect(await membership()).toBeUndefined();
+		},
+	);
+
+	test("an invitation does not add a person who is removed at the same time", async () => {
+		await createAccount();
+		await invite();
+		await whileWaiting(
+			async () =>
+				await acceptPendingInvitesForUser({ id: "jane", email }, ORG_ID),
+			async (tx) => {
+				await recordMemberRemoval(tx, ORG_ID, "jane", "team");
+			},
+		);
+		expect(await membership()).toBeUndefined();
+	});
+
+	test("a directory removal does not hold a person who joins at the same time", async () => {
+		await createAccount();
+		await syncs.POST();
+		await removeOnTeamPage();
+		await whileWaiting(
+			async () => await scim("DELETE", "/jane"),
+			async (tx) => {
+				await tx
+					.update(tables.organizationMemberRemoval)
+					.set({ endedAt: new Date() });
+			},
+		);
+		expect((await removals()).filter((row) => !row.endedAt)).toEqual([]);
+	});
+
+	test.each([
+		["Team page", removeOnTeamPage],
+		["directory", async () => await scim("DELETE", "/jane")],
+	])("a removal on the %s waits for a join", async (_name, remove) => {
+		await createAccount();
+		await syncs.POST();
+		await whileWaiting(remove, async () => {
+			expect(await membership()).toBeDefined();
+		});
+		expect(await membership()).toBeUndefined();
+	});
+
+	test.each<[string, () => Promise<Response>]>([
+		["DELETE", async () => await scim("DELETE", "/jane")],
+		["PATCH", async () => await scim("PATCH", "/jane", patch(false))],
+		[
+			"PUT",
+			async () => await scim("PUT", "/jane", { ...payload(), active: false }),
+		],
+	])(
+		"%s from the directory revokes API keys a former member still has",
+		async (_name, send) => {
+			await createAccount();
+			await db
+				.insert(tables.project)
+				.values({ id: "removal-project", name: "P", organizationId: ORG_ID });
+			const key = {
+				projectId: "removal-project",
+				description: "key",
+				createdBy: "jane",
+			};
+			await db.insert(tables.apiKey).values([
+				{
+					...key,
+					id: "personal",
+					...hashApiKeyForStorage("one"),
+					keyType: "user",
+				},
+				{
+					...key,
+					id: "platform",
+					...hashApiKeyForStorage("two"),
+					keyType: "platform_secret",
+				},
+			]);
+			await send();
+
+			const keys = await db.query.apiKey.findMany({
+				where: { projectId: { eq: "removal-project" } },
+				columns: { id: true, status: true },
+			});
+			expect(Object.fromEntries(keys.map((k) => [k.id, k.status]))).toEqual({
+				personal: "deleted",
+				platform: "active",
+			});
 		},
 	);
 

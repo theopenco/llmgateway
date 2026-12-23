@@ -6,6 +6,7 @@ import {
 	claimRemovalReport,
 	endMemberRemoval,
 	findMemberRemoval,
+	MemberRemovedError,
 } from "@/lib/member-removals.js";
 import { licenseSeatDetail, notifyOrgLimit } from "@/lib/org-limit-alerts.js";
 import { isAutoJoinDomainTrusted } from "@/lib/sso-auto-join-domain.js";
@@ -129,21 +130,33 @@ async function joinOrganizationAsDeveloper(
 		return null;
 	}
 
-	const [membership] = await withEnterpriseSeatForOrganization(
-		organization.id,
-		userId,
-		async (tx) => {
-			await endMemberRemoval(tx, organization.id, person);
-			return await tx
-				.insert(tables.userOrganization)
-				.values({
-					userId,
-					organizationId: organization.id,
-					role: "developer",
-				})
-				.returning();
-		},
-	);
+	let membership: { id: string };
+	try {
+		[membership] = await withEnterpriseSeatForOrganization(
+			organization.id,
+			userId,
+			async (tx) => {
+				await endMemberRemoval(tx, organization.id, person);
+				return await tx
+					.insert(tables.userOrganization)
+					.values({
+						userId,
+						organizationId: organization.id,
+						role: "developer",
+					})
+					.returning({ id: tables.userOrganization.id });
+			},
+		);
+	} catch (error) {
+		if (error instanceof MemberRemovedError) {
+			logger.info("Skipped auto-join for a member removed meanwhile", {
+				userId,
+				organizationId: organization.id,
+			});
+			return null;
+		}
+		throw error;
+	}
 
 	// Same default project grants as SSO/SCIM provisioning: the org's configured
 	// selection, or the oldest project when unconfigured. Only on membership

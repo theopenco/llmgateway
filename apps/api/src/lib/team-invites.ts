@@ -3,7 +3,11 @@ import {
 	EnterpriseSeatLimitError,
 	withEnterpriseSeatForOrganization,
 } from "@/lib/enterprise-seats.js";
-import { endMemberRemoval, getMemberRemoval } from "@/lib/member-removals.js";
+import {
+	endMemberRemoval,
+	getMemberRemoval,
+	MemberRemovedError,
+} from "@/lib/member-removals.js";
 import { licenseSeatDetail, notifyOrgLimit } from "@/lib/org-limit-alerts.js";
 import { resolveSeatLimit } from "@/lib/seat-limit.js";
 import { recomputeUserTeam } from "@/lib/sso-teams.js";
@@ -199,8 +203,11 @@ export async function acceptPendingInvitesForUser(
 				},
 			});
 		} catch (error) {
-			// The organization was torn down while this invite waited on it.
-			if (error instanceof DeletedOrganizationError) {
+			// The organization was torn down, or the person removed, meanwhile.
+			if (
+				error instanceof DeletedOrganizationError ||
+				error instanceof MemberRemovedError
+			) {
 				continue;
 			}
 			if (error instanceof EnterpriseSeatLimitError) {

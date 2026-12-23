@@ -1,3 +1,5 @@
+import { lockOrganizationMembership } from "@/lib/enterprise-seats.js";
+
 import {
 	and,
 	db,
@@ -30,6 +32,14 @@ interface Person {
 interface MemberRemoval {
 	source: RemovalSource;
 	removedAt: Date;
+}
+
+/** The person was removed while they were being added. */
+export class MemberRemovedError extends Error {
+	constructor(readonly organizationId: string) {
+		super("The person was removed from the organization");
+		this.name = "MemberRemovedError";
+	}
 }
 
 const REPORT_INTERVAL_MS = 7 * 24 * 60 * 60 * 1000;
@@ -74,6 +84,8 @@ export async function recordMemberRemoval(
 	userId: string,
 	source: RemovalSource,
 ): Promise<void> {
+	// Joins hold the same lock, so none runs between their check and the insert.
+	await lockOrganizationMembership(tx, organizationId);
 	// Locked, so that an address change is either seen here or sees this removal.
 	const [user] = await tx
 		.select({ email: tables.user.email })
@@ -150,12 +162,13 @@ export async function getMemberRemoval(
 export async function findMemberRemoval(
 	organizationId: string,
 	person: Person,
+	database: Database = db,
 ): Promise<MemberRemoval | null> {
-	const removal = await getMemberRemoval(organizationId, person);
+	const removal = await getMemberRemoval(organizationId, person, database);
 	if (!removal) {
 		return null;
 	}
-	const invite = await db.query.organizationInvite.findFirst({
+	const invite = await database.query.organizationInvite.findFirst({
 		where: {
 			organizationId: { eq: organizationId },
 			email: { eq: person.email.trim().toLowerCase() },
@@ -168,15 +181,26 @@ export async function findMemberRemoval(
 	return invite ? null : removal;
 }
 
-/** Ends the person's removal. Call in the transaction that adds them. */
+/**
+ * Ends the person's removal, or throws when one now keeps them out. Call in the
+ * transaction that adds them, under the organization's membership lock. A
+ * directory may add someone again whom it removed itself.
+ */
 export async function endMemberRemoval(
 	tx: Transaction,
 	organizationId: string,
 	person: Required<Person>,
+	addedBy?: "directory",
 ): Promise<void> {
 	const removal = await getMemberRemoval(organizationId, person, tx);
 	if (!removal) {
 		return;
+	}
+	if (
+		!(addedBy === "directory" && removal.source === "directory") &&
+		(await findMemberRemoval(organizationId, person, tx))
+	) {
+		throw new MemberRemovedError(organizationId);
 	}
 	const former = await getFormerMailboxes(tx, person.id);
 	const current = getMailboxHashes(person.email);
