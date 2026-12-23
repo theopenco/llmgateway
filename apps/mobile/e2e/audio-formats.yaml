@@ -6,46 +6,33 @@ appId: io.llmgateway.lounge
     file: helpers/navigate.yaml
     env:
       DESTINATION: "Audio Studio"
-- tapOn: "Audio model 1: Choose"
-- tapOn:
-    id: "field-search-models"
-- inputText: "tts-1"
-- tapOn: "Done typing"
-- tapOn: "Choose TTS-1"
-- evalScript: ${output.audioFormatIndex = 0; output.audioFormats = ["mp3", "wav", "aac", "flac", "opus"]}
+- runFlow:
+    file: helpers/choose-model.yaml
+    env:
+      PICKER: "Audio model: .*"
+      SEARCH: ${output.speech2Id}
+      NAME: ${output.speech2Name}
+- runFlow:
+    file: helpers/show-option.yaml
+    env:
+      OPTION: "Format: .*"
+- evalScript: ${output.audioFormatIndex = 0; output.audioFormats = ["MP3", "WAV", "AAC", "FLAC", "OPUS"]}
 - repeat:
     times: 5
     commands:
-      - scrollUntilVisible:
-          element: "Audio format: .*"
-          direction: UP
-      - tapOn: "Audio format: .*"
+      - tapOn: "Format: .*"
       - tapOn: ${output.audioFormats[output.audioFormatIndex]}
-      - scrollUntilVisible:
-          element:
-            id: "field-words-to-speak"
-          direction: DOWN
-          centerElement: true
       - tapOn:
           id: "field-words-to-speak"
-      - eraseText
       - inputText: ${"Native format " + output.audioFormats[output.audioFormatIndex] + " " + Date.now()}
-      - tapOn: "Done typing"
-      - scrollUntilVisible:
-          element: "Generate speech"
-          direction: DOWN
-      - tapOn: "Generate speech"
-      - scrollUntilVisible:
-          element:
-            text: "Play"
-            enabled: true
-          direction: DOWN
-          centerElement: true
+      - tapOn: "Create speech"
+      - extendedWaitUntil:
+          visible: "Play"
           timeout: 30000
       - tapOn:
           text: "Play"
           waitToSettleTimeoutMs: 200
       - extendedWaitUntil:
           visible: "Replay"
-          timeout: 15000
+          timeout: 20000
       - evalScript: ${output.audioFormatIndex = output.audioFormatIndex + 1}

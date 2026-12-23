@@ -2,9 +2,9 @@ appId: io.llmgateway.lounge
 ---
 # Restart the isolated API after workspace-offline.yaml before running this flow.
 - tapOn: "Try again"
-- runFlow: helpers/open-sidebar.yaml
 - extendedWaitUntil:
-    visible: ".*Current workspace: Test Organization"
-    timeout: 20000
-- tapOn: "Close sidebar"
-- assertVisible: "New conversation"
+    visible: "New conversation"
+    timeout: 30000
+- runFlow: helpers/open-sidebar.yaml
+- assertVisible: "Switch workspace: Test Organization"
+- runFlow: helpers/close-sidebar.yaml

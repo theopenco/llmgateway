@@ -6,46 +6,47 @@ appId: io.llmgateway.lounge
     file: helpers/navigate.yaml
     env:
       DESTINATION: "Canvas"
-- tapOn: "Templates"
-- tapOn: "Dashboard"
+- tapOn: "Use the Dashboard template"
 - extendedWaitUntil:
     visible: "Analytics Dashboard"
     timeout: 20000
-- tapOn: "Export"
-- tapOn: "Save PNG"
+- tapOn: "Canvas options"
+# A template has nothing an AI made to report.
+- assertNotVisible: "Report"
+- tapOn: "Save PDF to Files"
 - runFlow:
     file: helpers/save-file.yaml
     env:
       RETURN_TO: "Analytics Dashboard"
-- tapOn: "Export"
-- tapOn: "Save PDF"
+- tapOn: "Canvas options"
+- tapOn: "Save JSON to Files"
 - runFlow:
     file: helpers/save-file.yaml
     env:
       RETURN_TO: "Analytics Dashboard"
-- tapOn: "Export"
-- tapOn: "Share PNG"
+- tapOn: "Canvas options"
+- tapOn: "Save picture to Photos"
+- runFlow: helpers/saved-to-photos.yaml
+- tapOn: "Canvas options"
+- tapOn: "Share picture"
 - extendedWaitUntil:
     visible: "Copy"
-    timeout: 15000
+    timeout: 20000
 - tapOn:
-    point: 50%, 30%
+    point: 50%, 12%
 - assertVisible: "Analytics Dashboard"
-- tapOn: "Export"
+- tapOn: "Canvas options"
 - tapOn: "Share PDF"
 - extendedWaitUntil:
     visible: "Copy"
-    timeout: 15000
+    timeout: 20000
 - tapOn:
-    point: 50%, 30%
-- assertVisible: "Analytics Dashboard"
-- swipe:
-    start: 90%, 17%
-    end: 20%, 17%
-    duration: 500
-- tapOn: "New"
+    point: 50%, 12%
+- tapOn: "New canvas"
 - tapOn: "Cancel"
 - assertVisible: "Analytics Dashboard"
-- tapOn: "New"
-- tapOn: "Reset canvas"
-- assertVisible: "No canvas yet"
+- tapOn: "New canvas"
+- tapOn: "Start over"
+- extendedWaitUntil:
+    visible: "Sketch an interface"
+    timeout: 10000

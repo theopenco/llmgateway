@@ -11,7 +11,6 @@ jest.mock("@/api/escape", () => ({
 	takeEscapeTurn: jest.fn(),
 	saveEscapeRun: jest.fn(),
 }));
-jest.mock("@react-navigation/native", () => ({ useIsFocused: () => true }));
 jest.mock("@/components/ModelPicker", () => ({ ModelPicker: () => null }));
 jest.mock("@/lib/escape-model", () => ({
 	useEscapeModel: () => ({
@@ -68,7 +67,7 @@ test("reports a mutation error and lets the player retry the same board", async 
 	);
 	expect(takeEscapeTurn).toHaveBeenCalledTimes(1);
 	await user.press(view.getByRole("button", { name: "One step" }));
-	await waitFor(() => expect(view.getByText(/Step 1 \/ /)).toBeTruthy());
+	await waitFor(() => expect(view.getByText(/^1 of /)).toBeTruthy());
 	expect(view.queryByText("Gateway unavailable")).toBeNull();
 	expect(jest.mocked(takeEscapeTurn).mock.calls.map(([body]) => body)).toEqual([
 		{

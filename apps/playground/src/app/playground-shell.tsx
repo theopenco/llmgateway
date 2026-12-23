@@ -10,8 +10,9 @@ import { CHAT_CONTEXT_COOKIE } from "@/lib/constants";
 import { fetchModels, fetchProviders } from "@/lib/fetch-models";
 import { getRandomHeroSuggestionGroups } from "@/lib/hero-suggestions";
 import { isChatPickerModel } from "@/lib/model-studio";
-import { findFallbackOrganization } from "@/lib/organization-fallback";
 import { fetchServerData } from "@/lib/server-api";
+
+import { findFallbackOrganization } from "@llmgateway/shared/organization-fallback";
 
 import type { Organization, Project } from "@/lib/types";
 

@@ -1,113 +1,99 @@
 import { useIsFocused } from "@react-navigation/native";
 import { useEffect, useState } from "react";
-import { Text, View } from "react-native";
+import { StyleSheet, View } from "react-native";
 import { useEvent, useVideoPlayer, VideoView } from "react-native-video";
 
-import { Button, ErrorNotice, styles } from "@/components/ui";
-import { playbackTime } from "@/lib/playback-time";
+import { ErrorNotice, IconButton } from "@/components/ui";
+import { radius } from "@/lib/theme";
 
-export function MediaPlayer({ uri }: { uri: string }) {
+const unavailable = "This video could not be loaded. Try refreshing it.";
+
+/** A video with the system's own controls, shaped like the video itself. */
+export function MediaPlayer({ uri, label }: { uri: string; label: string }) {
 	const focused = useIsFocused();
 	const [playing, setPlaying] = useState(false);
-	const [ended, setEnded] = useState(false);
-	const [ready, setReady] = useState(false);
-	const [position, setPosition] = useState(0);
-	const [duration, setDuration] = useState(0);
+	const [started, setStarted] = useState(false);
+	const [shape, setShape] = useState(16 / 9);
 	const [error, setError] = useState<Error>();
 	const player = useVideoPlayer({ uri }, (instance) => {
 		instance.playInBackground = false;
 		instance.playWhenInactive = false;
+		instance.ignoreSilentSwitchMode = "ignore";
 	});
 	useEvent(player, "onStatusChange", (status) => {
-		setReady(status === "readyToPlay");
 		if (status === "error") {
-			setError(
-				(current) =>
-					current ??
-					new Error("This media could not be loaded. Try refreshing it."),
-			);
+			setError((current) => current ?? new Error(unavailable));
 		}
 	});
-	useEvent(player, "onLoad", (event) => {
-		setDuration(event.duration);
-		setReady(true);
+	useEvent(player, "onLoad", ({ width, height }) => {
+		if (width > 0 && height > 0) {
+			setShape(width / height);
+		}
 	});
-	useEvent(player, "onProgress", (event) => setPosition(event.currentTime));
 	useEvent(player, "onPlaybackStateChange", (event) => {
 		setPlaying(event.isPlaying);
 		if (event.isPlaying) {
-			setEnded(false);
+			setStarted(true);
 		}
-	});
-	useEvent(player, "onEnd", () => {
-		setEnded(true);
-		setPlaying(false);
 	});
 	useEvent(player, "onError", (event) => setError(new Error(event.message)));
 	useEffect(() => {
-		setReady(player.status === "readyToPlay");
-		setDuration(player.duration);
-		setPosition(0);
-		setPlaying(false);
-		setEnded(false);
-		setError(
-			player.status === "error"
-				? new Error("This media could not be loaded. Try refreshing it.")
-				: undefined,
-		);
+		setError(player.status === "error" ? new Error(unavailable) : undefined);
 	}, [player]);
 	useEffect(() => {
 		if (!focused) {
 			player.pause();
 		}
 	}, [focused, player]);
-	const control = (action: () => void) => {
-		try {
-			action();
-		} catch (cause) {
-			setError(cause instanceof Error ? cause : new Error("Playback failed."));
-		}
-	};
 	return (
 		<View style={{ gap: 10 }}>
-			<VideoView
-				player={player}
-				controls
-				resizeMode="contain"
-				keepScreenAwake={playing}
+			<View
 				style={{
-					width: "100%",
-					aspectRatio: 16 / 9,
+					alignSelf: "center",
+					width: shape < 1 ? "66%" : "100%",
+					aspectRatio: shape,
+					borderRadius: radius.medium,
+					borderCurve: "continuous",
+					overflow: "hidden",
 					backgroundColor: "#000000",
-					borderRadius: 12,
 				}}
-			/>
-			<ErrorNotice error={error} />
-			<Text
-				style={styles.muted}
-				accessibilityLabel={`Playback ${playbackTime(position)} of ${playbackTime(duration)}`}
 			>
-				{playbackTime(position)} / {playbackTime(duration)}
-			</Text>
-			<View style={[styles.row, { flexWrap: "wrap" }]}>
-				<Button
-					title={playing ? "Pause playback" : ended ? "Replay" : "Play"}
-					disabled={!ready || !!error}
-					onPress={() =>
-						control(() => {
-							if (playing) {
-								player.pause();
-							} else {
-								if (ended) {
-									player.seekTo(0);
-									setEnded(false);
-								}
-								player.play();
-							}
-						})
-					}
+				<VideoView
+					player={player}
+					controls
+					accessibilityLabel={label}
+					resizeMode="contain"
+					keepScreenAwake={playing}
+					style={{ flex: 1 }}
 				/>
+				{!started && !error && (
+					<View
+						pointerEvents="box-none"
+						style={[
+							StyleSheet.absoluteFill,
+							{ alignItems: "center", justifyContent: "center" },
+						]}
+					>
+						<IconButton
+							name="play"
+							variant="gold"
+							size={60}
+							iconSize={26}
+							accessibilityLabel="Play video"
+							onPress={() => {
+								try {
+									player.play();
+								} catch (cause) {
+									setError(
+										cause instanceof Error ? cause : new Error(unavailable),
+									);
+								}
+							}}
+						/>
+					</View>
+				)}
 			</View>
+			<ErrorNotice error={error} />
 		</View>
 	);
 }
