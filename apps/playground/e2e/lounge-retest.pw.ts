@@ -783,6 +783,7 @@ test("a panel retry honors a comparison disabled elsewhere", async ({
 	await expect(log.getByText("A sample answer")).toHaveCount(2);
 	const retry = log.last().getByRole("button", { name: "Retry", exact: true });
 	await expect(retry).toBeEnabled();
+	await page.waitForURL(/[?&]id=/);
 	const id = new URL(page.url()).searchParams.get("id");
 	expect(id).toBeTruthy();
 	try {

@@ -59,14 +59,18 @@ import {
 } from "@/lib/coding-models.js";
 import {
 	complianceBlockMessage,
+	blocksApiTraining,
 	getActiveCompliancePolicy,
 	getComplianceFailureReasons,
 	getEffectiveRetentionLevel,
+	getOwnKeyProviders,
 	isModelIdCompliant,
 	isProviderIdCompliant,
 	isWebSearchEngineCompliant,
 	isZeroDataRetentionEnabled,
 	logComplianceBlock,
+	ownKeyBlockReason,
+	ownKeyMayTrain,
 	type ComplianceCheckContext,
 } from "@/lib/compliance.js";
 import { customModelToProviderMapping } from "@/lib/custom-model.js";
@@ -4598,9 +4602,23 @@ chat.openapi(completions, async (c) => {
 			message: `Provider '${customProviderName}' not found.`,
 		});
 	}
-	const effectiveProviders = getActiveCompliancePolicy(organization, apiKey)
-		? await getEffectiveProviders()
-		: undefined;
+	const [effectiveProviders, ownProviderKeys] = getActiveCompliancePolicy(
+		organization,
+		apiKey,
+	)
+		? await Promise.all([
+				getEffectiveProviders(),
+				project.mode === "credits"
+					? []
+					: findActiveProviderKeys(project.organizationId),
+			])
+		: [undefined, []];
+	const ownKeyProvidersFor = (modelId: string) =>
+		getOwnKeyProviders(
+			project.mode,
+			withReasoningPinnedKey(ownProviderKeys, modelId),
+			modelId,
+		);
 	let complianceContext: ComplianceCheckContext = {
 		effectiveProviders,
 		customAttestation: customProviderKey?.complianceAttestation ?? null,
@@ -4611,9 +4629,11 @@ chat.openapi(completions, async (c) => {
 	// the org's required certifications/data policies, and block the request when
 	// none remain. Applied after every (re)computation of the IAM-filtered arrays.
 	const compliancePolicy = getActiveCompliancePolicy(organization, apiKey);
+	const blockApiTraining = blocksApiTraining(compliancePolicy);
 
 	const complianceContextFor = (
 		provider: ProviderModelMapping,
+		modelId = modelInfo.id,
 	): ComplianceCheckContext =>
 		isCustomAutoRoutingMapping(provider)
 			? {
@@ -4622,7 +4642,11 @@ chat.openapi(completions, async (c) => {
 							?.complianceAttestation ?? null,
 					customProviderName: provider.customProviderName,
 				}
-			: { ...complianceContext, mappingDataPolicy: provider.dataPolicy };
+			: {
+					...complianceContext,
+					mappingDataPolicy: provider.dataPolicy,
+					ownKeyProviders: ownKeyProvidersFor(modelId),
+				};
 
 	// Which policy rules a dropped mapping failed, recorded next to the coarse
 	// "compliance" code so the routing analytics can break the total down by rule
@@ -4641,10 +4665,11 @@ chat.openapi(completions, async (c) => {
 
 	const applyCompliancePolicy = <T extends ProviderModelMapping>(
 		list: T[],
+		servedModelId = modelInfo.id,
 	): T[] =>
 		compliancePolicy
 			? list.filter((provider) => {
-					const context = complianceContextFor(provider);
+					const context = complianceContextFor(provider, servedModelId);
 					return (
 						isProviderIdCompliant(
 							provider.providerId,
@@ -4659,7 +4684,8 @@ chat.openapi(completions, async (c) => {
 		if (!compliancePolicy) {
 			return;
 		}
-		const compliantProviders = applyCompliancePolicy(iamFilteredModelProviders);
+		const candidates = iamFilteredModelProviders;
+		const compliantProviders = applyCompliancePolicy(candidates);
 		recordPreRoutingDrops(
 			iamFilteredModelProviders,
 			compliantProviders,
@@ -4683,6 +4709,7 @@ chat.openapi(completions, async (c) => {
 				mappingDataPolicy: modelInfo.providers.find(
 					(provider) => provider.providerId === usedProvider,
 				)?.dataPolicy,
+				ownKeyProviders: ownKeyProvidersFor(modelInfo.id),
 			});
 		if (iamFilteredModelProviders.length === 0 || pinnedBlocked) {
 			await logComplianceBlock(project.organizationId, {
@@ -4690,7 +4717,21 @@ chat.openapi(completions, async (c) => {
 				model: requestedModel,
 			});
 			throw new HTTPException(403, {
-				message: complianceBlockMessage(modelInfo.id),
+				message: complianceBlockMessage(
+					modelInfo.id,
+					ownKeyBlockReason(
+						pinnedBlocked
+							? candidates.filter(
+									(provider) => provider.providerId === usedProvider,
+								)
+							: candidates,
+						compliancePolicy,
+						{
+							...complianceContext,
+							ownKeyProviders: ownKeyProvidersFor(modelInfo.id),
+						},
+					),
+				),
 			});
 		}
 	};
@@ -5206,6 +5247,7 @@ chat.openapi(completions, async (c) => {
 		// instead of the generic errors / hardcoded fallback below.
 		let anyPreComplianceCandidate = false;
 		let anyPostComplianceCandidate = false;
+		let autoOwnKeyBlockReason: string | undefined;
 		let blockedAutoRateLimit: ProviderRateLimitResult | undefined;
 		let excludedByPrice = false;
 		// Route or list models whose every mapping is past its deactivation date.
@@ -5476,7 +5518,7 @@ chat.openapi(completions, async (c) => {
 			const catalogueComplianceFilteredProviders =
 				compliancePolicy && !isModelIdCompliant(modelDef.id, compliancePolicy)
 					? []
-					: applyCompliancePolicy(cachedFilteredProviders);
+					: applyCompliancePolicy(cachedFilteredProviders, modelDef.id);
 			const customComplianceFilteredProviders = compliancePolicy
 				? customAvailableProviders.filter((provider) => {
 						const providerKey = customProviderKeysById.get(
@@ -5504,6 +5546,18 @@ chat.openapi(completions, async (c) => {
 				anyPreComplianceCandidate = true;
 				if (complianceFilteredProviders.length > 0) {
 					anyPostComplianceCandidate = true;
+				} else if (
+					compliancePolicy &&
+					isModelIdCompliant(modelDef.id, compliancePolicy)
+				) {
+					autoOwnKeyBlockReason ??= ownKeyBlockReason(
+						cachedFilteredProviders,
+						compliancePolicy,
+						{
+							...complianceContext,
+							ownKeyProviders: ownKeyProvidersFor(modelDef.id),
+						},
+					);
 				}
 			}
 			// Filter by context size requirement, reasoning capability, and deprecation status
@@ -5533,10 +5587,7 @@ chat.openapi(completions, async (c) => {
 													)?.complianceAttestation ?? null,
 												customProviderName: provider.customProviderName,
 											}
-										: {
-												...complianceContext,
-												mappingDataPolicy: provider.dataPolicy,
-											},
+										: complianceContextFor(provider, modelDef.id),
 								).map((failure) =>
 									exclusionReason(complianceExclusionReason(failure)),
 								)
@@ -5917,7 +5968,7 @@ chat.openapi(completions, async (c) => {
 					model: requestedModel,
 				});
 				throw new HTTPException(403, {
-					message: complianceBlockMessage(modelInfo.id),
+					message: complianceBlockMessage(modelInfo.id, autoOwnKeyBlockReason),
 				});
 			}
 			if (anthropicSafeguards) {
@@ -8145,6 +8196,7 @@ chat.openapi(completions, async (c) => {
 	const byokKeyFilter = buildByokKeyFilter(
 		usedInternalModel,
 		serviceTierKeyFilter,
+		blockApiTraining,
 	);
 	if (
 		project.mode === "credits" &&
@@ -8197,6 +8249,34 @@ chat.openapi(completions, async (c) => {
 		}
 
 		if (!providerKey) {
+			// An own key added after admission: refuse it like admission would.
+			if (
+				compliancePolicy &&
+				blockApiTraining &&
+				ownKeyMayTrain(usedProvider) &&
+				(await resolveEligibleProviderKeys({
+					projectMode: project.mode,
+					organizationId: project.organizationId,
+					provider: usedProvider,
+					usedInternalModel,
+					serviceTierKeyFilter,
+				}))
+			) {
+				await logComplianceBlock(project.organizationId, {
+					apiKeyId: apiKey.id,
+					model: requestedModel,
+				});
+				throw new HTTPException(403, {
+					message: complianceBlockMessage(
+						usedInternalModel,
+						ownKeyBlockReason(
+							[{ providerId: usedProvider }],
+							compliancePolicy,
+							complianceContext,
+						),
+					),
+				});
+			}
 			await assertProviderKeysNotRateLimited(
 				project.organizationId,
 				usedProvider,
@@ -8677,6 +8757,7 @@ chat.openapi(completions, async (c) => {
 					provider: usedProvider,
 					usedInternalModel,
 					serviceTierKeyFilter,
+					blockApiTraining,
 				})
 			: undefined,
 	]);
@@ -10614,6 +10695,7 @@ chat.openapi(completions, async (c) => {
 				// credential, so the waiver has to travel with the retry or the
 				// sponsored call 402s the moment the first provider misbehaves.
 				sponsoredOnboarding,
+				blockApiTraining,
 				stream: streamValue,
 				effectiveStream,
 				messages: replay.messages as BaseMessage[],

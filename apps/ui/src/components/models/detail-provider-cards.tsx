@@ -130,9 +130,6 @@ export function DetailProviderCards({
 		isFetched: benchmarksFetched,
 		isError: benchmarksErrored,
 	} = useModelBenchmarks(performanceModelId, { live: false });
-	const isImageGen = Array.isArray(model.output)
-		? model.output.includes("image")
-		: false;
 
 	const changeSort = useCallback(
 		(key: SortKey) => {
@@ -375,7 +372,8 @@ export function DetailProviderCards({
 									formatPrice={formatDetailPrice}
 									copyToClipboard={copyToClipboard}
 									copiedModel={copiedModel}
-									isImageGen={isImageGen}
+									output={model.output}
+									imageInputRequired={model.imageInputRequired}
 									detailed
 									providerHref={`/providers/${encodeURIComponent(providerId)}`}
 									headerExtra={
