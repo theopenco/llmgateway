@@ -58,7 +58,8 @@ curl -X POST "https://api.llmgateway.io/v1/rerank" \
 }
 ```
 
-Results are sorted by `relevance_score` descending. Each `index` refers back to
+`relevance_score` is between 0 and 1; compare scores within one model, not across
+models. Results are sorted by it, descending. Each `index` refers back to
 the position of that document in the request's `documents` array, so you can map
 scores onto your own records without relying on the returned text.
 
