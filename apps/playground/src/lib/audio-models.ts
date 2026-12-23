@@ -1,5 +1,6 @@
 import { activeStudioModels } from "./model-preferences";
 
+import type { AudioModelConfig } from "@/lib/audio-gen";
 import type { ApiModel } from "@/lib/fetch-models";
 
 export function speechModels(models: readonly ApiModel[]): ApiModel[] {
@@ -24,4 +25,19 @@ export function initialAudioModels(
 	}
 	const first = offered[0];
 	return first ? [first.id] : [];
+}
+
+/**
+ * The picked voice in the model's own spelling, or the model's default when it
+ * lacks the voice. Providers of one model can differ in case (Serena, serena).
+ */
+export function voiceForModel(
+	picked: string,
+	{ voices, defaultVoice }: Pick<AudioModelConfig, "voices" | "defaultVoice">,
+): string {
+	if (voices.includes(picked)) {
+		return picked;
+	}
+	const lower = picked.toLowerCase();
+	return voices.find((voice) => voice.toLowerCase() === lower) ?? defaultVoice;
 }

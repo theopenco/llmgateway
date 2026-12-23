@@ -43,7 +43,11 @@ This spends money when the local gateway has a real provider key. Any other
 address, production included, also needs `--allow-remote`: ask before a paid run
 and use a key made for the test. The CLIs' homes and repos are deleted at the
 end, also after Ctrl-C or a closed terminal (`--keep-work` keeps them); only
-`kill -9` leaves them behind. The transcripts in `--out` stay.
+`kill -9` leaves them behind. The transcripts in `--out` stay and can contain the
+gateway key, so delete them when you are done.
+
+The matrix prints an estimated cost before the first CLI starts: list price, no
+caching, token counts from earlier runs. It is not a limit.
 
 Against a local gateway add `--accounting` (and `DATABASE_URL` to the `env -i`
 line) to compare the tokens each CLI reports with the gateway's log rows. Rows are matched on

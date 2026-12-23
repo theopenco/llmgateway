@@ -23,7 +23,7 @@ import {
 } from "@/hooks/useStudioModelUrl";
 import { useUser } from "@/hooks/useUser";
 import { getModelAudioConfig } from "@/lib/audio-gen";
-import { initialAudioModels } from "@/lib/audio-models";
+import { initialAudioModels, voiceForModel } from "@/lib/audio-models";
 import { playgroundProjectHeaders } from "@/lib/constants";
 import {
 	chatPlanCreditErrorMessage,
@@ -455,9 +455,7 @@ export default function AudioPageClient({
 						// and speeds; fall back to each model's defaults when the shared
 						// selection isn't valid for it (relevant in comparison mode).
 						const config = configFor(modelId);
-						const modelVoice = config.voices.includes(voice)
-							? voice
-							: config.defaultVoice;
+						const modelVoice = voiceForModel(voice, config);
 						const modelFormat = config.availableFormats.includes(audioFormat)
 							? audioFormat
 							: config.defaultFormat;
