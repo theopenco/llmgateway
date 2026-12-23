@@ -14899,12 +14899,20 @@ chat.openapi(completions, async (c) => {
 							imageTokens:
 								imageByteSize > 0 ? 258 + Math.ceil(imageByteSize / 750) : 0,
 							maxOutput:
-								(getUsedProviderMapping()?.maxOutput ?? Infinity) * (n ?? 1),
+								Math.min(
+									preparedMaxOutputTokens(requestBody) ?? Infinity,
+									getUsedProviderMapping()?.maxOutput ?? Infinity,
+								) * (n ?? 1),
 						});
 						if (outputTokens !== completionTokens) {
 							calculatedCompletionTokens = outputTokens;
+							// A reported total can hold tokens that are in neither count, such
+							// as Gemini's tool-use prompt.
 							calculatedTotalTokens =
-								(calculatedPromptTokens ?? 0) + (outputTokens ?? 0);
+								Math.max(
+									(totalTokens ?? 0) - (completionTokens ?? 0),
+									calculatedPromptTokens ?? 0,
+								) + (outputTokens ?? 0);
 						}
 					}
 

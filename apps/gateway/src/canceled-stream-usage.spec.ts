@@ -204,31 +204,45 @@ describe("usage of a canceled stream", () => {
 		});
 	});
 
-	test("bills delivered text above an interim count", async () => {
-		const log = await cancelAfter(
-			[
-				{
-					candidates: [
-						{ content: { role: "model", parts: [{ text: "x".repeat(4000) }] } },
-					],
-					usageMetadata: {
-						promptTokenCount: 5000,
-						cachedContentTokenCount: 4000,
-						candidatesTokenCount: 3,
-						totalTokenCount: 5003,
+	test.each([
+		["no separate tool-use tokens", 3, {}, 6000],
+		["separate tool-use tokens", 10, { toolUsePromptTokenCount: 100 }, 6100],
+		["tool-use tokens only", 0, { toolUsePromptTokenCount: 100 }, 6100],
+	])(
+		"bills delivered text above an interim count with %s",
+		async (_name, interim, toolUse, total) => {
+			const log = await cancelAfter(
+				[
+					{
+						candidates: [
+							{
+								content: { role: "model", parts: [{ text: "x".repeat(4000) }] },
+							},
+						],
+						usageMetadata: {
+							promptTokenCount: 5000,
+							cachedContentTokenCount: 4000,
+							candidatesTokenCount: interim,
+							...toolUse,
+							totalTokenCount: total - 1000 + interim,
+						},
 					},
-				},
-			],
-			{ model: "google-ai-studio/gemini-3.6-flash" },
-		);
-		expect(log).toMatchObject({
-			promptTokens: "5000",
-			completionTokens: "1000",
-			cachedTokens: "4000",
-		});
-	});
+				],
+				{ model: "google-ai-studio/gemini-3.6-flash" },
+			);
+			expect(log).toMatchObject({
+				promptTokens: "5000",
+				completionTokens: "1000",
+				totalTokens: String(total),
+				cachedTokens: "4000",
+			});
+		},
+	);
 
-	test("applies the model's output limit to each choice", async () => {
+	test.each([
+		["the model's output limit", {}, 30_000],
+		["the requested max_tokens", { max_tokens: 100 }, 200],
+	])("applies %s to each choice", async (_name, limit, output) => {
 		const choice = (index: number) => ({
 			id: "chatcmpl-1",
 			object: "chat.completion.chunk",
@@ -241,7 +255,8 @@ describe("usage of a canceled stream", () => {
 		const log = await cancelAfter([choice(0), choice(1)], {
 			model: "openai/gpt-4o",
 			n: 2,
+			...limit,
 		});
-		expect(log.completionTokens).toBe("30000");
+		expect(log.completionTokens).toBe(String(output));
 	});
 });
