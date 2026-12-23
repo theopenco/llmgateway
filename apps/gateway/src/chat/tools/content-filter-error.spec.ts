@@ -1,11 +1,11 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { logger } from "@llmgateway/logger";
 
 import {
 	classifyContentFilterError,
+	ContentFilterErrorSummary,
 	contentFilterErrorLogLevel,
-	logContentFilterError,
 	summarizeUpstreamBody,
 } from "./content-filter-error.js";
 
@@ -169,66 +169,140 @@ describe("contentFilterErrorLogLevel", () => {
 	});
 });
 
-describe("logContentFilterError", () => {
-	it("logs a 4xx as a warning with a summarized body", () => {
-		const warnSpy = vi.spyOn(logger, "warn").mockImplementation(() => {});
-		const errorSpy = vi.spyOn(logger, "error").mockImplementation(() => {});
-		try {
-			logContentFilterError(
-				"openai",
-				"openai",
-				CONTEXT,
-				classifyContentFilterError({
-					source: "openai",
-					inputType: "image",
-					status: 400,
-					response: { error: { code: "image_parse_error", message: "eof" } },
-				}),
-				{ status: 400, response: CLOUDFLARE_504 },
-			);
-			expect(errorSpy).not.toHaveBeenCalled();
-			expect(warnSpy).toHaveBeenCalledWith("gateway_content_filter_error", {
-				provider: "openai",
-				mode: "openai",
-				...CONTEXT,
-				status: 400,
-				response: "api.openai.com | 504: Gateway time-out",
-				errorKind: "upstream_4xx",
-				errorCode: "image_parse_error",
-				error: "eof",
-			});
-		} finally {
-			warnSpy.mockRestore();
-			errorSpy.mockRestore();
-		}
+describe("ContentFilterErrorSummary", () => {
+	const warn = vi.spyOn(logger, "warn");
+	const error = vi.spyOn(logger, "error");
+
+	beforeEach(() => {
+		warn.mockReset().mockImplementation(() => {});
+		error.mockReset().mockImplementation(() => {});
 	});
 
-	it("logs a thrown error at error level with the error attached", () => {
-		const errorSpy = vi.spyOn(logger, "error").mockImplementation(() => {});
-		try {
-			const thrown = new TypeError("fetch failed", {
-				cause: new Error("other side closed"),
-			});
-			logContentFilterError(
-				"internal",
-				"internal",
-				CONTEXT,
-				classifyContentFilterError({ source: "internal", error: thrown }),
-				{ durationMs: 3 },
-				thrown,
-			);
-			expect(errorSpy).toHaveBeenCalledWith(
-				"gateway_content_filter_error",
-				expect.objectContaining({
-					errorKind: "network",
-					error: "fetch failed",
-					errorName: "TypeError",
-					errorCause: "Error: other side closed",
-				}),
-				thrown,
-			);
-		} finally {
-			errorSpy.mockRestore();
+	afterEach(() => {
+		vi.useRealTimers();
+	});
+
+	function rejected(status: number, code: string) {
+		return {
+			context: CONTEXT,
+			error: classifyContentFilterError({
+				source: "openai",
+				inputType: "image",
+				status,
+				response: { error: { code, message: `${code} message` } },
+			}),
+			payload: {
+				status,
+				upstreamRequestId: `req-${code}`,
+				response: CLOUDFLARE_504,
+			},
+		};
+	}
+
+	function thrown(source: "openai" | "internal") {
+		const cause = new TypeError("fetch failed", {
+			cause: new Error("other side closed"),
+		});
+		return {
+			context: CONTEXT,
+			error: classifyContentFilterError({ source, error: cause }),
+			payload: { durationMs: 3 },
+			thrown: cause,
+		};
+	}
+
+	it("writes nothing when nothing failed", () => {
+		const summary = new ContentFilterErrorSummary();
+		summary.keyTried("key-a");
+		summary.verdicts("openai", 3);
+		summary.flush();
+		expect(warn).not.toHaveBeenCalled();
+		expect(error).not.toHaveBeenCalled();
+	});
+
+	it("warns once on 4xx failures, with a summarized body and the counts", () => {
+		vi.useFakeTimers({ now: new Date("2026-01-02T03:04:05Z") });
+		const summary = new ContentFilterErrorSummary();
+		for (const failure of [
+			rejected(429, "rate_limit_exceeded"),
+			rejected(400, "image_parse_error"),
+		]) {
+			summary.keyTried("env:0");
+			summary.attemptFailed(failure);
+			summary.callFailed(failure);
 		}
+		summary.verdicts("openai", 1);
+		summary.flush();
+
+		expect(error).not.toHaveBeenCalled();
+		expect(warn).toHaveBeenCalledTimes(1);
+		expect(warn).toHaveBeenCalledWith("gateway_content_filter_error", {
+			provider: "openai",
+			mode: "openai",
+			...CONTEXT,
+			status: 400,
+			upstreamRequestId: "req-image_parse_error",
+			response: "api.openai.com | 504: Gateway time-out",
+			errorKind: "upstream_4xx",
+			errorCode: "image_parse_error",
+			error: "image_parse_error message",
+			outcome: { openai: "partial" },
+			failedCalls: 2,
+			failedAttempts: 2,
+			errorCounts: { "upstream_4xx:429": 1, "upstream_4xx:400": 1 },
+			keysTried: ["env:0"],
+			firstErrorAt: "2026-01-02T03:04:05.000Z",
+		});
+	});
+
+	it("logs the final error, not a later warning, with the error attached", () => {
+		const summary = new ContentFilterErrorSummary();
+		const failure = thrown("internal");
+		summary.attemptFailed(failure);
+		summary.callFailed(failure);
+		const later = rejected(429, "rate_limit_exceeded");
+		summary.attemptFailed(later);
+		summary.callFailed(later);
+		summary.flush();
+
+		expect(warn).not.toHaveBeenCalled();
+		expect(error).toHaveBeenCalledTimes(1);
+		expect(error).toHaveBeenCalledWith(
+			"gateway_content_filter_error",
+			expect.objectContaining({
+				provider: "internal",
+				errorKind: "network",
+				error: "fetch failed",
+				errorName: "TypeError",
+				errorCause: "Error: other side closed",
+				outcome: { internal: "failed", openai: "failed" },
+				errorCounts: { network: 1, "upstream_4xx:429": 1 },
+			}),
+			failure.thrown,
+		);
+	});
+
+	it("only warns about an error-level failure that recovered", () => {
+		const summary = new ContentFilterErrorSummary();
+		summary.attemptFailed(thrown("openai"));
+		summary.verdicts("openai", 1);
+		summary.flush();
+
+		expect(error).not.toHaveBeenCalled();
+		expect(warn).toHaveBeenCalledTimes(1);
+		expect(warn.mock.calls[0]![1]).toMatchObject({
+			outcome: { openai: "recovered" },
+			failedCalls: 0,
+			failedAttempts: 1,
+		});
+	});
+
+	it("marks a check that was cancelled during its retry", () => {
+		const summary = new ContentFilterErrorSummary();
+		summary.attemptFailed(thrown("openai"));
+		summary.flush();
+		expect(warn.mock.calls[0]![1]).toMatchObject({
+			outcome: { openai: "canceled" },
+		});
 	});
 });

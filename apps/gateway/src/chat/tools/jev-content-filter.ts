@@ -10,10 +10,11 @@ import {
 	resolveContentFilterCredential,
 	type ContentFilterCredential,
 } from "./content-filter-credential.js";
+import { classifyContentFilterError } from "./content-filter-error.js";
 import {
-	classifyContentFilterError,
-	logContentFilterError,
-} from "./content-filter-error.js";
+	getContentFilterRequestState,
+	type ContentFilterRequestState,
+} from "./content-filter-request-state.js";
 import {
 	buildOpenAIContentFilterTextInput,
 	type GatewayContentFilterContext,
@@ -147,20 +148,21 @@ function logJevResult(
 	});
 }
 
-function logJevError(
+function recordJevError(
+	state: ContentFilterRequestState,
 	context: GatewayContentFilterContext,
 	error: ContentFilterModerationError,
 	payload: Record<string, unknown>,
 	thrown?: unknown,
 ) {
-	logContentFilterError(
-		"jev",
-		"typesafe",
+	const failure = {
 		context,
 		error,
-		{ rubricVersion: JEV_MODERATION_RUBRIC_VERSION, ...payload },
+		payload: { rubricVersion: JEV_MODERATION_RUBRIC_VERSION, ...payload },
 		thrown,
-	);
+	};
+	state.errors.attemptFailed(failure);
+	state.errors.callFailed(failure);
 }
 
 /**
@@ -224,12 +226,15 @@ export async function checkJevContentFilter(
 	});
 	let upstreamRequestId: string | null = null;
 	let credential: ContentFilterCredential | undefined;
+	const state = getContentFilterRequestState(context);
+	const release = state.hold();
 	try {
 		credential = await resolveContentFilterCredential(
 			"typesafe",
 			JEV_SYSTEMONE_PATH,
 			JEV_MODERATION_MODEL,
 		);
+		state.errors.keyTried(credential.id);
 
 		const upstreamResponse = await fetch(credential.url, {
 			method: "POST",
@@ -277,7 +282,7 @@ export async function checkJevContentFilter(
 				response: responseJson,
 				badResponse: upstreamResponse.ok,
 			});
-			logJevError(context, moderationError, {
+			recordJevError(state, context, moderationError, {
 				durationMs: Date.now() - startTime,
 				status: upstreamResponse.status,
 				statusText: upstreamResponse.statusText,
@@ -304,6 +309,7 @@ export async function checkJevContentFilter(
 			}
 		}
 
+		state.errors.verdicts("jev", 1);
 		const model =
 			(responseJson as JevSystemOneResponse).model ?? JEV_MODERATION_MODEL;
 		logJevResult(context, {
@@ -350,7 +356,8 @@ export async function checkJevContentFilter(
 			inputType: "text",
 			error,
 		});
-		logJevError(
+		recordJevError(
+			state,
 			context,
 			moderationError,
 			{
@@ -361,5 +368,7 @@ export async function checkJevContentFilter(
 			error,
 		);
 		return failed(moderationError);
+	} finally {
+		release();
 	}
 }

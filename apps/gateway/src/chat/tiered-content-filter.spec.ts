@@ -16,6 +16,7 @@ import { readAll, waitForLogByRequestId } from "@/test-utils/test-helpers.js";
 
 import { encryptProviderKeyForStorage } from "@llmgateway/actions";
 import { db, eq, tables } from "@llmgateway/db";
+import { logger } from "@llmgateway/logger";
 import {
 	GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE,
 	GATEWAY_CONTENT_FILTER_MESSAGE,
@@ -300,6 +301,73 @@ describe("tiered gateway content filter", () => {
 			],
 		});
 		expect(log.gatewayContentFilterResponse).toHaveLength(2);
+	});
+
+	test("logs one line for every classifier call that failed in a request", async () => {
+		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+		const error = vi.spyOn(logger, "error").mockImplementation(() => {});
+		moderationResponse = () =>
+			Response.json(
+				{ error: { code: "rate_limit_exceeded", message: "Slow down" } },
+				{ status: 429, headers: { "retry-after": "30" } },
+			);
+		let release: () => void = () => {};
+		const released = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		internalResponse = async () => {
+			await released;
+			return new Response("unavailable", { status: 503 });
+		};
+		await harness.setContentFilterSettings({
+			providerIds: ["llmgateway"],
+			enforce: true,
+			shadowClassifiers: ["internal"],
+		});
+		const lines = (spy: typeof warn | typeof error) =>
+			spy.mock.calls.filter(
+				([event]) => event === "gateway_content_filter_error",
+			);
+
+		try {
+			const res = await chat("tier-one-line", {
+				messages: [
+					{
+						role: "user",
+						content: [
+							{ type: "text", text: "Tell me about these" },
+							{ type: "image_url", image_url: { url: TEST_IMAGE } },
+							{ type: "image_url", image_url: { url: TEST_IMAGE } },
+						],
+					},
+				],
+			});
+			expect(res.status).toBe(200);
+			await vi.waitFor(() => expect(internalCalls).toBe(1));
+			// The shadow is still running, so the line is not complete yet.
+			expect(lines(warn)).toHaveLength(0);
+		} finally {
+			release();
+		}
+		await waitForLogByRequestId("tier-one-line");
+		await vi.waitFor(() => expect(lines(error)).toHaveLength(1));
+
+		expect(lines(warn)).toHaveLength(0);
+		expect(lines(error)[0]![1]).toMatchObject({
+			requestId: "tier-one-line",
+			provider: "internal",
+			status: 503,
+			outcome: { openai: "failed", internal: "failed" },
+			// Text and two images, the shadow's text, and the images it delegates.
+			failedCalls: 6,
+			errorCounts: {
+				"upstream_4xx:429": moderationCalls,
+				"upstream_5xx:503": 1,
+			},
+			keysTried: ["env:0"],
+		});
+		warn.mockRestore();
+		error.mockRestore();
 	});
 
 	test("blocks a strict-tier violation when enforcement is on", async () => {

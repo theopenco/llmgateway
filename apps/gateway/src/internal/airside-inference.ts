@@ -73,7 +73,10 @@ import {
 import { getClientIpFromRequest } from "@llmgateway/shared/client-ip";
 import { assertSafeProviderUrl } from "@llmgateway/shared/url-safety-node";
 
-import type { AnthropicToolSearchState } from "@/chat/tools/transform-streaming-to-openai.js";
+import type {
+	AnthropicToolSearchState,
+	StreamNoticeState,
+} from "@/chat/tools/transform-streaming-to-openai.js";
 import type { ServerTypes } from "@/vars.js";
 import type { GoogleThoughtSignatureState } from "@llmgateway/actions";
 import type {
@@ -964,6 +967,7 @@ async function handleAirsideInference(c: Context<ServerTypes>) {
 			GoogleThoughtSignatureState
 		>();
 		const anthropicThinkingText = new Map<number, string>();
+		const streamNotices: StreamNoticeState = {};
 		stream.onAbort(() => controller.abort());
 		async function emit(frame: string) {
 			const safe = redactUpstream(frame, payload.endpoint, payload.headers);
@@ -1042,6 +1046,7 @@ async function handleAirsideInference(c: Context<ServerTypes>) {
 						googleToolCallIndices,
 						googleThoughtSignatureState,
 						anthropicThinkingText,
+						streamNotices,
 					},
 				);
 			} catch {

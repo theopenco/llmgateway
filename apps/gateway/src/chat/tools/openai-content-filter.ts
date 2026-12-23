@@ -1,6 +1,7 @@
 import { setTimeout as sleep } from "node:timers/promises";
 
 import { isEuGatewayMode } from "@/lib/eu-mode.js";
+import { readOpenAIRateLimitHeaders } from "@/lib/openai-rate-limit-headers.js";
 import { isCancellationError, isTimeoutError } from "@/lib/timeout-config.js";
 
 import { getProviderHeaders } from "@llmgateway/actions";
@@ -16,8 +17,12 @@ import {
 } from "./content-filter-credential.js";
 import {
 	classifyContentFilterError,
-	logContentFilterError,
+	type ContentFilterFailure,
 } from "./content-filter-error.js";
+import {
+	getContentFilterRequestState,
+	type ContentFilterRequestState,
+} from "./content-filter-request-state.js";
 import {
 	moderationCacheKey,
 	readModerationCache,
@@ -42,6 +47,8 @@ export interface GatewayContentFilterContext {
 	 * of a model fallback chain.
 	 */
 	childSafetyCounted?: Set<string>;
+	/** See {@link getContentFilterRequestState}. */
+	requestState?: ContentFilterRequestState;
 }
 
 interface OpenAIModerationImagePart {
@@ -110,9 +117,7 @@ type OpenAIModerationAttempt =
 	| { success: true; response: OpenAIContentFilterCheckResult }
 	| {
 			success: false;
-			error: ContentFilterModerationError;
-			payload: Record<string, unknown>;
-			thrown?: unknown;
+			failure: ContentFilterFailure;
 			upstreamRequestId: string | null;
 			/** From a 429's `retry-after-ms` / `retry-after` headers. */
 			retryAfterMs?: number;
@@ -466,24 +471,6 @@ function logModerationResult(
 	});
 }
 
-function logModerationError(
-	context: GatewayContentFilterContext,
-	error: ContentFilterModerationError,
-	payload: Record<string, unknown>,
-	thrown?: unknown,
-	level?: "warn" | "error",
-) {
-	logContentFilterError(
-		"openai",
-		"openai",
-		context,
-		error,
-		payload,
-		thrown,
-		level,
-	);
-}
-
 function isRateLimitedModerationError(
 	error: ContentFilterModerationError,
 ): boolean {
@@ -570,11 +557,9 @@ export function getModerationRetryDelayMs(
 			OPENAI_MODERATION_SWITCH_CREDENTIAL_DELAY_MS,
 		);
 	}
-	const limitMs = Math.min(
-		OPENAI_MODERATION_MAX_RETRY_DELAY_MS,
-		options.remainingMs,
-	);
-	return delayMs < limitMs ? delayMs : null;
+	return delayMs < maxModerationRetryPauseMs(options.remainingMs)
+		? delayMs
+		: null;
 }
 
 function createFailedOpenAIContentFilterResult(
@@ -603,45 +588,118 @@ export async function hasOpenAIContentFilterCredential(): Promise<boolean> {
 	return await hasContentFilterCredential("openai");
 }
 
+/** The longest pause a retry may take now. */
+function maxModerationRetryPauseMs(remainingMs: number): number {
+	return Math.min(OPENAI_MODERATION_MAX_RETRY_DELAY_MS, remainingMs);
+}
+
+/**
+ * Whether every credential this call could use has answered the request with a
+ * 429 and none may be used again within the longest retry pause.
+ */
+async function isEveryCredentialRateLimited(
+	state: ContentFilterRequestState,
+	rejectedIds: ReadonlySet<string>,
+	context: GatewayContentFilterContext,
+	signal: AbortSignal,
+	deadline: number,
+): Promise<boolean> {
+	const blockedIds = state.rateLimits.blockedFor(
+		maxModerationRetryPauseMs(deadline - Date.now()),
+	);
+	if (blockedIds.size === 0) {
+		return false;
+	}
+	const unusableIds = new Set([...blockedIds, ...rejectedIds]);
+	// The lookup returns an avoided credential only when no other is left.
+	const available = await resolveRetryCredential(unusableIds, context, signal, {
+		advanceRoundRobin: false,
+	});
+	return available !== undefined && unusableIds.has(available.id);
+}
+
 /**
  * One moderation call, each attempt on a credential picked for it. A network
  * error or 5xx retries once on the same credential; a 429 retries up to twice,
  * on another credential when one exists; at most three attempts in all. A
  * rejected internal-only credential is replaced by another one.
- * Retried attempts only warn; a failure that survives the retries logs at its
- * kind's level.
+ * No attempt starts, the first included, while every credential is rate
+ * limited for this request: the call then ends with its own last failure, or
+ * with the request's last 429 when it made no attempt.
  */
 async function runOpenAIContentFilterRequest(
 	request: OpenAIModerationRequest,
 	context: GatewayContentFilterContext,
 	signal: AbortSignal,
 	deadline: number,
+	state: ContentFilterRequestState,
 ): Promise<OpenAIContentFilterRequestResult> {
+	const fail = (
+		failure: ContentFilterFailure,
+		upstreamRequestId: string | null,
+	): OpenAIContentFilterRequestResult => ({
+		success: false,
+		response: createFailedOpenAIContentFilterResult(upstreamRequestId, [
+			failure.error,
+		]),
+	});
 	/** Credentials that answered 429 in this call, by when they may retry. */
 	const retryAt = new Map<string, number>();
 	/** Internal-only credentials the provider refused in this call. */
 	const rejectedIds = new Set<string>();
 	const retriesLeft = { rateLimit: 2, transient: 1 };
-	let credential = await resolveOpenAIModerationCredential(new Set());
+	let credential: ContentFilterCredential | undefined;
+	let previous: ContentFilterFailure | undefined;
+	let upstreamRequestId: string | null = null;
 	for (let attempt = 1; ; attempt++) {
+		if (
+			await isEveryCredentialRateLimited(
+				state,
+				rejectedIds,
+				context,
+				signal,
+				deadline,
+			)
+		) {
+			const last = previous ?? state.rateLimits.last;
+			if (last) {
+				const failure = {
+					...last,
+					context,
+					error: { ...last.error, inputType: request.kind },
+					payload: { ...last.payload, inputType: request.kind },
+				};
+				state.errors.callStopped(failure);
+				return fail(failure, upstreamRequestId);
+			}
+		}
+		credential ??= await resolveOpenAIModerationCredential(new Set());
+		state.errors.keyTried(credential.id);
+		const sentAt = Date.now();
 		const result = await attemptOpenAIContentFilterRequest(
 			request,
 			context,
 			credential,
 			signal,
+			state,
 		);
 		if (result.success) {
+			state.rateLimits.recordVerdict(credential.id, sentAt);
 			return result;
 		}
 
-		const rateLimited = isRateLimitedModerationError(result.error);
-		const rejected = isRejectedInternalCredential(credential, result.error);
+		const { failure } = result;
+		previous = failure;
+		upstreamRequestId = result.upstreamRequestId;
+		state.errors.attemptFailed(failure);
+		const rateLimited = isRateLimitedModerationError(failure.error);
+		const rejected = isRejectedInternalCredential(credential, failure.error);
 		if (rejected) {
 			rejectedIds.add(credential.id);
 		}
 		const retryKind = rateLimited
 			? "rateLimit"
-			: rejected || isTransientModerationError(result.error)
+			: rejected || isTransientModerationError(failure.error)
 				? "transient"
 				: null;
 		if (rateLimited) {
@@ -650,6 +708,7 @@ async function runOpenAIContentFilterRequest(
 				result.retryAfterMs,
 			);
 			retryAt.set(credential.id, Date.now() + (result.retryAfterMs ?? 0));
+			state.rateLimits.record(credential.id, result.retryAfterMs, failure);
 		}
 		let next: ContentFilterCredential | undefined;
 		let delayMs: number | null = null;
@@ -672,7 +731,7 @@ async function runOpenAIContentFilterRequest(
 			if (next) {
 				// A credential that already answered 429 keeps its own retry-after.
 				const nextRetryAt = retryAt.get(next.id);
-				delayMs = getModerationRetryDelayMs(result.error, attempt, {
+				delayMs = getModerationRetryDelayMs(failure.error, attempt, {
 					sameCredential: nextRetryAt !== undefined,
 					remainingMs: deadline - Date.now(),
 					retryAfterMs:
@@ -682,29 +741,9 @@ async function runOpenAIContentFilterRequest(
 				});
 			}
 		}
-		const retrying = next !== undefined && delayMs !== null;
-		logModerationError(
-			context,
-			result.error,
-			{
-				...result.payload,
-				attempt,
-				retrying,
-				...(rateLimited && retrying
-					? { switchingCredential: next?.id !== credential.id }
-					: {}),
-			},
-			result.thrown,
-			retrying ? "warn" : undefined,
-		);
-		if (!retryKind || !retrying || !next || delayMs === null) {
-			return {
-				success: false,
-				response: createFailedOpenAIContentFilterResult(
-					result.upstreamRequestId,
-					[result.error],
-				),
-			};
+		if (!retryKind || !next || delayMs === null) {
+			state.errors.callFailed(failure);
+			return fail(failure, upstreamRequestId);
 		}
 		retriesLeft[retryKind]--;
 		// No abort signal: the delay fits the budget, and the next fetch rejects
@@ -722,9 +761,10 @@ async function resolveRetryCredential(
 	avoidIds: ReadonlySet<string>,
 	context: GatewayContentFilterContext,
 	signal: AbortSignal,
+	options?: { advanceRoundRobin?: boolean },
 ): Promise<ContentFilterCredential | undefined> {
 	try {
-		return await resolveOpenAIModerationCredential(avoidIds);
+		return await resolveOpenAIModerationCredential(avoidIds, options);
 	} catch (error) {
 		if (signal.aborted || isCancellationError(error)) {
 			throw error;
@@ -746,12 +786,14 @@ async function resolveRetryCredential(
  */
 async function resolveOpenAIModerationCredential(
 	avoidIds: ReadonlySet<string>,
+	options?: { advanceRoundRobin?: boolean },
 ): Promise<ContentFilterCredential> {
 	return await resolveContentFilterCredential(
 		"openai",
 		OPENAI_MODERATION_PATH,
 		OPENAI_MODERATION_MODEL,
 		avoidIds,
+		options,
 	);
 }
 
@@ -766,6 +808,7 @@ async function runCachedTextModeration(
 	signal: AbortSignal,
 	requestSignal: AbortSignal | undefined,
 	deadline: number,
+	state: ContentFilterRequestState,
 ): Promise<
 	OpenAIContentFilterRequestResult & { cacheHits: number; cacheMisses: number }
 > {
@@ -786,6 +829,7 @@ async function runCachedTextModeration(
 					context,
 					signal,
 					deadline,
+					state,
 				).catch((error: unknown) => {
 					// Out of budget with cached verdicts in hand: keep them, a
 					// cached violation still blocks. A caller abort propagates.
@@ -801,12 +845,18 @@ async function runCachedTextModeration(
 						inputType: "text",
 						error,
 					});
-					logModerationError(
+					const failure = {
 						context,
-						moderationError,
-						{ inputType: "text", timeout: true, cacheHits: hitResults.length },
-						error,
-					);
+						error: moderationError,
+						payload: {
+							inputType: "text",
+							timeout: true,
+							cacheHits: hitResults.length,
+						},
+						thrown: error,
+					};
+					state.errors.attemptFailed(failure);
+					state.errors.callFailed(failure);
 					return {
 						success: false,
 						response: createFailedOpenAIContentFilterResult(null, [
@@ -879,6 +929,7 @@ async function attemptOpenAIContentFilterRequest(
 	context: GatewayContentFilterContext,
 	credential: ContentFilterCredential,
 	signal: AbortSignal,
+	state: ContentFilterRequestState,
 ): Promise<OpenAIModerationAttempt> {
 	const startTime = Date.now();
 	let upstreamResponse: Response;
@@ -911,17 +962,20 @@ async function attemptOpenAIContentFilterRequest(
 
 		return {
 			success: false,
-			error: classifyContentFilterError({
-				source: "openai",
-				inputType: request.kind,
-				error,
-			}),
-			payload: {
-				durationMs: Date.now() - startTime,
-				inputType: request.kind,
-				timeout: isTimeoutError(error),
+			failure: {
+				context,
+				error: classifyContentFilterError({
+					source: "openai",
+					inputType: request.kind,
+					error,
+				}),
+				payload: {
+					durationMs: Date.now() - startTime,
+					inputType: request.kind,
+					timeout: isTimeoutError(error),
+				},
+				thrown: error,
 			},
-			thrown: error,
 			upstreamRequestId: null,
 		};
 	}
@@ -941,6 +995,13 @@ async function attemptOpenAIContentFilterRequest(
 		}
 	}
 
+	if (upstreamResponse.status === 429) {
+		state.errors.keyRateLimited(
+			credential.id,
+			readOpenAIRateLimitHeaders(upstreamResponse.headers),
+		);
+	}
+
 	const upstreamRequestId = upstreamResponse.headers.get("x-request-id");
 	const moderationResponse = upstreamResponse.ok
 		? parseModerationResponse(responseJson)
@@ -948,20 +1009,23 @@ async function attemptOpenAIContentFilterRequest(
 	if (!moderationResponse) {
 		return {
 			success: false,
-			error: classifyContentFilterError({
-				source: "openai",
-				inputType: request.kind,
-				status: upstreamResponse.status,
-				response: responseJson,
-				badResponse: upstreamResponse.ok,
-			}),
-			payload: {
-				durationMs: Date.now() - startTime,
-				inputType: request.kind,
-				status: upstreamResponse.status,
-				statusText: upstreamResponse.statusText,
-				upstreamRequestId,
-				response: responseJson,
+			failure: {
+				context,
+				error: classifyContentFilterError({
+					source: "openai",
+					inputType: request.kind,
+					status: upstreamResponse.status,
+					response: responseJson,
+					badResponse: upstreamResponse.ok,
+				}),
+				payload: {
+					durationMs: Date.now() - startTime,
+					inputType: request.kind,
+					status: upstreamResponse.status,
+					statusText: upstreamResponse.statusText,
+					upstreamRequestId,
+					response: responseJson,
+				},
 			},
 			upstreamRequestId,
 			retryAfterMs: parseRetryAfterMs(upstreamResponse.headers),
@@ -1054,6 +1118,8 @@ export async function checkOpenAIContentFilter(
 		: AbortSignal.timeout(OPENAI_MODERATION_TIMEOUT_MS);
 
 	const deadline = startTime + OPENAI_MODERATION_TIMEOUT_MS;
+	const state = getContentFilterRequestState(context);
+	const release = state.hold();
 	let cacheHits = 0;
 	let cacheMisses = 0;
 	let textCheck: ContentFilterTextCheck | undefined;
@@ -1065,19 +1131,26 @@ export async function checkOpenAIContentFilter(
 		const moderationResults = await Promise.all(
 			moderationRequests.map(async (request) => {
 				if (request.kind === "image") {
-					return await runOpenAIContentFilterRequest(
-						request,
-						context,
-						signal,
-						deadline,
+					// Held on its own: it can outlive a check that threw.
+					return await state.holdWhile(
+						runOpenAIContentFilterRequest(
+							request,
+							context,
+							signal,
+							deadline,
+							state,
+						),
 					);
 				}
-				const result = await runCachedTextModeration(
-					request.input,
-					context,
-					signal,
-					requestSignal,
-					deadline,
+				const result = await state.holdWhile(
+					runCachedTextModeration(
+						request.input,
+						context,
+						signal,
+						requestSignal,
+						deadline,
+						state,
+					),
 				);
 				cacheHits = result.cacheHits;
 				cacheMisses = result.cacheMisses;
@@ -1099,6 +1172,7 @@ export async function checkOpenAIContentFilter(
 		const successfulResults = moderationResults
 			.filter((result) => result.success)
 			.map((result) => result.response);
+		state.errors.verdicts("openai", successfulResults.length);
 		const results = moderationResults.flatMap((result, index) => {
 			if (!result.success) {
 				return [];
@@ -1156,15 +1230,17 @@ export async function checkOpenAIContentFilter(
 			source: "openai",
 			error,
 		});
-		logModerationError(
+		const failure = {
 			context,
-			moderationError,
-			{
+			error: moderationError,
+			payload: {
 				durationMs: Date.now() - startTime,
 				timeout: isTimeoutError(error),
 			},
-			error,
-		);
+			thrown: error,
+		};
+		state.errors.attemptFailed(failure);
+		state.errors.callFailed(failure);
 
 		// Out of budget: the check's results are dropped, the text's included.
 		// `textCheck` still tells a text that was scored from one that was not.
@@ -1180,5 +1256,7 @@ export async function checkOpenAIContentFilter(
 					}
 				: {}),
 		};
+	} finally {
+		release();
 	}
 }

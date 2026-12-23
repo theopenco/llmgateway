@@ -50,6 +50,42 @@ describe("transformStreamingToOpenai", () => {
 		expect(warn).not.toHaveBeenCalled();
 	});
 
+	it("logs the unknown provider fallback once per stream", () => {
+		warn.mockClear();
+		const chunk = () => ({
+			id: "chatcmpl-test",
+			object: "chat.completion.chunk",
+			created: 1234567890,
+			choices: [{ index: 0, delta: { content: "hi" }, finish_reason: null }],
+		});
+		const stream = () => {
+			const streamNotices = {};
+			for (let i = 0; i < 3; i++) {
+				const result = transformStreamingToOpenai(
+					"tencent",
+					"tencent/some-model",
+					chunk(),
+					[],
+					undefined,
+					true,
+					undefined,
+					undefined,
+					{ streamNotices },
+				);
+				expect(result.choices[0].delta.content).toBe("hi");
+			}
+		};
+
+		stream();
+		expect(warn).toHaveBeenCalledTimes(1);
+		expect(warn).toHaveBeenCalledWith(
+			"[streaming] Unknown provider using OpenAI fallback",
+			expect.objectContaining({ provider: "tencent" }),
+		);
+		stream();
+		expect(warn).toHaveBeenCalledTimes(2);
+	});
+
 	it("replaces upstream model ids with the canonical mapping", () => {
 		const result = transformStreamingToOpenai(
 			"deepinfra",

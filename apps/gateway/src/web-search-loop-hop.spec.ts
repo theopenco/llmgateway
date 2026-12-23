@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test, vi } from "vitest";
 
 import { db, tables } from "@llmgateway/db";
+import { logger } from "@llmgateway/logger";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 
 import { app } from "./app.js";
@@ -125,5 +126,92 @@ describe("gateway-run web search hop", () => {
 				function: expect.objectContaining({ name: "web_search" }),
 			}),
 		]);
+	});
+
+	test("logs one content filter line for all rounds of a stream", async () => {
+		vi.stubEnv("LLM_DEEPINFRA_API_KEY", "deepinfra-test");
+		vi.stubEnv("PERPLEXITY_SEARCH_API_KEY", "perplexity-test");
+		vi.stubEnv("LLM_OPENAI_API_KEY", "openai-test");
+		await harness.setProjectMode("credits");
+		await harness.setContentFilterSettings({
+			providerIds: ["deepinfra"],
+			enforce: true,
+		});
+		await db.insert(tables.apiKey).values({
+			id: "web-search-hop-key",
+			description: "web search hop test key",
+			...hashApiKeyForStorage("web-search-hop-token"),
+			projectId: "project-id",
+			createdBy: "user-id",
+		});
+		const error = vi.spyOn(logger, "error").mockImplementation(() => {});
+		let rounds = 0;
+		vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+			const url =
+				input instanceof Request ? input.url : new URL(String(input)).href;
+			if (url.includes("/moderations")) {
+				return Response.json(
+					{ error: { message: "Bad gateway" } },
+					{ status: 502 },
+				);
+			}
+			if (url.includes("perplexity.ai/search")) {
+				return Response.json({
+					results: [
+						{ url: "https://news.test/race", title: "Race", snippet: "won" },
+					],
+				});
+			}
+			const searched = rounds++ > 0;
+			const chunk = (delta: unknown, finishReason: string | null) =>
+				`data: ${JSON.stringify({
+					id: "chatcmpl-hop",
+					object: "chat.completion.chunk",
+					created: 1,
+					model: "gemma-4-31b-it",
+					choices: [{ index: 0, delta, finish_reason: finishReason }],
+				})}\n\n`;
+			const call = {
+				index: 0,
+				id: "call_1",
+				type: "function",
+				function: { name: "web_search", arguments: '{"query":"race"}' },
+			};
+			const chunks = searched
+				? [
+						chunk({ role: "assistant", content: "Answer" }, null),
+						chunk({}, "stop"),
+					]
+				: [
+						chunk({ role: "assistant", tool_calls: [call] }, null),
+						chunk({}, "tool_calls"),
+					];
+			return new Response(`${chunks.join("")}data: [DONE]\n\n`, {
+				headers: { "Content-Type": "text/event-stream" },
+			});
+		});
+
+		const response = await app.request("/v1/chat/completions", {
+			method: "POST",
+			headers: {
+				"content-type": "application/json",
+				authorization: "Bearer web-search-hop-token",
+			},
+			body: JSON.stringify({
+				model: "deepinfra/gemma-4-31b-it",
+				messages: [{ role: "user", content: "Who won the race?" }],
+				tools: [{ type: "web_search" }],
+				stream: true,
+			}),
+		});
+		expect(response.status).toBe(200);
+		expect(await response.text()).toContain("Answer");
+		expect(rounds).toBe(2);
+
+		const lines = error.mock.calls.filter(
+			([event]) => event === "gateway_content_filter_error",
+		);
+		expect(lines).toHaveLength(1);
+		expect(lines[0]![1]).toMatchObject({ outcome: { openai: "failed" } });
 	});
 });

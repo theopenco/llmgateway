@@ -116,12 +116,15 @@ async function hasInternalOnlyCredential(
  *
  * Always the base credential, never the enterprise-plan env override: this is
  * our own safety filter, not the organization's inference.
+ *
+ * Pass `advanceRoundRobin: false` to only ask which credential is available.
  */
 export async function resolveContentFilterCredential(
 	provider: ProviderId,
 	path: string,
 	selectionScope: string,
 	avoidIds: ReadonlySet<string> = new Set(),
+	options: { advanceRoundRobin?: boolean } = {},
 ): Promise<ContentFilterCredential> {
 	const defaultBaseUrl = getProviderDefaultBaseUrl(provider) ?? "";
 	const buildUrl = (baseUrl: string) => `${baseUrl.replace(/\/+$/, "")}${path}`;
@@ -139,6 +142,7 @@ export async function resolveContentFilterCredential(
 			selectionScope,
 			excludedKeyIds,
 			rotateEveryCall: true,
+			advanceRoundRobin: options.advanceRoundRobin,
 			traffic: "internal",
 			filter,
 		});
@@ -171,7 +175,10 @@ export async function resolveContentFilterCredential(
 	const envCount = readsEnvironment
 		? getEnvKeyCount(getProviderEnvVar(provider))
 		: 0;
-	const envStart = readsEnvironment ? envRotation++ : 0;
+	const envStart = envRotation;
+	if (readsEnvironment && options.advanceRoundRobin !== false) {
+		envRotation++;
+	}
 	const findEnv = (
 		excluded: ReadonlySet<string>,
 	): ContentFilterCredential | undefined => {

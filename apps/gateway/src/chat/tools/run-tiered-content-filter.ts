@@ -15,6 +15,7 @@ import {
 	ShadowTextVerdicts,
 	withFallbackVerdict,
 } from "./content-filter-fallback.js";
+import { getContentFilterRequestState } from "./content-filter-request-state.js";
 import { preserveFlaggedContentFilterPayload } from "./flagged-payload.js";
 import { applyLowTrustImageGate } from "./low-trust-sexual-images.js";
 
@@ -57,9 +58,13 @@ export async function startTieredContentFilter(
 	},
 ): Promise<StartedTieredContentFilter> {
 	const { plan, context } = options;
+	// Shared by the deciding classifier and the shadows, so that a request's
+	// failed calls make one log line, written when the last of them has ended.
+	const requestState = getContentFilterRequestState(context);
+	const checkOptions = { ...options, context: { ...context, requestState } };
 	const run = async (signal: AbortSignal | undefined) => {
 		const evaluated = await evaluateContentFilterWithClassifiers({
-			...options,
+			...checkOptions,
 			signal,
 		});
 		const outcome =
@@ -91,7 +96,10 @@ export async function startTieredContentFilter(
 					isDecidingClassifierAvailable(options)
 						.then(async (available) =>
 							available
-								? await runShadowContentFilters(options, shadowTexts?.report)
+								? await runShadowContentFilters(
+										checkOptions,
+										shadowTexts?.report,
+									)
 								: [],
 						)
 						.catch((error: unknown) => {
@@ -104,6 +112,9 @@ export async function startTieredContentFilter(
 						.finally(() => shadowTexts?.close()),
 				)
 			: null;
+	if (shadows) {
+		void requestState.holdWhile(shadows);
+	}
 	const attachFallback = async (
 		outcome: TieredContentFilterOutcome,
 		signal?: AbortSignal,
@@ -175,13 +186,13 @@ export async function startTieredContentFilter(
 	// The low-trust image gate blocks even where the general filter only logs.
 	const started: StartedTieredContentFilter =
 		plan.enforce || plan.lowTrustImageGate
-			? await runInline()
+			? await requestState.holdWhile(runInline())
 			: {
 					outcome: null,
 					pending: track(
-						run(undefined).then(
-							async (outcome) => await attachFallback(outcome),
-						),
+						requestState
+							.holdWhile(run(undefined))
+							.then(async (outcome) => await attachFallback(outcome)),
 					),
 				};
 
