@@ -181,6 +181,23 @@ describe("verification mail", () => {
 		expect(notSent()[0]).toEqual([NOT_SENT, { flow: "sign-in" }]);
 	});
 
+	test("sign-in does not claim a new link when none was attempted", async () => {
+		await setSignInProtection({ verification: "all" });
+		const messages = [];
+		for (let attempt = 0; attempt < 4; attempt++) {
+			const response = await send("POST", "/auth/sign-in/email", {
+				email,
+				password: TEST_PASSWORD,
+			});
+			expect(response.status).toBe(403);
+			messages.push((await response.json()).message);
+		}
+		expect(provider.send).toHaveBeenCalledTimes(3);
+		expect(messages[2]).toContain("We sent");
+		expect(messages[3]).not.toContain("We sent");
+		expect(messages[3]).toContain("latest link in your inbox");
+	});
+
 	test("a refused mail gives nothing back to the next hour's quota", async () => {
 		await setSignInProtection({ verification: "all" });
 		const signIn = async () =>

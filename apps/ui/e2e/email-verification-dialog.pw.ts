@@ -57,6 +57,68 @@ test("a pending resend does not count as an address change", async ({
 	).toBeVisible();
 });
 
+test("a sent change can be corrected right away", async ({ page }) => {
+	const dialog = await openDialog(page);
+	await dialog.getByRole("button", { name: "Change email address" }).click();
+	const input = dialog.getByLabel("New email address");
+	await input.fill("rihgt@example.com");
+	await dialog.getByRole("button", { name: "Send confirmation link" }).click();
+	await expect(
+		dialog.getByRole("button", { name: "Email sent" }),
+	).toBeDisabled();
+	await input.fill("right@example.com");
+	await expect(dialog.getByText("Check rihgt@example.com")).toHaveCount(0);
+	await dialog.getByRole("button", { name: "Send confirmation link" }).click();
+	await expect(
+		dialog.getByText("Check right@example.com for a confirmation link"),
+	).toBeVisible();
+});
+
+test("the address cannot change while its request is pending", async ({
+	page,
+}) => {
+	const dialog = await openDialog(page);
+	await dialog.getByRole("button", { name: "Change email address" }).click();
+	let answer: () => void = () => undefined;
+	const answered = new Promise<void>((resolve) => {
+		answer = resolve;
+	});
+	await page.route("**/user/me", async (route) => {
+		if (route.request().method() === "PATCH") {
+			await answered;
+		}
+		await route.fallback();
+	});
+	const input = dialog.getByLabel("New email address");
+	await input.fill("right@example.com");
+	await dialog.getByRole("button", { name: "Send confirmation link" }).click();
+	await expect(input).not.toBeEditable();
+	await expect(dialog.getByRole("button", { name: "Sending" })).toBeDisabled();
+	answer();
+	await expect(input).toBeEditable();
+});
+
+test("a refused field is marked and focused", async ({ page }) => {
+	const dialog = await openDialog(page);
+	await dialog.getByRole("button", { name: "Change email address" }).click();
+	const input = dialog.getByLabel("New email address");
+	await page.route("**/user/me", async (route) => {
+		if (route.request().method() !== "PATCH") {
+			await route.fallback();
+			return;
+		}
+		await route.fulfill({ status: 400, json: { message: "Not this one." } });
+	});
+	await input.fill("someone@mailinator.com");
+	await dialog.getByRole("button", { name: "Send confirmation link" }).click();
+	await expect(input).toHaveAccessibleDescription("Not this one.");
+	await expect(input).toHaveAttribute("aria-invalid", "true");
+	await expect(input).toBeFocused();
+	await input.fill("right@example.com");
+	await expect(input).not.toHaveAttribute("aria-invalid", "true");
+	await expect(dialog.getByText("Not this one.")).toHaveCount(0);
+});
+
 test("the current address is not accepted as a new one", async ({ page }) => {
 	const dialog = await openDialog(page);
 	await dialog.getByRole("button", { name: "Change email address" }).click();

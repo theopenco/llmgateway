@@ -1,6 +1,8 @@
+import { once } from "node:events";
 import { createServer, request as httpRequest } from "node:http";
 
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { WebSocket, WebSocketServer } from "ws";
 
 import { encryptProviderKeyForStorage } from "@llmgateway/actions";
 import {
@@ -279,6 +281,87 @@ describe("model requests on keys of an unverified account", () => {
 			});
 		}
 	});
+
+	test("an open realtime session is refused its next response", async () => {
+		const received: string[] = [];
+		const upstream = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+		upstream.on("connection", (socket) => {
+			socket.send(
+				JSON.stringify({ type: "session.created", session: { id: "one" } }),
+			);
+			socket.on("message", (data) => {
+				const { type } = JSON.parse(data.toString()) as { type: string };
+				received.push(type);
+				if (type === "response.create") {
+					const usage = {
+						input_tokens: 1,
+						output_tokens: 1,
+						total_tokens: 2,
+						input_token_details: { text_tokens: 1 },
+						output_token_details: { text_tokens: 1 },
+					};
+					for (const event of [
+						{ type: "response.created", response: { id: "one" } },
+						{
+							type: "response.done",
+							response: { id: "one", status: "completed", usage },
+						},
+					]) {
+						socket.send(JSON.stringify(event));
+					}
+				}
+			});
+		});
+		await once(upstream, "listening");
+		// Realtime takes no provider key with its own base URL.
+		vi.stubEnv("LLM_OPENAI_API_KEY", "test-provider-key");
+		vi.stubEnv(
+			"LLM_OPENAI_BASE_URL",
+			`http://127.0.0.1:${(upstream.address() as AddressInfo).port}`,
+		);
+		await db
+			.update(tables.project)
+			.set({ mode: "credits" })
+			.where(eq(tables.project.id, "project-id"));
+		const server = createServer();
+		attachRealtimeServer(server);
+		server.listen(0, "127.0.0.1");
+		await once(server, "listening");
+		const client = new WebSocket(
+			`ws://127.0.0.1:${(server.address() as AddressInfo).port}/v1/realtime?model=${REALTIME_MODEL}`,
+			{ headers: { Authorization: "Bearer regular-token" } },
+		);
+		const events: { type: string; error?: { code: string } }[] = [];
+		client.on("message", (data) => events.push(JSON.parse(data.toString())));
+		const closed = once(client, "close");
+		const respond = () =>
+			client.send(JSON.stringify({ type: "response.create" }));
+		const responses = () =>
+			received.filter((type) => type === "response.create");
+		try {
+			await once(client, "open");
+			respond();
+			await vi.waitFor(() =>
+				expect(events.map(({ type }) => type)).toContain("response.done"),
+			);
+
+			await setSetting({ unverifiedKeys: "enforce" });
+			respond();
+			await vi.waitFor(() =>
+				expect(events.at(-1)).toMatchObject({
+					type: "error",
+					error: { code: EMAIL_NOT_VERIFIED_CODE },
+				}),
+			);
+			expect((await closed)[0]).toBe(1008);
+			expect(responses()).toHaveLength(1);
+		} finally {
+			client.terminate();
+			upstream.close();
+			server.closeAllConnections();
+			await new Promise((resolve) => server.close(resolve));
+		}
+	}, 20_000);
 
 	test("MCP registration checks a key sent in the body, and its tokens stay refused", async () => {
 		const register = async (headers: Record<string, string>, body: object) =>

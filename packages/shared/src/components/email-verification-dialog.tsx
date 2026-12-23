@@ -34,8 +34,11 @@ type View = "resend" | "change";
 interface Progress {
 	status: "idle" | "sending" | "sent" | "failed";
 	text?: string;
+	/** The field a refusal is about. */
+	invalid?: "email" | "password";
 }
 
+const STATUS_ID = "verification-status";
 const NOT_SENT = "We could not send the email. Please try again in a minute.";
 const NOT_CHANGED =
 	"We could not change the address. Please try again in a minute.";
@@ -116,6 +119,20 @@ export function EmailVerificationDialog({
 		[apiUrl],
 	);
 
+	/** An edit makes the last answer obsolete, but not one still to come. */
+	const clearAnswer = () =>
+		setProgress((current) =>
+			current.status === "sending" ? current : { status: "idle" },
+		);
+
+	const emailRef = useRef<HTMLInputElement>(null);
+	const passwordRef = useRef<HTMLInputElement>(null);
+	useEffect(() => {
+		if (progress.invalid) {
+			(progress.invalid === "email" ? emailRef : passwordRef).current?.focus();
+		}
+	}, [progress]);
+
 	/** Runs an action that needs the account and words its failures. */
 	const run = async (
 		failure: string,
@@ -160,6 +177,7 @@ export function EmailVerificationDialog({
 				return {
 					status: "failed",
 					text: "That is already the address of your account.",
+					invalid: "email",
 				};
 			}
 			const response = await fetch(`${apiUrl}/user/me`, {
@@ -171,18 +189,31 @@ export function EmailVerificationDialog({
 					...(current.hasPassword && { currentPassword: password }),
 				}),
 			});
-			return response.ok
-				? {
-						status: "sent",
-						text: `Check ${email} for a confirmation link. Once you open it, sign in again to continue.`,
-					}
-				: { status: "failed", text: await refusalMessage(response) };
+			if (!response.ok) {
+				return {
+					status: "failed",
+					text: await refusalMessage(response),
+					// The API answers 401 to a wrong password, 400 to a missing one or
+					// to an address.
+					invalid:
+						response.status === 401 || (current.hasPassword && !password)
+							? "password"
+							: response.status === 400
+								? "email"
+								: undefined,
+				};
+			}
+			return {
+				status: "sent",
+				text: `Check ${email} for a confirmation link. Once you open it, sign in again to continue.`,
+			};
 		});
 	};
 
 	const busy = progress.status === "sending" || progress.status === "sent";
 	const status = (
 		<p
+			id={STATUS_ID}
 			role="status"
 			className={
 				progress.status === "failed"
@@ -240,24 +271,38 @@ export function EmailVerificationDialog({
 						<div className="grid gap-2">
 							<Label htmlFor="verification-new-email">New email address</Label>
 							<Input
+								ref={emailRef}
 								id="verification-new-email"
 								type="email"
 								autoComplete="email"
 								required
+								// Or the answer would be about another address than shown.
+								readOnly={progress.status === "sending"}
+								aria-invalid={progress.invalid === "email"}
+								aria-describedby={STATUS_ID}
 								value={newEmail}
-								onChange={(event) => setNewEmail(event.target.value)}
+								onChange={(event) => {
+									setNewEmail(event.target.value);
+									clearAnswer();
+								}}
 							/>
 						</div>
 						{account?.hasPassword !== false && (
 							<div className="grid gap-2">
 								<Label htmlFor="verification-password">Current password</Label>
 								<Input
+									ref={passwordRef}
 									id="verification-password"
 									type="password"
 									autoComplete="current-password"
 									required={account?.hasPassword}
+									aria-invalid={progress.invalid === "password"}
+									aria-describedby={STATUS_ID}
 									value={password}
-									onChange={(event) => setPassword(event.target.value)}
+									onChange={(event) => {
+										setPassword(event.target.value);
+										clearAnswer();
+									}}
 								/>
 							</div>
 						)}

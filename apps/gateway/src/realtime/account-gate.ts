@@ -13,9 +13,11 @@ import { assertProviderCompliant } from "@/lib/compliance.js";
 import { validateRequestModelAccess } from "@/lib/iam.js";
 import { getOrganizationBlockReason } from "@/lib/organization-access.js";
 import { checkSpendLimit } from "@/lib/spend-limit.js";
+import { assertKeyCreatorVerified } from "@/lib/unverified-account.js";
 
 import { logger } from "@llmgateway/logger";
 import { getRequestedModelAlias } from "@llmgateway/models";
+import { EMAIL_NOT_VERIFIED_CODE } from "@llmgateway/shared/unverified-accounts";
 
 import { getUnsettledRealtimeOrganizationSpend } from "./billing.js";
 import { getRealtimeCreditBalance } from "./preflight.js";
@@ -52,10 +54,10 @@ export interface AuthorizeAccountInput {
 
 /**
  * Account-level authorization for one billable unit of work against `match`:
- * fresh key/org/project state, per-key usage limits, IAM access to the model,
- * the org's compliance policy, and the member's spend budget. Shared by every
- * realtime session implementation so each provider reacts to a revoked key,
- * budget or model within one turn.
+ * fresh key/org/project state, the key creator's verified email, per-key usage
+ * limits, IAM access to the model, the org's compliance policy, and the
+ * member's spend budget. Shared by every realtime session implementation so
+ * each provider reacts to a revoked key, budget or model within one turn.
  *
  * `severity` tells the caller what a failure means: "transient" when the
  * state could not be read at all, "deny" when only this unit of work is
@@ -90,6 +92,17 @@ export async function authorizeAccount(
 			ok: false,
 			code: "api_key_revoked",
 			message: "The LLMGateway API key for this session is no longer active.",
+			severity: "close",
+		};
+	}
+	try {
+		await assertKeyCreatorVerified(input.gatewayToken, "/v1/realtime");
+	} catch (error) {
+		return {
+			ok: false,
+			code: EMAIL_NOT_VERIFIED_CODE,
+			message:
+				error instanceof Error ? error.message : "Email address not verified.",
 			severity: "close",
 		};
 	}

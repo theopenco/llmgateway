@@ -1148,7 +1148,9 @@ export function signInProtection(
 								newSession.session.token,
 							);
 							deleteSessionCookie(ctx);
-							let sent = true;
+							// No attempt was made: the quota is used up or unreadable.
+							let link =
+								"Use the latest link in your inbox, or try again later for a new one.";
 							const quotaKey = `auth:sign-in:verification-email:${hashSignInEmail(user.email.toLowerCase())}`;
 							const windowLeftMs = await consumeQuota(
 								redis,
@@ -1159,9 +1161,11 @@ export function signInProtection(
 							if (windowLeftMs !== null) {
 								try {
 									await sendVerificationEmailFn(ctx, user);
+									link = "We sent a verification link to your inbox.";
 								} catch (error) {
 									// Still answer 403: the session is gone either way.
-									sent = false;
+									link =
+										"We could not send the verification link. Please try again in a few minutes.";
 									// Or a used-up quota would claim mails nobody got.
 									await refundQuota(redis, quotaKey, windowLeftMs);
 									logger.error(
@@ -1172,9 +1176,7 @@ export function signInProtection(
 							}
 							throw APIError.from("FORBIDDEN", {
 								code: "EMAIL_NOT_VERIFIED",
-								message: sent
-									? "Please verify your email address to sign in. We sent a verification link to your inbox."
-									: "Please verify your email address to sign in. We could not send the verification link. Please try again in a few minutes.",
+								message: `Please verify your email address to sign in. ${link}`,
 							});
 						}
 

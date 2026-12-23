@@ -90,8 +90,8 @@ return 1
 `;
 
 /**
- * What a pending change is bound to: the password hash, or without a password
- * the linked sign-in accounts. Whatever changes it (a new password, a linked or
+ * What a pending change is bound to: the linked sign-in accounts and the
+ * password hash, if any. Whatever changes it (a new password, a linked or
  * removed provider) voids the change.
  */
 function signInMethodsProof(
@@ -100,13 +100,11 @@ function signInMethodsProof(
 		"id" | "providerId" | "password"
 	>[],
 ): string {
-	return (
-		accounts.find(({ providerId }) => providerId === "credential")?.password ??
-		`accounts:${accounts
-			.map(({ id }) => id)
-			.sort()
-			.join(",")}`
-	);
+	const passwordHash = accounts.find(
+		({ providerId }) => providerId === "credential",
+	)?.password;
+	const ids = accounts.map(({ id }) => id).sort();
+	return JSON.stringify([passwordHash ?? null, ...ids]);
 }
 
 /** The checks email sign-up applies to an address, so a change is no way around them. */
@@ -239,7 +237,8 @@ export async function requestEmailChange(
 		)
 		.limit(1);
 	if (taken) {
-		// A new request replaces the pending one, here too.
+		// A new request replaces the pending one here too: a link that still works
+		// would tell that the address is taken.
 		await db
 			.delete(tables.verification)
 			.where(eq(tables.verification.id, pendingChangeId(user.id)));

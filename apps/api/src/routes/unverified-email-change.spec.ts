@@ -190,6 +190,23 @@ describe("an unverified account without a password", () => {
 		expect((await user()).email).toBe(wrong);
 	});
 
+	test("a later request voids the pending link, whether its address is taken or free", async () => {
+		// Mail quotas in Redis outlive a test.
+		const run = crypto.randomUUID();
+		await createUnverifiedUser("other", `taken-${run}@example.com`);
+		for (const later of [
+			`taken-${run}@example.com`,
+			`free-${run}@example.com`,
+		]) {
+			await correct();
+			expect((await correct(later)).status).toBe(200);
+			// Or a link that still works would tell that the address is taken.
+			expect((await confirm(token()!)).status, later).toBe(400);
+			await removePending();
+		}
+		expect((await user()).email).toBe(wrong);
+	});
+
 	test("is limited to a few requests an hour", async () => {
 		const statuses = [];
 		for (let attempt = 0; attempt < 4; attempt++) {
