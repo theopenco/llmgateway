@@ -6809,6 +6809,34 @@ describe("airside provider portal", () => {
 		expect(dupe.status).toBe(409);
 	});
 
+	it("reactivates an inactive provider row when its claim is approved", async () => {
+		process.env.ADMIN_FULL_ACCESS_EMAILS = "ops@acme-sky.ai";
+		await setUserEmail("ops@acme-sky.ai");
+		const company = await createCompany(cookie, "Acme Sky");
+		const { claim } = await (await registerCarrier(cookie, company.id)).json();
+		await db.insert(tables.provider).values({
+			id: "acme-sky",
+			name: "Old Acme",
+			description: "Kept",
+			color: "#123456",
+			status: "inactive",
+		});
+		const read = async () =>
+			await db.query.provider.findFirst({ where: { id: { eq: "acme-sky" } } });
+		const before = await read();
+
+		const approved = await app.request(
+			`/admin/airside/claims/${claim.id}/approve`,
+			json(cookie),
+		);
+		expect(approved.status).toBe(200);
+		expect(await read()).toEqual({
+			...before,
+			status: "active",
+			updatedAt: expect.any(Date),
+		});
+	});
+
 	// Upstream for custom-carrier smoke tests: answers a basic completion for
 	// the keys in `workingKeys`, 401 for anything else.
 	function stubCarrierUpstream(workingKeys: Set<string>) {
