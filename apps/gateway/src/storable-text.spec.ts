@@ -68,6 +68,21 @@ describe("NUL characters in requests", () => {
 		});
 	}
 
+	// Both limit the body size, which needs the unread body.
+	test.each([
+		["/v1/internal/airside/inference", 403],
+		["/v1/files", 415],
+	])("leaves a streamed body to %s", async (path, status) => {
+		const response = await app.request(path, {
+			method: "POST",
+			headers,
+			body: new Blob(["{}"]).stream(),
+			duplex: "half",
+		} as RequestInit);
+
+		expect(response.status).toBe(status);
+	});
+
 	test.each([
 		"/v1/chat/completions",
 		"/v1/messages",
