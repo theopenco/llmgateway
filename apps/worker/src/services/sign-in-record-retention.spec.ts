@@ -1,9 +1,13 @@
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import {
 	db,
 	eq,
 	inArray,
+	SIGN_IN_RECORD_RETENTION_MONTHS,
 	SIGN_IN_RECORDS_SETTING_ID,
 	sql,
 	tables,
@@ -230,17 +234,25 @@ describe("sign-in records", () => {
 				expect(await left()).toEqual(KEPT);
 			});
 
-			test("keeps those of a deactivated member too", async () => {
-				await db.insert(tables.userOrganization).values({
-					userId: "sir-blocked",
-					organizationId: ORG_ID,
-					role: "owner",
-				});
-				await blockedAt(new Date("2024-12-19T00:00:00Z"));
-				await holdUntil(new Date("2026-12-21T00:00:00Z"));
-				expect(await cleanupExpiredSignInRecords(now)).toBe(0);
-				expect(await left()).toHaveLength(4);
-			});
+			test.each([
+				["with", new Date("2024-12-19T00:00:00Z")],
+				["without", null],
+			])(
+				"keeps those of a member deactivated %s a stored date",
+				async (_name, date) => {
+					await db.insert(tables.userOrganization).values({
+						userId: "sir-blocked",
+						organizationId: ORG_ID,
+						role: "owner",
+					});
+					if (date) {
+						await blockedAt(date);
+					}
+					await holdUntil(new Date("2026-12-21T00:00:00Z"));
+					expect(await cleanupExpiredSignInRecords(now)).toBe(0);
+					expect(await left()).toHaveLength(4);
+				},
+			);
 
 			test("deletes them once the legal hold has expired", async () => {
 				await holdUntil(new Date("2026-12-19T00:00:00Z"));
@@ -292,4 +304,22 @@ describe("sign-in records", () => {
 			});
 		});
 	});
+});
+
+test.each([
+	"apps/ui/src/content/legal/privacy.md",
+	"apps/code/src/app/legal/privacy/page.tsx",
+])("%s states the retention period and the legal exception", (path) => {
+	const text = readFileSync(
+		fileURLToPath(new URL(`../../../../${path}`, import.meta.url)),
+		"utf8",
+	)
+		.replaceAll("**", "")
+		.replace(/\s+/g, " ");
+	const start = text.indexOf("(the IP addresses and browser details used to");
+	const sentence = text.slice(start).split(/\.|<\/li>/)[0];
+	expect(sentence).toContain(
+		`kept for up to ${SIGN_IN_RECORD_RETENTION_MONTHS} months after they were last used or, if your account is deactivated, after the deactivation, whichever is later`,
+	);
+	expect(sentence).toContain("unless the law requires us to keep them longer");
 });

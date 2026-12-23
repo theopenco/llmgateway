@@ -213,8 +213,8 @@ export default function PrivacyPage() {
 					<strong>Sign-in records</strong> (the IP addresses and browser details
 					used to sign in to your account) — kept for up to 24 months after they
 					were last used or, if your account is deactivated, after the
-					deactivation, whichever is later, and longer only in the cases
-					described in the Base Policy
+					deactivation, whichever is later, unless the law requires us to keep
+					them longer or another case described in the Base Policy applies
 				</li>
 			</ul>
 			<hr />
