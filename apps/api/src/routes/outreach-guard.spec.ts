@@ -83,6 +83,7 @@ function fakeGmail(
 	options: {
 		answerSend?: () => Response;
 		answerToken?: () => Response;
+		answerResend?: () => Response;
 	} = {},
 ) {
 	const sent: { raw: string; threadId?: string }[] = [];
@@ -103,6 +104,9 @@ function fakeGmail(
 		);
 		if (url.hostname === "api.resend.com") {
 			resendCalls.push(url.pathname);
+			if (options.answerResend) {
+				return options.answerResend();
+			}
 			return Response.json({ id: `resend-${resendCalls.length}` });
 		}
 		if (url.hostname === "oauth2.googleapis.com" && options.answerToken) {
@@ -1880,6 +1884,53 @@ describe("outreach send guard", () => {
 			},
 		);
 
+		describe("marked as sent once the address was replaced", () => {
+			const markSent = async (id: string) => {
+				const res = await call(cookie, `/growth/prospects/${id}/touches`, {
+					method: "POST",
+					body: { kind: "sent" },
+				});
+				expect(res.status).toBe(200);
+				const touch = await db.query.growthTouch.findFirst({
+					where: { prospectId: id, kind: "sent" },
+				});
+				return touch?.contactEmail;
+			};
+			const replaceContact = async (id: string) =>
+				await db
+					.update(tables.growthProspect)
+					.set({ contactEmail: "cfo@globex.dev" })
+					.where(eq(tables.growthProspect.id, id));
+
+			it("credits a Gmail send to the address it went to", async () => {
+				const target = await seedLead();
+				fakeGmail([], { answerSend: unclear[0]!.answer });
+				expect((await growthSend(target.id)).status).toBe(502);
+				await replaceContact(target.id);
+				expect(await markSent(target.id)).toBe("vp@globex.dev");
+			});
+
+			it("credits a Resend send to the address it went to", async () => {
+				goLive();
+				const target = await prospect("vp@globex.dev", "Globex");
+				fakeGmail([], { answerResend: unclear[1]!.answer });
+				expect((await growthSend(target.id)).ok).toBe(false);
+				expect(await ledger(target.id)).toMatchObject([{ messageId: null }]);
+				await replaceContact(target.id);
+				expect(await markSent(target.id)).toBe("vp@globex.dev");
+			});
+
+			it("credits the current address when no send was left open", async () => {
+				const target = await seedLead();
+				fakeGmail([], {
+					answerSend: () => Response.json({ error: {} }, { status: 400 }),
+				});
+				expect((await growthSend(target.id)).ok).toBe(false);
+				await replaceContact(target.id);
+				expect(await markSent(target.id)).toBe("cfo@globex.dev");
+			});
+		});
+
 		it.each(unclear)(
 			"tells the admin a contact-form reply may have gone out after $name",
 			async ({ answer }) => {
@@ -2741,6 +2792,99 @@ describe("outreach send guard", () => {
 				);
 				expect(res.status).toBe(200);
 			});
+		});
+
+		describe("which mail was with the company", () => {
+			const setUp = async (messages: FakeMessage[]) => {
+				await seedAccount({
+					id: "globex.dev",
+					name: "Globex",
+					stage: "lead",
+					contact: THEM,
+				});
+				fakeGmail(messages);
+				return await prospect(THEM, "Globex");
+			};
+			const feedEntry = async (contactEmail: string, age: number) =>
+				await db.insert(tables.crmActivity).values({
+					accountId: "globex.dev",
+					kind: "email",
+					subject: "Hello",
+					contactEmail,
+					createdAt: new Date(Date.now() - age),
+				});
+
+			it("does not take a CRM email to an outsider for an answer to the company", async () => {
+				const target = await setUp([
+					between("first", US, THEM, TEN_DAYS),
+					between("question", "cfo@globex.dev", US, SIX_DAYS),
+				]);
+				await feedEntry("advisor@partner.dev", FIVE_DAYS);
+				const res = await growthSend(target.id);
+				expect(res.status).toBe(409);
+				expect(await messageOf(res)).toContain("cfo@globex.dev wrote on");
+			});
+
+			it("takes a CRM email to a colleague for an answer to the company", async () => {
+				const target = await setUp([
+					between("first", US, THEM, TEN_DAYS),
+					between("question", "cfo@globex.dev", US, SIX_DAYS),
+				]);
+				await feedEntry("cto@globex.dev", FIVE_DAYS);
+				expect((await growthSend(target.id)).status).toBe(200);
+			});
+
+			it("counts an email that only copied the company in Bcc", async () => {
+				const target = await setUp([
+					between("first", US, THEM, TEN_DAYS),
+					between("aside", US, "advisor@partner.dev", HOUR, {
+						Bcc: "cfo@globex.dev",
+					}),
+				]);
+				const res = await growthSend(target.id);
+				expect(res.status).toBe(409);
+				expect(await messageOf(res)).toContain(
+					"cfo@globex.dev at Globex was emailed on",
+				);
+			});
+		});
+
+		it("refuses to promote a prospect whose address changes meanwhile", async () => {
+			const target = await prospect(THEM, "Globex");
+			let promoted: Promise<Response> | undefined;
+			await db.transaction(async (tx) => {
+				await tx
+					.update(tables.growthProspect)
+					.set({ contactEmail: "cto@initech.dev" })
+					.where(eq(tables.growthProspect.id, target.id));
+				promoted = call(cookie, `/growth/prospects/${target.id}/promote`, {
+					method: "POST",
+				});
+				// It has read the old address and waits for this edit's row lock.
+				await vi.waitFor(
+					async () => {
+						const [waiting] = await db
+							.select({
+								blocked: sql<boolean>`exists (
+									select 1 from pg_stat_activity
+									where datname = current_database()
+										and wait_event_type = 'Lock'
+										and query ilike 'update "growth_prospect"%')`,
+							})
+							.from(tables.growthCampaign)
+							.limit(1);
+						expect(waiting?.blocked).toBe(true);
+					},
+					{ timeout: 5000 },
+				);
+			});
+			const res = await promoted!;
+			expect(res.status).toBe(409);
+			expect(await messageOf(res)).toContain("changed");
+			// Nothing is left behind for the old company.
+			expect(
+				await db.query.crmAccount.findFirst({ where: { id: "globex.dev" } }),
+			).toBeUndefined();
 		});
 
 		it("refuses a reserved test address on the Gmail route too", async () => {

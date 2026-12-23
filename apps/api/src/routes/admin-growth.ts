@@ -1389,6 +1389,7 @@ adminGrowth.openapi(logTouch, async (c) => {
 		}
 		let set: Partial<typeof tables.growthProspect.$inferInsert> = {};
 		let step: number | null = null;
+		let contactEmail = current.contactEmail;
 		if (body.kind === "sent") {
 			const campaign = current.campaignId
 				? await tx.query.growthCampaign.findFirst({
@@ -1396,6 +1397,20 @@ adminGrowth.openapi(logTouch, async (c) => {
 					})
 				: undefined;
 			step = current.sequenceStep + 1;
+			// The admin confirms the send left open at this step, which went to
+			// the address the target had then.
+			const open = await tx.query.growthSend.findFirst({
+				where: {
+					idempotencyKey: { eq: sendKey(current, step) },
+					messageId: { isNull: true },
+				},
+			});
+			const note = open
+				? await tx.query.growthTouch.findFirst({
+						where: { eventId: { eq: unconfirmedSendRef(open.id) } },
+					})
+				: undefined;
+			contactEmail = note?.contactEmail ?? contactEmail;
 			set = sentUpdate(current, campaign?.sequence ?? [], now);
 		} else if (body.kind === "reply") {
 			set = {
@@ -1413,7 +1428,7 @@ adminGrowth.openapi(logTouch, async (c) => {
 			subject: body.subject ?? null,
 			body: body.body ?? null,
 			authorEmail: c.get("user")?.email ?? null,
-			contactEmail: current.contactEmail,
+			contactEmail,
 		});
 		if (body.kind === "sent") {
 			await tx.insert(tables.growthSend).values({
@@ -1609,6 +1624,41 @@ interface DeliveryInput {
 	force: boolean;
 }
 
+function unconfirmedSendRef(sendId: string): string {
+	return `unconfirmed-send:${sendId}`;
+}
+
+/**
+ * Keeps the address of a send that got no clear answer, so confirming it
+ * later credits the right person even when the target's address has changed.
+ */
+async function noteUnconfirmedSend(
+	input: DeliveryInput,
+	sendId: string,
+): Promise<void> {
+	try {
+		await db
+			.insert(tables.growthTouch)
+			.values({
+				prospectId: input.prospect.id,
+				kind: "note",
+				step: input.step,
+				subject: `Send not confirmed: ${input.subject}`,
+				body: `The email to ${input.to} may have gone out.`,
+				eventId: unconfirmedSendRef(sendId),
+				contactEmail: input.to,
+			})
+			// A retry reuses the attempt; the first address is the one to keep.
+			.onConflictDoNothing();
+	} catch (error) {
+		// The caller still has to report the unclear send itself.
+		logger.error("Unconfirmed outreach send could not be noted", {
+			prospectId: input.prospect.id,
+			error: error instanceof Error ? error.message : String(error),
+		});
+	}
+}
+
 /** A first touch to a cold prospect, through Growth Resend. */
 async function deliverViaResend(
 	input: DeliveryInput & { now: Date; replyTo: string },
@@ -1652,6 +1702,9 @@ async function deliverViaResend(
 						isNull(tables.growthSend.messageId),
 					),
 				);
+		}
+		if (reservation && delivered === "unknown") {
+			await noteUnconfirmedSend(input, reservation.id);
 		}
 		if (error instanceof OutreachSendError) {
 			throw new HTTPException(error.status, {
@@ -1774,7 +1827,9 @@ async function deliverViaGmail(
 		// Refused, or never handed to Gmail: nothing went out and the step is
 		// free again. Without a clear answer the lock stays: the email may have
 		// been sent.
-		if (!(error instanceof GmailSendUnconfirmedError)) {
+		if (error instanceof GmailSendUnconfirmedError) {
+			await noteUnconfirmedSend(input, reserved.id);
+		} else {
 			await db
 				.delete(tables.growthSend)
 				.where(eq(tables.growthSend.id, reserved.id));
@@ -2129,6 +2184,7 @@ adminGrowth.openapi(promoteProspect, async (c) => {
 	const crmAccountId = await promoteProspectToCrm(
 		prospect,
 		prospect.ownerEmail ?? c.get("user")?.email ?? null,
+		{ mustLink: true },
 	);
 	if (!crmAccountId) {
 		throw new HTTPException(400, {

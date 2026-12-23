@@ -1578,8 +1578,9 @@ export const growthTouch = snakeCase.table(
 		// events (bounces, complaints) map back to the prospect.
 		messageId: text(),
 		// Svix id of the Resend webhook delivery that recorded this touch, so a
-		// retried delivery is recorded once, or `gmail-reply:<id>` for a reply
-		// matched in a CRM mailbox.
+		// retried delivery is recorded once, `gmail-reply:<id>` for a reply
+		// matched in a CRM mailbox, or `unconfirmed-send:<id>` for the note on a
+		// growth_send row that got no clear answer.
 		eventId: text(),
 		// CRM mailbox and Gmail thread of a send or reply, so later replies in
 		// that thread match the prospect.

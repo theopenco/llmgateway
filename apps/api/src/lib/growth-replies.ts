@@ -1,3 +1,5 @@
+import { HTTPException } from "hono/http-exception";
+
 import {
 	type CrmMailHeaders,
 	GMAIL_INBOUND_REF,
@@ -60,11 +62,14 @@ export function companyHost(url: string | null): string | null {
 
 /**
  * Adds the prospect's company to the CRM as a lead, keyed by its work email
- * domain or homepage. Returns the account id, or null without either.
+ * domain or homepage. Returns the account id, or null without either. A
+ * prospect whose address changed since it was read is not linked; with
+ * `mustLink` that refuses the whole promotion.
  */
 export async function promoteProspectToCrm(
 	prospect: ProspectRow,
 	ownerEmail: string | null,
+	{ mustLink = false }: { mustLink?: boolean } = {},
 ): Promise<string | null> {
 	const domain =
 		corporateDomain(prospect.contactEmail) ?? companyHost(prospect.url);
@@ -96,7 +101,7 @@ export async function promoteProspectToCrm(
 				})
 				.onConflictDoNothing();
 		}
-		await tx
+		const [linked] = await tx
 			.update(tables.growthProspect)
 			.set({ crmAccountId: domain })
 			.where(
@@ -107,7 +112,14 @@ export async function promoteProspectToCrm(
 						? eq(tables.growthProspect.contactEmail, prospect.contactEmail)
 						: isNull(tables.growthProspect.contactEmail),
 				),
-			);
+			)
+			.returning({ id: tables.growthProspect.id });
+		if (!linked && mustLink) {
+			throw new HTTPException(409, {
+				message:
+					"This target changed since you opened it. Reload and try again.",
+			});
+		}
 	});
 	return domain;
 }

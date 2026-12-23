@@ -51,12 +51,12 @@ with a 409 (`Send blocked: …`) when:
   per mailbox to find a person's own message, and refuses if it cannot. Account email (`/send-email`) has no compose view, so
   there the newest message must be older than our last email to that person;
 - for new outreach, anyone at the company wrote after our last email to it; an
-  email to only an outsider on the thread is not one. A reply to a person's own message or inquiry is not held up by what a
+  email to only an outsider, in Gmail or the CRM feed, is not one. A reply to a person's own message or inquiry is not held up by what a
   colleague wrote;
 - the contact (matched by mailbox: case, `+tag` and Gmail dots ignored) was
   emailed in the last `OUTREACH_RECENT_CONTACT_DAYS` (default 3), unless they
-  answered since. An email counts for the people it went to, not for everyone
-  on its thread. For new outreach, anyone at the company counts. A dry-run
+  answered since. An email counts for the people it went to (To, Cc or Bcc),
+  not for everyone on its thread. For new outreach, anyone at the company counts. A dry-run
   Growth step is no email;
 - a connected mailbox could not be checked, or its latest threads with the
   contact or company (up to five pages) hold no mail that settles the points
@@ -68,7 +68,9 @@ with a `warning`, never an error that invites a resend. When Gmail gives no
 clear answer to a send (a 5xx, a timeout, an unreadable success), the error says
 the email may have gone out and to check the Sent folder first; a Growth step
 then stays taken: a second send that passes the guard answers 428 until an
-admin confirms the first never went out.
+admin confirms the first never went out. A note on the target keeps the address
+that send went to, so "Mark as sent elsewhere" credits it even after the
+target's address was changed.
 A 4xx, or a failure before the send call, sent nothing and frees the step.
 Outreach to an address whose mailbox is on the marketing suppression list is
 refused even with an override; replies and account email are not.

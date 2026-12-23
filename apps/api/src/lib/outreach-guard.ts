@@ -6,7 +6,7 @@ import { z } from "zod";
 
 import {
 	type CrmIntegrationRow,
-	type CrmMailMessage,
+	type CrmThreadMessage,
 	GMAIL_INBOUND_REF,
 	isOwnAddress,
 	searchGmailMessagePage,
@@ -414,6 +414,12 @@ async function loadMailEvents(
 			),
 		db.query.crmIntegration.findMany({ where: { provider: "gmail" } }),
 	]);
+	const companyDomains = accounts.flatMap((a) => a.domain ?? []);
+	const atCompany = (contact: string) =>
+		keys.has(contact) ||
+		companyDomains.some(
+			(d) => contact.endsWith(`@${d}`) || contact.endsWith(`.${d}`),
+		);
 	const events: MailEvent[] = [];
 	for (const t of touches) {
 		const email = t.sentTo ?? t.prospectEmail;
@@ -438,7 +444,7 @@ async function loadMailEvents(
 				at: a.at,
 				direction: a.ref?.startsWith(GMAIL_INBOUND_REF) ? "in" : "out",
 				contacts: contact ? [contact] : [],
-				company: true,
+				company: contact === null || atCompany(contact),
 				where: "the CRM feed",
 			});
 		}
@@ -450,13 +456,7 @@ async function loadMailEvents(
 	const others = [...new Set(accounts.flatMap((a) => a.emails))].filter(
 		(email) => !recipientKeys.has(mailboxKey(email)),
 	);
-	const companyDomains = accounts.flatMap((a) => a.domain ?? []);
-	const atCompany = (contact: string) =>
-		keys.has(contact) ||
-		companyDomains.some(
-			(d) => contact.endsWith(`@${d}`) || contact.endsWith(`.${d}`),
-		);
-	const noteThread = (row: CrmIntegrationRow, messages: CrmMailMessage[]) => {
+	const noteThread = (row: CrmIntegrationRow, messages: CrmThreadMessage[]) => {
 		for (const message of messages) {
 			// An auto-reply or bounce neither answers us nor undoes our email.
 			if (!message.from || message.automated) {
@@ -467,11 +467,14 @@ async function loadMailEvents(
 			// not for everyone else on the thread.
 			const contacts = (
 				outbound
-					? [...message.to, ...message.cc]
+					? [...message.to, ...message.cc, ...message.bcc]
 							.map((a) => a.email)
 							.filter((email) => !isOwnAddress(email, mailboxes))
 					: [message.from.email]
-			).map(mailboxKey);
+			)
+				.map(mailboxKey)
+				// The company's own people first: a refusal names the first one.
+				.sort((a, b) => Number(atCompany(b)) - Number(atCompany(a)));
 			events.push({
 				at: new Date(message.date),
 				direction: outbound ? "out" : "in",

@@ -571,6 +571,10 @@ export function gmailQueryFor(
 	return `{${terms.join(" ")}} -in:spam -in:trash`;
 }
 
+export interface CrmThreadMessage extends CrmMailMessage {
+	bcc: MailAddress[];
+}
+
 /**
  * One page of the threads with an account, latest first, each with its
  * messages, oldest first.
@@ -582,7 +586,7 @@ export async function searchGmailThreads(
 	max = 20,
 	pageToken?: string,
 ): Promise<{
-	threads: { threadId: string; messages: CrmMailMessage[] }[];
+	threads: { threadId: string; messages: CrmThreadMessage[] }[];
 	nextPageToken: string | null;
 }> {
 	if (!emails.length && !domain) {
@@ -619,7 +623,10 @@ export async function searchGmailThreads(
 	return {
 		threads: threads.map((thread) => ({
 			threadId: thread.id,
-			messages: (thread.messages ?? []).map(serializeMessage),
+			messages: (thread.messages ?? []).map((message) => ({
+				...serializeMessage(message),
+				bcc: parseAddresses(header(message, "Bcc")),
+			})),
 		})),
 		nextPageToken: list.nextPageToken ?? null,
 	};
