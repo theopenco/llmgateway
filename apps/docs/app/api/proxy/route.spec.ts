@@ -246,3 +246,39 @@ test("forwards a valid cookie parameter", async () => {
 	}
 	expect(forwarded.headers.get("cookie")).toBe("session=abc");
 });
+test("does not follow redirects from the management API origin", async () => {
+	vi.stubEnv("GATEWAY_URL", "https://gateway.example.com");
+	vi.stubEnv("API_URL", "https://internal-api.example.com");
+	const upstream = vi
+		.spyOn(globalThis, "fetch")
+		.mockResolvedValue(Response.json({ ok: true }));
+	const target = "https://internal-api.example.com/user/me";
+	const response = await POST(
+		new Request(
+			`http://localhost/api/proxy?url=${encodeURIComponent(target)}`,
+			{
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: '{"a":1}',
+			},
+		),
+	);
+	expect(response.status).toBe(200);
+	const forwarded = upstream.mock.calls[0][0];
+	if (!(forwarded instanceof Request)) {
+		throw new Error("Expected a proxied Request");
+	}
+	expect(forwarded.url).toBe(target);
+	expect(forwarded.redirect).toBe("error");
+	expect(await forwarded.text()).toBe('{"a":1}');
+});
+test("rejects loopback origins in production", async () => {
+	vi.stubEnv("NODE_ENV", "production");
+	const upstream = vi.spyOn(globalThis, "fetch");
+	const target = "http://localhost:3006/";
+	const response = await POST(
+		new Request(`http://localhost/api/proxy?url=${encodeURIComponent(target)}`),
+	);
+	expect(response.status).toBe(400);
+	expect(upstream).not.toHaveBeenCalled();
+});

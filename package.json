@@ -192,7 +192,9 @@
 			"resolve-tspaths>typescript@*": "-",
 			"ts-api-utils>typescript@*": "-",
 			"ts-declaration-location>typescript@*": "-",
-			"typescript-eslint>typescript@*": "-"
+			"typescript-eslint>typescript@*": "-",
+			"domutils@<4.1.0": "^4.1.2",
+			"es-toolkit@<1.53.1": "^1.53.1"
 		},
 		"packageExtensions": {
 			"@hookform/resolvers": {

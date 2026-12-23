@@ -68,9 +68,25 @@ An organization can also carry a provider access restriction set by LLM Gateway.
 Automatic provider selection checks `reasoning_effort` (or `reasoning.effort`)
 against each mapping's declared `reasoningEfforts` before scoring. A mapping that
 does not accept the requested level is excluded, including for `auto`, `smart`,
-dynamic routes, session reuse, and fallback. The gateway does not substitute
-another level for an effort you supplied. If no eligible mapping remains, the
+dynamic routes, session reuse, and fallback. If no eligible mapping remains, the
 request fails before reaching a provider.
+
+A request that names a provider skips that check. OpenAI, Azure, Mistral and Z.ai
+are known to reject levels a mapping does not declare, and so is inference.net for
+some DeepSeek levels. There the gateway sends the next higher declared level, or
+the highest one when none is higher. For example, `medium` becomes `high` on a
+deployment that accepts `low`, `high` and `max`, and `none` becomes `low` on a
+model that always reasons. On these providers a level below everything the model
+accepts is raised to `minimal` or `low` at most. When the model's lowest level is
+`medium` or higher, the request fails with a `400` that names the supported
+levels, so switching reasoning off does not bill for `medium` or `high`.
+
+Other providers do not have that limit. Some receive a thinking budget or a
+thinking level instead, and a level the model does not list can rise to `high`
+there: `low` does on a Gemini model that only lists `high`. The rest receive the
+level unchanged and can answer with an error. See
+[Applied effort](/features/reasoning#applied-effort) for each case and for how the
+response reports the level that was applied.
 
 `none` can use a non-reasoning mapping; a reasoning mapping with declared efforts
 must explicitly accept `none`. Mappings without declared efforts retain the
@@ -78,6 +94,21 @@ legacy reasoning-capability check, but rank behind mappings that declare the
 requested effort: they serve it only when no declared mapping remains. See the
 live [models page](https://llmgateway.io/models) for each deployment's supported
 efforts.
+
+## Image-count compatibility
+
+Some deployments cap how many images one chat request may carry, counted across
+every message. Provider selection skips a deployment whose declared cap the
+request exceeds, including for `auto`, session reuse, and fallback, so a session
+that crosses the cap mid-conversation moves to a provider that accepts it. The
+session moves once and stays there, and the turn that moves it pays the full input
+price because the new provider's prompt cache starts cold. When the gateway picks the provider, the log lists each skipped one under filtered
+providers with the reason `more images than the provider accepts per request`;
+providers skipped after a rate limit are not listed. The cap comes from the model
+catalogue, else from LLM Gateway's own setting for the listing, else from the
+[carrier's tested limit](/features/airside#images-per-request). A request that names a capped
+provider, or a model without another deployment, fails with a `400` that states
+the cap before reaching the provider.
 
 ## Global Provider Rate Limits
 
@@ -118,8 +149,8 @@ A limit of `0` permits only requests exempt under its mode: **strict** blocks
 all matching requests, **soft** allows existing session pins, and **lax** also
 allows explicit provider requests. Zero caps cannot be used as a last resort
 for non-exempt traffic. Routing can choose an available alternative; if no
-eligible initial route remains, the gateway returns `429`. Exempt requests
-still increment both configured counters.
+eligible initial route remains, the gateway returns `429`, or `503` if the
+request named the provider. Exempt requests still increment both configured counters.
 
 Lax caps apply to automatic provider selection under every routing strategy,
 including dynamic provider ordering. Auto model selection excludes exhausted
@@ -566,7 +597,7 @@ session and DevPass routing is unchanged.
 
 ### Provider-Specific Routing
 
-To use a specific provider without any fallbacks, prefix the model name with the provider name followed by a slash. This also reaches deployments with a smaller context window than the model's largest, which routing by model ID skips:
+To request a specific provider, prefix the model name with the provider name followed by a slash. This also reaches deployments with a smaller context window than the model's largest, which routing by model ID skips:
 
 ```bash
 # Use OpenAI specifically
@@ -588,7 +619,19 @@ curl -X POST "https://api.llmgateway.io/v1/chat/completions" \
   }'
 ```
 
-A pin is never rerouted: if the provider's mapping for the model has been deactivated, the request returns `410` instead of falling back. Drop the provider prefix to route to an active provider.
+<Callout type="warn">
+	**A provider prefix alone does not guarantee that only this provider sees your
+	request.** Another provider can serve it when the one you named has [low
+	uptime](#low-uptime-protection), is over a platform limit, or is switched off
+	on our side. If you pin for data residency or because of a contract with the
+	provider, also send [`X-No-Fallback:
+	true`](#disabling-fallback-with-x-no-fallback-header): the request then goes
+	to the provider you named or fails.
+</Callout>
+
+The response shows both: `metadata.requested_provider` is the provider you named, `metadata.used_provider` the one that answered. While the provider you named is healthy, the request goes there, and if it fails there, it is not retried on another provider.
+
+A pin to a deactivated mapping is not rerouted: the request returns `410` instead of falling back. Drop the provider prefix to route to an active provider. A model whose mappings are all deactivated also returns `410`; when it has a `-latest` alias, the error message names it.
 
 <Callout type="info">
 	Provider-specific routing is not available on **DevPass coding plans** —
@@ -661,7 +704,9 @@ On the [EU endpoint](/features/eu-endpoint) (`eu.llmgateway.io`), every candidat
 
 When you specify a provider explicitly, LLMGateway checks the provider's recent uptime (from the time-decayed metrics window described above). If the uptime falls below %routing.retry.lowUptimeFallbackThreshold%%, the system automatically routes your request to the best available alternative provider to ensure reliability. This protects your application from providers experiencing temporary issues. The fallback threshold (default `90%`) is configurable. Models with [provider-bound reasoning](#smart-routing-algorithm) skip this reroute, since the alternative provider would reject the conversation's reasoning payloads.
 
-An explicitly requested provider that has exhausted a [global provider rate limit](#global-provider-rate-limits) without an applicable exemption is likewise rerouted to the best available alternative. With `X-No-Fallback: true` the request is rejected with a `429` instead. When no alternative is available, the request proceeds on the requested provider anyway — unless the exceeded cap is lax-mode or zero, which is still enforced with a `429`.
+An explicitly requested provider that has exhausted a [global provider rate limit](#global-provider-rate-limits) without an applicable exemption is likewise rerouted to the best available alternative. With `X-No-Fallback: true` the request is rejected with a `429` instead. When no alternative is available, the request proceeds on the requested provider anyway — unless the exceeded cap is lax-mode, which is still enforced with a `429`. A cap of zero means the provider is switched off: if the request cannot be moved, it returns a `503` that names the provider.
+
+After either reroute, the request is no longer tied to the provider you named: if the substitute fails, it [falls back](#automatic-retry--fallback) to the remaining providers like a request without a provider. It does not go back to the provider it was moved away from. If every substitute fails too, the error names the provider you requested, with `code: "pinned_provider_unavailable"`.
 
 <Callout type="info">
 	If the requested provider has low uptime but no alternative providers are
@@ -778,7 +823,8 @@ Retries are triggered by failures classified as **provider-side or gateway-side 
 - **Timeouts** (upstream provider took too long to respond)
 - **Connection failures** (network errors, DNS failures, etc.)
 - **Upstream rate limits** (a `429` from the provider)
-- **Provider account and mapping problems** — an upstream `401`/`403` (bad provider credentials), `402` (provider account out of funds), `404`/`405` (model or endpoint mapping gap), and a few specific `400` bodies that indicate the same kinds of gateway-side problems
+- **Upstream failures reported as a 4xx** — a `408` (the provider timed out reading the request) or a `424` (something the provider depends on failed)
+- **Provider account and mapping problems** — an upstream `401`/`403` (bad provider credentials), `402` (provider account out of funds or quota), `404`/`405` (model or endpoint mapping gap), and a few specific `400` bodies that indicate the same kinds of gateway-side problems
 
 Retries are **not** triggered by:
 
@@ -791,7 +837,7 @@ Retries are **not** triggered by:
 Automatic retry to a different provider is disabled when:
 
 - The `X-No-Fallback: true` header is set
-- A specific provider is requested (e.g., `openai/gpt-4o`)
+- A specific provider is requested (e.g., `openai/gpt-4o`), unless the gateway [already moved the request](#low-uptime-protection) to another one
 - The request replays signed Gemini thought parts on a model that returns them — another provider would reject them. Image models and other models without reasoning keep fallback. OpenAI encrypted reasoning does not block fallback: the retry is sent without it (see below).
 - No alternative providers are available for the requested model
 - The maximum retry count (default 2) has been exhausted

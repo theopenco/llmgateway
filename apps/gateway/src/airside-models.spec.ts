@@ -10,7 +10,10 @@ import {
 	onTestFinished,
 } from "vitest";
 
-import { encryptProviderKeyForStorage } from "@llmgateway/actions";
+import {
+	encryptProviderKeyForStorage,
+	syncAirsideModelMetadata,
+} from "@llmgateway/actions";
 import {
 	and,
 	cdb,
@@ -330,6 +333,7 @@ describe("airside-listed models", () => {
 			vision: options.vision ?? false,
 			requiresBase64Images: options.requiresBase64Images ?? false,
 			status: "active" as const,
+			deprecatedAt: null,
 			deactivatedAt: null,
 		};
 		const existing = await db.query.modelProviderMapping.findFirst({
@@ -404,6 +408,40 @@ describe("airside-listed models", () => {
 		const listed = await findAirsideModel("meta", "muse-wonder-1.0");
 		const { mapping } = airsideListingToModelDefinition(listed!);
 		expect(mapping.requiresBase64Images).toBe(true);
+	});
+
+	test("does not inherit the retirement dates of a static catalogue entry", async () => {
+		const retired = models
+			.find((model) => model.id === "deepseek-v4.1-flash")!
+			.providers.find((mapping) => mapping.providerId === "novita");
+		expect(retired).toHaveProperty("deprecatedAt");
+		// The catalogue tables outlive the harness reset, so put back what was there.
+		const pair = and(
+			eq(tables.modelProviderMapping.modelId, "deepseek-v4.1-flash"),
+			eq(tables.modelProviderMapping.providerId, "novita"),
+		);
+		const before = await db
+			.select()
+			.from(tables.modelProviderMapping)
+			.where(pair);
+		try {
+			await materializeTestMapping({
+				providerId: "novita",
+				modelId: "deepseek-v4.1-flash",
+				inputPrice: "1e-6",
+				outputPrice: "2e-6",
+			});
+			const listed = await findAirsideModel("novita", "deepseek-v4.1-flash");
+			const { mapping } = airsideListingToModelDefinition(listed!);
+			expect(mapping.deprecatedAt).toBeUndefined();
+			expect(mapping.deactivatedAt).toBeUndefined();
+		} finally {
+			await db.delete(tables.modelProviderMapping).where(pair);
+			if (before.length > 0) {
+				await db.insert(tables.modelProviderMapping).values(before);
+			}
+			await clearCache();
+		}
 	});
 
 	test("resolves an Airside listing registered under a static alias", async () => {
@@ -652,6 +690,48 @@ describe("airside-listed models", () => {
 		const messages = captured[0].body.messages as { role: string }[];
 		expect(messages.map((message) => message.role)).toEqual(["system", "user"]);
 		expect(captured[0].body.temperature).toBe(0.7);
+	});
+
+	test("holds a listing to the carrier's own image limit", async () => {
+		await setup("airside-image-limit-token", { modelName: "carrier-images" });
+		const [listing] = await db
+			.update(tables.providerDraftModel)
+			.set({ carrierMaxChatInputImages: 8 })
+			.where(eq(tables.providerDraftModel.modelName, "carrier-images"))
+			.returning();
+		await syncAirsideModelMetadata(listing);
+		await clearCache();
+
+		const send = async (count: number) =>
+			await app.request("/v1/chat/completions", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Authorization: "Bearer airside-image-limit-token",
+					"x-no-fallback": "true",
+				},
+				body: JSON.stringify({
+					model: "mistral/carrier-images",
+					messages: [
+						{
+							role: "user",
+							content: Array.from({ length: count }, () => ({
+								type: "image_url",
+								image_url: { url: "data:image/png;base64,iVBORw0KGgo=" },
+							})),
+						},
+					],
+				}),
+			});
+
+		const over = await send(9);
+		expect(over.status).toBe(400);
+		expect(await over.text()).toContain("at most 8 images per request");
+		expect(captured).toHaveLength(0);
+
+		const atLimit = await send(8);
+		expect(atLimit.status).toBe(200);
+		expect(captured).toHaveLength(1);
 	});
 
 	test("routes a region-pinned listing and bills its regional fare", async () => {
@@ -2802,8 +2882,13 @@ describe("airside-listed models", () => {
 							messages: [{ role: "user", content: "Say hi" }],
 						}),
 					});
-					expect(response.status).toBe(429);
-					expect(await response.text()).toContain("maximum 0 requests per day");
+					const pinned = model !== "sky-large";
+					expect(response.status).toBe(pinned ? 503 : 429);
+					expect(await response.text()).toContain(
+						pinned
+							? "Provider acme-sky is currently unavailable"
+							: "maximum 0 requests per day",
+					);
 				}
 			}
 			expect(captured).toHaveLength(0);

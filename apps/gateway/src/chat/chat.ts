@@ -59,14 +59,18 @@ import {
 } from "@/lib/coding-models.js";
 import {
 	complianceBlockMessage,
+	blocksApiTraining,
 	getActiveCompliancePolicy,
 	getComplianceFailureReasons,
 	getEffectiveRetentionLevel,
+	getOwnKeyProviders,
 	isModelIdCompliant,
 	isProviderIdCompliant,
 	isWebSearchEngineCompliant,
 	isZeroDataRetentionEnabled,
 	logComplianceBlock,
+	ownKeyBlockReason,
+	ownKeyMayTrain,
 	type ComplianceCheckContext,
 } from "@/lib/compliance.js";
 import { customModelToProviderMapping } from "@/lib/custom-model.js";
@@ -220,6 +224,7 @@ import {
 	assumeServedServiceTier,
 	calculateCosts as _calculateCosts,
 	computeRoutingBaseline,
+	getAppliedReasoningEffort,
 	getDynamicRouteBaselineCandidates,
 	isRoutedRequestedModel,
 	prefetchRoutingBaselineDiscounts,
@@ -492,6 +497,10 @@ import {
 	pickFallbackReasoningEffort,
 } from "./tools/pick-auto-reasoning-effort.js";
 import {
+	PINNED_PROVIDER_UNAVAILABLE,
+	pinnedProviderUnavailableMessage,
+} from "./tools/pinned-provider-error.js";
+import {
 	exclusionReason,
 	getProviderFilterReasons,
 	mergeFilteredProvider,
@@ -530,7 +539,10 @@ import {
 	resolveAirsideProviderBaseUrl,
 } from "./tools/resolve-airside-model.js";
 import { resolveDynamicRouteClassification } from "./tools/resolve-dynamic-route-classification.js";
-import { resolveModelInfo } from "./tools/resolve-model-info.js";
+import {
+	deactivatedModelError,
+	resolveModelInfo,
+} from "./tools/resolve-model-info.js";
 import {
 	hasServiceTierEligiblePlatformCredential,
 	resolvePlatformCredential,
@@ -586,6 +598,7 @@ import {
 } from "./tools/tokenizer.js";
 import {
 	applyExtendedUsageFields,
+	type ResponseMetadataExtras,
 	stripRequestScopedMetadataFromOpenAiResponse,
 	toResponseMetadataExtras,
 	transformResponseToOpenai,
@@ -599,6 +612,7 @@ import {
 } from "./tools/transform-streaming-to-openai.js";
 import { validateFreeModelUsage } from "./tools/validate-free-model-usage.js";
 import { validateModelCapabilities } from "./tools/validate-model-capabilities.js";
+import { recordVideoHashes } from "./tools/video-hash-store.js";
 import {
 	listRequestVideos,
 	startVideoSafetyScan,
@@ -1028,6 +1042,7 @@ function filterEligibleModelProviders(
 		webSearchTool?: WebSearchTool;
 		responseFormatType?: string;
 		hasImages: boolean;
+		inputImageCount?: number;
 		hasAudio: boolean;
 		audioFormats?: string[];
 		hasDocuments: boolean;
@@ -2549,8 +2564,9 @@ chat.openapi(completions, async (c) => {
 	// "none" is preserved and forwarded to OpenAI (its newer reasoning models
 	// accept it); for other providers it is normalized to "off" downstream in
 	// prepareRequestBody.
-	let reasoning_effort =
+	const requestedReasoningEffort =
 		reasoning_object_effort ?? validationResult.data.reasoning_effort;
+	let reasoning_effort = requestedReasoningEffort;
 
 	// Reject n > 1 with streaming + function tools: the streaming tool-call
 	// aggregator keys deltas only by tc.index (the tool position within a
@@ -2580,6 +2596,7 @@ chat.openapi(completions, async (c) => {
 
 	// Check if messages contain images for vision capability filtering
 	const hasImages = messagesContainImages(messages as BaseMessage[]);
+	const inputImageCount = countInputImages(messages);
 	const hasAudio = messagesContainAudio(messages as BaseMessage[]);
 	const audioFormats = hasAudio
 		? getAudioFormatsFromMessages(messages as BaseMessage[])
@@ -3179,6 +3196,19 @@ chat.openapi(completions, async (c) => {
 		underlying_used_model: usedInternalModel,
 	});
 
+	// Set once a request body exists, and again when a retry builds a new one.
+	let reportedReasoningEffort: ResponseMetadataExtras["reasoningEffort"];
+	const recordAppliedReasoningEffort = (
+		body: ProviderRequestBody | FormData,
+	) => {
+		if (requestedReasoningEffort !== undefined) {
+			reportedReasoningEffort = {
+				requested: requestedReasoningEffort,
+				applied: getAppliedReasoningEffort(body, requestedReasoningEffort),
+			};
+		}
+	};
+
 	const buildFinalResponseMetadata = (discount?: number | null) =>
 		toResponseMetadataExtras({
 			logId: finalLogId,
@@ -3190,6 +3220,7 @@ chat.openapi(completions, async (c) => {
 			// resolved from the upstream response.
 			requestedServiceTier,
 			usedServiceTier: servedServiceTier,
+			reasoningEffort: reportedReasoningEffort,
 		});
 
 	let configIndex = 0; // Index for round-robin environment variables
@@ -3301,6 +3332,7 @@ chat.openapi(completions, async (c) => {
 		responseText?: string;
 		/** Drop the request's images from the log (unscreened images). */
 		redactImages?: boolean;
+		finishReason?: "client_error" | "gateway_error";
 	}) => {
 		try {
 			await _insertLog(
@@ -3343,7 +3375,7 @@ chat.openapi(completions, async (c) => {
 					sessionId: sessionId ?? null,
 					content: null,
 					responseSize: 0,
-					finishReason: "client_error",
+					finishReason: rejection.finishReason ?? "client_error",
 					promptTokens: null,
 					completionTokens: null,
 					totalTokens: null,
@@ -3775,6 +3807,9 @@ chat.openapi(completions, async (c) => {
 
 	// Snapshot the existing pin before any routing can create or replace it.
 	let initialProviderFallback = modelChain?.fallback ?? false;
+	// The gateway moved this request off its pinned provider (cap or low uptime),
+	// so a failure on the substitute may fall back like an unpinned request.
+	let pinRerouted = false;
 	const providerRateLimitExemption = (
 		providerId: string,
 		fallback = false,
@@ -3804,6 +3839,26 @@ chat.openapi(completions, async (c) => {
 	const rejectProviderRateLimit = async (
 		result: ProviderRateLimitResult,
 	): Promise<never> => {
+		// A cap of 0 is how we switch a provider off: our outage for whoever
+		// pinned it, not a rate limit the caller can wait out.
+		if (
+			requestedProvider &&
+			result.blockedBy.some((window) => result.limits[window].limit === 0)
+		) {
+			const message = pinnedProviderUnavailableMessage(
+				requestedProvider,
+				modelInfo.id,
+				noFallback,
+			);
+			await logGatewayRejection({
+				message,
+				statusCode: 503,
+				statusText: "Service Unavailable",
+				cause: PINNED_PROVIDER_UNAVAILABLE,
+				finishReason: "gateway_error",
+			});
+			throw new HTTPException(503, { message });
+		}
 		if (result.retryAfter) {
 			c.header("Retry-After", result.retryAfter.toString());
 			c.header("RateLimit-Reset", result.retryAfter.toString());
@@ -3846,6 +3901,32 @@ chat.openapi(completions, async (c) => {
 	const isProviderPinned = () =>
 		hasProviderBoundReasoning(stripAccountBoundReasoning(messages).messages) &&
 		usedProviderEncryptsReasoning();
+
+	// Spread last into the final error of a rerouted request: the caller asked
+	// for the pinned provider, so a substitute's fault text would only confuse.
+	const reroutedPinError = () =>
+		pinRerouted && requestedProvider
+			? {
+					message: pinnedProviderUnavailableMessage(
+						requestedProvider,
+						modelInfo.id,
+						noFallback,
+					),
+					type: "upstream_error",
+					code: PINNED_PROVIDER_UNAVAILABLE,
+					responseText: undefined,
+					details: undefined,
+				}
+			: undefined;
+
+	const retryRequestedProvider = () =>
+		pinRerouted ? undefined : requestedProvider;
+	// A low-uptime reroute keeps the pinned provider in the scores, ranked first;
+	// a retry must not go back to it.
+	const retryProviderScores = () =>
+		(routingMetadata?.providerScores ?? []).filter(
+			(score) => !pinRerouted || score.providerId !== requestedProvider,
+		);
 
 	const retryProjectContext = {
 		mode: project.mode,
@@ -4087,6 +4168,7 @@ chat.openapi(completions, async (c) => {
 			tool_choice,
 			webSearchTool,
 			hasImages,
+			inputImageCount,
 			hasDocuments,
 			hasAssistantPrefill,
 		});
@@ -4130,6 +4212,20 @@ chat.openapi(completions, async (c) => {
 				cause: "unsupported_reasoning_budget",
 			});
 			throw new HTTPException(400, { message });
+		}
+		// The provider used to answer this one, so the caller saw it in history.
+		if (
+			capabilityError instanceof HTTPException &&
+			capabilityError.message.includes("images per request")
+		) {
+			await logGatewayRejection({
+				message: capabilityError.message,
+				statusCode: 400,
+				statusText: "Bad Request",
+				cause: "too_many_images",
+				// Image screening has not run yet.
+				redactImages: true,
+			});
 		}
 		throw capabilityError;
 	}
@@ -4507,9 +4603,23 @@ chat.openapi(completions, async (c) => {
 			message: `Provider '${customProviderName}' not found.`,
 		});
 	}
-	const effectiveProviders = getActiveCompliancePolicy(organization, apiKey)
-		? await getEffectiveProviders()
-		: undefined;
+	const [effectiveProviders, ownProviderKeys] = getActiveCompliancePolicy(
+		organization,
+		apiKey,
+	)
+		? await Promise.all([
+				getEffectiveProviders(),
+				project.mode === "credits"
+					? []
+					: findActiveProviderKeys(project.organizationId),
+			])
+		: [undefined, []];
+	const ownKeyProvidersFor = (modelId: string) =>
+		getOwnKeyProviders(
+			project.mode,
+			withReasoningPinnedKey(ownProviderKeys, modelId),
+			modelId,
+		);
 	let complianceContext: ComplianceCheckContext = {
 		effectiveProviders,
 		customAttestation: customProviderKey?.complianceAttestation ?? null,
@@ -4520,9 +4630,11 @@ chat.openapi(completions, async (c) => {
 	// the org's required certifications/data policies, and block the request when
 	// none remain. Applied after every (re)computation of the IAM-filtered arrays.
 	const compliancePolicy = getActiveCompliancePolicy(organization, apiKey);
+	const blockApiTraining = blocksApiTraining(compliancePolicy);
 
 	const complianceContextFor = (
 		provider: ProviderModelMapping,
+		modelId = modelInfo.id,
 	): ComplianceCheckContext =>
 		isCustomAutoRoutingMapping(provider)
 			? {
@@ -4531,7 +4643,11 @@ chat.openapi(completions, async (c) => {
 							?.complianceAttestation ?? null,
 					customProviderName: provider.customProviderName,
 				}
-			: { ...complianceContext, mappingDataPolicy: provider.dataPolicy };
+			: {
+					...complianceContext,
+					mappingDataPolicy: provider.dataPolicy,
+					ownKeyProviders: ownKeyProvidersFor(modelId),
+				};
 
 	// Which policy rules a dropped mapping failed, recorded next to the coarse
 	// "compliance" code so the routing analytics can break the total down by rule
@@ -4550,10 +4666,11 @@ chat.openapi(completions, async (c) => {
 
 	const applyCompliancePolicy = <T extends ProviderModelMapping>(
 		list: T[],
+		servedModelId = modelInfo.id,
 	): T[] =>
 		compliancePolicy
 			? list.filter((provider) => {
-					const context = complianceContextFor(provider);
+					const context = complianceContextFor(provider, servedModelId);
 					return (
 						isProviderIdCompliant(
 							provider.providerId,
@@ -4568,7 +4685,8 @@ chat.openapi(completions, async (c) => {
 		if (!compliancePolicy) {
 			return;
 		}
-		const compliantProviders = applyCompliancePolicy(iamFilteredModelProviders);
+		const candidates = iamFilteredModelProviders;
+		const compliantProviders = applyCompliancePolicy(candidates);
 		recordPreRoutingDrops(
 			iamFilteredModelProviders,
 			compliantProviders,
@@ -4592,6 +4710,7 @@ chat.openapi(completions, async (c) => {
 				mappingDataPolicy: modelInfo.providers.find(
 					(provider) => provider.providerId === usedProvider,
 				)?.dataPolicy,
+				ownKeyProviders: ownKeyProvidersFor(modelInfo.id),
 			});
 		if (iamFilteredModelProviders.length === 0 || pinnedBlocked) {
 			await logComplianceBlock(project.organizationId, {
@@ -4599,7 +4718,21 @@ chat.openapi(completions, async (c) => {
 				model: requestedModel,
 			});
 			throw new HTTPException(403, {
-				message: complianceBlockMessage(modelInfo.id),
+				message: complianceBlockMessage(
+					modelInfo.id,
+					ownKeyBlockReason(
+						pinnedBlocked
+							? candidates.filter(
+									(provider) => provider.providerId === usedProvider,
+								)
+							: candidates,
+						compliancePolicy,
+						{
+							...complianceContext,
+							ownKeyProviders: ownKeyProvidersFor(modelInfo.id),
+						},
+					),
+				),
 			});
 		}
 	};
@@ -5086,6 +5219,7 @@ chat.openapi(completions, async (c) => {
 			webSearchForced: !!webSearchTool?.forced,
 			responseFormatType: response_format?.type,
 			hasImages,
+			inputImageCount,
 			hasAudio,
 			audioFormats,
 			hasDocuments,
@@ -5114,22 +5248,51 @@ chat.openapi(completions, async (c) => {
 		// instead of the generic errors / hardcoded fallback below.
 		let anyPreComplianceCandidate = false;
 		let anyPostComplianceCandidate = false;
+		let autoOwnKeyBlockReason: string | undefined;
 		let blockedAutoRateLimit: ProviderRateLimitResult | undefined;
 		let excludedByPrice = false;
+		// Route or list models whose every mapping is past its deactivation date.
+		const retiredModelIds = new Set<string>();
 
 		for (const staticModelDef of models) {
-			const modelDef = airsideOwnedModelIds.has(staticModelDef.id)
+			const mergedModel = airsideOwnedModelIds.has(staticModelDef.id)
 				? mergeAirsideListingsIntoModel(
 						staticModelDef,
 						airsideListingsByModel.get(staticModelDef.id) ?? [],
 						airsidePairs.unlisted,
-					).modelInfo
-				: staticModelDef;
+					)
+				: undefined;
+			const modelDef = mergedModel?.modelInfo ?? staticModelDef;
 			if (
 				modelDef.id === "auto" ||
 				modelDef.id === "smart" ||
 				modelDef.id === "custom"
 			) {
+				continue;
+			}
+
+			// Checked before every filter below, so none of them hides the reason.
+			// Reads the catalogue's own mappings: a live model without an EU
+			// deployment is not retired.
+			const isConfiguredTarget = dynamicRouteSelection
+				? modelDef.id === dynamicRouteSelection.model
+				: configuredSmartModels?.includes(modelDef.id);
+			const targetMappings = isConfiguredTarget
+				? expandAllCatalogueProviderRegions(
+						(mergedModel?.allModelProviders ??
+							modelDef.providers) as ProviderModelMapping[],
+					)
+				: [];
+			if (
+				targetMappings.length > 0 &&
+				targetMappings.every(
+					(mapping) => mapping.deactivatedAt && now > mapping.deactivatedAt,
+				) &&
+				!activeCustomModelsByName
+					.get(modelDef.id)
+					?.some(customModelHasRoutingPrice)
+			) {
+				retiredModelIds.add(modelDef.id);
 				continue;
 			}
 
@@ -5356,7 +5519,7 @@ chat.openapi(completions, async (c) => {
 			const catalogueComplianceFilteredProviders =
 				compliancePolicy && !isModelIdCompliant(modelDef.id, compliancePolicy)
 					? []
-					: applyCompliancePolicy(cachedFilteredProviders);
+					: applyCompliancePolicy(cachedFilteredProviders, modelDef.id);
 			const customComplianceFilteredProviders = compliancePolicy
 				? customAvailableProviders.filter((provider) => {
 						const providerKey = customProviderKeysById.get(
@@ -5384,6 +5547,18 @@ chat.openapi(completions, async (c) => {
 				anyPreComplianceCandidate = true;
 				if (complianceFilteredProviders.length > 0) {
 					anyPostComplianceCandidate = true;
+				} else if (
+					compliancePolicy &&
+					isModelIdCompliant(modelDef.id, compliancePolicy)
+				) {
+					autoOwnKeyBlockReason ??= ownKeyBlockReason(
+						cachedFilteredProviders,
+						compliancePolicy,
+						{
+							...complianceContext,
+							ownKeyProviders: ownKeyProvidersFor(modelDef.id),
+						},
+					);
 				}
 			}
 			// Filter by context size requirement, reasoning capability, and deprecation status
@@ -5413,10 +5588,7 @@ chat.openapi(completions, async (c) => {
 													)?.complianceAttestation ?? null,
 												customProviderName: provider.customProviderName,
 											}
-										: {
-												...complianceContext,
-												mappingDataPolicy: provider.dataPolicy,
-											},
+										: complianceContextFor(provider, modelDef.id),
 								).map((failure) =>
 									exclusionReason(complianceExclusionReason(failure)),
 								)
@@ -5766,6 +5938,24 @@ chat.openapi(completions, async (c) => {
 					);
 			}
 		} else {
+			// Before the rejections below: a retired model stays unavailable
+			// whatever the caller changes in the request.
+			const configuredTargets = dynamicRouteSelection
+				? [dynamicRouteSelection.model]
+				: configuredSmartModels;
+			if (configuredTargets?.every((id) => retiredModelIds.has(id))) {
+				const retired = deactivatedModelError(
+					configuredTargets[0],
+					configuredTargets[0],
+				);
+				await logGatewayRejection({
+					message: retired.message,
+					statusCode: 410,
+					statusText: "Gone",
+					cause: "model_deactivated",
+				});
+				throw retired;
+			}
 			// Compliance removed every otherwise-available candidate: fail closed
 			// with the policy 403 + security event rather than the generic errors or
 			// the hardcoded fallback below.
@@ -5779,7 +5969,7 @@ chat.openapi(completions, async (c) => {
 					model: requestedModel,
 				});
 				throw new HTTPException(403, {
-					message: complianceBlockMessage(modelInfo.id),
+					message: complianceBlockMessage(modelInfo.id, autoOwnKeyBlockReason),
 				});
 			}
 			if (anthropicSafeguards) {
@@ -6095,6 +6285,7 @@ chat.openapi(completions, async (c) => {
 					webSearchTool,
 					responseFormatType: response_format?.type,
 					hasImages,
+					inputImageCount,
 					hasAudio,
 					audioFormats,
 					hasDocuments,
@@ -6262,18 +6453,29 @@ chat.openapi(completions, async (c) => {
 			zeroDataRetention: zeroDataRetentionEnabled,
 		});
 	}
-	// Videos (base64 `file` parts) are screened only with `sendVideos` on,
-	// alongside the images.
+	// Videos (base64 `file` parts) have their own switches.
 	const requestVideos = listRequestVideos(messages as BaseMessage[]);
 	const videoSafetySettings =
 		requestVideos.length > 0
 			? (imageSafetySettings ?? (await getContentFilterSettings()))
 			: null;
+	if (!webSearchLoopRound?.followUp) {
+		recordVideoHashes({
+			videos: requestVideos,
+			direction: "input",
+			endpoint: "chat",
+			settings: videoSafetySettings,
+			organization,
+			context: contentFilterContext,
+			zeroDataRetention: zeroDataRetentionEnabled,
+		});
+	}
 	const videoSafetyScan =
 		webSearchLoopRound?.followUp || !videoSafetySettings
 			? null
 			: startVideoSafetyScan({
 					videos: requestVideos,
+					preserveMessages: messages as BaseMessage[],
 					settings: videoSafetySettings,
 					organization,
 					context: contentFilterContext,
@@ -6463,6 +6665,14 @@ chat.openapi(completions, async (c) => {
 					if (hasImages && provider.vision !== true) {
 						return false;
 					}
+					const maxChatInputImages = (provider as ProviderModelMapping)
+						.maxChatInputImages;
+					if (
+						maxChatInputImages !== undefined &&
+						inputImageCount > maxChatInputImages
+					) {
+						return false;
+					}
 					if (hasAudio && provider.audio !== true) {
 						return false;
 					}
@@ -6544,8 +6754,8 @@ chat.openapi(completions, async (c) => {
 								requestedProvider,
 								[exclusionReason("rate_limited")],
 							);
-							initialProviderFallback ||=
-								cheapestResult.provider.providerId !== usedProvider;
+							pinRerouted = cheapestResult.provider.providerId !== usedProvider;
+							initialProviderFallback ||= pinRerouted;
 							usedProvider = cheapestResult.provider.providerId;
 							usedInternalModel = modelInfo.id;
 							usedExternalId = cheapestResult.provider.externalId;
@@ -6674,6 +6884,7 @@ chat.openapi(completions, async (c) => {
 						webSearchTool,
 						responseFormatType: response_format?.type,
 						hasImages,
+						inputImageCount,
 						hasAudio,
 						audioFormats,
 						hasDocuments,
@@ -6819,8 +7030,9 @@ chat.openapi(completions, async (c) => {
 							};
 
 							if (cheapestResult) {
-								initialProviderFallback ||=
+								pinRerouted ||=
 									cheapestResult.provider.providerId !== usedProvider;
+								initialProviderFallback ||= pinRerouted;
 								usedProvider = cheapestResult.provider.providerId;
 								usedInternalModel = modelInfo.id;
 								usedExternalId = cheapestResult.provider.externalId;
@@ -6880,9 +7092,15 @@ chat.openapi(completions, async (c) => {
 		// region (AWS Bedrock) are collapsed straight back to it there by
 		// `applyPinnedDefaultRegions`, so their routing is unchanged.
 		// Under max_price the routing branch below applies key region locks and
-		// the context-tier filter to the affordable regions.
+		// the context-tier filter to the affordable regions. It also answers a
+		// request whose only candidate takes fewer images than it carries.
 		if (
 			!max_price &&
+			!iamFilteredModelProviders.some(
+				(provider) =>
+					provider.maxChatInputImages !== undefined &&
+					inputImageCount > provider.maxChatInputImages,
+			) &&
 			iamFilteredModelProviders.length === 1 &&
 			expandedIamFilteredModelProviders.length === 1
 		) {
@@ -6955,6 +7173,7 @@ chat.openapi(completions, async (c) => {
 				webSearchTool,
 				responseFormatType: response_format?.type,
 				hasImages,
+				inputImageCount,
 				hasAudio,
 				audioFormats,
 				hasDocuments,
@@ -7056,6 +7275,15 @@ chat.openapi(completions, async (c) => {
 						stream,
 						hasAssistantPrefill: false,
 					}).length > 0;
+				const excludedOnlyByImageCount =
+					inputImageCount > 0
+						? filterEligibleModelProviders(preparedModelProviders, {
+								...eligibilityOptions,
+								n,
+								stream,
+								inputImageCount: undefined,
+							})
+						: [];
 				const smallerWindowMappings =
 					eligibilityOptions.contextTierMinSize === undefined
 						? []
@@ -7074,6 +7302,19 @@ chat.openapi(completions, async (c) => {
 					throw new HTTPException(400, {
 						message: `No provider serving the full context window of model ${usedInternalModel} is available. Deployments with a smaller window only serve requests that name them: ${pinnable}.`,
 					});
+				}
+				if (excludedOnlyByImageCount.length > 0 && !hasAudio) {
+					const limit = Math.max(
+						...excludedOnlyByImageCount.map((p) => p.maxChatInputImages ?? 0),
+					);
+					const message = `The ${audience} providers for model ${usedInternalModel} accept at most ${limit} images per request, counted across every message; this request carries ${inputImageCount}. Send fewer images, or use another model.`;
+					await logGatewayRejection({
+						message,
+						statusCode: 400,
+						statusText: "Bad Request",
+						cause: "too_many_images",
+					});
+					throw new HTTPException(400, { message });
 				}
 				throw new HTTPException(400, {
 					message: hasAudio
@@ -7490,6 +7731,7 @@ chat.openapi(completions, async (c) => {
 					webSearchTool,
 					responseFormatType: response_format?.type,
 					hasImages,
+					inputImageCount,
 					hasAudio,
 					audioFormats,
 					hasDocuments,
@@ -7966,6 +8208,7 @@ chat.openapi(completions, async (c) => {
 	const byokKeyFilter = buildByokKeyFilter(
 		usedInternalModel,
 		serviceTierKeyFilter,
+		blockApiTraining,
 	);
 	if (
 		project.mode === "credits" &&
@@ -8018,6 +8261,34 @@ chat.openapi(completions, async (c) => {
 		}
 
 		if (!providerKey) {
+			// An own key added after admission: refuse it like admission would.
+			if (
+				compliancePolicy &&
+				blockApiTraining &&
+				ownKeyMayTrain(usedProvider) &&
+				(await resolveEligibleProviderKeys({
+					projectMode: project.mode,
+					organizationId: project.organizationId,
+					provider: usedProvider,
+					usedInternalModel,
+					serviceTierKeyFilter,
+				}))
+			) {
+				await logComplianceBlock(project.organizationId, {
+					apiKeyId: apiKey.id,
+					model: requestedModel,
+				});
+				throw new HTTPException(403, {
+					message: complianceBlockMessage(
+						usedInternalModel,
+						ownKeyBlockReason(
+							[{ providerId: usedProvider }],
+							compliancePolicy,
+							complianceContext,
+						),
+					),
+				});
+			}
 			await assertProviderKeysNotRateLimited(
 				project.organizationId,
 				usedProvider,
@@ -8498,6 +8769,7 @@ chat.openapi(completions, async (c) => {
 					provider: usedProvider,
 					usedInternalModel,
 					serviceTierKeyFilter,
+					blockApiTraining,
 				})
 			: undefined,
 	]);
@@ -10299,6 +10571,8 @@ chat.openapi(completions, async (c) => {
 		throw e;
 	}
 
+	recordAppliedReasoningEffort(requestBody);
+
 	if (forceImageStreamUpstream) {
 		requestBody = injectImageStreamParams(requestBody);
 	}
@@ -10433,6 +10707,7 @@ chat.openapi(completions, async (c) => {
 				// credential, so the waiver has to travel with the retry or the
 				// sponsored call 402s the moment the first provider misbehaves.
 				sponsoredOnboarding,
+				blockApiTraining,
 				stream: streamValue,
 				effectiveStream,
 				messages: replay.messages as BaseMessage[],
@@ -10560,6 +10835,7 @@ chat.openapi(completions, async (c) => {
 		envVarName = ctx.envVarName;
 		url = ctx.url;
 		requestBody = ctx.requestBody;
+		recordAppliedReasoningEffort(requestBody);
 		useResponsesApi = ctx.useResponsesApi;
 		requestCanBeCanceled = ctx.requestCanBeCanceled;
 		isImageGeneration = ctx.isImageGeneration;
@@ -11316,7 +11592,7 @@ chat.openapi(completions, async (c) => {
 
 					if (retryAttempt > 0) {
 						const nextProvider = selectNextProvider(
-							routingMetadata?.providerScores ?? [],
+							retryProviderScores(),
 							failedProviderIds,
 							iamFilteredModelProviders,
 							dynamicRouteSelection?.providers,
@@ -11565,15 +11841,13 @@ chat.openapi(completions, async (c) => {
 
 							// Check if we should retry before logging so we can mark the log as retried
 							const willRetryTimeout = shouldRetryRequest({
-								requestedProvider,
+								requestedProvider: retryRequestedProvider(),
 								noFallback,
 								providerPinned: isProviderPinned(),
 								errorType: "upstream_timeout",
 								retryCount: retryAttempt,
 								remainingProviders:
-									(routingMetadata?.providerScores.length ?? 0) -
-									failedProviderIds.size -
-									1,
+									retryProviderScores().length - failedProviderIds.size - 1,
 								usedProvider,
 								maxRetries: providerRetryLimit(),
 							});
@@ -11730,6 +12004,7 @@ chat.openapi(completions, async (c) => {
 										),
 										type: "upstream_timeout",
 										code: "timeout",
+										...reroutedPinError(),
 									},
 								}),
 								id: String(eventId++),
@@ -11777,15 +12052,13 @@ chat.openapi(completions, async (c) => {
 
 							// Check if we should retry before logging so we can mark the log as retried
 							const willRetryFetch = shouldRetryRequest({
-								requestedProvider,
+								requestedProvider: retryRequestedProvider(),
 								noFallback,
 								providerPinned: isProviderPinned(),
 								errorType: "network_error",
 								retryCount: retryAttempt,
 								remainingProviders:
-									(routingMetadata?.providerScores.length ?? 0) -
-									failedProviderIds.size -
-									1,
+									retryProviderScores().length - failedProviderIds.size - 1,
 								usedProvider,
 								maxRetries: providerRetryLimit(),
 							});
@@ -11962,6 +12235,7 @@ chat.openapi(completions, async (c) => {
 										),
 										type: "upstream_error",
 										code: "fetch_failed",
+										...reroutedPinError(),
 									},
 								}),
 								id: String(eventId++),
@@ -12082,15 +12356,13 @@ chat.openapi(completions, async (c) => {
 
 						// Check if we should retry before logging so we can mark the log as retried
 						const willRetryHttpError = shouldRetryRequest({
-							requestedProvider,
+							requestedProvider: retryRequestedProvider(),
 							noFallback,
 							providerPinned: isProviderPinned(),
 							errorType: finishReason,
 							retryCount: retryAttempt,
 							remainingProviders:
-								(routingMetadata?.providerScores.length ?? 0) -
-								failedProviderIds.size -
-								1,
+								retryProviderScores().length - failedProviderIds.size - 1,
 							usedProvider,
 							maxRetries: providerRetryLimit(),
 						});
@@ -12363,6 +12635,7 @@ chat.openapi(completions, async (c) => {
 										param: null,
 										code: finishReason,
 										responseText: clientPayload.responseText,
+										...reroutedPinError(),
 									},
 								};
 							}
@@ -12476,15 +12749,13 @@ chat.openapi(completions, async (c) => {
 							);
 
 						const willRetryStreamingError = shouldRetryRequest({
-							requestedProvider,
+							requestedProvider: retryRequestedProvider(),
 							noFallback,
 							providerPinned: isProviderPinned(),
 							errorType,
 							retryCount: retryAttempt,
 							remainingProviders:
-								(routingMetadata?.providerScores.length ?? 0) -
-								failedProviderIds.size -
-								1,
+								retryProviderScores().length - failedProviderIds.size - 1,
 							usedProvider,
 							maxRetries: providerRetryLimit(),
 						});
@@ -12684,6 +12955,9 @@ chat.openapi(completions, async (c) => {
 																errorResponseText,
 															),
 													}),
+													...(errorType !== "client_error" &&
+														errorType !== "content_filter" &&
+														reroutedPinError()),
 												},
 									...(apiOrigin === "messages" &&
 										errorType === "client_error" &&
@@ -12748,6 +13022,7 @@ chat.openapi(completions, async (c) => {
 								message: "All provider attempts failed",
 								type: "upstream_error",
 								code: "all_providers_failed",
+								...reroutedPinError(),
 							},
 						}),
 						id: String(eventId++),
@@ -15869,7 +16144,7 @@ chat.openapi(completions, async (c) => {
 
 		if (retryAttempt > 0) {
 			const nextProvider = selectNextProvider(
-				routingMetadata?.providerScores ?? [],
+				retryProviderScores(),
 				failedProviderIds,
 				iamFilteredModelProviders,
 				dynamicRouteSelection?.providers,
@@ -16135,15 +16410,13 @@ chat.openapi(completions, async (c) => {
 			}
 
 			const willRetryFetchNonStreaming = shouldRetryRequest({
-				requestedProvider,
+				requestedProvider: retryRequestedProvider(),
 				noFallback,
 				providerPinned: isProviderPinned(),
 				errorType: "network_error",
 				retryCount: retryAttempt,
 				remainingProviders:
-					(routingMetadata?.providerScores.length ?? 0) -
-					failedProviderIds.size -
-					1,
+					retryProviderScores().length - failedProviderIds.size - 1,
 				usedProvider,
 				maxRetries: providerRetryLimit(),
 			});
@@ -16324,6 +16597,7 @@ chat.openapi(completions, async (c) => {
 						usedProvider,
 						requestedModel: initialRequestedModel,
 						usedInternalModel,
+						...reroutedPinError(),
 					},
 				},
 				isTimeoutFetchError ? 504 : 502,
@@ -16438,15 +16712,13 @@ chat.openapi(completions, async (c) => {
 
 			// Check if we should retry before logging so we can mark the log as retried
 			const willRetryHttpNonStreaming = shouldRetryRequest({
-				requestedProvider,
+				requestedProvider: retryRequestedProvider(),
 				noFallback,
 				providerPinned: isProviderPinned(),
 				errorType: finishReason,
 				retryCount: retryAttempt,
 				remainingProviders:
-					(routingMetadata?.providerScores.length ?? 0) -
-					failedProviderIds.size -
-					1,
+					retryProviderScores().length - failedProviderIds.size - 1,
 				usedProvider,
 				maxRetries: providerRetryLimit(),
 			});
@@ -16777,6 +17049,7 @@ chat.openapi(completions, async (c) => {
 							requestedModel: initialRequestedModel,
 							usedInternalModel,
 							responseText: clientPayload.responseText,
+							...reroutedPinError(),
 						},
 					},
 					500,
@@ -16824,6 +17097,7 @@ chat.openapi(completions, async (c) => {
 					type: "upstream_error",
 					param: null,
 					code: "all_providers_failed",
+					...reroutedPinError(),
 				},
 			},
 			502,
@@ -17220,6 +17494,7 @@ chat.openapi(completions, async (c) => {
 						usedProvider,
 						requestedModel: initialRequestedModel,
 						usedInternalModel,
+						...(failureReason !== "client_error" && reroutedPinError()),
 					},
 				},
 				isTimeoutBody ? 504 : failureReason === "client_error" ? 400 : 502,
