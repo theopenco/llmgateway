@@ -11,7 +11,12 @@ appId: io.llmgateway.lounge
     id: "browser-sign-in-code"
 - evalScript: ${output.userCode = maestro.copiedText.replace(/^Sign-in code\x3A /, "").replace(/[^A-Z0-9]/g, "")}
 - assertTrue: ${output.userCode.length === 8}
-- tapOn: "Continue in browser"
+# Looking at the screen while iOS opens the browser hangs the test driver.
+# One tap with a delay waits without looking.
+- tapOn:
+    text: "Continue in browser"
+    repeat: 1
+    delay: 10000
 - extendedWaitUntil:
     visible: "Continue|Authorize your device"
     timeout: 30000
@@ -19,7 +24,10 @@ appId: io.llmgateway.lounge
     when:
       visible: "Continue"
     commands:
-      - tapOn: "Continue"
+      - tapOn:
+          text: "Continue"
+          repeat: 1
+          delay: 15000
 # A browser without a session asks for one first.
 - extendedWaitUntil:
     visible: "Authorize your device|Don't have an account.*"
