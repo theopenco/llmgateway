@@ -15057,7 +15057,8 @@ chat.openapi(completions, async (c) => {
 							toolCalls: streamingToolCalls,
 							imageTokens:
 								imageByteSize > 0 ? 258 + Math.ceil(imageByteSize / 750) : 0,
-							maxOutput: getUsedProviderMapping()?.maxOutput,
+							maxOutput:
+								(getUsedProviderMapping()?.maxOutput ?? Infinity) * (n ?? 1),
 						});
 						if (outputTokens !== completionTokens) {
 							calculatedCompletionTokens = outputTokens;

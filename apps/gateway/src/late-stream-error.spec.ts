@@ -1002,6 +1002,26 @@ describe("provider errors late in the stream but before any output", () => {
 		expect(canceled.cost).toBeCloseTo(promptCost + 0.045, 10);
 	});
 
+	test("applies the model's output limit to each choice", async () => {
+		await db
+			.update(tables.providerKey)
+			.set({ baseUrl: upstreamUrl })
+			.where(eq(tables.providerKey.provider, "openai"));
+		const choice = (index: number) => ({
+			id: "chatcmpl-1",
+			object: "chat.completion.chunk",
+			created: 1,
+			model: "gpt-4o",
+			choices: [
+				{ index, delta: { content: "x".repeat(60_000) }, finish_reason: null },
+			],
+		});
+		const { canceled } = await cancelHeld([choice(0), choice(1)], {
+			body: { model: "openai/gpt-4o", n: 2 },
+		});
+		expect(canceled.completionTokens).toBe("30000");
+	});
+
 	test("a model chain answers while reasoning and still tries the next provider", async () => {
 		let fail = () => {};
 		const answered = new Promise<void>((resolve) => {
