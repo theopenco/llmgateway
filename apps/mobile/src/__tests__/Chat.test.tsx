@@ -17,6 +17,7 @@ import * as loungeCompletion from "@/api/lounge-completion";
 import { rememberProjectExchange } from "@/api/project-memory";
 import { uncertainToolOutcome } from "@/api/tool-parts";
 import { DictationSheet } from "@/components/DictationSheet";
+import { pickAttachments } from "@/lib/chat-files";
 import { Chat } from "@/screens/Chat";
 
 import type { ToolPart } from "@/api/tool-parts";
@@ -37,6 +38,10 @@ jest.mock("@/api/project-memory", () => ({
 }));
 jest.mock("@/api/completion", () => ({ streamCompletion: jest.fn() }));
 jest.mock("@/api/chat-context", () => ({ chatContext: async () => "" }));
+jest.mock("@/lib/chat-files", () => ({
+	...jest.requireActual("@/lib/chat-files"),
+	pickAttachments: jest.fn(),
+}));
 jest.mock("@/lib/preferences", () => ({
 	...jest.requireActual("@/lib/preferences"),
 	usePreferences: () => ({
@@ -541,6 +546,39 @@ test("preserves attachments when editing and excludes later replies from regener
 				},
 			],
 		}),
+	);
+});
+
+test("an edit that could not be saved leaves its words in the message box", async () => {
+	jest.mocked(client.PATCH).mockImplementation(async (path) => {
+		if (path === "/chats/{id}/messages/{messageId}") {
+			throw new Error("Offline");
+		}
+		return { data: undefined, response: new Response() };
+	});
+	await showChat("chat");
+	const user = userEvent.setup();
+	await user.press(screen.getByRole("button", { name: "Edit message" }));
+	await user.clear(screen.getByLabelText("Edited message"));
+	await user.type(screen.getByLabelText("Edited message"), "Revised question");
+	await user.press(screen.getByRole("button", { name: "Save and regenerate" }));
+	expect(await screen.findByRole("alert")).toHaveTextContent("Offline");
+	expect(screen.getByLabelText("Message")).toHaveDisplayValue(
+		"Revised question",
+	);
+	expect(streamCompletion).not.toHaveBeenCalled();
+});
+
+test("says why a photo could not be added", async () => {
+	jest
+		.mocked(pickAttachments)
+		.mockRejectedValueOnce(new Error("Allow camera access"));
+	await showChat("chat");
+	const user = userEvent.setup();
+	await user.press(screen.getByRole("button", { name: "Add to message" }));
+	await user.press(screen.getByRole("menuitem", { name: "Take photo" }));
+	expect(await screen.findByRole("alert")).toHaveTextContent(
+		"Allow camera access",
 	);
 });
 
