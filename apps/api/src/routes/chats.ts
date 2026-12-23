@@ -1592,7 +1592,7 @@ chats.openapi(forkSharedChat, async (c) => {
 					audios: message.audios ?? null,
 					documents: message.documents ?? null,
 					reasoning: message.reasoning,
-					tools: message.tools,
+					tools: copyToolHistory(message.tools),
 					sources: message.sources ?? null,
 					metadata: message.metadata ?? null,
 					sequence: message.sequence,
