@@ -34,10 +34,10 @@ appId: io.llmgateway.lounge
 - extendedWaitUntil:
     visible: "Close sidebar"
     timeout: 10000
-# Pushing it back closes it.
+# Pushing it back closes it. Over a conversation, a swipe shows its actions instead.
 - swipe:
-    start: "80%,55%"
-    end: "5%,55%"
+    start: "95%,55%"
+    end: "15%,55%"
     duration: 300
 - extendedWaitUntil:
     notVisible: "Close sidebar"
