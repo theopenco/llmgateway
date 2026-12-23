@@ -48,6 +48,8 @@ You can find the current list of video-capable models on our [models page with t
 
 When job creation fails on a provider key with an auth error (`401`/`403`) or a retryable error, the gateway retries on the next eligible key for the same provider before [falling back](/features/routing#automatic-retry--fallback) to another provider. For fal.ai and Kling 4.5 Preview, the gateway only retries a submitted render on another key after an authentication rejection. A lost response can mean the provider already accepted and charged for the render.
 
+If every attempt fails for a reason that is not about your request, no job is created and nothing is charged. The response is a `5xx`, see [Upstream Provider Errors](/resources/error-handling#upstream-provider-errors).
+
 ## Request Format
 
 LLMGateway currently supports a focused subset of the OpenAI video API.

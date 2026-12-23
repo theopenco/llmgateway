@@ -17,6 +17,10 @@ import { processPendingVideoJobs } from "worker";
 import { app } from "@/app.js";
 import { settleVideoHashStore } from "@/chat/tools/video-hash-store.js";
 import { waitForPendingWork } from "@/lib/pending-work.js";
+import {
+	PLATFORM_PROVIDER_ERROR_MESSAGE,
+	PLATFORM_PROVIDER_REJECTION_MESSAGE,
+} from "@/lib/provider-account-errors.js";
 import { createGatewayApiTestHarness } from "@/test-utils/gateway-api-test-harness.js";
 import {
 	readFixtureImageDataUrl,
@@ -29,7 +33,7 @@ import {
 	setMockVideoStatusResponse,
 	getMockVideos,
 } from "@/test-utils/mock-openai-server.js";
-import { clearCache } from "@/test-utils/test-helpers.js";
+import { clearCache, waitForLogs } from "@/test-utils/test-helpers.js";
 
 import {
 	encryptProviderKeyForStorage,
@@ -5012,7 +5016,7 @@ describe("videos", () => {
 			}
 		});
 
-		test("returns the auth error once every key has been tried", async () => {
+		test("returns the own-key error once every key has been tried", async () => {
 			const mock = await startAlibabaVideoMock();
 			try {
 				await db
@@ -5031,7 +5035,10 @@ describe("videos", () => {
 					size: "1280x720",
 					seconds: 2,
 				});
-				expect(res.status).toBe(401);
+				expect(res.status).toBe(502);
+				const { error } = await res.json();
+				expect(error.code).toBe("provider_key_error");
+				expect(error.message).toContain("Invalid API-key provided.");
 				expect(mock.requests).toHaveLength(1);
 			} finally {
 				await mock.close();
@@ -5210,6 +5217,582 @@ describe("videos", () => {
 			} finally {
 				await mock.close();
 			}
+		});
+	});
+
+	describe("provider account errors", () => {
+		const prompt = "A paper boat drifting on a pond";
+		const ownKeyToken = "own-key-token";
+		const headers = {
+			"Content-Type": "application/json",
+			Authorization: "Bearer real-token",
+		};
+		const alibaba = {
+			provider: "alibaba",
+			body: { model: "alibaba/wan-3-0-video", size: "1280x720", seconds: 2 },
+		};
+		const atlascloud = {
+			provider: "atlascloud",
+			body: {
+				model: "atlascloud/kling-v3-0",
+				size: "1280x720",
+				seconds: 5,
+				audio: false,
+			},
+		};
+		const kling = {
+			provider: "atlascloud",
+			body: { model: "atlascloud/kling-v4-5-preview" },
+		};
+		const fal = {
+			provider: "fal-ai",
+			body: { model: "fal-ai/flux-3-max", size: "1280x720", seconds: 5 },
+		};
+		const minimax = {
+			provider: "minimax",
+			body: { model: "minimax/minimax-hailuo-2-3", seconds: 6 },
+		};
+		type VideoCase = typeof alibaba | typeof kling | typeof minimax;
+
+		beforeEach(async () => {
+			// Only the seeded keys may serve these requests.
+			for (const name of Object.keys(process.env)) {
+				if (name.startsWith("LLM_")) {
+					vi.stubEnv(name, "");
+				}
+			}
+			await db.insert(tables.apiKey).values({
+				id: "token-id",
+				...hashApiKeyForStorage("real-token"),
+				projectId: "project-id",
+				description: "Test API Key",
+				createdBy: "user-id",
+			});
+		});
+
+		afterEach(() => {
+			vi.restoreAllMocks();
+			vi.unstubAllEnvs();
+		});
+
+		async function seedPlatformKeys(provider: string) {
+			await harness.setProjectMode("credits");
+			await cdb.insert(tables.providerKey).values(
+				[0, 1].map((sortOrder) => {
+					const id = `platform-key-${sortOrder}`;
+					return {
+						id,
+						provider,
+						managed: true,
+						organizationId: null,
+						sortOrder,
+						selectionStrategy: "ordered" as const,
+						...encryptProviderKeyForStorage(`token-${id}`, id, null),
+						config: {
+							baseUrl: mockServerUrl,
+							...(provider === "google-vertex" && {
+								project: "managed-video-project",
+								region: "us-central1",
+							}),
+						},
+					};
+				}),
+			);
+		}
+
+		async function seedOwnKey(provider: string) {
+			await db.insert(tables.providerKey).values({
+				id: "own-key",
+				...encryptProviderKeyForStorage(ownKeyToken, "own-key", "org-id"),
+				provider,
+				organizationId: "org-id",
+				baseUrl: mockServerUrl,
+			});
+		}
+
+		// Answers every upstream submission with the reply and returns the URLs
+		// that were called.
+		function mockUpstream(
+			status: number,
+			body: unknown,
+			replyHeaders: Record<string, string> = {},
+			matches: (url: string) => boolean = () => true,
+		) {
+			const calls: string[] = [];
+			const original = globalThis.fetch;
+			vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+				const url = input instanceof Request ? input.url : String(input);
+				if (!url.startsWith(mockServerUrl)) {
+					return await original(input, init);
+				}
+				calls.push(url);
+				return matches(url)
+					? new Response(JSON.stringify(body), {
+							status,
+							headers: { "Content-Type": "application/json", ...replyHeaders },
+						})
+					: await original(input, init);
+			});
+			return calls;
+		}
+
+		async function submit(body: Record<string, unknown>) {
+			return await app.request("/v1/videos", {
+				method: "POST",
+				headers,
+				body: JSON.stringify({ prompt, ...body }),
+			});
+		}
+
+		async function expectNeutral(response: Response, status = 502) {
+			const text = await response.text();
+			expect(response.status, text).toBe(status);
+			expect(JSON.parse(text)).toEqual({
+				error: {
+					message: PLATFORM_PROVIDER_ERROR_MESSAGE,
+					type: "upstream_error",
+					param: null,
+					code: "upstream_error",
+				},
+			});
+		}
+
+		async function expectOnlyLog(statusCode: number, upstreamText: string) {
+			await waitForLogs(1);
+			const logs = await db.query.log.findMany();
+			expect(logs).toHaveLength(1);
+			expect(logs[0]).toMatchObject({
+				hasError: true,
+				apiOrigin: "videos",
+				errorDetails: { statusCode },
+			});
+			expect(logs[0].errorDetails?.responseText).toContain(upstreamText);
+			expect(Number(logs[0].cost)).toBe(0);
+			expect(await db.query.videoJob.findMany()).toHaveLength(0);
+			return logs[0];
+		}
+
+		test("answers 502 with Retry-After once every platform key is rate limited", async () => {
+			await seedPlatformKeys(alibaba.provider);
+			const calls = mockUpstream(
+				429,
+				{ code: "Throttling.RateQuota", message: "Requests rate limit" },
+				{ "Retry-After": "17" },
+			);
+
+			const response = await submit(alibaba.body);
+
+			expect(calls).toHaveLength(2);
+			expect(response.headers.get("Retry-After")).toBe("17");
+			expect(response.headers.get("x-should-retry")).toBeNull();
+			await expectNeutral(response);
+			const log = await expectOnlyLog(429, "Requests rate limit");
+			expect(log).toMatchObject({
+				finishReason: "upstream_error",
+				unifiedFinishReason: "upstream_error",
+				errorCategory: "upstream",
+				usedProvider: "alibaba",
+			});
+			expect(
+				log.routingMetadata?.routing?.map((attempt) => attempt.status_code),
+			).toEqual([429, 429]);
+			// Nothing stays reserved for the failed submission.
+			expect(Number(await redisClient.get("video:submitting:org-id"))).toBe(0);
+		});
+
+		test.each([
+			{ status: 401, shouldRetry: "false", retryAfter: null },
+			{ status: 402, shouldRetry: "false", retryAfter: "30" },
+			{ status: 403, shouldRetry: "false", retryAfter: null },
+			{ status: 409, shouldRetry: null, retryAfter: null },
+		])(
+			"answers 502 with neutral text for an upstream $status on platform keys",
+			async ({ status, shouldRetry, retryAfter }) => {
+				await seedPlatformKeys(alibaba.provider);
+				const calls = mockUpstream(status, {
+					error: { message: "Account state refused the call" },
+				});
+
+				const response = await submit(alibaba.body);
+
+				expect(calls).toHaveLength(2);
+				expect(response.headers.get("Retry-After")).toBe(retryAfter);
+				expect(response.headers.get("x-should-retry")).toBe(shouldRetry);
+				await expectNeutral(response);
+				await expectOnlyLog(status, "Account state refused the call");
+			},
+		);
+
+		test("keeps an upstream 5xx status but not its text on platform keys", async () => {
+			await seedPlatformKeys(alibaba.provider);
+			mockUpstream(503, {
+				error: { message: "Billing backend down for projects/our-project" },
+			});
+
+			await expectNeutral(await submit(alibaba.body), 503);
+			await expectOnlyLog(503, "projects/our-project");
+		});
+
+		test.each([
+			{
+				name: "AtlasCloud code 401",
+				target: atlascloud,
+				reply: { code: 401, msg: "Invalid API key for project 123456789" },
+				status: 401,
+				retryAfter: null,
+			},
+			{
+				name: "AtlasCloud code 429",
+				target: atlascloud,
+				reply: { code: 429, msg: "Too many requests on this account" },
+				status: 429,
+				retryAfter: "21",
+			},
+			{
+				name: "MiniMax insufficient balance",
+				target: minimax,
+				reply: {
+					task_id: "",
+					base_resp: { status_code: 1008, status_msg: "insufficient balance" },
+				},
+				status: 402,
+				retryAfter: "21",
+			},
+			{
+				name: "MiniMax rejected key",
+				target: minimax,
+				reply: {
+					base_resp: { status_code: 2049, status_msg: "invalid api key" },
+				},
+				status: 401,
+				retryAfter: null,
+			},
+			{
+				name: "Alibaba throttling",
+				target: alibaba,
+				reply: { code: "Throttling.RateQuota", message: "Rate quota hit" },
+				status: 429,
+				retryAfter: "21",
+			},
+		])(
+			"treats an account error inside an HTTP 200 the same: $name",
+			async ({ target, reply, status, retryAfter }) => {
+				await seedPlatformKeys(target.provider);
+				const calls = mockUpstream(200, reply, { "Retry-After": "21" });
+
+				const response = await submit(target.body);
+
+				expect(calls).toHaveLength(2);
+				expect(response.headers.get("Retry-After")).toBe(retryAfter);
+				await expectNeutral(response);
+				await expectOnlyLog(status, JSON.stringify(reply));
+			},
+		);
+
+		test.each([
+			{
+				target: alibaba,
+				http: 401,
+				reply: { code: "InvalidApiKey", message: "Invalid API-key provided." },
+				text: "Invalid API-key provided.",
+				upstream: 401,
+			},
+			{
+				target: alibaba,
+				http: 429,
+				reply: { code: "Throttling", message: "Your plan is throttled" },
+				text: "Your plan is throttled",
+				upstream: 429,
+			},
+			{
+				target: minimax,
+				http: 200,
+				reply: {
+					base_resp: { status_code: 1008, status_msg: "insufficient balance" },
+				},
+				text: "insufficient balance",
+				upstream: 402,
+			},
+		])(
+			"tells the customer about their own $target.provider key: $http $text",
+			async ({ target, http, reply, text, upstream }) => {
+				await seedOwnKey(target.provider);
+				mockUpstream(http, reply);
+
+				const response = await submit(target.body);
+
+				expect(response.status).toBe(502);
+				expect(response.headers.get("Retry-After")).toBe(
+					upstream === 401 ? null : "30",
+				);
+				const { error } = await response.json();
+				expect(error.code).toBe("provider_key_error");
+				expect(error.message).toContain(`your own ${target.provider}`);
+				expect(error.message).toContain(text);
+				await expectOnlyLog(upstream, text);
+			},
+		);
+
+		test.each([
+			{ status: 400, text: "Your credit balance is too low", answer: 502 },
+			{
+				status: 400,
+				text: "Quota exceeded for projects/our-cloud-project",
+				answer: 400,
+			},
+			{
+				status: 403,
+				text: "Billing is disabled for project 123456789012",
+				answer: 502,
+			},
+			{
+				status: 404,
+				text: "projects/our-cloud-project/models/x was not found",
+				answer: 502,
+			},
+			{ status: 422, text: "Check your billing plan", answer: 422 },
+		])(
+			"never shows account wording from a platform key: $status $text",
+			async ({ status, text, answer }) => {
+				await seedPlatformKeys(alibaba.provider);
+				// Alibaba's own body shape: the wording is not in an `error` object.
+				mockUpstream(status, { code: "Refused", message: text });
+
+				const response = await submit(alibaba.body);
+				const body = await response.text();
+
+				expect(response.status, body).toBe(answer);
+				expect([
+					PLATFORM_PROVIDER_ERROR_MESSAGE,
+					PLATFORM_PROVIDER_REJECTION_MESSAGE,
+				]).toContain(JSON.parse(body).error.message);
+				expect(body).not.toMatch(/project|billing|credit/i);
+				await waitForLogs(1);
+				const logs = await db.query.log.findMany();
+				expect(logs.length).toBeGreaterThan(0);
+				for (const log of logs) {
+					expect(log.errorDetails?.statusCode).toBe(status);
+					expect(log.errorDetails?.responseText).toContain(text);
+				}
+			},
+		);
+
+		// Every provider's submission goes through the same terminal handling.
+		test.each([
+			alibaba,
+			atlascloud,
+			kling,
+			fal,
+			minimax,
+			{
+				provider: "minimax",
+				body: { model: "minimax/minimax-h3-max", seconds: 5 },
+			},
+			{
+				provider: "xai",
+				body: {
+					model: "xai/grok-imagine-video-1-5",
+					image: readFixtureImageDataUrl(),
+				},
+			},
+			{ provider: "meta", body: { model: "meta/muse-video-2.0", seconds: 5 } },
+			{
+				provider: "bytedance",
+				body: { model: "bytedance/seedance-2-5", seconds: 5 },
+			},
+			{
+				provider: "google-ai-studio",
+				body: { model: "google-ai-studio/gemini-omni-1.1-flash", seconds: 5 },
+			},
+			{
+				provider: "google-vertex",
+				body: { model: "google-vertex/veo-3.1-generate-preview", seconds: 8 },
+			},
+		])(
+			"hides a rejected platform key on $body.model",
+			async ({ provider, body }) => {
+				// Vertex video keys must sit on this base URL and storage project.
+				vi.stubEnv("LLM_GOOGLE_VERTEX_BASE_URL", mockServerUrl);
+				vi.stubEnv("GOOGLE_CLOUD_PROJECT", "managed-video-project");
+				await seedPlatformKeys(provider);
+				const calls = mockUpstream(401, {
+					error: { message: "Incorrect API key provided" },
+				});
+
+				const response = await submit({ seconds: 6, ...body });
+
+				await expectNeutral(response);
+				expect(calls).toHaveLength(2);
+			},
+		);
+
+		test("hides a rejected platform key on the AtlasCloud frame upload", async () => {
+			await seedPlatformKeys(atlascloud.provider);
+			const calls = mockUpstream(
+				401,
+				{ error: { message: "Incorrect API key provided" } },
+				{},
+				(url) => url.endsWith("/uploadMedia"),
+			);
+
+			const response = await submit({
+				...atlascloud.body,
+				image: readFixtureImageDataUrl(),
+			});
+
+			expect(calls.every((url) => url.endsWith("/uploadMedia"))).toBe(true);
+			expect(calls).toHaveLength(2);
+			await expectNeutral(response);
+		});
+
+		test.each([
+			{ name: "Kling preview", target: kling, status: 409 },
+			{ name: "Kling preview", target: kling, status: 429 },
+			{ name: "Kling preview", target: kling, status: 503 },
+			{ name: "fal.ai", target: fal, status: 409 },
+			{ name: "fal.ai", target: fal, status: 429 },
+			{ name: "fal.ai", target: fal, status: 503 },
+		])(
+			"$name: an ambiguous $status sends exactly one submission",
+			async ({ target, status }) => {
+				await seedPlatformKeys(target.provider);
+				const calls = mockUpstream(status, {
+					error: { message: "The account cannot take this now" },
+				});
+
+				const response = await submit(target.body);
+
+				expect(calls).toHaveLength(1);
+				await expectNeutral(response, status === 503 ? 503 : 502);
+			},
+		);
+
+		test("renders a draft only with its own key and hides that key's error", async () => {
+			await seedPlatformKeys("bytedance");
+			const draft = await submit({
+				model: "seedance-2-5",
+				seconds: 5,
+				audio: false,
+				draft: true,
+			});
+			expect(draft.status).toBe(200);
+			const { id } = await draft.json();
+			await db
+				.update(tables.videoJob)
+				.set({ status: "completed" })
+				.where(eq(tables.videoJob.id, id));
+			await clearCache();
+			const calls = mockUpstream(401, {
+				error: { message: "Incorrect API key provided" },
+			});
+
+			const response = await app.request("/v1/videos", {
+				method: "POST",
+				headers,
+				body: JSON.stringify({
+					model: "seedance-2-5",
+					draft_id: id,
+					size: "1920x1080",
+				}),
+			});
+
+			expect(calls).toHaveLength(1);
+			await expectNeutral(response);
+		});
+
+		describe("guards", () => {
+			test.each([
+				{ status: 400, attempts: 1 },
+				{ status: 403, attempts: 2 },
+			])(
+				"a provider content filter $status keeps its status and text",
+				async ({ status, attempts }) => {
+					await seedPlatformKeys(alibaba.provider);
+					const calls = mockUpstream(status, {
+						code: "data_inspection_failed",
+						error: { message: "The prompt was refused" },
+					});
+
+					const response = await submit(alibaba.body);
+
+					expect(response.status).toBe(status);
+					expect((await response.json()).error.message).toBe(
+						"The prompt was refused",
+					);
+					expect(calls).toHaveLength(attempts);
+					if (status === 400) {
+						const logs = await waitForLogs(1);
+						expect(logs).toHaveLength(1);
+						expect(logs[0]).toMatchObject({
+							finishReason: "content_filter",
+							unifiedFinishReason: "content_filter",
+							hasError: false,
+							errorDetails: {
+								statusCode: 400,
+								responseText: "The prompt was refused",
+							},
+						});
+					}
+				},
+			);
+
+			test.each([alibaba, kling, fal])(
+				"a blocked safety identifier keeps its status and is not rotated on $body.model",
+				async (target: VideoCase) => {
+					await seedPlatformKeys(target.provider);
+					const calls = mockUpstream(403, {
+						error: { code: "identifier_blocked", message: "Request rejected" },
+					});
+
+					const response = await submit(target.body);
+
+					expect(response.status).toBe(403);
+					expect((await response.json()).error.message).toContain(
+						"safety identifier",
+					);
+					expect(calls).toHaveLength(1);
+				},
+			);
+
+			test.each(
+				[400, 413, 422].flatMap((status) => [
+					{ status, key: "platform", seed: seedPlatformKeys },
+					{ status, key: "own", seed: seedOwnKey },
+				]),
+			)(
+				"a real client error $status keeps its status and text on a $key key",
+				async ({ status, seed }) => {
+					await seed(alibaba.provider);
+					const calls = mockUpstream(status, {
+						error: { message: "Invalid value for 'duration'" },
+					});
+
+					const response = await submit(alibaba.body);
+
+					expect(response.status).toBe(status);
+					expect((await response.json()).error.message).toBe(
+						"Invalid value for 'duration'",
+					);
+					expect(calls).toHaveLength(1);
+				},
+			);
+
+			test("MiniMax's answer to an invalid prompt keeps its text", async () => {
+				await seedPlatformKeys(minimax.provider);
+				mockUpstream(200, {
+					base_resp: {
+						status_code: 1026,
+						status_msg: "input new_sensitive",
+					},
+				});
+
+				const response = await submit(minimax.body);
+
+				expect(response.status).toBe(502);
+				expect((await response.json()).error.message).toBe(
+					"MiniMax video API error: input new_sensitive (code 1026)",
+				);
+			});
 		});
 	});
 
