@@ -1118,11 +1118,19 @@ If you didn't request this, you can safely ignore this email. Your password won'
 							request?: Request,
 						) => {
 							// The email is now proven to belong to this user, so honor any
-							// team invitations that were waiting on the address.
-							await acceptPendingInvitesForUser({
-								id: user.id,
-								email: user.email,
-							});
+							// team invitations that were waiting on the address. The next
+							// sign-in tries again if this fails; the steps below run once.
+							try {
+								await acceptPendingInvitesForUser({
+									id: user.id,
+									email: user.email,
+								});
+							} catch (error) {
+								logger.error(
+									"Accepting invites of a confirmed address failed",
+									error instanceof Error ? error : new Error(String(error)),
+								);
+							}
 
 							// Throwaway accounts are routinely registered from a clean
 							// address and only activated from the abusive one, so the

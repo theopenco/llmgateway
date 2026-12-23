@@ -2000,9 +2000,12 @@ airside.openapi(inviteCrewMember, async (c) => {
 		inviteAction = "Sign in";
 	} else if (existingUser) {
 		inviteAction = "Sign in and verify your email";
+		// Self-hosted, only the operator verifies the addresses that get here.
+		const resetEffect =
+			process.env.HOSTED === "true" ? ", which also verifies your email" : "";
 		resetHint = `
 
-Don't remember this account? Reset its password, which also verifies your email, then sign in:
+Don't remember this account? Reset its password${resetEffect}, then sign in:
 ${process.env.UI_URL ?? "https://llmgateway.io"}/forgot-password`;
 	}
 	const sendInvite = async () => {

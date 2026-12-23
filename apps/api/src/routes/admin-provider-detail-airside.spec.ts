@@ -529,7 +529,9 @@ describe("admin provider detail for airside carriers", () => {
 			expect(response.status).toBe(status);
 			if (status === 409) {
 				expect((await response.json()).message).toContain(
-					"must verify it first",
+					hosted
+						? "The person must verify it first; resetting the password does that too."
+						: "The operator must verify it first.",
 				);
 			}
 			expect(

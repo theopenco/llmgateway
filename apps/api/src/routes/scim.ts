@@ -154,12 +154,17 @@ async function rejectProvisioning(
 	if (error) {
 		return scimError(409, error.message, "tooMany");
 	}
-	return scimError(
-		409,
-		reason === "email_unverified"
-			? "The email address of the existing account is not confirmed. Ask the person to reset their password, then retry."
-			: "User already provisioned in this organization",
-	);
+	if (reason === "email_unverified") {
+		const adminLists =
+			process.env.HOSTED === "true"
+				? ""
+				: " The operator verifies addresses on the admin lists instead.";
+		return scimError(
+			409,
+			`The email address of the existing account is not confirmed. Ask the person to reset their password, then retry.${adminLists}`,
+		);
+	}
+	return scimError(409, "User already provisioned in this organization");
 }
 
 // Whether someone can use an account whose email was never confirmed. Accounts

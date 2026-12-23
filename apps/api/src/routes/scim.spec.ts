@@ -573,9 +573,9 @@ describe("scim audit logging", () => {
 				const response = await send[method]();
 
 				expect(response.status).toBe(409);
-				expect(
-					((await response.json()) as { detail: string }).detail,
-				).toContain("Ask the person to reset their password, then retry");
+				expect(((await response.json()) as { detail: string }).detail).toBe(
+					"The email address of the existing account is not confirmed. Ask the person to reset their password, then retry. The operator verifies addresses on the admin lists instead.",
+				);
 				expect(await getMembership("existing-user")).toBeUndefined();
 				const logs = await getProvisionFailures();
 				expect(logs).toHaveLength(1);

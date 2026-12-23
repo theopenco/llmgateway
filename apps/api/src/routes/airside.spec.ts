@@ -7719,6 +7719,10 @@ describe("airside provider portal", () => {
 			const { member, invite } = await invited.json();
 			expect(member?.email).toBe(joins ? email : undefined);
 			expect(invite?.email).toBe(joins ? undefined : email);
+			const mail = vi.mocked(emailUtils.sendTransactionalEmail).mock
+				.lastCall?.[0].text;
+			expect(mail?.includes("Reset its password, then sign in")).toBe(!joins);
+			expect(mail).not.toContain("also verifies");
 		});
 
 		it.each([

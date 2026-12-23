@@ -19,7 +19,7 @@ import { isAdminAllowlistedEmail } from "@/middleware/admin.js";
 
 import { and, db, eq, tables } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
-import { getApiKeyHashSecret } from "@llmgateway/shared/api-key-hash";
+import { getApiKeyHashSecrets } from "@llmgateway/shared/api-key-hash";
 
 import type { Account, AuthContext, BetterAuthPlugin, User } from "better-auth";
 
@@ -62,13 +62,16 @@ async function withUserTransaction<T>(
 }
 
 /**
- * The id of a reset link's row. It names the address the link was mailed to,
- * so the row shows whether that is still the address of the account.
+ * The ids a reset link's row can have, one per keyring secret, the current one
+ * first. They name the address the link was mailed to, so the row shows whether
+ * that is still the address of the account.
  */
-function resetLinkId(token: string, email: string): string {
-	return createHmac("sha256", getApiKeyHashSecret())
-		.update(`password-reset-link:v1:${token}:${email}`)
-		.digest("base64url");
+function resetLinkIds(token: string, email: string): string[] {
+	return getApiKeyHashSecrets().map((secret) =>
+		createHmac("sha256", secret)
+			.update(`password-reset-link:v1:${token}:${email}`)
+			.digest("base64url"),
+	);
 }
 
 /**
@@ -95,7 +98,7 @@ async function confirmMailedAddress(
 		!user ||
 		user.emailVerified ||
 		user.status !== "active" ||
-		link.id !== resetLinkId(link.token, user.email) ||
+		!resetLinkIds(link.token, user.email).includes(link.id) ||
 		(process.env.HOSTED !== "true" && isAdminAllowlistedEmail(user.email))
 	) {
 		return undefined;
@@ -455,9 +458,10 @@ export function serializedPasswordReset({
 							});
 							if (delivery) {
 								const [{ token, user: recipient }] = delivery;
+								const [id] = resetLinkIds(token, recipient.email);
 								await database
 									.update(tables.verification)
-									.set({ id: resetLinkId(token, recipient.email) })
+									.set({ id })
 									.where(
 										eq(
 											tables.verification.identifier,

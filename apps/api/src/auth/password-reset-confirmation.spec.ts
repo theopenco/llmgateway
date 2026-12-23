@@ -235,6 +235,38 @@ describe("password reset confirms the address", () => {
 		expect(await isConfirmed()).toBe(true);
 	});
 
+	test("a link mailed before a secret rotation confirms the address", async () => {
+		vi.stubEnv("GATEWAY_API_KEY_HASH_SECRET", "retained-test-secret");
+		const token = await requestLink();
+		vi.stubEnv(
+			"GATEWAY_API_KEY_HASH_SECRET",
+			"current-test-secret,retained-test-secret",
+		);
+
+		expect((await reset(token)).status).toBe(200);
+		expect(await isConfirmed()).toBe(true);
+	});
+
+	test("the other steps run when the invitations cannot be read", async () => {
+		await invite();
+		const token = await requestLink();
+		const invitations = vi
+			.spyOn(db.query.organizationInvite, "findMany")
+			.mockRejectedValueOnce(new Error("unavailable"));
+
+		try {
+			expect((await reset(token)).status).toBe(200);
+		} finally {
+			invitations.mockRestore();
+		}
+		expect(await isConfirmed()).toBe(true);
+		expect(checkIpAbuse).toHaveBeenCalledOnce();
+		expect(notifyUserSignup).toHaveBeenCalledOnce();
+
+		expect((await signIn(newPassword)).status).toBe(200);
+		expect((await membership())?.role).toBe("developer");
+	});
+
 	test("one link opened twice at once confirms once", async () => {
 		await invite();
 		const token = await requestLink();
@@ -425,4 +457,33 @@ describe("directory sync after a password reset", () => {
 			expect(await currentUser(signedIn)).toBe(userId);
 		},
 	);
+
+	test("the directory links a person whose invitation the reset accepted", async () => {
+		const headers = { Authorization: `Bearer ${scimToken}` };
+		await invite();
+		expect((await push()).status).toBe(409);
+
+		expect((await reset(await requestLink())).status).toBe(200);
+
+		// A directory looks a person up before it creates or updates them.
+		const filter = encodeURIComponent(`userName eq "${address}"`);
+		const found = await app.request(`/scim/v2/Users?filter=${filter}`, {
+			headers,
+		});
+		expect(await found.json()).toMatchObject({
+			totalResults: 1,
+			Resources: [{ id: userId, active: true }],
+		});
+		const linked = await app.request(`/scim/v2/Users/${userId}`, {
+			method: "PUT",
+			headers: { "Content-Type": "application/json", ...headers },
+			body: JSON.stringify({
+				userName: address,
+				externalId: "directory-erin",
+				active: true,
+			}),
+		});
+		expect(linked.status).toBe(200);
+		expect((await membership())?.scimExternalId).toBe("directory-erin");
+	});
 });
