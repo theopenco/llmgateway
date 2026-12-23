@@ -4,6 +4,7 @@ import { useState } from "react";
 import { Image, Linking, Pressable, Share, Text, View } from "react-native";
 
 import { GeneratedImageView } from "@/components/GeneratedImageView";
+import { HiddenNotice } from "@/components/HiddenNotice";
 import { ImageViewer } from "@/components/ImageViewer";
 import { Markdown } from "@/components/Markdown";
 import { ReportSheet } from "@/components/ReportSheet";
@@ -95,12 +96,15 @@ function Pictures({
 	attachments: Attachment[];
 	report?: (attachment: Attachment) => ReportSubject;
 }) {
+	const safety = useSafety();
 	const [open, setOpen] = useState<number>();
-	const single = attachments.length === 1;
+	const shown = attachments.filter((item) => !safety.items.includes(item.id));
+	const single = shown.length === 1;
 	return (
 		<>
+			{shown.length < attachments.length && <HiddenNotice noun="picture" />}
 			<View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
-				{attachments.map((attachment, index) => {
+				{shown.map((attachment, index) => {
 					const picture = inlineImage(attachment.url);
 					return (
 						<Pressable
@@ -134,7 +138,7 @@ function Pictures({
 				})}
 			</View>
 			<ImageViewer
-				images={attachments.map((attachment) => ({
+				images={shown.map((attachment) => ({
 					url: attachment.url,
 					label: attachment.name,
 					report: report?.(attachment),
@@ -265,10 +269,12 @@ export function MessageBubble({
 	]
 		.filter(Boolean)
 		.join(" · ");
+	const requestId = text(message.metadata?.requestId);
 	const subject: ReportSubject = {
 		kind: "reply",
 		name: model ?? "AI reply",
 		reference: message.id,
+		requestId,
 		excerpt: message.content ?? undefined,
 	};
 	const copy = () => {
@@ -277,12 +283,7 @@ export function MessageBubble({
 		haptic("light");
 	};
 	if (safety.items.includes(message.id)) {
-		return (
-			<View style={[styles.row, { gap: 8, paddingVertical: 6 }]}>
-				<Icon name="hidden" size={16} color="muted" />
-				<Text style={styles.muted}>You reported and hid this reply.</Text>
-			</View>
-		);
+		return <HiddenNotice noun="reply" />;
 	}
 	return (
 		<View style={{ alignItems: isUser ? "flex-end" : "stretch", gap: 2 }}>
@@ -300,6 +301,11 @@ export function MessageBubble({
 				}}
 			>
 				{!!message.reasoning && <Reasoning>{message.reasoning}</Reasoning>}
+				<ToolCalls
+					parts={message.toolParts ?? []}
+					busy={busy}
+					onAnswer={onToolAnswer}
+				/>
 				{!!message.content &&
 					(isUser ? (
 						<Text selectable style={[styles.body, { fontSize: 16.5 }]}>
@@ -311,19 +317,15 @@ export function MessageBubble({
 				<AttachmentList
 					attachments={message.attachments}
 					report={
-						isUser
+						isUser || !reportable
 							? undefined
 							: (attachment) => ({
 									kind: "image",
 									name: model ?? "AI image",
 									reference: attachment.id,
+									requestId,
 								})
 					}
-				/>
-				<ToolCalls
-					parts={message.toolParts ?? []}
-					busy={busy}
-					onAnswer={onToolAnswer}
 				/>
 				<Sources sources={message.sourceLinks ?? []} />
 				{!!message.previousReplies?.length && (

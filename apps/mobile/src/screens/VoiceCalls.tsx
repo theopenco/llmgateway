@@ -451,6 +451,8 @@ export function VoiceCalls({ organizationId }: { organizationId: string }) {
 					key={viewedId ?? "live"}
 					transcript={transcript}
 					live={busy}
+					callId={saved?.id}
+					model={saved?.model ?? shown.selection?.model}
 				/>
 				{busy && state.status === "live" && !transcript.length && (
 					<Text style={[styles.muted, { textAlign: "center" }]}>

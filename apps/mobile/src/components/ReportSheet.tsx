@@ -16,6 +16,8 @@ import {
 	styles,
 	SwitchRow,
 } from "@/components/ui";
+import { useModels } from "@/hooks/use-models";
+import { findModel } from "@/lib/models";
 import { blockPerson, hideItem } from "@/lib/safety";
 
 import type { ReportReason, ReportSubject } from "@/api/reports";
@@ -41,6 +43,7 @@ export function ReportSheet({
 	onHidden?: () => void;
 }) {
 	const user = api.useQuery("get", "/user/me", {});
+	const models = useModels();
 	const [draft, setDraft] = useState(blank);
 	const { reason, note, includeContent, block } = draft;
 	const change = (next: Partial<Draft>) =>
@@ -87,7 +90,10 @@ export function ReportSheet({
 		<Sheet
 			visible={!!subject}
 			title={subject?.kind === "person" ? "Report this person" : "Report this"}
-			subtitle={subject?.name}
+			subtitle={
+				subject &&
+				(findModel(models.data?.models, subject.name)?.name ?? subject.name)
+			}
 			onClose={close}
 			footer={
 				<>

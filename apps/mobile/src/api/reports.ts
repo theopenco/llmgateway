@@ -29,11 +29,20 @@ export const reportReasons = [
 export type ReportReason = (typeof reportReasons)[number]["id"];
 
 export interface ReportSubject {
-	kind: "reply" | "image" | "video" | "audio" | "conversation" | "person";
+	kind:
+		| "reply"
+		| "image"
+		| "video"
+		| "audio"
+		| "canvas"
+		| "conversation"
+		| "person";
 	/** What the person sees, for example a model name or a title. */
 	name: string;
-	/** Identifies the content for the review team. */
+	/** Identifies this content, and nothing else, for the review team. */
 	reference: string;
+	/** The request that made it, as the gateway logged it. */
+	requestId?: string;
 	/** Text sent along only when the person agrees. */
 	excerpt?: string;
 	url?: string;
@@ -45,6 +54,7 @@ const kindLabels: Record<ReportSubject["kind"], string> = {
 	image: "AI image",
 	video: "AI video",
 	audio: "AI audio",
+	canvas: "AI canvas",
 	conversation: "Shared conversation",
 	person: "Public profile",
 };
@@ -88,6 +98,7 @@ export async function sendReport({
 		body: {
 			category: entry?.category ?? "other",
 			description: reportDescription(subject, reason, note, includeContent),
+			requestId: subject.requestId ?? "",
 			url: subject.url ?? "",
 			reporterEmail: email ?? "",
 		},

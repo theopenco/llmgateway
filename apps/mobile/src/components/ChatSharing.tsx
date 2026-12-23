@@ -15,7 +15,7 @@ import {
 	styles,
 	SwitchRow,
 } from "@/components/ui";
-import { config } from "@/config";
+import { shareUrl } from "@/lib/share-url";
 
 export interface SharingProps {
 	chatId: string;
@@ -54,11 +54,10 @@ function SharingForm({
 	);
 	const existing =
 		visibility === "public" ? snapshot.data?.share : orgSnapshot.data?.share;
-	const path =
-		visibility === "public"
-			? `/share/${shareId}`
-			: `/org/${organizationId}/chat/${shareId}`;
-	const url = new URL(path, config.webUrl).href;
+	const url = shareUrl(
+		shareId ?? "",
+		visibility === "public" ? undefined : organizationId,
+	);
 	const refresh = async () => {
 		await queryClient.invalidateQueries({ queryKey: ["native-share"] });
 		await queryClient.invalidateQueries({ queryKey: ["get", "/chats/{id}"] });

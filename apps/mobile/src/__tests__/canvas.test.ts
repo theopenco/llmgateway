@@ -111,6 +111,7 @@ test("generates with the selected billing project, model and canonical component
 	expect(
 		await generateCanvas({
 			projectId: "project",
+			requestId: "request",
 			model: "model",
 			prompt: "  A dashboard  ",
 			signal,
@@ -120,6 +121,7 @@ test("generates with the selected billing project, model and canonical component
 	expect(streamCompletion).toHaveBeenCalledWith(
 		expect.objectContaining({
 			projectId: "project",
+			requestId: "request",
 			model: "model",
 			signal,
 			messages: [
@@ -146,6 +148,7 @@ test("preserves the last valid preview when the stream fails", async () => {
 	await expect(
 		generateCanvas({
 			projectId: "project",
+			requestId: "request",
 			model: "model",
 			prompt: "A dashboard",
 			signal: new AbortController().signal,
@@ -159,6 +162,7 @@ test("surfaces invalid final output and rejects empty prompts before calling a m
 	await expect(
 		generateCanvas({
 			projectId: "project",
+			requestId: "request",
 			model: "model",
 			prompt: " ",
 			signal: new AbortController().signal,
@@ -172,6 +176,7 @@ test("surfaces invalid final output and rejects empty prompts before calling a m
 	await expect(
 		generateCanvas({
 			projectId: "project",
+			requestId: "request",
 			model: "model",
 			prompt: "A dashboard",
 			signal: new AbortController().signal,

@@ -14,6 +14,7 @@ import { generateCanvas } from "@/api/canvas";
 import { CanvasPreview } from "@/components/CanvasPreview";
 import { Composer } from "@/components/Composer";
 import { ModelPicker } from "@/components/ModelPicker";
+import { ReportSheet } from "@/components/ReportSheet";
 import { StudioIntro } from "@/components/studio/Studio";
 import { Thinking } from "@/components/Thinking";
 import { toast } from "@/components/Toast";
@@ -35,6 +36,7 @@ import { useHeaderActions } from "@/hooks/use-header-actions";
 import { useCanvasModel } from "@/lib/canvas-model";
 import { exportFile } from "@/lib/export-file";
 import { readingWidth } from "@/lib/theme";
+import { createUuid } from "@/lib/uuid";
 
 import { validateCanvas } from "@llmgateway/canvas/spec";
 import { templates } from "@llmgateway/canvas/templates";
@@ -57,6 +59,9 @@ export function Canvas({ projectId }: { projectId: string }) {
 	const [dock, setDock] = useState(130);
 	const [prompt, setPrompt] = useState("");
 	const [canvas, setCanvas] = useState<{ spec: Spec; revision: number }>();
+	const [reporting, setReporting] = useState(false);
+	/** The request behind the canvas, unless it is a template. */
+	const [requestId, setRequestId] = useState<string>();
 	const [editor, setEditor] = useState("");
 	const [editing, setEditing] = useState(false);
 	const [composing, setComposing] = useState(true);
@@ -80,15 +85,18 @@ export function Canvas({ projectId }: { projectId: string }) {
 			controllerRef.current = request;
 			setError(null);
 			setStopped(false);
+			const id = createUuid();
 			try {
 				await generateCanvas({
 					projectId,
+					requestId: id,
 					model: model.data ?? "auto",
 					prompt,
 					signal: request.signal,
 					onProgress: (text, spec) => {
 						if (spec) {
 							apply(spec);
+							setRequestId(id);
 						}
 						setEditor(text);
 					},
@@ -134,11 +142,13 @@ export function Canvas({ projectId }: { projectId: string }) {
 		const template = templates.find((item) => item.name === name);
 		if (template) {
 			apply(validateCanvas(template.spec));
+			setRequestId(undefined);
 			setStopped(false);
 		}
 	};
 	const reset = () => {
 		setCanvas(undefined);
+		setRequestId(undefined);
 		setEditor("");
 		setPrompt("");
 		setError(null);
@@ -150,7 +160,7 @@ export function Canvas({ projectId }: { projectId: string }) {
 		canvas ? (
 			<View style={[styles.row, { gap: 0 }]}>
 				<Menu
-					label="Export canvas"
+					label="Canvas options"
 					disabled={busy}
 					actions={[
 						{
@@ -181,6 +191,13 @@ export function Canvas({ projectId }: { projectId: string }) {
 							onPress: () =>
 								exporting.mutate({ format: "pdf", target: "share" }),
 						},
+						!!requestId && {
+							title: "Report",
+							icon: "flag",
+							section: "report",
+							destructive: true,
+							onPress: () => setReporting(true),
+						},
 					]}
 				>
 					<View
@@ -192,7 +209,7 @@ export function Canvas({ projectId }: { projectId: string }) {
 							opacity: busy ? 0.4 : 1,
 						}}
 					>
-						<Icon name="share" size={21} />
+						<Icon name="more" size={21} />
 					</View>
 				</Menu>
 				<IconButton
@@ -216,7 +233,7 @@ export function Canvas({ projectId }: { projectId: string }) {
 				/>
 			</View>
 		) : undefined,
-		[!!canvas, busy],
+		[!!canvas, busy, requestId],
 	);
 	const ready = !model.isPending && !model.isError && !model.save.isPending;
 	const notices = (
@@ -424,6 +441,15 @@ export function Canvas({ projectId }: { projectId: string }) {
 				}
 			>
 				<ErrorNotice error={editorError} />
+				<View style={styles.wrap}>
+					<Chip
+						icon="close"
+						title="Clear"
+						accessibilityLabel="Clear JSON"
+						disabled={!editor}
+						onPress={() => setEditor("")}
+					/>
+				</View>
 				<Field
 					label="Canvas JSON"
 					value={editor}
@@ -439,6 +465,21 @@ export function Canvas({ projectId }: { projectId: string }) {
 					}}
 				/>
 			</Sheet>
+			<ReportSheet
+				subject={
+					reporting && requestId
+						? {
+								kind: "canvas",
+								name: model.data ?? "auto",
+								reference: `canvas:${requestId}`,
+								requestId,
+								excerpt: `Prompt: ${prompt}\n\n${editor}`,
+							}
+						: undefined
+				}
+				onClose={() => setReporting(false)}
+				onHidden={reset}
+			/>
 		</KeyboardFrame>
 	);
 }

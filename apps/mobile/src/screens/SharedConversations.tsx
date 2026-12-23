@@ -22,11 +22,13 @@ import {
 import { config } from "@/config";
 import { relativeDate } from "@/lib/chat-dates";
 import { useSafety } from "@/lib/safety";
+import { shareUrl } from "@/lib/share-url";
 import { readingWidth } from "@/lib/theme";
 
 interface SharedLink {
 	id: string;
-	organization: boolean;
+	/** The workspace a snapshot belongs to, unless anyone can open it. */
+	organizationId?: string;
 }
 
 export function parseSharedLink(value: string): SharedLink {
@@ -40,12 +42,12 @@ export function parseSharedLink(value: string): SharedLink {
 		throw new Error("Paste a Lounge conversation link.");
 	}
 	const publicMatch = url.pathname.match(/^\/share\/([^/]+)\/?$/);
-	const orgMatch = url.pathname.match(/^\/org\/[^/]+\/chat\/([^/]+)\/?$/);
-	const id = publicMatch?.[1] ?? orgMatch?.[1];
+	const orgMatch = url.pathname.match(/^\/org\/([^/]+)\/chat\/([^/]+)\/?$/);
+	const id = publicMatch?.[1] ?? orgMatch?.[2];
 	if (!id) {
 		throw new Error("This link does not point to a shared conversation.");
 	}
-	return { id, organization: !!orgMatch };
+	return { id, organizationId: orgMatch?.[1] };
 }
 
 function shareReference(id: string) {
@@ -67,7 +69,7 @@ function Snapshot({
 		queryKey: ["native-share", link],
 		refetchOnMount: "always",
 		queryFn: async () => {
-			const result = link.organization
+			const result = link.organizationId
 				? await client.GET("/chats/org-share/{shareId}", {
 						params: { path: { shareId: link.id } },
 					})
@@ -154,7 +156,7 @@ function Snapshot({
 								kind: "conversation",
 								name: shown.title,
 								reference: shareReference(link.id),
-								url: `${config.webUrl}/share/${link.id}`,
+								url: shareUrl(link.id, link.organizationId),
 								excerpt: shown.messages
 									.map((message) => `${message.role}: ${message.content ?? ""}`)
 									.join("\n\n")
@@ -262,7 +264,7 @@ export function SharedConversations({
 							icon="chat"
 							title={item.title}
 							subtitle={relativeDate(item.createdAt)}
-							onPress={() => setSelected({ id: item.id, organization: true })}
+							onPress={() => setSelected({ id: item.id, organizationId })}
 						/>
 					</ListSection>
 				)}

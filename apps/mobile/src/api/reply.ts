@@ -1,6 +1,7 @@
 import { client } from "@/api/client";
 import { streamCompletion } from "@/api/completion";
 import { mergeSources } from "@/api/sources";
+import { createUuid } from "@/lib/uuid";
 
 import type { Message } from "@/api/completion";
 import type { Source } from "@/api/sources";
@@ -10,6 +11,8 @@ import type { ReplyUsage } from "@llmgateway/shared/lounge-stream";
 
 export interface Reply {
 	model: string;
+	/** Names the request in the gateway's log. */
+	requestId?: string;
 	usedModel?: string;
 	usage?: ReplyUsage;
 	durationMs?: number;
@@ -48,10 +51,18 @@ export async function generateReply({
 	onReply: (reply: Reply) => void;
 }): Promise<Reply> {
 	const startedAt = Date.now();
-	let reply: Reply = { model, content: "", reasoning: "", sources: [] };
+	const requestId = createUuid();
+	let reply: Reply = {
+		model,
+		requestId,
+		content: "",
+		reasoning: "",
+		sources: [],
+	};
 	try {
 		await streamCompletion({
 			projectId,
+			requestId,
 			model,
 			messages,
 			settings,
@@ -92,6 +103,7 @@ export async function generateReply({
 export function replyMetadata(reply: Reply) {
 	return {
 		model: reply.model,
+		...(reply.requestId && { requestId: reply.requestId }),
 		...(reply.usedModel && { usedModel: reply.usedModel }),
 		...(reply.usage && { usage: reply.usage }),
 		...(reply.durationMs !== undefined && { durationMs: reply.durationMs }),

@@ -1,5 +1,6 @@
 import { streamCompletion } from "@/api/completion";
 import { mergeSources } from "@/api/sources";
+import { createUuid } from "@/lib/uuid";
 
 import { councilInstruction } from "@llmgateway/shared/council";
 
@@ -10,6 +11,8 @@ import type { ChatSettings } from "@/lib/preferences";
 /** Turns in one round; a finished round can be followed by another. */
 export const DEBATE_TURNS = 5;
 export interface DebateTurn {
+	/** Unique to this turn, and the name of its request in the gateway's log. */
+	id: string;
 	createdAt: string;
 	model: string;
 	content: string;
@@ -63,6 +66,7 @@ export async function runDebate({
 	const roundEnd = (Math.floor(turns.length / DEBATE_TURNS) + 1) * DEBATE_TURNS;
 	for (let index = turns.length; index < roundEnd && !signal.aborted; index++) {
 		let turn: DebateTurn = {
+			id: createUuid(),
 			createdAt: new Date().toISOString(),
 			model: models[index % models.length],
 			content: "",
@@ -74,6 +78,7 @@ export async function runDebate({
 		try {
 			await streamCompletion({
 				projectId,
+				requestId: turn.id,
 				model: turn.model,
 				settings,
 				signal,

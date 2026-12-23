@@ -10,9 +10,11 @@ export async function generateCanvas({
 	model,
 	prompt,
 	signal,
+	requestId,
 	onProgress,
 }: {
 	projectId: string;
+	requestId: string;
 	model: string;
 	prompt: string;
 	signal: AbortSignal;
@@ -27,6 +29,7 @@ export async function generateCanvas({
 		projectId,
 		model,
 		signal,
+		requestId,
 		messages: [
 			{ role: "system", content: catalog.prompt() },
 			{ role: "user", content: prompt.trim() },

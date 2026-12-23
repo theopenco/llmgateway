@@ -145,7 +145,7 @@ export function GroupConversation({ projectId }: { projectId: string }) {
 			<FlatList
 				{...following.listProps}
 				data={turns}
-				keyExtractor={(_, index) => String(index)}
+				keyExtractor={(turn) => turn.id}
 				contentContainerStyle={{
 					gap: 22,
 					paddingHorizontal: 18,
@@ -222,8 +222,9 @@ export function GroupConversation({ projectId }: { projectId: string }) {
 						<Text style={styles.eyebrow}>Turn {index + 1}</Text>
 						<MessageBubble
 							busy={!item.finished}
+							reportable={item.finished}
 							message={{
-								id: `turn-${index}`,
+								id: item.id,
 								role: "assistant",
 								content:
 									item.content ||
@@ -240,7 +241,7 @@ export function GroupConversation({ projectId }: { projectId: string }) {
 								documents: null,
 								sources: null,
 								tools: null,
-								metadata: { model: item.model },
+								metadata: { model: item.model, requestId: item.id },
 								sequence: index,
 								createdAt: item.createdAt,
 							}}

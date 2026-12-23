@@ -44,7 +44,9 @@ function ToolCall({
 	onAnswer?: (id: string, approved: boolean) => void;
 }) {
 	const pending = pendingTool(part);
-	const [expanded, setExpanded] = useState(pending);
+	const [chosen, setChosen] = useState<boolean>();
+	// A request opens itself for review and folds away once it is answered.
+	const expanded = chosen ?? pending;
 	const label = toolLabel(part);
 	const [status, icon] = states[part.state] ?? ["Preparing request…", "timer"];
 	return (
@@ -53,7 +55,7 @@ function ToolCall({
 				role="button"
 				aria-label={`${expanded ? "Hide" : "Show"} details for ${label}`}
 				aria-expanded={expanded}
-				onPress={() => setExpanded(!expanded)}
+				onPress={() => setChosen(!expanded)}
 				style={[styles.row, { minHeight: 40 }]}
 			>
 				<Icon
