@@ -256,7 +256,8 @@ export async function scheduleDailyModelVerifications(
 
 /**
  * A carrier's image limit was proven on one endpoint and key. When either
- * changes, test it again; the limit stays in force whatever the result.
+ * changes, test it again, once per key and endpoint; the limit stays in force
+ * whatever the result.
  */
 export async function scheduleImageLimitReverifications(): Promise<number> {
 	const listings = await db.query.providerDraftModel.findMany({
@@ -265,16 +266,10 @@ export async function scheduleImageLimitReverifications(): Promise<number> {
 			pausedAt: { isNull: true },
 			vision: { eq: true },
 			carrierMaxChatInputImages: { isNotNull: true },
-			imageLimitVerification: {
-				status: { eq: "passed" },
-				credentialSource: { eq: "carrier" },
-			},
 		},
-		with: { imageLimitVerification: true },
 	});
 	let queued = 0;
 	for (const listing of listings) {
-		const proof = listing.imageLimitVerification;
 		const limit = listing.carrierMaxChatInputImages;
 		const mapping = await db.query.modelProviderMapping.findFirst({
 			where: {
@@ -286,14 +281,17 @@ export async function scheduleImageLimitReverifications(): Promise<number> {
 			columns: { id: true },
 		});
 		const live = mapping && (await liveVerificationMapping(mapping.id));
-		if (!proof || !limit || !live) {
+		// Managed keys are ours: rotating one does not change the endpoint.
+		if (
+			!limit ||
+			!live ||
+			(await currentCredentialSource(live)) !== "carrier"
+		) {
 			continue;
 		}
 		const current = await currentVerificationTarget(live, db);
-		if (
-			!current.credentialFingerprint ||
-			current.credentialFingerprint === proof.target.credentialFingerprint
-		) {
+		const fingerprint = current.credentialFingerprint;
+		if (!fingerprint || fingerprint === listing.imageLimitFingerprint) {
 			continue;
 		}
 		const target = imageLimitVerificationTarget(
@@ -307,10 +305,10 @@ export async function scheduleImageLimitReverifications(): Promise<number> {
 				.where(
 					and(
 						eq(tables.providerDraftModel.id, listing.id),
-						eq(tables.providerDraftModel.imageLimitVerificationId, proof.id),
+						eq(tables.providerDraftModel.carrierMaxChatInputImages, limit),
 					),
 				)
-				.for("update", { skipLocked: true });
+				.for("no key update", { skipLocked: true });
 			if (!locked) {
 				return 0;
 			}
@@ -332,7 +330,10 @@ export async function scheduleImageLimitReverifications(): Promise<number> {
 			}
 			await tx
 				.update(tables.providerDraftModel)
-				.set({ imageLimitVerificationId: created.id })
+				.set({
+					imageLimitVerificationId: created.id,
+					imageLimitFingerprint: fingerprint,
+				})
 				.where(eq(tables.providerDraftModel.id, listing.id));
 			return 1;
 		});

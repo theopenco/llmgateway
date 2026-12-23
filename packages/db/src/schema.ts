@@ -6985,6 +6985,9 @@ export const providerDraftModel = snakeCase.table(
 		// The run testing, or that last tested, the carrier's image cap. No FK:
 		// the run already references this row.
 		imageLimitVerificationId: text(),
+		// Fingerprint of the key and endpoint `carrierMaxChatInputImages` was
+		// last tested on. The worker tests again when the current one differs.
+		imageLimitFingerprint: text(),
 		// Set while the carrier has taken an active listing out of service; its
 		// catalogue mappings are inactive until resumed. No review involved.
 		pausedAt: timestamp(),

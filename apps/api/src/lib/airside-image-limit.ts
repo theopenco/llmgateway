@@ -104,8 +104,10 @@ export function serializeImageLimit(
 									: "pending",
 						error:
 							run.status === "failed"
-								? (run.checks.find((check) => check.id === "image_limit")
-										?.feedback ?? run.summary)
+								? (run.checks.find(
+										(check) =>
+											check.id === "image_limit" && check.status === "failed",
+									)?.feedback ?? run.summary)
 								: null,
 						completedAt: run.completedAt?.toISOString() ?? null,
 					}
@@ -161,13 +163,13 @@ export async function setCarrierImageLimit(
 			.select({ id: tables.providerCompany.id })
 			.from(tables.providerCompany)
 			.where(eq(tables.providerCompany.id, model.providerCompanyId))
-			.for("update")
+			.for("no key update")
 			.$withCache(false);
 		const [locked] = await tx
 			.select()
 			.from(tables.providerDraftModel)
 			.where(eq(tables.providerDraftModel.id, model.id))
-			.for("update")
+			.for("no key update")
 			.$withCache(false);
 		if (!locked || locked.status === "delisted") {
 			throw new HTTPException(409, {
@@ -193,12 +195,14 @@ export async function setCarrierImageLimit(
 			.set({
 				imageLimitVerificationId,
 				...(maxChatInputImages === null
-					? { carrierMaxChatInputImages: null }
+					? { carrierMaxChatInputImages: null, imageLimitFingerprint: null }
 					: {}),
 			})
 			.where(eq(tables.providerDraftModel.id, locked.id))
 			.returning();
-		await syncAirsideModelMetadata(updated, tx);
+		if (maxChatInputImages === null) {
+			await syncAirsideModelMetadata(updated, tx);
+		}
 		return updated;
 	});
 }

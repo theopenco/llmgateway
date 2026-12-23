@@ -522,31 +522,52 @@ async function narrowReasoningEfforts(
 async function completeImageLimitTest(
 	job: VerificationRow,
 	passed: boolean,
+	credentialFingerprint: string | undefined,
 	complete: (tx: Pick<typeof db, "update">) => Promise<boolean>,
 ): Promise<void> {
 	const { maxChatInputImages } = job.target;
 	const applied = await cdb.transaction(async (tx) => {
-		// The listing before the run, the order the API takes when queueing one.
 		const [model] = await tx
 			.select()
 			.from(tables.providerDraftModel)
 			.where(eq(tables.providerDraftModel.id, job.draftModelId ?? ""))
-			.for("update")
+			.for("no key update")
 			.$withCache(false);
-		if (!(await complete(tx)) || !passed) {
+		const [running] = await tx
+			.select({ id: tables.providerModelVerification.id })
+			.from(tables.providerModelVerification)
+			.where(
+				and(
+					eq(tables.providerModelVerification.id, job.id),
+					eq(tables.providerModelVerification.status, "running"),
+					eq(tables.providerModelVerification.attempts, job.attempts),
+				),
+			)
+			.for("no key update")
+			.$withCache(false);
+		if (!running) {
 			return false;
 		}
-		// The carrier removed or replaced the limit while the test ran.
-		if (model?.imageLimitVerificationId !== job.id || !maxChatInputImages) {
-			return false;
+		// Unless the carrier removed or replaced the limit while the test ran.
+		const applies =
+			passed &&
+			Boolean(maxChatInputImages) &&
+			model?.imageLimitVerificationId === job.id;
+		if (applies) {
+			const [updated] = await tx
+				.update(tables.providerDraftModel)
+				.set({
+					carrierMaxChatInputImages: maxChatInputImages,
+					imageLimitFingerprint: credentialFingerprint,
+				})
+				.where(eq(tables.providerDraftModel.id, model.id))
+				.returning();
+			await syncAirsideModelMetadata(updated, tx);
 		}
-		const [updated] = await tx
-			.update(tables.providerDraftModel)
-			.set({ carrierMaxChatInputImages: maxChatInputImages })
-			.where(eq(tables.providerDraftModel.id, model.id))
-			.returning();
-		await syncAirsideModelMetadata(updated, tx);
-		return true;
+		// Last: the daily scheduler holds the mapping while it waits on this
+		// run's slot in the active-run index.
+		await complete(tx);
+		return applies;
 	});
 	logger.info("An Airside image limit test completed", {
 		verificationId: job.id,
@@ -687,7 +708,12 @@ export async function processNextModelVerification(
 			return completed.length > 0;
 		};
 		if (job.target.onlyChecks) {
-			await completeImageLimitTest(job, result.passed, complete);
+			await completeImageLimitTest(
+				job,
+				result.passed,
+				credential.credentialFingerprint,
+				complete,
+			);
 			return true;
 		}
 		if (!(await complete(db))) {

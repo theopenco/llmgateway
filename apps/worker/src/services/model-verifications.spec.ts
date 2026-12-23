@@ -491,6 +491,25 @@ describe("model verification worker", () => {
 			expect(await scheduleImageLimitReverifications()).toBe(0);
 			await processNextModelVerification(finish(false));
 			expect(await limits(listing)).toEqual({ carrier: 8, live: 8 });
+			// Once per endpoint: a failure is not tried again.
+			expect(await scheduleImageLimitReverifications()).toBe(0);
+
+			// The endpoint moves again while its test runs, so the run proves
+			// nothing; the newest one is still tested, after a failed run.
+			const move = async (host: string) =>
+				await db
+					.update(tables.providerClaim)
+					.set({ customBaseUrl: `https://${host}.example.com/v1` })
+					.where(eq(tables.providerClaim.providerId, listing.providerId));
+			await move("second");
+			expect(await scheduleImageLimitReverifications()).toBe(1);
+			await processNextModelVerification(async () => {
+				await move("third");
+				return await finish(true)();
+			});
+			expect(await scheduleImageLimitReverifications()).toBe(1);
+			await processNextModelVerification(finish(true));
+			expect(await scheduleImageLimitReverifications()).toBe(0);
 		});
 	});
 

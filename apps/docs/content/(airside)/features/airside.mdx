@@ -54,7 +54,7 @@ Carriers claiming a catalogue provider can also **import their catalogue models*
 
 If your endpoint refuses chat requests above a number of images, set **Images per request** when editing a vision listing: a whole number from 1 to 100, counted across every message. Leave it empty for no limit. The gateway then routes larger requests to another provider, or answers with a `400` that names the limit when there is none.
 
-- **Test:** we send your endpoint one request with exactly that many tiny images, on your [provider key](#provider-key-and-test-usage). A test that passes applies the limit at once, without review. While it is **pending**, or if it **fails**, the previous limit stays in force, and the form shows your endpoint's error. We do not test one image more: a limit below your real one is safe.
+- **Test:** we send your endpoint one request with exactly that many tiny images, on your [provider key](#provider-key-and-test-usage); a timeout is retried twice. A test that passes applies the limit at once, without review. While it is **pending**, or if it **fails**, the previous limit stays in force, and the form shows your endpoint's error. We do not test one image more: a limit below your real one is safe.
 - **Removing it:** clear the field. That applies at once, without a test.
 - **Allowance:** 5 tests per listing and 20 per company in 24 hours.
 - **Precedence:** a limit in the model catalogue comes first and cannot be edited. Next is a limit set by LLM Gateway, then yours. The form shows which one is in force. If LLM Gateway removes its limit, yours applies again.
