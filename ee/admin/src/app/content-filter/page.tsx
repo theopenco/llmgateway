@@ -2,6 +2,11 @@ import { ShieldCheck } from "lucide-react";
 import Link from "next/link";
 
 import { ChildSafetyTiers } from "@/components/child-safety-tiers";
+import {
+	ContentFilterFailedChecks,
+	ContentFilterRate,
+	ContentFilterShadows,
+} from "@/components/content-filter-coverage";
 import { ContentFilterSettingsForm } from "@/components/content-filter-settings-form";
 import { InternalClassifierCheckExport } from "@/components/internal-classifier-check-export";
 import { SignInPrompt } from "@/components/sign-in-prompt";
@@ -31,6 +36,7 @@ import {
 	getContentFilterSettings,
 	getEuContentFilterSettings,
 } from "@/lib/admin-settings";
+import { scoredLabel } from "@/lib/content-filter-coverage";
 import { contentFilterModelLabel } from "@/lib/content-filter-model";
 import {
 	MIN_SAMPLED_FOR_RATE,
@@ -51,7 +57,28 @@ const WINDOWS: { value: ContentFilterViolationsWindow; label: string }[] = [
 const SORTS: { value: ContentFilterViolationsSort; label: string }[] = [
 	{ value: "violations", label: "Most violations" },
 	{ value: "rate", label: "Highest rate" },
+	{ value: "failed", label: "Failed checks" },
+	{ value: "shadow", label: "Shadow flags" },
 ];
+
+const GAPS_HINT =
+	"Organizations whose checks failed, or that only a shadow classifier flagged, are under Failed checks and Shadow flags.";
+
+const SORT_DESCRIPTIONS: Record<ContentFilterViolationsSort, string> = {
+	violations: `Ranked by violation count. ${GAPS_HINT}`,
+	rate: `Ranked by violation rate among organizations with at least ${MIN_SAMPLED_FOR_RATE} scored requests in the window. ${GAPS_HINT}`,
+	failed:
+		"Only organizations with failed checks: those without a usable rate first, then by failed checks.",
+	shadow:
+		"Only organizations a shadow classifier flagged: those without a deciding violation first, then by the shadow classifier that flagged most.",
+};
+
+const EMPTY_MESSAGES: Record<ContentFilterViolationsSort, string> = {
+	violations: "No moderated requests in this window.",
+	rate: `No organization has ${MIN_SAMPLED_FOR_RATE} or more scored requests in this window.`,
+	failed: "No failed checks in this window.",
+	shadow: "No shadow classifier flagged a request in this window.",
+};
 
 const GROUP_BYS: { value: ContentFilterViolationsGroupBy; label: string }[] = [
 	{ value: "model", label: "By model" },
@@ -72,7 +99,7 @@ function parseWindow(value: string | undefined): ContentFilterViolationsWindow {
 }
 
 function parseSort(value: string | undefined): ContentFilterViolationsSort {
-	return value === "rate" ? "rate" : "violations";
+	return SORTS.find((sort) => sort.value === value)?.value ?? "violations";
 }
 
 function parseGroupBy(
@@ -148,11 +175,6 @@ function shortModelName(usedModel: string, usedProvider: string): string {
 		: usedModel;
 }
 
-const percentFormatter = new Intl.NumberFormat("en-US", {
-	style: "percent",
-	maximumFractionDigits: 1,
-});
-
 const usdFormatter = new Intl.NumberFormat("en-US", {
 	style: "currency",
 	currency: "USD",
@@ -198,6 +220,7 @@ export default async function ContentFilterPage({
 						window,
 						focus.usedProvider,
 						focus.usedModel,
+						sort,
 					)
 				: null,
 		]);
@@ -208,6 +231,7 @@ export default async function ContentFilterPage({
 	}
 
 	const focusLabel = focus?.usedModel ?? focus?.usedProvider;
+	const focusSort = sort === "violations" ? "rate" : sort;
 
 	// Both groupings come back in the same payload, so switching is a re-render
 	// rather than another round trip.
@@ -343,15 +367,13 @@ export default async function ContentFilterPage({
 						<div>
 							<CardTitle>Violations by organization</CardTitle>
 							<CardDescription>
-								From the hourly rollup. Sampled counts every moderated request;
-								violations are the ones over their tier&apos;s thresholds,
-								whether or not they were blocked.
-								{sort === "rate"
-									? ` Ranked by violation rate among organizations with at least ${MIN_SAMPLED_FOR_RATE} sampled requests in the window.`
-									: " Ranked by violation count."}
+								From the hourly rollup. Sampled counts the checks that returned
+								a verdict; violations are the ones over their tier&apos;s
+								thresholds, whether or not they were blocked.{" "}
+								{SORT_DESCRIPTIONS[sort]}
 							</CardDescription>
 						</div>
-						<div className="flex flex-col items-end gap-2">
+						<div className="flex flex-col gap-2 sm:shrink-0 sm:items-end">
 							<div className="flex flex-wrap items-center gap-1">
 								{WINDOWS.map((option) => (
 									<Button
@@ -384,7 +406,7 @@ export default async function ContentFilterPage({
 					</div>
 				</CardHeader>
 				<CardContent>
-					<div className="mb-4 flex flex-wrap items-center gap-6 text-sm">
+					<div className="mb-4 flex flex-wrap items-start gap-6 text-sm">
 						<div>
 							<span className="text-muted-foreground">Sampled</span>
 							<p className="text-xl font-semibold tabular-nums">
@@ -403,12 +425,23 @@ export default async function ContentFilterPage({
 								{formatNumber(violations.totals.blockedCount)}
 							</p>
 						</div>
+						<div>
+							<span className="text-muted-foreground">Failed checks</span>
+							<ContentFilterFailedChecks
+								coverage={violations.totals.coverage}
+								className="text-xl font-semibold"
+							/>
+							<p className="text-xs text-muted-foreground tabular-nums">
+								{scoredLabel(
+									violations.totals.sampledCount,
+									violations.totals.coverage,
+								)}
+							</p>
+						</div>
 					</div>
 					{violations.organizations.length === 0 ? (
 						<p className="text-sm text-muted-foreground">
-							{sort === "rate"
-								? `No organization has ${MIN_SAMPLED_FOR_RATE} or more sampled requests in this window.`
-								: "No moderated requests in this window."}
+							{EMPTY_MESSAGES[sort]}
 						</p>
 					) : (
 						<div className="overflow-x-auto">
@@ -433,6 +466,8 @@ export default async function ContentFilterPage({
 										<TableHead className="text-right">Violations</TableHead>
 										<TableHead className="text-right">Rate</TableHead>
 										<TableHead className="text-right">Blocked</TableHead>
+										<TableHead className="text-right">Failed checks</TableHead>
+										<TableHead>Shadow (not blocking)</TableHead>
 										<TableHead>Top categories</TableHead>
 										<TableHead>Top providers</TableHead>
 										<TableHead>Top categories by provider</TableHead>
@@ -472,11 +507,20 @@ export default async function ContentFilterPage({
 											<TableCell className="text-right tabular-nums">
 												{formatNumber(org.violationCount)}
 											</TableCell>
-											<TableCell className="text-right tabular-nums">
-												{percentFormatter.format(org.violationRate)}
+											<TableCell className="text-right">
+												<ContentFilterRate figures={org} />
 											</TableCell>
 											<TableCell className="text-right tabular-nums">
 												{formatNumber(org.blockedCount)}
+											</TableCell>
+											<TableCell className="text-right">
+												<ContentFilterFailedChecks
+													coverage={org.coverage}
+													mainFailure={org.mainFailure}
+												/>
+											</TableCell>
+											<TableCell>
+												<ContentFilterShadows shadows={org.shadows} />
 											</TableCell>
 											<TableCell className="text-xs text-muted-foreground">
 												{org.topCategories
@@ -604,7 +648,7 @@ export default async function ContentFilterPage({
 								{groupBy} can appear here without any single organization
 								standing out.
 								{sort === "rate"
-									? ` Ranked by violation rate among ${groupBy}s with at least ${MIN_SAMPLED_FOR_RATE} sampled requests.`
+									? ` Ranked by violation rate among ${groupBy}s with at least ${MIN_SAMPLED_FOR_RATE} scored requests.`
 									: " Ranked by violation count."}{" "}
 								Select a {groupBy} to see which organizations drive it.
 							</CardDescription>
@@ -688,8 +732,8 @@ export default async function ContentFilterPage({
 												<TableCell className="text-right tabular-nums">
 													{formatNumber(row.violationCount)}
 												</TableCell>
-												<TableCell className="text-right tabular-nums">
-													{percentFormatter.format(row.violationRate)}
+												<TableCell className="text-right">
+													<ContentFilterRate figures={row} />
 												</TableCell>
 												<TableCell className="text-right tabular-nums">
 													{formatNumber(row.blockedCount)}
@@ -709,19 +753,47 @@ export default async function ContentFilterPage({
 										Organizations on {focusLabel}
 									</p>
 									<p className="text-sm text-muted-foreground">
-										Ranked by violation rate among organizations with at least{" "}
-										{focusedOrganizations?.minSampled ?? 0} sampled requests on
-										this {groupBy}; quieter ones follow, ordered by volume.
+										{sort === "failed" || sort === "shadow"
+											? SORT_DESCRIPTIONS[sort]
+											: `Ranked by violation rate among organizations with at least ${focusedOrganizations?.minSampled ?? 0} scored requests on this ${groupBy}; the others follow, ordered by violations.`}
 									</p>
 								</div>
-								<Button asChild variant="outline" size="sm">
-									<Link href={rankingHref(window, sort, groupBy)}>Clear</Link>
-								</Button>
+								<div className="flex flex-wrap items-center gap-1">
+									{SORTS.filter((option) => option.value !== "violations").map(
+										(option) => {
+											const active = option.value === focusSort;
+											return (
+												<Button
+													key={option.value}
+													asChild
+													variant={active ? "default" : "outline"}
+													size="sm"
+												>
+													<Link
+														href={rankingHref(
+															window,
+															option.value,
+															groupBy,
+															focus,
+														)}
+													>
+														{option.label}
+													</Link>
+												</Button>
+											);
+										},
+									)}
+									<Button asChild variant="outline" size="sm">
+										<Link href={rankingHref(window, sort, groupBy)}>Clear</Link>
+									</Button>
+								</div>
 							</div>
 							{!focusedOrganizations ||
 							focusedOrganizations.organizations.length === 0 ? (
 								<p className="text-sm text-muted-foreground">
-									No moderated requests on this {groupBy} in this window.
+									{sort === "failed" || sort === "shadow"
+										? EMPTY_MESSAGES[sort]
+										: `No moderated requests on this ${groupBy} in this window.`}
 								</p>
 							) : (
 								<div className="overflow-x-auto">
@@ -733,6 +805,10 @@ export default async function ContentFilterPage({
 												<TableHead className="text-right">Violations</TableHead>
 												<TableHead className="text-right">Rate</TableHead>
 												<TableHead className="text-right">Blocked</TableHead>
+												<TableHead className="text-right">
+													Failed checks
+												</TableHead>
+												<TableHead>Shadow (not blocking)</TableHead>
 											</TableRow>
 										</TableHeader>
 										<TableBody>
@@ -762,11 +838,19 @@ export default async function ContentFilterPage({
 													<TableCell className="text-right tabular-nums">
 														{formatNumber(org.violationCount)}
 													</TableCell>
-													<TableCell className="text-right tabular-nums">
-														{percentFormatter.format(org.violationRate)}
+													<TableCell className="text-right">
+														<ContentFilterRate figures={org} />
 													</TableCell>
 													<TableCell className="text-right tabular-nums">
 														{formatNumber(org.blockedCount)}
+													</TableCell>
+													<TableCell className="text-right">
+														<ContentFilterFailedChecks
+															coverage={org.coverage}
+														/>
+													</TableCell>
+													<TableCell>
+														<ContentFilterShadows shadows={org.shadows} />
 													</TableCell>
 												</TableRow>
 											))}
