@@ -5743,6 +5743,52 @@ describe("videos", () => {
 			await expectNeutral(response);
 		});
 
+		test.each([
+			{ key: "platform", seed: seedPlatformKeys },
+			{ key: "own", seed: seedOwnKey },
+		])(
+			"a job that fails after submission follows the same rules on a $key key",
+			async ({ key, seed }) => {
+				await seed("xai");
+				const created = await submit({
+					model: "xai/grok-imagine-video-1-5",
+					size: "1280x720",
+					seconds: 6,
+					image: { image_url: "data:image/png;base64,aGVsbG8=" },
+				});
+				expect(created.status).toBe(200);
+				const { id } = await created.json();
+				const job = await db.query.videoJob.findFirst({ where: { id } });
+				const text = "Quota exceeded for projects/our-cloud-project";
+				setMockVideoStatusResponse(job!.upstreamId, 429, { error: text });
+				await db
+					.update(tables.videoJob)
+					.set({ upstreamStatusResponse: { llmgateway_poll_error_count: 4 } })
+					.where(eq(tables.videoJob.id, id));
+
+				await processPendingVideoJobs();
+
+				const response = await app.request(`/v1/videos/${id}`, { headers });
+				expect(response.status).toBe(200);
+				const body = await response.json();
+				expect(body.status).toBe("failed");
+				if (key === "platform") {
+					expect(body.error).toEqual({
+						code: "upstream_error",
+						message: PLATFORM_PROVIDER_ERROR_MESSAGE,
+					});
+				} else {
+					expect(body.error.code).toBe("poll_error");
+					expect(body.error.message).toContain(text);
+				}
+				const logs = await db.query.log.findMany();
+				expect(logs).toHaveLength(1);
+				expect(logs[0].errorDetails?.responseText).toContain(
+					`failed with status 429: {"error":"${text}"}`,
+				);
+			},
+		);
+
 		describe("guards", () => {
 			test.each([
 				{ status: 400, attempts: 1 },

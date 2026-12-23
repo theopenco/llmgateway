@@ -562,6 +562,21 @@ With your own `google-vertex` provider key, the job runs in the GCP project set 
 
 **Self-hosted credential rotation:** The gateway and worker use `GATEWAY_API_KEY_HASH_SECRET` to verify the credential that created a Kling 4.5 Preview job or a video draft. When rotating the comma-separated keyring, prepend the new secret and keep the previous one on both services for at least 14 days after the last draft signed with it, and until all jobs using it have finished, whichever is later. Other uses of the same keyring may require longer retention. Keep the original provider key and endpoint available throughout that period.
 
+### Failed jobs
+
+A failed job reports why in `error`, in this response and in the callback. It is `null` when the provider gives no reason.
+
+```json
+"error": {
+	"code": "upstream_error",
+	"message": "The upstream provider could not complete this request. Please retry later."
+}
+```
+
+- **On an LLM Gateway key**, a provider-side failure (an outage, a rate limit, a problem with the provider account) has the generic error above. A failure caused by your request, such as an invalid parameter or a content policy block, keeps the provider's reason in `message`. If that reason would expose details of our provider account, `code` is `invalid_request_error` and `message` is generic.
+- **On your own [provider key](/learn/provider-keys)**, `error` carries the provider's text and its raw error object in `details`.
+- A job that does not finish in time has `code` `timeout`.
+
 ## Download the Video
 
 Job polling and the direct `/v1/videos/{video_id}/content` endpoint require a valid key with project access and, for end-user sessions, ownership of the job’s wallet. Applicable source-IP restrictions still apply. Enabled key policies additionally check historical video access against both organization and key requirements; organization-only policies do not retroactively block historical downloads.
