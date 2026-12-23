@@ -185,6 +185,18 @@ test("a memory that could not be saved does not leave its error for the next one
 	expect(screen.queryByRole("alert")).toBeNull();
 });
 
+test("a memory stays open while it is being saved", async () => {
+	post.mockReturnValue(new Promise(() => undefined));
+	await showProject();
+	const user = userEvent.setup();
+	await user.press(screen.getByRole("button", { name: "Add memory" }));
+	await user.type(screen.getByLabelText("Memory"), "Metric units");
+	await user.press(
+		screen.getAllByRole("button", { name: "Add memory" }).at(-1)!,
+	);
+	expect(screen.getByRole("button", { name: "Cancel" })).toBeDisabled();
+});
+
 test("explains a file that failed without words meant for developers", async () => {
 	mockFiles.push(
 		{

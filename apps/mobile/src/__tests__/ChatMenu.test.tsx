@@ -4,6 +4,7 @@ import {
 	useMutation,
 } from "@tanstack/react-query";
 import {
+	act,
 	render,
 	screen,
 	userEvent,
@@ -94,3 +95,23 @@ test.each(["Delete", "Archive"])(
 		expect(toast).not.toHaveBeenCalled();
 	},
 );
+
+test("another change made before archiving settles does not keep it open", async () => {
+	let settle = (_value: unknown) => {};
+	mockChange
+		.mockImplementationOnce(
+			() =>
+				new Promise((resolve) => {
+					settle = resolve;
+				}),
+		)
+		.mockResolvedValue({});
+	await choose("Archive");
+	const user = userEvent.setup();
+	await user.press(
+		screen.getByRole("button", { name: "Conversation options" }),
+	);
+	await user.press(screen.getByRole("menuitem", { name: "Pin" }));
+	await act(async () => settle({}));
+	await waitFor(() => expect(onClosed).toHaveBeenCalledTimes(1));
+});

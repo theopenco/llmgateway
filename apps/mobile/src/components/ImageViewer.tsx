@@ -1,5 +1,5 @@
 import { useMutation } from "@tanstack/react-query";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
 	Image,
 	Modal,
@@ -96,10 +96,14 @@ export function ImageViewer({
 		},
 	});
 	const close = () => {
-		setPosition(undefined);
 		save.reset();
 		onClose();
 	};
+	useEffect(() => {
+		if (index === undefined) {
+			setPosition(undefined);
+		}
+	}, [index]);
 	const current = Math.min(position ?? index ?? 0, images.length - 1);
 	const shown = images[current];
 	const stage = height * 0.72;
@@ -172,6 +176,7 @@ export function ImageViewer({
 							</Menu>
 						</View>
 						<ScrollView
+							testID="picture-pager"
 							horizontal
 							pagingEnabled
 							showsHorizontalScrollIndicator={false}

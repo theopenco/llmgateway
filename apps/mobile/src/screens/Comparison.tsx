@@ -188,11 +188,13 @@ function Panel({
 										...withReply(
 											{
 												...localMessage("assistant", ""),
-												id: state.draft.requestId ?? "writing",
+												id: state.draftId,
 											},
 											state.draft,
 										),
-										metadata: { model: state.draft.model },
+										...(!state.unsaved && {
+											metadata: { model: state.draft.model },
+										}),
 									}}
 									busy
 									reportable={state.unsaved}

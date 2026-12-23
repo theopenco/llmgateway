@@ -493,8 +493,9 @@ export function VideoStudio({
 									prompt={shown.prompt}
 									waiting={!selected}
 									onHidden={() => {
-										if (!selectedId) {
-											generation.hide();
+										const made = generation.current?.models;
+										if (made?.some(({ jobId }) => jobId === result.jobId)) {
+											generation.hide(generation.id);
 										}
 										setSelectedId(undefined);
 									}}

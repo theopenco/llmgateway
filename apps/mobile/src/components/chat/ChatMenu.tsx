@@ -39,10 +39,24 @@ export function ChatMenu({
 	});
 	const change = (
 		body: NonNullable<Parameters<typeof update.mutate>[0]["body"]>,
-		options?: Parameters<typeof update.mutate>[1],
 	) => {
 		if (id) {
-			update.mutate({ params: { path: { id } }, body }, options);
+			update.mutate({ params: { path: { id } }, body });
+		}
+	};
+	// Its own promise: a later change would replace callbacks given to mutate.
+	const archive = async () => {
+		if (!id) {
+			return;
+		}
+		try {
+			await update.mutateAsync({
+				params: { path: { id } },
+				body: { status: "archived" },
+			});
+			onClosed?.();
+		} catch {
+			failed("archived");
 		}
 	};
 	const rename = () =>
@@ -116,14 +130,7 @@ export function ChatMenu({
 					icon: "archive",
 					section: "end",
 					disabled: chat.answering,
-					onPress: () =>
-						change(
-							{ status: "archived" },
-							{
-								onSuccess: () => onClosed?.(),
-								onError: () => failed("archived"),
-							},
-						),
+					onPress: () => void archive(),
 				},
 				!!id && {
 					title: "Delete",

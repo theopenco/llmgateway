@@ -348,9 +348,7 @@ export function AudioStudio({
 									prompt={shown.prompt}
 									reference={`audio:${selectedId ?? generation.id}`}
 									onHidden={() => {
-										if (!selectedId) {
-											generation.hide();
-										}
+										generation.hide(selectedId ?? generation.id);
 										setSelectedId(undefined);
 									}}
 								/>

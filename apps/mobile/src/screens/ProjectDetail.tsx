@@ -303,6 +303,7 @@ export function ProjectDetail({
 				visible={!!memory}
 				title={memory?.id ? "Edit memory" : "New memory"}
 				closeLabel="Cancel"
+				closeDisabled={saveMemory.isPending}
 				onClose={() => setMemory(undefined)}
 			>
 				<Field

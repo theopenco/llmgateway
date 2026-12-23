@@ -76,7 +76,11 @@ test("a result the person hid does not come back when its save fails", async () 
 	await act(async () => {
 		id = result.current.show("picture");
 	});
-	await act(async () => result.current.hide());
+	await act(async () => result.current.hide(id));
+	// Hiding another one must not bring this one back.
+	await act(async () => {
+		result.current.hide(result.current.show("next"));
+	});
 	await act(async () => result.current.finish(id, "picture"));
 	await act(async () => fail());
 	expect(result.current).toMatchObject({
@@ -84,6 +88,17 @@ test("a result the person hid does not come back when its save fails", async () 
 		unsaved: false,
 		error: null,
 	});
+});
+
+test("hiding an entry of the history leaves another result on screen", async () => {
+	const result = await studio(jest.fn(async () => undefined));
+	await act(async () => {
+		result.current.show("recording");
+	});
+	await act(async () => result.current.hide("older"));
+	expect(result.current.current).toBe("recording");
+	await act(async () => result.current.hide(result.current.id));
+	expect(result.current.current).toBeUndefined();
 });
 
 test("a result comes back when its save fails after the studio was cleared", async () => {

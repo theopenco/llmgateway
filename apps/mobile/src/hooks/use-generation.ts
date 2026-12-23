@@ -26,7 +26,7 @@ export function useGeneration<T>(
 		shown?: Filed<T>;
 		unsaved?: Filed<T>;
 	}>({});
-	const hiddenRef = useRef<string>(undefined);
+	const hiddenRef = useRef(new Set<string>());
 	const save = useMutation({
 		// A change waits until the result it belongs to is in history.
 		scope: { id: path },
@@ -65,10 +65,12 @@ export function useGeneration<T>(
 				go();
 			}),
 		clear,
-		/** Takes a result away for good, also when it cannot be saved. */
-		hide: () => {
-			hiddenRef.current = shown?.id;
-			setWork({});
+		/** Keeps a result away for good, also when it cannot be saved. */
+		hide: (id: string | undefined) => {
+			if (id) {
+				hiddenRef.current.add(id);
+				setWork((now) => (now.shown?.id === id ? {} : now));
+			}
 		},
 		/** Shows new work and names it. */
 		show: (value: T) => {
@@ -83,7 +85,7 @@ export function useGeneration<T>(
 		finish: (id: string, value: T) => {
 			const entry = { id, value };
 			update(id, value);
-			if (hiddenRef.current !== id) {
+			if (!hiddenRef.current.has(id)) {
 				setWork((now) => ({ ...now, unsaved: entry }));
 			}
 			save.mutate(entry);

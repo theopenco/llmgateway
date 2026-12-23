@@ -352,9 +352,7 @@ export function ImageStudio({
 						reference={`image:${selectedId ?? generation.id}`}
 						busy={busy}
 						onHidden={() => {
-							if (!selectedId) {
-								generation.hide();
-							}
+							generation.hide(selectedId ?? generation.id);
 							setSelectedId(undefined);
 						}}
 						onEdit={(image) => {
