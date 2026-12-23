@@ -447,6 +447,7 @@ export async function classifyRequest(
 		const upstreamText = await upstreamResponse.text();
 		reportContentFilterCredentialResult(
 			credential,
+			JEV_CLASSIFIER_MODEL,
 			upstreamResponse.status,
 			upstreamText,
 		);

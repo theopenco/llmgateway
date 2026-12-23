@@ -185,7 +185,12 @@ export async function planWebSearch(
 			res = await send();
 		}
 		const errorBody = res.ok ? undefined : await res.text();
-		reportContentFilterCredentialResult(credential, res.status, errorBody);
+		reportContentFilterCredentialResult(
+			credential,
+			WEB_SEARCH_PLANNER_MODEL,
+			res.status,
+			errorBody,
+		);
 		if (errorBody !== undefined) {
 			logger.warn("Web search planner failed", {
 				requestId,

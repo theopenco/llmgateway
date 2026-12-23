@@ -397,7 +397,12 @@ export async function runInternalWebSearch(
 		}
 		const errorBody = res.ok ? undefined : await res.text();
 		if (platform) {
-			reportContentFilterCredentialResult(platform, res.status, errorBody);
+			reportContentFilterCredentialResult(
+				platform,
+				`${engine}-web-search`,
+				res.status,
+				errorBody,
+			);
 		}
 		if (errorBody !== undefined) {
 			logger.error("Internal web search failed", {

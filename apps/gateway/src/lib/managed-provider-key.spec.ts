@@ -1,4 +1,12 @@
-import { afterAll, afterEach, beforeEach, describe, expect, it } from "vitest";
+import {
+	afterAll,
+	afterEach,
+	beforeEach,
+	describe,
+	expect,
+	it,
+	vi,
+} from "vitest";
 
 import {
 	hasContentFilterCredential,
@@ -7,10 +15,12 @@ import {
 	resetContentFilterCredentialCooldowns,
 	resolveContentFilterCredential,
 } from "@/chat/tools/content-filter-credential.js";
+import { checkOpenAIContentFilter } from "@/chat/tools/openai-content-filter.js";
 import { resolvePlatformCredential } from "@/chat/tools/resolve-platform-credential.js";
 
 import {
 	encryptProviderKeyForStorage,
+	INTERNAL_CREDENTIAL_CALLS_KEY,
 	readProviderKey,
 } from "@llmgateway/actions";
 import { redisClient, waitForSwrMirrorWrites } from "@llmgateway/cache";
@@ -260,7 +270,7 @@ describe("managed credential traffic scope", () => {
 
 		const internal = { id: "internal", internalOnly: true };
 		for (let index = 0; index < 3; index++) {
-			reportContentFilterCredentialResult(internal, 500);
+			reportContentFilterCredentialResult(internal, "test-model", 500);
 		}
 		expect(await resolveInternal()).toBe("shared");
 		// A rate-limited healthy key still beats a dead one, and a dead one beats
@@ -282,8 +292,91 @@ describe("managed credential traffic scope", () => {
 
 	it("tracks no health for a shared credential", async () => {
 		await insertManaged({ id: "shared" });
-		reportContentFilterCredentialResult({ id: "shared" }, 401);
+		reportContentFilterCredentialResult({ id: "shared" }, "test-model", 401);
 		expect(isTrackedKeyHealthy("shared")).toBe(true);
+	});
+
+	/** Counts by `key|outcome|model`, without the leading hour. */
+	async function internalCallCounts() {
+		const hash = await redisClient.hgetall(INTERNAL_CREDENTIAL_CALLS_KEY);
+		return Object.fromEntries(
+			Object.entries(hash).map(([field, count]) => [
+				field.slice(field.indexOf("|") + 1),
+				Number(count),
+			]),
+		);
+	}
+
+	it("counts every moderation attempt on the credential it ran on", async () => {
+		await insertManaged({ id: "shared" });
+		await insertManaged({ id: "internal", trafficScope: "internal" });
+		const fetchMock = vi
+			.fn<typeof fetch>()
+			.mockResolvedValueOnce(
+				new Response('{"error":{"message":"Rate limit reached"}}', {
+					status: 429,
+				}),
+			)
+			.mockImplementation(
+				async () =>
+					new Response(
+						'{"model":"omni-moderation-latest","results":[{"category_scores":{"violence":0.01}}]}',
+					),
+			);
+		vi.stubGlobal("fetch", fetchMock);
+		try {
+			const result = await checkOpenAIContentFilter(
+				[{ role: "user", content: "hello" }],
+				{
+					requestId: "req",
+					organizationId: ORG_ID,
+					projectId: "project",
+					apiKeyId: "key",
+				},
+			);
+			expect(result.errors).toEqual([]);
+			expect(result.results).toHaveLength(1);
+		} finally {
+			vi.unstubAllGlobals();
+		}
+		await vi.waitFor(async () =>
+			expect(await internalCallCounts()).toEqual({
+				"internal|upstream_error|omni-moderation-latest": 1,
+				"shared|ok|omni-moderation-latest": 1,
+			}),
+		);
+	});
+
+	it.each([
+		[200, undefined, "ok"],
+		[0, undefined, "upstream_error"],
+		[429, undefined, "upstream_error"],
+		[503, undefined, "upstream_error"],
+		[401, undefined, "gateway_error"],
+		[400, "Invalid image format", "client_error"],
+		[400, "The response was filtered: ResponsibleAIPolicyViolation", "ok"],
+	])("counts a %i (%s) as %s", async (status, errorText, outcome) => {
+		reportContentFilterCredentialResult(
+			{ id: "shared" },
+			"test-model",
+			status,
+			errorText,
+		);
+		await vi.waitFor(async () =>
+			expect(await internalCallCounts()).toEqual({
+				[`shared|${outcome}|test-model`]: 1,
+			}),
+		);
+	});
+
+	it("counts nothing for an env credential, which has no dashboard row", async () => {
+		reportContentFilterCredentialResult({ id: "env:0" }, "test-model", 200);
+		reportContentFilterCredentialResult({ id: "shared" }, "test-model", 200);
+		await vi.waitFor(async () =>
+			expect(await internalCallCounts()).toEqual({
+				"shared|ok|test-model": 1,
+			}),
+		);
 	});
 });
 
