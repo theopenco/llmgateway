@@ -252,6 +252,41 @@ describe("admin rate limits on /v1/moderations", () => {
 		});
 	});
 
+	test("a lax limit of 0 still serves requests that name the provider", async () => {
+		await addLimit({ maxRpm: 0, mode: "lax" });
+
+		expect((await moderate()).status).toBe(429);
+		expect(upstreamKeys).toEqual([]);
+		expect((await moderate(NAMED_MODEL)).status).toBe(200);
+		expect(upstreamKeys).toHaveLength(1);
+	});
+
+	test.each(["credits", "hybrid"] as const)(
+		"a rejected request takes no round-robin turn in %s mode",
+		async (mode) => {
+			await harness.setProjectMode(mode);
+			for (const [sortOrder, id] of ["pool-a", "pool-b"].entries()) {
+				await db.insert(tables.providerKey).values({
+					id,
+					provider: "openai",
+					managed: true,
+					organizationId: null,
+					sortOrder,
+					selectionStrategy: "round_robin",
+					config: { baseUrl: harness.mockServerUrl },
+					...encryptProviderKeyForStorage(`sk-${id}`, id, null),
+				});
+			}
+			await addLimit();
+
+			expect((await moderate()).status).toBe(200);
+			expect((await moderate()).status).toBe(429);
+			await redisClient.del(counterKey("org-id", MODERATION_MODEL));
+			expect((await moderate()).status).toBe(200);
+			expect(upstreamKeys).toEqual(["Bearer sk-pool-a", "Bearer sk-pool-b"]);
+		},
+	);
+
 	test("a failed log write does not hide the 503", async () => {
 		await addLimit({ maxRpm: 0 });
 		vi.spyOn(redisClient, "lpush").mockRejectedValue(

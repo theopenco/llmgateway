@@ -8,6 +8,8 @@ import { insertLog } from "@/lib/logs.js";
 import {
 	checkProviderRateLimit,
 	describeProviderRateLimitRejection,
+	getProviderRateLimitBypassReason,
+	peekProviderRateLimit,
 } from "@/lib/provider-rate-limit.js";
 
 import { logger, toError } from "@llmgateway/logger";
@@ -18,6 +20,32 @@ import {
 
 import type { createLogEntry } from "@/chat/tools/create-log-entry.js";
 import type { Context } from "hono";
+
+// Moderation has no sessions, so naming the provider is the only exemption.
+function namesProvider(requestedModel: string): boolean {
+	return requestedModel.startsWith(`${MODERATION_PROVIDER_ID}/`);
+}
+
+/**
+ * Whether the admin caps have room for the request, without taking a slot. Only
+ * then may its credential selection reserve a round-robin turn.
+ */
+export async function hasModerationRateLimitRoom(
+	organizationId: string,
+	requestedModel: string,
+): Promise<boolean> {
+	const peek = await peekProviderRateLimit(
+		organizationId,
+		MODERATION_PROVIDER_ID,
+		MODERATION_MODEL_ID,
+	);
+	return (
+		peek.allowed ||
+		getProviderRateLimitBypassReason(peek, {
+			explicitProvider: namesProvider(requestedModel),
+		}) !== undefined
+	);
+}
 
 /**
  * Apply the admin caps to a moderation request as chat does to one without a
@@ -32,10 +60,7 @@ export async function enforceModerationRateLimit(
 		retentionLevel: "retain" | "none";
 	},
 ): Promise<void> {
-	// Moderation has no sessions, so naming the provider is the only exemption.
-	const explicitProvider = options.requestedModel.startsWith(
-		`${MODERATION_PROVIDER_ID}/`,
-	);
+	const explicitProvider = namesProvider(options.requestedModel);
 	const result = await checkProviderRateLimit(
 		options.organizationId,
 		MODERATION_PROVIDER_ID,

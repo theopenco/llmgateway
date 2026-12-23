@@ -72,7 +72,10 @@ import { models } from "@llmgateway/models";
 import { MODERATION_MODEL_ID } from "@llmgateway/shared";
 import { getClientIpFromRequest } from "@llmgateway/shared/client-ip";
 
-import { enforceModerationRateLimit } from "./rate-limit.js";
+import {
+	enforceModerationRateLimit,
+	hasModerationRateLimitRoom,
+} from "./rate-limit.js";
 
 import type { ServerTypes } from "@/vars.js";
 import type { InferSelectModel, tables } from "@llmgateway/db";
@@ -496,6 +499,11 @@ moderations.openapi(createModeration, async (c): Promise<any> => {
 	// this org's env-credential reads. Undefined = base vars only.
 	const envVariant = getLicensedOrganizationEnvVariant(organization);
 
+	const advanceRoundRobin = await hasModerationRateLimitRoom(
+		project.organizationId,
+		requestedModel,
+	);
+
 	let providerKey: InferSelectModel<typeof tables.providerKey> | undefined;
 	let managedKey: InferSelectModel<typeof tables.providerKey> | undefined;
 	let usedToken: string | undefined;
@@ -531,6 +539,7 @@ moderations.openapi(createModeration, async (c): Promise<any> => {
 			organizationId: project.organizationId,
 			region: undefined,
 			requiresServiceTier: false,
+			advanceRoundRobin,
 		});
 		managedKey = platformCredential.managedKey;
 		usedToken = platformCredential.token;
@@ -560,6 +569,7 @@ moderations.openapi(createModeration, async (c): Promise<any> => {
 				organizationId: project.organizationId,
 				region: undefined,
 				requiresServiceTier: false,
+				advanceRoundRobin,
 			});
 			managedKey = platformCredential.managedKey;
 			usedToken = platformCredential.token;
