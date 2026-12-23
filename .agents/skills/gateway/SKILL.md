@@ -62,18 +62,36 @@ health of an internal-only credential.
 Keep `apps/gateway/src/chat/tools/get-finish-reason-from-error.ts` conservative.
 
 A provider's 409 or 429 should never reach the customer as 409/429; only LLM
-Gateway's own limits answer 429. In chat a provider 429 is `upstream_error`
-(`get-finish-reason-from-error.ts:50-52`), so the gateway retries and falls back;
-with nothing left, non-streaming chat answers 500 (`chat.ts:16758-16781`) or
-502 "All provider attempts failed" (`chat.ts:16813-16828`), and streaming chat
-sends an SSE `error` event. That is intended. A request pinned to a provider we
-switched off (cap of 0) is our failure too: 5xx naming the pin
-(`pinned-provider-error.ts`), never a 429. Exception: a blocked safety
-identifier is `client_error` whatever the status (see below) and is never
-retried. Not yet aligned: a provider 409 is `client_error` and passed through
-(`chat.ts:16743-16755`), and transcriptions return the upstream status,
-429 included, when no other credential is left
-(`transcriptions/transcriptions.ts:1182-1188`).
+Gateway's own limits answer 429. In chat a provider 409 or 429 is
+`upstream_error` (`getFinishReasonFromError`), so the gateway retries and falls
+back; with nothing left, non-streaming chat answers 500 or 502 "All provider
+attempts failed", and streaming chat sends an SSE `error` event. That is
+intended. A request pinned to a provider we switched off (cap of 0) is our
+failure too: 5xx naming the pin (`pinned-provider-error.ts`), never a 429.
+Exception: a blocked safety identifier is `client_error` whatever the status
+(see below) and is never retried.
+
+The non-chat endpoints (moderations, embeddings, speech, transcriptions, OCR,
+rerank, search, decisions) rotate to the provider's other keys, then pass the
+terminal upstream answer through `providerAccountErrorResponse`
+(`lib/provider-account-errors.ts`). On a platform key anything classed
+`gateway_error` or `upstream_error` answers 5xx with neutral text (4xx becomes
+502); a client error that mentions keys, billing or projects keeps its status
+but loses the text. On a customer's own key an account error is a 502 with the
+provider's text. Real client errors pass through, as does a 403 for a raw voice
+id the customer sent. `Retry-After` on the 502 means throttled: the batch worker
+requeues without counting the attempt, so keep it off other 502s.
+`x-should-retry: false` stops pointless SDK retries. New endpoints call the
+helper the same way. Not yet aligned: chat, which still returns the provider's
+text on platform keys.
+
+`/v1/videos` does the same once key rotation and provider fallback are
+exhausted. `fetchUpstreamJson` throws `UpstreamVideoError` with the upstream
+headers and raw body, also for an error inside an HTTP 200; a provider with its
+own shape for those passes a reader (`readMinimaxVideoError`). The route writes
+the log row itself, because the rejection log skips 5xx answers. Fal and Kling
+preview submissions rotate only on 401, 403 or our own key cap, since any other
+failure may already be charged.
 
 Generic 4xx wording such as "X is not supported for this model" or
 `unsupported_content_type` stays a client error: users sending wrong requests

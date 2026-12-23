@@ -79,6 +79,7 @@ export interface ContentFilterSettingsInput {
 	preserveImagesMinorsThreshold: number;
 	hashFlaggedPayloadImages: boolean;
 	storeImageHashes?: boolean;
+	storeVideoHashes?: boolean;
 	imageSafety: {
 		enabled: boolean;
 		enforce: boolean;
@@ -90,6 +91,7 @@ export interface ContentFilterSettingsInput {
 	videoSafety: {
 		enabled: boolean;
 		enforce: boolean;
+		sendVideos: boolean;
 		timeoutMs: number;
 		failMode: "open" | "closed_low_trust" | "closed";
 		allowInEu: boolean;

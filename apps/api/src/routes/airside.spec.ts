@@ -14,6 +14,7 @@ import {
 	readProviderKey,
 	openAirsideInference,
 	signAirsideInferenceResponse,
+	syncAirsideModelMetadata,
 } from "@llmgateway/actions";
 import {
 	db,
@@ -3891,6 +3892,212 @@ describe("airside provider portal", () => {
 			.set({ providerId: "deepinfra", modelName: "hy4-flash" })
 			.where(eq(tables.providerDraftModel.id, model.id));
 		const declared = await setLimit(100);
+		expect(declared.status).toBe(409);
+		expect(await declared.text()).toContain("sets this limit to 30");
+	});
+
+	it("keeps the daily image limit allowance when drafts are deleted", async () => {
+		await setUserEmail("ops@mistral.ai");
+		const company = await createCompany(cookie);
+		await claimProvider(cookie, company.id);
+		await activateClaim();
+		const statuses: number[] = [];
+		// Deleting a draft deletes its tests, which the allowance counts.
+		for (let round = 0; round < 5; round++) {
+			const created = await createModel(cookie, company.id, { vision: true });
+			expect(created.status).toBe(201);
+			const { model } = await created.json();
+			for (let test = 0; test < 5; test++) {
+				const res = await app.request(
+					`/airside/models/${model.id}/image-limit`,
+					json(cookie, { maxChatInputImages: 100 }, "PUT"),
+				);
+				statuses.push(res.status);
+				await db
+					.update(tables.providerModelVerification)
+					.set({ status: "failed", completedAt: new Date() })
+					.where(eq(tables.providerModelVerification.draftModelId, model.id));
+			}
+			const deleted = await app.request(`/airside/models/${model.id}`, {
+				method: "DELETE",
+				headers: { Cookie: cookie },
+			});
+			expect(await deleted.json()).toEqual({ status: "deleted" });
+		}
+		const accepted = statuses.filter((status) => status === 200);
+		expect(accepted.length).toBeLessThanOrEqual(20);
+		expect(new Set(statuses)).toEqual(new Set([409]));
+	});
+
+	it("tests a carrier's image limit before it applies, below an admin's", async () => {
+		process.env.ADMIN_FULL_ACCESS_EMAILS = "ops@mistral.ai";
+		await setUserEmail("ops@mistral.ai");
+		const company = await createCompany(cookie);
+		await claimProvider(cookie, company.id);
+		await activateClaim();
+		const pricing = { inputPrice: "2e-6", outputPrice: "6e-6" };
+		const created = await createModel(cookie, company.id, {
+			vision: true,
+			pricing,
+		});
+		const { model } = await created.json();
+		await app.request(
+			`/admin/airside/filings/${model.pendingFiling.id}/approve`,
+			json(cookie),
+		);
+		const put = async (maxChatInputImages: unknown, as = cookie) =>
+			await app.request(
+				`/airside/models/${model.id}/image-limit`,
+				json(as, { maxChatInputImages }, "PUT"),
+			);
+		const live = async () =>
+			(
+				await db.query.modelProviderMapping.findFirst({
+					where: { modelId: { eq: "mistral-large-3" } },
+				})
+			)?.maxChatInputImages;
+		// What the worker writes when a test ends.
+		const settle = async (passed: boolean, value: number) => {
+			const row = await db.query.providerDraftModel.findFirst({
+				where: { id: { eq: model.id } },
+			});
+			await db
+				.update(tables.providerModelVerification)
+				.set({
+					status: passed ? "passed" : "failed",
+					completedAt: new Date(),
+					checks: [
+						{
+							id: "image_limit",
+							label: "Images per request",
+							status: passed ? "passed" : "failed",
+							feedback: passed ? "Passed" : "Too many images",
+						},
+					],
+				})
+				.where(
+					eq(
+						tables.providerModelVerification.id,
+						row!.imageLimitVerificationId!,
+					),
+				);
+			if (passed) {
+				const [updated] = await db
+					.update(tables.providerDraftModel)
+					.set({ carrierMaxChatInputImages: value })
+					.where(eq(tables.providerDraftModel.id, model.id))
+					.returning();
+				await syncAirsideModelMetadata(updated);
+			}
+		};
+		const imageLimit = async () => {
+			const res = await app.request(
+				`/airside/models?providerCompanyId=${company.id}`,
+				{ headers: { Cookie: cookie } },
+			);
+			return (await res.json()).models[0];
+		};
+
+		for (const invalid of [0, 1.5, 101, "8"]) {
+			expect((await put(invalid)).status).toBe(400);
+		}
+		const outsider = await createSecondUser("outsider@example.com");
+		expect((await put(8, outsider)).status).toBe(404);
+
+		const queued = await put(8);
+		expect(queued.status).toBe(200);
+		expect((await queued.json()).model.imageLimit).toMatchObject({
+			inForce: null,
+			source: null,
+			carrier: null,
+			test: { value: 8, status: "pending" },
+		});
+		expect(await live()).toBeNull();
+		expect((await put(9)).status).toBe(409);
+		// Removing the limit cancels its queued test, so another can start.
+		const cancelled = await put(null);
+		expect((await cancelled.json()).model.imageLimit.test).toBeNull();
+		expect((await put(8)).status).toBe(200);
+		// The test proves only the limit, so it is no preflight.
+		expect((await imageLimit()).latestVerification?.checks ?? []).not.toEqual(
+			expect.arrayContaining([expect.objectContaining({ id: "image_limit" })]),
+		);
+
+		await settle(true, 8);
+		expect((await imageLimit()).imageLimit).toMatchObject({
+			inForce: 8,
+			source: "carrier",
+			test: { value: 8, status: "verified" },
+		});
+		expect(await live()).toBe(8);
+
+		expect((await put(20)).status).toBe(200);
+		expect(await live()).toBe(8);
+		await settle(false, 20);
+		expect((await imageLimit()).imageLimit).toMatchObject({
+			inForce: 8,
+			carrier: 8,
+			test: { value: 20, status: "failed", error: "Too many images" },
+		});
+
+		const admin = async (maxChatInputImages: number | null) =>
+			await app.request(
+				`/admin/airside/listings/${model.id}`,
+				json(cookie, { maxChatInputImages }, "PATCH"),
+			);
+		expect((await admin(5)).status).toBe(200);
+		expect((await imageLimit()).imageLimit).toMatchObject({
+			inForce: 5,
+			source: "admin",
+			carrier: 8,
+		});
+		expect(await live()).toBe(5);
+		expect((await admin(null)).status).toBe(200);
+		expect(await live()).toBe(8);
+
+		const update = await app.request(
+			`/airside/models/${model.id}/price-filings`,
+			json(cookie, { ...pricing, inputPrice: "4e-6" }),
+		);
+		await app.request(
+			`/admin/airside/filings/${(await update.json()).filing.id}/approve`,
+			json(cookie),
+		);
+		expect(await live()).toBe(8);
+		await app.request(
+			`/admin/airside/listings/${model.id}/delist`,
+			json(cookie),
+		);
+		await passPreflight(model.id);
+		await app.request(`/airside/models/${model.id}/relist`, json(cookie));
+		await app.request(
+			`/admin/airside/listings/${model.id}/relist/approve`,
+			json(cookie),
+		);
+		expect(await live()).toBe(8);
+		expect((await imageLimit()).imageLimit.test.status).toBe("failed");
+
+		// Three tests are used up; two more reach the daily allowance.
+		for (const value of [9, 10]) {
+			expect((await put(value)).status).toBe(200);
+			await settle(false, value);
+		}
+		expect((await put(12)).status).toBe(429);
+
+		const removed = await put(null);
+		expect((await removed.json()).model.imageLimit).toEqual({
+			inForce: null,
+			source: null,
+			carrier: null,
+			test: null,
+		});
+		expect(await live()).toBeNull();
+
+		await db
+			.update(tables.providerDraftModel)
+			.set({ providerId: "deepinfra", modelName: "hy4-flash" })
+			.where(eq(tables.providerDraftModel.id, model.id));
+		const declared = await put(8);
 		expect(declared.status).toBe(409);
 		expect(await declared.text()).toContain("sets this limit to 30");
 	});

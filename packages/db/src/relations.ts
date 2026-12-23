@@ -839,6 +839,10 @@ export const relations = defineRelations(schema, (r) => ({
 			from: r.providerDraftModel.id,
 			to: r.providerModelVerification.draftModelId,
 		}),
+		imageLimitVerification: r.one.providerModelVerification({
+			from: r.providerDraftModel.imageLimitVerificationId,
+			to: r.providerModelVerification.id,
+		}),
 	},
 	providerPriceFiling: {
 		draftModel: r.one.providerDraftModel({

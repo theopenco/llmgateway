@@ -31,6 +31,7 @@ import { primeIntellectModels } from "./models/prime-intellect.js";
 import { quiverModels } from "./models/quiver.js";
 import { recraftModels } from "./models/recraft.js";
 import { reflectionModels } from "./models/reflection.js";
+import { resembleModels } from "./models/resemble.js";
 import { sakanaModels } from "./models/sakana.js";
 import { stepfunModels } from "./models/stepfun.js";
 import { tencentModels } from "./models/tencent.js";
@@ -1044,6 +1045,12 @@ export interface ProviderModelMapping {
 	 */
 	rerank?: boolean;
 	/**
+	 * Scale of the scores the upstream returns. `logit` scores are passed
+	 * through a sigmoid so `relevance_score` stays between 0 and 1; unset means
+	 * the upstream already returns probabilities.
+	 */
+	rerankScoreType?: "logit";
+	/**
 	 * Whether this model uses a dedicated typed-decision API (OpenAI Decisions,
 	 * TypeSafe System One). When true, requests are routed to the gateway's
 	 * /v1/decisions endpoint (TypeSafe models also on the legacy /v1/systemone),
@@ -1068,6 +1075,12 @@ export interface ProviderModelMapping {
 	 * used as the default when the caller does not specify a `voice`.
 	 */
 	supportedVoices?: string[];
+	/**
+	 * ISO 639-1 languages of a speech model that must be told the language of
+	 * the input (`language` on /v1/audio/speech). The first entry is the
+	 * default. Leave unset on models that detect the language themselves.
+	 */
+	supportedSpeechLanguages?: string[];
 	/**
 	 * Gemini TTS models that read `text` verbatim: speech `instructions` are sent
 	 * as `speechMetadata.style` instead of being prefixed to the input.
@@ -1282,6 +1295,7 @@ export const models = [
 	...zaiModels,
 	...elevenlabsModels,
 	...canopylabsModels,
+	...resembleModels,
 	...typesafeModels,
 	...thinkingmachinesModels,
 	...stepfunModels,

@@ -6,6 +6,7 @@ import {
 	standardErrorResponses,
 } from "@/lib/error-schemas.js";
 import { usageCostSchema } from "@/lib/usage-cost.js";
+import { parseVideoDataUrl, type RequestVideo } from "@/lib/video-hash.js";
 
 import {
 	fromGeminiAnswers,
@@ -191,6 +192,23 @@ const decisionResponseSchema = z
 		description: "One typed answer per question, in question order.",
 	});
 
+/** Base64 `data:video/*` file parts, in input order. */
+function listDecisionVideos(input: DecisionInput): RequestVideo[] {
+	if (typeof input === "string") {
+		return [];
+	}
+	return input
+		.flatMap((message) =>
+			typeof message.content === "string" ? [] : message.content,
+		)
+		.flatMap((part) =>
+			part.type === "input_file" && parseVideoDataUrl(part.file_data)
+				? [part.file_data]
+				: [],
+		)
+		.map((url, index) => ({ index, url }));
+}
+
 /** Request summary for the log; image data is replaced by a placeholder. */
 function summarizeInput(input: DecisionInput): string {
 	const text =
@@ -358,6 +376,7 @@ decisions.openapi(createDecision, async (c): Promise<any> => {
 		rawBody,
 		requestedModel: request.model,
 		hasImageInput: decisionInputHasPart(request.input, "input_image"),
+		inputVideos: listDecisionVideos(request.input),
 		logSummary: `input: ${summarizeInput(request.input)}\nquestions: ${request.questions
 			.map(
 				(question, index) =>

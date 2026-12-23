@@ -328,14 +328,15 @@ describe("api-key-health", () => {
 			});
 		});
 
-		it("should still track 404 and 429 for uptime routing", () => {
+		it("should still track 404, 409 and 429 for uptime routing", () => {
 			reportKeyError("LLM_OPENAI_API_KEY", 0, 404);
+			reportKeyError("LLM_OPENAI_API_KEY", 0, 409);
 			reportKeyError("LLM_OPENAI_API_KEY", 0, 429);
 
 			expect(getKeyMetrics("LLM_OPENAI_API_KEY", 0)).toMatchObject({
 				uptime: 0,
-				totalRequests: 2,
-				consecutiveErrors: 2,
+				totalRequests: 3,
+				consecutiveErrors: 3,
 				permanentlyBlacklisted: false,
 			});
 		});

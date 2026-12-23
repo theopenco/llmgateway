@@ -194,6 +194,9 @@ describe("sync-models", () => {
 					status: "active",
 					// Set by an admin; the catalogue declares no limit here.
 					catalogueMetadata: { maxChatInputImages: 8, maxTemperature: 2 },
+					// The carrier's own tested limit, which the admin's overrides.
+					carrierMaxChatInputImages: 12,
+					imageLimitVerificationId: "sync-image-limit-run",
 				})
 				.returning();
 			listingId = listing.id;
@@ -301,6 +304,10 @@ describe("sync-models", () => {
 				maxTemperature: 1,
 				supportsDeveloperRole: false,
 				maxChatInputImages: 8,
+			});
+			expect(listing).toMatchObject({
+				carrierMaxChatInputImages: 12,
+				imageLimitVerificationId: "sync-image-limit-run",
 			});
 
 			const [listedMapping] = await db

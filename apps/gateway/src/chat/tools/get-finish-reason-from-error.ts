@@ -47,8 +47,9 @@ export function getFinishReasonFromError(
 		return "upstream_error";
 	}
 
-	// 429 is a rate limit from the upstream provider, not a client error
-	if (statusCode === 429) {
+	// 429 is a rate limit and 409 a conflict on the upstream provider account,
+	// not a client error: retry elsewhere, never pass the status through.
+	if (statusCode === 429 || statusCode === 409) {
 		return "upstream_error";
 	}
 
