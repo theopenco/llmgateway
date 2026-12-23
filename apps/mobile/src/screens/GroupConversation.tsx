@@ -1,40 +1,83 @@
 import { useMutation } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
-import {
-	FlatList,
-	Keyboard,
-	KeyboardAvoidingView,
-	Share,
-	Text,
-	View,
-} from "react-native";
+import { FlatList, Keyboard, Share, Text, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
+import { queryClient } from "@/api/client";
 import { DEBATE_TURNS, runDebate } from "@/api/debate";
 import { ChatSettings } from "@/components/ChatSettings";
+import { Composer } from "@/components/Composer";
+import { IdeaList } from "@/components/IdeaList";
 import { MessageBubble } from "@/components/MessageBubble";
-import { ModelPicker } from "@/components/ModelPicker";
-import { Button, ErrorNotice, Field, styles } from "@/components/ui";
+import { ModelSheet } from "@/components/ModelPicker";
+import { Thinking } from "@/components/Thinking";
+import {
+	Button,
+	ErrorNotice,
+	Glass,
+	IconButton,
+	KeyboardFrame,
+	ListRow,
+	ListSection,
+	ModelMark,
+	styles,
+} from "@/components/ui";
+import { useHeaderActions } from "@/hooks/use-header-actions";
+import { useModels } from "@/hooks/use-models";
+import { findModel, modelName } from "@/lib/models";
 import { defaultChatSettings, usePreferences } from "@/lib/preferences";
+import { readingWidth } from "@/lib/theme";
 import { useFollowingList } from "@/lib/use-following-list";
 
 import type { DebateTurn } from "@/api/debate";
 
+interface Council {
+	models: string[];
+	topic: string;
+	turns: DebateTurn[];
+}
+
+const maxMembers = 5;
+const topics = [
+	"Should a small team ship fast or perfect the details?",
+	"Is a four-day workweek better for creative work?",
+	"Does a city need cars in its centre?",
+	"Should schools teach writing with AI or without it?",
+	"Is it better to rent or to buy a home right now?",
+	"Would a five-person crew survive better on Mars or under the sea?",
+];
+
+// The discussion outlives the screen, and signing out clears it.
+queryClient.setQueryDefaults(["council"], { gcTime: Infinity });
+
 export function GroupConversation({ projectId }: { projectId: string }) {
 	const insets = useSafeAreaInsets();
-	const preferences = usePreferences();
-	const [topic, setTopic] = useState("");
-	const [candidate, setCandidate] = useState("auto");
-	const [models, setModels] = useState<string[]>([]);
-	const [turns, setTurns] = useState<DebateTurn[]>([]);
-	const controller = useRef<AbortController | null>(null);
+	const [restored] = useState(() =>
+		queryClient.getQueryData<Council>(["council", projectId]),
+	);
+	const [models, setModels] = useState(restored?.models ?? []);
+	const [topic, setTopic] = useState(restored?.topic ?? "");
+	const [turns, setTurns] = useState(restored?.turns ?? []);
+	const [dock, setDock] = useState(120);
+	const [inviting, setInviting] = useState(false);
+	const [tuning, setTuning] = useState(false);
+	const controllerRef = useRef<AbortController | null>(null);
 	const following = useFollowingList<DebateTurn>(turns.length > 0);
-	useEffect(() => () => controller.current?.abort(), []);
+	const preferences = usePreferences();
+	const catalogue = useModels().data?.models;
+	useEffect(() => () => controllerRef.current?.abort(), []);
+	useEffect(() => {
+		queryClient.setQueryData<Council>(["council", projectId], {
+			models,
+			topic,
+			turns: turns.filter((turn) => turn.finished),
+		});
+	}, [models, projectId, topic, turns]);
 	const run = useMutation({
 		mutationFn: async () => {
 			Keyboard.dismiss();
 			const abort = new AbortController();
-			controller.current = abort;
+			controllerRef.current = abort;
 			following.startFollowing();
 			await runDebate({
 				projectId,
@@ -53,83 +96,135 @@ export function GroupConversation({ projectId }: { projectId: string }) {
 		},
 	});
 	const share = useMutation({
-		mutationFn: async () => {
-			await Share.share({
+		mutationFn: () =>
+			Share.share({
 				message: [
 					topic,
 					...turns.map(
 						(turn) =>
-							`${turn.model}\n${turn.content || turn.error || "Response stopped."}`,
+							`${modelName(catalogue, turn.model)}\n${turn.content || turn.error || "Response stopped."}`,
 					),
 				].join("\n\n"),
-			});
-		},
+			}),
 	});
-	const complete = turns.length >= DEBATE_TURNS && !run.isPending;
+	const started = turns.length > 0 || run.isPending;
+	const roundDone = turns.length > 0 && turns.length % DEBATE_TURNS === 0;
+	const ready =
+		!!topic.trim() &&
+		models.length > 1 &&
+		!preferences.isPending &&
+		!preferences.isError;
+	const startOver = () => {
+		setTurns([]);
+		setTopic("");
+		run.reset();
+		share.reset();
+	};
+	const headerActions = useHeaderActions(
+		<View style={[styles.row, { gap: 0 }]}>
+			{turns.length > 0 && !run.isPending && (
+				<IconButton
+					name="share"
+					accessibilityLabel="Share transcript"
+					onPress={() => share.mutate()}
+				/>
+			)}
+			<IconButton
+				name={started ? "plus" : "sliders"}
+				accessibilityLabel={started ? "New discussion" : "Chat settings"}
+				disabled={run.isPending}
+				onPress={() => (started ? startOver() : setTuning(true))}
+			/>
+		</View>,
+		[started, turns.length > 0, run.isPending],
+	);
+	const next = models[turns.length % models.length];
 	return (
-		<KeyboardAvoidingView
-			style={styles.screen}
-			behavior="padding"
-			keyboardVerticalOffset={insets.top + 44}
-		>
+		<KeyboardFrame>
+			{headerActions}
 			<FlatList
 				{...following.listProps}
 				data={turns}
-				keyExtractor={(_, index) => String(index)}
-				contentContainerStyle={{ padding: 22, gap: 18 }}
+				keyExtractor={(turn) => turn.id}
+				contentContainerStyle={{
+					gap: 22,
+					paddingHorizontal: 18,
+					paddingTop: 8,
+					paddingBottom: dock + 18,
+					width: "100%",
+					maxWidth: readingWidth + 36,
+					alignSelf: "center",
+				}}
 				keyboardShouldPersistTaps="handled"
 				keyboardDismissMode="interactive"
 				ListHeaderComponent={
-					<View style={{ gap: 14 }}>
-						<Text style={styles.title}>Around the table</Text>
-						<Text style={styles.muted}>
-							Models take turns discussing your topic. Five turns, kept only
-							while this screen is open. Share the transcript to keep a copy.
+					started ? (
+						<Text role="heading" selectable style={styles.title}>
+							{topic}
 						</Text>
-						{!turns.length && !run.isPending ? (
-							<>
-								<ModelPicker value={candidate} onChange={setCandidate} />
-								<Button
-									title="Add model to discussion"
-									secondary
-									disabled={models.length >= 5 || models.includes(candidate)}
-									onPress={() => setModels([...models, candidate])}
-								/>
-								{models.map((model, index) => (
-									<View key={model} style={styles.row}>
-										<Text style={[styles.body, { flex: 1 }]}>{model}</Text>
-										<Button
-											title={`Remove model ${index + 1}`}
-											secondary
-											onPress={() =>
-												setModels(models.filter((value) => value !== model))
-											}
-										/>
-									</View>
+					) : (
+						<View style={{ gap: 20, paddingTop: 10 }}>
+							<View style={{ gap: 8 }}>
+								<Text role="heading" style={styles.display}>
+									A council of curious minds
+								</Text>
+								<Text style={[styles.muted, { fontSize: 16, lineHeight: 23 }]}>
+									One topic, different perspectives. Your models take turns
+									making a case and challenging each other, five turns a round.
+								</Text>
+							</View>
+							<ListSection
+								title={`Your council (${models.length}/${maxMembers})`}
+								footer={
+									models.length < 2
+										? "Choose two to five models. Each gets a turn at the table."
+										: undefined
+								}
+							>
+								{models.map((model) => (
+									<ListRow
+										key={model}
+										title={modelName(catalogue, model)}
+										leading={
+											<ModelMark
+												auto={model === "auto"}
+												family={findModel(catalogue, model)?.family}
+											/>
+										}
+										trailing={
+											<IconButton
+												name="close"
+												size={36}
+												iconSize={13}
+												color="muted"
+												accessibilityLabel={`Remove ${modelName(catalogue, model)}`}
+												onPress={() =>
+													setModels(models.filter((entry) => entry !== model))
+												}
+											/>
+										}
+									/>
 								))}
-								<Field
-									label="Discussion topic"
-									multiline
-									value={topic}
-									onChangeText={setTopic}
-								/>
-								<ChatSettings />
-							</>
-						) : (
-							<Text selectable style={styles.body}>
-								{topic}
-							</Text>
-						)}
-					</View>
+								{models.length < maxMembers && (
+									<ListRow
+										icon="plus"
+										title="Invite a model"
+										onPress={() => setInviting(true)}
+									/>
+								)}
+							</ListSection>
+							<IdeaList ideas={topics} onIdea={setTopic} />
+						</View>
+					)
 				}
 				renderItem={({ item, index }) => (
-					<View style={{ gap: 8 }}>
-						<Text style={styles.heading}>
-							{index + 1}. {item.model}
-						</Text>
+					<View style={{ gap: 4 }}>
+						<Text style={styles.eyebrow}>Turn {index + 1}</Text>
 						<MessageBubble
+							busy={!item.finished}
+							reportable={item.finished}
 							message={{
-								id: `turn-${index}`,
+								id: item.id,
 								role: "assistant",
 								content:
 									item.content ||
@@ -146,75 +241,97 @@ export function GroupConversation({ projectId }: { projectId: string }) {
 								documents: null,
 								sources: null,
 								tools: null,
-								metadata: null,
+								metadata: { model: item.model, requestId: item.id },
 								sequence: index,
 								createdAt: item.createdAt,
 							}}
 						/>
+						{!item.finished && !item.content && <Thinking />}
 					</View>
 				)}
 			/>
-			<View
-				style={{
-					paddingHorizontal: 22,
-					paddingTop: 12,
-					paddingBottom: Math.max(insets.bottom, 12),
-					gap: 10,
-				}}
-			>
-				<ErrorNotice error={run.error ?? share.error ?? preferences.error} />
-				{turns.length > 0 && (
-					<Text accessibilityLiveRegion="polite" style={styles.muted}>
-						{complete
-							? "Discussion complete"
-							: run.isPending
-								? `Turn ${turns.length} of ${DEBATE_TURNS}`
-								: "Discussion paused"}
-					</Text>
-				)}
-				{run.isPending ? (
-					<Button
-						title="Stop discussion"
-						onPress={() => controller.current?.abort()}
-					/>
-				) : (
-					<>
-						{!complete && (
+			{started ? (
+				<View
+					onLayout={({ nativeEvent }) => setDock(nativeEvent.layout.height)}
+					style={{
+						position: "absolute",
+						bottom: 0,
+						paddingHorizontal: 12,
+						paddingBottom: Math.max(12, insets.bottom),
+						gap: 8,
+						width: "100%",
+						maxWidth: readingWidth + 24,
+						alignSelf: "center",
+					}}
+				>
+					<ErrorNotice error={run.error ?? share.error ?? preferences.error} />
+					<Glass
+						radius={28}
+						style={{
+							flexDirection: "row",
+							alignItems: "center",
+							gap: 12,
+							paddingLeft: 18,
+							paddingRight: 8,
+							paddingVertical: 8,
+						}}
+					>
+						<Text
+							accessibilityLiveRegion="polite"
+							numberOfLines={2}
+							style={[styles.muted, { flex: 1 }]}
+						>
+							{run.isPending
+								? `Turn ${Math.max(1, turns.length)} of ${Math.ceil(Math.max(1, turns.length) / DEBATE_TURNS) * DEBATE_TURNS}`
+								: roundDone
+									? "Round complete. Go again for five more turns."
+									: `Paused. Next: ${modelName(catalogue, next)}`}
+						</Text>
+						{run.isPending ? (
 							<Button
-								title={
-									turns.length ? "Continue discussion" : "Start discussion"
-								}
-								disabled={
-									!topic.trim() ||
-									models.length < 2 ||
-									preferences.isPending ||
-									preferences.isError
-								}
+								title="Stop"
+								accessibilityLabel="Stop discussion"
+								icon="stop"
+								compact
+								onPress={() => controllerRef.current?.abort()}
+							/>
+						) : (
+							<Button
+								title={roundDone ? "Another round" : "Continue"}
+								accessibilityLabel="Continue discussion"
+								gold
+								compact
+								disabled={!ready}
 								onPress={() => run.mutate()}
 							/>
 						)}
-						{turns.length > 0 && (
-							<View style={[styles.row, { flexWrap: "wrap" }]}>
-								<Button
-									title="Share transcript"
-									secondary
-									busy={share.isPending}
-									onPress={() => share.mutate()}
-								/>
-								<Button
-									title="New discussion"
-									secondary
-									onPress={() => {
-										setTurns([]);
-										run.reset();
-										share.reset();
-									}}
-								/>
-							</View>
-						)}
-					</>
-				)}
-			</View>
-		</KeyboardAvoidingView>
+					</Glass>
+				</View>
+			) : (
+				<Composer
+					label="Discussion topic"
+					placeholder="What should they discuss?"
+					value={topic}
+					onChangeText={setTopic}
+					canSend={ready}
+					sendLabel="Start discussion"
+					onSend={() => run.mutate()}
+					onHeight={setDock}
+					notice={<ErrorNotice error={preferences.error} />}
+				/>
+			)}
+			<ModelSheet
+				visible={inviting}
+				output="writing"
+				value=""
+				onClose={() => setInviting(false)}
+				onChange={(model) =>
+					setModels((current) =>
+						current.includes(model) ? current : [...current, model],
+					)
+				}
+			/>
+			<ChatSettings visible={tuning} onClose={() => setTuning(false)} />
+		</KeyboardFrame>
 	);
 }

@@ -1,36 +1,38 @@
 appId: io.llmgateway.lounge
 ---
+- evalScript: ${output.projectName = "Native writing project " + Date.now()}
+- evalScript: ${output.skillName = "Clear writing " + Date.now()}
 - launchApp:
     clearState: true
     clearKeychain: true
-- assertVisible: "The Lounge"
+- extendedWaitUntil:
+    visible: "Welcome back to the Lounge."
+    timeout: 20000
 - tapOn:
     id: "field-email"
 - inputText: "admin@example.com"
-- tapOn: "Done typing"
-- tapOn:
-    id: "field-password"
+- pressKey: Enter
 - inputText: "incorrect-password"
-- tapOn: "Done typing"
-- tapOn: "Enter the Lounge"
-- assertVisible: "Invalid email or password"
+- pressKey: Enter
+- extendedWaitUntil:
+    visible: "Invalid email or password"
+    timeout: 15000
 - tapOn:
     id: "field-password"
 - eraseText
 - inputText: "admin@example.com"
-- tapOn: "Done typing"
-- tapOn: "Enter the Lounge"
+- pressKey: Enter
+- extendedWaitUntil:
+    visible: "Before you start"
+    timeout: 20000
+- assertVisible: "What is sent"
+- assertVisible: "Who receives it"
+- runFlow: helpers/consent.yaml
+- launchApp
 - extendedWaitUntil:
     visible: "New conversation"
     timeout: 20000
-- launchApp
-- assertVisible: "New conversation"
-- runFlow:
-    file: helpers/navigate.yaml
-    env:
-      DESTINATION: "Switch workspace.*"
-- tapOn: "Use Test Organization"
-- assertVisible: "New conversation"
+- runFlow: helpers/organization.yaml
 - runFlow:
     file: helpers/navigate.yaml
     env:
@@ -38,78 +40,84 @@ appId: io.llmgateway.lounge
 - tapOn: "Create project"
 - tapOn:
     id: "field-project-name"
-- inputText: "Native writing project"
-- tapOn: "Done typing"
+- inputText: ${output.projectName}
+- pressKey: Enter
 - tapOn:
     id: "field-description"
 - inputText: "A shared writing workspace"
-- tapOn: "Done typing"
-- scrollUntilVisible:
-    element:
-      id: "field-project-instructions"
-    direction: DOWN
-    centerElement: true
+- pressKey: Enter
 - tapOn:
     id: "field-project-instructions"
 - inputText: "Write concise, helpful explanations."
 - tapOn: "Done typing"
-- tapOn: "Save project"
-- assertVisible: "Native writing project"
-- tapOn: "Open Native writing project"
-- assertVisible: "A shared writing workspace"
+- tapOn:
+    text: "Create project"
+    index: 0
+- extendedWaitUntil:
+    visible: "A shared writing workspace"
+    timeout: 15000
 - assertVisible: "Write concise, helpful explanations."
+- tapOn:
+    id: "BackButton"
+- assertVisible: ${"Open " + output.projectName}
 - launchApp
 - runFlow: helpers/open-sidebar.yaml
-- assertVisible: ".*Current workspace: Test Organization"
-- tapOn: "Close sidebar"
+- assertVisible: "Switch workspace: Test Organization"
 - runFlow:
     file: helpers/navigate.yaml
     env:
       DESTINATION: "Projects"
-- assertVisible: "Native writing project"
-- tapOn: "Delete Native writing project"
+- tapOn: ${"Options for " + output.projectName}
 - tapOn: "Delete"
-- assertNotVisible: "Native writing project"
-- launchApp
+- extendedWaitUntil:
+    visible: "Delete project?"
+    timeout: 10000
+- tapOn: "Delete"
+- extendedWaitUntil:
+    notVisible: ${"Open " + output.projectName}
+    timeout: 15000
 - runFlow:
     file: helpers/navigate.yaml
     env:
       DESTINATION: "Skills"
-- tapOn: "Create skill"
+- tapOn: "Add a skill|Write a skill"
+- runFlow:
+    when:
+      visible: "Write it yourself"
+    commands:
+      - tapOn: "Write it yourself"
 - tapOn:
     id: "field-skill-name"
-- inputText: "Clear writing"
-- tapOn: "Done typing"
+- inputText: ${output.skillName}
+- pressKey: Enter
 - tapOn:
     id: "field-description"
 - inputText: "Make each sentence useful."
-- tapOn: "Done typing"
-- scrollUntilVisible:
-    element:
-      id: "field-instructions"
-    direction: DOWN
-    centerElement: true
+- pressKey: Enter
 - tapOn:
     id: "field-instructions"
 - inputText: "Use short sentences and concrete examples."
 - tapOn: "Done typing"
 - tapOn: "Save skill"
-- assertVisible: "Clear writing"
+- extendedWaitUntil:
+    visible: ${"Edit " + output.skillName}
+    timeout: 15000
 - launchApp
 - runFlow:
     file: helpers/navigate.yaml
     env:
       DESTINATION: "Skills"
-- assertVisible: "Clear writing"
-- tapOn: "Delete Clear writing"
+- tapOn: ${"Delete " + output.skillName}
 - tapOn: "Delete"
-- assertNotVisible: "Clear writing"
+- extendedWaitUntil:
+    notVisible: ${"Edit " + output.skillName}
+    timeout: 15000
 - launchApp
-- runFlow:
-    file: helpers/navigate.yaml
-    env:
-      DESTINATION: "Your profile"
-- assertVisible: "admin@example.com"
+- runFlow: helpers/open-sidebar.yaml
+- tapOn: "Your settings"
+- extendedWaitUntil:
+    visible: "admin@example.com"
+    timeout: 10000
 - scrollUntilVisible:
     element: "Sign out"
     direction: DOWN
@@ -117,6 +125,8 @@ appId: io.llmgateway.lounge
 - tapOn: "Sign out"
 - extendedWaitUntil:
     visible: "Enter the Lounge"
-    timeout: 10000
+    timeout: 15000
 - launchApp
-- assertVisible: "Enter the Lounge"
+- extendedWaitUntil:
+    visible: "Enter the Lounge"
+    timeout: 15000

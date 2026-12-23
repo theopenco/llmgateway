@@ -80,6 +80,7 @@ test("retries one model by appending an answer bound to its user message", async
 		settings,
 		signal: new AbortController().signal,
 		onReply: jest.fn(),
+		onAsked: jest.fn(),
 		onSaved,
 		retry: true,
 	});
@@ -115,6 +116,7 @@ test("saves partial output before surfacing a provider error", async () => {
 			settings,
 			signal: new AbortController().signal,
 			onReply: jest.fn(),
+			onAsked: jest.fn(),
 			onSaved,
 		}),
 	).rejects.toThrow("Provider disconnected");
@@ -146,6 +148,7 @@ test("exposes a completed draft when saving fails so it can be saved without reg
 			settings,
 			signal: new AbortController().signal,
 			onReply,
+			onAsked: jest.fn(),
 			onSaved,
 		}),
 	).rejects.toThrow("History unavailable");
@@ -204,6 +207,7 @@ test.each([true, false])(
 			settings,
 			signal: new AbortController().signal,
 			onReply: jest.fn(),
+			onAsked: jest.fn(),
 			onSaved: jest.fn(),
 		});
 		if (primary) {
@@ -256,6 +260,7 @@ test("a pending primary request blocks a new prompt before saving it", async () 
 			settings,
 			signal: new AbortController().signal,
 			onReply: jest.fn(),
+			onAsked: jest.fn(),
 			onSaved: jest.fn(),
 		}),
 	).rejects.toThrow("Review the requests");
@@ -291,6 +296,7 @@ test("retains interrupted comparison retries as a separate version", async () =>
 			settings,
 			signal: new AbortController().signal,
 			onReply,
+			onAsked: jest.fn(),
 			onSaved,
 			retry: true,
 		}),

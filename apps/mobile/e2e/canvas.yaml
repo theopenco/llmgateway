@@ -6,18 +6,16 @@ appId: io.llmgateway.lounge
     file: helpers/navigate.yaml
     env:
       DESTINATION: "Canvas"
-- assertVisible: "No canvas yet"
-- runFlow: helpers/close-chat-options.yaml
-- tapOn: "Model: Auto"
-- tapOn:
-    id: "field-search-models"
-- inputText: "gpt-4o-mini"
-- tapOn: "Done typing"
-- tapOn: "Choose GPT-4o Mini"
+- assertVisible: "Sketch an interface"
+- runFlow:
+    file: helpers/choose-model.yaml
+    env:
+      PICKER: "Canvas model: .*"
+      SEARCH: ${output.textId}
+      NAME: ${output.textName}
 - tapOn:
     id: "field-describe-your-canvas"
 - inputText: ${"NATIVE_CANVAS_GENERATE " + Date.now()}
-- tapOn: "Done typing"
 - tapOn: "Generate canvas"
 - extendedWaitUntil:
     visible: "Native canvas fixture"
@@ -25,62 +23,64 @@ appId: io.llmgateway.lounge
 - assertVisible: "Display name"
 - tapOn: "Confirm canvas"
 - assertVisible: "Canvas confirmed"
-- tapOn: "JSON"
+- extendedWaitUntil:
+    visible: "Edit JSON"
+    timeout: 20000
+- tapOn: "Edit JSON"
 - assertVisible: "Apply JSON"
+- tapOn: "Clear JSON"
 - tapOn:
     id: "field-canvas-json"
-# Put the caret in trailing whitespace before opening the text selection menu.
-- tapOn:
-    point: 85%, 23%
-- longPressOn:
-    point: 85%, 23%
-- tapOn: "Select All"
 - inputText: '{"root":"text","elements":{"text":{"type":"Text","props":{"text":"Edited canvas preview"}}}}'
 - tapOn: "Done typing"
 - tapOn: "Apply JSON"
-- assertVisible: "Edited canvas preview"
-- tapOn: "JSON"
+- extendedWaitUntil:
+    visible: "Edited canvas preview"
+    timeout: 15000
+- tapOn: "Edit JSON"
+- tapOn: "Clear JSON"
 - tapOn:
     id: "field-canvas-json"
-# Put the caret in trailing whitespace before opening the text selection menu.
-- tapOn:
-    point: 85%, 23%
-- longPressOn:
-    point: 85%, 23%
-- tapOn: "Select All"
 - inputText: '{"root":"missing","elements":{}}'
 - tapOn: "Done typing"
 - tapOn: "Apply JSON"
-- assertVisible: "Canvas is missing the element: missing"
+- assertVisible: "Canvas is missing the element. missing"
 - tapOn: "Close editor"
-- assertVisible: "Edited canvas preview"
-- tapOn: "Templates"
+- extendedWaitUntil:
+    visible: "Edited canvas preview"
+    timeout: 10000
+- tapOn: "Describe another"
+- tapOn: "Templates.*"
 - tapOn: "Charts"
 - extendedWaitUntil:
     visible: "Chart Gallery"
     timeout: 20000
 - takeScreenshot: artifacts/canvas-charts
-- tapOn: "Templates"
+- tapOn: "Describe another"
+- tapOn: "Templates.*"
 - tapOn: "Form"
-- assertVisible: "Contact Us"
+- extendedWaitUntil:
+    visible: "Contact Us"
+    timeout: 20000
 - tapOn: "(?s)Select.*"
 - tapOn: "(?s)Technical Support.*"
 - assertVisible: "(?s)Technical Support.*"
-- tapOn: "Prompt"
-- assertVisible: "Model: gpt-4o-mini"
+- tapOn: "Describe another"
+- assertVisible: '${"Canvas model: " + output.textName}'
 - tapOn:
     id: "field-describe-your-canvas"
 - eraseText: 100
 - inputText: ${"NATIVE_CANVAS_SLOW " + Date.now()}
-- tapOn: "Done typing"
 - tapOn: "Generate canvas"
 - tapOn: "Stop generation"
-- assertVisible: ".*Generation stopped.*"
+- extendedWaitUntil:
+    visible: "Stopped. Your latest version is still here."
+    timeout: 15000
 - assertVisible: "Contact Us"
 - launchApp
 - runFlow:
     file: helpers/navigate.yaml
     env:
       DESTINATION: "Canvas"
-- assertVisible: "Model: gpt-4o-mini"
-- assertVisible: "No canvas yet"
+- assertVisible: '${"Canvas model: " + output.textName}'
+- assertVisible: "Sketch an interface"

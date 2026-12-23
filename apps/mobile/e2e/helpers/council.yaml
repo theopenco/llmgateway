@@ -1,0 +1,21 @@
+appId: io.llmgateway.lounge
+---
+# Seats two models in a new group discussion.
+- runFlow:
+    file: navigate.yaml
+    env:
+      DESTINATION: "Group discussion"
+- runFlow:
+    file: choose-model.yaml
+    env:
+      PICKER: "Invite a model"
+      SEARCH: ${output.textId}
+      NAME: ${output.textName}
+- runFlow:
+    file: choose-model.yaml
+    env:
+      PICKER: "Invite a model"
+      SEARCH: ${output.thinkId}
+      NAME: ${output.thinkName}
+- assertVisible: ${"Remove " + output.textName}
+- assertVisible: ${"Remove " + output.thinkName}

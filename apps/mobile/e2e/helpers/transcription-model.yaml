@@ -4,10 +4,9 @@ appId: io.llmgateway.lounge
     file: navigate.yaml
     env:
       DESTINATION: "Live transcription"
-- runFlow: close-chat-options.yaml
-- tapOn: "Model: Choose"
-- tapOn:
-    id: "field-search-models"
-- inputText: "gpt-4o-transcribe"
-- tapOn: "Done typing"
-- tapOn: "Choose GPT-4o Transcribe"
+- runFlow:
+    file: choose-model.yaml
+    env:
+      PICKER: "Transcription model: .*"
+      SEARCH: ${output.listenId}
+      NAME: ${output.listenName}

@@ -46,6 +46,15 @@ beforeEach(() => {
 
 afterEach(() => jest.restoreAllMocks());
 
+/** What a VoiceOver swipe up or down does on the scrubber. */
+async function step(actionName: "increment" | "decrement") {
+	await fireEvent(
+		screen.getByLabelText("Playback position"),
+		"accessibilityAction",
+		{ nativeEvent: { actionName } },
+	);
+}
+
 test("replays finished audio from the start and clamps seeks", async () => {
 	jest
 		.mocked(useAudioTagContext)
@@ -54,17 +63,13 @@ test("replays finished audio from the start and clamps seeks", async () => {
 	await fireEvent.press(screen.getByRole("button", { name: "Replay" }));
 	expect(playback.seekToTime).toHaveBeenCalledWith(0);
 	expect(playback.play).toHaveBeenCalledTimes(1);
-	await fireEvent.press(
-		screen.getByRole("button", { name: "Forward 10 seconds" }),
-	);
+	await step("increment");
 	expect(playback.seekToTime).toHaveBeenLastCalledWith(25);
 	jest
 		.mocked(useAudioTagContext)
 		.mockReturnValue({ ...playback, currentTime: 3 });
 	await view.rerender(<AudioPlayer uri="file:///audio.wav" />);
-	await fireEvent.press(
-		screen.getByRole("button", { name: "Back 10 seconds" }),
-	);
+	await step("decrement");
 	expect(playback.seekToTime).toHaveBeenLastCalledWith(0);
 });
 

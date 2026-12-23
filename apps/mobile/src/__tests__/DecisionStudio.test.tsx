@@ -64,7 +64,9 @@ jest.mock("@/api/decisions", () => ({
 	...jest.requireActual("@/api/decisions"),
 	runDecision: jest.fn(),
 }));
-jest.mock("@/lib/files", () => ({ pickFile: jest.fn() }));
+jest.mock("@/api/gateway", () => ({ gatewayClient: jest.fn() }));
+jest.mock("@/lib/chat-files", () => ({ pickAttachments: jest.fn() }));
+jest.mock("@/lib/export-file", () => ({ exportFile: jest.fn() }));
 jest.useFakeTimers();
 
 beforeEach(() => jest.clearAllMocks());
@@ -123,12 +125,8 @@ test("runs a preset, shows probabilities and saves the run", async () => {
 	});
 	await renderStudio();
 	const user = userEvent.setup();
-	await user.press(
-		screen.getByRole("button", { name: "Decision model 1: Choose" }),
-	);
-	await user.press(screen.getByRole("button", { name: "Choose Jev" }));
 	expect(
-		screen.queryByRole("button", { name: "Add image" }),
+		screen.queryByRole("button", { name: "Add a picture" }),
 	).not.toBeOnTheScreen();
 	await user.press(
 		screen.getByRole("button", { name: "Triage a support ticket" }),
@@ -155,7 +153,16 @@ test("runs a preset, shows probabilities and saves the run", async () => {
 	);
 });
 
-test("keeps answers and allows another run when saving fails", async () => {
+async function writeQuestion(
+	user: ReturnType<typeof userEvent.setup>,
+	question: string,
+) {
+	await user.press(screen.getByRole("button", { name: "Edit question 1" }));
+	await user.type(screen.getByLabelText("Question"), question);
+	await user.press(screen.getByRole("button", { name: "Done" }));
+}
+
+test("keeps answers when saving fails and allows a new run once they are let go", async () => {
 	jest.mocked(runDecision).mockResolvedValue({
 		modelId: "jev",
 		modelName: "jev",
@@ -164,40 +171,32 @@ test("keeps answers and allows another run when saving fails", async () => {
 	jest.mocked(client.POST).mockRejectedValueOnce(new Error("History down"));
 	await renderStudio();
 	const user = userEvent.setup();
-	await user.press(
-		screen.getByRole("button", { name: "Decision model 1: Choose" }),
-	);
+	await user.press(screen.getByRole("button", { name: "Decision model: Jev" }));
 	expect(
 		screen.queryByRole("button", { name: "Choose Paused decider" }),
 	).not.toBeOnTheScreen();
 	await user.press(screen.getByRole("button", { name: "Choose Jev" }));
-	await user.type(screen.getByLabelText("Text to evaluate"), "Hello");
-	await user.type(screen.getByLabelText("Question 1 instructions"), "Hi?");
+	await user.type(screen.getByLabelText("Text to decide on"), "Hello");
+	await writeQuestion(user, "Hi?");
 	await user.press(screen.getByRole("button", { name: "Run decision" }));
 	expect(await screen.findByText("History down")).toBeOnTheScreen();
 	expect(screen.getByLabelText("Yes: 40%")).toBeOnTheScreen();
 	expect(
-		screen.getByRole("button", { name: "Retry saving decision" }),
+		screen.getByRole("button", { name: "Retry saving to history" }),
 	).toBeOnTheScreen();
+	await user.press(screen.getByRole("button", { name: "Edit and run again" }));
 	expect(screen.getByRole("button", { name: "Run decision" })).toBeEnabled();
 });
 
 test("blocks runs until the questions are valid", async () => {
 	await renderStudio();
 	const user = userEvent.setup();
-	await user.press(
-		screen.getByRole("button", { name: "Decision model 1: Choose" }),
-	);
-	await user.press(screen.getByRole("button", { name: "Choose Jev" }));
-	await user.type(screen.getByLabelText("Text to evaluate"), "Hello");
+	expect(
+		screen.getByRole("button", { name: "Open Billing triage" }),
+	).toBeOnTheScreen();
+	await user.type(screen.getByLabelText("Text to decide on"), "Hello");
 	expect(screen.getByText("Question 1 needs instructions.")).toBeOnTheScreen();
 	expect(screen.getByRole("button", { name: "Run decision" })).toBeDisabled();
-	await user.type(
-		screen.getByLabelText("Question 1 instructions"),
-		"Is this a greeting?",
-	);
+	await writeQuestion(user, "Is this a greeting?");
 	expect(screen.getByRole("button", { name: "Run decision" })).toBeEnabled();
-	expect(
-		screen.getByRole("button", { name: "View decision: Billing triage" }),
-	).toBeOnTheScreen();
 });

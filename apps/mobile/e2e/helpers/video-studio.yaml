@@ -1,0 +1,20 @@
+appId: io.llmgateway.lounge
+---
+# Opens Video Studio with the mock's video model and a first frame from Files.
+- runFlow:
+    file: navigate.yaml
+    env:
+      DESTINATION: "Video Studio"
+- runFlow:
+    file: choose-model.yaml
+    env:
+      PICKER: "Video model: .*"
+      SEARCH: ${output.videoId}
+      NAME: ${output.videoName}
+- tapOn: "Add a frame or reference"
+- tapOn: "First frame"
+- tapOn: "Choose file"
+- runFlow: pick-file.yaml
+- extendedWaitUntil:
+    visible: "Remove First"
+    timeout: 15000

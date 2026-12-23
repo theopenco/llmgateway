@@ -8,6 +8,8 @@ import {
 	Button,
 	ErrorNotice,
 	Field,
+	ListRow,
+	ListSection,
 	Loading,
 	Screen,
 	styles,
@@ -23,35 +25,44 @@ export function DeleteAccount({ onDeleted }: { onDeleted: () => void }) {
 		},
 		onSuccess: onDeleted,
 	});
+	const subscriptions = preview.data?.activeSubscriptions ?? 0;
 	return (
 		<Screen>
-			<Text style={styles.title}>Delete account</Text>
 			<Text style={styles.body}>
 				This permanently deletes your LLM Gateway account across all its
-				products, including Lounge.
+				products, including The Lounge. It cannot be undone.
 			</Text>
-			<ErrorNotice error={preview.error ?? remove.error} />
+			<ErrorNotice
+				error={preview.error ?? remove.error}
+				onRetry={preview.error ? () => void preview.refetch() : undefined}
+			/>
 			{preview.isPending && <Loading />}
 			{preview.data && (
 				<>
-					<Text style={styles.muted}>The following workspaces will close:</Text>
-					{preview.data.organizations.map((organization) => (
-						<Text key={organization.id} style={styles.body}>
-							{organization.name}
-						</Text>
-					))}
-					<Text style={styles.body}>
-						{preview.data.activeSubscriptions} subscriptions will be cancelled.
-						Remaining credits in the closed workspaces will be forfeited.
-					</Text>
+					{preview.data.organizations.length > 0 && (
+						<ListSection
+							title="Workspaces that will close"
+							footer={`${subscriptions ? `${subscriptions} ${subscriptions === 1 ? "subscription" : "subscriptions"} will be cancelled. ` : ""}Any allowance left in these workspaces is forfeited.`}
+						>
+							{preview.data.organizations.map((organization) => (
+								<ListRow
+									key={organization.id}
+									icon="building"
+									title={organization.name}
+								/>
+							))}
+						</ListSection>
+					)}
 					<Field
 						label="Type DELETE to confirm"
 						autoCapitalize="characters"
+						autoCorrect={false}
 						value={confirmation}
 						onChangeText={setConfirmation}
 					/>
 					<Button
 						title="Permanently delete account"
+						destructive
 						disabled={confirmation !== "DELETE"}
 						busy={remove.isPending}
 						onPress={() =>

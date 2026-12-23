@@ -1,0 +1,14 @@
+appId: io.llmgateway.lounge
+---
+# Follows a tap that saves to Photos, which asks for access the first time.
+- extendedWaitUntil:
+    visible: "Allow.*|Saved to Photos"
+    timeout: 20000
+- runFlow:
+    when:
+      visible: "Allow.*"
+    commands:
+      - tapOn: "Allow.*"
+      - extendedWaitUntil:
+          visible: "Saved to Photos"
+          timeout: 20000

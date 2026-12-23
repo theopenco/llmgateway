@@ -1,8 +1,15 @@
 import Clipboard from "@react-native-clipboard/clipboard";
 import { useIsFocused } from "@react-navigation/native";
 import { useQueryClient } from "@tanstack/react-query";
-import { useEffect, useState } from "react";
-import { Alert, Linking, Text, View } from "react-native";
+import { useEffect, useRef, useState } from "react";
+import {
+	Pressable,
+	ScrollView,
+	Text,
+	View,
+	useWindowDimensions,
+} from "react-native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { api } from "@/api/client";
 import {
@@ -11,23 +18,46 @@ import {
 	transcriptionOptions,
 	voiceSelection,
 } from "@/api/realtime";
-import { AudioResult } from "@/components/AudioResult";
-import { Choice } from "@/components/Choice";
+import { MicrophoneNotice } from "@/components/MicrophoneSettings";
 import { ModelPicker } from "@/components/ModelPicker";
+import { CallTranscript } from "@/components/studio/CallTranscript";
+import { RunsIn } from "@/components/studio/RunsIn";
+import { HistorySheet, RecentHistory } from "@/components/studio/StudioHistory";
+import { VoiceSample } from "@/components/studio/VoiceSample";
+import { toast } from "@/components/Toast";
 import {
 	Button,
+	Card,
+	Chip,
+	ChoiceChip,
 	colors,
 	ErrorNotice,
-	Field,
+	Glass,
+	Icon,
+	IconButton,
 	Loading,
-	Screen,
 	styles,
 } from "@/components/ui";
 import { useVoiceCalls } from "@/components/VoiceCallsProvider";
+import { VoiceOrb } from "@/components/VoiceOrb";
+import { useHeaderActions } from "@/hooks/use-header-actions";
+import { useModels } from "@/hooks/use-models";
 import { useCallTranscriptionModel } from "@/lib/call-transcription-model";
+import { haptic } from "@/lib/haptics";
+import { eligibleModels, mappingId, starterFirst } from "@/lib/models";
 import { playbackTime } from "@/lib/playback-time";
+import { readingWidth } from "@/lib/theme";
 
+import { formatNumber } from "@llmgateway/shared/number-format";
+import { voiceDetails } from "@llmgateway/shared/voice-samples";
+
+import type { TranscriptionOption } from "@/api/realtime";
+import type { IconName } from "@/components/ui";
+import type { OrbMood } from "@/components/VoiceOrb";
+import type { ColorName } from "@/lib/colors";
 import type { TranscriptionStatus } from "@/lib/transcription-session";
+import type { VoiceState } from "@/lib/voice-session";
+import type { ComponentRef } from "react";
 
 const labels: Record<TranscriptionStatus, string> = {
 	idle: "Ready to call",
@@ -38,95 +68,177 @@ const labels: Record<TranscriptionStatus, string> = {
 	live: "Listening",
 	ending: "Ending call…",
 };
-function Meter({ label, level }: { label: string; level: number }) {
+
+function callMood(state: VoiceState): { mood: OrbMood; label: string } {
+	if (state.status !== "live") {
+		return {
+			mood: state.status === "idle" ? "resting" : "working",
+			label: labels[state.status],
+		};
+	}
+	if (state.assistantSpeaking) {
+		return { mood: "speaking", label: "Assistant speaking" };
+	}
+	if (state.muted) {
+		return { mood: "muted", label: "Microphone muted" };
+	}
+	return {
+		mood: "listening",
+		label: state.userSpeaking ? "You're speaking" : "Listening",
+	};
+}
+
+function CallButton({
+	icon,
+	title,
+	accessibilityLabel = title,
+	background,
+	tint,
+	disabled,
+	onPress,
+}: {
+	icon: IconName;
+	title: string;
+	accessibilityLabel?: string;
+	background: ColorName;
+	tint: ColorName;
+	disabled?: boolean;
+	onPress: () => void;
+}) {
 	return (
-		<View style={{ gap: 6 }}>
-			<Text style={styles.muted}>{label}</Text>
+		<Pressable
+			role="button"
+			aria-label={accessibilityLabel}
+			aria-disabled={disabled}
+			disabled={disabled}
+			onPress={onPress}
+			style={({ pressed }) => ({
+				alignItems: "center",
+				gap: 7,
+				opacity: disabled ? 0.45 : pressed ? 0.7 : 1,
+			})}
+		>
 			<View
-				accessible
-				accessibilityLabel={`${label} level`}
-				accessibilityRole="progressbar"
-				accessibilityValue={{ min: 0, max: 100, now: Math.round(level * 100) }}
-				style={{ height: 8, borderRadius: 4, backgroundColor: colors.border }}
+				style={{
+					width: 68,
+					height: 68,
+					borderRadius: 34,
+					alignItems: "center",
+					justifyContent: "center",
+					backgroundColor: colors[background],
+				}}
 			>
-				<View
-					style={{
-						height: 8,
-						borderRadius: 4,
-						backgroundColor: colors.accent,
-						width: `${level * 100}%`,
-					}}
-				/>
+				<Icon name={icon} size={28} color={tint} weight="semibold" />
 			</View>
-		</View>
+			<Text style={styles.caption}>{title}</Text>
+		</Pressable>
 	);
 }
 
-export function VoiceCalls({ organizationId }: { organizationId: string }) {
+function TranscriptionChip({
+	choice,
+	options,
+	disabled,
+	onChange,
+}: {
+	choice: TranscriptionOption;
+	options: TranscriptionOption[];
+	disabled: boolean;
+	onChange: (model: string) => void;
+}) {
+	return (
+		<ChoiceChip
+			label="Transcription"
+			icon="transcript"
+			value={choice.model}
+			options={options.map((option) => option.model)}
+			format={(value) =>
+				options.find((entry) => entry.model === value)?.label ?? value
+			}
+			describe={(value) =>
+				options.find((entry) => entry.model === value)?.price ?? undefined
+			}
+			disabled={disabled}
+			onChange={onChange}
+		/>
+	);
+}
+
+export function VoiceCalls({
+	organizationId,
+	workspace,
+}: {
+	organizationId: string;
+	/** Named when calls run outside the open workspace. */
+	workspace?: string;
+}) {
 	const calls = useVoiceCalls();
 	const { session, state } = calls;
 	const queries = useQueryClient();
 	const focused = useIsFocused();
-	const [model, setModel] = useState("");
+	const insets = useSafeAreaInsets();
+	const { height } = useWindowDimensions();
+	const scrollRef = useRef<ComponentRef<typeof ScrollView>>(null);
+	const [chosen, setChosen] = useState("");
 	const [voice, setVoice] = useState("");
-	const transcriptionPreference = useCallTranscriptionModel();
-	const transcription = transcriptionPreference.data || null;
-	const preferenceLoading = transcriptionPreference.data === undefined;
-	const setTranscription = (value: string) =>
-		transcriptionPreference.save.mutate(value);
 	const [selectedId, setSelectedId] = useState<string>();
-	const [search, setSearch] = useState("");
+	const [browsing, setBrowsing] = useState(false);
 	const [error, setError] = useState<unknown>();
-	const [copied, setCopied] = useState<string>();
-	const [replay, setReplay] = useState<number>();
-	const models = api.useQuery(
-		"get",
-		"/internal/models",
-		{},
-		{ staleTime: 300_000 },
+	const preference = useCallTranscriptionModel();
+	const transcription = preference.data || null;
+	// Calls wait for the saved choice, also when it could not be read.
+	const choosing = preference.data === undefined;
+	const models = useModels();
+	const catalogue = models.data?.models ?? [];
+	const offered = starterFirst(
+		eligibleModels(catalogue, "audio", "realtime"),
+		"realtime",
 	);
-	const catalog = models.data?.models ?? [];
-	const resolved = findVoiceModel(model, catalog);
+	// Gemini calls cannot be continued later, so they are not the default.
+	const first =
+		offered.find(
+			(entry) => entry.mappings[0].providerId !== "google-ai-studio",
+		) ?? offered.at(0);
+	const model = chosen || (first ? mappingId(first, first.mappings[0]) : "");
+	const resolved = findVoiceModel(model, catalogue);
 	const voices = resolved?.mapping.supportedVoices ?? [];
 	const effectiveVoice = voices.includes(voice) ? voice : (voices[0] ?? "");
-	const asr = resolved ? transcriptionOptions(resolved.id, catalog) : [];
-	const asrChoice = chooseTranscription(asr, transcription);
-	const asrUnavailable =
-		Boolean(resolved) &&
-		!asr.length &&
-		resolved?.mapping.providerId !== "google-ai-studio" &&
-		typeof resolved?.mapping.inputAudioHourPrice !== "string";
+	const sample = voiceDetails(effectiveVoice).sample;
+	const options = resolved ? transcriptionOptions(resolved.id, catalogue) : [];
+	const choice = chooseTranscription(options, transcription);
+	const cannotTranscribe =
+		!!resolved &&
+		!options.length &&
+		resolved.mapping.providerId !== "google-ai-studio" &&
+		typeof resolved.mapping.inputAudioHourPrice !== "string";
+
 	const busy = state.status !== "idle";
-	const locked = busy || Boolean(calls.pending) || calls.saving;
+	const locked = busy || !!calls.pending || calls.saving;
 	const viewedId = selectedId ?? calls.savedId;
 	const detail = api.useQuery(
 		"get",
 		"/playground/realtime-history/{id}",
 		{ params: { path: { id: viewedId ?? "" } } },
-		{ enabled: Boolean(viewedId) && !busy },
+		{ enabled: !!viewedId && !busy },
 	);
 	const history = api.useQuery("get", "/playground/realtime-history", {
 		params: { query: { organizationId } },
 	});
 	const saved = !busy && !calls.pending ? detail.data?.item : undefined;
-	const displayState = calls.pending?.state ?? state;
-	const transcript = saved?.transcript ?? displayState.transcript;
-	const usage = saved?.usage ?? displayState.usage;
-	const savedModel = saved && findVoiceModel(saved.model, catalog);
-	const savedAsr = savedModel
-		? transcriptionOptions(savedModel.id, catalog)
+	const shown = calls.pending?.state ?? state;
+	const transcript = saved?.transcript ?? shown.transcript;
+	const usage = saved?.usage ?? shown.usage;
+	const savedModel = saved && findVoiceModel(saved.model, catalogue);
+	const savedOptions = savedModel
+		? transcriptionOptions(savedModel.id, catalogue)
 		: [];
-	const savedAsrChoice = chooseTranscription(savedAsr, transcription);
-	const savedAsrUnavailable =
-		Boolean(savedModel) &&
-		!savedAsr.length &&
-		typeof savedModel?.mapping.inputAudioHourPrice !== "string";
-	const text = transcript
-		.map(
-			(entry) =>
-				`${entry.role === "user" ? "You" : "Assistant"}: ${entry.text}`,
-		)
-		.join("\n\n");
+	const savedChoice = chooseTranscription(savedOptions, transcription);
+	const canContinue =
+		!!savedModel &&
+		savedModel.mapping.providerId !== "google-ai-studio" &&
+		(savedOptions.length > 0 ||
+			typeof savedModel.mapping.inputAudioHourPrice === "string");
+
 	const refresh = () => {
 		void queries.invalidateQueries({
 			queryKey: ["get", "/playground/realtime-history"],
@@ -163,372 +275,392 @@ export function VoiceCalls({ organizationId }: { organizationId: string }) {
 		},
 		[session],
 	);
-	return (
-		<Screen>
-			<Text style={styles.title}>A conversation, out loud.</Text>
-			<Text style={styles.muted}>
-				Speak naturally. Interrupt whenever you like. Calls save to your
-				workspace with transcripts and assistant audio.
-			</Text>
-			<ModelPicker
-				value={model}
-				capability="realtime"
+	const place = (previous?: typeof saved) => {
+		try {
+			const selection = previous
+				? voiceSelection(
+						previous.model,
+						previous.voice,
+						catalogue,
+						savedChoice?.model,
+					)
+				: voiceSelection(
+						model,
+						effectiveVoice || null,
+						catalogue,
+						choice?.model,
+					);
+			haptic("medium");
+			setSelectedId(undefined);
+			setError(undefined);
+			calls.start(selection, previous);
+		} catch (cause) {
+			setError(cause);
+		}
+	};
+	const close = () => {
+		setSelectedId(undefined);
+		calls.reset();
+	};
+	const reviewing = !busy && (!!viewedId || transcript.length > 0);
+	const headerActions = useHeaderActions(
+		<View style={[styles.row, { gap: 0 }]}>
+			<IconButton
+				name="history"
+				accessibilityLabel="Your calls"
 				disabled={locked}
-				onChange={(value) => {
-					setModel(value);
-					setVoice("");
+				onPress={() => setBrowsing(true)}
+			/>
+			{reviewing && !calls.pending && (
+				<IconButton name="plus" accessibilityLabel="New call" onPress={close} />
+			)}
+		</View>,
+		[locked, reviewing, !!calls.pending],
+	);
+	const historyProps = {
+		noun: "call",
+		entries: history.data?.items.map((item) => ({
+			id: item.id,
+			title: item.title,
+			createdAt: item.createdAt,
+			detail: `${playbackTime(item.durationSeconds)} · ${item.turnCount} ${item.turnCount === 1 ? "turn" : "turns"}`,
+		})),
+		loading: history.isPending,
+		error: history.error ?? rename.error ?? remove.error,
+		onRetry: () => void history.refetch(),
+		onOpen: setSelectedId,
+		onRename: (id: string, title: string) =>
+			rename.mutate({ params: { path: { id } }, body: { title } }),
+		onDelete: (id: string) => remove.mutate({ params: { path: { id } } }),
+		deleteNote: "The transcript and saved audio will be removed.",
+	};
+	const { mood, label } = callMood(state);
+	const text = transcript
+		.map(
+			(entry) =>
+				`${entry.role === "user" ? "You" : "Assistant"}: ${entry.text}`,
+		)
+		.join("\n\n");
+	return (
+		<View style={styles.screen}>
+			{headerActions}
+			{busy && (
+				<View
+					style={{
+						alignItems: "center",
+						justifyContent: "center",
+						gap: 4,
+						height: Math.max(170, height * 0.4),
+					}}
+				>
+					<VoiceOrb
+						mood={mood}
+						size={Math.min(250, Math.max(110, height * 0.28))}
+						level={
+							state.assistantSpeaking ? state.outputLevel : state.inputLevel
+						}
+						label={
+							state.assistantSpeaking ? "Assistant level" : "Microphone level"
+						}
+					/>
+					<Text style={styles.heading} accessibilityLiveRegion="polite">
+						{label}
+					</Text>
+					<Text style={[styles.muted, { fontVariant: ["tabular-nums"] }]}>
+						{playbackTime(state.elapsed)}
+					</Text>
+				</View>
+			)}
+			<ScrollView
+				ref={scrollRef}
+				onContentSizeChange={() => {
+					if (busy) {
+						scrollRef.current?.scrollToEnd({ animated: true });
+					}
 				}}
-			/>
-			{voices.length > 0 && (
-				<Choice
-					label="Voice"
-					value={effectiveVoice}
-					options={voices}
-					disabled={locked}
-					onChange={setVoice}
-				/>
-			)}
-			{asrChoice && (
-				<>
-					<Choice
-						label="Transcription"
-						value={asrChoice.model}
-						options={asr.map((option) => option.model)}
-						format={(value) => {
-							const option = asr.find((entry) => entry.model === value);
-							return option?.price
-								? `${option.label} · ${option.price}`
-								: (option?.label ?? value);
-						}}
-						disabled={locked}
-						onChange={setTranscription}
-					/>
-					<Text style={styles.muted}>
-						The transcription model turns your speech into the transcript. It is
-						billed separately from the call.
-					</Text>
-				</>
-			)}
-			{asrUnavailable && (
-				<Text style={styles.muted}>
-					Transcription unavailable: this provider has no active transcription
-					model, so calls can't start.
-				</Text>
-			)}
-			<ErrorNotice
-				error={
-					state.error
-						? new Error(state.error)
-						: (error ??
-							models.error ??
-							transcriptionPreference.error ??
-							transcriptionPreference.save.error)
-				}
-			/>
-			{transcriptionPreference.isError && (
-				<Button
-					title="Retry loading transcription choice"
-					secondary
-					onPress={() => {
-						void transcriptionPreference.refetch();
-					}}
-				/>
-			)}
-			{state.error?.includes("iOS Settings") && (
-				<Button
-					title="Open microphone settings"
-					secondary
-					onPress={() => {
-						void Linking.openSettings().catch((cause: unknown) =>
-							setError(cause),
-						);
-					}}
-				/>
-			)}
-			<View style={styles.card}>
-				<Text style={styles.heading} accessibilityLiveRegion="polite">
-					{state.status === "live"
-						? state.muted
-							? "Microphone muted"
-							: state.userSpeaking
-								? "You're speaking"
-								: state.assistantSpeaking
-									? "Assistant speaking"
-									: "Listening"
-						: labels[state.status]}
-				</Text>
-				<Text style={styles.muted}>
-					{playbackTime(
-						busy
-							? state.elapsed
-							: (saved?.durationSeconds ?? displayState.elapsed),
-					)}
-				</Text>
-				{busy && (
-					<>
-						<Meter label="Microphone" level={state.inputLevel} />
-						<Meter label="Assistant" level={state.outputLevel} />
-					</>
-				)}
-				{busy ? (
-					<Button
-						title={
-							state.status === "ending"
-								? "Ending call…"
-								: state.status === "live"
-									? "End call"
-									: "Cancel connection"
-						}
-						disabled={state.status === "ending"}
-						onPress={() => {
-							void session.end();
-						}}
-					/>
-				) : (
-					<Button
-						title="Start voice call"
-						disabled={
-							locked ||
-							!resolved ||
-							asrUnavailable ||
-							preferenceLoading ||
-							!focused
-						}
-						onPress={() => {
-							try {
-								const selection = voiceSelection(
-									model,
-									effectiveVoice || null,
-									catalog,
-									asrChoice?.model,
-								);
-								setSelectedId(undefined);
-								setReplay(undefined);
-								setError(undefined);
-								calls.start(selection);
-							} catch (cause) {
-								setError(cause);
-							}
-						}}
-					/>
-				)}
-				{state.status === "live" && (
-					<Button
-						title={state.muted ? "Unmute microphone" : "Mute microphone"}
-						secondary
-						onPress={() => session.setMuted(!state.muted)}
-					/>
-				)}
-			</View>
-			{calls.saving && <Text style={styles.muted}>Saving call…</Text>}
-			<ErrorNotice error={calls.saveError} />
-			{calls.pending && !calls.saving && (
-				<>
-					<Text style={styles.muted}>
-						Your call is kept here until it saves. Retry before starting another
-						call.
-					</Text>
-					<Button title="Retry saving call" onPress={calls.retrySave} />
-				</>
-			)}
-			{saved && (
-				<View style={styles.card}>
-					<Text style={styles.heading}>{saved.title}</Text>
-					<Text style={styles.muted}>
-						{saved.model}
-						{saved.voice ? ` · ${saved.voice}` : ""}
-					</Text>
-					{savedModel?.mapping.providerId === "google-ai-studio" ? (
-						<Text style={styles.muted}>
-							This model supports new calls. Saved calls remain available to
-							read and replay.
+				style={{ flex: 1 }}
+				contentContainerStyle={{
+					flexGrow: 1,
+					gap: 18,
+					paddingHorizontal: 20,
+					paddingTop: 8,
+					paddingBottom: 20,
+					width: "100%",
+					maxWidth: readingWidth,
+					alignSelf: "center",
+				}}
+			>
+				{!busy && !reviewing && (
+					<View style={{ alignItems: "center", gap: 10, paddingTop: 6 }}>
+						<VoiceOrb mood="resting" level={0} size={190} />
+						<Text
+							role="heading"
+							style={[styles.display, { textAlign: "center" }]}
+						>
+							Talk it through
 						</Text>
-					) : (
-						<>
-							{savedAsrChoice && (
-								<Choice
-									label="Transcription"
-									value={savedAsrChoice.model}
-									options={savedAsr.map((option) => option.model)}
-									format={(value) => {
-										const option = savedAsr.find(
-											(entry) => entry.model === value,
-										);
-										return option?.price
-											? `${option.label} · ${option.price}`
-											: (option?.label ?? value);
-									}}
-									disabled={locked}
-									onChange={setTranscription}
-								/>
-							)}
-							{savedAsrUnavailable && (
-								<Text style={styles.muted}>
-									Transcription unavailable: this provider has no active
-									transcription model, so calls can't continue.
-								</Text>
-							)}
-							<Button
-								title="Continue this call"
-								secondary
-								disabled={
-									locked ||
-									!savedModel ||
-									savedAsrUnavailable ||
-									preferenceLoading ||
-									!focused
-								}
-								onPress={() => {
-									try {
-										const selection = voiceSelection(
-											saved.model,
-											saved.voice,
-											catalog,
-											savedAsrChoice?.model,
-										);
-										setSelectedId(undefined);
-										setReplay(undefined);
-										setError(undefined);
-										calls.start(selection, saved);
-									} catch (cause) {
-										setError(cause);
-									}
-								}}
-							/>
-						</>
-					)}
-				</View>
-			)}
-			{!busy && viewedId && detail.isPending && <Loading />}
-			<ErrorNotice error={detail.error} />
-			{transcript.map((entry, index) => (
-				<View key={`${viewedId ?? "live"}-${index}`} style={styles.card}>
-					<Text style={styles.muted}>
-						{entry.role === "user" ? "You" : "Assistant"}
-						{entry.status === "interrupted"
-							? " · Interrupted"
-							: entry.status === "partial"
-								? busy
-									? " · Speaking…"
-									: " · Partial"
-								: ""}
-					</Text>
-					<Text style={styles.body} selectable>
-						{entry.text ||
-							(entry.role === "assistant"
-								? "Audio response"
-								: busy
-									? "Transcribing…"
-									: "Transcript unavailable")}
-					</Text>
-					{!busy &&
-						entry.audio &&
-						(replay === index ? (
-							<AudioResult
-								result={{
-									modelId: saved?.model ?? displayState.selection?.model ?? "",
-									modelName: `Assistant · turn ${index + 1}`,
-									audio: entry.audio,
-								}}
-							/>
-						) : (
-							<Button
-								title={`Replay assistant turn ${index + 1}`}
-								secondary
-								onPress={() => setReplay(index)}
-							/>
-						))}
-				</View>
-			))}
-			{displayState.audioLimited && (
-				<Text style={styles.muted}>
-					This call reached the audio storage limit. The transcript continues;
-					earlier saved clips are kept.
-				</Text>
-			)}
-			{!!transcript.length && (
-				<Button
-					title={copied === text ? "Transcript copied" : "Copy call transcript"}
-					secondary
-					onPress={() => {
-						Clipboard.setString(text);
-						setCopied(text);
-					}}
+						<Text
+							style={[
+								styles.muted,
+								{ fontSize: 16, lineHeight: 23, textAlign: "center" },
+							]}
+						>
+							Speak naturally and interrupt whenever you like. Calls are saved
+							with their transcript. This talks to an AI model, not a phone
+							number.
+						</Text>
+					</View>
+				)}
+				<MicrophoneNotice message={state.error} />
+				<ErrorNotice
+					error={
+						error ?? models.error ?? preference.error ?? preference.save.error
+					}
+					onRetry={
+						preference.isError
+							? () => void preference.refetch()
+							: models.isError
+								? () => void models.refetch()
+								: undefined
+					}
 				/>
-			)}
-			{!!usage?.responses && (
-				<Text style={styles.muted}>
-					{usage.responses} responses · {usage.inputTokens} input tokens ·{" "}
-					{usage.outputTokens} output tokens
-				</Text>
-			)}
-			<Text style={styles.heading}>Call history</Text>
-			<Field label="Search calls" value={search} onChangeText={setSearch} />
-			<ErrorNotice error={history.error ?? rename.error ?? remove.error} />
-			{history.isPending && <Loading />}
-			{history.data?.items
-				.filter((item) =>
-					item.title.toLowerCase().includes(search.toLowerCase()),
-				)
-				.map((item) => (
-					<View key={item.id} style={styles.card}>
+				{calls.saving && <Loading label="Saving call" />}
+				{calls.pending && !calls.saving && (
+					<Card>
+						<Text style={styles.body}>
+							Your call is kept here until it saves. Try again before starting
+							another one.
+						</Text>
+						<ErrorNotice error={calls.saveError} />
 						<Button
-							title={item.title}
-							accessibilityLabel={`Open saved call: ${item.title}`}
+							title="Retry saving call"
 							secondary
-							disabled={locked}
+							compact
+							onPress={calls.retrySave}
+						/>
+					</Card>
+				)}
+				{!busy && !!viewedId && detail.isPending && <Loading />}
+				<ErrorNotice error={detail.error} />
+				{saved && (
+					<View style={{ gap: 4 }}>
+						<Text role="heading" style={styles.title}>
+							{saved.title}
+						</Text>
+						<Text style={styles.muted}>
+							{[
+								playbackTime(saved.durationSeconds),
+								savedModel?.model.name ?? saved.model,
+								saved.voice ? voiceDetails(saved.voice).label : undefined,
+							]
+								.filter(Boolean)
+								.join(" · ")}
+						</Text>
+					</View>
+				)}
+				<CallTranscript
+					key={viewedId ?? "live"}
+					transcript={transcript}
+					live={busy}
+					callId={saved?.id}
+					model={saved?.model ?? shown.selection?.model}
+				/>
+				{busy && state.status === "live" && !transcript.length && (
+					<Text style={[styles.muted, { textAlign: "center" }]}>
+						Say something. What you both say appears here.
+					</Text>
+				)}
+				{shown.audioLimited && (
+					<Text style={styles.caption}>
+						This call reached its audio limit. The transcript continues, and
+						earlier clips are kept.
+					</Text>
+				)}
+				{reviewing && transcript.length > 0 && (
+					<View style={styles.wrap}>
+						<Chip
+							icon="copy"
+							title="Copy"
+							accessibilityLabel="Copy call transcript"
 							onPress={() => {
-								setSelectedId(item.id);
-								setReplay(undefined);
+								Clipboard.setString(text);
+								toast("Transcript copied", "copy");
 							}}
 						/>
-						<Text style={styles.muted}>
-							{new Date(item.createdAt).toLocaleString()} ·{" "}
-							{playbackTime(item.durationSeconds)} · {item.turnCount} turns
-						</Text>
-						<Button
-							title="Rename call"
-							secondary
-							disabled={locked || rename.isPending}
-							onPress={() =>
-								Alert.prompt(
-									"Rename call",
-									undefined,
-									(value) => {
-										if (value.trim()) {
-											rename.mutate({
-												params: { path: { id: item.id } },
-												body: { title: value.trim() },
-											});
-										}
-									},
-									"plain-text",
-									item.title,
-								)
+						{saved && canContinue && savedChoice && (
+							<TranscriptionChip
+								choice={savedChoice}
+								options={savedOptions}
+								disabled={locked}
+								onChange={(value) => preference.save.mutate(value)}
+							/>
+						)}
+					</View>
+				)}
+				{reviewing && !!usage?.responses && (
+					<Text style={styles.caption}>
+						{usage.responses} {usage.responses === 1 ? "reply" : "replies"} ·{" "}
+						{formatNumber(usage.inputTokens + usage.outputTokens)} tokens
+					</Text>
+				)}
+				{!busy && !reviewing && (
+					<RecentHistory
+						{...historyProps}
+						limit={3}
+						onShowAll={() => setBrowsing(true)}
+					/>
+				)}
+			</ScrollView>
+			<View
+				style={{
+					paddingHorizontal: 16,
+					paddingTop: 8,
+					paddingBottom: Math.max(16, insets.bottom),
+					width: "100%",
+					maxWidth: readingWidth,
+					alignSelf: "center",
+				}}
+			>
+				{busy ? (
+					<View
+						style={{
+							flexDirection: "row",
+							justifyContent: "center",
+							gap: 44,
+							paddingTop: 6,
+						}}
+					>
+						<CallButton
+							icon={state.muted ? "mic-off" : "mic"}
+							title={state.muted ? "Unmute" : "Mute"}
+							accessibilityLabel={
+								state.muted ? "Unmute microphone" : "Mute microphone"
 							}
+							background="surface"
+							tint="text"
+							disabled={state.status !== "live"}
+							onPress={() => {
+								haptic("light");
+								session.setMuted(!state.muted);
+							}}
 						/>
-						<Button
-							title="Delete call"
-							secondary
-							disabled={locked || remove.isPending}
-							onPress={() =>
-								Alert.alert(
-									"Delete this call?",
-									"The transcript and saved assistant audio will be removed.",
-									[
-										{ text: "Cancel", style: "cancel" },
-										{
-											text: "Delete saved call",
-											style: "destructive",
-											onPress: () =>
-												remove.mutate({ params: { path: { id: item.id } } }),
-										},
-									],
-								)
+						<CallButton
+							icon="phone-down"
+							title={
+								state.status === "ending"
+									? "Ending"
+									: state.status === "live"
+										? "End"
+										: "Cancel"
 							}
+							accessibilityLabel={
+								state.status === "live" ? "End call" : "Cancel connection"
+							}
+							background="error"
+							tint="ink"
+							disabled={state.status === "ending"}
+							onPress={() => {
+								haptic("medium");
+								void session.end();
+							}}
 						/>
 					</View>
-				))}
-		</Screen>
+				) : reviewing ? (
+					<View style={{ gap: 8 }}>
+						{saved &&
+							(canContinue ? (
+								<Button
+									title="Continue this call"
+									icon="phone"
+									gold
+									disabled={locked || choosing || !focused}
+									onPress={() => place(saved)}
+								/>
+							) : (
+								<Text style={[styles.caption, { textAlign: "center" }]}>
+									This model starts new calls only. You can still read and
+									replay this one.
+								</Text>
+							))}
+						<Button
+							title="New call"
+							secondary
+							disabled={locked}
+							onPress={close}
+						/>
+					</View>
+				) : (
+					<Glass radius={28} style={{ padding: 10, gap: 10 }}>
+						<ScrollView
+							horizontal
+							showsHorizontalScrollIndicator={false}
+							contentContainerStyle={{ gap: 6 }}
+						>
+							<ModelPicker
+								variant="chip"
+								value={model}
+								label="Voice model"
+								capability="realtime"
+								disabled={locked}
+								onChange={(value) => {
+									setChosen(value);
+									setVoice("");
+								}}
+							/>
+							{voices.length > 0 && (
+								<ChoiceChip
+									label="Voice"
+									icon="audio"
+									value={effectiveVoice}
+									options={voices}
+									format={(value) => voiceDetails(value).label}
+									describe={(value) => voiceDetails(value).description}
+									disabled={locked}
+									onChange={setVoice}
+								/>
+							)}
+							{!!sample && (
+								<VoiceSample
+									key={effectiveVoice}
+									name={voiceDetails(effectiveVoice).label}
+									url={sample}
+								/>
+							)}
+							{choice && (
+								<TranscriptionChip
+									choice={choice}
+									options={options}
+									disabled={locked}
+									onChange={(value) => preference.save.mutate(value)}
+								/>
+							)}
+						</ScrollView>
+						{cannotTranscribe && (
+							<Text style={[styles.caption, { textAlign: "center" }]}>
+								This model cannot write a transcript right now, so calls are
+								unavailable. Choose another one.
+							</Text>
+						)}
+						<RunsIn workspace={workspace} />
+						<Button
+							title="Start call"
+							accessibilityLabel="Start voice call"
+							icon="phone"
+							gold
+							disabled={
+								locked || !resolved || cannotTranscribe || choosing || !focused
+							}
+							onPress={() => place()}
+						/>
+					</Glass>
+				)}
+			</View>
+			<HistorySheet
+				{...historyProps}
+				visible={browsing}
+				title="Your calls"
+				onClose={() => setBrowsing(false)}
+			/>
+		</View>
 	);
 }
