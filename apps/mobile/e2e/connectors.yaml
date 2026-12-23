@@ -21,9 +21,15 @@ appId: io.llmgateway.lounge
 - extendedWaitUntil:
     visible: "Sign-in cancelled"
     timeout: 20000
+- runFlow: helpers/wait-unseen.yaml
 - tapOn: "Connect Gmail"
 - runFlow: helpers/connector-browser.yaml
-- tapOn: "Allow access"
+# Looking at the screen while iOS closes the browser hangs the test driver.
+# One tap with a delay waits without looking.
+- tapOn:
+    text: "Allow access"
+    repeat: 1
+    delay: 15000
 - extendedWaitUntil:
     visible: "Reconnect Gmail"
     timeout: 20000
@@ -63,6 +69,7 @@ appId: io.llmgateway.lounge
 - extendedWaitUntil:
     visible: "Sign-in cancelled"
     timeout: 20000
+- runFlow: helpers/wait-unseen.yaml
 - assertVisible: "Reconnect Gmail"
 - tapOn: "Disconnect Gmail"
 - tapOn: "Disconnect"
