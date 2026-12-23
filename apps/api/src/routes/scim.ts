@@ -1,5 +1,6 @@
 import { Hono } from "hono";
 
+import { captureAccountCreated } from "@/lib/account-created-event.js";
 import { getApiBaseUrl } from "@/lib/api-url.js";
 import {
 	EnterpriseSeatLimitError,
@@ -637,6 +638,8 @@ scim.post("/Users", async (c) => {
 				name: tables.user.name,
 			});
 		user = created;
+		// Inserted directly, so Better Auth's create hook never counts it.
+		captureAccountCreated(created.id, { method: "scim", app: "unknown" });
 
 		// No `account` row is created here: SCIM has no way to know the id the
 		// IdP will assert at SAML login (the signed NameID, e.g. Entra's UPN, vs

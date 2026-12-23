@@ -6,6 +6,7 @@ import {
 	withEnterpriseSeatForOrganization,
 } from "@/lib/enterprise-seats.js";
 import { recomputeUserRole } from "@/lib/sso-roles.js";
+import { posthog } from "@/posthog.js";
 import { createTestUser, deleteAll } from "@/testing.js";
 
 import { db, eq, tables } from "@llmgateway/db";
@@ -194,6 +195,41 @@ describe("scim audit logging", () => {
 		expect(logs[0]?.metadata?.source).toBe("scim");
 		expect(logs[0]?.metadata?.actorType).toBe("system");
 		expect(logs[0]?.metadata?.targetUserEmail).toBe("jane@example.com");
+	});
+
+	test("POST /Users reports account_created only for a new user", async () => {
+		const capture = vi.spyOn(posthog, "capture");
+		const provision = (email: string) =>
+			app.request("/scim/v2/Users", {
+				method: "POST",
+				headers: scimHeaders(),
+				body: JSON.stringify({
+					userName: email,
+					emails: [{ value: email, primary: true }],
+					active: true,
+				}),
+			});
+		try {
+			await db.insert(tables.user).values({
+				id: "existing-user-id",
+				email: "existing@example.com",
+				name: "Existing",
+			});
+			expect((await provision("existing@example.com")).status).toBe(201);
+			const created = await provision("new@example.com");
+			expect(created.status).toBe(201);
+			const { id } = (await created.json()) as { id: string };
+
+			expect(capture.mock.calls.map(([message]) => message)).toEqual([
+				{
+					distinctId: id,
+					event: "account_created",
+					properties: { method: "scim", app: "unknown" },
+				},
+			]);
+		} finally {
+			capture.mockRestore();
+		}
 	});
 
 	test("POST /Users creates the user without an account row", async () => {
