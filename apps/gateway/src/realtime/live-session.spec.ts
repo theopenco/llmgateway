@@ -673,6 +673,17 @@ describe("LiveProxySession", () => {
 		session.shutdown(1000, "test");
 	});
 
+	it("rejects an invalid session.start without an account check", async () => {
+		const { clientSends, errorCodes, session } = createSession(
+			Date.now() - 6000,
+		);
+		clientSends({ type: "session.start", session: { store: true } });
+		await flush();
+		expect(errorCodes()).toEqual(["unsupported_store"]);
+		expect(authorizeAccount).not.toHaveBeenCalled();
+		session.shutdown(1000, "test");
+	});
+
 	it.each([
 		{
 			state: "account",
@@ -721,13 +732,16 @@ describe("LiveProxySession", () => {
 	);
 
 	it.each([
-		["session.start", "session_already_started"],
-		["response.create", "unsupported_event"],
-	])("rejects %s without an account check", async (type, code) => {
+		[{ type: "session.start" }, "session_already_started"],
+		[{ type: "response.create" }, "unsupported_event"],
+		[{ type: { toString: null, valueOf: null } }, "unsupported_event"],
+		[{ type: ["session.update"] }, "unsupported_event"],
+		[{ type: "session.update", session: { store: true } }, "unsupported_store"],
+	])("rejects %j without an account check", async (event, code) => {
 		const { clientSends, clientEvents, session } = await startedSession();
 		const now = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 60_000);
 		try {
-			clientSends({ type });
+			clientSends(event);
 			await flush();
 			expect(clientEvents().at(-1)).toMatchObject({ error: { code } });
 			expect(authorizeAccount).not.toHaveBeenCalled();

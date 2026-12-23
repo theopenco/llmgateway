@@ -396,17 +396,21 @@ export class LiveProxySession {
 		const clientEventId =
 			typeof event.event_id === "string" ? event.event_id : undefined;
 		const type = event.type;
-		if (!this.startSent && type !== "session.close" && this.closeIsQueued()) {
+		if (type === "session.close") {
+			this.endSession(1000, "client_closed", text);
 			return;
 		}
-		// Events that are rejected below need no check.
-		const isContent = this.startSent
-			? type !== "session.close" && FORWARDED_CLIENT_EVENTS.has(String(type))
-			: type === "session.start";
+		if (!this.startSent && this.closeIsQueued()) {
+			return;
+		}
+		const forwarded =
+			type === "session.start"
+				? this.validSessionStart(event, clientEventId)
+				: this.validSessionEvent(event, clientEventId, text);
 		if (
-			isContent &&
-			Date.now() - this.authorizedAt >= REAUTHORIZE_INTERVAL_MS &&
-			!(await this.mayForward(clientEventId))
+			forwarded === null ||
+			(Date.now() - this.authorizedAt >= REAUTHORIZE_INTERVAL_MS &&
+				!(await this.mayForward(clientEventId)))
 		) {
 			return;
 		}
@@ -414,22 +418,24 @@ export class LiveProxySession {
 		if (this.finalized || this.pendingClose) {
 			return;
 		}
+		this.startSent = true;
+		this.forwardToUpstream(forwarded);
+	}
 
-		if (type === "session.close") {
-			this.endSession(1000, "client_closed", text);
-			return;
-		}
-		if (type === "session.start") {
-			this.handleSessionStart(event, clientEventId);
-			return;
-		}
+	/** The event as it goes to the provider, or null once it was rejected. */
+	private validSessionEvent(
+		event: Record<string, unknown>,
+		clientEventId: string | undefined,
+		text: string,
+	): string | null {
+		const type = event.type;
 		if (!this.startSent) {
 			this.sendError(
 				"session_not_started",
 				"Send session.start as the first event.",
 				clientEventId,
 			);
-			return;
+			return null;
 		}
 		if (typeof type !== "string" || !FORWARDED_CLIENT_EVENTS.has(type)) {
 			this.sendError(
@@ -437,7 +443,7 @@ export class LiveProxySession {
 				`Client event ${typeof type === "string" ? type : "(missing type)"} is not supported through LLM Gateway.`,
 				clientEventId,
 			);
-			return;
+			return null;
 		}
 		if (type === "session.update" && isPlainObject(event.session)) {
 			const rejection = unsupportedLiveSessionConfig(event.session);
@@ -448,10 +454,10 @@ export class LiveProxySession {
 					clientEventId,
 					rejection.param,
 				);
-				return;
+				return null;
 			}
 		}
-		this.forwardToUpstream(text);
+		return text;
 	}
 
 	/** Whether a close waits behind the current event, which is then dropped. */
@@ -497,17 +503,18 @@ export class LiveProxySession {
 		return true;
 	}
 
-	private handleSessionStart(
+	/** The start as it goes to the provider, or null once it was rejected. */
+	private validSessionStart(
 		event: Record<string, unknown>,
 		clientEventId: string | undefined,
-	): void {
+	): string | null {
 		if (this.startSent) {
 			this.sendError(
 				"session_already_started",
 				"session.start may only be sent once.",
 				clientEventId,
 			);
-			return;
+			return null;
 		}
 		const session = event.session ?? {};
 		if (!isPlainObject(session)) {
@@ -517,7 +524,7 @@ export class LiveProxySession {
 				clientEventId,
 				"session",
 			);
-			return;
+			return null;
 		}
 		if (session.model !== undefined && !this.isPinnedModel(session.model)) {
 			this.sendError(
@@ -526,7 +533,7 @@ export class LiveProxySession {
 				clientEventId,
 				"session.model",
 			);
-			return;
+			return null;
 		}
 		const rejection = unsupportedLiveSessionConfig(session);
 		if (rejection) {
@@ -536,18 +543,15 @@ export class LiveProxySession {
 				clientEventId,
 				rejection.param,
 			);
-			return;
+			return null;
 		}
-		this.startSent = true;
-		this.forwardToUpstream(
-			JSON.stringify({
-				...event,
-				session: {
-					...session,
-					model: getRealtimeUpstreamModel(this.preflight),
-				},
-			}),
-		);
+		return JSON.stringify({
+			...event,
+			session: {
+				...session,
+				model: getRealtimeUpstreamModel(this.preflight),
+			},
+		});
 	}
 
 	private isPinnedModel(model: unknown): boolean {
