@@ -9,12 +9,13 @@ Use this workflow for database schema changes and migration conflicts.
 
 ## What belongs in a migration
 
-Schema, and changes that apply to every install; a data backfill still goes
-through application code or a script (see Locking). Every self-hosted install
-runs every migration, so never write one for:
+Every install, self-hosted included, runs every migration, so only generic
+changes belong in one: schema, and data changes that apply to every install the
+same way, picking rows by a condition. A backfill still goes through
+application code or a script (see Locking). Never write one for:
 
-- Catalogue, model, provider, mapping or Airside data: listings, claims, delisting, retirement dates, prices, provider ids in saved settings.
-- A one-off production data fix, even when it names no provider.
+- A specific model or provider, picked by its id, model id or name: listings, claims, delisting, retirement dates, prices, provider ids in saved settings.
+- A one-off fix for one production database.
 
 Do those instead:
 
@@ -22,7 +23,10 @@ Do those instead:
 - Airside listings and claims: a maintainer uses admin (delist under **Providers → the provider → Airside listings**).
 - Anything admin cannot do: hand the maintainer the exact statement to run by hand, outside this repository.
 
-Older migrations that break this rule are not a precedent.
+If a merged migration breaks this rule, clear only the offending statement:
+replace it with `SELECT 1;` under a one-line `-- No-op:` comment saying what was
+removed and why. Keep the folder, file, snapshot and every generic statement
+unchanged.
 
 ## Default: use generated SQL
 

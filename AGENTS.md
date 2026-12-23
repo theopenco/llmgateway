@@ -94,7 +94,7 @@ When creating a package in `packages/`, copy `package.json`, `tsconfig.json`, `.
 - NEVER query the `log` table from the gateway request path, and never fetch a user-supplied URL with a bare `fetch()` — see the `gateway` skill.
 - `log` can hold billions of rows of high-throughput, sensitive data (prompts and completions). Load the `database` skill before adding any `log` read.
 - Models and provider mappings on `origin/main` are never removed, only deactivated — see the `add-model` skill.
-- Migrations are for schema and for changes that apply to every install. NEVER write one for catalogue, model, provider, mapping or Airside listing data, or for a one-off production data fix. Static mappings change in `packages/models`; everything else is done in admin (catalogue or Airside settings) or by hand.
+- Migrations are for generic changes: schema, and data changes that apply to every install the same way. NEVER put data for a specific model or provider (picked by id, model id or name) or a one-off production fix in one. Static mappings change in `packages/models`; everything else is done in admin (catalogue or Airside settings) or by hand.
 
 ### Public repository
 
