@@ -2,7 +2,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import * as ts from "typescript";
+import * as ts from "typescript-legacy";
 import { describe, expect, test } from "vitest";
 
 // Every password sign-in of ours must solve the API's sign-in challenge, or it

@@ -13,6 +13,7 @@ import {
 } from "@llmgateway/actions";
 import { db, eq, inArray, tables } from "@llmgateway/db";
 
+import { scheduleImageLimitReverifications } from "./daily-model-verifications.js";
 import {
 	claimNextModelVerification,
 	processNextModelVerification,
@@ -368,6 +369,148 @@ describe("model verification worker", () => {
 		]);
 		expect(stored?.startedAt).toBeInstanceOf(Date);
 		expect(stored?.completedAt).toBeInstanceOf(Date);
+	});
+
+	describe("carrier image limit", () => {
+		/** A listing that serves 4 images while the carrier's 8 is tested. */
+		async function seedImageLimitTest() {
+			const listing = await seedActiveListing();
+			await db
+				.update(tables.providerDraftModel)
+				.set({
+					vision: true,
+					carrierMaxChatInputImages: 4,
+					imageLimitVerificationId: listing.verificationId,
+				})
+				.where(eq(tables.providerDraftModel.id, listing.draftModelId));
+			await db
+				.update(tables.modelProviderMapping)
+				.set({ vision: true, maxChatInputImages: 4 })
+				.where(eq(tables.modelProviderMapping.modelId, listing.modelName));
+			const run = await db.query.providerModelVerification.findFirst({
+				where: { id: { eq: listing.verificationId } },
+			});
+			await db
+				.update(tables.providerModelVerification)
+				.set({
+					credentialSource: "carrier",
+					target: {
+						...run!.target,
+						vision: true,
+						maxChatInputImages: 8,
+						onlyChecks: ["image_limit"],
+					},
+				})
+				.where(eq(tables.providerModelVerification.id, listing.verificationId));
+			return listing;
+		}
+		async function limits(listing: {
+			draftModelId: string;
+			modelName: string;
+		}) {
+			const model = await db.query.providerDraftModel.findFirst({
+				where: { id: { eq: listing.draftModelId } },
+			});
+			const mapping = await db.query.modelProviderMapping.findFirst({
+				where: { modelId: { eq: listing.modelName } },
+			});
+			return {
+				carrier: model!.carrierMaxChatInputImages,
+				live: mapping!.maxChatInputImages,
+			};
+		}
+		const finish = (passed: boolean) => async () => ({
+			passed,
+			checks: [
+				{
+					id: "image_limit",
+					label: "Images per request",
+					status: passed ? ("passed" as const) : ("failed" as const),
+				},
+			],
+			summary: passed ? "ok" : "refused",
+		});
+
+		it("puts a tested limit in force", async () => {
+			const listing = await seedImageLimitTest();
+			let before;
+			await processNextModelVerification(async (options) => {
+				expect(options.target.maxChatInputImages).toBe(8);
+				before = await limits(listing);
+				return await finish(true)();
+			});
+			expect(before).toEqual({ carrier: 4, live: 4 });
+			expect(await limits(listing)).toEqual({ carrier: 8, live: 8 });
+		});
+
+		it("keeps the old limit when the test fails", async () => {
+			const listing = await seedImageLimitTest();
+			await processNextModelVerification(finish(false));
+			expect(await limits(listing)).toEqual({ carrier: 4, live: 4 });
+			const run = await db.query.providerModelVerification.findFirst({
+				where: { id: { eq: listing.verificationId } },
+			});
+			expect(run!.status).toBe("failed");
+		});
+
+		it("lets an admin's limit win over the tested one", async () => {
+			const listing = await seedImageLimitTest();
+			await db
+				.update(tables.providerDraftModel)
+				.set({ catalogueMetadata: { maxChatInputImages: 2 } })
+				.where(eq(tables.providerDraftModel.id, listing.draftModelId));
+			await processNextModelVerification(finish(true));
+			expect(await limits(listing)).toEqual({ carrier: 8, live: 2 });
+		});
+
+		it("ignores a test whose limit was removed while it ran", async () => {
+			const listing = await seedImageLimitTest();
+			await processNextModelVerification(async () => {
+				await db
+					.update(tables.providerDraftModel)
+					.set({
+						carrierMaxChatInputImages: null,
+						imageLimitVerificationId: null,
+					})
+					.where(eq(tables.providerDraftModel.id, listing.draftModelId));
+				return await finish(true)();
+			});
+			expect((await limits(listing)).carrier).toBeNull();
+		});
+
+		it("tests a limit again once the provider key changed", async () => {
+			const listing = await seedImageLimitTest();
+			await processNextModelVerification(finish(true));
+			expect(await scheduleImageLimitReverifications()).toBe(0);
+
+			await db
+				.update(tables.providerClaim)
+				.set({ customBaseUrl: "https://moved.example.com/v1" })
+				.where(eq(tables.providerClaim.providerId, listing.providerId));
+			expect(await scheduleImageLimitReverifications()).toBe(1);
+			expect(await scheduleImageLimitReverifications()).toBe(0);
+			await processNextModelVerification(finish(false));
+			expect(await limits(listing)).toEqual({ carrier: 8, live: 8 });
+			// Once per endpoint: a failure is not tried again.
+			expect(await scheduleImageLimitReverifications()).toBe(0);
+
+			// The endpoint moves again while its test runs, so the run proves
+			// nothing; the newest one is still tested, after a failed run.
+			const move = async (host: string) =>
+				await db
+					.update(tables.providerClaim)
+					.set({ customBaseUrl: `https://${host}.example.com/v1` })
+					.where(eq(tables.providerClaim.providerId, listing.providerId));
+			await move("second");
+			expect(await scheduleImageLimitReverifications()).toBe(1);
+			await processNextModelVerification(async () => {
+				await move("third");
+				return await finish(true)();
+			});
+			expect(await scheduleImageLimitReverifications()).toBe(1);
+			await processNextModelVerification(finish(true));
+			expect(await scheduleImageLimitReverifications()).toBe(0);
+		});
 	});
 
 	it("persists a terminal failure without leaking the supplied key", async () => {

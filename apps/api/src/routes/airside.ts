@@ -43,6 +43,13 @@ import {
 	carrierAutoApprovesFares,
 } from "@/lib/airside-fares.js";
 import {
+	assertNoCatalogueImageLimit,
+	carrierImageLimitValue,
+	imageLimitSchema,
+	serializeImageLimit,
+	setCarrierImageLimit,
+} from "@/lib/airside-image-limit.js";
+import {
 	airsideModelMetadataSchema,
 	type AirsideModelMetadataInput,
 	diffMetadataChanges,
@@ -120,6 +127,7 @@ import {
 	hasPostQuantumTlsVerification,
 	DAILY_MODEL_VERIFICATION_PREFIX,
 	autoApprovedFilingFields,
+	isFullVerification,
 	materializeAirsideModel,
 	requiresInlineImages,
 	setAirsideModelServing,
@@ -166,7 +174,10 @@ import { assertProviderBaseUrlAllowed } from "./keys-provider.js";
 import { getStripe } from "./payments.js";
 
 import type { ServerTypes } from "@/vars.js";
-import type { ProviderModelVerificationTarget } from "@llmgateway/db";
+import type {
+	ProviderModelVerificationTarget,
+	SQLWrapper,
+} from "@llmgateway/db";
 import type { ProviderModelMapping } from "@llmgateway/models";
 
 /**
@@ -482,6 +493,8 @@ const modelSchema = z.object({
 	currentPricing: filingSchema.nullable(),
 	pendingFiling: filingSchema.nullable(),
 	latestVerification: modelVerificationSchema.nullable(),
+	// Images one chat request may carry.
+	imageLimit: imageLimitSchema,
 	inferenceProof: z
 		.object({
 			status: z.enum(tables.INFERENCE_PROOF_STATUSES),
@@ -764,9 +777,13 @@ function modelEvidence() {
 			limit: 17,
 		},
 		modelVerifications: {
+			where: {
+				RAW: (run: { target: SQLWrapper }) => isFullVerification(run.target),
+			},
 			orderBy: { createdAt: "desc" },
 			limit: 1,
 		},
+		imageLimitVerification: true,
 	} as const;
 }
 function summarizeInferenceProofs(
@@ -810,6 +827,7 @@ function serializeModel(
 	row: DraftModelRow & {
 		priceFilings?: PriceFilingRow[];
 		modelVerifications?: ModelVerificationRow[];
+		imageLimitVerification?: ModelVerificationRow | null;
 		inferenceProofs?: (typeof tables.providerInferenceProof.$inferSelect)[];
 	},
 ) {
@@ -865,6 +883,7 @@ function serializeModel(
 		updatedAt: row.updatedAt.toISOString(),
 		currentPricing: approved ? serializeFiling(approved) : null,
 		pendingFiling: pending ? serializeFiling(pending) : null,
+		imageLimit: serializeImageLimit(row),
 		inferenceProof: summarizeInferenceProofs(row.inferenceProofs),
 		latestVerification: (() => {
 			const latest = [...(row.modelVerifications ?? [])].sort(
@@ -3829,6 +3848,87 @@ airside.openapi(updateModel, async (c) => {
 	});
 });
 
+const updateImageLimit = createRoute({
+	method: "put",
+	path: "/models/{id}/image-limit",
+	request: {
+		params: z.object({ id: z.string() }),
+		body: {
+			content: {
+				"application/json": {
+					schema: z
+						.object({ maxChatInputImages: carrierImageLimitValue.nullable() })
+						.strict(),
+				},
+			},
+		},
+	},
+	responses: {
+		200: {
+			content: {
+				"application/json": {
+					schema: z.object({ model: modelSchema }),
+				},
+			},
+			description:
+				"The model. A new limit is tested with one request carrying that many images and applies once it passes, without review; until then the previous limit stays. Null removes the carrier's limit at once.",
+		},
+	},
+});
+
+airside.openapi(updateImageLimit, async (c) => {
+	const user = requireVerifiedUser(c.get("user"));
+	const { id } = c.req.valid("param");
+	const { maxChatInputImages } = c.req.valid("json");
+	const model = await db.query.providerDraftModel.findFirst({
+		where: { id: { eq: id } },
+	});
+	if (!model) {
+		throw new HTTPException(404, { message: "Model not found" });
+	}
+	await requireCompanyMembership(user.id, model.providerCompanyId);
+	assertNoCatalogueImageLimit(model.providerId, model.modelName);
+	const target = draftVerificationTarget(model);
+	if (maxChatInputImages !== null) {
+		if (!model.vision || model.decisions) {
+			throw new HTTPException(400, {
+				message: "Only chat listings with vision take an image limit.",
+			});
+		}
+		const claim = await db.query.providerClaim.findFirst({
+			where: {
+				providerCompanyId: { eq: model.providerCompanyId },
+				providerId: { eq: model.providerId },
+				status: { eq: "active" },
+			},
+		});
+		if (!claim) {
+			throw new HTTPException(403, {
+				message: "The provider must have an active claim before verification.",
+			});
+		}
+		await resolveVerificationCredential(target, claim);
+	}
+	let updated: DraftModelRow;
+	try {
+		updated = await setCarrierImageLimit(
+			model,
+			maxChatInputImages,
+			target,
+			user.id,
+		);
+	} catch (error) {
+		if (isUniqueViolation(error)) {
+			throw new HTTPException(409, {
+				message:
+					"A verification for this mapping is already in progress. Set the limit once it finishes.",
+			});
+		}
+		throw error;
+	}
+	return c.json({ model: await serializeModelById(updated) });
+});
+
 const deleteModel = createRoute({
 	method: "delete",
 	path: "/models/{id}",
@@ -3890,6 +3990,7 @@ async function requirePassingPreflight(
 		where: {
 			draftModelId: { eq: model.id },
 			id: { notLike: dailyIds },
+			RAW: (run) => isFullVerification(run.target),
 			...(since ? { createdAt: { gte: since } } : {}),
 		},
 		orderBy: { createdAt: "desc" },
@@ -4115,7 +4216,8 @@ async function serializeModelById(row: DraftModelRow) {
 		where: { id: { eq: row.id } },
 		with: { priceFilings: true, ...modelEvidence() },
 	});
-	return serializeModel({ ...withRelations, ...row });
+	// The fresh row wins: the worker may have settled a test since the write.
+	return serializeModel({ ...row, ...withRelations });
 }
 
 airside.openapi(modelServiceRoute("pause"), async (c) => {

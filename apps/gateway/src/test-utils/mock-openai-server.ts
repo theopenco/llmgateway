@@ -679,6 +679,16 @@ mockOpenAIServer.on("POST", responsePaths, async (c) => {
 	if (userMessage.includes("TRIGGER_FAIL_ONCE")) {
 		failOnceCounter++;
 		if (failOnceCounter === 1) {
+			if (userMessage.includes("TRIGGER_FAIL_ONCE_NO_QUOTA")) {
+				return c.json(
+					{
+						error: {
+							message: "Insufficient quota available for instant inference.",
+						},
+					},
+					400,
+				);
+			}
 			c.status(500);
 			return c.json({
 				error: {
@@ -1034,6 +1044,7 @@ const chatCompletionPaths = [
 	"/openai/v1/chat/completions",
 	"/openai/deployments/:deployment/chat/completions",
 	"/chat/completions",
+	"/api/paas/v4/chat/completions",
 ];
 mockOpenAIServer.on("POST", chatCompletionPaths, async (c) => {
 	const body = await c.req.json();

@@ -94,6 +94,7 @@ import {
 } from "./services/credit-balance-alerts.js";
 import {
 	scheduleDailyModelVerifications,
+	scheduleImageLimitReverifications,
 	modelVerificationConcurrency,
 } from "./services/daily-model-verifications.js";
 import { checkFailingCredentialAlerts } from "./services/failing-credential-alerts.js";
@@ -4847,6 +4848,7 @@ async function runDailyModelVerificationLoop() {
 	try {
 		while (!isStopRequested()) {
 			for (const service of [
+				scheduleImageLimitReverifications,
 				scheduleDailyModelVerifications,
 				deliverModelVerificationRegressions,
 				deliverAirsideVerificationEmails,

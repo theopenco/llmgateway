@@ -54,6 +54,7 @@ export const HASH_MATCH_TRIGGERS = [
 export const REVIEW_ONLY_TRIGGERS = [
 	"image_unconfirmed_match",
 	"video_unconfirmed_match",
+	"video_csam_match",
 ] as const;
 
 /**

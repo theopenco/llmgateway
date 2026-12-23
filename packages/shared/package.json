@@ -309,6 +309,11 @@
 			"import": "./dist/lounge-connectors.js",
 			"default": "./dist/lounge-connectors.js"
 		},
+		"./media-pricing": {
+			"types": "./dist/media-pricing.d.ts",
+			"import": "./dist/media-pricing.js",
+			"default": "./dist/media-pricing.js"
+		},
 		"./video-token-pricing": {
 			"types": "./dist/video-token-pricing.d.ts",
 			"import": "./dist/video-token-pricing.js",

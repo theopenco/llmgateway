@@ -2,7 +2,13 @@ import { createHash } from "node:crypto";
 
 import { Decimal } from "decimal.js";
 
-import { getApiKeyScope, getUserProjectIds } from "@llmgateway/actions";
+import {
+	getApiKeyScope,
+	getUserProjectIds,
+	groupRetirementNotices,
+	RETIREMENT_ADVICE,
+	retirementEventKey,
+} from "@llmgateway/actions";
 import {
 	and,
 	db,
@@ -57,6 +63,9 @@ const DAY = 24 * HOUR;
 const USAGE_WINDOW_MS = 30 * DAY;
 // Keep retries inside the email provider’s 24-hour idempotency window.
 const EMAIL_RETRY_MS = 23 * 60 * 60 * 1000;
+// One retirement can add dozens of rows per user; a small page would split
+// them across emails.
+const EMAIL_BATCH_ROWS = 500;
 type Preference = typeof notificationPreference.$inferSelect;
 type Event = Pick<
 	typeof notification.$inferInsert,
@@ -300,6 +309,13 @@ export async function processNotifications(now = new Date()): Promise<void> {
 						["deprecated", mapping.deprecatedAt],
 						["deactivated", mapping.deactivatedAt],
 					] as const) {
+						// One notice when both fall on the same instant.
+						if (
+							kind === "deprecated" &&
+							date?.getTime() === mapping.deactivatedAt?.getTime()
+						) {
+							continue;
+						}
 						if (
 							!date ||
 							date.getTime() <= now.getTime() ||
@@ -311,9 +327,9 @@ export async function processNotifications(now = new Date()): Promise<void> {
 							projectId: used.projectId,
 							apiKeyId: used.apiKeyId,
 							type: "model_retirement",
-							eventKey: `retirement:${audience}:${mapping.id}:${kind}:${date.toISOString()}`,
+							eventKey: retirementEventKey(audience, mapping.id, kind, date),
 							title: `Model ${kind === "deprecated" ? "deprecation" : "deactivation"} approaching`,
-							message: `${used.provider}/${used.model}${mapping.region ? ` (${mapping.region})` : ""} is scheduled to be ${kind} on ${date.toISOString().slice(0, 10)}. ${projectLabel} used it in the last 30 days. Move to a newer active model before this date; compare capabilities and pricing in the model catalogue.`,
+							message: `${used.provider}/${used.model}${mapping.region ? ` (${mapping.region})` : ""} is scheduled to be ${kind} on ${date.toISOString().slice(0, 10)}. ${projectLabel} used it in the last 30 days.`,
 							href: "/models",
 						});
 					}
@@ -418,24 +434,33 @@ function getBatchIdempotencyKey(items: PendingItem[]): string {
 	return `notification-batch/${createHash("sha256").update(ids).digest("hex")}`;
 }
 
-export function renderNotificationEmail(
-	items: PendingItem[],
+async function renderNotificationEmail(
+	pending: PendingItem[],
 	settingsUrl: string,
 	token: string,
-): { subject: string; text: string } {
+): Promise<{ subject: string; text: string }> {
+	const items = (await groupRetirementNotices(pending)).map((group) => ({
+		...group.rows[0],
+		message: group.message,
+	}));
 	const [first] = items;
+	const advice =
+		first.type === "model_retirement" ? `\n\n${RETIREMENT_ADVICE}` : "";
 	const footer = renderFooterText(first.type, token, settingsUrl);
 	if (items.length === 1) {
 		return {
 			subject: first.title,
-			text: `${first.message}\n\n${getUiUrl()}${first.href}${footer}`,
+			text: `${first.message}${advice}\n\n${getUiUrl()}${first.href}${footer}`,
 		};
 	}
 	const sameTitle = items.every((item) => item.title === first.title);
 	const sameHref = items.every((item) => item.href === first.href);
 	const entries = items.map((item) =>
 		[
-			`- ${sameTitle ? item.message : `${item.title}: ${item.message}`}`,
+			`- ${sameTitle ? item.message : `${item.title}: ${item.message}`}`.replaceAll(
+				"\n",
+				"\n  ",
+			),
 			...(sameHref ? [] : [`  ${getUiUrl()}${item.href}`]),
 		].join("\n"),
 	);
@@ -444,7 +469,7 @@ export function renderNotificationEmail(
 		subject: sameTitle
 			? `${first.title} (${items.length})`
 			: `${items.length} new ${label}`,
-		text: `You have ${items.length} new ${label}:\n\n${entries.join("\n\n")}${sameHref ? `\n\n${getUiUrl()}${first.href}` : ""}${footer}`,
+		text: `You have ${items.length} new ${label}:\n\n${entries.join("\n\n")}${advice}${sameHref ? `\n\n${getUiUrl()}${first.href}` : ""}${footer}`,
 	};
 }
 
@@ -462,7 +487,7 @@ export async function deliverNotificationEmails(
 			createdAt: { gte: new Date(now.getTime() - EMAIL_RETRY_MS) },
 		},
 		orderBy: { createdAt: "asc" },
-		limit: 100,
+		limit: EMAIL_BATCH_ROWS,
 	});
 	// One email per recipient and category, so a scan that detects several
 	// events at once (e.g. right after opting in) does not flood the inbox.
@@ -606,11 +631,11 @@ export async function deliverNotificationEmails(
 					from: fromEmail,
 					replyTo: replyToEmail,
 					to: email,
-					...renderNotificationEmail(
+					...(await renderNotificationEmail(
 						items,
 						await getNotificationSettingsUrl(first),
 						token,
-					),
+					)),
 					headers: buildUnsubscribeHeaders(token),
 				},
 				{ idempotencyKey: getBatchIdempotencyKey(items) },

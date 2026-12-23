@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { parseModelInput } from "./parse-model-input.js";
 import { resolveModelInfo } from "./resolve-model-info.js";
 
-import type { Model } from "@llmgateway/models";
+import type { Model, Provider } from "@llmgateway/models";
 
 describe("parseModelInput / resolveModelInfo catalog-id-only routing", () => {
 	// Routing must carry the canonical catalog id, never the upstream externalId.
@@ -85,6 +85,54 @@ describe("resolveModelInfo deactivated provider pins", () => {
 		);
 		expect(modelInfo.providers.map((p) => p.providerId)).toContain(
 			"google-vertex",
+		);
+	});
+});
+
+describe("resolveModelInfo deactivated models", () => {
+	afterEach(() => {
+		vi.useRealTimers();
+	});
+
+	function resolveError(model: string, provider?: Provider): HTTPException {
+		try {
+			resolveModelInfo(model as Model, provider);
+		} catch (error) {
+			return error as HTTPException;
+		}
+		throw new Error("expected resolveModelInfo to throw");
+	}
+
+	it.each([undefined, "deepinfra"] as const)(
+		"points a retired model at its latest alias (pin: %s)",
+		(provider) => {
+			vi.useFakeTimers({ toFake: ["Date"] });
+			vi.setSystemTime(new Date("2027-01-21T16:00:01Z"));
+			const error = resolveError("deepseek-v4.1-flash", provider);
+			expect(error.status).toBe(410);
+			expect(error.message).toBe(
+				'Model deepseek-v4.1-flash has been deactivated and is no longer available. Use "deepseek-v4.1-flash-latest" instead, which always points to the newest version.',
+			);
+		},
+	);
+
+	it("serves the model until the deactivation instant", () => {
+		vi.useFakeTimers({ toFake: ["Date"] });
+		vi.setSystemTime(new Date("2027-01-21T15:59:59Z"));
+		const { activeProviders } = resolveModelInfo(
+			"deepseek-v4.1-flash" as Model,
+			undefined,
+		);
+		expect(activeProviders.length).toBeGreaterThan(0);
+	});
+
+	it("adds no advice for a model without a latest alias", () => {
+		vi.useFakeTimers({ toFake: ["Date"] });
+		vi.setSystemTime(new Date("2026-02-01T00:00:00Z"));
+		const error = resolveError("gemini-2.5-flash-preview-09-2025");
+		expect(error.status).toBe(410);
+		expect(error.message).toBe(
+			"Model gemini-2.5-flash-preview-09-2025 has been deactivated and is no longer available",
 		);
 	});
 });

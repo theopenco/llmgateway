@@ -595,6 +595,13 @@ export function convertChatResponseToResponses(
 		if (!base64) {
 			continue;
 		}
+		// Arrow's drawing is already in the text as code.
+		if (
+			url.startsWith("data:image/svg+xml") &&
+			message?.content?.includes(Buffer.from(base64, "base64").toString("utf8"))
+		) {
+			continue;
+		}
 		output.push({
 			type: "image_generation_call",
 			id: `ig_${shortid(24)}`,

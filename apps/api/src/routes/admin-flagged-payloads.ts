@@ -93,6 +93,7 @@ const flaggedPayloadSchema = z.object({
 		.array(
 			z.object({
 				index: z.number(),
+				media: z.literal("video").optional(),
 				sha256: z.string().optional(),
 				md5: z.string().optional(),
 				urlSha256: z.string().optional(),
@@ -106,7 +107,7 @@ const flaggedPayloadSchema = z.object({
 		)
 		.nullable(),
 	// The image bytes are kept, encrypted (OpenAI scored a minor signal, or
-	// image screening flagged an image).
+	// image or video screening flagged one).
 	imagesStored: z.boolean(),
 	expiresAt: z.string(),
 	reportedAt: z.string().nullable(),

@@ -462,6 +462,12 @@ export interface ProviderModelMapping {
 	 */
 	imageOutputTokensByResolution?: Record<string, number>;
 	/**
+	 * Image output tokens the provider publishes per `<quality>/<size>`, for
+	 * models whose usage varies with quality. Shown as price estimates only:
+	 * billing uses the tokens each response reports.
+	 */
+	imageOutputTokenEstimates?: Record<string, number>;
+	/**
 	 * Resolution-based token counts for image input.
 	 * Maps resolution keys (e.g., "1K", "2K", "4K", "default") to tokens per image.
 	 * The per-token price comes from imageInputPrice.
@@ -884,7 +890,9 @@ export interface ProviderModelMapping {
 	 */
 	stability?: StabilityLevel;
 	/**
-	 * Date when the model mapping will be deprecated (still usable but filtered from selection algorithms)
+	 * Date from which selection algorithms skip the mapping: auto, smart routing
+	 * and dynamic routes, even when it is their only model. Requests naming the
+	 * model still work. Never set a past date while callers may rely on those.
 	 */
 	deprecatedAt?: Date;
 	/**
@@ -902,6 +910,12 @@ export interface ProviderModelMapping {
 	 * rejected up front for mappings without this flag.
 	 */
 	svgOutput?: boolean;
+	/**
+	 * Whether every image is an SVG document the model writes as text in a chat
+	 * answer. The images endpoints then return SVG by default and reject other
+	 * formats. Set together with `svgOutput`.
+	 */
+	svgOnly?: boolean;
 	/**
 	 * Image `size` values in `WIDTHxHEIGHT` form this mapping accepts. The
 	 * list is exhaustive unless `supportsCustomImageSize` is set, in which
@@ -934,6 +948,13 @@ export interface ProviderModelMapping {
 	 * declared separately). 0 when the mapping accepts none.
 	 */
 	maxInputImages?: number;
+	/**
+	 * Maximum images a chat request may carry, counted across every message.
+	 * Routing skips the mapping for requests with more, since the upstream
+	 * rejects them with a 400 ("Too many images"). Unset means no known limit.
+	 * Separate from `maxInputImages`, which limits generation reference images.
+	 */
+	maxChatInputImages?: number;
 	/**
 	 * Maximum images one request can return (`n`). Omitted when the provider
 	 * has no fixed limit.
@@ -1022,6 +1043,12 @@ export interface ProviderModelMapping {
 	 * When true, requests are routed to the gateway's /v1/rerank endpoint.
 	 */
 	rerank?: boolean;
+	/**
+	 * Scale of the scores the upstream returns. `logit` scores are passed
+	 * through a sigmoid so `relevance_score` stays between 0 and 1; unset means
+	 * the upstream already returns probabilities.
+	 */
+	rerankScoreType?: "logit";
 	/**
 	 * Whether this model uses a dedicated typed-decision API (OpenAI Decisions,
 	 * TypeSafe System One). When true, requests are routed to the gateway's

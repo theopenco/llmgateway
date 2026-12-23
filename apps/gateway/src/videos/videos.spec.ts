@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { createServer } from "node:http";
 
 import { Decimal } from "decimal.js";
@@ -14,6 +15,7 @@ import {
 import { processPendingVideoJobs } from "worker";
 
 import { app } from "@/app.js";
+import { settleVideoHashStore } from "@/chat/tools/video-hash-store.js";
 import { waitForPendingWork } from "@/lib/pending-work.js";
 import { createGatewayApiTestHarness } from "@/test-utils/gateway-api-test-harness.js";
 import {
@@ -2267,6 +2269,87 @@ describe("videos", () => {
 		expect(mockVideo?.referenceVideoUrls).toEqual([
 			"https://example.com/reference-motion.mp4",
 		]);
+	});
+
+	test("/v1/videos records a reference video's hashes only with their switch on", async () => {
+		await db.insert(tables.apiKey).values({
+			id: "token-id",
+			...hashApiKeyForStorage("real-token"),
+			projectId: "project-id",
+			description: "Test API Key",
+			createdBy: "user-id",
+		});
+		await db.insert(tables.providerKey).values({
+			id: "provider-key-id",
+			...encryptProviderKeyForStorage(
+				"sk-bytedance-key",
+				"provider-key-id",
+				"org-id",
+			),
+			provider: "bytedance",
+			organizationId: "org-id",
+			baseUrl: mockServerUrl,
+		});
+		const url = "https://example.com/reference-motion.mp4";
+		// Made-up bytes; the provider fetches the URL itself.
+		const file = Buffer.from([1, 2, 3, 4]);
+		let downloads = 0;
+		const originalFetch = globalThis.fetch;
+		const fetchSpy = vi
+			.spyOn(globalThis, "fetch")
+			.mockImplementation(async (input, init) => {
+				if (String(input instanceof Request ? input.url : input) === url) {
+					downloads++;
+					return new Response(file, {
+						headers: { "content-type": "video/mp4" },
+					});
+				}
+				return await originalFetch(input, init);
+			});
+		const send = async (requestId: string) => {
+			const response = await app.request("/v1/videos", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Authorization: "Bearer real-token",
+					"x-request-id": requestId,
+				},
+				body: JSON.stringify({
+					model: "seedance-2-5",
+					prompt: "A walk through a night market",
+					size: "848x480",
+					seconds: 10,
+					audio: false,
+					reference_videos: [url],
+				}),
+			});
+			expect(response.status).toBe(200);
+			await waitForPendingWork(10_000);
+			await settleVideoHashStore();
+			return await db.query.imageHashRecord.findMany({
+				where: { organizationId: { eq: "org-id" }, media: { eq: "video" } },
+			});
+		};
+		try {
+			expect(await send("video-input-hash-off")).toEqual([]);
+			expect(downloads).toBe(0);
+
+			await harness.setContentFilterSettings({ storeVideoHashes: true });
+			expect(await send("video-input-hash-on")).toMatchObject([
+				{
+					endpoint: "videos",
+					direction: "input",
+					md5: "08d6c05a21512a79a1dfeb9d2a8f262f",
+					urlSha256: createHash("sha256").update(url).digest("hex"),
+				},
+			]);
+			expect(downloads).toBe(1);
+		} finally {
+			fetchSpy.mockRestore();
+			await db
+				.delete(tables.imageHashRecord)
+				.where(eq(tables.imageHashRecord.organizationId, "org-id"));
+		}
 	});
 
 	test("/v1/videos rejects over-30s durations on Seedance 2.5", async () => {
