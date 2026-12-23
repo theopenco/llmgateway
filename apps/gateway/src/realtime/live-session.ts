@@ -6,11 +6,7 @@ import { checkProviderRateLimit } from "@/lib/provider-rate-limit.js";
 import { getEffectiveDiscount, shortid } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 
-import {
-	authorizeAccount,
-	availableCredits,
-	type AuthorizeAccountResult,
-} from "./account-gate.js";
+import { authorizeAccount, availableCredits } from "./account-gate.js";
 import {
 	closeRealtimeSessionRecord,
 	markRealtimeSessionUpstream,
@@ -51,15 +47,6 @@ const pingIntervalMs = () =>
 	Number(process.env.REALTIME_PING_INTERVAL_MS) || 15_000;
 
 /**
- * Content reaches the provider at most this long after the account was last
- * checked: usage reports, which also check it, come at the provider's pace.
- */
-const REAUTHORIZE_INTERVAL_MS = 5000;
-
-/** Client content that may wait for an account check: two of the largest messages. */
-const MAX_WAITING_BYTES = 16 * 1024 * 1024;
-
-/**
  * Client events the gateway forwards once the session has started. Anything
  * else is refused: Responses and Decisions commands run backend models on the
  * gateway's credential that this session does not meter.
@@ -78,27 +65,6 @@ const FORWARDED_CLIENT_EVENTS = new Set([
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function rawDataText(data: RawData): string {
-	return Buffer.isBuffer(data)
-		? data.toString()
-		: Array.isArray(data)
-			? Buffer.concat(data).toString()
-			: Buffer.from(data).toString();
-}
-
-function isSessionClose(text: string): boolean {
-	if (!text.includes("session.close")) {
-		return false;
-	}
-	try {
-		const event = JSON.parse(text) as unknown;
-		return isPlainObject(event) && event.type === "session.close";
-	} catch {
-		// Answered as invalid JSON when its turn comes.
-		return false;
-	}
 }
 
 /**
@@ -164,8 +130,7 @@ export interface LiveProxySessionOptions {
  * unchanged, except that session.start is pinned to the connection's model
  * and to client delegation. Live bills session time, reported as cumulative
  * seconds; each increase is charged before the event carrying it reaches the
- * caller. The account gates re-run after every charge, and the account itself
- * is also rechecked before content is forwarded.
+ * caller, and the account gates re-run after every charge.
  */
 export class LiveProxySession {
 	private readonly client: WebSocket;
@@ -196,18 +161,6 @@ export class LiveProxySession {
 	private pendingClose: { code: number; reason: string } | null = null;
 	private closeTimer: NodeJS.Timeout | null = null;
 	private gateRunning = false;
-	/** When the account was last checked; preflight did it for a new session. */
-	private authorizedAt = Date.now();
-	/** Set at once, while the shutdown still waits for the final billing. */
-	private refused = false;
-	/** The account itself may not go on: it gets no more model output. */
-	private cutOff = false;
-	/** Whether the client queue waits for an account check. */
-	private authorizing = false;
-	/** Whether the client asked to end the running session or left. */
-	private closing = false;
-	/** Size of the client messages in the queue. */
-	private waitingBytes = 0;
 
 	private finalized = false;
 	private clientAlive = true;
@@ -230,37 +183,14 @@ export class LiveProxySession {
 		this.onClosed = options.onClosed;
 
 		this.client.on("message", (data, isBinary) => {
-			const text = rawDataText(data);
-			const bytes = Buffer.byteLength(text);
-			this.bytesIn += bytes;
-			if (this.finalized || this.pendingClose || this.refused) {
-				return;
-			}
-			// A stalled check must not keep a billed session open: a close overtakes
-			// the content that waits for it, which is then dropped.
-			if (this.startSent && !isBinary && isSessionClose(text)) {
-				this.closing = true;
-				if (this.authorizing) {
-					this.endSession(1000, "client_closed", text);
-					return;
-				}
-			}
-			this.waitingBytes += bytes;
-			if (this.authorizing && this.waitingBytes > MAX_WAITING_BYTES) {
-				this.endSession(1011, "backpressure_limit");
-				return;
-			}
 			this.clientQueue = this.clientQueue
-				.then(() => this.handleClientMessage(text, isBinary))
+				.then(() => this.handleClientMessage(data, isBinary))
 				.catch((error: unknown) => {
 					logger.error(
 						"Failed to handle live client message; closing session",
 						error as Error,
 					);
 					this.endSession(1011, "internal_error");
-				})
-				.finally(() => {
-					this.waitingBytes -= bytes;
 				});
 		});
 		this.upstream.on("message", (data) => {
@@ -275,11 +205,6 @@ export class LiveProxySession {
 				});
 		});
 		this.client.on("close", () => {
-			this.closing = true;
-			if (this.authorizing) {
-				this.endSession(1000, "client_disconnected");
-				return;
-			}
 			this.clientQueue = this.clientQueue.then(() =>
 				this.endSession(1000, "client_disconnected"),
 			);
@@ -355,10 +280,16 @@ export class LiveProxySession {
 	// --- Client → upstream ---
 
 	private async handleClientMessage(
-		text: string,
+		data: RawData,
 		isBinary: boolean,
 	): Promise<void> {
-		if (this.finalized || this.pendingClose || this.refused) {
+		const text = Buffer.isBuffer(data)
+			? data.toString()
+			: Array.isArray(data)
+				? Buffer.concat(data).toString()
+				: Buffer.from(data).toString();
+		this.bytesIn += Buffer.byteLength(text);
+		if (this.finalized || this.pendingClose) {
 			return;
 		}
 		if (isBinary) {
@@ -378,24 +309,6 @@ export class LiveProxySession {
 		} catch {
 			this.sendError("invalid_json", "Client event is not a JSON object.");
 			return;
-		}
-		if (
-			event.type !== "session.close" &&
-			Date.now() - this.authorizedAt >= REAUTHORIZE_INTERVAL_MS
-		) {
-			if (this.closing) {
-				// The close behind it in the queue ends the session.
-				return;
-			}
-			this.authorizing = true;
-			try {
-				await this.authorize();
-			} finally {
-				this.authorizing = false;
-			}
-			if (this.finalized || this.pendingClose || this.refused) {
-				return;
-			}
 		}
 		const clientEventId =
 			typeof event.event_id === "string" ? event.event_id : undefined;
@@ -572,13 +485,7 @@ export class LiveProxySession {
 			}
 		}
 
-		if (
-			!this.cutOff ||
-			event.type === "session.usage.updated" ||
-			event.type === "session.closed"
-		) {
-			this.sendToClientRaw(text);
-		}
+		this.sendToClientRaw(text);
 
 		if (event.type === "session.closed") {
 			const pending = this.pendingClose ?? {
@@ -673,31 +580,6 @@ export class LiveProxySession {
 	}
 
 	/**
-	 * Check the account again and end the session when it may not go on. State
-	 * that cannot be read ends nothing.
-	 */
-	private async authorize(): Promise<AuthorizeAccountResult> {
-		const checkedAt = Date.now();
-		const authorization = await authorizeAccount({
-			preflight: this.preflight,
-			gatewayToken: this.gatewayToken,
-			requestedModel: this.requestedModel,
-			match: this.preflight.match,
-		});
-		this.authorizedAt = Math.max(this.authorizedAt, checkedAt);
-		if (
-			!authorization.ok &&
-			authorization.severity !== "transient" &&
-			!this.finalized &&
-			!this.pendingClose
-		) {
-			this.cutOff = authorization.severity === "close";
-			this.refuse(authorization.code, authorization.message);
-		}
-		return authorization;
-	}
-
-	/**
 	 * Re-run the account gates after each charge. Live bills for as long as
 	 * the session is open, so every failure ends it.
 	 */
@@ -712,8 +594,16 @@ export class LiveProxySession {
 			);
 			return;
 		}
-		const authorization = await this.authorize();
+		const authorization = await authorizeAccount({
+			preflight: this.preflight,
+			gatewayToken: this.gatewayToken,
+			requestedModel: this.requestedModel,
+			match: this.preflight.match,
+		});
 		if (!authorization.ok) {
+			if (authorization.severity !== "transient") {
+				this.refuse(authorization.code, authorization.message);
+			}
 			return;
 		}
 		if (this.preflight.usedMode === "credits") {
@@ -743,7 +633,6 @@ export class LiveProxySession {
 	}
 
 	private refuse(code: string, message: string): void {
-		this.refused = true;
 		this.sendError(code, message);
 		void logRealtimeTurnDenial({
 			gatewayToken: this.gatewayToken,
