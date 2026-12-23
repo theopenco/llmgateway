@@ -16,12 +16,10 @@ appId: io.llmgateway.lounge
 - pressKey: Enter
 - tapOn: "Open replay"
 - assertVisible: "Paste a Lounge Escape replay link."
+# Erasing goes backwards, so the tap has to land after the text.
 - tapOn:
     id: "field-open-a-replay-someone-shared"
-- eraseText: 100
-# The first tap lands in the middle of the text.
-- tapOn:
-    id: "field-open-a-replay-someone-shared"
+    point: "97%,50%"
 - eraseText: 100
 - inputText: ${REPLAY_URL}
 - pressKey: Enter

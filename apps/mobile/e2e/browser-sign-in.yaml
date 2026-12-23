@@ -32,7 +32,12 @@ appId: io.llmgateway.lounge
     timeout: 60000
 - assertVisible: ${output.userCode}
 - tapOn: "The code above matches the code on my device."
-- tapOn: "Authorize device"
+# Looking at the screen while iOS closes the browser hangs the test driver.
+# One tap with a delay waits without looking.
+- tapOn:
+    text: "Authorize device"
+    repeat: 1
+    delay: 15000
 - runFlow: helpers/consent.yaml
 - stopApp
 - launchApp
@@ -48,7 +53,10 @@ appId: io.llmgateway.lounge
     visible: "The code above matches the code on my device."
     timeout: 30000
 - assertVisible: ${output.userCode}
-- tapOn: "Deny"
+- tapOn:
+    text: "Deny"
+    repeat: 1
+    delay: 15000
 - extendedWaitUntil:
     visible: "You declined this sign-in request."
     timeout: 30000
@@ -58,7 +66,10 @@ appId: io.llmgateway.lounge
     timeout: 20000
 - tapOn: "Cancel sign-in"
 - runFlow: helpers/browser-sign-in.yaml
-- tapOn: "Cancel"
+- tapOn:
+    text: "Cancel"
+    repeat: 1
+    delay: 15000
 - extendedWaitUntil:
     visible: "Sign-in cancelled."
     timeout: 20000

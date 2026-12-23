@@ -56,6 +56,7 @@ env:
 - assertTrue: ${!!output.verification}
 - assertTrue: ${output.verification.includes(encodeURIComponent(output.userCode))}
 - openLink: ${output.verification}
+- runFlow: helpers/wait-unseen.yaml
 - extendedWaitUntil:
     visible: "The code above matches the code on my device."
     timeout: 30000
@@ -65,6 +66,7 @@ env:
 # Resume after Safari without discarding the pending sign-in.
 - launchApp:
     stopApp: false
+- runFlow: helpers/wait-unseen.yaml
 - runFlow: helpers/consent.yaml
 - stopApp
 - launchApp
