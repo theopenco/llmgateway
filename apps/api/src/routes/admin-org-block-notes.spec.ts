@@ -262,6 +262,27 @@ describe("organization block notes", () => {
 		expect((await blocksOf("lift-solo-org"))[0]!.unblockedAt).toBeNull();
 	});
 
+	it("a re-enable refused by a review case does not record the block as lifted", async () => {
+		await insertOrg("held-org");
+		expect((await block("held-org")).status).toBe(200);
+		const seenAt = new Date();
+		await db.insert(tables.childSafetyReviewCase).values({
+			organizationId: "held-org",
+			status: "suspended",
+			hitCount: 1,
+			firstSeenAt: seenAt,
+			lastSeenAt: seenAt,
+			topRequestId: "req-1",
+		});
+
+		expect((await reenable("held-org")).status).toBe(409);
+
+		expect((await org("held-org"))?.status).toBe("deleted");
+		expect(await blocksOf("held-org")).toEqual([
+			expect.objectContaining({ unblockedAt: null, unblockedByUserId: null }),
+		]);
+	});
+
 	it("records a disable and leaves its members active", async () => {
 		await insertOrg("disable-org");
 		await insertMember("disable-member", "disable-org");
