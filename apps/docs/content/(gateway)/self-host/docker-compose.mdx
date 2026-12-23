@@ -129,6 +129,7 @@ How it decides:
 - It needs at least one shadow classifier. The first one, in the order they are configured, that returned a verdict counts.
 - "No verdict" means that part of the request's text was never scored, and nothing that was scored is a violation. A violation in the scored part stands as the deciding verdict. A failed image check alone does not count, and neither does a request without text.
 - **Groups the fallback may block** defaults to child safety and cyber abuse. If **Block only selected groups** is on, the group must be selected there too. Other matches are only recorded.
+- By default the internal classifier reads the whole conversation and OpenAI only the latest turn. With **Enforce**, a request can then be blocked for text in an earlier turn that OpenAI passed. To avoid this, set **Internal classifier input** to **Latest turn only**.
 - It reads text, never images. It does not open child-safety review cases, count toward automatic suspension or child-safety statistics, or decide for the low-trust image policy.
 - If no shadow classifier has a verdict either, the request goes through and is recorded as having no verdict.
 - Flagged requests are preserved under the same rules as the deciding classifier's, marked as decided by the fallback. **Content filter → Classifier comparison** lists what the fallback decided, flagged and blocked, separately from the deciding numbers.
