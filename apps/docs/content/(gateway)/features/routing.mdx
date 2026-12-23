@@ -788,7 +788,8 @@ The chain stops, and the last model's error is returned, when:
   model (fallback models never take the pinned-provider exemption);
 - `X-No-Fallback: true` is set, or the conversation replays provider-bound
   reasoning (OpenAI encrypted reasoning, Gemini thought signatures);
-- streaming output has started (a stream is never restarted on another model);
+- streaming output or reasoning has started (a stream is never restarted on
+  another model);
 - 24 upstream attempts (credentials, providers and models together) have been
   made, or the gateway deadline passed.
 
@@ -813,7 +814,7 @@ When using model ID routing (without a provider prefix), LLMGateway automaticall
 Request → Provider A (500 error) → Provider B (200 OK) → Response
 ```
 
-Both streaming and non-streaming requests support automatic retry. A streaming request is retried when the provider fails before sending any output, including an error event that follows only stream lifecycle events such as `response.created`. Once output has reached the client, a later error ends the stream instead.
+Both streaming and non-streaming requests support automatic retry. A streaming request is retried when the provider fails before sending any output, including an error event or a dropped connection that follows only stream lifecycle events such as `response.created` or the start of a reasoning block with no visible text yet. On some providers the opening chunk already counts as output, even without text. Until the first output arrives, the stream carries only keepalive comments. Once output has reached the client, a later error ends the stream instead.
 
 ### What Triggers a Retry
 

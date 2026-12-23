@@ -75,6 +75,13 @@ retried. Not yet aligned: a provider 409 is `client_error` and passed through
 429 included, when no other credential is left
 (`transcriptions/transcriptions.ts:1182-1188`).
 
+`inspectImmediateStreamingProviderError` holds a stream (up to 4 MB) until its
+first event the client can read, so an earlier error still retries. An event
+type that `transformStreamingToOpenai` turns into nothing readable belongs in
+`isHiddenStreamEvent`; text, visible reasoning, refusals, tool calls and encrypted
+reasoning release the stream and make later errors final. So do an opened message
+item and a role-only chat-completions chunk, although they carry no text yet.
+
 Generic 4xx wording such as "X is not supported for this model" or
 `unsupported_content_type` stays a client error: users sending wrong requests
 produce the same text, and reclassifying it triggers pointless fallback. When a
