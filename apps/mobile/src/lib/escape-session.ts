@@ -144,7 +144,12 @@ export class EscapeSession {
 			}
 		} catch (error) {
 			if (revision === this.revision && !this.disposed) {
-				this.update({ error: asError(error), running: false });
+				this.update({
+					error: asError(error),
+					running: false,
+					// The run has no moves yet, so another model may take it on.
+					...(!this.snapshot.trace.length && { model: null }),
+				});
 			}
 		} finally {
 			if (revision === this.revision && !this.disposed) {

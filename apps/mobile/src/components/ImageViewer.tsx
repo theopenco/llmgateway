@@ -175,7 +175,7 @@ export function ImageViewer({
 							horizontal
 							pagingEnabled
 							showsHorizontalScrollIndicator={false}
-							contentOffset={{ x: index * width, y: 0 }}
+							contentOffset={{ x: current * width, y: 0 }}
 							onMomentumScrollEnd={({ nativeEvent }) =>
 								setPosition(Math.round(nativeEvent.contentOffset.x / width))
 							}
