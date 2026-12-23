@@ -20,7 +20,7 @@ import {
 import { VoiceOrb } from "@/components/VoiceOrb";
 import { useModels } from "@/hooks/use-models";
 import { haptic } from "@/lib/haptics";
-import { eligibleModels } from "@/lib/models";
+import { eligibleModels, starterFirst } from "@/lib/models";
 import { playbackTime } from "@/lib/playback-time";
 import { recordedTurns } from "@/lib/recorded-turns";
 import { TranscriptionSession } from "@/lib/transcription-session";
@@ -54,7 +54,10 @@ export function DictationSheet({
 	const [selectedModel, setSelectedModel] = useState("");
 	const [insertWhenReady, setInsertWhenReady] = useState(false);
 	const models = useModels();
-	const [first] = eligibleModels(models.data?.models ?? [], "transcription");
+	const [first] = starterFirst(
+		eligibleModels(models.data?.models ?? [], "transcription"),
+		"transcription",
+	);
 	const model = selectedModel || first?.id || "";
 	const session = useMemo(
 		() => new TranscriptionSession(recordedTurns(projectId)),

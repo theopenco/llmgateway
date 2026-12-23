@@ -140,6 +140,14 @@ function writes(model: CatalogModel) {
 	);
 }
 
+/**
+ * Models changed to stop declining requests. An App Store app keeps the
+ * safeguards on, so these stay on the web.
+ */
+export function isUnguarded(selection: string) {
+	return /uncensored|abliterated|-cyber/.test(selection);
+}
+
 /** Models that can do the job today, each narrowed to what can do it. */
 export function eligibleModels(
 	models: readonly CatalogModel[],
@@ -169,6 +177,7 @@ export function eligibleModels(
 		.filter(
 			(model) =>
 				model.status === "active" &&
+				!isUnguarded(model.id) &&
 				model.mappings.length > 0 &&
 				(capability
 					? true
@@ -177,6 +186,29 @@ export function eligibleModels(
 							(output === "text" || !model.output?.includes("image"))
 						: !!model.output?.includes(output)),
 		);
+}
+
+/**
+ * What each screen begins with. The catalogue lists the newest model first, and
+ * a new one can be there before its company lets us use it.
+ */
+export const starters = {
+	video: "gemini-omni-1.2-flash",
+	audio: "gpt-4o-mini-tts",
+	decision: "gemini-decision-1",
+	transcription: "voxtral-small-transcribe-3-1",
+	realtime: "grok-voice-3-0",
+	realtimeTranscription: "scribe-v3-live",
+} as const;
+
+export function starterFirst(
+	offered: CatalogModel[],
+	use: keyof typeof starters,
+) {
+	const starter = offered.find((model) => model.id === starters[use]);
+	return starter
+		? [starter, ...offered.filter((model) => model !== starter)]
+		: offered;
 }
 
 export function matchesFilter(

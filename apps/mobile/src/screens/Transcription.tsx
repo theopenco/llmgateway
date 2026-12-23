@@ -30,7 +30,7 @@ import { VoiceOrb } from "@/components/VoiceOrb";
 import { useModels } from "@/hooks/use-models";
 import { haptic } from "@/lib/haptics";
 import { createMicrophone } from "@/lib/microphone";
-import { eligibleModels, mappingId } from "@/lib/models";
+import { eligibleModels, mappingId, starterFirst } from "@/lib/models";
 import { playbackTime } from "@/lib/playback-time";
 import { connectRealtime } from "@/lib/realtime-socket";
 import { readingWidth } from "@/lib/theme";
@@ -83,9 +83,8 @@ export function Transcription({
 	const state = useSyncExternalStore(session.subscribe, session.getSnapshot);
 	const busy = state.status !== "idle";
 	const live = state.status === "live";
-	const offered = eligibleModels(
-		models.data?.models ?? [],
-		"text",
+	const offered = starterFirst(
+		eligibleModels(models.data?.models ?? [], "text", "realtimeTranscription"),
 		"realtimeTranscription",
 	).flatMap((entry) =>
 		entry.mappings.map((mapping) => ({

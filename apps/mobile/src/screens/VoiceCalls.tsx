@@ -44,7 +44,7 @@ import { useHeaderActions } from "@/hooks/use-header-actions";
 import { useModels } from "@/hooks/use-models";
 import { useCallTranscriptionModel } from "@/lib/call-transcription-model";
 import { haptic } from "@/lib/haptics";
-import { eligibleModels, mappingId } from "@/lib/models";
+import { eligibleModels, mappingId, starterFirst } from "@/lib/models";
 import { playbackTime } from "@/lib/playback-time";
 import { readingWidth } from "@/lib/theme";
 
@@ -190,7 +190,10 @@ export function VoiceCalls({
 	const choosing = preference.data === undefined;
 	const models = useModels();
 	const catalogue = models.data?.models ?? [];
-	const offered = eligibleModels(catalogue, "audio", "realtime");
+	const offered = starterFirst(
+		eligibleModels(catalogue, "audio", "realtime"),
+		"realtime",
+	);
 	// Gemini calls cannot be continued later, so they are not the default.
 	const first =
 		offered.find(

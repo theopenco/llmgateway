@@ -2,6 +2,7 @@ import { z } from "zod";
 
 import { readSources } from "@/api/sources";
 import { readToolParts } from "@/api/tool-parts";
+import { isUnguarded } from "@/lib/models";
 
 import type { Message } from "@/api/completion";
 import type { Source } from "@/api/sources";
@@ -47,7 +48,12 @@ export function readChat(data: ChatResponse) {
 		}
 		messages.push(message);
 	}
-	return { ...data, messages };
+	const { chat } = data;
+	return {
+		...data,
+		chat: { ...chat, model: isUnguarded(chat.model) ? "auto" : chat.model },
+		messages,
+	};
 }
 
 export function imageAttachments(

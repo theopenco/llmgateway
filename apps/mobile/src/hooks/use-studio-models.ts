@@ -2,7 +2,7 @@ import { useMemo } from "react";
 
 import { useModels } from "@/hooks/use-models";
 import { createLocalSetting, parseJson } from "@/lib/local-setting";
-import { eligibleModels, modelId } from "@/lib/models";
+import { eligibleModels, modelId, starterFirst } from "@/lib/models";
 
 import type { ModelOutput } from "@/lib/models";
 
@@ -27,7 +27,7 @@ const preferences: Record<
 	decision: savedModels("decision"),
 };
 
-/** The models a studio used last, or the first one it can offer. */
+/** The models a studio used last, or the one it begins with. */
 export function useStudioModels(output: StudioOutput) {
 	const saved = preferences[output].use();
 	const catalogue = useModels();
@@ -43,7 +43,11 @@ export function useStudioModels(output: StudioOutput) {
 		if (known.length) {
 			return known;
 		}
-		return output === "image" ? ["auto"] : offered.slice(0, 1).map((m) => m.id);
+		return output === "image"
+			? ["auto"]
+			: starterFirst(offered, output)
+					.slice(0, 1)
+					.map((model) => model.id);
 	}, [all, output, saved]);
 	return {
 		models,
