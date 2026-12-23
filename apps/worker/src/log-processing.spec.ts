@@ -8,6 +8,7 @@ import {
 	describe,
 	expect,
 	test,
+	vi,
 } from "vitest";
 
 import { CREDIT_CHANGES_CHANNEL, redisClient } from "@llmgateway/cache";
@@ -17,6 +18,7 @@ import {
 	isNull,
 	db,
 	organizationCacheTag,
+	sql,
 	tables,
 	log,
 	organization,
@@ -176,7 +178,7 @@ describe("Log Processing", () => {
 		});
 
 		describe("end-user wallets", () => {
-			const billWallet = async (balance: string, costs: number[]) => {
+			const addUsage = async (balance: string, costs: number[]) => {
 				const owner = { organizationId: testOrg.id, projectId: testProject.id };
 				const [customer] = await db
 					.insert(tables.endCustomer)
@@ -203,7 +205,11 @@ describe("Log Processing", () => {
 						mode: "credits" as const,
 					})),
 				);
+				return wallet;
+			};
 
+			const billWallet = async (balance: string, costs: number[]) => {
+				const wallet = await addUsage(balance, costs);
 				await batchProcessLogs();
 
 				const [updated] = await db
@@ -228,6 +234,61 @@ describe("Log Processing", () => {
 					]),
 				};
 			};
+
+			const waitForLockWait = async () =>
+				await vi.waitFor(async () => {
+					const waiting = await db
+						.select({ pid: sql`pid` })
+						.from(sql`pg_stat_activity`)
+						.where(
+							sql`datname = current_database() and wait_event_type = 'Lock'`,
+						);
+					expect(waiting.length).toBeGreaterThan(0);
+				});
+
+			test("locks the organization before the wallet", async () => {
+				await addUsage("5", [1]);
+				let billing: Promise<unknown> = Promise.resolve();
+				await db.transaction(async (tx) => {
+					await tx
+						.select({ id: organization.id })
+						.from(organization)
+						.where(eq(organization.id, testOrg.id))
+						.for("no key update");
+					billing = batchProcessLogs();
+					await waitForLockWait();
+					const free = await db
+						.select({ id: tables.wallet.id })
+						.from(tables.wallet)
+						.where(eq(tables.wallet.organizationId, testOrg.id))
+						.for("update", { skipLocked: true });
+					expect(free).toHaveLength(1);
+				});
+				await billing;
+			});
+
+			test("others can add rows for the organization meanwhile", async () => {
+				const wallet = await addUsage("5", [1]);
+				let billing: Promise<unknown> = Promise.resolve();
+				await db.transaction(async (tx) => {
+					await tx
+						.select({ id: tables.wallet.id })
+						.from(tables.wallet)
+						.where(eq(tables.wallet.id, wallet.id))
+						.for("update");
+					billing = batchProcessLogs();
+					await waitForLockWait();
+					await db.transaction(async (other) => {
+						await other.execute(sql`set local lock_timeout = '500ms'`);
+						await other.insert(tables.endCustomer).values({
+							organizationId: testOrg.id,
+							projectId: testProject.id,
+							externalId: randomUUID(),
+						});
+					});
+				});
+				await billing;
+			});
 
 			test("a wallet pays for what its balance covers", async () => {
 				expect(await billWallet("5", [1, 1.5])).toEqual({

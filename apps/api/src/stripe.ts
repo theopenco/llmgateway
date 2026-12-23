@@ -92,6 +92,29 @@ import { sendReceiptEmail } from "./utils/receipt.js";
 import type { InvoiceLineItem } from "./utils/invoice.js";
 import type { ServerTypes } from "./vars.js";
 
+type DbTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
+
+/**
+ * Lock a wallet's organization. Every path that changes a wallet does this
+ * before it touches the wallet, as the worker does, so they cannot deadlock.
+ * NO KEY UPDATE lets others insert rows that reference the organization.
+ */
+async function lockWalletOrganization(
+	tx: DbTransaction,
+	organizationId: string,
+) {
+	const [org] = await tx
+		.select({
+			credits: tables.organization.credits,
+			endUserMarginBalance: tables.organization.endUserMarginBalance,
+		})
+		.from(tables.organization)
+		.where(eq(tables.organization.id, organizationId))
+		.for("no key update")
+		.limit(1);
+	return org;
+}
+
 export async function ensureStripeCustomer(
 	organizationId: string,
 ): Promise<string> {
@@ -2042,7 +2065,7 @@ async function resolvePurchaserDistinctId(
  * report whether it was already credited. Returns true for a duplicate.
  */
 async function claimCreditTopUpPaymentIntent(
-	tx: Parameters<Parameters<typeof db.transaction>[0]>[0],
+	tx: DbTransaction,
 	paymentIntentId: string,
 ): Promise<boolean> {
 	await tx.execute(
@@ -2652,24 +2675,14 @@ export async function handleEndUserTopUpSucceeded(
 	let txResult: { balance: string; bonusApplied: number; ledgerId: string };
 	try {
 		txResult = await db.transaction(async (tx) => {
-			// Developer-funded bonus: resolve and reserve it FIRST, locking the org
-			// row (SELECT … FOR UPDATE) and debiting its credits before we touch the
-			// wallet. The worker debits org credits before wallet balance
-			// (worker.ts), so acquiring the org lock ahead of the wallet here keeps a
-			// consistent org→wallet lock order and avoids deadlocking a concurrent
-			// usage-debit batch. Live wallets only (test-mode top-ups are Stripe
-			// sandbox and must never spend real org credits), and capped with
-			// `Math.floor` at the org's available credits so `credits` can never go
-			// negative.
+			const org = await lockWalletOrganization(tx, wallet.organizationId);
+
+			// Developer-funded bonus: resolve and reserve it first. Live wallets
+			// only (test-mode top-ups are Stripe sandbox and must never spend real
+			// org credits), and capped with `Math.floor` at the org's available
+			// credits so `credits` can never go negative.
 			let bonusApplied = 0;
 			if (bonusCredited > 0 && wallet.mode !== "test") {
-				const [org] = await tx
-					.select({ credits: tables.organization.credits })
-					.from(tables.organization)
-					.where(eq(tables.organization.id, wallet.organizationId))
-					.for("update")
-					.limit(1);
-
 				const availableCredits = Math.max(0, Number(org?.credits ?? "0"));
 				bonusApplied =
 					Math.floor(Math.min(bonusCredited, availableCredits) * 1e6) / 1e6;
@@ -3021,22 +3034,8 @@ export async function handleEndUserTopUpRefunded(
 	};
 	try {
 		reversal = await db.transaction(async (tx) => {
-			// When restoring org credits for a bonus claw-back or taking back
-			// margin, lock the org row before the wallet to match the worker's
-			// org→wallet lock order and the top-up path above, avoiding a deadlock
-			// with a concurrent usage-debit.
-			let marginBalance = new Decimal(0);
-			if (bonusShare.gt(0) || marginShare.gt(0)) {
-				const [lockedOrg] = await tx
-					.select({
-						endUserMarginBalance: tables.organization.endUserMarginBalance,
-					})
-					.from(tables.organization)
-					.where(eq(tables.organization.id, topUp.organizationId))
-					.for("update")
-					.limit(1);
-				marginBalance = new Decimal(lockedOrg?.endUserMarginBalance ?? 0);
-			}
+			const lockedOrg = await lockWalletOrganization(tx, topUp.organizationId);
+			const marginBalance = new Decimal(lockedOrg?.endUserMarginBalance ?? 0);
 
 			const [wallet] = await tx
 				.select()
@@ -4644,13 +4643,7 @@ async function undoWalletReversal(
 	const paymentIntentId = reversal.stripePaymentIntentId;
 
 	const undone = await db.transaction(async (tx) => {
-		// Org before wallet, the same lock order as the refund and usage paths.
-		await tx
-			.select({ id: tables.organization.id })
-			.from(tables.organization)
-			.where(eq(tables.organization.id, reversal.organizationId))
-			.for("update")
-			.limit(1);
+		await lockWalletOrganization(tx, reversal.organizationId);
 		const [wallet] = await tx
 			.select()
 			.from(tables.wallet)

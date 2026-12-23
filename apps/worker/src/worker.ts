@@ -67,6 +67,7 @@ import {
 	isLoungeSource,
 	isPremiumWeekExpired,
 	usedModelBaseId,
+	VIDEO_WALLET_DEBIT_PENDING_KEY,
 } from "@llmgateway/shared";
 import {
 	getLogRetentionCutoff,
@@ -1421,6 +1422,7 @@ export async function batchProcessLogs(): Promise<number> {
 			// usage_debit ledger row back to a gateway log.
 			const walletCosts = new Map<string, Decimal>();
 			const walletLogIds = new Map<string, string>();
+			const walletRowIds: string[] = [];
 			const addOrgCost = (
 				orgId: string,
 				bucket: "chat" | "other",
@@ -1600,6 +1602,7 @@ export async function batchProcessLogs(): Promise<number> {
 							row.end_customer_wallet_id,
 							currentWalletCost.plus(apiKeyCost),
 						);
+						walletRowIds.push(row.id);
 						if (!walletLogIds.has(row.end_customer_wallet_id)) {
 							walletLogIds.set(row.end_customer_wallet_id, row.id);
 						}
@@ -1627,8 +1630,8 @@ export async function batchProcessLogs(): Promise<number> {
 			// LLM SDK: debit end-user wallets and append usage_debit ledger rows.
 			// A wallet never goes below zero: what it cannot cover joins its
 			// organization's costs, so this runs before those are deducted.
-			// Top-ups and refunds lock the organization before the wallet, so the
-			// same order is kept here.
+			// Every path locks the organization before the wallet. NO KEY UPDATE
+			// lets other transactions insert rows that reference the organization.
 			const debitedWalletIds = Array.from(walletCosts.keys());
 			if (debitedWalletIds.length > 0) {
 				await tx
@@ -1644,7 +1647,14 @@ export async function batchProcessLogs(): Promise<number> {
 						),
 					)
 					.orderBy(organization.id)
-					.for("update");
+					.for("no key update");
+				// The debit below replaces what finished videos still held.
+				await tx
+					.update(tables.videoJob)
+					.set({
+						upstreamCreateResponse: sql`${tables.videoJob.upstreamCreateResponse} - ${VIDEO_WALLET_DEBIT_PENDING_KEY}::text`,
+					})
+					.where(inArray(tables.videoJob.logId, walletRowIds));
 			}
 			for (const [walletId, totalCost] of walletCosts.entries()) {
 				if (!totalCost.greaterThan(0)) {

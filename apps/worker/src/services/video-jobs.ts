@@ -61,6 +61,7 @@ import {
 	isContentFilterErrorText,
 	isProviderUrlGuardEnabled,
 	VIDEO_PROXY_REDIS_TTL_SECONDS,
+	VIDEO_WALLET_DEBIT_PENDING_KEY,
 } from "@llmgateway/shared";
 import { getLicensedOrganizationEnvVariant } from "@llmgateway/shared/enterprise-license";
 import {
@@ -1894,9 +1895,23 @@ async function finalizeVideoJob(job: VideoJobRecord): Promise<void> {
 						: stripRetentionSensitiveLogFields(logValues),
 				);
 
+			// The wallet is debited when the log is billed; until then the gateway
+			// counts this amount against its balance.
+			const holdsWallet =
+				jobToLog.usedMode === "credits" &&
+				!!jobToLog.endCustomerWalletId &&
+				totalCost > 0;
 			await tx
 				.update(tables.videoJob)
-				.set({ logId, ...costFields })
+				.set({
+					logId,
+					...costFields,
+					...(holdsWallet
+						? {
+								upstreamCreateResponse: sql`coalesce(${tables.videoJob.upstreamCreateResponse}, '{}'::jsonb) || ${JSON.stringify({ [VIDEO_WALLET_DEBIT_PENDING_KEY]: totalCost })}::jsonb`,
+							}
+						: {}),
+				})
 				.where(eq(tables.videoJob.id, jobToLog.id));
 
 			return { ...jobToLog, logId, ...costFields };
@@ -1914,8 +1929,9 @@ async function finalizeVideoJob(job: VideoJobRecord): Promise<void> {
 			// chokepoint. The gateway already advanced the spend-cap counters by
 			// its submission-time estimate, so settle the difference to the
 			// actual credits-billed cost: completed jobs add (or refund) the
-			// delta, failed jobs refund the whole estimate. Wallet-funded and
-			// BYOK jobs bill the org nothing here; mirror organizationBilledCost.
+			// delta, failed jobs refund the whole estimate. BYOK jobs cost the org
+			// nothing, and what a wallet cannot cover is not counted in the
+			// spend caps; mirror organizationBilledCost.
 			if (
 				claimedJob.usedMode === "credits" &&
 				!claimedJob.endCustomerWalletId

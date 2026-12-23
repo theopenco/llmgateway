@@ -361,10 +361,12 @@ function toDecimalOrZero(value: number | string | null | undefined): Decimal {
 /**
  * The portion of a log's cost that actually drains `organization.credits`, which
  * is what the per-org spend caps are meant to bound. Mirrors the worker's debit
- * rules in `batchProcessLogs` exactly — blended `log.cost` would overstate it:
+ * rules in `batchProcessLogs`, except for wallet shortfalls — blended `log.cost`
+ * would overstate it:
  *
  * - end-user wallet rows debit `wallet.balance` for inference, so only their
- *   data-storage cost hits the org;
+ *   data-storage cost counts. The part a wallet cannot cover is known only when
+ *   the worker bills the row; the org pays it, but it is not counted here;
  * - BYOK (`usedMode: "api-keys"`) rows pay the provider directly, so again only
  *   data storage hits the org;
  * - cached rows are not charged for inference;

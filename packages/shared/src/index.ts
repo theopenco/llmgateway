@@ -192,6 +192,8 @@ export {
 	VIDEO_PROXY_REDIS_TTL_SECONDS,
 } from "./video-proxy.js";
 
+export { VIDEO_WALLET_DEBIT_PENDING_KEY } from "./video-wallet-debit.js";
+
 export { selectLoadBalancedItem } from "./load-balance.js";
 
 export {

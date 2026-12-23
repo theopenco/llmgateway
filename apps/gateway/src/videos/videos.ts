@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 
 import { createRoute, OpenAPIHono, z } from "@hono/zod-openapi";
+import { Decimal } from "decimal.js";
 import { HTTPException } from "hono/http-exception";
 
 import { isContentFilterClassifierCompliant } from "@/chat/tools/content-filter-classifier.js";
@@ -51,7 +52,6 @@ import {
 	findOrganizationById,
 	findProjectById,
 	findProviderKey,
-	findWalletByIdFresh,
 	getContentFilterSettings,
 	hasManagedProviderCredential,
 	type GatewayApiKey,
@@ -194,6 +194,7 @@ import {
 	getVideoProxyRedisKey,
 	isContentFilterErrorText,
 	VIDEO_PROXY_REDIS_TTL_SECONDS,
+	VIDEO_WALLET_DEBIT_PENDING_KEY,
 } from "@llmgateway/shared";
 import { getClientIpFromRequest } from "@llmgateway/shared/client-ip";
 import {
@@ -1358,6 +1359,38 @@ async function getPendingVideoReservationUsd(
 			),
 		);
 	return Number(row?.total ?? 0) || 0;
+}
+
+/**
+ * The wallet's balance less the finished videos it has not paid for yet: the
+ * worker debits it a moment after it finalizes a job. The held amount is read
+ * before the balance, so a debit in between is never missed.
+ */
+async function getAvailableWalletUsd(wallet: {
+	id: string;
+	projectId: string;
+}): Promise<string> {
+	const heldUsd = sql`${tables.videoJob.upstreamCreateResponse} ->> ${VIDEO_WALLET_DEBIT_PENDING_KEY}`;
+	const [finished] = await db
+		.select({ total: sql<string>`coalesce(sum((${heldUsd})::numeric), 0)` })
+		.from(tables.videoJob)
+		.where(
+			and(
+				eq(tables.videoJob.projectId, wallet.projectId),
+				gt(
+					tables.videoJob.createdAt,
+					new Date(Date.now() - PENDING_VIDEO_RESERVATION_WINDOW_MS),
+				),
+				eq(tables.videoJob.endCustomerWalletId, wallet.id),
+				sql`${heldUsd} is not null`,
+			),
+		);
+	const [current] = await db
+		.select({ balance: tables.wallet.balance })
+		.from(tables.wallet)
+		.where(eq(tables.wallet.id, wallet.id))
+		.limit(1);
+	return new Decimal(current?.balance ?? 0).minus(finished.total).toString();
 }
 
 interface VideoCreditShortfall {
@@ -7361,12 +7394,11 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 			(await getPendingVideoReservationUsd(organization.id, wallet?.id)) +
 			Math.max(0, inFlightTotalUsd - estimatedUsd);
 		// Only its own balance pays for a wallet's video, no plan of the org.
-		const currentWallet = wallet && (await findWalletByIdFresh(wallet.id));
 		const shortfall = getVideoCreditShortfall(
 			wallet
 				? {
 						...organization,
-						credits: currentWallet?.balance ?? "0",
+						credits: await getAvailableWalletUsd(wallet),
 						chatPlan: "none",
 					}
 				: organization,

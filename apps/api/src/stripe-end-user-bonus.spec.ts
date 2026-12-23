@@ -1,7 +1,7 @@
 import { Decimal } from "decimal.js";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
-import { db, eq, tables } from "@llmgateway/db";
+import { db, eq, sql, tables } from "@llmgateway/db";
 
 import {
 	handleChargeRefunded,
@@ -507,5 +507,78 @@ describe("end-user top-up bonus", () => {
 
 		expect(getStripeMock).toHaveBeenCalledWith("test");
 		expect(await getWalletBalance("wallet-sandbox-refund")).toBe(6);
+	});
+
+	describe("locks the organization before the wallet", () => {
+		const waitForLockWait = async () =>
+			await vi.waitFor(async () => {
+				const waiting = await db
+					.select({ pid: sql`pid` })
+					.from(sql`pg_stat_activity`)
+					.where(
+						sql`datname = current_database() and wait_event_type = 'Lock'`,
+					);
+				expect(waiting.length).toBeGreaterThan(0);
+			});
+
+		/** Runs `change` while another transaction holds the organization. */
+		const whileOrgIsLocked = async (change: () => Promise<void>) => {
+			let running = Promise.resolve();
+			await db.transaction(async (tx) => {
+				await tx
+					.select({ id: tables.organization.id })
+					.from(tables.organization)
+					.where(eq(tables.organization.id, ORG_ID))
+					.for("update");
+				running = change();
+				await waitForLockWait();
+				const [free] = await db
+					.select({ id: tables.wallet.id })
+					.from(tables.wallet)
+					.for("update", { skipLocked: true });
+				expect(free?.id).toBe("wallet-lock");
+			});
+			await running;
+		};
+
+		test.each([
+			["plain", {}, 10],
+			["with a bonus", { bonusCredited: "5" }, 15],
+			["with a margin", { developerMargin: "2" }, 10],
+		])("%s", async (_name, metadata, balance) => {
+			await seedWallet({
+				walletId: "wallet-lock",
+				customerId: "cust-lock",
+				externalId: "ext-lock",
+				mode: "live",
+			});
+
+			await whileOrgIsLocked(() =>
+				handleEndUserTopUpSucceeded(
+					makeTopUpIntent("pi_lock", 1000, {
+						walletId: "wallet-lock",
+						netCredited: "10",
+						...metadata,
+					}),
+				),
+			);
+			expect(await getWalletBalance("wallet-lock")).toBe(balance);
+
+			const topUp = await db.query.walletLedger.findFirst({
+				where: {
+					stripePaymentIntentId: { eq: "pi_lock" },
+					type: { eq: "topup" },
+				},
+			});
+			await whileOrgIsLocked(() =>
+				handleEndUserTopUpRefunded(topUp!, {
+					id: "re_lock",
+					amount: new Decimal(10),
+				}),
+			);
+			expect(await getWalletBalance("wallet-lock")).toBe(0);
+			expect(await getOrgCredits()).toBe(100);
+			expect(await getMarginBalance()).toBe("0");
+		});
 	});
 });

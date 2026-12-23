@@ -7,7 +7,7 @@ import {
 	test,
 	vi,
 } from "vitest";
-import { processPendingVideoJobs } from "worker";
+import { batchProcessLogs, processPendingVideoJobs } from "worker";
 
 import { app } from "@/app.js";
 import {
@@ -260,7 +260,7 @@ describe("video credit estimate gate", () => {
 			expect(await db.query.videoJob.findMany()).toHaveLength(0);
 		});
 
-		test("counts only the wallet's own in-flight jobs", async () => {
+		test("counts the wallet's own jobs until the wallet has paid", async () => {
 			await addWallet("5.00");
 			expect((await submit()).status).toBe(200);
 
@@ -281,6 +281,38 @@ describe("video credit estimate gate", () => {
 			expect(message).toContain("$3.20 reserved for videos still in progress");
 
 			setMockVideoStatus(job!.upstreamId, "completed");
+			await processPendingVideoJobs();
+			// Finished, but the wallet still holds its $5.
+			const third = await submit({ prompt: "The lighthouse at noon" }, session);
+			expect(third.status).toBe(402);
+			expect((await third.json()).error.message).toContain(
+				"your wallet has $1.80 available",
+			);
+
+			await batchProcessLogs();
+			const fourth = await submit({ prompt: "The lighthouse at six" }, session);
+			expect(fourth.status).toBe(402);
+			expect((await fourth.json()).error.message).toContain(
+				"your wallet has $1.80 available",
+			);
+
+			// A top-up counts at once.
+			await db
+				.update(tables.wallet)
+				.set({ balance: "3.20" })
+				.where(eq(tables.wallet.id, "wallet-id"));
+			expect(
+				(await submit({ prompt: "The lighthouse at nine" }, session)).status,
+			).toBe(200);
+		});
+
+		test("a failed job leaves the wallet's balance available", async () => {
+			await addWallet("5.00");
+			const first = await submit({}, session);
+			const job = await db.query.videoJob.findFirst({
+				where: { id: { eq: (await first.json()).id } },
+			});
+			setMockVideoStatus(job!.upstreamId, "failed");
 			await processPendingVideoJobs();
 			expect(
 				(await submit({ prompt: "The lighthouse at noon" }, session)).status,
