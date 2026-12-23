@@ -6,13 +6,14 @@ import {
 	getEmailChangeProofRateLimitKeys,
 	getEmailChangeRateLimitKeys,
 } from "@/lib/email-change.js";
+import { fakeResendContacts } from "@/testing-resend.js";
 import {
 	createUnverifiedUser,
 	expectRefused,
 	send,
 	signInWithGoogle,
 } from "@/testing-unverified.js";
-import { deleteAll } from "@/testing.js";
+import { createTestUser, deleteAll } from "@/testing.js";
 import { setBlockedSignupEmailDomains } from "@/utils/email-domain-blocking.js";
 import { sendTransactionalEmail } from "@/utils/email.js";
 
@@ -317,5 +318,80 @@ describe("an unverified account without a password", () => {
 		expect(response.status).toBe(503);
 		expect((await response.json()).message).toContain("could not send");
 		expect(await db.query.verification.findMany()).toEqual([]);
+	});
+});
+
+describe("a profile saved while the change mail is being sent", () => {
+	const userId = "test-user-id";
+	let cookie: { Cookie: string };
+
+	const removeQuotas = async () =>
+		await redisClient.del(
+			...getEmailChangeRateLimitKeys(userId, right),
+			...getEmailChangeProofRateLimitKeys(userId, new Headers()),
+		);
+	const user = async () =>
+		(await db.query.user.findFirst({ where: { id: { eq: userId } } }))!;
+	/** Saves `body` with a new address, and `meanwhile` while its mail is sent. */
+	const saveWith = async (body: object, meanwhile: object) => {
+		vi.mocked(sendTransactionalEmail).mockImplementationOnce(async () => {
+			const other = await send("PATCH", "/user/me", meanwhile, cookie);
+			expect(other.status).toBe(200);
+			return true;
+		});
+		const change = { email: right, currentPassword: "admin@example.com1A" };
+		const saved = await send(
+			"PATCH",
+			"/user/me",
+			{ ...change, ...body },
+			cookie,
+		);
+		expect(saved.status).toBe(200);
+	};
+
+	beforeEach(async () => {
+		await deleteAll();
+		cookie = { Cookie: await createTestUser() };
+		await db
+			.update(tables.user)
+			.set({ name: "Alice", username: "someone" })
+			.where(eq(tables.user.id, userId));
+		vi.mocked(sendTransactionalEmail).mockReset().mockResolvedValue(true);
+	});
+
+	afterEach(async () => {
+		vi.restoreAllMocks();
+		vi.unstubAllEnvs();
+		await removeQuotas();
+		await deleteAll();
+	});
+
+	test("does not send an unchanged name to the mailing list", async () => {
+		vi.stubEnv("RESEND_API_KEY", "test-resend-key");
+		const list = fakeResendContacts(globalThis.fetch);
+		list.contacts.set("admin@example.com", {
+			unsubscribed: false,
+			topics: {},
+			segments: [],
+		});
+		vi.spyOn(globalThis, "fetch").mockImplementation(list.fetch);
+
+		await saveWith({ name: "Alice" }, { name: "Bob" });
+
+		expect((await user()).name).toBe("Bob");
+		expect(list.updated.map(({ body }) => body)).toEqual([
+			{ first_name: "Bob" },
+		]);
+	});
+
+	test("is not published without the username it was sent with", async () => {
+		await saveWith(
+			{ username: "someone", profilePublic: true },
+			{ username: null },
+		);
+		expect(await user()).toMatchObject({
+			username: "someone",
+			profilePublic: true,
+		});
 	});
 });

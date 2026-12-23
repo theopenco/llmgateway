@@ -500,13 +500,16 @@ user.openapi(updateUser, async (c) => {
 		.update(tables.user)
 		.set({
 			...changes,
+			// Written even if unchanged: a public profile needs it.
+			...(changes.profilePublic &&
+				updateData.username && { username: updateData.username }),
 			updatedAt: new Date(),
 		})
 		.where(eq(tables.user.id, authUser.id))
 		.returning();
 
-	if (updateData.name !== undefined) {
-		await updateResendContact(updatedUser, { name: updateData.name });
+	if (changes.name !== undefined) {
+		await updateResendContact(updatedUser, { name: changes.name });
 	}
 
 	const adminRole = getAdminRole(updatedUser);

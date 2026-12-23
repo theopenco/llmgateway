@@ -320,7 +320,8 @@ Two measures in the same admin setting cover what sign-in verification does
 not: accounts that already have a session or an API key. Both are off by
 default, need `HOSTED=true`, and can only be switched on while
 `RESEND_API_KEY` is set, since nobody could verify without mail. Switch them
-off before removing it.
+off before removing it, and update the API, gateway and worker before switching
+them on: an older worker fails batch requests that should wait.
 
 - **Dashboard and Lounge actions**: until its email is verified, an account can
   read but not create, change or buy anything, chat in the Lounge, or write
