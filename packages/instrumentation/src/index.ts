@@ -181,4 +181,5 @@ export {
 	imageHashImagesTotal,
 	imageHashRowsTotal,
 	imageHashQueueDepth,
+	videoHashVideosTotal,
 } from "./metrics.js";
