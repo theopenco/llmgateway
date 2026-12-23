@@ -113,6 +113,17 @@ describe("user organization limit", () => {
 			expect((await createOrganization()).status).toBe(403);
 		});
 
+		it("counts an organization once when its membership is duplicated", async () => {
+			// Concurrent SSO joins can insert the same membership twice.
+			await db.insert(tables.userOrganization).values({
+				userId: USER_ID,
+				organizationId: "limit-org-2",
+				role: "developer",
+			});
+			expect((await createOrganization()).status).toBe(200);
+			expect((await createOrganization()).status).toBe(403);
+		});
+
 		it("follows the user's override", async () => {
 			await setLimit(4);
 			expect((await createOrganization()).status).toBe(200);
@@ -267,6 +278,19 @@ describe("user organization limit", () => {
 				"organization_limit",
 				"organization_limit",
 				"organization_limit",
+			]);
+
+			// A sign-in alert on the same day must not hide the SCIM one: only
+			// the latter says to retry in the identity provider.
+			await autoJoinSsoProviderOrganization({
+				userId: USER_ID,
+				email: EMAIL,
+				organizationId: TEAM_ORG,
+				ssoProviderId: "limit-sso",
+			});
+			expect((await ownerAlerts()).map((alert) => alert.href).sort()).toEqual([
+				`/dashboard/${TEAM_ORG}/org/audit-logs`,
+				`/dashboard/${TEAM_ORG}/org/team`,
 			]);
 
 			await setLimit(4);

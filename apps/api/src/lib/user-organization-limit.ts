@@ -1,4 +1,12 @@
-import { and, count, eq, inArray, ne, sql, tables } from "@llmgateway/db";
+import {
+	and,
+	countDistinct,
+	eq,
+	inArray,
+	ne,
+	sql,
+	tables,
+} from "@llmgateway/db";
 
 import type { db } from "@llmgateway/db";
 
@@ -37,7 +45,11 @@ export async function countUserOrganizations(
 		return new Map();
 	}
 	const rows = await client
-		.select({ userId: tables.userOrganization.userId, count: count() })
+		.select({
+			userId: tables.userOrganization.userId,
+			// Not rows: a membership can be stored twice (no unique constraint).
+			count: countDistinct(tables.userOrganization.organizationId),
+		})
 		.from(tables.userOrganization)
 		.innerJoin(
 			tables.organization,

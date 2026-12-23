@@ -2,7 +2,7 @@
 
 import { Loader2, Pencil } from "lucide-react";
 import { useRouter } from "next/navigation";
-import { useState } from "react";
+import { useState, useTransition } from "react";
 
 import { AdminOnly } from "@/components/role-gate";
 import { Button } from "@/components/ui/button";
@@ -38,6 +38,7 @@ export function UserOrganizationLimitDialog({
 }: UserOrganizationLimitDialogProps) {
 	const router = useRouter();
 	const $api = useApi();
+	const [isRefreshing, startRefresh] = useTransition();
 	const [open, setOpen] = useState(false);
 	const [value, setValue] = useState("");
 	const { count, limit, limitOverride } = organizations;
@@ -49,7 +50,7 @@ export function UserOrganizationLimitDialog({
 			meta: { inlineError: true },
 			onSuccess: () => {
 				setOpen(false);
-				router.refresh();
+				startRefresh(() => router.refresh());
 			},
 		},
 	);
@@ -58,8 +59,9 @@ export function UserOrganizationLimitDialog({
 		: null;
 
 	const handleOpenChange = (next: boolean) => {
-		// A pending request must not close a later editing session.
-		if (mutation.isPending) {
+		// A pending request must not close a later editing session, and until the
+		// refresh lands the props still hold the previous limit.
+		if (mutation.isPending || isRefreshing) {
 			return;
 		}
 		if (next) {
@@ -83,8 +85,13 @@ export function UserOrganizationLimitDialog({
 							variant="ghost"
 							size="icon"
 							aria-label={`Edit organization limit for ${userEmail}`}
+							aria-disabled={isRefreshing}
 						>
-							<Pencil className="h-4 w-4" />
+							{isRefreshing ? (
+								<Loader2 className="h-4 w-4 animate-spin" />
+							) : (
+								<Pencil className="h-4 w-4" />
+							)}
 						</Button>
 					</DialogTrigger>
 					<DialogContent>

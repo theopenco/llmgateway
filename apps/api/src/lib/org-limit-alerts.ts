@@ -56,8 +56,8 @@ function describe(
 				? "then retry the failed provisioning in your identity provider"
 				: "they join on their next sign-in";
 		return {
-			// Per user: each blocked person needs their own follow-up.
-			key: `user_organizations:${event.userId}`,
+			// Per user, and per retry path: SCIM is retried in the identity provider.
+			key: `user_organizations:${event.source === "scim" ? "scim" : "sign_in"}:${event.userId}`,
 			title: "A user could not join: organization limit reached",
 			message: `${event.email} could not be added because they already belong to the maximum number of organizations. They need to be removed from another organization, or contact us to raise their limit; ${retry}.`,
 			href: `${base}/org/${event.source === "scim" ? "audit-logs" : "team"}`,
@@ -94,9 +94,8 @@ function describe(
 /**
  * Tells an organization's owners and admins (bell + email, per their
  * preferences) and the internal Discord channel that a limit blocked an action.
- * At most once per organization, limit (and blocked user, for the user's own
- * organization limit), and UTC day. Never throws: the caller
- * is already handling the rejection it reports.
+ * At most once per organization, `describe` key, and UTC day. Never throws: the
+ * caller is already handling the rejection it reports.
  */
 export async function notifyOrgLimit(
 	organizationId: string,
