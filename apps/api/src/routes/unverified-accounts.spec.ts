@@ -20,6 +20,7 @@ import {
 	MONTH_MS,
 	openSession,
 	send,
+	signInThroughCompany,
 	signInWithGoogle,
 	TEST_PASSWORD as password,
 } from "@/testing-unverified.js";
@@ -477,6 +478,164 @@ describe("Google sign-up", () => {
 	});
 });
 
+describe("a company's own sign-in, outside its verified domain", () => {
+	const address = "colleague@directory.internal";
+	let colleague: { Cookie: string };
+	let userId: string;
+
+	const createCompanyProject = async () =>
+		await request(
+			"POST",
+			"/projects",
+			{ name: "Company project", organizationId: "company" },
+			colleague,
+		);
+
+	beforeEach(async () => {
+		await db.insert(tables.organization).values({
+			id: "company",
+			name: "Company",
+			billingEmail: "owner@company.example",
+			plan: "enterprise",
+			enterpriseFeatures: [...ENTERPRISE_FEATURES],
+		});
+		colleague = await signInThroughCompany(address, "company");
+		const user = await db.query.user.findFirst({
+			where: { email: { eq: address } },
+			with: { userOrganizations: true },
+		});
+		expect(user).toMatchObject({ emailVerified: false });
+		userId = user!.id;
+		// The sign-in made them a developer; creating a project takes an admin.
+		await db
+			.update(tables.userOrganization)
+			.set({ role: "admin" })
+			.where(eq(tables.userOrganization.userId, userId));
+	});
+
+	test.each(["new", "all"] as const)(
+		"is not held back while actions are on `%s`",
+		async (unverifiedActions) => {
+			await setSignInProtection({ unverifiedActions });
+			await db
+				.update(tables.user)
+				.set({ createdAt: new Date(Date.now() + 1000) });
+			await expectRefused(await createProject());
+			expect((await createCompanyProject()).status).toBe(201);
+			expect(
+				(
+					await request(
+						"POST",
+						"/auth/passkey/update-passkey",
+						{ id: "none", name: "x" },
+						colleague,
+					)
+				).status,
+			).not.toBe(403);
+		},
+	);
+
+	test("keeps its management and platform keys working", async () => {
+		await db.insert(tables.project).values({
+			id: "company-project",
+			name: "Company project",
+			organizationId: "company",
+			endUserEnabled: true,
+		});
+		await db.insert(tables.masterKey).values({
+			tokenHash: getApiKeyFingerprint("mk-company"),
+			maskedToken: "mk-****",
+			description: "Master",
+			organizationId: "company",
+			createdBy: userId,
+		});
+		await db.insert(tables.apiKey).values({
+			...hashApiKeyForStorage("sk_company"),
+			projectId: "company-project",
+			description: "Platform",
+			keyType: "platform_secret",
+			createdBy: userId,
+		});
+		await setSignInProtection({
+			unverifiedActions: "all",
+			unverifiedKeys: "enforce",
+		});
+		expect(
+			(
+				await request(
+					"POST",
+					"/v1/master/projects",
+					{ name: "Through a key" },
+					{ Authorization: "Bearer mk-company" },
+				)
+			).status,
+		).toBe(201);
+		expect(
+			(
+				await request(
+					"POST",
+					"/v1/sessions",
+					{ customer: "customer-a" },
+					{ Authorization: "Bearer sk_company" },
+				)
+			).status,
+		).toBe(201);
+	});
+
+	test("is not held back by an older session once the company replaced its connection", async () => {
+		await db.delete(tables.account).where(eq(tables.account.userId, userId));
+		await setSignInProtection({ unverifiedActions: "all" });
+		await expectRefused(await createCompanyProject());
+		await db.insert(tables.account).values({
+			providerId: "company-sso",
+			accountId: address,
+			userId,
+		});
+		expect((await createCompanyProject()).status).toBe(201);
+	});
+
+	test.each<[string, () => Promise<unknown>]>([
+		[
+			"another sign-in method",
+			async () =>
+				await db.insert(tables.account).values({
+					providerId: "credential",
+					accountId: userId,
+					userId,
+				}),
+		],
+		[
+			"a passkey",
+			async () =>
+				await db.insert(tables.passkey).values({
+					userId,
+					publicKey: "key",
+					credentialID: "credential",
+					counter: 0,
+				}),
+		],
+		[
+			"no membership left",
+			async () =>
+				await db
+					.delete(tables.userOrganization)
+					.where(eq(tables.userOrganization.userId, userId)),
+		],
+		[
+			"a company that is deleted",
+			async () =>
+				await db
+					.update(tables.organization)
+					.set({ status: "deleted" })
+					.where(eq(tables.organization.id, "company")),
+		],
+	])("is held back with %s", async (_case, change) => {
+		await setSignInProtection({ unverifiedActions: "all" });
+		await change();
+		await expectRefused(await createCompanyProject());
+	});
+});
+
 describe("management keys of an unverified account", () => {
 	const bearer = (token: string) => ({ Authorization: `Bearer ${token}` });
 
@@ -546,6 +705,47 @@ describe("management keys of an unverified account", () => {
 				);
 			}
 		}
+	});
+
+	test("work once their organization has a verified owner", async () => {
+		await setSignInProtection({
+			unverifiedActions: "all",
+			unverifiedKeys: "enforce",
+		});
+		const write = async () => [
+			await codeOf(
+				await request(
+					"POST",
+					"/v1/master/projects",
+					{ name: "Through a key" },
+					bearer("mk-unverified"),
+				),
+			),
+			await codeOf(
+				await request(
+					"POST",
+					"/v1/sessions",
+					{ customer: "customer-a" },
+					bearer("sk_unverified"),
+				),
+			),
+		];
+		const refused = [EMAIL_NOT_VERIFIED_CODE, EMAIL_NOT_VERIFIED_CODE];
+		await createUser("colleague", "colleague@example.com", { verified: true });
+		await db.insert(tables.userOrganization).values({
+			id: "colleague-membership",
+			userId: "colleague",
+			organizationId: "key-org",
+			role: "admin",
+		});
+		expect(await write()).toEqual(refused);
+		await db
+			.update(tables.userOrganization)
+			.set({ role: "owner" })
+			.where(eq(tables.userOrganization.id, "colleague-membership"));
+		expect(await write()).toEqual([undefined, undefined]);
+		// The account itself is still held back.
+		await expectRefused(await createProject());
 	});
 
 	test("name the organization that owns the key while monitored", async () => {

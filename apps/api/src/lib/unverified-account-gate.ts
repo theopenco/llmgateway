@@ -3,7 +3,7 @@ import { matchedRoutes } from "hono/route";
 
 import { getSignInProtection } from "@/auth/sign-in-protection-settings.js";
 
-import { db } from "@llmgateway/db";
+import { db, isCompanyAccount, isOrgOwnerEmailVerified } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 import {
 	EMAIL_NOT_VERIFIED_CODE,
@@ -63,36 +63,47 @@ function organizationIdOf(c: Context, pattern: string): string | undefined {
 		: c.req.path.split("/")[index];
 }
 
+/** A key works for its organization once one of its owners is verified. */
+async function isHeldBack(
+	userId: string,
+	keyOrganizationId?: string,
+): Promise<boolean> {
+	return !(
+		(await isCompanyAccount(userId)) ||
+		(keyOrganizationId && (await isOrgOwnerEmailVerified(keyOrganizationId)))
+	);
+}
+
 /**
  * Refuses an account action (403) while the admin setting holds this account
  * back, or only logs it while the setting monitors. The log names who, where
- * and which route, never an address or the request body.
+ * and which route, never an address or the request body. `keyOrganizationId`
+ * marks a write through a key of that organization.
  */
 export async function assertMayAct(
 	c: Context,
 	user: AccountVerification,
-	{
-		message,
-		organizationId,
-	}: { message?: string; organizationId?: string } = {},
+	{ keyOrganizationId }: { keyOrganizationId?: string } = {},
 ): Promise<void> {
 	if (user.emailVerified || !canVerifyEmails()) {
 		return;
 	}
 	const verdict = unverifiedActionVerdict(await getSignInProtection(), user);
-	if (verdict === "allow") {
+	if (verdict === "allow" || !(await isHeldBack(user.id, keyOrganizationId))) {
 		return;
 	}
 	const route = routePattern(c);
 	logger.warn("Action of an unverified account", {
 		userId: user.id,
-		organizationId: organizationId ?? organizationIdOf(c, route),
+		organizationId: keyOrganizationId ?? organizationIdOf(c, route),
 		method: c.req.method,
 		route,
 		refused: verdict === "refuse",
 	});
 	if (verdict === "refuse") {
-		throw new EmailNotVerifiedError(message);
+		throw new EmailNotVerifiedError(
+			keyOrganizationId ? KEY_EMAIL_NOT_VERIFIED_MESSAGE : undefined,
+		);
 	}
 }
 
@@ -380,10 +391,7 @@ export async function assertKeyCreatorMayAct(
 	}
 	const creator = await findAccount(key.createdBy);
 	if (creator) {
-		await assertMayAct(c, creator, {
-			message: KEY_EMAIL_NOT_VERIFIED_MESSAGE,
-			organizationId: key.organizationId,
-		});
+		await assertMayAct(c, creator, { keyOrganizationId: key.organizationId });
 	}
 }
 
@@ -403,7 +411,11 @@ export async function platformKeyServingGate(
 			: { unverifiedKeys: "off" };
 	if (key && unverifiedKeys !== "off") {
 		const creator = await findAccount(key.createdBy);
-		if (creator && !creator.emailVerified) {
+		if (
+			creator &&
+			!creator.emailVerified &&
+			(await isHeldBack(creator.id, key.organizationId))
+		) {
 			logger.warn("API key of an unverified account used", {
 				apiKeyId: key.apiKeyId,
 				organizationId: key.organizationId,

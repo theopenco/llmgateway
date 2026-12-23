@@ -331,11 +331,16 @@ them on: an older worker fails batch requests that should wait.
   and route.
 - **Requests on their existing API keys**: refuses model requests on keys an
   unverified account created, or only logs them with the key's organization ID.
+  A key keeps working when an owner of its organization is verified.
   A realtime session that is already open ends at its next response, a GPT-Live
   one after its next usage report.
   Platform secret keys count too: they create no end-user sessions and credit no
   wallets while refused.
-  That organization can be a verified, paying one whose member created the key.
+
+Neither measure covers an account whose only sign-in method is the
+[SSO connection](/features/sso) of an organization it belongs to, whatever its
+email domain; a passkey or another login ends that. Management keys follow the
+first measure, but also keep working when an owner is verified.
 
 A refused request gets a 403 with the code `email_not_verified`. An unverified
 account can still verify or change its email address, request a new link, change

@@ -181,6 +181,62 @@ describe("model requests on keys of an unverified account", () => {
 		);
 	});
 
+	test("work once their organization has a verified owner", async () => {
+		await db.insert(tables.user).values({
+			id: "colleague",
+			name: "Colleague",
+			email: "colleague@example.com",
+			emailVerified: true,
+		});
+		await db.insert(tables.userOrganization).values({
+			id: "colleague-membership",
+			userId: "colleague",
+			organizationId: "org-id",
+			role: "admin",
+		});
+		await setSetting({ unverifiedKeys: "enforce", unverifiedActions: "all" });
+		await expectRefused(await complete("regular"));
+		await db
+			.update(tables.userOrganization)
+			.set({ role: "owner" })
+			.where(eq(tables.userOrganization.id, "colleague-membership"));
+		await vi.waitFor(
+			async () => expect((await complete("regular")).status).toBe(200),
+			{ timeout: 10_000, interval: 500 },
+		);
+		// Chatting in the Lounge is the unverified member's own action.
+		await expectRefused(await complete("playground"));
+	});
+
+	test("work for a creator who only signs in through their own company", async () => {
+		await db.insert(tables.ssoProvider).values({
+			issuer: "https://idp.example.com",
+			domain: "company.example",
+			providerId: "company-sso",
+			organizationId: "org-id",
+		});
+		await db.insert(tables.account).values({
+			id: "company-login",
+			accountId: "colleague",
+			providerId: "company-sso",
+			userId: "user-id",
+		});
+		const setting = { unverifiedKeys: "enforce", unverifiedActions: "all" };
+		await setSetting(setting);
+		expect((await complete("regular")).status).toBe(200);
+		expect((await complete("playground")).status).toBe(200);
+
+		await db.insert(tables.account).values({
+			id: "password-login",
+			accountId: "user-id",
+			providerId: "credential",
+			userId: "user-id",
+		});
+		await setSetting(setting);
+		await expectRefused(await complete("regular"));
+		await expectRefused(await complete("playground"));
+	});
+
 	test.each(inferencePaths)(
 		"$path is refused before any upstream call",
 		async ({ path, body, multipart }) => {

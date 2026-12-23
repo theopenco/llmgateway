@@ -29,6 +29,9 @@ export const UNVERIFIED_KEY_MODES = ["off", "monitor", "enforce"] as const;
  *   `all` would refuse.
  * - `unverifiedKeys`: model requests on API keys an unverified account created.
  *   `monitor` only logs what `enforce` would refuse.
+ *
+ * Neither covers accounts that only sign in through their own company, and keys
+ * work when an owner of their organization is verified.
  */
 export interface UnverifiedAccountSettings {
 	unverifiedActions: (typeof UNVERIFIED_ACTION_MODES)[number];

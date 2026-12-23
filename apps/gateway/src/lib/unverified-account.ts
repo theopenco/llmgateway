@@ -3,6 +3,8 @@ import {
 	findKeyCreatorVerification,
 	findProjectById,
 	getUnverifiedAccountSettings,
+	hasVerifiedOwner,
+	isCompanyAccountCached,
 } from "@/lib/cached-queries.js";
 import { CodedHTTPException } from "@/lib/error-response.js";
 
@@ -16,7 +18,6 @@ import {
 
 interface Restriction {
 	apiKeyId: string;
-	/** Who pays for the key: that may be a verified, paying organization. */
 	organizationId: string | undefined;
 	refuse: boolean;
 	message: string;
@@ -40,21 +41,34 @@ async function loadRestriction(token: string): Promise<Restriction | null> {
 		return null;
 	}
 	const creator = await findKeyCreatorVerification(key.createdBy);
-	if (!creator || creator.emailVerified) {
+	if (
+		!creator ||
+		creator.emailVerified ||
+		(await isCompanyAccountCached(key.createdBy))
+	) {
 		return null;
 	}
+	const organizationId = (await findProjectById(key.projectId))?.organizationId;
+	// A verified owner answers for the organization's keys, not for what its
+	// members do in the Lounge.
+	const keysMode =
+		unverifiedKeys !== "off" &&
+		organizationId &&
+		(await hasVerifiedOwner(organizationId))
+			? "off"
+			: unverifiedKeys;
 	const verdict = unverifiedActionVerdict(
 		{ unverifiedActions: actionsMode, unverifiedActionsSince },
 		creator,
 	);
-	if (verdict === "allow" && unverifiedKeys === "off") {
+	if (verdict === "allow" && keysMode === "off") {
 		return null;
 	}
 	const refusedAsAction = verdict === "refuse";
 	return {
 		apiKeyId: key.id,
-		organizationId: (await findProjectById(key.projectId))?.organizationId,
-		refuse: refusedAsAction || unverifiedKeys === "enforce",
+		organizationId,
+		refuse: refusedAsAction || keysMode === "enforce",
 		message: refusedAsAction
 			? EMAIL_NOT_VERIFIED_MESSAGE
 			: KEY_EMAIL_NOT_VERIFIED_MESSAGE,
@@ -63,9 +77,10 @@ async function loadRestriction(token: string): Promise<Restriction | null> {
 
 /**
  * Refuses a model request on a key whose creator has not verified their email,
- * as far as the admin's sign-in protection setting says so. Hosted only, since
- * other deployments send no verification mail. Fails open: a lookup outage must
- * not refuse valid keys.
+ * as far as the admin's sign-in protection setting says so. A verified owner of
+ * the key's organization, or a creator who only signs in through their company,
+ * lets it through. Hosted only, since other deployments send no verification
+ * mail. Fails open: a lookup outage must not refuse valid keys.
  */
 export async function assertKeyCreatorVerified(
 	token: string,

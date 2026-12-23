@@ -46,6 +46,7 @@ import {
 	getEffectiveRateLimit,
 	addApiKeyPeriodDuration,
 	getHourlyBudgetWindowStart,
+	onlySignsInThroughOwnCompany,
 	organizationCacheTag,
 	organizationTeam as organizationTeamTable,
 	organizationTeamIamRule as organizationTeamIamRuleTable,
@@ -610,6 +611,54 @@ export async function findKeyCreatorVerification(
 				}),
 	);
 	return fresh;
+}
+
+/**
+ * Whether an account only signs in through its own company, read as fresh as
+ * the unverified state above.
+ */
+export async function isCompanyAccountCached(userId: string): Promise<boolean> {
+	const rows = await readFromPostgres(
+		async () =>
+			await db
+				.select({ id: userTable.id })
+				.from(userTable)
+				.where(and(eq(userTable.id, userId), onlySignsInThroughOwnCompany()))
+				.limit(1)
+				.$withCache({
+					tag: `company-account:${userId}`,
+					autoInvalidate: false,
+					config: { ex: FRESH_TTL_SECONDS },
+				}),
+	);
+	return rows.length > 0;
+}
+
+/** Whether one of an organization's owners has verified their email (cacheable). */
+export async function hasVerifiedOwner(
+	organizationId: string,
+): Promise<boolean> {
+	const rows = await readFromPostgres(
+		async () =>
+			await db
+				.select({ id: userOrganizationTable.id })
+				.from(userOrganizationTable)
+				.innerJoin(userTable, eq(userTable.id, userOrganizationTable.userId))
+				.where(
+					and(
+						eq(userOrganizationTable.organizationId, organizationId),
+						eq(userOrganizationTable.role, "owner"),
+						eq(userTable.emailVerified, true),
+					),
+				)
+				.limit(1)
+				.$withCache({
+					tag: `verified-owner:${organizationId}`,
+					autoInvalidate: false,
+					config: { ex: FRESH_TTL_SECONDS },
+				}),
+	);
+	return rows.length > 0;
 }
 
 /**

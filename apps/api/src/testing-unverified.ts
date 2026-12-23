@@ -1,7 +1,7 @@
 import { createSign, generateKeyPairSync } from "node:crypto";
 
 import { hashPassword } from "better-auth/crypto";
-import { expect } from "vitest";
+import { expect, vi } from "vitest";
 
 import { apiAuth } from "@/auth/config.js";
 import { app } from "@/index.js";
@@ -117,4 +117,78 @@ export async function signInWithGoogle(
 		requestSignUp: true,
 		idToken: { token: `${unsigned}.${signature}` },
 	});
+}
+
+/**
+ * Signs in through a company's own identity provider. Its answers are ours
+ * here; the plugin, the account it creates and the join are real.
+ */
+export async function signInThroughCompany(
+	address: string,
+	organizationId: string,
+): Promise<{ Cookie: string }> {
+	const providerId = `${organizationId}-sso`;
+	const issuer = "https://idp.example.com";
+	await db
+		.insert(tables.ssoProvider)
+		.values({
+			issuer,
+			domain: "company.example",
+			domainVerified: true,
+			providerId,
+			organizationId,
+			oidcConfig: JSON.stringify({
+				issuer,
+				clientId: "test-client",
+				clientSecret: "test-client-value",
+				discoveryEndpoint: `${issuer}/.well-known/openid-configuration`,
+				authorizationEndpoint: `${issuer}/authorize`,
+				tokenEndpoint: `${issuer}/token`,
+				userInfoEndpoint: `${issuer}/userinfo`,
+				jwksEndpoint: `${issuer}/jwks`,
+				tokenEndpointAuthentication: "client_secret_post",
+				pkce: false,
+			}),
+		})
+		.onConflictDoNothing();
+	const realFetch = globalThis.fetch;
+	const idp = vi
+		.spyOn(globalThis, "fetch")
+		.mockImplementation(async (input, init) => {
+			const url = input instanceof Request ? input.url : String(input);
+			if (url === `${issuer}/token`) {
+				return Response.json({ access_token: "test", token_type: "Bearer" });
+			}
+			if (url === `${issuer}/userinfo`) {
+				return Response.json({
+					sub: address,
+					email: address,
+					name: "Colleague",
+				});
+			}
+			return await realFetch(input, init);
+		});
+	try {
+		const start = await send("POST", "/auth/sign-in/sso", {
+			providerId,
+			callbackURL: "/dashboard",
+		});
+		expect(start.status).toBe(200);
+		const { url } = (await start.json()) as { url: string };
+		const state = new URL(url).searchParams.get("state")!;
+		const cookieOf = (response: Response) =>
+			response.headers
+				.getSetCookie()
+				.map((cookie) => cookie.split(";")[0])
+				.join("; ");
+		const callback = await app.request(
+			`/auth/sso/callback/${providerId}?code=test&state=${state}`,
+			{ headers: { Cookie: cookieOf(start) } },
+		);
+		const Cookie = cookieOf(callback);
+		expect(Cookie).toContain("session_token");
+		return { Cookie };
+	} finally {
+		idp.mockRestore();
+	}
 }

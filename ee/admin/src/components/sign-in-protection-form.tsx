@@ -81,7 +81,7 @@ const fields: {
 		options: {
 			off: "Keep working (default)",
 			monitor: "Monitor — log what would be refused",
-			enforce: "Refuse until the account is verified",
+			enforce: "Refuse until the account or an owner is verified",
 		},
 	},
 	{
