@@ -1536,7 +1536,7 @@ organization.openapi(deleteOrganization, async (c) => {
 	}
 
 	const org = userOrganization.organization!;
-	assertMembershipNotFrozen(org);
+	await assertMembershipNotFrozen(org);
 	await assertOrganizationDeletionAllowed(org);
 
 	// Stripe first: a failed cancel aborts the delete instead of leaving a
@@ -1564,7 +1564,7 @@ organization.openapi(deleteOrganization, async (c) => {
 		) {
 			return false;
 		}
-		assertMembershipNotFrozen(current);
+		await assertMembershipNotFrozen(current, tx);
 		await assertOrganizationDeletionAllowed(current);
 
 		const rows = await tx

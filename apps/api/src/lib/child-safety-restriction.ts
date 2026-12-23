@@ -1,13 +1,12 @@
 import { HTTPException } from "hono/http-exception";
 
 import {
+	db,
 	findChildSafetyRestriction,
+	isHeldByCase,
 	recordChildSafetyEvasionAttempt,
 } from "@llmgateway/db";
-import {
-	CHILD_SAFETY_REVIEW_BLOCK_REASON,
-	CHILD_SAFETY_REVIEW_SUSPENDED_MESSAGE,
-} from "@llmgateway/shared/child-safety-review";
+import { CHILD_SAFETY_REVIEW_SUSPENDED_MESSAGE } from "@llmgateway/shared/child-safety-review";
 
 import type { ChildSafetyEvasionAttempt } from "@llmgateway/db";
 
@@ -51,16 +50,18 @@ export async function assertNotChildSafetyRestricted(
 }
 
 /**
- * Memberships of an organization suspended for child-safety review are frozen
- * until the review ends: leaving it, being removed, demoted or deleting it
- * would otherwise lift the restriction above.
+ * Memberships of an organization held suspended by a child-safety review case
+ * are frozen until the review ends: leaving it, being removed, demoted or
+ * deleting it would otherwise lift the restriction above.
  */
-export function assertMembershipNotFrozen(
-	organization: { status: string | null; blockReason: string | null } | null,
-): void {
+export async function assertMembershipNotFrozen(
+	organization: { id: string; status: string | null } | null,
+	executor: Pick<typeof db, "insert" | "select" | "update"> = db,
+): Promise<void> {
 	if (
-		organization?.status === "inactive" &&
-		organization.blockReason === CHILD_SAFETY_REVIEW_BLOCK_REASON
+		organization &&
+		organization.status !== "active" &&
+		(await isHeldByCase(executor, organization.id))
 	) {
 		throw new ChildSafetyRestrictionError();
 	}
