@@ -33,7 +33,7 @@ import {
 	styles,
 } from "@/components/ui";
 import { useHeaderActions } from "@/hooks/use-header-actions";
-import { useCanvasModel } from "@/lib/canvas-model";
+import { defaultCanvasModel, useCanvasModel } from "@/lib/canvas-model";
 import { exportFile } from "@/lib/export-file";
 import { readingWidth } from "@/lib/theme";
 import { createUuid } from "@/lib/uuid";
@@ -90,7 +90,7 @@ export function Canvas({ projectId }: { projectId: string }) {
 				await generateCanvas({
 					projectId,
 					requestId: id,
-					model: model.data ?? "auto",
+					model: model.data ?? defaultCanvasModel,
 					prompt,
 					signal: request.signal,
 					onProgress: (text, spec) => {
@@ -338,7 +338,7 @@ export function Canvas({ projectId }: { projectId: string }) {
 								variant="chip"
 								label="Canvas model"
 								output="writing"
-								value={model.data ?? "auto"}
+								value={model.data ?? defaultCanvasModel}
 								disabled={busy || model.save.isPending}
 								onChange={(value) => model.save.mutate(value)}
 							/>
@@ -478,7 +478,7 @@ export function Canvas({ projectId }: { projectId: string }) {
 					reporting && requestId
 						? {
 								kind: "canvas",
-								name: model.data ?? "auto",
+								name: model.data ?? defaultCanvasModel,
 								reference: `canvas:${requestId}`,
 								requestId,
 								excerpt: `Prompt: ${prompt}\n\n${editor}`,

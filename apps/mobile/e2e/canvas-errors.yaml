@@ -12,6 +12,12 @@ appId: io.llmgateway.lounge
     visible: "Contact Us"
     timeout: 20000
 - tapOn: "Describe another"
+- runFlow:
+    file: helpers/choose-model.yaml
+    env:
+      PICKER: "Canvas model: .*"
+      SEARCH: ${output.textId}
+      NAME: ${output.textName}
 - tapOn:
     id: "field-describe-your-canvas"
 - inputText: ${"NATIVE_CANVAS_INVALID " + Date.now()}

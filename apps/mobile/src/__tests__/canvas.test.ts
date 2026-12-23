@@ -102,6 +102,41 @@ test("shows completed branches while later children are still streaming", () => 
 	expect(() => parseCanvas(JSON.stringify(partial))).toThrow("later");
 });
 
+test("leaves out a part the model named but never wrote", async () => {
+	jest.mocked(streamCompletion).mockImplementation(async ({ onDelta }) => {
+		onDelta({
+			content: JSON.stringify({
+				...spec,
+				elements: {
+					...spec.elements,
+					root: { ...spec.elements.root, children: ["heading", "forgotten"] },
+				},
+			}),
+			reasoning: "",
+		});
+	});
+	const generate = () =>
+		generateCanvas({
+			projectId: "project",
+			requestId: "request",
+			model: "model",
+			prompt: "A dashboard",
+			signal: new AbortController().signal,
+			onProgress: jest.fn(),
+		});
+	expect(await generate()).toEqual(spec);
+	jest.mocked(streamCompletion).mockImplementation(async ({ onDelta }) => {
+		onDelta({
+			content: JSON.stringify({
+				root: "root",
+				elements: { root: spec.elements.root },
+			}),
+			reasoning: "",
+		});
+	});
+	await expect(generate()).rejects.toThrow("heading");
+});
+
 test("generates with the selected billing project, model and canonical component prompt", async () => {
 	jest.mocked(streamCompletion).mockImplementation(async ({ onDelta }) => {
 		onDelta({ content: JSON.stringify(spec), reasoning: "" });

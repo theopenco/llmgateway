@@ -42,7 +42,8 @@ export async function generateCanvas({
 			}
 		},
 	});
-	const spec = parseCanvas(text);
+	// Some models name a part and never write it. The web app shows the rest.
+	const spec = partialCanvas(text) ?? parseCanvas(text);
 	onProgress(JSON.stringify(spec, null, 2), spec);
 	return spec;
 }
