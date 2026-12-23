@@ -252,6 +252,14 @@ describe("admin rate limits on /v1/moderations", () => {
 		});
 	});
 
+	test("a failed log write does not hide the 503", async () => {
+		await addLimit({ maxRpm: 0 });
+		vi.spyOn(redisClient, "lpush").mockRejectedValue(
+			new Error("Queue unavailable"),
+		);
+		expect((await moderate(NAMED_MODEL)).status).toBe(503);
+	});
+
 	test("a provider-wide shared limit counts moderations with chat", async () => {
 		await addLimit({
 			organizationId: null,
@@ -264,6 +272,26 @@ describe("admin rate limits on /v1/moderations", () => {
 		expect((await moderate()).status).toBe(200);
 		expect((await moderate()).status).toBe(429);
 		expect((await chat()).status).toBe(429);
+	});
+
+	test("a shared token limit used up by chat blocks moderations", async () => {
+		await addLimit({
+			organizationId: null,
+			model: null,
+			enforcement: "global",
+			maxRpm: null,
+			maxTpm: 1,
+		});
+
+		expect((await moderate()).status).toBe(200);
+		expect((await moderate()).status).toBe(200);
+		expect((await chat()).status).toBe(200);
+		await waitForLogs(3);
+		const limited = await moderate();
+		expect(limited.status).toBe(429);
+		expect((await limited.json()).error.message).toContain(
+			"maximum 1 tokens per minute",
+		);
 	});
 
 	test("a provider-wide limit per organization counts moderations on their own", async () => {

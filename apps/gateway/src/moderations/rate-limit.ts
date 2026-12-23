@@ -10,6 +10,7 @@ import {
 	describeProviderRateLimitRejection,
 } from "@/lib/provider-rate-limit.js";
 
+import { logger, toError } from "@llmgateway/logger";
 import {
 	MODERATION_MODEL_ID,
 	MODERATION_PROVIDER_ID,
@@ -58,29 +59,36 @@ export async function enforceModerationRateLimit(
 		);
 		// The rejection log middleware writes the 429 row but skips a 5xx. No key
 		// was used, so the row counts against no provider or provider key.
-		await insertLog(
-			{
-				...options.logEntry,
-				providerKeyId: null,
-				usedModel: "",
-				usedModelMapping: null,
-				usedProvider: "llmgateway",
-				upstreamRequest: null,
-				duration: 0,
-				responseSize: 0,
-				finishReason: "gateway_error",
-				hasError: true,
-				errorDetails: {
-					statusCode: 503,
-					statusText: "Service Unavailable",
-					responseText: message,
-					cause: PINNED_PROVIDER_UNAVAILABLE,
+		try {
+			await insertLog(
+				{
+					...options.logEntry,
+					providerKeyId: null,
+					usedModel: "",
+					usedModelMapping: null,
+					usedProvider: "llmgateway",
+					upstreamRequest: null,
+					duration: 0,
+					responseSize: 0,
+					finishReason: "gateway_error",
+					hasError: true,
+					errorDetails: {
+						statusCode: 503,
+						statusText: "Service Unavailable",
+						responseText: message,
+						cause: PINNED_PROVIDER_UNAVAILABLE,
+					},
+					cost: 0,
+					dataStorageCost: "0",
 				},
-				cost: 0,
-				dataStorageCost: "0",
-			},
-			{ retentionLevel: options.retentionLevel },
-		);
+				{ retentionLevel: options.retentionLevel },
+			);
+		} catch (error) {
+			logger.error("Failed to log gateway rejection", {
+				error: toError(error),
+				cause: PINNED_PROVIDER_UNAVAILABLE,
+			});
+		}
 		throw new HTTPException(503, { message });
 	}
 
