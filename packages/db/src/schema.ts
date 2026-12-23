@@ -1812,6 +1812,8 @@ export const organizationMemberRemoval = snakeCase.table(
 		userId: text(),
 		// `getMailboxHashes` of the address, never the address itself.
 		mailboxHash: text().notNull(),
+		// `getExternalIdHashes` of the id the directory (SCIM) has for them.
+		externalIdHash: text(),
 		// "directory" removals end when the directory (SCIM) activates the person.
 		source: text({ enum: ["team", "directory"] }).notNull(),
 		removedAt: timestamp().notNull(),
@@ -1828,6 +1830,10 @@ export const organizationMemberRemoval = snakeCase.table(
 		index("organization_member_removal_organization_id_user_id_idx").on(
 			table.organizationId,
 			table.userId,
+		),
+		index("organization_member_removal_organization_id_external_id_idx").on(
+			table.organizationId,
+			table.externalIdHash,
 		),
 	],
 );

@@ -24,13 +24,21 @@ export function normalizeEmailForComparison(email: string): string {
 	return `${local}@${domain}`;
 }
 
+function getKeyedHashes(value: string): string[] {
+	return getApiKeyHashSecrets().map((secret) =>
+		createHmac("sha256", secret).update(value).digest("hex"),
+	);
+}
+
 /**
  * Keyed hashes that identify a mailbox without storing its address, one per
  * secret of the keyring. Store the first (current) one, look up with all.
  */
 export function getMailboxHashes(email: string): string[] {
-	const mailbox = normalizeEmailForComparison(email);
-	return getApiKeyHashSecrets().map((secret) =>
-		createHmac("sha256", secret).update(`mailbox:${mailbox}`).digest("hex"),
-	);
+	return getKeyedHashes(`mailbox:${normalizeEmailForComparison(email)}`);
+}
+
+/** The same for the `externalId` a directory (SCIM) gives a person. */
+export function getExternalIdHashes(externalId: string): string[] {
+	return getKeyedHashes(`scim-external-id:${externalId}`);
 }

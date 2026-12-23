@@ -28,6 +28,7 @@ import { flagUserIfAbusiveIp } from "@/lib/account-risk.js";
 import { getApiBaseUrl } from "@/lib/api-url.js";
 import { runInBackground } from "@/lib/background-tasks.js";
 import { skipIfChildSafetyRestricted } from "@/lib/child-safety-restriction.js";
+import { getGoogleSignInEmail } from "@/lib/google-sign-in.js";
 import { parseReferralCookie } from "@/lib/referral-cookie.js";
 import { findVerifiedSsoProviderIdForDomain } from "@/lib/sso-domain-verification.js";
 import { isSsoAssertedEmailTrusted } from "@/lib/sso-domains.js";
@@ -1802,33 +1803,32 @@ The LLM Gateway Team`.trim();
 						}
 					}
 
-					// Google SSO domain auto-join: if this user has a Google account and
-					// their verified email domain matches an enterprise org's configured
-					// SSO domain, add them to that org as a developer. A successful join
-					// gives them an active dashboard org, so the default-org creation below
-					// is skipped (no redundant personal "Default Organization"). Existing
-					// members are a no-op. Never fatal to login.
+					// Google SSO domain auto-join: if this user signed in with Google and
+					// both that login's address and their verified email are on an
+					// enterprise org's configured SSO domain, add them to that org as a
+					// developer. A successful join gives them an active dashboard org, so
+					// the default-org creation below is skipped (no redundant personal
+					// "Default Organization"). Existing members are a no-op. Never fatal to
+					// login.
 					if (
 						!autoJoinedOrgId &&
 						newSession.user.emailVerified &&
-						dbUser?.email
+						dbUser?.email &&
+						ctx.path === "/callback/:id" &&
+						ctx.params?.id === "google"
 					) {
-						const googleAccount = await db.query.account.findFirst({
-							where: {
-								userId: { eq: userId },
-								providerId: { eq: "google" },
-							},
-						});
-						if (googleAccount) {
-							try {
+						try {
+							const googleEmail = await getGoogleSignInEmail(userId);
+							if (googleEmail) {
 								autoJoinedOrgId = await autoJoinByEmailDomain({
 									userId,
 									email: dbUser.email,
 									name: dbUser.name,
+									googleEmail,
 								});
-							} catch (error) {
-								logger.error("SSO auto-join failed", error);
 							}
+						} catch (error) {
+							logger.error("SSO auto-join failed", error);
 						}
 					}
 

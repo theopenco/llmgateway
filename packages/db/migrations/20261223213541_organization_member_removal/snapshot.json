@@ -2,7 +2,7 @@
   "type": "diff",
   "version": "9",
   "dialect": "postgres",
-  "id": "dfc2401d-833d-4f61-a007-9dbdf7e13a5d",
+  "id": "75f1b489-471e-4e1b-ba73-1e98abebb267",
   "prevIds": [
     "e49fe5b9-bbcd-4291-abe0-0de3e411f3c9",
     "344a226d-f8ea-4bbb-b293-19117f0ff488"
@@ -86,6 +86,27 @@
         "n|sch|public",
         "n|col|public.organization_member_removal.organization_id",
         "n|col|public.organization_member_removal.user_id"
+      ]
+    },
+    {
+      "statementType": "create_index",
+      "statementTarget": [
+        "index",
+        "public",
+        "organization_member_removal",
+        "organization_member_removal_organization_id_external_id_idx"
+      ],
+      "writes": [
+        "s|idx|public.organization_member_removal_organization_id_external_id_idx",
+        "n|idx|public.organization_member_removal_organization_id_external_id_idx",
+        "e|idx|public.organization_member_removal_organization_id_external_id_idx",
+        "n|rel|public.organization_member_removal_organization_id_external_id_idx"
+      ],
+      "reads": [
+        "n|tbl|public.organization_member_removal",
+        "n|sch|public",
+        "n|col|public.organization_member_removal.organization_id",
+        "n|col|public.organization_member_removal.external_id_hash"
       ]
     },
     {
@@ -276,6 +297,22 @@
       "row": {
         "schema": "public",
         "table": "organization_member_removal",
+        "name": "external_id_hash",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "organization_member_removal",
         "name": "source",
         "type": "text",
         "typeSchema": null,
@@ -447,6 +484,37 @@
           },
           {
             "value": "user_id",
+            "isExpression": false,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          }
+        ],
+        "isUnique": false,
+        "where": null,
+        "with": "",
+        "method": "btree",
+        "concurrently": false,
+        "entityType": "indexes"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "organization_member_removal",
+        "name": "organization_member_removal_organization_id_external_id_idx",
+        "nameExplicit": true,
+        "columns": [
+          {
+            "value": "organization_id",
+            "isExpression": false,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          },
+          {
+            "value": "external_id_hash",
             "isExpression": false,
             "asc": true,
             "nullsFirst": false,

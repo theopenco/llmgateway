@@ -9,18 +9,26 @@ import {
 	getEmailChangeRateLimitKeys,
 } from "@/lib/email-change.js";
 import { lockOrganizationMembership } from "@/lib/enterprise-seats.js";
-import { recordMemberRemoval } from "@/lib/member-removals.js";
+import {
+	endMemberRemoval,
+	MemberRemovedError,
+	recordEmailChange,
+	recordMemberRemoval,
+} from "@/lib/member-removals.js";
 import { acceptPendingInvitesForUser } from "@/lib/team-invites.js";
 import { createTestUser, deleteAll } from "@/testing.js";
 import * as mail from "@/utils/email.js";
 import { autoJoinByEmailDomain } from "@/utils/sso-domain.js";
 
-import { db, eq, sql, tables } from "@llmgateway/db";
+import { databaseNow, db, eq, sql, tables } from "@llmgateway/db";
 import {
 	getApiKeyFingerprint,
 	hashApiKeyForStorage,
 } from "@llmgateway/shared/api-key-hash";
-import { getMailboxHashes } from "@llmgateway/shared/email-comparison";
+import {
+	getExternalIdHashes,
+	getMailboxHashes,
+} from "@llmgateway/shared/email-comparison";
 
 // Hoisted above the imports: the auth config reads these at module load.
 vi.hoisted(() => {
@@ -37,6 +45,8 @@ const IDP = `https://idp.${DOMAIN}`;
 const UI_URL = "http://localhost:3002";
 const email = `jane@${DOMAIN}`;
 const newEmail = `jane.new@${DOMAIN}`;
+const personalEmail = "jane@personal-mail.dev";
+const externalId = "directory-jane";
 // The address the sign-in providers and the directory vouch for.
 let identity = email;
 const password = "Password123!";
@@ -132,7 +142,8 @@ const signIns = {
 };
 
 type SignIn = keyof typeof signIns;
-const signInNames = Object.keys(signIns) as SignIn[];
+// The sign-ins that add a person to an organization by themselves.
+const joiningSignIns = ["Google", "SSO"] as const;
 
 async function membership() {
 	const user = await db.query.user.findFirst({
@@ -332,7 +343,7 @@ describe("return of a removed member", () => {
 	const signedUp = () =>
 		db.$count(tables.user, eq(tables.user.email, identity));
 
-	test.each(signInNames)(
+	test.each(joiningSignIns)(
 		"%s sign-in joins once, and after a removal only by invite",
 		async (signIn) => {
 			await configure(signIn);
@@ -349,6 +360,63 @@ describe("return of a removed member", () => {
 			expect((await membership())?.role).toBe("admin");
 		},
 	);
+
+	test.each(["password", "GitHub"] as const)(
+		"%s sign-in joins by invite only, also with a linked Google login",
+		async (signIn) => {
+			await configure(signIn);
+			await createAccount();
+			await signIns.Google();
+			await removeOnTeamPage();
+			await db.delete(tables.organizationMemberRemoval);
+			await db.delete(tables.auditLog);
+
+			await signIns[signIn]();
+			expect(await membership()).toBeUndefined();
+			await invite();
+			await signIns[signIn]();
+			expect((await membership())?.role).toBe("admin");
+		},
+	);
+
+	test("only a Google login on the domain joins", async () => {
+		await configure("Google");
+		await createAccount();
+		await db.insert(tables.account).values({
+			accountId: `google-${personalEmail}`,
+			providerId: "google",
+			userId: "jane",
+		});
+		identity = personalEmail;
+		await signIns.Google();
+		identity = email;
+		expect(await membership()).toBeUndefined();
+
+		await signIns.Google();
+		expect((await membership())?.role).toBe("developer");
+	});
+
+	test("the address of the Google login counts as the person's", async () => {
+		await configure("Google");
+		await createAccount();
+		await syncs.POST();
+		await removeOnTeamPage();
+		await db.delete(tables.account).where(eq(tables.account.id, "jane-google"));
+		await db.insert(tables.user).values({
+			id: "second",
+			email: newEmail,
+			name: "Jane",
+			emailVerified: true,
+		});
+		await db.insert(tables.account).values({
+			accountId: "google-jane",
+			providerId: "google",
+			userId: "second",
+		});
+		await signIns.Google();
+		identity = newEmail;
+		expect(await membership()).toBeUndefined();
+	});
 
 	test.each(["Google", "SSO"] as const)(
 		"%s sign-up with the address of a removed member needs an invite",
@@ -435,6 +503,88 @@ describe("return of a removed member", () => {
 		await signIns.Google();
 		expect(await signedUp()).toBe(1);
 		expect(await membership()).toBeUndefined();
+	});
+
+	const renamed = {
+		POST: async () =>
+			await scim("POST", "", { ...payload(), externalId, active: true }),
+		PUT: async () =>
+			await scim("PUT", "/second", { ...payload(), externalId, active: true }),
+	};
+
+	test.each([
+		["POST", "still exists"],
+		["POST", "is gone"],
+		["PUT", "still exists"],
+	] as const)(
+		"directory sync (%s) knows a person by the directory's id when the account %s",
+		async (sync, account) => {
+			await configure("SSO");
+			await createAccount();
+			expect((await renamed.POST()).status).toBe(201);
+			await removeOnTeamPage();
+			const [stored] = await removals();
+			expect(stored.externalIdHash).toBe(getExternalIdHashes(externalId)[0]);
+			expect(JSON.stringify(stored)).not.toContain(externalId);
+			if (account === "is gone") {
+				await deleteAccount(email);
+			}
+
+			identity = newEmail;
+			if (sync === "PUT") {
+				await db.insert(tables.user).values({
+					id: "second",
+					email: newEmail,
+					name: "Jane",
+					emailVerified: true,
+				});
+			}
+			expect((await renamed[sync]()).status).toBe(409);
+			expect((await renamed[sync]()).status).toBe(409);
+			expect(await audited("scim.user.provision_failed")).toHaveLength(1);
+
+			// The rejected push tells the new address.
+			await signIns.SSO();
+			expect(await signedUp()).toBe(1);
+			expect(await membership()).toBeUndefined();
+
+			await invite();
+			expect((await renamed.POST()).status).toBe(201);
+			expect((await membership())?.role).toBe("admin");
+			expect((await removals()).filter((row) => !row.endedAt)).toEqual([]);
+		},
+	);
+
+	test("another person of the directory is added", async () => {
+		await createAccount();
+		await renamed.POST();
+		await removeOnTeamPage();
+		identity = newEmail;
+		const response = await scim("POST", "", {
+			...payload(),
+			externalId: "directory-john",
+		});
+		expect(response.status).toBe(201);
+		expect(await membership()).toBeDefined();
+	});
+
+	test("a directory's id is kept when it is not sent again", async () => {
+		await createAccount();
+		await renamed.POST();
+		await removeOnTeamPage();
+		await scim("DELETE", "/jane");
+		expect((await removals()).map((row) => row.externalIdHash)).toEqual([
+			getExternalIdHashes(externalId)[0],
+		]);
+	});
+
+	test("a directory's id is learned from a rejected push", async () => {
+		await createAccount();
+		await syncs.POST();
+		await removeOnTeamPage();
+		expect((await renamed.POST()).status).toBe(409);
+		identity = newEmail;
+		expect((await renamed.POST()).status).toBe(409);
 	});
 
 	test.each(["table", "audit log"])(
@@ -535,6 +685,55 @@ describe("return of a removed member", () => {
 			expect((await membership())?.role).toBe("admin");
 		},
 	);
+
+	test("a directory sync applies an invitation only to a confirmed address", async () => {
+		await db.insert(tables.user).values({ id: "jane", email, name: "Jane" });
+		await invite("admin");
+		expect((await syncs.POST()).status).toBe(201);
+		expect((await membership())?.role).toBe("developer");
+	});
+
+	// Pending although the person was removed after it was sent.
+	const insertOlderInvite = async () =>
+		await db.insert(tables.organizationInvite).values({
+			organizationId: ORG_ID,
+			email,
+			role: "admin",
+			createdAt: new Date(Date.now() - EIGHT_DAYS_MS),
+			expiresAt: new Date(Date.now() + 86_400_000),
+		});
+
+	test.each(["Google", "SSO", ...syncNames] as const)(
+		"an invitation from before the removal adds nobody (%s)",
+		async (way) => {
+			await configure(way === "SSO" ? "SSO" : "Google");
+			await createAccount();
+			await syncs.POST();
+			await removeOnTeamPage();
+			await insertOlderInvite();
+			if (way === "Google" || way === "SSO") {
+				await signIns[way]();
+			} else {
+				expect((await syncs[way]()).status).toBe(409);
+			}
+			expect(await membership()).toBeUndefined();
+		},
+	);
+
+	test("a new invitation decides the role, not an earlier one", async () => {
+		await createAccount();
+		await syncs.POST();
+		await removeOnTeamPage();
+		await insertOlderInvite();
+		await db.insert(tables.organizationInvite).values({
+			organizationId: ORG_ID,
+			email,
+			role: "developer",
+			expiresAt: new Date(Date.now() + 86_400_000),
+		});
+		await signIns.password();
+		expect((await membership())?.role).toBe("developer");
+	});
 
 	test("a newer removal in the audit log counts more than an older row", async () => {
 		await createAccount();
@@ -649,7 +848,12 @@ describe("return of a removed member", () => {
 		await syncs.POST();
 		await removeOnTeamPage();
 		await invite();
-		await autoJoinByEmailDomain({ userId: "jane", email, name: "Jane" });
+		await autoJoinByEmailDomain({
+			userId: "jane",
+			email,
+			name: "Jane",
+			googleEmail: email,
+		});
 		expect((await membership())?.role).toBe("developer");
 		expect((await removals()).filter((row) => !row.endedAt)).toEqual([]);
 	});
@@ -800,6 +1004,75 @@ describe("return of a removed member", () => {
 		},
 	);
 
+	test.each(syncNames)(
+		"directory sync (%s) answers 409 for a person who is removed at the same time",
+		async (sync) => {
+			await createAccount();
+			const response = await whileWaiting(syncs[sync], async (tx) => {
+				await recordMemberRemoval(tx, ORG_ID, "jane", "team");
+			});
+			expect((response as Response).status).toBe(409);
+		},
+	);
+
+	test("a removal waits for an address change and holds the new address", async () => {
+		await createAccount();
+		await syncs.POST();
+		let removing: Promise<void> | undefined;
+		await db.transaction(async (tx) => {
+			await recordEmailChange(tx, { id: "jane", email }, newEmail);
+			await tx
+				.update(tables.user)
+				.set({ email: newEmail })
+				.where(eq(tables.user.id, "jane"));
+			let settled = false;
+			removing = db
+				.transaction(async (other) => {
+					await recordMemberRemoval(other, ORG_ID, "jane", "team");
+				})
+				.finally(() => {
+					settled = true;
+				});
+			await vi.waitFor(async () => {
+				const waiting = await db.execute<{ pid: number }>(
+					sql`SELECT pid FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'`,
+				);
+				expect(settled || waiting.rows.length > 0).toBe(true);
+			});
+		});
+		await removing;
+		expect((await removals()).map((row) => row.mailboxHash).sort()).toEqual(
+			[email, newEmail].map((address) => getMailboxHashes(address)[0]).sort(),
+		);
+	});
+
+	test("a join reads only new entries of the audit log under the lock", async () => {
+		await createAccount();
+		const end = async () =>
+			await db.transaction(async (tx) => {
+				await endMemberRemoval(
+					tx,
+					ORG_ID,
+					{ id: "jane", email },
+					{ change: null, readAt: performance.now() },
+				);
+			});
+		const entry = {
+			organizationId: ORG_ID,
+			userId: "test-user-id",
+			action: "team_member.remove" as const,
+			resourceType: "team_member" as const,
+			metadata: { targetUserId: "jane", targetUserEmail: email },
+		};
+		await db.insert(tables.auditLog).values({
+			...entry,
+			createdAt: new Date(Date.now() - EIGHT_DAYS_MS),
+		});
+		await expect(end()).resolves.toBeUndefined();
+		await db.insert(tables.auditLog).values(entry);
+		await expect(end()).rejects.toThrow(MemberRemovedError);
+	});
+
 	test("an invitation does not add a person who is removed at the same time", async () => {
 		await createAccount();
 		await invite();
@@ -822,7 +1095,7 @@ describe("return of a removed member", () => {
 			async (tx) => {
 				await tx
 					.update(tables.organizationMemberRemoval)
-					.set({ endedAt: new Date() });
+					.set({ endedAt: databaseNow });
 			},
 		);
 		expect((await removals()).filter((row) => !row.endedAt)).toEqual([]);

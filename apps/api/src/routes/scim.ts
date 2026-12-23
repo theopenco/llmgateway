@@ -11,7 +11,9 @@ import {
 	endMemberRemoval,
 	findMemberRemoval,
 	MemberRemovedError,
+	readAuditedHistory,
 	recordMemberRemoval,
+	type Person,
 } from "@/lib/member-removals.js";
 import { licenseSeatDetail, notifyOrgLimit } from "@/lib/org-limit-alerts.js";
 import { revokeMemberApiKeys } from "@/lib/revoke-member-api-keys.js";
@@ -181,7 +183,7 @@ async function rejectProvisioning(
 // still lists them. Returns the rejection, or null when they may be added.
 async function rejectRemovedMember(
 	c: Context<ScimVars>,
-	person: { id?: string; email: string },
+	person: Person,
 	operation: "create" | "activate",
 ): Promise<Response | null> {
 	const organizationId = c.get("scimOrgId");
@@ -222,15 +224,22 @@ async function rejectFailedJoin(
 // their API keys in case an earlier one was interrupted.
 async function confirmRemovedMember(
 	organizationId: string,
-	user: { id: string; email: string },
+	user: Person & { id: string },
 ): Promise<void> {
 	await revokeMemberApiKeys(user.id, organizationId);
+	const history = await readAuditedHistory(organizationId, user);
 	await db.transaction(async (tx) => {
 		// An invitation may let them back in at the same time.
 		await lockOrganizationMembership(tx, organizationId);
-		const removal = await findMemberRemoval(organizationId, user, tx);
+		const removal = await findMemberRemoval(organizationId, user, history, tx);
 		if (removal?.source === "team") {
-			await recordMemberRemoval(tx, organizationId, user.id, "directory");
+			await recordMemberRemoval(
+				tx,
+				organizationId,
+				user.id,
+				"directory",
+				user.externalId,
+			);
 		}
 	});
 }
@@ -698,7 +707,12 @@ scim.post("/Users", async (c) => {
 
 	// Before an account is created for them.
 	const removed =
-		active && (await rejectRemovedMember(c, { id: user?.id, email }, "create"));
+		active &&
+		(await rejectRemovedMember(
+			c,
+			{ id: user?.id, email, externalId: payload.externalId },
+			"create",
+		));
 	if (removed) {
 		return removed;
 	}
@@ -746,7 +760,10 @@ scim.post("/Users", async (c) => {
 			);
 		}
 		try {
-			await ensureMembership(user, orgId, payload.externalId);
+			await ensureMembership(
+				{ ...user, externalId: payload.externalId },
+				orgId,
+			);
 		} catch (error) {
 			return await rejectFailedJoin(c, user, "create", error);
 		}
@@ -762,7 +779,10 @@ scim.post("/Users", async (c) => {
 		// Apply any role mapping in case the user is already referenced by a group.
 		await recomputeUserAccess(c, user.id, orgId);
 	} else {
-		await confirmRemovedMember(orgId, user);
+		await confirmRemovedMember(orgId, {
+			...user,
+			externalId: payload.externalId,
+		});
 	}
 
 	// A SCIM-created user may never go through a signup flow, so honor any
@@ -849,11 +869,10 @@ async function removeMembership(
 // Returns true when a new org membership was created (the member was
 // (re)activated), false when the member was already present.
 async function ensureMembership(
-	user: { id: string; email: string },
+	user: Person & { id: string },
 	organizationId: string,
-	externalId?: string,
 ): Promise<boolean> {
-	const userId = user.id;
+	const { id: userId, externalId } = user;
 	let existing = await getMembership(userId, organizationId);
 	const isNewMember = !existing;
 	if (!existing && (await isEmailTrusted(user, organizationId))) {
@@ -862,11 +881,12 @@ async function ensureMembership(
 		existing = await getMembership(userId, organizationId);
 	}
 	if (!existing) {
+		const history = await readAuditedHistory(organizationId, user);
 		const [membership] = await withEnterpriseSeatForOrganization(
 			organizationId,
 			userId,
 			async (tx) => {
-				await endMemberRemoval(tx, organizationId, user, "directory");
+				await endMemberRemoval(tx, organizationId, user, history, "directory");
 				return await tx
 					.insert(tables.userOrganization)
 					.values({
@@ -973,11 +993,17 @@ scim.put("/Users/:id", async (c) => {
 	const active =
 		payload.active === undefined ? true : parseScimBoolean(payload.active);
 
+	const pushed = {
+		...user,
+		externalId: payload.externalId,
+		otherEmail: resolveEmail(payload) ?? undefined,
+	};
+
 	// Deactivation targets an existing member; reject unknown users so a token
 	// can't probe or mutate users outside its org.
 	if (!active) {
 		if (!(await isMember(user.id, orgId))) {
-			await confirmRemovedMember(orgId, user);
+			await confirmRemovedMember(orgId, pushed);
 			return scimError(404, "User not found");
 		}
 		if (await removeMembership(user.id, orgId)) {
@@ -995,7 +1021,7 @@ scim.put("/Users/:id", async (c) => {
 	// Activation provisions (or keeps) membership in this org — only then is it
 	// safe to mutate the shared user row, so a foreign token can't rename users
 	// in other orgs.
-	const removed = await rejectRemovedMember(c, user, "activate");
+	const removed = await rejectRemovedMember(c, pushed, "activate");
 	if (removed) {
 		return removed;
 	}
@@ -1013,7 +1039,7 @@ scim.put("/Users/:id", async (c) => {
 	}
 	let membershipCreated: boolean;
 	try {
-		membershipCreated = await ensureMembership(user, orgId, payload.externalId);
+		membershipCreated = await ensureMembership(pushed, orgId);
 	} catch (error) {
 		return await rejectFailedJoin(c, user, "activate", error);
 	}

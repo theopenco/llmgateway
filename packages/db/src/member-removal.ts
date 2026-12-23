@@ -1,10 +1,16 @@
-import { sql } from "drizzle-orm";
+import { sql, type SQL } from "drizzle-orm";
 
 import { organizationMemberRemoval } from "./schema.js";
 
 import type { db } from "./db.js";
 
 type Removal = typeof organizationMemberRemoval.$inferInsert;
+
+/**
+ * The database's time, like the defaults of the invitations and audit entries
+ * that removals are compared with. It is later than any lock taken before.
+ */
+export const databaseNow = sql`statement_timestamp()`;
 
 /** Audit actions that say that a person was removed from an organization. */
 export const MEMBER_REMOVAL_ACTIONS = [
@@ -27,7 +33,10 @@ export const MEMBER_RETURN_ACTIONS = [
 export async function saveMemberRemoval(
 	database: Pick<typeof db, "insert">,
 	mailboxHashes: readonly string[],
-	removal: Pick<Removal, "organizationId" | "userId" | "source" | "removedAt">,
+	removal: Pick<
+		Removal,
+		"organizationId" | "userId" | "source" | "externalIdHash"
+	> & { removedAt: Date | SQL },
 ): Promise<void> {
 	if (mailboxHashes.length === 0) {
 		return;
@@ -47,6 +56,8 @@ export async function saveMemberRemoval(
 			set: {
 				userId: sql`excluded.user_id`,
 				source: sql`excluded.source`,
+				// Kept when this removal of the same account does not know it.
+				externalIdHash: sql`coalesce(excluded.external_id_hash, CASE WHEN ${organizationMemberRemoval.userId} = excluded.user_id THEN ${organizationMemberRemoval.externalIdHash} END)`,
 				removedAt: sql`excluded.removed_at`,
 				endedAt: null,
 				reportedAt: null,

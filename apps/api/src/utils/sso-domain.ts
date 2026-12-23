@@ -7,6 +7,7 @@ import {
 	endMemberRemoval,
 	findMemberRemoval,
 	MemberRemovedError,
+	readAuditedHistory,
 } from "@/lib/member-removals.js";
 import { licenseSeatDetail, notifyOrgLimit } from "@/lib/org-limit-alerts.js";
 import { isAutoJoinDomainTrusted } from "@/lib/sso-auto-join-domain.js";
@@ -79,6 +80,11 @@ interface AutoJoinParams {
 	name?: string | null;
 }
 
+interface GoogleJoinParams extends AutoJoinParams {
+	/** The address of the Google login that signed in. */
+	googleEmail: string;
+}
+
 interface JoinableOrganization {
 	id: string;
 	name: string;
@@ -91,7 +97,12 @@ interface JoinableOrganization {
  */
 async function joinOrganizationAsDeveloper(
 	organization: JoinableOrganization,
-	{ userId, email, name }: AutoJoinParams,
+	{
+		userId,
+		email,
+		name,
+		googleEmail,
+	}: AutoJoinParams & Partial<GoogleJoinParams>,
 	auditMetadata: Record<string, string>,
 ): Promise<string | null> {
 	const existingMembership = await db.query.userOrganization.findFirst({
@@ -105,8 +116,9 @@ async function joinOrganizationAsDeveloper(
 		return null;
 	}
 
-	const person = { id: userId, email };
-	const removal = await findMemberRemoval(organization.id, person);
+	const person = { id: userId, email, otherEmail: googleEmail };
+	const history = await readAuditedHistory(organization.id, person);
+	const removal = await findMemberRemoval(organization.id, person, history);
 	if (removal) {
 		logger.info("Skipped auto-join for a removed member", {
 			userId,
@@ -136,7 +148,7 @@ async function joinOrganizationAsDeveloper(
 			organization.id,
 			userId,
 			async (tx) => {
-				await endMemberRemoval(tx, organization.id, person);
+				await endMemberRemoval(tx, organization.id, person, history);
 				return await tx
 					.insert(tables.userOrganization)
 					.values({
@@ -203,17 +215,22 @@ async function joinOrganizationAsDeveloper(
 
 /**
  * Auto-joins a user to the enterprise organization that has claimed their email
- * domain for Google SSO auto-join. Returns the joined organization id, or null
- * when no join happened (no match, consumer domain, or already a member).
+ * domain for Google SSO auto-join. The Google login has to be on that domain
+ * too. Returns the joined organization id, or null when no join happened (no
+ * match, consumer domain, or already a member).
  *
  * Intended to run inside the auth post-sign-in hook for Google logins. It must
  * never throw into the login flow — failures are logged and swallowed.
  */
 export async function autoJoinByEmailDomain(
-	params: AutoJoinParams,
+	params: GoogleJoinParams,
 ): Promise<string | null> {
 	const domain = extractEmailDomain(params.email);
-	if (!domain || CONSUMER_EMAIL_DOMAINS.has(domain)) {
+	if (
+		!domain ||
+		CONSUMER_EMAIL_DOMAINS.has(domain) ||
+		extractEmailDomain(params.googleEmail) !== domain
+	) {
 		return null;
 	}
 

@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, test, vi } from "vitest";
 
 import {
+	getExternalIdHashes,
 	getMailboxHashes,
 	normalizeEmailForComparison,
 } from "./email-comparison.js";
@@ -36,5 +37,17 @@ describe("getMailboxHashes", () => {
 		const [stored] = getMailboxHashes("jane@acme.test");
 		vi.stubEnv("GATEWAY_API_KEY_HASH_SECRET", "new,old");
 		expect(getMailboxHashes("jane@acme.test")[1]).toBe(stored);
+	});
+});
+
+describe("getExternalIdHashes", () => {
+	it("is a keyed hash of its own for the exact id", () => {
+		vi.stubEnv("GATEWAY_API_KEY_HASH_SECRET", "old");
+		const [stored] = getExternalIdHashes("jane@acme.test");
+		expect(stored).toMatch(/^[0-9a-f]{64}$/);
+		expect(stored).not.toBe(getMailboxHashes("jane@acme.test")[0]);
+		expect(stored).not.toBe(getExternalIdHashes("Jane@acme.test")[0]);
+		vi.stubEnv("GATEWAY_API_KEY_HASH_SECRET", "new,old");
+		expect(getExternalIdHashes("jane@acme.test")[1]).toBe(stored);
 	});
 });

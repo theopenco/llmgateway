@@ -214,7 +214,11 @@ describe("autoJoinByEmailDomain", () => {
 	}
 
 	const join = async () =>
-		await autoJoinByEmailDomain({ userId: USER_ID, email: EMAIL });
+		await autoJoinByEmailDomain({
+			userId: USER_ID,
+			email: EMAIL,
+			googleEmail: EMAIL,
+		});
 
 	beforeEach(async () => {
 		vi.stubEnv("HOSTED", "true");

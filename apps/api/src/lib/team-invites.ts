@@ -7,6 +7,8 @@ import {
 	endMemberRemoval,
 	getMemberRemoval,
 	MemberRemovedError,
+	readAuditedHistory,
+	type Person,
 } from "@/lib/member-removals.js";
 import { licenseSeatDetail, notifyOrgLimit } from "@/lib/org-limit-alerts.js";
 import { resolveSeatLimit } from "@/lib/seat-limit.js";
@@ -41,7 +43,7 @@ import { isProjectScopedRole } from "@llmgateway/shared/organization-roles";
  * With an `organizationId`, only that organization's invite is accepted.
  */
 export async function acceptPendingInvitesForUser(
-	user: { id: string; email: string },
+	user: Person & { id: string },
 	organizationId?: string,
 ): Promise<void> {
 	const email = user.email.trim().toLowerCase();
@@ -107,7 +109,12 @@ export async function acceptPendingInvitesForUser(
 			}
 
 			if (!existingMembership) {
-				const removal = await getMemberRemoval(invite.organizationId, user);
+				const history = await readAuditedHistory(invite.organizationId, user);
+				const removal = await getMemberRemoval(
+					invite.organizationId,
+					user,
+					history,
+				);
 				if (removal && invite.createdAt < removal.removedAt) {
 					continue;
 				}
@@ -140,7 +147,7 @@ export async function acceptPendingInvitesForUser(
 					invite.organizationId,
 					user.id,
 					async (tx) => {
-						await endMemberRemoval(tx, invite.organizationId, user);
+						await endMemberRemoval(tx, invite.organizationId, user, history);
 						return await tx
 							.insert(tables.userOrganization)
 							.values({
