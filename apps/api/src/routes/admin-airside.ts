@@ -14,6 +14,7 @@ import { referenceContextSizes } from "@/lib/airside-context-size.js";
 import { assertActivationKind } from "@/lib/airside-decisions.js";
 import { delistAirsideListing } from "@/lib/airside-delist.js";
 import { applyRoutingFiling } from "@/lib/airside-fares.js";
+import { assertNoCatalogueImageLimit } from "@/lib/airside-image-limit.js";
 import {
 	airsideModelMetadataSchema,
 	type AirsideModelMetadataInput,
@@ -64,6 +65,7 @@ import {
 	readProviderEnvInventory,
 	hasMessageContentVerification,
 	hasPostQuantumTlsVerification,
+	isFullVerification,
 } from "@llmgateway/actions";
 import {
 	AIRSIDE_BASELINE_MARGIN,
@@ -105,7 +107,6 @@ import { cachedInputPriceWarning } from "@llmgateway/shared/prompt-cache";
 import { assertProviderBaseUrlAllowed } from "./keys-provider.js";
 
 import type { ServerTypes } from "@/vars.js";
-import type { ModelDefinition } from "@llmgateway/models";
 
 /**
  * Admin review queue for Airside price filings. Approving an `initial` filing
@@ -601,7 +602,10 @@ adminAirside.openapi(approveFiling, async (c) => {
 		);
 	if (filing.kind === "initial" || metadataWidening) {
 		const proof = await db.query.providerModelVerification.findFirst({
-			where: { draftModelId: { eq: filing.draftModelId } },
+			where: {
+				draftModelId: { eq: filing.draftModelId },
+				RAW: (run) => isFullVerification(run.target),
+			},
 			orderBy: { createdAt: "desc" },
 		});
 		const required = {
@@ -1417,7 +1421,10 @@ const adminListingSchema = z.object({
 	// skip it.
 	autoRouteExcluded: z.boolean(),
 	// Images one chat request may carry before routing skips the listing.
+	// Set by the catalogue or an admin; it takes precedence over the carrier's.
 	maxChatInputImages: z.number().nullable(),
+	// The carrier's own limit, proven by a test request.
+	carrierMaxChatInputImages: z.number().nullable(),
 	mappingIds: z.array(z.string()),
 	company: z.object({ id: z.string(), name: z.string() }),
 	delistedAt: z.string().nullable(),
@@ -1510,6 +1517,7 @@ async function adminListings(filter: {
 						mapping.contextSize !== null && mapping.contextSize < minSize,
 				),
 			maxChatInputImages: row.catalogueMetadata?.maxChatInputImages ?? null,
+			carrierMaxChatInputImages: row.carrierMaxChatInputImages,
 			mappingIds: own.map((mapping) => mapping.id),
 			company: {
 				id: row.providerCompanyId,
@@ -1604,16 +1612,7 @@ adminAirside.openapi(updateListingLimits, async (c) => {
 		if (!locked) {
 			throw new HTTPException(404, { message: "Listing not found" });
 		}
-		// The worker sync restores the catalogue's limit, so an edit would not
-		// last.
-		const catalogueMapping = (catalogueModels as readonly ModelDefinition[])
-			.find((model) => model.id === locked.modelName)
-			?.providers.find((mapping) => mapping.providerId === locked.providerId);
-		if (catalogueMapping?.maxChatInputImages !== undefined) {
-			throw new HTTPException(409, {
-				message: `The model catalogue sets this limit to ${catalogueMapping.maxChatInputImages}. Change it there.`,
-			});
-		}
+		assertNoCatalogueImageLimit(locked.providerId, locked.modelName);
 		const [updated] = await tx
 			.update(tables.providerDraftModel)
 			.set({

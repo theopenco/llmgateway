@@ -1,4 +1,4 @@
-import { and, eq, inArray, lt, ne, sql } from "drizzle-orm";
+import { and, eq, inArray, lt, notInArray, sql } from "drizzle-orm";
 
 import { models } from "@llmgateway/models";
 
@@ -220,7 +220,7 @@ export async function computeChildSafetyBackfill(
 			and(
 				lt(p.createdAt, until),
 				sql`${p.matchedGroups} @> '["csam"]'::jsonb`,
-				ne(p.classifier, "image_safety"),
+				notInArray(p.classifier, ["image_safety", "video_safety"]),
 			),
 		)
 		.groupBy(

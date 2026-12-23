@@ -5315,16 +5315,20 @@ export const imageHashRecord = snakeCase.table(
 		organizationId: text().notNull(),
 		projectId: text().notNull(),
 		apiKeyId: text().notNull(),
-		// Gateway endpoint family: chat or videos.
+		// Gateway endpoint family: chat, videos or decisions.
 		endpoint: text().notNull(),
 		// "input" or "output" (generated).
 		direction: text().notNull(),
-		// Position among the request's images, in message order.
+		// "image" or "video". A video has no PDQ; its hashes are of the file.
+		media: text().notNull().default("image"),
+		// Position among the request's images (or videos), in message order.
 		imageIndex: integer().notNull(),
-		// SHA-256 and MD5 of the image bytes; null without bytes (a remote
-		// image, which is never fetched for this).
+		// SHA-256 and MD5 of the bytes; null without bytes (a remote image,
+		// which is never fetched for this, unlike a remote video).
 		sha256: text(),
 		md5: text(),
+		// Videos only.
+		sha1: text(),
 		// PDQ (64 hex digits) and its quality (0-100); null when not computed.
 		pdq: text(),
 		pdqQuality: integer(),
@@ -5333,7 +5337,7 @@ export const imageHashRecord = snakeCase.table(
 		mimeType: text(),
 		bytes: integer(),
 		// Why a hash is missing: "remote", "too_large", "skipped_busy",
-		// "pdq_busy" or "decode_failed".
+		// "pdq_busy", "decode_failed" or "fetch_failed".
 		skipped: text(),
 	},
 	(table) => [index("image_hash_record_created_at_idx").on(table.createdAt)],
@@ -6978,6 +6982,16 @@ export const providerDraftModel = snakeCase.table(
 		// that the listing form does not manage. Materialized with the listing
 		// so it keeps serving the same way once the static entry is removed.
 		catalogueMetadata: jsonb().$type<AirsideCatalogueMetadata>(),
+		// The carrier's own cap on images per chat request, written only once a
+		// test request with that many images passed. A cap in
+		// `catalogueMetadata` (model catalogue or admin) takes precedence.
+		carrierMaxChatInputImages: integer(),
+		// The run testing, or that last tested, the carrier's image cap. No FK:
+		// the run already references this row.
+		imageLimitVerificationId: text(),
+		// Fingerprint of the key and endpoint `carrierMaxChatInputImages` was
+		// last tested on. The worker tests again when the current one differs.
+		imageLimitFingerprint: text(),
 		// Set while the carrier has taken an active listing out of service; its
 		// catalogue mappings are inactive until resumed. No review involved.
 		pausedAt: timestamp(),
@@ -7068,6 +7082,13 @@ export interface ProviderModelVerificationTarget {
 	maxOutput?: number | null;
 	/** The listing declares a cached input price, so repeats must report cache hits. */
 	promptCaching?: boolean;
+	/** Images one chat request may carry; tested with exactly that many. */
+	maxChatInputImages?: number | null;
+	/**
+	 * Set on a run that sends only these checks. It proves nothing else about
+	 * the listing, so it never counts as a preflight.
+	 */
+	onlyChecks?: string[];
 	/** Proposed prices before a new listing has a filing. */
 	pricing?: {
 		inputPrice: string;

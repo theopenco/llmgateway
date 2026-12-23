@@ -72,6 +72,11 @@ so `encoding_format` works as with any other model.
 	since embeddings are fixed-size vectors.
 </Callout>
 
+## Titan on AWS Bedrock
+
+Titan Text Embeddings V2 (`titan-embed-text-v2`) takes one input per request, so
+send one request per text. `dimensions` can be 256, 512, or 1024 (default).
+
 ## Improving retrieval quality
 
 Vector similarity is fast but approximate. For RAG, pair embeddings with

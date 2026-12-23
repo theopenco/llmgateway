@@ -150,6 +150,14 @@ const ELEVENLABS_VOICES = [
 	"Bill",
 ];
 
+// The neutral presets; the web studio lists every voice from the catalogue.
+const VOXTRAL_VOICES = [
+	"en_paul_neutral",
+	"gb_jane_neutral",
+	"gb_oliver_neutral",
+	"fr_marie_neutral",
+];
+
 export interface AudioModelConfig {
 	music?: boolean;
 	voices: string[];
@@ -191,10 +199,11 @@ export function getModelAudioConfig(model: string): AudioModelConfig {
 			supportsInstructions: false,
 		};
 	}
-	if (lower.includes("chatterbox")) {
+	if (lower.includes("chatterbox") || lower.includes("voxtral")) {
+		const voices = lower.includes("chatterbox") ? ["default"] : VOXTRAL_VOICES;
 		return {
-			voices: ["default"],
-			defaultVoice: "default",
+			voices,
+			defaultVoice: voices[0],
 			availableFormats: ["mp3", "wav", "opus", "flac"],
 			defaultFormat: "mp3",
 			supportsSpeed: false,

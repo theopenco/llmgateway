@@ -1,0 +1,83 @@
+{
+  "type": "diff",
+  "version": "9",
+  "dialect": "postgres",
+  "id": "344a226d-f8ea-4bbb-b293-19117f0ff488",
+  "prevIds": [
+    "8ee9d783-7afa-4687-98d5-81e5a7c75ef6",
+    "8cbab645-2c59-4c0f-9b45-b6deec61fa19",
+    "ca42f170-97c9-460a-9b87-d4b3f1eb9f9f"
+  ],
+  "footprints": [
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "image_hash_record",
+        "media"
+      ],
+      "writes": [
+        "s|col|public.image_hash_record.media",
+        "n|col|public.image_hash_record.media",
+        "e|col|public.image_hash_record.media"
+      ],
+      "reads": [
+        "n|tbl|public.image_hash_record",
+        "n|sch|public"
+      ]
+    },
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "image_hash_record",
+        "sha1"
+      ],
+      "writes": [
+        "s|col|public.image_hash_record.sha1",
+        "n|col|public.image_hash_record.sha1",
+        "e|col|public.image_hash_record.sha1"
+      ],
+      "reads": [
+        "n|tbl|public.image_hash_record",
+        "n|sch|public"
+      ]
+    }
+  ],
+  "deltas": [
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "image_hash_record",
+        "name": "media",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": "'image'",
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "image_hash_record",
+        "name": "sha1",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    }
+  ]
+}

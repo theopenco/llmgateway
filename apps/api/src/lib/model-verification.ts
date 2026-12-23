@@ -160,6 +160,7 @@ export function verificationTargetsMatch(
 			(right.apiFormat ?? "openai-chat-completions") &&
 		(left.decisions ?? false) === (right.decisions ?? false) &&
 		(left.region ?? null) === (right.region ?? null) &&
+		Boolean(left.onlyChecks) === Boolean(right.onlyChecks) &&
 		left.streaming === right.streaming &&
 		left.vision === right.vision &&
 		left.audio === right.audio &&
@@ -234,6 +235,7 @@ export function verificationTargetCovers(
 			provenLimit !== undefined &&
 			provenLimit >= requiredLimit);
 	return (
+		!proven.onlyChecks &&
 		proven.providerId === required.providerId &&
 		proven.modelName === required.modelName &&
 		proven.externalId === required.externalId &&
@@ -404,7 +406,7 @@ export async function enqueueModelVerification(
 			requestedBy: input.requestedBy,
 			target,
 			checks: createQueuedModelVerificationChecks(input.target, {
-				postQuantumTls: providerCompanyId !== null,
+				postQuantumTls: providerCompanyId !== null && !input.target.onlyChecks,
 			}),
 			credentialSource: credential.credentialSource,
 			credentialCiphertext: null,

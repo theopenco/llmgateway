@@ -206,13 +206,13 @@ set `language` to one of `en` (default), `ar`, `da`, `de`, `el`, `es`, `fi`,
 `sw`, `tr`, or `zh`; without it, other languages are read as English. Both are
 billed per input character.
 
-Voxtral Mini TTS 3.1 on Mistral accepts Mistral's preset voice slugs, such as
-`en_paul_neutral` (default), `gb_jane_neutral`, `gb_oliver_neutral`, and
+Voxtral Mini TTS 3.0 and 3.1 on Mistral accept Mistral's preset voice slugs,
+such as `en_paul_neutral` (default), `gb_jane_neutral`, `gb_oliver_neutral`, and
 `fr_marie_neutral`, plus emotional variants of these (`en_paul_happy`,
 `gb_jane_sarcasm`) and per-language voices (`voice_3150`). The model's
-`supported_voices` in `/v1/models` lists them all. It returns `mp3` (default),
-`wav`, `pcm` (16-bit, 24 kHz mono), `flac`, or `opus`, ignores `speed` and
-`instructions`, and is billed per input character (Unicode code point).
+`supported_voices` in `/v1/models` lists them all. They return `mp3` (default),
+`wav`, `pcm` (16-bit, 24 kHz mono), `flac`, or `opus`, ignore `speed` and
+`instructions`, and are billed per input character (Unicode code point).
 
 ## Music generation
 

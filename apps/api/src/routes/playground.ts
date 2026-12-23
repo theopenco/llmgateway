@@ -41,7 +41,8 @@ const storedMediaTypeSchema = z
 	.string()
 	.regex(STORED_MEDIA_TYPE_PATTERN, "Invalid media type");
 const storedImageInputSchema = z.object({
-	dataUrl: z.string(),
+	// Only inline data URLs: the binary routes serve these, never a remote URL.
+	dataUrl: z.string().startsWith("data:", "Expected a data URL"),
 	mediaType: storedMediaTypeSchema,
 });
 
@@ -1649,8 +1650,10 @@ playground.get("/video-history/:id/input-image/:index", async (c) => {
 		throw new HTTPException(404, { message: "No input image available" });
 	}
 
+	// Rows saved before data URLs were enforced may hold a remote URL; never
+	// redirect to it.
 	if (!input.dataUrl.startsWith("data:")) {
-		return c.redirect(input.dataUrl);
+		throw new HTTPException(404, { message: "No input image available" });
 	}
 
 	const base64 = input.dataUrl.split(",")[1] ?? "";
