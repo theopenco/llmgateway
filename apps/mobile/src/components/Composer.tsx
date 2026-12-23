@@ -13,6 +13,7 @@ import {
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { colors, Glass, Icon, IconButton, Menu, styles } from "@/components/ui";
+import { fieldId } from "@/components/ui/Field";
 import { useKeyboardShown } from "@/components/ui/KeyboardFrame";
 import { usePalette } from "@/lib/colors";
 import { haptic } from "@/lib/haptics";
@@ -233,6 +234,7 @@ export function Composer({
 						<TextInput
 							key={`${turn}-${fontScale}`}
 							ref={inputRef ?? ownRef}
+							testID={fieldId(label)}
 							aria-label={label}
 							placeholder={placeholder}
 							placeholderTextColor={colors.placeholder}

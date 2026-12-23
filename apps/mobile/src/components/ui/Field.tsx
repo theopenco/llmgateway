@@ -16,31 +16,41 @@ import { Button, IconButton } from "./Button";
 import { Icon } from "./Icon";
 import { styles } from "./styles";
 
-import type { ReactNode } from "react";
+import type { ComponentRef, ReactNode, Ref } from "react";
 import type { TextInputProps } from "react-native";
+
+/** What the end-to-end flows call a field. */
+export function fieldId(label: string) {
+	return `field-${label.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`;
+}
 
 export function Field({
 	label,
 	hint,
 	accessory,
+	inputRef,
 	...props
 }: TextInputProps & {
 	label: string;
 	hint?: string;
+	inputRef?: Ref<ComponentRef<typeof TextInput>>;
 	/** A button inside the field, at its end. */
 	accessory?: ReactNode;
 }) {
 	const accessoryId = useId();
 	const scheme = useColorScheme();
 	const palette = usePalette();
+	// These keyboards have no key that puts them away.
+	const needsDone = props.multiline || props.keyboardType?.endsWith("-pad");
 	return (
 		<View style={{ gap: 7 }}>
 			<Text style={[styles.muted, { fontWeight: "500" }]}>{label}</Text>
 			<View style={{ justifyContent: "center" }}>
 				<TextInput
-					inputAccessoryViewID={props.multiline ? accessoryId : undefined}
+					ref={inputRef}
+					inputAccessoryViewID={needsDone ? accessoryId : undefined}
 					keyboardAppearance={scheme === "dark" ? "dark" : "light"}
-					testID={`field-${label.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`}
+					testID={fieldId(label)}
 					aria-label={label}
 					placeholderTextColor={colors.placeholder}
 					returnKeyType={props.multiline ? undefined : "done"}
@@ -69,7 +79,7 @@ export function Field({
 				)}
 			</View>
 			{!!hint && <Text style={styles.caption}>{hint}</Text>}
-			{props.multiline && (
+			{needsDone && (
 				<InputAccessoryView nativeID={accessoryId}>
 					<View
 						style={{
@@ -125,7 +135,7 @@ export function SearchField({
 		>
 			<Icon name="search" size={17} color="muted" weight="medium" />
 			<TextInput
-				testID={`field-${label.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`}
+				testID={fieldId(label)}
 				aria-label={label}
 				value={value}
 				onChangeText={onChangeText}

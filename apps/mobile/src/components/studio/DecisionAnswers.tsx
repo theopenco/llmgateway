@@ -225,7 +225,7 @@ export function DecisionAnswers({
 												run.inputImages.length,
 												run.questions,
 											),
-											"cURL copied",
+											"API request copied",
 										),
 								},
 							]}

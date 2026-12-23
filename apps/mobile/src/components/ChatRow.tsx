@@ -117,6 +117,18 @@ export function ChatRow({
 	onPress: () => void;
 }) {
 	const models = useModels({ enabled: detailed });
+	const model = modelName(models.data?.models, chat.model);
+	const count = `${chat.messageCount} ${chat.messageCount === 1 ? "message" : "messages"}`;
+	const label = [
+		`Open ${chat.title}`,
+		detailed && count,
+		detailed && model,
+		chat.comparisonEnabled && "comparison",
+		!!chat.shareId && "shared",
+		chat.pinned && "pinned",
+	]
+		.filter(Boolean)
+		.join(", ");
 	const menu: MenuAction[] = [
 		{
 			title: chat.pinned ? "Unpin" : "Pin",
@@ -194,7 +206,7 @@ export function ChatRow({
 			{...swipe}
 		>
 			<Menu
-				label={`Open ${chat.title}`}
+				label={label}
 				actions={menu}
 				onPress={onPress}
 				style={{ backgroundColor: colors.background }}
@@ -228,9 +240,7 @@ export function ChatRow({
 						</Text>
 						{detailed && (
 							<Text numberOfLines={1} style={styles.caption}>
-								{relativeDate(chat.updatedAt)} · {chat.messageCount}{" "}
-								{chat.messageCount === 1 ? "message" : "messages"} ·{" "}
-								{modelName(models.data?.models, chat.model)}
+								{relativeDate(chat.updatedAt)} · {count} · {model}
 							</Text>
 						)}
 					</View>

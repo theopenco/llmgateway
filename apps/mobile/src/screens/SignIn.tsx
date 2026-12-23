@@ -18,6 +18,9 @@ import {
 import { config } from "@/config";
 import { BrowserSignIn } from "@/screens/BrowserSignIn";
 
+import type { ComponentRef } from "react";
+import type { TextInput } from "react-native";
+
 type Mode = "signin" | "signup" | "reset";
 
 const greetings: Record<Mode, { headline: string; message: string }> = {
@@ -47,6 +50,8 @@ export function SignIn({
 	const [password, setPassword] = useState("");
 	const [visible, setVisible] = useState(false);
 	const [notice, setNotice] = useState("");
+	const emailRef = useRef<ComponentRef<typeof TextInput>>(null);
+	const passwordRef = useRef<ComponentRef<typeof TextInput>>(null);
 	const browserControllerRef = useRef<AbortController | null>(null);
 	useEffect(
 		() => () =>
@@ -149,6 +154,9 @@ export function SignIn({
 					onChangeText={setName}
 					autoComplete="name"
 					textContentType="name"
+					returnKeyType="next"
+					submitBehavior="submit"
+					onSubmitEditing={() => emailRef.current?.focus()}
 				/>
 			)}
 			<Field
@@ -160,6 +168,12 @@ export function SignIn({
 				keyboardType="email-address"
 				value={email}
 				onChangeText={setEmail}
+				inputRef={emailRef}
+				{...(mode !== "reset" && {
+					returnKeyType: "next",
+					submitBehavior: "submit",
+					onSubmitEditing: () => passwordRef.current?.focus(),
+				})}
 			/>
 			{mode !== "reset" && (
 				<Field
@@ -173,6 +187,7 @@ export function SignIn({
 					textContentType="password"
 					value={password}
 					onChangeText={setPassword}
+					inputRef={passwordRef}
 					accessory={
 						<IconButton
 							name={visible ? "hidden" : "visible"}

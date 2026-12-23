@@ -182,12 +182,16 @@ export function HistorySheet({
 }: HistoryProps & { visible: boolean; title: string; onClose: () => void }) {
 	const { entries, loading, error, onRetry, noun } = props;
 	const [search, setSearch] = useState("");
+	const close = () => {
+		setSearch("");
+		onClose();
+	};
 	const query = search.trim().toLowerCase();
 	const found = (entries ?? []).filter((entry) =>
 		entry.title.toLowerCase().includes(query),
 	);
 	return (
-		<Sheet visible={visible} title={title} onClose={onClose}>
+		<Sheet visible={visible} title={title} onClose={close}>
 			<SearchField
 				label={`Search ${title.toLowerCase()}`}
 				value={search}
@@ -203,7 +207,7 @@ export function HistorySheet({
 							entry={entry}
 							{...props}
 							onOpen={(id) => {
-								onClose();
+								close();
 								props.onOpen(id);
 							}}
 						/>

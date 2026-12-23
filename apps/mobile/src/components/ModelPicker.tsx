@@ -390,17 +390,18 @@ export function ModelPicker({
 	const models = useModels();
 	const selected = findModel(models.data?.models, value);
 	const name = modelName(models.data?.models, value);
+	const provider = value.includes("/") ? value.split("/")[0] : undefined;
 	const mark = (size: number) => (
 		<ModelMark
 			auto={value === "auto"}
 			family={selected?.family}
-			provider={value.includes("/") ? value.split("/")[0] : undefined}
+			provider={provider}
 			size={size}
 		/>
 	);
 	const accessibility = {
 		role: "button",
-		"aria-label": `${label}: ${value ? name : "Choose"}`,
+		"aria-label": `${label}: ${value ? name : "Choose"}${variant === "header" && provider ? `, pinned to ${provider}` : ""}`,
 		"aria-disabled": disabled,
 		"aria-expanded": open,
 		disabled,
