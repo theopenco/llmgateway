@@ -7,6 +7,7 @@ import {
 	holdWalletVideoForTests,
 } from "@/testing.js";
 
+import { redisClient } from "@llmgateway/cache";
 import { db, eq, tables } from "@llmgateway/db";
 import {
 	getApiKeyFingerprint,
@@ -74,6 +75,7 @@ describe("platform sessions", () => {
 	});
 
 	afterEach(async () => {
+		vi.restoreAllMocks();
 		vi.unstubAllEnvs();
 		await deleteAll();
 	});
@@ -419,11 +421,24 @@ describe("platform sessions", () => {
 		const orgPart = await holdWalletVideoForTests("test-org-id", walletId);
 		expect((await grant(5)).status).toBe(200);
 		expect(await balances()).toEqual({ org: 5, wallet: 5 });
-		expect(await orgPart()).toBe(15);
+		await vi.waitFor(async () => expect(await orgPart()).toBe(15));
 		// Without caps nothing is written.
 		vi.stubEnv("GATEWAY_SPEND_CAPS_ENABLED", "false");
 		expect((await grant(5)).status).toBe(200);
 		expect(await orgPart()).toBe(15);
+
+		// Redis does not answer any more; the grant does, and is paid once.
+		vi.stubEnv("GATEWAY_SPEND_CAPS_ENABLED", "true");
+		await db
+			.update(tables.organization)
+			.set({ credits: "10" })
+			.where(eq(tables.organization.id, "test-org-id"));
+		const redis = vi
+			.spyOn(redisClient, "sendCommand")
+			.mockReturnValue(new Promise(() => undefined));
+		expect((await grant(5)).status).toBe(200);
+		expect(await balances()).toEqual({ org: 5, wallet: 15 });
+		await vi.waitFor(() => expect(redis).toHaveBeenCalled());
 	});
 
 	test("Connect routes reject live keys created by a project admin", async () => {

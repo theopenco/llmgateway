@@ -486,7 +486,7 @@ platformSessions.openapi(creditWallet, async (c) => {
 
 		return row;
 	});
-	await updateWalletHolds(id);
+	void updateWalletHolds(id);
 	if (wallet.mode === "live") {
 		void publishCreditChanges([wallet.organizationId]);
 	}

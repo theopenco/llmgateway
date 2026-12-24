@@ -317,7 +317,7 @@ describe("end-user top-up bonus", () => {
 			}),
 		);
 		expect(await getWalletBalance("wallet-refund")).toBe(15);
-		expect(await orgPart()).toBe(5);
+		await vi.waitFor(async () => expect(await orgPart()).toBe(5));
 		expect(await getOrgCredits()).toBe(95);
 
 		const topUpRow = await db.query.walletLedger.findFirst({
@@ -335,7 +335,7 @@ describe("end-user top-up bonus", () => {
 
 		// Both the paid top-up and the developer-funded bonus are pulled back.
 		expect(await getWalletBalance("wallet-refund")).toBe(0);
-		expect(await orgPart()).toBe(20);
+		await vi.waitFor(async () => expect(await orgPart()).toBe(20));
 		// The $5 bonus is returned to the org's credit balance.
 		expect(await getOrgCredits()).toBe(100);
 	});
