@@ -37,6 +37,7 @@ import {
 	type InflightScope,
 	type ScopeSpendHold,
 } from "./inflight-scope.js";
+import { requestLogContext } from "./request-log-context.js";
 import { checkSpendLimit, endUserLimitError } from "./spend-limit.js";
 
 import type { ProviderModelMapping } from "@llmgateway/models";
@@ -110,7 +111,9 @@ export type SpendHoldMode = "off" | "shadow" | "enforce";
 /**
  * `GATEWAY_SPEND_HOLD_MODE`: `enforce` rejects; `shadow` runs the same
  * admission without rejecting (a request enforce would reject runs without a
- * hold and is reported); `off` skips everything.
+ * hold and is reported); `off` skips everything. The same goes for a wallet's
+ * request with a part the wallet cannot cover once a cap is reached, reported
+ * as `shadow_cap_reached` instead of `shadow_rejected`.
  * Defaults to `shadow` so a deploy can be checked against real traffic
  * (`gateway_spend_holds_total{result="shadow_rejected"}`) before enforcing,
  * and to `off` under a test runner, where unrelated tests share the seeded
@@ -655,18 +658,79 @@ type AssertSpendHoldOptions = Omit<
 	estimate: () => Promise<number | null>;
 };
 
-/** Like `assertSpendLimit`, for a wallet that cannot cover its request. */
-async function assertShortfallAllowed(
+/** What `shadow` found out about a wallet's request, reported once at the end. */
+interface ShadowOutcome {
+	result: "admitted" | "shadow_rejected" | "shadow_cap_reached";
+	reason: string;
+	logFields: object;
+}
+
+interface HoldJudgement {
+	/** What the request's wallet cannot cover of the estimate. */
+	shortfallUsd?: number;
+	shadow?: ShadowOutcome;
+}
+
+/** Client requests that `shadow` already reported as refused. */
+const reportedRequests = new WeakSet();
+
+/**
+ * `enforce` refuses a request once, so `shadow` reports it once, whichever of
+ * its hops (fallback models, search rounds) would have been refused first.
+ */
+function reportShadow(
+	c: Pick<Context, "header">,
+	outcome: ShadowOutcome | undefined,
+): void {
+	if (!outcome) {
+		return;
+	}
+	const { result, reason, logFields } = outcome;
+	if (result !== "admitted") {
+		const request =
+			getCurrentInflightScope() ?? requestLogContext.getStore() ?? c;
+		if (reportedRequests.has(request)) {
+			return;
+		}
+		reportedRequests.add(request);
+		logger.info(
+			result === "shadow_rejected"
+				? "Org in-flight spend hold would reject (shadow)"
+				: "Reached org spend cap would reject (shadow)",
+			logFields,
+		);
+	}
+	gatewaySpendHoldsTotal.inc({ result, reason });
+}
+
+/**
+ * Like `assertSpendLimit`, for a wallet that cannot cover its request: refuses
+ * it with `enforce`, and returns what to report with `shadow`.
+ */
+async function judgeShortfall(
 	c: Pick<Context, "header">,
 	org: SpendCapOrg,
 	shortfallUsd = 0,
-): Promise<void> {
-	if (shortfallUsd > 0) {
-		const { allowed, retryAfter } = await checkSpendLimit(org);
-		if (!allowed) {
-			throw endUserLimitError(c, retryAfter);
-		}
+): Promise<ShadowOutcome | undefined> {
+	if (shortfallUsd <= 0) {
+		return undefined;
 	}
+	const mode = getSpendHoldMode();
+	const enforce = mode === "enforce";
+	const { allowed, period, retryAfter } = await checkSpendLimit(org, {
+		record: enforce,
+	});
+	if (allowed) {
+		return undefined;
+	}
+	if (enforce) {
+		throw endUserLimitError(c, retryAfter);
+	}
+	return {
+		result: "shadow_cap_reached",
+		reason: period ?? "",
+		logFields: { organizationId: org.id, mode, limit: period },
+	};
 }
 
 /**
@@ -697,12 +761,12 @@ export async function getWalletHeldUsd(
  * A wallet's request that takes no hold is judged once a cap is reached, on
  * what the wallet has left now.
  */
-async function assertUnheldWallet(
+async function judgeUnheldWallet(
 	c: Pick<Context, "header">,
 	{ org, wallet, estimate }: AssertSpendHoldOptions,
-): Promise<void> {
+): Promise<HoldJudgement | undefined> {
 	if (!wallet || (await checkSpendLimit(org, { record: false })).allowed) {
-		return;
+		return undefined;
 	}
 	let estimateUsd: number | null;
 	try {
@@ -712,12 +776,13 @@ async function assertUnheldWallet(
 			organizationId: org.id,
 			reason: String(error),
 		});
-		return;
+		return undefined;
 	}
 	const heldUsd = await getWalletHeldUsd(wallet.id, { videos: true });
 	const current = await findWalletByIdFresh(wallet.id);
 	const leftUsd = Math.max(0, Number(current?.balance ?? 0) - heldUsd);
-	await assertShortfallAllowed(c, org, (estimateUsd ?? 0) - leftUsd);
+	const shortfallUsd = Math.max(0, (estimateUsd ?? 0) - leftUsd);
+	return { shortfallUsd, shadow: await judgeShortfall(c, org, shortfallUsd) };
 }
 
 /**
@@ -726,8 +791,8 @@ async function assertUnheldWallet(
  * are off, for enterprise orgs and trust tiers above the hold ceiling, without
  * an in-flight scope (the org limiter is off or bypassed), and on any error.
  * With a wallet, only what it cannot cover counts, and a cap that is already
- * reached rejects that in every mode, as it does the org's own requests. The
- * wallet may be cached, so one that changed since then is judged again.
+ * reached rejects that too, held or not. The wallet may be cached, so one that
+ * changed since then is judged again, and only the last judgement is reported.
  */
 export async function assertSpendHold(
 	c: Pick<Context, "header">,
@@ -739,17 +804,23 @@ export async function assertSpendHold(
 		return;
 	}
 	// Only caps limit a wallet's requests.
-	if (!isSpendCapEnabled() || !isCappedOrg(org)) {
+	if (
+		getSpendHoldMode() === "off" ||
+		!isSpendCapEnabled() ||
+		!isCappedOrg(org)
+	) {
 		return;
 	}
+	let judged: HoldJudgement | undefined;
 	let refusal: Error | undefined;
 	try {
-		const result = await holdOrReject(c, options);
+		judged = await holdOrReject(c, options);
 		// Covered by a cached balance, so a reached cap needs the current one.
 		if (
-			!result?.shortfallUsd &&
+			!judged?.shortfallUsd &&
 			(await checkSpendLimit(org, { record: false })).allowed
 		) {
+			reportShadow(c, judged?.shadow);
 			return;
 		}
 	} catch (error) {
@@ -758,21 +829,24 @@ export async function assertSpendHold(
 	const current = await findWalletByIdFresh(wallet.id);
 	if (current && walletVersion(current) > walletVersion(wallet)) {
 		c.header("Retry-After", undefined);
-		await holdOrReject(c, { ...options, wallet: current });
+		judged = await holdOrReject(c, { ...options, wallet: current });
 	} else if (refusal) {
 		throw refusal;
 	}
+	reportShadow(c, judged?.shadow);
 }
 
-/** Resolves to the hold's result, or to nothing without a hold. */
+/**
+ * One judgement of a request, or nothing when it was not judged. Reports it,
+ * except a wallet's with `shadow`, which can be judged again.
+ */
 async function holdOrReject(
 	c: Pick<Context, "header">,
 	options: AssertSpendHoldOptions,
-): Promise<SpendHoldResult | undefined> {
+): Promise<HoldJudgement | undefined> {
 	const mode = getSpendHoldMode();
 	const { org, wallet } = options;
 	if (mode === "off" || org.plan === "enterprise") {
-		await assertUnheldWallet(c, options);
 		return undefined;
 	}
 	const scope = getCurrentInflightScope();
@@ -788,8 +862,7 @@ async function holdOrReject(
 		scope.organizationId !== org.id ||
 		scope.spendHold?.state === "released"
 	) {
-		await assertUnheldWallet(c, options);
-		return undefined;
+		return await judgeUnheldWallet(c, options);
 	}
 
 	let result: SpendHoldResult | undefined;
@@ -838,8 +911,7 @@ async function holdOrReject(
 		return undefined;
 	}
 	if (!result || estimateUsd === null) {
-		await assertUnheldWallet(c, options);
-		return undefined;
+		return await judgeUnheldWallet(c, options);
 	}
 
 	const reason = result.limit ?? "";
@@ -853,14 +925,25 @@ async function holdOrReject(
 		availableCreditsUsd: options.availableCreditsUsd,
 	};
 	if (result.allowed) {
+		const { shortfallUsd } = result;
+		if (wallet && mode === "shadow") {
+			return {
+				shortfallUsd,
+				shadow: (await judgeShortfall(c, org, shortfallUsd)) ?? {
+					result: result.limit ? "shadow_rejected" : "admitted",
+					reason,
+					logFields,
+				},
+			};
+		}
 		if (result.limit) {
 			gatewaySpendHoldsTotal.inc({ result: "shadow_rejected", reason });
 			logger.info("Org in-flight spend hold would reject (shadow)", logFields);
 		} else {
 			gatewaySpendHoldsTotal.inc({ result: "admitted", reason });
 		}
-		await assertShortfallAllowed(c, org, result.shortfallUsd);
-		return result;
+		await judgeShortfall(c, org, shortfallUsd);
+		return { shortfallUsd };
 	}
 
 	gatewaySpendHoldsTotal.inc({ result: "rejected", reason });

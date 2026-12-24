@@ -17,10 +17,14 @@ import {
 	settleWalletSpend,
 } from "@llmgateway/actions";
 import { LOG_QUEUE, redisClient } from "@llmgateway/cache";
+import { gatewaySpendHoldsTotal } from "@llmgateway/instrumentation";
+import { logger } from "@llmgateway/logger";
 import {
+	limitHitsKey,
 	spendDailyKey,
 	spendHoldKey,
 	spendMonthlyKey,
+	spendUtcDateKey,
 	walletHoldKey,
 } from "@llmgateway/shared";
 
@@ -30,6 +34,7 @@ import {
 	runInInflightScope,
 } from "./inflight-scope.js";
 import { holdWalletCost, insertLog } from "./logs.js";
+import { requestLogContext } from "./request-log-context.js";
 import {
 	assertSpendHold,
 	renewSpendHoldsForTests,
@@ -376,13 +381,26 @@ describe("assertSpendHold with an end-user wallet", () => {
 	const owner = { walletId: WALLET, organizationId: ORG };
 	const readAt = new Date("2026-01-01T00:00:00Z");
 	const keys = [KEY, DAILY_KEY, MONTHLY_KEY, ...WALLETS.map(walletHoldKey)];
+	const HITS_KEY = limitHitsKey(spendUtcDateKey(Date.now()));
 	const scopes: ReturnType<typeof createInflightScope>[] = [];
 
 	beforeEach(async () => {
 		vi.stubEnv("GATEWAY_SPEND_CAPS_ENABLED", "true");
 		current = undefined;
-		await redisClient.del(...keys);
+		gatewaySpendHoldsTotal.reset();
+		await redisClient.del(...keys, HITS_KEY);
 	});
+
+	/** The counts since the test began, by result and reason. */
+	async function counts() {
+		const { values } = await gatewaySpendHoldsTotal.get();
+		return Object.fromEntries(
+			values.map(({ labels, value }) => [
+				`${labels.result} ${labels.reason}`.trim(),
+				value,
+			]),
+		);
+	}
 
 	afterEach(async () => {
 		scopes.splice(0).forEach(releaseInflightScope);
@@ -398,6 +416,8 @@ describe("assertSpendHold with an end-user wallet", () => {
 			updatedAt?: Date;
 			tier?: number;
 			org?: { kind?: string; plan?: string };
+			/** `null` runs without an in-flight scope. */
+			scope?: ReturnType<typeof createInflightScope> | null;
 		} = {},
 	) {
 		const wallet = {
@@ -410,7 +430,7 @@ describe("assertSpendHold with an end-user wallet", () => {
 			id,
 			...current,
 		}));
-		const scope = createInflightScope({
+		const newScope = createInflightScope({
 			organizationId: ORG,
 			endpointKey: "chat_completions",
 			planClass: "regular",
@@ -426,33 +446,38 @@ describe("assertSpendHold with an end-user wallet", () => {
 				topUpDailyCapUsd: 100,
 			}),
 		});
+		const scope = options.scope ?? newScope;
 		scopes.push(scope);
 		const headers: Record<string, string> = {};
-		const refusal = await runInInflightScope(
-			scope,
-			async () =>
-				await assertSpendHold(
-					{
-						header: (name: string, value?: string) => {
-							headers[name] = value ?? "";
-						},
+		const run = async () =>
+			await assertSpendHold(
+				{
+					header: (name: string, value?: string) => {
+						if (value === undefined) {
+							Reflect.deleteProperty(headers, name);
+						} else {
+							headers[name] = value;
+						}
 					},
-					{
-						org: {
-							id: ORG,
-							kind: "default",
-							plan: "free",
-							createdAt: new Date(),
-							...options.org,
-						},
-						wallet,
-						estimate: async () => usd,
+				},
+				{
+					org: {
+						id: ORG,
+						kind: "default",
+						plan: "free",
+						createdAt: new Date(),
+						...options.org,
 					},
-				).then(
-					() => undefined,
-					(error: unknown) => error as HTTPException,
-				),
-		);
+					wallet,
+					estimate: async () => usd,
+				},
+			).then(
+				() => undefined,
+				(error: unknown) => error as HTTPException,
+			);
+		const refusal = await (options.scope === null
+			? run()
+			: runInInflightScope(scope, run));
 		return { refusal, headers, scope };
 	}
 
@@ -519,19 +544,145 @@ describe("assertSpendHold with an end-user wallet", () => {
 		expect(await heldUsd(KEY)).toBe(25);
 	});
 
-	it.each(["enforce", "shadow", "off"])(
-		"refuses only a shortfall once a cap is reached with holds in mode %s",
-		async (mode) => {
-			vi.stubEnv("GATEWAY_SPEND_HOLD_MODE", mode);
+	it("refuses only a shortfall once a cap is reached", async () => {
+		await redisClient.set(DAILY_KEY, "25");
+
+		expect((await request(2, "2")).refusal).toBeUndefined();
+		expect(await redisClient.exists(KEY)).toBe(0);
+
+		const { refusal, headers } = await request(2, "1", { id: WALLETS[1] });
+		expect(refusal?.status).toBe(429);
+		expect(refusal?.message).toBe(
+			"This request would exceed a spend limit. Try again later.",
+		);
+		expect(Object.keys(headers)).toEqual(["Retry-After"]);
+		expect(await redisClient.exists(HITS_KEY)).toBe(1);
+		expect(await counts()).toEqual({ admitted: 2 });
+	});
+
+	describe("at a reached cap in shadow mode", () => {
+		beforeEach(async () => {
+			vi.stubEnv("GATEWAY_SPEND_HOLD_MODE", "shadow");
+			await redisClient.set(DAILY_KEY, "1000000");
+		});
+
+		const held = { tier: 0 };
+		const ways = [
+			["with a hold", held],
+			["above the hold ceiling", { tier: 3 }],
+			["without an in-flight scope", { scope: null }],
+		] as const;
+
+		it.each(ways)("runs and counts a shortfall once %s", async (_, options) => {
+			const log = vi.spyOn(logger, "info");
+			const { refusal, headers } = await request(2, "1", options);
+			expect(refusal).toBeUndefined();
+			expect(headers).toEqual({});
+			expect(await counts()).toEqual({ "shadow_cap_reached daily": 1 });
+			expect(await redisClient.exists(HITS_KEY)).toBe(0);
+			expect(log.mock.calls).toEqual([
+				[
+					"Reached org spend cap would reject (shadow)",
+					{ organizationId: ORG, mode: "shadow", limit: "daily" },
+				],
+			]);
+			log.mockRestore();
+			await request(2, "1", { ...options, id: WALLETS[1] });
+			expect(await counts()).toEqual({ "shadow_cap_reached daily": 2 });
+		});
+
+		it("names the monthly cap", async () => {
+			await redisClient.del(DAILY_KEY);
+			await redisClient.set(MONTHLY_KEY, "250");
+			expect((await request(2, "1")).refusal).toBeUndefined();
+			expect(await counts()).toEqual({ "shadow_cap_reached monthly": 1 });
+		});
+
+		it.each(ways)(
+			"judges the current balance before it counts %s",
+			async (_, options) => {
+				const admitted = options === held ? { admitted: 1 } : {};
+				current = { balance: "5", updatedAt: new Date(readAt.getTime() + 1) };
+				expect((await request(2, "1", options)).headers).toEqual({});
+				expect(await counts()).toEqual(admitted);
+				// Changed, and still too small.
+				current = { balance: "1", updatedAt: new Date(readAt.getTime() + 1) };
+				await request(2, "0", { ...options, id: WALLETS[1] });
+				expect(await counts()).toEqual({
+					...admitted,
+					"shadow_cap_reached daily": 1,
+				});
+			},
+		);
+
+		it("counts a request that does not fit next to others once", async () => {
+			await redisClient.set(DAILY_KEY, "24");
+			await request(1, "0");
+			await request(1, "0");
+			expect(await counts()).toEqual({
+				admitted: 1,
+				"shadow_rejected daily": 1,
+			});
 			await redisClient.set(DAILY_KEY, "25");
+			await request(1, "0");
+			expect(await counts()).toEqual({
+				admitted: 1,
+				"shadow_rejected daily": 1,
+				"shadow_cap_reached daily": 1,
+			});
+		});
 
-			expect((await request(2, "2")).refusal).toBeUndefined();
-			expect(await redisClient.exists(KEY)).toBe(0);
+		it("counts a request with several hops once", async () => {
+			await redisClient.set(DAILY_KEY, "24");
+			await request(1, "0");
+			const { scope } = await request(1, "0");
+			await redisClient.set(DAILY_KEY, "25");
+			await request(1, "0", { scope });
+			await request(1, "0", { scope });
+			expect(await counts()).toEqual({
+				admitted: 1,
+				"shadow_rejected daily": 1,
+			});
 
-			const { refusal, headers } = await request(2, "1", { id: WALLETS[1] });
-			expect(refusal?.status).toBe(429);
-			expect(refusal?.message).not.toMatch(/\d|organi[sz]ation/i);
-			expect(Object.keys(headers)).toEqual(["Retry-After"]);
+			gatewaySpendHoldsTotal.reset();
+			await requestLogContext.run({ logged: false }, async () => {
+				await request(1, "0", { scope: null });
+				await request(1, "0", { scope: null });
+			});
+			expect(await counts()).toEqual({ "shadow_cap_reached daily": 1 });
+		});
+	});
+
+	it.each([{ tier: 0 }, { tier: 3 }, { scope: null }])(
+		"neither refuses nor counts a shortfall with holds off (%o)",
+		async (options) => {
+			vi.stubEnv("GATEWAY_SPEND_HOLD_MODE", "off");
+			await redisClient.set(DAILY_KEY, "1000000");
+			const { refusal, headers } = await request(2, "1", options);
+			expect(refusal).toBeUndefined();
+			expect(headers).toEqual({});
+			expect(await counts()).toEqual({});
+			expect(await redisClient.exists(HITS_KEY, KEY, WALLET_KEY)).toBe(0);
+		},
+	);
+
+	it.each(
+		["enforce", "shadow", "off"].flatMap((mode) =>
+			[0, 3].map((tier) => ({ mode, tier })),
+		),
+	)(
+		"leaves a wallet that covers its request alone ($mode, tier $tier)",
+		async ({ mode, tier }) => {
+			vi.stubEnv("GATEWAY_SPEND_HOLD_MODE", mode);
+			await redisClient.set(DAILY_KEY, "1000000");
+			await redisClient.set(MONTHLY_KEY, "1000000");
+			const { refusal, headers } = await request(2, "2", { tier });
+			expect(refusal).toBeUndefined();
+			expect(headers).toEqual({});
+			expect(await counts()).toEqual(
+				mode !== "off" && tier === 0 ? { admitted: 1 } : {},
+			);
+			expect(await redisClient.exists(HITS_KEY, KEY)).toBe(0);
 		},
 	);
 
@@ -582,36 +733,42 @@ describe("assertSpendHold with an end-user wallet", () => {
 		"judges a covered request by the current balance at a reached cap (%s)",
 		async (mode) => {
 			vi.stubEnv("GATEWAY_SPEND_HOLD_MODE", mode);
+			const enforce = mode === "enforce";
 			current = { balance: "1", updatedAt: new Date(readAt.getTime() + 1) };
 			// Below the cap the organization may pay what is missing.
 			expect((await request(3, "5")).refusal).toBeUndefined();
 			await redisClient.set(DAILY_KEY, "25");
 			const { refusal } = await request(3, "5", { id: WALLETS[1] });
-			expect(refusal?.status).toBe(429);
+			expect(refusal?.status).toBe(enforce ? 429 : undefined);
 			current = { balance: "3", updatedAt: new Date(readAt.getTime() + 1) };
 			expect(
 				(await request(3, "5", { id: WALLETS[2] })).refusal,
 			).toBeUndefined();
+			expect((await counts())["shadow_cap_reached daily"]).toBe(
+				enforce ? undefined : 1,
+			);
 		},
 	);
 
-	it.each([
-		["switched off", "off", 0],
-		["above the hold ceiling", "enforce", 3],
-	])(
-		"judges the current balance at a reached cap with holds %s",
-		async (_, mode, tier) => {
+	it.each(["enforce", "shadow"])(
+		"judges the current balance at a reached cap above the hold ceiling (%s)",
+		async (mode) => {
 			vi.stubEnv("GATEWAY_SPEND_HOLD_MODE", mode);
+			const tier = 3;
+			const status = mode === "enforce" ? 429 : undefined;
 			await redisClient.set(DAILY_KEY, "1000000");
 			expect((await request(2, "2", { tier })).refusal).toBeUndefined();
 			current = { balance: "0", updatedAt: new Date(readAt.getTime() + 1) };
-			expect((await request(2, "2", { tier })).refusal?.status).toBe(429);
+			expect((await request(2, "2", { tier })).refusal?.status).toBe(status);
 			current = { balance: "5", updatedAt: new Date(readAt.getTime() + 1) };
 			expect((await request(2, "0.5", { tier })).refusal).toBeUndefined();
 			// $4 of the $5 wait for a video.
 			await holdWalletVideo(owner, current, "video-1", 4, 60_000);
-			expect((await request(2, "5", { tier })).refusal?.status).toBe(429);
+			expect((await request(2, "5", { tier })).refusal?.status).toBe(status);
 			expect((await request(1, "5", { tier })).refusal).toBeUndefined();
+			expect(await counts()).toEqual(
+				mode === "enforce" ? {} : { "shadow_cap_reached daily": 2 },
+			);
 		},
 	);
 

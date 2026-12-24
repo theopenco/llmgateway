@@ -17,6 +17,7 @@ import { inferencePaths } from "@/test-utils/gateway-security-paths.js";
 import { encryptProviderKeyForStorage } from "@llmgateway/actions";
 import { LOG_QUEUE, redisClient } from "@llmgateway/cache";
 import { cdb, db, eq, tables } from "@llmgateway/db";
+import { gatewaySpendHoldsTotal } from "@llmgateway/instrumentation";
 import {
 	limitHitsKey,
 	spendDailyKey,
@@ -388,6 +389,45 @@ describe("spend of end-user wallets", () => {
 			{ timeout: 5_000, interval: 500 },
 		);
 	});
+
+	test.each([
+		["shadow", 0, 1],
+		["shadow", 3, 1],
+		["off", 0, 0],
+		["off", 3, 0],
+	])(
+		"runs a shortfall at a reached cap with holds in mode %s, tier %i",
+		async (mode, tier, counted) => {
+			vi.stubEnv("GATEWAY_SPEND_HOLD_MODE", mode);
+			const hits = limitHitsKey(spendUtcDateKey(Date.now()));
+			await redisClient.del(hits);
+			await harness.setTrustTierOverride(tier);
+			await redisClient.set(spendDailyKey("org-id", Date.now()), "1000000");
+			await setWallet("0.05");
+			gatewaySpendHoldsTotal.reset();
+			const res = await chat();
+			expect(res.status).toBe(200);
+			expect(res.headers.get("Retry-After")).toBeNull();
+			const { values } = await gatewaySpendHoldsTotal.get();
+			expect(values).toEqual(
+				counted
+					? [
+							{
+								labels: { result: "shadow_cap_reached", reason: "daily" },
+								value: counted,
+							},
+						]
+					: [],
+			);
+			expect(await redisClient.exists(hits)).toBe(0);
+
+			// The organization still pays what the wallet cannot.
+			const before = await recordedSpend();
+			await bill();
+			expect((await recordedSpend()) - before).toBeCloseTo(COST - 0.05, 6);
+			await expectNothingHeld();
+		},
+	);
 
 	// Sessions cannot use realtime; video-credit-gate.spec.ts covers videos.
 	const billedPaths = inferencePaths.filter(
