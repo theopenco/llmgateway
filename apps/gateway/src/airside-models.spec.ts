@@ -67,7 +67,7 @@ interface CapturedRequest {
  * provider key at it.
  */
 describe("airside-listed models", () => {
-	createGatewayApiTestHarness();
+	const harness = createGatewayApiTestHarness();
 
 	let upstream: Server;
 	let upstreamUrl = "";
@@ -1621,6 +1621,61 @@ describe("airside-listed models", () => {
 			}),
 		});
 	}
+
+	test.each([
+		{ list: "no list", settings: {}, checked: false },
+		{
+			list: "the provider list",
+			settings: { providerIds: ["openai", "acme-sky"] },
+			checked: true,
+		},
+		{
+			list: "the blocking list",
+			settings: { enforceProviderIds: ["acme-sky"] },
+			checked: true,
+		},
+	])(
+		"content filter checks a database-only carrier on $list: $checked",
+		async ({ list, settings, checked }) => {
+			const token = `airside-filter-${list.replaceAll(" ", "-")}`;
+			await setupCustomCarrier(token);
+			vi.stubEnv("LLM_OPENAI_API_KEY", "sk-openai-test");
+			const originalFetch = globalThis.fetch;
+			let moderationCalls = 0;
+			const fetchSpy = vi
+				.spyOn(globalThis, "fetch")
+				.mockImplementation(async (input, init) => {
+					const url = input instanceof Request ? input.url : String(input);
+					if (url === "https://api.openai.com/v1/moderations") {
+						moderationCalls += 1;
+						return Response.json({
+							id: "modr-carrier",
+							model: "omni-moderation-latest",
+							results: [{ flagged: false, category_scores: {} }],
+						});
+					}
+					return await originalFetch(input, init);
+				});
+			onTestFinished(() => {
+				fetchSpy.mockRestore();
+				vi.unstubAllEnvs();
+			});
+			await harness.setContentFilterSettings(settings);
+
+			const res = await carrierRequest(token, "acme-sky/sky-large");
+			expect(res.status, await res.text()).toBe(200);
+			const log = await waitForLogByRequestId(`${token}-request`);
+			expect(log?.usedProvider).toBe("acme-sky");
+			expect(moderationCalls).toBe(checked ? 1 : 0);
+			if (checked) {
+				expect(log?.gatewayContentFilterEvaluation).toMatchObject({
+					provider: "acme-sky",
+				});
+			} else {
+				expect(log?.gatewayContentFilterEvaluation).toBeNull();
+			}
+		},
+	);
 
 	test.each(["bare", "auto", "smart", "dynamic"])(
 		"selects a database-only carrier through %s routing",
