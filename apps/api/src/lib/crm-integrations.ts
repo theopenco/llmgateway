@@ -883,6 +883,8 @@ export function isOwnAddress(email: string, mailboxes: Set<string>): boolean {
 export const GMAIL_SENT_REF = "gmail:";
 export const GMAIL_INBOUND_REF = "gmail-in:";
 export const RESEND_SENT_REF = "resend:";
+// A send that got no clear answer: it may have gone out.
+export const UNCONFIRMED_SENT_REF = "unconfirmed:";
 
 function encodeHeaderValue(value: string): string {
 	return /^[\x20-\x7e]*$/.test(value)

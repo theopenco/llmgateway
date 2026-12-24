@@ -35,7 +35,7 @@ export interface GrowthMailConfig {
 	problem: string | null;
 }
 
-function bareAddress(address: string): string {
+export function bareAddress(address: string): string {
 	return (/<([^>]+)>/.exec(address)?.[1] ?? address).trim();
 }
 
@@ -207,7 +207,7 @@ export async function sendOutreachEmail(
 	if (error || !data) {
 		const rejected = isDefiniteRejection(error);
 		throw new OutreachSendError(
-			`Resend rejected the email: ${error?.message ?? "no message id returned"}`,
+			`${rejected ? "Resend rejected the email" : "Resend did not confirm the email, so it may have gone out"}: ${error?.message ?? "no message id returned"}`,
 			502,
 			rejected ? "no" : "unknown",
 		);

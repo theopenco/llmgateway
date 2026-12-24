@@ -1,10 +1,19 @@
+import { randomUUID } from "node:crypto";
+
 import {
 	type CrmIntegrationRow,
 	GMAIL_SENT_REF,
+	GmailSendUnconfirmedError,
 	type MailAddress,
+	type OutgoingMail,
+	sendGmail,
+	UNCONFIRMED_SENT_REF,
 } from "@/lib/crm-integrations.js";
+import { bareAddress } from "@/lib/growth-mail.js";
+import { errorClass, withoutAddresses } from "@/lib/log-safe.js";
 
 import { db, tables } from "@llmgateway/db";
+import { logger } from "@llmgateway/logger";
 
 /** Shown when an email went out but its CRM feed entry could not be saved. */
 export const SENT_NOT_LOGGED =
@@ -14,39 +23,93 @@ export function canUseMailbox(row: CrmIntegrationRow, userId: string): boolean {
 	return row.shared || row.userId === userId;
 }
 
-/**
- * The mailbox sales email goes out from when none is picked: the shared inbox
- * outreach replies land in (GROWTH_REPLY_TO), else the oldest shared one.
- */
-export async function defaultSalesMailbox(): Promise<CrmIntegrationRow | null> {
-	const rows = await db.query.crmIntegration.findMany({
-		where: { provider: "gmail", shared: true },
-	});
-	rows.sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime());
-	const replyTo = process.env.GROWTH_REPLY_TO?.trim().toLowerCase();
-	return (
-		rows.find((r) => r.accountEmail.toLowerCase() === replyTo) ??
-		rows[0] ??
-		null
-	);
-}
-
 /** The address the contact form speaks for. */
 export const CONTACT_ADDRESS = "contact@llmgateway.io";
 
-/** The shared contact@ inbox, or null when it is not connected and shared. */
-export async function contactMailbox(): Promise<CrmIntegrationRow | null> {
-	const rows = await db.query.crmIntegration.findMany({
-		where: { provider: "gmail", shared: true },
-	});
+/** The inbox outreach replies land in; sales email goes out from it. */
+export function salesAddress(): string {
 	return (
-		rows.find((r) => r.accountEmail.toLowerCase() === CONTACT_ADDRESS) ?? null
+		bareAddress(process.env.GROWTH_REPLY_TO ?? "").toLowerCase() ||
+		CONTACT_ADDRESS
 	);
 }
 
 /**
- * The addresses on the first line of an activity `logCrmMail` wrote. The row
- * itself has room for one contact only.
+ * The inbox of an address, or null when it is not connected and shared; never
+ * another mailbox, which could be a colleague's.
+ */
+export async function sharedMailbox(
+	address: string,
+): Promise<CrmIntegrationRow | null> {
+	const rows = await db.query.crmIntegration.findMany({
+		where: { provider: "gmail", shared: true },
+	});
+	return rows.find((r) => r.accountEmail.toLowerCase() === address) ?? null;
+}
+
+/**
+ * Notes an email that may have gone out on its accounts, so the send guard
+ * counts it. The caller still has to report the unclear send itself.
+ */
+export async function noteUnconfirmedMail(input: {
+	accountIds: string[];
+	from: string;
+	recipients: string[];
+	subject: string;
+	text: string;
+	authorEmail: string | null;
+}): Promise<void> {
+	try {
+		for (const accountId of input.accountIds) {
+			await db
+				.insert(tables.crmAccount)
+				.values({ id: accountId })
+				.onConflictDoNothing();
+			await db.insert(tables.crmActivity).values({
+				accountId,
+				kind: "email",
+				subject: `Send not confirmed: ${input.subject}`,
+				// The guard reads the addresses from the first line.
+				body: `May have gone out from ${input.from} to ${input.recipients.join(", ")}\n\n${input.text}`,
+				contactEmail: input.recipients[0]?.toLowerCase() ?? null,
+				authorEmail: input.authorEmail,
+				externalRef: `${UNCONFIRMED_SENT_REF}${randomUUID()}`,
+			});
+		}
+	} catch (error) {
+		logger.error("Unconfirmed email could not be noted", {
+			accountIds: input.accountIds.map(withoutAddresses),
+			error: errorClass(error),
+		});
+	}
+}
+
+/** Sends from a CRM mailbox and notes a send Gmail did not confirm. */
+export async function sendCrmMail(
+	mailbox: CrmIntegrationRow,
+	mail: OutgoingMail,
+	context: { accountId: string; authorEmail: string | null },
+): Promise<{ id: string; threadId: string }> {
+	try {
+		return await sendGmail(mailbox, mail);
+	} catch (error) {
+		if (error instanceof GmailSendUnconfirmedError) {
+			await noteUnconfirmedMail({
+				accountIds: [context.accountId],
+				from: mailbox.accountEmail,
+				recipients: [...mail.to, ...mail.cc].map((a) => a.email),
+				subject: mail.subject,
+				text: mail.text,
+				authorEmail: context.authorEmail,
+			});
+		}
+		throw error;
+	}
+}
+
+/**
+ * The addresses on the first line of an activity `logCrmMail` or
+ * `noteUnconfirmedMail` wrote. The row itself has room for one contact only.
  */
 export function mailedAddresses(firstLine: string): string[] {
 	const list = firstLine.slice(firstLine.indexOf(" to ") + " to ".length);

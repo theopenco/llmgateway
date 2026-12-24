@@ -23,7 +23,16 @@ import type * as sharedEmail from "@llmgateway/shared/email";
 
 // Account email (/send-email) goes through this stand-in for Resend.
 const accountEmailSend = vi.hoisted(() =>
-	vi.fn(async () => ({ data: { id: "account-email-1" }, error: null })),
+	vi.fn<
+		() => Promise<{
+			data: { id: string } | null;
+			error: {
+				name: string;
+				message: string;
+				statusCode: number | null;
+			} | null;
+		}>
+	>(async () => ({ data: { id: "account-email-1" }, error: null })),
 );
 
 vi.mock("@llmgateway/shared/email", async (importOriginal) => ({
@@ -1739,11 +1748,31 @@ describe("outreach send guard", () => {
 			"outreach-lock:outreach-contact:vp@globex.dev",
 			"outreach-lock:outreach-account:globex.dev",
 		];
+		const answerInquiry = async () => {
+			const [inquiry] = await db
+				.insert(tables.enterpriseContactSubmission)
+				.values({
+					name: "Vee",
+					email: "vp@globex.dev",
+					country: "DE",
+					size: "50-200",
+					message: "Pricing?",
+				})
+				.returning();
+			const path = `/contact-submissions/${inquiry!.id}`;
+			const { draftToken } = (await (await call(cookie, path)).json()) as {
+				draftToken: string;
+			};
+			return await call(cookie, `${path}/reply`, {
+				method: "POST",
+				body: { subject: "Re: Pricing", body: "Here you go.", draftToken },
+			});
+		};
 		afterEach(async () => {
 			await redisClient.del(...KEYS);
 		});
 
-		it.each(["Growth", "CRM", "account"])(
+		it.each(["Growth", "CRM", "account", "contact form"])(
 			"does not go out over the %s route",
 			async (route) => {
 				await seedSharedInbox();
@@ -1768,15 +1797,17 @@ describe("outreach send guard", () => {
 						? await growthSend((await prospect("vp@globex.dev", "Globex")).id)
 						: route === "CRM"
 							? await crmMail("globex.dev", { to: ["vp@globex.dev"] })
-							: await call(cookie, "/send-email", {
-									method: "POST",
-									body: {
-										to: "vp@globex.dev",
-										subject: "Your invoice",
-										body: "Attached.",
-										category: "transactional",
-									},
-								});
+							: route === "contact form"
+								? await answerInquiry()
+								: await call(cookie, "/send-email", {
+										method: "POST",
+										body: {
+											to: "vp@globex.dev",
+											subject: "Your invoice",
+											body: "Attached.",
+											category: "transactional",
+										},
+									});
 				expect(res.status).toBe(409);
 				expect(await messageOf(res)).toContain("nothing was sent");
 				expect(mail.sendCalls).toHaveLength(0);
@@ -1784,6 +1815,109 @@ describe("outreach send guard", () => {
 				expect(await redisClient.get(KEYS[0]!)).toBe("other-send");
 			},
 		);
+	});
+
+	describe("a target that changed while the history was checked", () => {
+		const changes: [string, (id: string) => Promise<Response | null>][] = [
+			[
+				"has another address",
+				async (id) =>
+					await call(cookie, `/growth/prospects/${id}`, {
+						method: "PATCH",
+						body: { contactEmail: "cfo@globex.dev" },
+					}),
+			],
+			[
+				"was closed",
+				async (id) =>
+					await call(cookie, `/growth/prospects/${id}`, {
+						method: "PATCH",
+						body: { status: "lost" },
+					}),
+			],
+			[
+				"was marked as sent elsewhere",
+				async (id) =>
+					await call(cookie, `/growth/prospects/${id}/touches`, {
+						method: "POST",
+						body: { kind: "sent" },
+					}),
+			],
+			[
+				"moved to another campaign",
+				async (id) => {
+					await db
+						.update(tables.growthProspect)
+						.set({ campaignId: null })
+						.where(eq(tables.growthProspect.id, id));
+					return null;
+				},
+			],
+		];
+
+		it.each(
+			changes.flatMap(([name, change]) =>
+				["Gmail", "Resend"].map((route) => ({ name, change, route })),
+			),
+		)("is not emailed over $route when it $name", async ({ change, route }) => {
+			await seedSharedInbox();
+			goLive();
+			if (route === "Gmail") {
+				await seedAccount({
+					id: "globex.dev",
+					name: "Globex",
+					stage: "lead",
+					contact: "vp@globex.dev",
+				});
+			}
+			const target = await prospect("vp@globex.dev", "Globex");
+			let changed: Promise<Response | null> | undefined;
+			const mail = fakeGmail([], {
+				onSearch: async () => {
+					changed ??= change(target.id);
+					await changed;
+				},
+			});
+			const res = await growthSend(target.id);
+			expect(res.status).toBe(409);
+			expect(changed).toBeDefined();
+			expect((await changed)?.ok ?? true).toBe(true);
+			expect(mail.sendCalls).toHaveLength(0);
+			expect(mail.resendCalls).toHaveLength(0);
+			expect(
+				await db.query.growthSend.findMany({
+					where: { prospectId: target.id, idempotencyKey: { isNotNull: true } },
+				}),
+			).toHaveLength(0);
+		});
+	});
+
+	it("never falls back to a colleague's mailbox for Growth outreach", async () => {
+		vi.stubEnv("GROWTH_REPLY_TO", "Sales <sales@llmgateway.io>");
+		await seedSharedInbox();
+		goLive();
+		await seedAccount({
+			id: "globex.dev",
+			name: "Globex",
+			stage: "lead",
+			contact: "vp@globex.dev",
+		});
+		const setAddress = async (accountEmail: string) =>
+			await db
+				.update(tables.crmIntegration)
+				.set({ accountEmail })
+				.where(eq(tables.crmIntegration.id, "gmail-contact"));
+		await setAddress("colleague@llmgateway.io");
+		const target = await prospect("vp@globex.dev", "Globex");
+		const mail = fakeGmail([]);
+		const res = await growthSend(target.id);
+		expect(res.status).toBe(409);
+		expect(await messageOf(res)).toContain("Share sales@llmgateway.io");
+		expect(mail.sendCalls).toHaveLength(0);
+
+		await setAddress("sales@llmgateway.io");
+		expect((await growthSend(target.id)).status).toBe(200);
+		expect(mail.sent).toHaveLength(1);
 	});
 
 	it("refuses a send that finds the contact locked by another send, with a 409", async () => {
@@ -2257,11 +2391,15 @@ describe("outreach send guard", () => {
 				const mail = fakeGmail([], { answerSend: answer });
 				const first = await growthSend(target.id);
 				expect(first.status).toBe(502);
-				expect(await messageOf(first)).toContain(
+				const told = (await first.json()) as {
+					message: string;
+					attemptId: string;
+				};
+				expect(told.message).toContain(
 					"may have gone out. Check the Sent folder of contact@llmgateway.io",
 				);
 				expect(await ledger(target.id)).toMatchObject([
-					{ mode: "gmail", step: 1, messageId: null },
+					{ id: told.attemptId, mode: "gmail", step: 1, messageId: null },
 				]);
 
 				const second = await growthSend(target.id);
@@ -2336,11 +2474,24 @@ describe("outreach send guard", () => {
 			},
 		);
 
+		it("leaves the step free when the email could not be put together", async () => {
+			const target = await seedLead();
+			const mail = fakeGmail([]);
+			// The unsubscribe link cannot be built.
+			vi.stubEnv("API_URL", "not a url");
+			expect((await growthSend(target.id)).status).toBe(500);
+			expect(await ledger(target.id)).toHaveLength(0);
+			vi.stubEnv("API_URL", "http://localhost:4002");
+			expect((await growthSend(target.id)).status).toBe(200);
+			expect(mail.sendCalls).toHaveLength(1);
+		});
+
 		it("never points at another mailbox than the one the attempt used", async () => {
 			const target = await seedLead();
 			const mail = fakeGmail([], { answerSend: unclear[0]!.answer });
 			expect((await growthSend(target.id)).status).toBe(502);
 			// Sends now default to another shared mailbox.
+			vi.stubEnv("GROWTH_REPLY_TO", "sales@llmgateway.io");
 			await db
 				.update(tables.crmIntegration)
 				.set({ accountEmail: "sales@llmgateway.io" })
@@ -2489,11 +2640,12 @@ describe("outreach send guard", () => {
 				goLive();
 				const target = await prospect("vp@globex.dev", "Globex");
 				fakeGmail([], { answerResend: unclear[1]!.answer });
-				expect((await growthSend(target.id)).ok).toBe(false);
-				const [open] = await ledger(target.id);
-				expect(open).toMatchObject({ messageId: null });
+				const first = await growthSend(target.id);
+				expect(first.status).toBe(502);
+				// Confirmable at once, not only after Resend's window.
+				const { attemptId } = (await first.json()) as { attemptId: string };
 				await replaceContact(target.id);
-				expect(await markSent(target.id, open!.id)).toBe("vp@globex.dev");
+				expect(await markSent(target.id, attemptId)).toBe("vp@globex.dev");
 			});
 
 			it("credits the current address for an email written by hand", async () => {
@@ -2501,6 +2653,49 @@ describe("outreach send guard", () => {
 				fakeGmail([], { answerSend: unclear[0]!.answer });
 				expect((await growthSend(target.id)).status).toBe(502);
 				await replaceContact(target.id);
+				expect(await markSent(target.id)).toBe("cfo@globex.dev");
+			});
+
+			it("settles the attempt, so a waiting resend cannot send the step again", async () => {
+				const target = await seedLead();
+				const mail = fakeGmail([], { answerSend: unclear[0]!.answer });
+				expect((await growthSend(target.id)).status).toBe(502);
+				const attemptId = await openAttempt(target.id);
+				await db
+					.update(tables.growthSend)
+					.set({ createdAt: new Date(Date.now() - HOUR) })
+					.where(eq(tables.growthSend.id, attemptId));
+				// A colleague confirms while "Send anyway" searches the mailbox.
+				let confirmed: Promise<Response> | undefined;
+				mail.options.onSearch = async () => {
+					confirmed ??= Promise.resolve(confirmSent(target.id, attemptId));
+					await confirmed;
+				};
+				const res = await growthSend(target.id, {
+					replacesAttempt: attemptId,
+					override: { reason: "Checked the Sent folder." },
+				});
+				expect((await confirmed)?.status).toBe(200);
+				expect(res.status).toBe(409);
+				expect(mail.sendCalls).toHaveLength(1);
+				// One send in the totals, and no longer open.
+				expect(await ledger(target.id)).toMatchObject([
+					{ id: attemptId, messageId: `confirmed:${attemptId}` },
+				]);
+			});
+
+			it("credits nobody when the address was not kept", async () => {
+				const target = await seedLead();
+				fakeGmail([], { answerSend: unclear[0]!.answer });
+				expect((await growthSend(target.id)).status).toBe(502);
+				const attemptId = await openAttempt(target.id);
+				await db
+					.delete(tables.growthTouch)
+					.where(eq(tables.growthTouch.prospectId, target.id));
+				await replaceContact(target.id);
+				const res = await confirmSent(target.id, attemptId);
+				expect(res.status).toBe(409);
+				expect(await messageOf(res)).toContain("was not kept");
 				expect(await markSent(target.id)).toBe("cfo@globex.dev");
 			});
 
@@ -2558,6 +2753,204 @@ describe("outreach send guard", () => {
 				expect(mail.sendCalls).toHaveLength(1);
 			},
 		);
+	});
+
+	describe("an unclear send outside Growth", () => {
+		const SUBJECT = "Re: Pricing";
+		const VP = "vp@globex.dev";
+		const ROUTES = ["CRM", "contact form", "account"] as const;
+		type Route = (typeof ROUTES)[number];
+		type Outcome = "unclear" | "refused";
+
+		const answerWith = (outcome: Outcome) => {
+			const status = outcome === "unclear" ? 503 : 422;
+			accountEmailSend.mockReset();
+			accountEmailSend.mockResolvedValue({
+				data: null,
+				error: {
+					name:
+						outcome === "unclear" ? "application_error" : "validation_error",
+					message: `Resend says ${status}`,
+					statusCode: status,
+				},
+			});
+			return () => Response.json({ error: {} }, { status });
+		};
+		afterEach(() => {
+			accountEmailSend.mockReset();
+			accountEmailSend.mockResolvedValue({
+				data: { id: "account-email-1" },
+				error: null,
+			});
+		});
+
+		const setup = async (route: Route, outcome: Outcome) => {
+			await seedSharedInbox();
+			await seedAccount({
+				id: "globex.dev",
+				name: "Globex",
+				stage: route === "account" ? "customer" : "lead",
+				contact: VP,
+			});
+			const mail = fakeGmail([], { answerSend: answerWith(outcome) });
+			let path = "";
+			if (route === "contact form") {
+				const [inquiry] = await db
+					.insert(tables.enterpriseContactSubmission)
+					.values({
+						name: "Vee",
+						email: VP,
+						country: "DE",
+						size: "50-200",
+						message: "Pricing?",
+					})
+					.returning();
+				path = `/contact-submissions/${inquiry!.id}`;
+			}
+			const send = async () => {
+				if (route === "CRM") {
+					return await crmMail("globex.dev", {
+						to: ["cfo@globex.dev"],
+						cc: [VP],
+						subject: SUBJECT,
+					});
+				}
+				if (route === "account") {
+					return await call(cookie, "/send-email", {
+						method: "POST",
+						body: {
+							to: VP,
+							subject: SUBJECT,
+							body: "Here you go.",
+							category: "transactional",
+						},
+					});
+				}
+				const { draftToken } = (await (await call(cookie, path)).json()) as {
+					draftToken: string;
+				};
+				return await call(cookie, `${path}/reply`, {
+					method: "POST",
+					body: { subject: SUBJECT, body: "Here you go.", draftToken },
+				});
+			};
+			return {
+				send,
+				calls: () =>
+					route === "account"
+						? accountEmailSend.mock.calls.length
+						: mail.sendCalls.length,
+			};
+		};
+
+		const emails = async () =>
+			await db.query.crmActivity.findMany({ where: { kind: "email" } });
+
+		it.each(ROUTES)(
+			"is noted and holds back a second click over the %s route",
+			async (route) => {
+				const { send, calls } = await setup(route, "unclear");
+				const first = await send();
+				expect(first.status).toBe(route === "account" ? 200 : 502);
+				const told = (await first.json()) as Record<string, unknown>;
+				expect(told.message).toContain("may have gone out");
+				expect(told.message).not.toContain("Failed");
+				expect(told.success).not.toBe(true);
+				const [note, ...more] = await emails();
+				expect(more).toHaveLength(0);
+				expect(note).toMatchObject({
+					accountId: "globex.dev",
+					subject: `Send not confirmed: ${SUBJECT}`,
+					authorEmail: ADMIN,
+				});
+				expect(note!.body?.split("\n")[0]).toContain(VP);
+
+				const second = await send();
+				expect(second.status).toBe(409);
+				expect(await messageOf(second)).toContain(
+					`${VP} may have been emailed on`,
+				);
+				expect(calls()).toBe(1);
+			},
+		);
+
+		it.each(ROUTES)(
+			"leaves nothing behind when it was clearly refused over the %s route",
+			async (route) => {
+				const { send, calls } = await setup(route, "refused");
+				for (const attempt of [1, 2]) {
+					const res = await send();
+					expect(await messageOf(res)).not.toContain("may have gone out");
+					expect(await emails()).toHaveLength(0);
+					expect(calls()).toBe(attempt);
+				}
+			},
+		);
+
+		it.each(ROUTES)(
+			"is still reported as unclear when the note fails over the %s route",
+			async (route) => {
+				const { send } = await setup(route, "unclear");
+				await db.execute(
+					sql.raw(`CREATE FUNCTION fail_logged_write() RETURNS trigger AS $$
+						BEGIN RAISE EXCEPTION 'refused %', NEW; END $$ LANGUAGE plpgsql`),
+				);
+				await db.execute(
+					sql.raw(`CREATE TRIGGER fail_logged_write BEFORE INSERT ON crm_activity
+						FOR EACH ROW EXECUTE FUNCTION fail_logged_write()`),
+				);
+				try {
+					expect(await messageOf(await send())).toContain("may have gone out");
+				} finally {
+					await db.execute(sql`DROP FUNCTION fail_logged_write() CASCADE`);
+				}
+				expect(logText()).not.toContain(SUBJECT);
+				expect(logged).toContainEqual([
+					"Unconfirmed email could not be noted",
+					{ accountIds: ["globex.dev"], error: "DrizzleQueryError" },
+				]);
+			},
+		);
+
+		it("does not count as an answer to the customer", async () => {
+			vi.stubEnv("OUTREACH_RECENT_CONTACT_DAYS", "0");
+			const { send, calls } = await setup("account", "unclear");
+			await db.insert(tables.crmActivity).values({
+				accountId: "globex.dev",
+				kind: "email",
+				subject: "Question",
+				contactEmail: VP,
+				externalRef: "gmail-in:question",
+				createdAt: new Date(Date.now() - HOUR),
+			});
+			const override = await call(cookie, "/send-email", {
+				method: "POST",
+				body: {
+					to: VP,
+					subject: SUBJECT,
+					body: "Here you go.",
+					category: "transactional",
+					override: { reason: "Answering their question here." },
+				},
+			});
+			expect(await messageOf(override)).toContain("may have gone out");
+			const second = await send();
+			expect(second.status).toBe(409);
+			expect(await messageOf(second)).toContain(`${VP} wrote on`);
+			expect(calls()).toBe(1);
+		});
+
+		it("is called unclear when Resend cannot be reached", async () => {
+			const { send } = await setup("account", "unclear");
+			accountEmailSend.mockRejectedValue(new Error(`${VP}: socket hang up`));
+			const res = await send();
+			expect(res.status).toBe(200);
+			expect(await res.json()).toMatchObject({
+				success: false,
+				message: expect.stringContaining("may have gone out"),
+			});
+			expect(await emails()).toHaveLength(1);
+		});
 	});
 
 	describe("mail from the outreach domain (GROWTH_FROM_EMAIL)", () => {

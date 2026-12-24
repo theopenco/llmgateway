@@ -44,12 +44,14 @@ import {
 	isCreditPurchaseBlockEnabled,
 	isCreditPurchaseBlockForcedByEnv,
 } from "@/lib/credit-purchase-guard.js";
-import { RESEND_SENT_REF, sendGmail } from "@/lib/crm-integrations.js";
+import { RESEND_SENT_REF } from "@/lib/crm-integrations.js";
 import {
 	CONTACT_ADDRESS,
-	contactMailbox,
 	logCrmMail,
+	noteUnconfirmedMail,
+	sendCrmMail,
 	SENT_NOT_LOGGED,
+	sharedMailbox,
 } from "@/lib/crm-mail.js";
 import {
 	EnterpriseSeatLimitError,
@@ -65,6 +67,7 @@ import {
 	errorScopeSchema,
 	listIgnoredErrorMatchers,
 } from "@/lib/error-filters.js";
+import { isDefiniteRejection } from "@/lib/growth-mail.js";
 import { buildLogErrorFilter } from "@/lib/log-error-filter.js";
 import { errorClass, withoutAddresses } from "@/lib/log-safe.js";
 import {
@@ -142,6 +145,7 @@ import {
 	getBlockedSignupEmailDomains,
 	setBlockedSignupEmailDomains,
 } from "@/utils/email-domain-blocking.js";
+import { withTimeout } from "@/utils/email.js";
 import {
 	HOURLY_BUCKET_THRESHOLD_MINUTES,
 	fillIdleHistory,
@@ -15518,7 +15522,7 @@ admin.openapi(replyContactSubmission, async (c) => {
 	// A lead is a sales conversation: it goes out from the shared contact@
 	// inbox (Sent copy, thread, CRM feed), never a colleague's mailbox or the
 	// account-email domain.
-	const mailbox = await contactMailbox();
+	const mailbox = await sharedMailbox(CONTACT_ADDRESS);
 	if (!mailbox) {
 		throw new HTTPException(409, {
 			message: `Connect ${CONTACT_ADDRESS} in CRM settings and share it first: replies to leads go out from that mailbox only.`,
@@ -15544,13 +15548,17 @@ admin.openapi(replyContactSubmission, async (c) => {
 				noteOn: { accountId },
 			});
 			await renewLock();
-			const sent = await sendGmail(mailbox, {
-				from: { email: mailbox.accountEmail, name: mailbox.displayName },
-				to: [{ email, name: submission.name }],
-				cc: [],
-				subject,
-				text: emailBody,
-			});
+			const sent = await sendCrmMail(
+				mailbox,
+				{
+					from: { email: mailbox.accountEmail, name: mailbox.displayName },
+					to: [{ email, name: submission.name }],
+					cc: [],
+					subject,
+					text: emailBody,
+				},
+				{ accountId, authorEmail: actorEmail },
+			);
 			try {
 				await logCrmMail({
 					accountId,
@@ -15699,6 +15707,8 @@ admin.openapi(sendEmail, async (c) => {
 	);
 });
 
+const ACCOUNT_EMAIL_TIMEOUT_MS = 15_000;
+
 async function sendAdminEmail(input: {
 	to: string;
 	subject: string;
@@ -15730,21 +15740,47 @@ async function sendAdminEmail(input: {
 		? signUnsubscribeToken({ email: to, category: "marketing" })
 		: null;
 
-	const { data, error } = await resend.emails.send({
-		from: fromEmail,
-		to: [to],
-		replyTo: replyToEmail,
-		subject,
-		text: token
-			? `${emailBody}${renderFooterText("marketing", token)}`
-			: `${emailBody}${renderFooterText("transactional")}`,
-		...(token ? { headers: buildUnsubscribeHeaders(token) } : {}),
+	const { data, error } = await withTimeout(
+		resend.emails.send({
+			from: fromEmail,
+			to: [to],
+			replyTo: replyToEmail,
+			subject,
+			text: token
+				? `${emailBody}${renderFooterText("marketing", token)}`
+				: `${emailBody}${renderFooterText("transactional")}`,
+			...(token ? { headers: buildUnsubscribeHeaders(token) } : {}),
+		}),
+		ACCOUNT_EMAIL_TIMEOUT_MS,
+		"Resend did not respond in time",
+	).catch((error: unknown) => {
+		// No answer at all reads like Resend's own server error: unclear.
+		logger.error("Admin email got no answer from Resend", {
+			error: errorClass(error),
+		});
+		return { data: null, error: null };
 	});
 
-	if (error) {
+	if (!data) {
+		if (error && isDefiniteRejection(error)) {
+			return {
+				success: false,
+				message: `Failed to send: ${error.message}`,
+				warning: null,
+			};
+		}
+		await noteUnconfirmedMail({
+			accountIds: input.accountIds,
+			from: fromEmail,
+			recipients: [to],
+			subject,
+			text: emailBody,
+			authorEmail: actorEmail,
+		});
 		return {
 			success: false,
-			message: `Failed to send: ${error.message}`,
+			message:
+				"Resend did not confirm this email, so it may have gone out. Check the Resend logs before sending it again.",
 			warning: null,
 		};
 	}
@@ -15766,16 +15802,14 @@ async function sendAdminEmail(input: {
 					body: `Sent from ${fromEmail} (transactional) to ${to}\n\n${emailBody}`,
 					contactEmail: to.toLowerCase(),
 					authorEmail: actorEmail,
-					externalRef: data?.id
-						? `${RESEND_SENT_REF}${data.id}:${accountId}`
-						: null,
+					externalRef: `${RESEND_SENT_REF}${data.id}:${accountId}`,
 				})
 				.onConflictDoNothing();
 		}
 	} catch (error) {
 		logger.error("Admin email sent but not logged on its CRM account", {
 			accountIds: input.accountIds.map(withoutAddresses),
-			messageId: data?.id ?? null,
+			messageId: data.id,
 			error: errorClass(error),
 		});
 		return { success: true, message: "Email sent.", warning: SENT_NOT_LOGGED };

@@ -73,7 +73,7 @@ export interface TransactionalEmailOptions {
 /** The provider did not answer in time; the email may still go out. */
 export class EmailTimeoutError extends Error {}
 
-function withTimeout<T>(
+export function withTimeout<T>(
 	promise: Promise<T>,
 	ms: number,
 	message: string,

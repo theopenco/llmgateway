@@ -15,10 +15,14 @@ import {
 	listGmailThreads,
 	readOAuthState,
 	sealCredentials,
-	sendGmail,
 	upsertMeetingActivity,
 } from "@/lib/crm-integrations.js";
-import { canUseMailbox, logCrmMail, SENT_NOT_LOGGED } from "@/lib/crm-mail.js";
+import {
+	canUseMailbox,
+	logCrmMail,
+	sendCrmMail,
+	SENT_NOT_LOGGED,
+} from "@/lib/crm-mail.js";
 import { errorClass, withoutAddresses } from "@/lib/log-safe.js";
 import {
 	draftShownFromToken,
@@ -673,16 +677,20 @@ adminCrmIntegrations.openapi(sendMail, async (c) => {
 				noteOn: { accountId: entry.id },
 			});
 			await renewLock();
-			const sent = await sendGmail(row, {
-				from: { email: row.accountEmail, name: row.displayName },
-				to,
-				cc,
-				subject: body.subject,
-				text: body.text,
-				threadId: body.threadId,
-				inReplyTo: body.inReplyTo,
-				references: body.references,
-			});
+			const sent = await sendCrmMail(
+				row,
+				{
+					from: { email: row.accountEmail, name: row.displayName },
+					to,
+					cc,
+					subject: body.subject,
+					text: body.text,
+					threadId: body.threadId,
+					inReplyTo: body.inReplyTo,
+					references: body.references,
+				},
+				{ accountId: entry.id, authorEmail: user.email },
+			);
 			const activity = await logCrmMail({
 				accountId: entry.id,
 				mailbox: row.accountEmail,

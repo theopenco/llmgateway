@@ -33,6 +33,7 @@ import {
 import { Skeleton } from "@/components/ui/skeleton";
 import { Textarea } from "@/components/ui/textarea";
 import { useUser } from "@/hooks/useUser";
+import { apiErrorMessage } from "@/lib/api-error";
 import { useApi } from "@/lib/fetch-client";
 import {
 	channelLabel,
@@ -150,9 +151,12 @@ function Composer({
 			toast.success("Logged. Next follow-up scheduled.");
 		},
 		// Refused when another admin settled the attempt; show where it is now.
-		onError: async () => {
-			send.reset();
-			await invalidate();
+		// Not onError, which would turn off the error toast.
+		onSettled: async (_data, error) => {
+			if (error) {
+				send.reset();
+				await invalidate();
+			}
 		},
 	});
 	const send = $api.useMutation("post", "/admin/growth/prospects/{id}/send", {
@@ -219,8 +223,8 @@ function Composer({
 		: config?.mode === "dry_run"
 			? "Send (dry run)"
 			: "Send via Resend";
-	// The API refused to repeat a send that got no clear answer; only the admin
-	// can tell whether it went out.
+	// This send, or an earlier one at this step, got no clear answer; only the
+	// admin can tell whether it went out.
 	const unconfirmed =
 		refusal && "attemptId" in refusal && refusal.attemptId ? refusal : null;
 
@@ -345,7 +349,7 @@ function Composer({
 			) : null}
 			{unconfirmed ? (
 				<div className="flex flex-wrap items-center gap-2 rounded-md border border-amber-500/40 bg-amber-500/5 p-2 text-xs">
-					<span className="min-w-0 flex-1">{unconfirmed.message}</span>
+					<span className="min-w-0 flex-1 basis-60">{unconfirmed.message}</span>
 					<Button
 						size="sm"
 						variant="outline"
@@ -377,6 +381,11 @@ function Composer({
 						Send anyway
 					</Button>
 				</div>
+			) : null}
+			{refusal && !blocked && !unconfirmed ? (
+				<p role="alert" className="text-xs text-destructive">
+					{apiErrorMessage(refusal, "Could not send the email")}
+				</p>
 			) : null}
 			<div className="flex flex-wrap gap-2">
 				<Button

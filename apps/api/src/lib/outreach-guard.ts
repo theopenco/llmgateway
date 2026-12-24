@@ -9,6 +9,7 @@ import {
 	type CrmThreadMessage,
 	GMAIL_INBOUND_REF,
 	GMAIL_SENT_REF,
+	UNCONFIRMED_SENT_REF,
 	isOwnAddress,
 	searchGmailMessagePage,
 	searchGmailThreads,
@@ -339,6 +340,8 @@ interface MailEvent {
 	direction: "in" | "out";
 	// Mailbox keys of the other party.
 	contacts: string[];
+	// No clear answer to the send: it starts the wait, but answers no one.
+	unconfirmed?: boolean;
 	// Whether it was with the recipients' company, not only with an outsider
 	// on the same thread.
 	company: boolean;
@@ -363,6 +366,7 @@ async function loadMailEvents(
 	// Names everyone it went to, on mail we sent from a CRM mailbox.
 	const mailedLine = sql<string | null>`case
 		when ${tables.crmActivity.externalRef} like ${`${GMAIL_SENT_REF}%`}
+			or ${tables.crmActivity.externalRef} like ${`${UNCONFIRMED_SENT_REF}%`}
 		then split_part(${tables.crmActivity.body}, chr(10), 1) end`;
 	const [touches, activities, integrations] = await Promise.all([
 		db
@@ -466,6 +470,7 @@ async function loadMailEvents(
 				at: a.at,
 				direction: a.ref?.startsWith(GMAIL_INBOUND_REF) ? "in" : "out",
 				contacts: companyFirst(contacts),
+				unconfirmed: a.ref?.startsWith(UNCONFIRMED_SENT_REF),
 				company: a.email === null || contacts.some(atCompany),
 				where: "the CRM feed",
 			});
@@ -530,7 +535,9 @@ async function loadMailEvents(
 			max: GMAIL_THREADS_CHECKED,
 			settled: (since: number) =>
 				!COMPANY_RULES[purpose] ||
-				events.some((e) => e.company && e.at.getTime() >= since),
+				events.some(
+					(e) => e.company && !e.unconfirmed && e.at.getTime() >= since,
+				),
 		})),
 	];
 	await Promise.all(
@@ -602,6 +609,13 @@ function who(event: MailEvent, recipientKeys: string[]): string {
 		event.contacts[0] ??
 		"this account"
 	);
+}
+
+function wasEmailed(event: MailEvent): string {
+	const on = event.at.toISOString();
+	return event.unconfirmed
+		? `may have been emailed on ${on}: that send was never confirmed`
+		: `was emailed on ${on}`;
 }
 
 // "outreach" starts a conversation, "reply" answers inside an existing thread,
@@ -872,7 +886,10 @@ export async function sendGuardBlocks(
 				? input.shown?.get(key)
 				: newest(
 						events.filter(
-							(e) => e.direction === "out" && e.contacts.includes(key),
+							(e) =>
+								e.direction === "out" &&
+								!e.unconfirmed &&
+								e.contacts.includes(key),
 						),
 					)?.at.getTime();
 		if (
@@ -890,6 +907,7 @@ export async function sendGuardBlocks(
 		events.some(
 			(e) =>
 				e.direction === "out" &&
+				!e.unconfirmed &&
 				(e.company || e.contacts.some((c) => inbound.contacts.includes(c))) &&
 				e.at.getTime() + CLOCK_SLACK_MS >= inbound.at.getTime(),
 		);
@@ -924,7 +942,7 @@ export async function sendGuardBlocks(
 		if (recent(last)) {
 			reported.add(last);
 			soft.push(
-				`${recipients[i]} was emailed on ${last.at.toISOString()} (${last.where}); wait ${days} days between emails.`,
+				`${recipients[i]} ${wasEmailed(last)} (${last.where}); wait ${days} days between emails.`,
 			);
 		}
 	}
@@ -937,7 +955,7 @@ export async function sendGuardBlocks(
 			: undefined;
 	if (recent(lastAtAccount) && !reported.has(lastAtAccount)) {
 		soft.push(
-			`${who(lastAtAccount, recipientKeys)} at ${accounts.map((a) => a.name).join(", ")} was emailed on ${lastAtAccount.at.toISOString()} (${lastAtAccount.where}); wait ${days} days between emails to one company.`,
+			`${who(lastAtAccount, recipientKeys)} at ${accounts.map((a) => a.name).join(", ")} ${wasEmailed(lastAtAccount)} (${lastAtAccount.where}); wait ${days} days between emails to one company.`,
 		);
 	}
 	return { hard, soft };

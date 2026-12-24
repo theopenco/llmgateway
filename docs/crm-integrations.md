@@ -57,7 +57,9 @@ with a 409 (`Send blocked: …`) when:
   emailed in the last `OUTREACH_RECENT_CONTACT_DAYS` (default 3), unless they
   answered since. An email counts for the people it went to (To, Cc or Bcc),
   not for everyone on its thread. For new outreach, anyone at the company counts. A dry-run
-  Growth step is no email;
+  Growth step is no email. A CRM mail, contact-form reply or account email that
+  got no clear answer counts too ("may have been emailed on …"), but never as an
+  answer to a message;
 - a connected mailbox could not be checked, or its latest threads with the
   contact or company (up to five pages) hold no mail that settles the points
   above.
@@ -67,21 +69,29 @@ account, or on the Growth target when there is none.
 An email that went out but could not be added to the CRM feed returns 200
 with a `warning`, never an error that invites a resend. When Gmail gives no
 clear answer to a send (a 5xx, a timeout, an unreadable success), the error says
-the email may have gone out and to check the Sent folder first; a Growth step
-then stays taken: a second send that passes the guard answers 428 with the
-`attemptId` to check. "It went out" (`confirmsAttempt`) and "Send anyway"
+the email may have gone out and to check the Sent folder first; Resend's unclear
+answers read the same. CRM mail, contact-form replies and account email then
+leave a "Send not confirmed" email with its recipients on the account, which the
+guard counts; to someone no CRM account knows there is only the message. A
+Growth step stays taken: the 502, and the 428 a second send that passes the
+guard gets, carry the `attemptId` to check. "It went out" (`confirmsAttempt`) and "Send anyway"
 (`replacesAttempt`) name that attempt, so a late answer never settles a newer
 one. A note on the target keeps the address that send went to, so "It went out"
-credits it even after the target's address was changed. "Mark as sent
+credits it even after the target's address was changed; if that note is missing
+it is refused rather than credited to someone else. Growth reads the target
+again right before the send and refuses (409) if its address, status, step or
+campaign changed. "Mark as sent
 elsewhere" is for an email written by hand and credits the current address.
-A 4xx, or a failure before the send call, sent nothing and frees the step.
+A 4xx, or a failure before the send call, sent nothing: it leaves no note and
+frees the step.
 Server logs around all of this hold ids and error classes only, never an
 address, a subject, a reason or an error's message (`lib/log-safe.ts`).
 Outreach to an address whose mailbox is on the marketing suppression list is
 refused even with an override; replies and account email are not.
 
 Growth outreach to a company already in the CRM goes out from a CRM mailbox
-(the shared one matching `GROWTH_REPLY_TO` by default) with the same
+(by default the shared one matching `GROWTH_REPLY_TO`, or `contact@llmgateway.io`
+when that is unset; refused if it is not connected and shared) with the same
 unsubscribe footer and `List-Unsubscribe` headers, and counts against
 `GROWTH_DAILY_SEND_LIMIT`; dry-run mode sends nothing on any route. Growth
 Resend only mails cold prospects. Contact-form replies go out from
