@@ -13,6 +13,7 @@ import {
 } from "node:fs";
 import os from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 
 import {
 	buildTools,
@@ -23,6 +24,7 @@ import {
 	logsDir,
 	median,
 	options,
+	readJson,
 	Redis,
 	request,
 	root,
@@ -66,6 +68,7 @@ const opts = options({
 	wait_quiet: 0,
 	refresh_size: false,
 	out: "",
+	repair: "",
 });
 const selected = new Set(opts.only.split(","));
 const cores = os.cpus().length;
@@ -181,7 +184,9 @@ const env = gatewayEnv();
 const keys = opts.keys ? resolve(opts.keys) : keysFile;
 const stamp = new Date().toISOString().slice(0, 19).replaceAll(":", "");
 const outDir = resolve(
-	opts.out || join(scratch, "results", `${stamp}-${opts.a}-vs-${opts.b}`),
+	opts.repair ||
+		opts.out ||
+		join(scratch, "results", `${stamp}-${opts.a}-vs-${opts.b}`),
 );
 mkdirSync(outDir, { recursive: true });
 
@@ -201,6 +206,14 @@ const results = {
 	runs: [],
 	details: {},
 };
+
+if (opts.repair) {
+	const before = readJson(join(outDir, "results.json"));
+	if (!isDeepStrictEqual(before.sides, results.sides)) {
+		throw new Error(`${opts.repair} is a benchmark of other builds`);
+	}
+	Object.assign(results, before);
+}
 
 function log(message) {
 	process.stderr.write(
@@ -1317,6 +1330,35 @@ function save() {
 	writeFileSync(join(outDir, "results.md"), renderMarkdown(results));
 }
 
+/** Measures once more what was spoiled, for example by another program. The spoiled run stays in the results. */
+async function repair() {
+	const spoiled = results.runs.filter((run) => !run.valid && !run.repeated);
+	const isLong = ({ cell }) => cell.startsWith("long.");
+	const again = async (run, measureAgain) => {
+		await measureAgain(
+			[...sides, direct].find(({ label }) => label === run.side),
+		);
+		run.repeated = results.runs.at(-1).valid;
+		save();
+	};
+	for (const run of spoiled.filter(isLong)) {
+		await again(run, (side) =>
+			measureLong(run.cell.slice("long.".length), side, run.round),
+		);
+	}
+	for (const side of sides) {
+		await startGateway(side);
+	}
+	for (const side of sides) {
+		await warmUp(side);
+	}
+	const plan = cells();
+	for (const run of spoiled.filter((other) => !isLong(other))) {
+		const cell = plan.find(({ id }) => id === run.cell);
+		await again(run, (side) => measure(cell, side, run.round));
+	}
+}
+
 async function main() {
 	if (Number(process.versions.node.split(".")[0]) !== 24) {
 		throw new Error(`run this with Node 24, not ${process.version}`);
@@ -1341,6 +1383,11 @@ async function main() {
 	});
 	while (!((await upstreamServed().catch(() => -1)) >= 0)) {
 		await sleep(20);
+	}
+	if (opts.repair) {
+		await repair();
+		await conclude();
+		return;
 	}
 	await calibrate();
 
@@ -1389,6 +1436,11 @@ async function main() {
 		}
 		save();
 	}
+	await conclude();
+}
+
+/** Stops both gateways, writes the results and tells whether they can be used. */
+async function conclude() {
 	for (const [index, side] of sides.entries()) {
 		await stopGateway(side);
 		const { binary_sha1, catalogue_sha1 } = results.sides[index];
@@ -1405,7 +1457,9 @@ async function main() {
 		copyFileSync(join(outDir, name), join(scratch, "results", name));
 	}
 	process.stdout.write(readFileSync(join(outDir, "results.md"), "utf8"));
-	const invalid = results.runs.filter((entry) => !entry.valid).length;
+	const invalid = results.runs.filter(
+		(entry) => !entry.valid && !entry.repeated,
+	).length;
 	const mismatch = Object.values(results.details.same_response ?? {}).includes(
 		false,
 	);

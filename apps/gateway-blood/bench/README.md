@@ -42,6 +42,7 @@ whether the tree was dirty. It exits with 1 if any run was invalid or the two si
 | `--keys`                      | seeded keys               | File with one API key per line                                                                                |
 | `--port-base`                 | 26100                     | First of the 21 ports used                                                                                    |
 | `--refresh-size`              |                           | Rebuild the TypeScript deploy directory                                                                       |
+| `--repair`                    |                           | A folder with results of the same builds: measures its invalid runs again                                     |
 
 ## What the numbers mean
 
@@ -58,7 +59,8 @@ whether the tree was dirty. It exits with 1 if any run was invalid or the two si
 - **long**: 100 answers held open for 90 s, on a process that has only been warmed up. `text` is a token every
   40 ms. `image` is a picture of 2 MB, in base64 and in one event, every 10 s, from a provider that speaks
   Google's API. `video` is `GET /v1/videos/{id}/content`, which passes a file on at 1 MB/s in blocks of 256 KB.
-  CPU (100 is one core) and memory count from the moment all of them are open until the first one ends. `delay`
+  CPU (100 is one core) and memory count from the moment all of them are open until the first one ends. Read the
+  footprint: macOS compresses what a quiet process does not touch, and the resident size leaves that out. `delay`
   goes from when the provider begins to send a token, a picture or a block until the client has all of it.
   `question` is a small chat somebody else asks every 100 ms meanwhile: how long it takes shows what the long
   answers cost everybody else. The provider alone is measured once.
@@ -89,7 +91,8 @@ Any answer that is not a 200 with the expected text and token sequence; a number
 `log_queue_production`, or of requests at the provider, that is not the number sent; a log row that is
 not completed with the right token count; more than 5% of the requests of the fixed-rate scenario
 starting late; a gateway that dies (it is restarted and warmed up again for the next run). Invalid runs
-stay in the results with the reason and are left out of the medians. A failure during the first warm-up
+stay in the results with the reason and are left out of the medians. `--repair` measures them once more, for when
+another program was to blame. A failure during the first warm-up
 stops the benchmark. Nothing else may use the isolated Redis meanwhile: a script that deletes the log
 queue makes runs invalid.
 

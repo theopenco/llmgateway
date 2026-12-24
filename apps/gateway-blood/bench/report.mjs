@@ -283,13 +283,14 @@ export function renderMarkdown(results) {
 	const { sides, runs, details, machine, versions, notes } = results;
 	const [first, second] = sides.map(({ label }) => label);
 	const invalid = runs.filter((run) => !run.valid);
+	const repeated = invalid.filter((run) => run.repeated);
 	const busy = runs.filter((run) => run.busy);
 	const out = [
 		`# Gateway benchmark: ${first} vs ${second}`,
 		"",
 		`${results.date}, commit ${versions.commit.slice(0, 9)}${versions.dirty ? " (dirty)" : ""}, ${machine.cpu} (${machine.performance_cores}P+${machine.efficiency_cores}E), ${machine.memory_gb} GB, ${machine.os}, Node ${versions.node}, ${versions.blood || "no blood"}.`,
 		"",
-		`Runs: ${runs.length}, invalid: ${invalid.length}, on a busy machine: ${busy.length}. Load at start: ${machine.load_at_start.join(", ")}.`,
+		`Runs: ${runs.length}, invalid: ${invalid.length}${repeated.length ? ` (${repeated.length} measured again)` : ""}, on a busy machine: ${busy.length}. Load at start: ${machine.load_at_start.join(", ")}.`,
 		"",
 	];
 	for (const field of ["json_direct_rps", "stream_direct_per_s"]) {
