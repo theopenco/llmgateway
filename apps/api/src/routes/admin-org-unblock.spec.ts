@@ -4,6 +4,7 @@ import { app } from "@/index.js";
 import { createTestUser, deleteAll } from "@/testing.js";
 
 import {
+	and,
 	db,
 	decideChildSafetyReviewCase,
 	eq,
@@ -409,6 +410,51 @@ describe("unblocking an organization", () => {
 			);
 		});
 
+		it("is still held, and restored, after leaving the organization", async () => {
+			await insertOrgs("o1", "o2");
+			await insertMember("shared", ["o1", "o2"]);
+			await insertMember("only-o2", ["o2"]);
+			await block("o1");
+			await block("o2");
+			await db
+				.delete(tables.userOrganization)
+				.where(
+					and(
+						eq(tables.userOrganization.userId, "shared"),
+						eq(tables.userOrganization.organizationId, "o1"),
+					),
+				);
+			expect((await unblock("o2", { restoreUserIds: ["shared"] })).status).toBe(
+				409,
+			);
+			expect((await unblock("o2")).status).toBe(200);
+			expect((await user("shared")).status).toBe("deactivated");
+			expect((await unblock("o1")).status).toBe(200);
+			expect(await user("shared")).toEqual(ACTIVE);
+		});
+
+		it("is not held by a lifted block whose log entry was written late", async () => {
+			await insertOrgs("o1", "o2");
+			await insertMember("shared", ["o1", "o2"]);
+			await insertMember("only-o1", ["o1"]);
+			await insertMember("only-o2", ["o2"]);
+			await block("o1");
+			expect((await unblock("o1")).status).toBe(200);
+			await db
+				.update(tables.auditLog)
+				.set({ createdAt: new Date() })
+				.where(
+					and(
+						eq(tables.auditLog.organizationId, "o1"),
+						eq(tables.auditLog.action, "organization.block"),
+					),
+				);
+			await disable("o1");
+			await block("o2");
+			expect((await unblock("o2")).status).toBe(200);
+			expect(await user("shared")).toEqual(ACTIVE);
+		});
+
 		it("is not held by an organization that was only disabled", async () => {
 			await insertOrgs("o1", "o2");
 			await insertMember("shared", ["o1", "o2"]);
@@ -607,6 +653,31 @@ describe("unblocking an organization", () => {
 			// The block still accounts for its member.
 			expect((await unblock("o1")).status).toBe(200);
 			expect(await user("m1")).toEqual(ACTIVE);
+		});
+
+		it("never makes the block restore a member staff gave the same reason", async () => {
+			await insertOrgs("o1");
+			await insertMember("m1", ["o1"]);
+			await insertMember("m2", ["o1"]);
+			await block("o1");
+			await deactivateByHand("m1");
+			expect((await changeReason("o1", DISPUTE)).status).toBe(200);
+			expect(await user("m2")).toEqual({
+				status: "deactivated",
+				blockReason: DISPUTE,
+			});
+			expect(await preview("o1")).toMatchObject({
+				recorded: ["m2"],
+				unaccounted: ["m1"],
+			});
+			// Nor after another change.
+			expect((await changeReason("o1", ACTIVITY)).status).toBe(200);
+			expect((await changeReason("o1", DISPUTE)).status).toBe(200);
+			expect((await unblock("o1")).body.restoredUserIds).toEqual(["m2"]);
+			expect(await user("m1")).toEqual({
+				status: "deactivated",
+				blockReason: DISPUTE,
+			});
 		});
 
 		it("never puts the old free text in the customer log", async () => {

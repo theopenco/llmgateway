@@ -269,7 +269,8 @@ export async function previewUnblock(
 /**
  * A member who stays deactivated passes to a block that still holds them, so
  * lifting that one restores them, and is shown its reason. A block from before
- * records has no list to pass them to: they are picked when it is lifted.
+ * records has no list to pass them to: they are picked when it is lifted. The
+ * retention of sign-in records still counts from the block they came from.
  */
 async function leaveToHolder(
 	tx: DbTransaction,
@@ -560,7 +561,8 @@ export function describeUnblock(
  * Changes the reason a blocked organization shows its customer without
  * unblocking it, together with the organizations blocked with it and the
  * members those blocks deactivated. Members no record accounts for keep the
- * reason they have.
+ * reason they have, and so does a listed one whose reason staff changed: that
+ * member is no longer the block's to restore.
  */
 export async function updateOrganizationBlockReason(
 	organizationId: string,
@@ -598,7 +600,17 @@ export async function updateOrganizationBlockReason(
 		if (plan.closingBlockIds.length > 0) {
 			await tx
 				.update(b)
-				.set({ customerReason: reason })
+				.set({
+					customerReason: reason,
+					// Members whose reason staff changed leave the list: if it equals
+					// the new one, an unblock would take them for the block's own.
+					deactivatedUserIds: userIds.length
+						? sql`array(
+								select listed.id from unnest(${b.deactivatedUserIds}) as listed(id)
+								where ${inArray(sql`listed.id`, userIds)}
+							)`
+						: [],
+				})
 				.where(
 					and(
 						inArray(b.id, plan.closingBlockIds),

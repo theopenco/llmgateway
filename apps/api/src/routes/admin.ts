@@ -10898,8 +10898,7 @@ async function blockOrganizationById(
 		let activeMembers: { id: string }[] = [];
 		if (memberUserIds.length > 0) {
 			// The members this block switches off. Those already deactivated keep
-			// their reason; an unblock of whatever deactivated them leaves them to
-			// this block.
+			// their reason, which ties them to the block that lists them.
 			activeMembers = await tx
 				.select({ id: tables.user.id })
 				.from(tables.user)

@@ -132,6 +132,14 @@ export async function cleanupExpiredSignInRecords(
 					and(
 						gte(b.createdAt, cutoff),
 						sql`${u.id} = any(${b.deactivatedUserIds})`,
+						// Not a block the member was only passed to, by an unblock of the
+						// earlier one that still held them when it was made.
+						sql`not exists (
+							select 1 from ${b} as earlier
+							where ${u.id} = any(earlier.deactivated_user_ids)
+								and earlier.created_at < ${b.createdAt}
+								and coalesce(earlier.unblocked_at, 'infinity') > ${b.createdAt}
+						)`,
 					),
 				),
 		),

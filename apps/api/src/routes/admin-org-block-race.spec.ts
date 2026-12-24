@@ -1,5 +1,8 @@
 /**
- * Timed races between a reviewer's decision and an admin's cascade: the
+ * Operations that overlap, first in a fixed order: each waits at a lock or a
+ * step the test holds, so these fail every time a guard is missing.
+ *
+ * Then timed races between a reviewer's decision and an admin's cascade: the
  * decision lands 0 to 40 ms after the admin operation starts. A confirmed
  * suspension must survive a cascade unblock, and a dismissal must not leave
  * the suspension state behind a cascade block.
@@ -13,7 +16,10 @@ import { createTestUser, deleteAll } from "@/testing.js";
 import {
 	db,
 	decideChildSafetyReviewCase,
+	eq,
+	lockOrganizationBlocks,
 	openChildSafetyReviewCase,
+	sql,
 	tables,
 } from "@llmgateway/db";
 import { CHILD_SAFETY_REVIEW_BLOCK_REASON } from "@llmgateway/shared/child-safety-review";
@@ -41,9 +47,13 @@ let cookie: string;
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-async function adminRequest(path: string, body: Record<string, unknown>) {
+async function adminRequest(
+	path: string,
+	body: Record<string, unknown>,
+	method = "POST",
+) {
 	const res = await app.request(`/admin/organizations/${path}`, {
-		method: "POST",
+		method,
 		headers: { Cookie: cookie, "Content-Type": "application/json" },
 		body: JSON.stringify(body),
 	});
@@ -109,7 +119,20 @@ async function state(organizationId: string, caseId: string) {
 	};
 }
 
-describe("organization blocks against review decisions, timed", () => {
+/** Waits until that many statements of this database wait for a lock. */
+async function untilWaiting(count: number) {
+	await vi.waitFor(
+		async () => {
+			const result = await db.execute<{ count: number }>(
+				sql`select count(*)::int as count from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'`,
+			);
+			expect(result.rows[0]?.count).toBe(count);
+		},
+		{ timeout: 10_000, interval: 10 },
+	);
+}
+
+describe("overlapping organization blocks", () => {
 	beforeAll(async () => {
 		process.env.ADMIN_FULL_ACCESS_EMAILS = "admin@example.com";
 		cookie = await createTestUser();
@@ -118,6 +141,93 @@ describe("organization blocks against review decisions, timed", () => {
 
 	afterAll(async () => {
 		await deleteAll();
+	});
+
+	it("an unblock waits for the review decision in flight", async () => {
+		const { p, x } = await setUp("order-confirm");
+		const caseId = await openCase(x, false);
+		expect(await adminRequest(`${p}/block`, BLOCK)).toBe(200);
+		// The decision locks the organization, then waits for its case here.
+		const { decided, unblocked } = await db.transaction(async (tx) => {
+			const c = tables.childSafetyReviewCase;
+			await tx.select().from(c).where(eq(c.id, caseId)).for("update");
+			const decision = decideChildSafetyReviewCase(
+				caseId,
+				"suspend",
+				REVIEWER,
+				null,
+			);
+			await untilWaiting(1);
+			const unblock = adminRequest(`${p}/unblock`, {
+				internalComment: "Race",
+			});
+			await untilWaiting(2);
+			return { decided: { decision }, unblocked: { unblock } };
+		});
+		await decided.decision;
+		expect(await unblocked.unblock).toBe(200);
+		expect(await state(x, caseId)).toEqual({
+			suspendedState: true,
+			status: "inactive",
+			caseStatus: "suspended",
+		});
+	});
+
+	const COMMENT = { internalComment: "Race" };
+	const DISABLE = { status: "deleted", category: "other", ...COMMENT };
+	it.each([
+		["block", "active", "block", "POST", BLOCK],
+		["disable", "active", "status", "PATCH", DISABLE],
+		["unblock", "deleted", "unblock", "POST", COMMENT],
+		["re-enable", "deleted", "status", "PATCH", { status: "active" }],
+		[
+			"reason change",
+			"deleted",
+			"block-reason",
+			"PATCH",
+			{ reason: "Activity that violates our Terms of Use" },
+		],
+	])(
+		"a %s waits for another block or unblock",
+		async (name, before, path, method, body) => {
+			const { p } = await setUp(`order-lock-${name.replace(" ", "-")}`);
+			if (before === "deleted") {
+				expect(await adminRequest(`${p}/block`, BLOCK)).toBe(200);
+			}
+			const { request } = await db.transaction(async (tx) => {
+				await lockOrganizationBlocks(tx);
+				const pending = adminRequest(`${p}/${path}`, body, method);
+				await untilWaiting(1);
+				const org = await db.query.organization.findFirst({
+					where: { id: { eq: p } },
+					columns: { status: true },
+				});
+				expect(org?.status).toBe(before);
+				return { request: { pending } };
+			});
+			expect(await request.pending).toBe(200);
+		},
+	);
+
+	it("an unblock ends the cascade of the block it lifts", async () => {
+		const { p, x } = await setUp("order-cascade");
+		await db
+			.update(tables.organization)
+			.set({ stripeSubscriptionId: "sub-order-cascade" })
+			.where(eq(tables.organization.id, x));
+		// Between the block of P and the one of X that follows from it.
+		let unblocked: number | undefined;
+		stripeMock.subscriptions.cancel.mockImplementationOnce(async () => {
+			unblocked = await adminRequest(`${p}/unblock`, COMMENT);
+			return { status: "canceled" };
+		});
+		expect(await adminRequest(`${p}/block`, BLOCK)).toBe(200);
+		expect(unblocked).toBe(200);
+		const orgs = await db.query.organization.findMany({
+			where: { id: { in: [p, x] } },
+			columns: { status: true },
+		});
+		expect(orgs).toEqual([{ status: "active" }, { status: "active" }]);
 	});
 
 	it(`keeps a confirmed suspension through a cascade unblock (${TRIALS} trials)`, async () => {
