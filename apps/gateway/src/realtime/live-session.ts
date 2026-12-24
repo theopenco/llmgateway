@@ -152,7 +152,7 @@ export class LiveProxySession {
 	private bytesIn = 0;
 	private bytesOut = 0;
 	private sessionSpend = new Decimal(0);
-	/** Charges the gates have not run for yet. */
+	/** Charges not checked against the rate limit yet. */
 	private uncheckedCharges = 0;
 	/** When the gates last read the account. */
 	private accountReadAt = Date.now();
@@ -284,7 +284,19 @@ export class LiveProxySession {
 				void renewRealtimeLease(this.lease);
 			}, LEASE_HEARTBEAT_INTERVAL_MS),
 		);
-		this.timers.push(setInterval(() => this.runGates(), GATE_INTERVAL_MS));
+		this.timers.push(
+			setInterval(() => {
+				// Here, because a check that hangs never gets to its end.
+				if (Date.now() - this.accountReadAt > MAX_UNREAD_ACCOUNT_MS) {
+					this.refuse(
+						"gate_unavailable",
+						"Unable to verify account state. Reconnect to start a new session.",
+					);
+					return;
+				}
+				this.runGates();
+			}, GATE_INTERVAL_MS),
+		);
 	}
 
 	// --- Client → upstream ---
@@ -517,28 +529,16 @@ export class LiveProxySession {
 			return;
 		}
 		this.gateRunning = true;
-		const afterCharge = this.uncheckedCharges > 0;
-		if (afterCharge) {
-			this.uncheckedCharges--;
-		}
-		void this.enforceLimits(afterCharge)
+		void this.enforceLimits()
 			.catch((error: unknown) => {
-				logger.error("Live account gate failed", error as Error);
-				// Between charges, a failed read is tried again.
-				if (afterCharge) {
-					this.endSession(1011, "internal_error");
-				}
+				logger.error(
+					"Live account gate failed; closing session",
+					error as Error,
+				);
+				this.endSession(1011, "internal_error");
 			})
 			.finally(() => {
 				this.gateRunning = false;
-				if (Date.now() - this.accountReadAt > MAX_UNREAD_ACCOUNT_MS) {
-					this.refuse(
-						"gate_unavailable",
-						"Unable to verify account state. Reconnect to start a new session.",
-					);
-				} else if (this.uncheckedCharges > 0) {
-					this.runGates();
-				}
 			});
 	}
 
@@ -613,7 +613,7 @@ export class LiveProxySession {
 	 * Re-run the account gates after each charge. Live bills for as long as
 	 * the session is open, so every failure ends it. A timer runs them too.
 	 */
-	private async enforceLimits(afterCharge: boolean): Promise<void> {
+	private async enforceLimits(): Promise<void> {
 		if (this.finalized || this.pendingClose) {
 			return;
 		}
@@ -640,7 +640,7 @@ export class LiveProxySession {
 		if (this.preflight.usedMode === "credits") {
 			// Between charges the balance is enough: it follows within seconds, and
 			// what is not settled yet takes a read of the log.
-			const available = afterCharge
+			const available = this.uncheckedCharges
 				? await availableCredits(
 						this.preflight.project.organizationId,
 						authorization.organization,
@@ -654,20 +654,21 @@ export class LiveProxySession {
 				return;
 			}
 		}
-		// Counts a charge as one request. Between charges a session makes none.
-		if (!afterCharge) {
-			return;
-		}
-		const rateLimit = await checkProviderRateLimit(
-			this.preflight.project.organizationId,
-			this.preflight.match.mapping.providerId,
-			this.preflight.match.modelId,
-		);
-		if (!rateLimit.allowed) {
-			this.refuse(
-				"rate_limit_exceeded",
-				`Provider rate limit exceeded${rateLimit.retryAfter ? `; retry after ${rateLimit.retryAfter}s` : ""}.`,
+		// Each charge counts as one request. Between charges a session makes none.
+		while (this.uncheckedCharges > 0) {
+			this.uncheckedCharges--;
+			const rateLimit = await checkProviderRateLimit(
+				this.preflight.project.organizationId,
+				this.preflight.match.mapping.providerId,
+				this.preflight.match.modelId,
 			);
+			if (!rateLimit.allowed) {
+				this.refuse(
+					"rate_limit_exceeded",
+					`Provider rate limit exceeded${rateLimit.retryAfter ? `; retry after ${rateLimit.retryAfter}s` : ""}.`,
+				);
+				return;
+			}
 		}
 	}
 

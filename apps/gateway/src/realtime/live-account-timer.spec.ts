@@ -156,13 +156,17 @@ describe("an open live session", () => {
 		});
 	}
 
-	/** Runs the next check to its end. */
-	async function check() {
-		await startCheck();
+	async function finishCheck() {
+		await vi.waitFor(() => expect(authorizeAccount).toHaveBeenCalled());
 		await Promise.allSettled(
 			vi.mocked(authorizeAccount).mock.results.map(({ value }) => value),
 		);
 		await setImmediate();
+	}
+
+	async function check() {
+		await startCheck();
+		await finishCheck();
 	}
 
 	const organization = eq(tables.organization.id, "org-id");
@@ -239,29 +243,35 @@ describe("an open live session", () => {
 		);
 	});
 
-	test.each([
-		["project access", memberHasEffectiveProjectAccess],
-		["provider policy", getEffectiveProviders],
-		["key rules", findActiveIamRules],
-	])("ends only after 30 seconds without its %s", async (_, read) => {
-		await db
-			.update(tables.organization)
-			.set({ providerCompliancePolicy: { enabled: true } })
-			.where(organization);
-		const { client, events, expectOpen } = await startSession();
-		const failing = vi.mocked(read as () => Promise<unknown>);
-		failing.mockClear();
-		failing.mockRejectedValue(new Error("db down"));
-		await check();
-		expect(failing).toHaveBeenCalled();
-		await expectOpen();
+	const fails = async () => await Promise.reject(new Error("db down"));
+	const hangs = async () => await new Promise(() => undefined);
+	test.each<[string, unknown, () => Promise<unknown>]>([
+		["project access fails", memberHasEffectiveProjectAccess, fails],
+		["project access hangs", memberHasEffectiveProjectAccess, hangs],
+		["provider policy fails", getEffectiveProviders, fails],
+		["key rules fail", findActiveIamRules, fails],
+	])(
+		"ends after 30 seconds in which a read of its %s",
+		async (_, read, how) => {
+			await db
+				.update(tables.organization)
+				.set({ providerCompliancePolicy: { enabled: true } })
+				.where(organization);
+			const { client, events, expectOpen } = await startSession();
+			const failing = vi.mocked(read as () => Promise<unknown>);
+			failing.mockClear();
+			failing.mockImplementation(how);
+			await startCheck();
+			await vi.waitFor(() => expect(failing).toHaveBeenCalled());
+			await expectOpen();
 
-		const now = Date.now();
-		vi.spyOn(Date, "now").mockReturnValue(now + 31_000);
-		await startCheck();
-		await vi.waitFor(() => expect(client.readyState).toBe(WebSocket.CLOSED));
-		expect(events.at(-2)?.error?.code).toBe("gate_unavailable");
-	});
+			const now = Date.now();
+			vi.spyOn(Date, "now").mockReturnValue(now + 31_000);
+			await vi.advanceTimersByTimeAsync(5000);
+			await vi.waitFor(() => expect(client.readyState).toBe(WebSocket.CLOSED));
+			expect(events.at(-2)?.error?.code).toBe("gate_unavailable");
+		},
+	);
 
 	test("counts every charge against a rate limit, and nothing else", async () => {
 		const target = ["org-id", "openai", "gpt-live-1.2"] as const;
@@ -271,27 +281,15 @@ describe("an open live session", () => {
 			.values({ organizationId, provider, model, maxRpm: 2 });
 		const { client, events, expectOpen, providerSends } = await startSession();
 		const charge = async (seconds: number) => {
+			vi.mocked(authorizeAccount).mockClear();
 			providerSends({ type: "session.usage.updated", usage: { seconds } });
-			await vi.waitFor(() =>
-				expect(
-					events.filter(({ type }) => type === "session.usage.updated"),
-				).toHaveLength(seconds),
-			);
+			await finishCheck();
 		};
 
-		// Two charges come in while a check is running.
-		let finishCheck: (() => void) | undefined;
-		vi.mocked(memberHasEffectiveProjectAccess).mockImplementationOnce(
-			async () =>
-				await new Promise((resolve) => {
-					finishCheck = () => resolve(true);
-				}),
-		);
-		await startCheck();
-		await vi.waitFor(() => expect(finishCheck).toBeDefined());
+		// The next check counts what this one cannot.
+		vi.mocked(memberHasEffectiveProjectAccess).mockImplementationOnce(fails);
 		await charge(1);
 		await charge(2);
-		finishCheck!();
 		await vi.waitFor(async () =>
 			expect(await peekProviderRateLimit(...target)).toMatchObject({
 				rateLimited: true,

@@ -136,19 +136,24 @@ export async function authorizeAccount(
 	// session is open, and a session may live for the whole duration limit.
 	// Re-evaluating them per billable unit makes a revoked model, IP range or
 	// provider take effect within one turn, as it would for HTTP requests.
-	const iamValidation = await validateRequestModelAccess({
-		apiKey: freshKey,
-		organizationId: preflight.project.organizationId,
-		providerAccessRestriction: freshOrg.providerAccessRestriction,
-		requestedModel: match.modelId,
-		requestedProvider: match.mapping.providerId,
-		requestedModelAlias: getRequestedModelAlias(
-			input.requestedModel,
-			match.modelId,
-		),
-		activeModelInfo: match.modelDef,
-		clientIp: preflight.clientIp,
-	});
+	let iamValidation;
+	try {
+		iamValidation = await validateRequestModelAccess({
+			apiKey: freshKey,
+			organizationId: preflight.project.organizationId,
+			providerAccessRestriction: freshOrg.providerAccessRestriction,
+			requestedModel: match.modelId,
+			requestedProvider: match.mapping.providerId,
+			requestedModelAlias: getRequestedModelAlias(
+				input.requestedModel,
+				match.modelId,
+			),
+			activeModelInfo: match.modelDef,
+			clientIp: preflight.clientIp,
+		});
+	} catch (error) {
+		return gateUnavailable(error);
+	}
 	if (!iamValidation.allowed) {
 		return {
 			ok: false,
