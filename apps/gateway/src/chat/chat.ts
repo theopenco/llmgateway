@@ -127,6 +127,7 @@ import {
 	calculateDataStorageCost,
 	errorFinishReasonDetails,
 	getUnifiedFinishReason,
+	holdWalletCost,
 	isContentFilterFinishReason,
 	isLengthLimitFinishReason,
 	insertLog as _insertLog,
@@ -194,7 +195,7 @@ import {
 	createSmartRoutingSessionStore,
 	type SmartRoutingSessionStore,
 } from "@/lib/smart-routing-session.js";
-import { assertSpendLimit } from "@/lib/spend-limit.js";
+import { assertSpendLimit, EMPTY_WALLET_MESSAGE } from "@/lib/spend-limit.js";
 import {
 	assertSpendHold,
 	estimateMaxRequestCostUsd,
@@ -228,6 +229,7 @@ import {
 	getDynamicRouteBaselineCandidates,
 	isRoutedRequestedModel,
 	prefetchRoutingBaselineDiscounts,
+	resolveByResolution,
 	type RoutingBaselineCandidate,
 	isBilledFailureFinishReason,
 	isRefusalFinishReason,
@@ -382,6 +384,14 @@ import {
 	mappingSupportsAnthropicSafeguards,
 } from "./tools/anthropic-safeguards.js";
 import { buildRoutingAttempt } from "./tools/build-routing-attempt.js";
+import {
+	canceledStreamOutputTokens,
+	type ImageReport,
+	measureStreamedOutput,
+	nextImageReport,
+	nextStreamedOutputCount,
+	type StreamedOutputCount,
+} from "./tools/canceled-stream-output-tokens.js";
 import {
 	checkContentFilter,
 	getContentFilterMethod,
@@ -1877,6 +1887,7 @@ function replayProviderResponse(
 	replayChunks: Uint8Array[],
 	timing?: ProviderStreamTiming,
 ) {
+	let failure: { error: unknown } | null = null;
 	const replayStream = new ReadableStream<Uint8Array>({
 		async start(controller) {
 			try {
@@ -1898,7 +1909,14 @@ function replayProviderResponse(
 
 				controller.close();
 			} catch (error) {
-				controller.error(error);
+				failure = { error };
+			}
+		},
+		// Runs once the queue is empty: erroring earlier would drop events already
+		// received, such as the final usage.
+		pull(controller) {
+			if (failure) {
+				controller.error(failure.error);
 			}
 		},
 		async cancel(reason) {
@@ -8364,23 +8382,22 @@ chat.openapi(completions, async (c) => {
 			// starting balance, and sponsorship must not become a way around it.
 			if (!sponsoredOnboarding) {
 				throw new HTTPException(402, {
-					message: `Organization ${organization.id} has insufficient credits`,
+					message: endUserWallet
+						? EMPTY_WALLET_MESSAGE
+						: `Organization ${organization.id} has insufficient credits`,
 				});
 			}
 		}
 
 		// Per-org daily/monthly USD spend caps. Applies to regular pay-as-you-go
 		// orgs only (kind/enterprise/enabled gates live inside checkSpendLimit);
-		// free models are exempt. Wallet-funded end-user sessions are too: their
-		// inference debits the wallet, not org credits, so the developer org's
-		// cap must not reject independently funded wallets.
-		if (!endUserWallet) {
-			await assertSpendLimit(
-				c,
-				organization,
-				((finalModelInfo ?? modelInfo) as ModelDefinition).free === true,
-			);
-		}
+		// free models are exempt. For wallet-funded end-user sessions, the hold
+		// below checks the part the wallet cannot cover.
+		await assertSpendLimit(
+			c,
+			organization,
+			((finalModelInfo ?? modelInfo) as ModelDefinition).free === true,
+		);
 
 		if (usedProvider === "llmgateway") {
 			throw new HTTPException(400, {
@@ -8499,15 +8516,12 @@ chat.openapi(completions, async (c) => {
 			// This path bills org credits with a platform credential exactly like
 			// the `credits` branch above, so it needs the same spend-cap gate —
 			// otherwise a capped org could keep spending simply by using a hybrid
-			// project with no matching provider key. Wallet-funded sessions are
-			// exempt, as above.
-			if (!endUserWallet) {
-				await assertSpendLimit(
-					c,
-					organization,
-					isModelTrulyFree((finalModelInfo ?? modelInfo) as ModelDefinition),
-				);
-			}
+			// project with no matching provider key.
+			await assertSpendLimit(
+				c,
+				organization,
+				isModelTrulyFree((finalModelInfo ?? modelInfo) as ModelDefinition),
+			);
 			// Check regular credits, dev plan credits, and chat plan credits.
 			await assertDevPlanPremiumCapNotExceeded(
 				organization,
@@ -8924,6 +8938,9 @@ chat.openapi(completions, async (c) => {
 			await publishLog(tieredContentFilter, logData, options);
 			return;
 		}
+		const id = logData.id ?? shortid();
+		logData = { ...logData, id };
+		await holdWalletCost(logData, id);
 		// Never hold the response for a background evaluation: publish the row
 		// once it settles.
 		const deferredWrite = Promise.all([
@@ -10592,22 +10609,25 @@ chat.openapi(completions, async (c) => {
 	// Hold this request's worst-case cost while it runs, so a burst admitted
 	// together cannot outspend the balance or cap headroom before billing
 	// settles (see spend-reservation.ts). Only requests billed to org credits
-	// through a platform credential; BYOK, wallet-funded, sponsored and free
-	// requests never debit the org.
+	// or an end-user wallet through a platform credential; BYOK, sponsored and
+	// free requests never debit the org.
 	const holdProvider = usedProvider;
 	if (
 		holdProvider &&
 		project.mode !== "api-keys" &&
 		!providerKey &&
-		!endUserWallet &&
 		!sponsoredOnboarding &&
 		!isModelTrulyFree((finalModelInfo ?? modelInfo) as ModelDefinition)
 	) {
 		const holdOrganization = organization;
 		await assertSpendHold(c, {
 			org: holdOrganization,
-			availableCreditsUsd:
-				getAvailableCredits(holdOrganization).totalAvailableCredits,
+			...(endUserWallet
+				? { wallet: endUserWallet }
+				: {
+						availableCreditsUsd:
+							getAvailableCredits(holdOrganization).totalAvailableCredits,
+					}),
 			estimate: async () => {
 				// Model-aware, so image and file inputs count (the routing
 				// estimate is text-only).
@@ -13043,6 +13063,23 @@ chat.openapi(completions, async (c) => {
 				let finishReason: string | null = null;
 				let promptTokens = null;
 				let completionTokens: number | null = null;
+				let lastOutputCount: StreamedOutputCount | null = null;
+				let imageReport: ImageReport | null = null;
+				const tokensPerImage = () =>
+					resolveByResolution(
+						getUsedProviderMapping()?.imageOutputTokensByResolution,
+						image_config?.image_size,
+					);
+				const streamedOutput = () =>
+					measureStreamedOutput({
+						text: fullContent + fullRefusal,
+						reasoning: fullReasoningContent,
+						toolCalls: streamingToolCalls,
+						imageCount: outputImageCount,
+						imageByteSize,
+						tokensPerImage: tokensPerImage(),
+						imageReport,
+					});
 				let totalTokens = null;
 				let reasoningTokens: number | null = null;
 				let cachedTokens: number | null = null;
@@ -14521,6 +14558,36 @@ chat.openapi(completions, async (c) => {
 								if (usage.completionTokens !== null) {
 									completionTokens = usage.completionTokens;
 								}
+								if (usage.imageOutputTokens !== null) {
+									imageOutputTokens = usage.imageOutputTokens;
+									imageReport = nextImageReport(
+										imageReport,
+										usage.imageOutputTokens,
+										outputImageCount,
+										tokensPerImage(),
+										Object.values(
+											getUsedProviderMapping()?.imageOutputTokensByResolution ??
+												{},
+										),
+									);
+								}
+								if (usage.reportedCompletionTokens !== null) {
+									// The event's own output was added above, so it is covered,
+									// except images beyond the image tokens it reports.
+									const covered = streamedOutput();
+									if (usage.imageOutputTokens !== null) {
+										covered.imageTokens = usage.imageOutputTokens;
+									}
+									lastOutputCount = nextStreamedOutputCount(
+										lastOutputCount,
+										{
+											tokens: usage.reportedCompletionTokens,
+											reasoningTokens: usage.reasoningTokens,
+											isOpening: data.type === "message_start",
+										},
+										covered,
+									);
+								}
 								if (usage.totalTokens !== null) {
 									totalTokens = usage.totalTokens;
 								}
@@ -14548,11 +14615,10 @@ chat.openapi(completions, async (c) => {
 								if (usage.imageInputTokens !== null) {
 									imageInputTokens = usage.imageInputTokens;
 								}
-								if (usage.imageOutputTokens !== null) {
-									imageOutputTokens = usage.imageOutputTokens;
-								}
 								if (
 									usage.totalTokens === null &&
+									(usage.promptTokens !== null ||
+										usage.completionTokens !== null) &&
 									promptTokens !== null &&
 									completionTokens !== null
 								) {
@@ -14862,6 +14928,32 @@ chat.openapi(completions, async (c) => {
 
 						calculatedTotalTokens =
 							(calculatedPromptTokens ?? 0) + (calculatedCompletionTokens ?? 0);
+					}
+
+					if (canceled) {
+						const delivered = streamedOutput();
+						if (imageReport) {
+							imageOutputTokens = delivered.imageTokens;
+						}
+						const outputTokens = canceledStreamOutputTokens({
+							lastCount: lastOutputCount,
+							delivered,
+							maxOutput:
+								Math.min(
+									preparedMaxOutputTokens(requestBody) ?? Infinity,
+									getUsedProviderMapping()?.maxOutput ?? Infinity,
+								) * (n ?? 1),
+						});
+						if (outputTokens !== completionTokens) {
+							calculatedCompletionTokens = outputTokens;
+							// A reported total can hold tokens that are in neither count, such
+							// as Gemini's tool-use prompt.
+							calculatedTotalTokens =
+								Math.max(
+									(totalTokens ?? 0) - (completionTokens ?? 0),
+									calculatedPromptTokens ?? 0,
+								) + (outputTokens ?? 0);
+						}
 					}
 
 					// Approximate reasoning tokens when the provider streamed reasoning

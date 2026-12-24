@@ -18,6 +18,7 @@ import {
 	returnMarginPayout,
 	runDataStream,
 	sendMarginPayout,
+	settleWalletSpend,
 } from "@llmgateway/actions";
 import {
 	ackClaimed,
@@ -77,11 +78,13 @@ import {
 	calculateFees,
 	getRemainingDailyAllowance,
 	getRemainingPremiumWeeklyAllowance,
+	isCappedOrg,
 	isCreditTopUpAmountInRange,
 	isDailyWindowExpired,
 	isLoungeSource,
 	isPremiumWeekExpired,
 	usedModelBaseId,
+	VIDEO_WALLET_DEBIT_PENDING_KEY,
 } from "@llmgateway/shared";
 import {
 	getLogRetentionCutoff,
@@ -161,6 +164,10 @@ import { checkProviderCostAlerts } from "./services/provider-cost-alerts.js";
 import { syncProviderKeyModels } from "./services/provider-key-model-sync.js";
 import { tearDownPendingProviderKeys } from "./services/provider-key-teardown.js";
 import { runRoutingBaselineBackfillStep } from "./services/routing-baseline-backfill.js";
+import {
+	cleanupExpiredSignInRecords,
+	copyNewSessionsToSignInRecords,
+} from "./services/sign-in-record-retention.js";
 import {
 	backfillHistoryIfNeeded,
 	backfillHourlyHistoryIfNeeded,
@@ -1361,6 +1368,8 @@ export async function batchProcessLogs(): Promise<number> {
 		endCustomerId: string;
 		balance: string;
 	}> = [];
+	// Settled in Redis after the transaction commits.
+	const walletSettlements: Array<Parameters<typeof settleWalletSpend>> = [];
 
 	try {
 		// Only batches that actually commit count toward processedCount, so a
@@ -1445,10 +1454,30 @@ export async function batchProcessLogs(): Promise<number> {
 			const logIds: string[] = [];
 			// LLM SDK: end-user wallet costs are accumulated separately and
 			// debited from wallet.balance (not organization.credits). Keyed by
-			// walletId; we keep a representative logId per wallet to link the
-			// usage_debit ledger row back to a gateway log.
+			// walletId; the first logId per wallet links the usage_debit
+			// ledger row back to a gateway log.
 			const walletCosts = new Map<string, Decimal>();
-			const walletLogIds = new Map<string, string>();
+			const walletLogIds = new Map<string, string[]>();
+			const addOrgCost = (
+				orgId: string,
+				bucket: "chat" | "other",
+				amount: Decimal,
+				premium: boolean,
+			) => {
+				const existing = orgCosts.get(orgId) ?? {
+					chat: new Decimal(0),
+					other: new Decimal(0),
+					chatPremium: new Decimal(0),
+					otherPremium: new Decimal(0),
+				};
+				existing[bucket] = existing[bucket].plus(amount);
+				if (premium) {
+					const premiumBucket =
+						bucket === "chat" ? "chatPremium" : "otherPremium";
+					existing[premiumBucket] = existing[premiumBucket].plus(amount);
+				}
+				orgCosts.set(orgId, existing);
+			};
 			// Upstream provider spend attributed per provider_key row (BYOK and
 			// managed alike). Uses the raw `cost` column — what the credential
 			// spends at the provider — not billingCost, which carries plan/margin
@@ -1543,21 +1572,8 @@ export async function batchProcessLogs(): Promise<number> {
 
 				const sourceBucket = isChatSource(row.source) ? "chat" : "other";
 
-				const addToBucket = (amount: Decimal, premium: boolean) => {
-					const existing = orgCosts.get(row.organization_id) ?? {
-						chat: new Decimal(0),
-						other: new Decimal(0),
-						chatPremium: new Decimal(0),
-						otherPremium: new Decimal(0),
-					};
-					existing[sourceBucket] = existing[sourceBucket].plus(amount);
-					if (premium) {
-						const premiumBucket =
-							sourceBucket === "chat" ? "chatPremium" : "otherPremium";
-						existing[premiumBucket] = existing[premiumBucket].plus(amount);
-					}
-					orgCosts.set(row.organization_id, existing);
-				};
+				const addToBucket = (amount: Decimal, premium: boolean) =>
+					addOrgCost(row.organization_id, sourceBucket, amount, premium);
 
 				// Data retention storage is billed separately from inference (log.cost
 				// never includes it), so it is deducted from org credits for every
@@ -1621,9 +1637,10 @@ export async function batchProcessLogs(): Promise<number> {
 							row.end_customer_wallet_id,
 							currentWalletCost.plus(apiKeyCost),
 						);
-						if (!walletLogIds.has(row.end_customer_wallet_id)) {
-							walletLogIds.set(row.end_customer_wallet_id, row.id);
-						}
+						walletLogIds.set(row.end_customer_wallet_id, [
+							...(walletLogIds.get(row.end_customer_wallet_id) ?? []),
+							row.id,
+						]);
 						logIds.push(row.id);
 						continue;
 					}
@@ -1643,6 +1660,139 @@ export async function batchProcessLogs(): Promise<number> {
 				}
 
 				logIds.push(row.id);
+			}
+
+			// LLM SDK: debit end-user wallets and append usage_debit ledger rows.
+			// A wallet never goes below zero: what it cannot cover joins its
+			// organization's costs, so this runs before those are deducted.
+			// Every path locks the organization before the wallet. NO KEY UPDATE
+			// lets other transactions insert rows that reference the organization.
+			const debitedWalletIds = Array.from(walletCosts.keys());
+			const cappedOrgIds = new Set<string>();
+			const walletVideoIds = new Map<string | null, string[]>();
+			if (debitedWalletIds.length > 0) {
+				const owners = await tx
+					.select({
+						id: organization.id,
+						kind: organization.kind,
+						plan: organization.plan,
+					})
+					.from(organization)
+					.where(
+						inArray(
+							organization.id,
+							tx
+								.select({ id: tables.wallet.organizationId })
+								.from(tables.wallet)
+								.where(inArray(tables.wallet.id, debitedWalletIds)),
+						),
+					)
+					.orderBy(organization.id)
+					.for("no key update");
+				for (const owner of owners.filter(isCappedOrg)) {
+					cappedOrgIds.add(owner.id);
+				}
+				// The debit below replaces what finished videos still held.
+				const videos = await tx
+					.update(tables.videoJob)
+					.set({
+						upstreamCreateResponse: sql`${tables.videoJob.upstreamCreateResponse} - ${VIDEO_WALLET_DEBIT_PENDING_KEY}::text`,
+					})
+					.where(
+						inArray(tables.videoJob.logId, [...walletLogIds.values()].flat()),
+					)
+					.returning({
+						id: tables.videoJob.id,
+						walletId: tables.videoJob.endCustomerWalletId,
+					});
+				for (const { id, walletId } of videos) {
+					walletVideoIds.set(walletId, [
+						...(walletVideoIds.get(walletId) ?? []),
+						id,
+					]);
+				}
+			}
+			for (const [walletId, totalCost] of walletCosts.entries()) {
+				if (!totalCost.greaterThan(0)) {
+					continue;
+				}
+				const [lockedWallet] = await tx
+					.select()
+					.from(tables.wallet)
+					.where(eq(tables.wallet.id, walletId))
+					.for("no key update");
+
+				if (!lockedWallet) {
+					logger.warn(
+						`Wallet ${walletId} not found while debiting end-user usage`,
+					);
+					continue;
+				}
+
+				const prevBalance = new Decimal(lockedWallet.balance);
+				const walletCost = Decimal.min(totalCost, Decimal.max(0, prevBalance));
+				const shortfall = totalCost.minus(walletCost);
+				if (shortfall.greaterThan(0)) {
+					addOrgCost(lockedWallet.organizationId, "other", shortfall, false);
+					logger.info("Charged a wallet shortfall to the organization", {
+						walletId,
+						organizationId: lockedWallet.organizationId,
+						shortfall: shortfall.toString(),
+					});
+				}
+				const settlement: Parameters<typeof settleWalletSpend> = [
+					{ walletId, organizationId: lockedWallet.organizationId },
+					{
+						logIds: walletLogIds.get(walletId) ?? [],
+						videoIds: walletVideoIds.get(walletId),
+					},
+					shortfall,
+					lockedWallet,
+				];
+				if (cappedOrgIds.has(lockedWallet.organizationId)) {
+					walletSettlements.push(settlement);
+				}
+				if (!walletCost.greaterThan(0)) {
+					continue;
+				}
+
+				const newBalance = prevBalance.minus(walletCost);
+				[settlement[3]] = await tx
+					.update(tables.wallet)
+					.set({ balance: newBalance.toString() })
+					.where(eq(tables.wallet.id, walletId))
+					.returning({
+						balance: tables.wallet.balance,
+						updatedAt: tables.wallet.updatedAt,
+					});
+
+				// Emit a single low-balance event on the downward crossing.
+				if (
+					prevBalance.greaterThanOrEqualTo(WALLET_LOW_BALANCE_THRESHOLD) &&
+					newBalance.lessThan(WALLET_LOW_BALANCE_THRESHOLD)
+				) {
+					walletLowBalanceEvents.push({
+						projectId: lockedWallet.projectId,
+						walletId,
+						endCustomerId: lockedWallet.endCustomerId,
+						balance: newBalance.toString(),
+					});
+				}
+
+				await tx.insert(tables.walletLedger).values({
+					walletId,
+					endCustomerId: lockedWallet.endCustomerId,
+					organizationId: lockedWallet.organizationId,
+					type: "usage_debit",
+					amount: walletCost.negated().toString(),
+					balanceAfter: newBalance.toString(),
+					gatewayLogId: walletLogIds.get(walletId)?.[0] ?? null,
+					description: "AI usage",
+				});
+
+				logger.debug(
+					`Debited ${walletCost.toString()} from end-user wallet ${walletId}`,
+				);
 			}
 
 			// Batch update organization credits within the same transaction.
@@ -2060,62 +2210,6 @@ export async function batchProcessLogs(): Promise<number> {
 			// deductedOrgIds is populated inside the loop above — only orgs
 			// with actual regular-credit deductions are included.
 
-			// LLM SDK: debit end-user wallets and append usage_debit ledger
-			// rows. Kept fully separate from the org-credit path above so normal
-			// developer traffic is untouched.
-			for (const [walletId, totalCost] of walletCosts.entries()) {
-				if (!totalCost.greaterThan(0)) {
-					continue;
-				}
-				const costStr = totalCost.toString();
-				// Debit atomically and derive the resulting balance from the row we
-				// actually updated, so a concurrent top-up/reversal can't make
-				// balanceAfter or the low-balance crossing check stale.
-				const [updatedWallet] = await tx
-					.update(tables.wallet)
-					.set({
-						balance: sql`${tables.wallet.balance} - ${costStr}`,
-					})
-					.where(eq(tables.wallet.id, walletId))
-					.returning();
-
-				if (!updatedWallet) {
-					logger.warn(
-						`Wallet ${walletId} not found while debiting end-user usage`,
-					);
-					continue;
-				}
-
-				const newBalance = new Decimal(updatedWallet.balance);
-				const prevBalance = newBalance.plus(totalCost);
-
-				// Emit a single low-balance event on the downward crossing.
-				if (
-					prevBalance.greaterThanOrEqualTo(WALLET_LOW_BALANCE_THRESHOLD) &&
-					newBalance.lessThan(WALLET_LOW_BALANCE_THRESHOLD)
-				) {
-					walletLowBalanceEvents.push({
-						projectId: updatedWallet.projectId,
-						walletId,
-						endCustomerId: updatedWallet.endCustomerId,
-						balance: newBalance.toString(),
-					});
-				}
-
-				await tx.insert(tables.walletLedger).values({
-					walletId,
-					endCustomerId: updatedWallet.endCustomerId,
-					organizationId: updatedWallet.organizationId,
-					type: "usage_debit",
-					amount: totalCost.negated().toString(),
-					balanceAfter: newBalance.toString(),
-					gatewayLogId: walletLogIds.get(walletId) ?? null,
-					description: "AI usage",
-				});
-
-				logger.debug(`Debited ${costStr} from end-user wallet ${walletId}`);
-			}
-
 			// Apply referral earnings to referrer organizations
 			for (const [referrerOrgId, earnings] of referralEarnings.entries()) {
 				if (earnings.greaterThan(0)) {
@@ -2303,6 +2397,9 @@ export async function batchProcessLogs(): Promise<number> {
 
 		const settledOrgIds = Array.from(changedOrgIds);
 		void publishCreditChanges(settledOrgIds);
+		await Promise.all(
+			walletSettlements.map(async (args) => await settleWalletSpend(...args)),
+		);
 		await invalidateOrganizationsCache(settledOrgIds);
 
 		// Auto-deactivate provider keys that hit their spend limit. Goes through
@@ -3587,6 +3684,22 @@ async function runDataRetentionLoop() {
 				} catch (error) {
 					logger.error(
 						"Error deleting expired image hash records",
+						error instanceof Error ? error : new Error(String(error)),
+					);
+				}
+				try {
+					await copyNewSessionsToSignInRecords(isStopRequested);
+				} catch (error) {
+					logger.error(
+						"Error copying sessions to sign-in records",
+						error instanceof Error ? error : new Error(String(error)),
+					);
+				}
+				try {
+					await cleanupExpiredSignInRecords(new Date(), isStopRequested);
+				} catch (error) {
+					logger.error(
+						"Error deleting expired sign-in records",
 						error instanceof Error ? error : new Error(String(error)),
 					);
 				}

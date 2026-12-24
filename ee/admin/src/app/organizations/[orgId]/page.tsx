@@ -16,6 +16,7 @@ import {
 	Settings,
 	Shield,
 	ShieldBan,
+	StickyNote,
 	Users,
 } from "lucide-react";
 import Link from "next/link";
@@ -67,6 +68,7 @@ import { LegalHoldDialog } from "./legal-hold-dialog";
 import { LinkedAccountsTab } from "./linked-accounts-tab";
 import { ManageOrgDialog } from "./manage-org-dialog";
 import { MemberAccessTab } from "./member-access-tab";
+import { NotesTab } from "./notes-tab";
 import { OrgContentFilterActivity } from "./org-content-filter-activity";
 import { OrgCostByModel } from "./org-cost-by-model";
 import { OrgCostByModelTimeseries } from "./org-cost-by-model-timeseries";
@@ -784,6 +786,12 @@ export default async function OrganizationPage({
 						<Link2 className="mr-1.5 h-4 w-4" />
 						Linked Accounts
 					</OrganizationTabTrigger>
+					{isAdmin ? (
+						<OrganizationTabTrigger value="notes">
+							<StickyNote className="mr-1.5 h-4 w-4" />
+							Notes
+						</OrganizationTabTrigger>
+					) : null}
 					<OrganizationTabTrigger value="logs">
 						<List className="mr-1.5 h-4 w-4" />
 						Request Logs
@@ -1076,6 +1084,12 @@ export default async function OrganizationPage({
 						</p>
 					)}
 				</TabsContent>
+
+				{isAdmin ? (
+					<TabsContent value="notes">
+						<NotesTab orgId={orgId} />
+					</TabsContent>
+				) : null}
 
 				<TabsContent value="logs">
 					<LogsSection

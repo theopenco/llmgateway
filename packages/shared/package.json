@@ -51,6 +51,11 @@
 			"import": "./dist/image-generation-config.js",
 			"default": "./dist/image-generation-config.js"
 		},
+		"./knowledge-file": {
+			"types": "./dist/knowledge-file.d.ts",
+			"import": "./dist/knowledge-file.js",
+			"default": "./dist/knowledge-file.js"
+		},
 		"./image-dimensions": {
 			"types": "./dist/image-dimensions.d.ts",
 			"import": "./dist/image-dimensions.js",

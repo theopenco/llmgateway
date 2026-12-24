@@ -23,7 +23,7 @@ export default function PrivacyPage() {
 			<p>
 				<strong>Effective Date:</strong> April 26, 2026
 				<br />
-				<strong>Last Updated:</strong> December 23, 2026
+				<strong>Last Updated:</strong> December 24, 2026
 			</p>
 			<LegalSummary variant="privacy" />
 			<p>
@@ -207,7 +207,14 @@ export default function PrivacyPage() {
 				</li>
 				<li>
 					<strong>Logs and audit trails</strong> — kept for security and
-					integrity for up to 12 months
+					integrity for up to 12 months, except sign-in records
+				</li>
+				<li>
+					<strong>Sign-in records</strong> (the IP addresses and browser details
+					used to sign in to your account) — kept for up to 24 months after they
+					were last used or, if your account is deactivated, after the
+					deactivation, whichever is later, unless the law requires us to keep
+					them longer or another case described in the Base Policy applies
 				</li>
 			</ul>
 			<hr />

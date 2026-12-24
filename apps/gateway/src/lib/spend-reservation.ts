@@ -2,7 +2,15 @@ import { randomUUID } from "node:crypto";
 
 import { HTTPException } from "hono/http-exception";
 
-import { calculateCosts, recordLimitHit } from "@llmgateway/actions";
+import {
+	calculateCosts,
+	HOLD_HELPERS,
+	isWalletVideoHold,
+	recordLimitHit,
+	WALLET_HELPERS,
+	walletHoldArgs,
+	walletVersion,
+} from "@llmgateway/actions";
 import { redisClient } from "@llmgateway/cache";
 import {
 	gatewaySpendHoldReleasesTotal,
@@ -17,15 +25,20 @@ import {
 	isCappedOrg,
 	isSpendCapEnabled,
 	spendDailyKey,
+	spendHoldKey,
 	spendMonthlyKey,
 	type SpendCapOrg,
+	walletHoldKey,
 } from "@llmgateway/shared";
 
+import { findWalletByIdFresh } from "./cached-queries.js";
 import {
 	getCurrentInflightScope,
 	type InflightScope,
 	type ScopeSpendHold,
 } from "./inflight-scope.js";
+import { requestLogContext } from "./request-log-context.js";
+import { checkSpendLimit, endUserLimitError } from "./spend-limit.js";
 
 import type { ProviderModelMapping } from "@llmgateway/models";
 import type { Context } from "hono";
@@ -69,6 +82,9 @@ import type { Context } from "hono";
  *    still running. A crashed pod's holds lapse within one lease.
  * 3. Key TTL: the per-org hash expires two leases after its last write.
  *
+ * An end-user wallet pays first: its own hash holds what its requests may cost,
+ * and the org's hash only what the wallet cannot cover (see wallet-holds.ts).
+ *
  * Every failure path fails open (Redis errors, a slow reservation, a missing
  * price): the request runs without a hold, as before this feature.
  */
@@ -95,7 +111,9 @@ export type SpendHoldMode = "off" | "shadow" | "enforce";
 /**
  * `GATEWAY_SPEND_HOLD_MODE`: `enforce` rejects; `shadow` runs the same
  * admission without rejecting (a request enforce would reject runs without a
- * hold and is reported); `off` skips everything.
+ * hold and is reported); `off` skips everything. The same goes for a wallet's
+ * request with a part the wallet cannot cover once a cap is reached, reported
+ * as `shadow_cap_reached` instead of `shadow_rejected`.
  * Defaults to `shadow` so a deploy can be checked against real traffic
  * (`gateway_spend_holds_total{result="shadow_rejected"}`) before enforcing,
  * and to `off` under a test runner, where unrelated tests share the seeded
@@ -124,10 +142,6 @@ function getLeaseMs(): number {
 			getRateLimitEnvNumber("GATEWAY_SPEND_HOLD_LEASE_SECONDS", 90),
 		) * 1000,
 	);
-}
-
-export function spendHoldKey(organizationId: string): string {
-	return `spend_hold:${organizationId}`;
 }
 
 function toMicros(usd: number): number {
@@ -255,58 +269,48 @@ export async function estimateMaxRequestCostUsd(options: {
 		: null;
 }
 
-// Redis time, so pods with skewed clocks agree on expiry. Effects replication
-// is the default from Redis 7; the call keeps TIME-then-write scripts legal on
-// older servers. Times are floats and numbers are written with
-// tostring(math.floor(...)), never string.format('%d'): Lua builds with
-// 32-bit integers would truncate millisecond timestamps.
-const REDIS_NOW = `
-if redis.replicate_commands then redis.replicate_commands() end
-local t = redis.call('TIME')
-local now = tonumber(t[1]) * 1000.0 + math.floor(tonumber(t[2]) / 1000)
-`;
-
 // KEYS: hold hash, daily and monthly spend counters (read only when their cap
-// is set). ARGV: field, amount, lease ms, balance, daily cap, monthly cap
-// (micro-USD, '' = unchecked), enforce ('1'/'0'), admitted before ('1'/'0').
-// Values are "amountMicros|expiresAtMs"; expired or malformed holds are
-// dropped. The spend counters are read here, next to the holds, so a request
-// that settles between two commands is never missed by both. Over the
-// headroom nothing is written: enforce rejects, and shadow admits without a
-// hold, so later requests are judged as they would be under enforce.
+// is set), and the wallet's hold hash when one pays. ARGV: field, amount,
+// lease ms, balance, daily cap, monthly cap (micro-USD, '' = unchecked),
+// enforce ('1'/'0'), admitted before ('1'/'0'), and the wallet's balance
+// (micro-USD) and `updatedAt` (ms). The spend counters are read here, next to
+// the holds, so a request that settles between two commands is never missed by
+// both. Over the headroom nothing is written: enforce rejects, and shadow
+// admits without a hold, so later requests are judged as they would be under
+// enforce. A wallet's hash holds the whole amount and the organization's only
+// what the wallet cannot cover (see wallet-holds.ts).
 // Returns {admitted, failed headroom (0 none, 1 balance, 2 daily, 3 monthly),
-// other holds' micro-USD, other holds, pruned, written}.
-const RESERVE_SPEND_HOLD = `${REDIS_NOW}
+// other holds' micro-USD, other holds, pruned, written}, and with a wallet the
+// amount it cannot cover.
+const RESERVE_SPEND_HOLD = `${HOLD_HELPERS}${WALLET_HELPERS}
+local amount = tonumber(ARGV[2])
+local expires = now + tonumber(ARGV[3])
+local walletAmount = amount
+local own = nil
+if KEYS[4] then
+  setBalance(KEYS[4], ARGV[9], ARGV[10])
+  local stored = redis.call('HGET', KEYS[4], ARGV[1])
+  own = stored and read(KEYS[4], ARGV[1], stored) or nil
+  redis.call('HDEL', KEYS[4], ARGV[1])
+  local walletHeld, balance = share(KEYS[4], KEYS[1])
+  walletAmount = math.max(own or 0, amount)
+  amount = math.max(0, walletAmount - math.max(0, balance - walletHeld))
+end
 local entries = redis.call('HGETALL', KEYS[1])
 local held = 0
 local others = 0
-local pruned = 0
-local own = nil
 for i = 1, #entries, 2 do
-  local value = entries[i + 1]
-  local sep = string.find(value, '|', 1, true)
-  local amount = nil
-  local expires = nil
-  if sep then
-    amount = tonumber(string.sub(value, 1, sep - 1))
-    expires = tonumber(string.sub(value, sep + 1))
-  end
-  if amount == nil or expires == nil or expires <= now then
-    redis.call('HDEL', KEYS[1], entries[i])
-    pruned = pruned + 1
-  elseif entries[i] == ARGV[1] then
-    own = amount
-  else
-    held = held + amount
+  local value = read(KEYS[1], entries[i], entries[i + 1])
+  if value and entries[i] == ARGV[1] then
+    own = value
+    amount = math.max(own, amount)
+  elseif value then
+    held = held + value
     others = others + 1
   end
 end
-local amount = tonumber(ARGV[2])
-local lease = tonumber(ARGV[3])
 local reason = 0
-if own then
-  amount = math.max(own, amount)
-elseif others > 0 and ARGV[8] ~= '1' then
+if not own and others > 0 and ARGV[8] ~= '1' and amount > 0 then
   for i = 1, 3 do
     local room = tonumber(ARGV[i + 3])
     if room then
@@ -321,30 +325,38 @@ elseif others > 0 and ARGV[8] ~= '1' then
     end
   end
 end
+local shortfall = KEYS[4] and amount or nil
 if reason > 0 then
-  return {ARGV[7] == '1' and 0 or 1, reason, held, others, pruned, 0}
+  return {ARGV[7] == '1' and 0 or 1, reason, held, others, pruned, 0, shortfall}
 end
-redis.call('HSET', KEYS[1], ARGV[1], tostring(math.floor(amount)) .. '|' .. tostring(math.floor(now + lease)))
-if redis.call('PTTL', KEYS[1]) < lease * 2 then
-  redis.call('PEXPIRE', KEYS[1], lease * 2)
+if KEYS[4] then
+  write(KEYS[4], ARGV[1], walletAmount, expires)
+  share(KEYS[4], KEYS[1])
+else
+  write(KEYS[1], ARGV[1], amount, expires)
 end
-return {1, 0, held, others, pruned, 1}
+return {1, 0, held, others, pruned, 1, shortfall}
 `;
 
-// KEYS[1] hold hash. ARGV: field, lease ms. Renews a hold that still exists;
-// never recreates a released one. Returns 1 when renewed, 0 when gone.
-const RENEW_SPEND_HOLD = `${REDIS_NOW}
-local value = redis.call('HGET', KEYS[1], ARGV[1])
-if not value then return 0 end
-local sep = string.find(value, '|', 1, true)
-if not sep then return 0 end
-local lease = tonumber(ARGV[2])
-redis.call('HSET', KEYS[1], ARGV[1], string.sub(value, 1, sep - 1) .. '|' .. tostring(math.floor(now + lease)))
-if redis.call('PTTL', KEYS[1]) < lease * 2 then
-  redis.call('PEXPIRE', KEYS[1], lease * 2)
+// KEYS: the hold hash, or the wallet's and the organization's. ARGV: field,
+// lease ms. Renews a hold that still exists; never recreates a released one.
+// Returns 1 when renewed, 0 when gone.
+const RENEW_SPEND_HOLD = `${HOLD_HELPERS}${WALLET_HELPERS}
+local stored = redis.call('HGET', KEYS[1], ARGV[1])
+local amount = stored and read(KEYS[1], ARGV[1], stored)
+if not amount then
+  return 0
+end
+write(KEYS[1], ARGV[1], amount, now + tonumber(ARGV[2]))
+if KEYS[2] then
+  share(KEYS[1], KEYS[2])
 end
 return 1
 `;
+
+function holdKeys({ key, wallet }: ScopeSpendHold): string[] {
+	return wallet ? [walletHoldKey(wallet.walletId), key] : [key];
+}
 
 /** Holds this pod keeps alive, by field. */
 const liveHolds = new Map<string, ScopeSpendHold>();
@@ -374,7 +386,8 @@ function renewLiveHolds(): void {
 	const leaseMs = String(getLeaseMs());
 	const pipeline = redisClient.pipeline();
 	for (const hold of holds) {
-		pipeline.eval(RENEW_SPEND_HOLD, 1, hold.key, hold.field, leaseMs);
+		const keys = holdKeys(hold);
+		pipeline.eval(RENEW_SPEND_HOLD, keys.length, ...keys, hold.field, leaseMs);
 	}
 	pipeline
 		.exec()
@@ -418,18 +431,22 @@ function untrack(hold: ScopeSpendHold): void {
 function deleteHold(hold: ScopeSpendHold, attempt = 0): void {
 	// Runs from the response-close context: an explicit pipeline keeps the
 	// command from wedging ioredis's auto-pipelining (see the inflight slots).
-	redisClient
-		.pipeline()
-		.hdel(hold.key, hold.field)
+	const pipeline = redisClient.pipeline();
+	if (hold.wallet) {
+		pipeline.eval(...walletHoldArgs(hold.wallet, { end: [hold.field] }));
+	} else {
+		pipeline.hdel(hold.key, hold.field);
+	}
+	pipeline
 		.exec()
 		.then((results) => {
-			const [error, deleted] = results?.[0] ?? [];
+			const error = results?.find(([failure]) => failure)?.[0];
 			if (error) {
 				throw error;
 			}
 			// Only count releases of holds that were written: rejected and
 			// skipped reservations also release, harmlessly.
-			if (deleted === 1) {
+			if (results?.some(([, deleted]) => deleted === 1)) {
 				gatewaySpendHoldReleasesTotal.inc({
 					result: attempt === 0 ? "ok" : "retried",
 				});
@@ -471,6 +488,7 @@ export function releaseSpendHold(hold: ScopeSpendHold): void {
 function scopeHold(
 	scope: InflightScope,
 	organizationId: string,
+	walletId?: string,
 ): ScopeSpendHold {
 	if (scope.spendHold) {
 		return scope.spendHold;
@@ -480,6 +498,9 @@ function scopeHold(
 		field: randomUUID(),
 		state: "reserving",
 		createdAt: Date.now(),
+		...(walletId && { wallet: { walletId, organizationId } }),
+		judged: false,
+		heldLogIds: new Set(),
 	};
 	scope.spendHold = hold;
 	scope.releases.push(() => releaseSpendHold(hold));
@@ -502,13 +523,17 @@ export interface SpendHoldResult {
 	heldUsd: number;
 	/** The org's other in-flight requests holding spend. */
 	inflight: number;
+	/** What the request's wallet cannot cover of the estimate. */
+	shortfallUsd?: number;
 }
 
 interface SpendHoldOptions {
 	org: SpendCapOrg;
 	estimateUsd: number;
-	/** Credits the org may spend (balance plus plan pools). */
-	availableCreditsUsd: number;
+	/** Credits the org may spend (balance plus plan pools); not with a wallet. */
+	availableCreditsUsd?: number;
+	/** The end-user wallet that pays first. Only caps limit what it cannot. */
+	wallet?: { id: string; balance: string; updatedAt: Date };
 	enforce: boolean;
 }
 
@@ -553,7 +578,7 @@ export async function reserveScopeSpend(
 	tier: { dailyCapUsd: number; monthlyCapUsd: number },
 	options: SpendHoldOptions,
 ): Promise<SpendHoldResult> {
-	const { org, estimateUsd, availableCreditsUsd, enforce } = options;
+	const { org, estimateUsd, availableCreditsUsd, wallet, enforce } = options;
 	// The response may have closed, or the hold aged out, while this request
 	// awaited its tier or estimate: the release already ran, so a hold written
 	// now would never be deleted. From here to the EVAL is synchronous, and a
@@ -561,17 +586,18 @@ export async function reserveScopeSpend(
 	if (scope.closed || scope.spendHold?.state === "released") {
 		return { allowed: true, heldUsd: 0, inflight: 0 };
 	}
-	const hold = scopeHold(scope, org.id);
+	const hold = scopeHold(scope, org.id, wallet?.id);
 	const capped = isSpendCapEnabled() && isCappedOrg(org);
 	const now = Date.now();
 
 	const roundTrip = redisClient
 		.eval(
 			RESERVE_SPEND_HOLD,
-			3,
+			wallet ? 4 : 3,
 			hold.key,
 			spendDailyKey(org.id, now),
 			spendMonthlyKey(org.id, now),
+			...(wallet ? [walletHoldKey(wallet.id)] : []),
 			hold.field,
 			String(Math.max(1, toMicros(estimateUsd))),
 			String(getLeaseMs()),
@@ -582,16 +608,19 @@ export async function reserveScopeSpend(
 			// Admitted before: a later hop is never rejected, even when the
 			// hold's lease lapsed in between (Redis or this pod stalled).
 			hold.state === "held" ? "1" : "0",
+			...(wallet
+				? [microsArg(Number(wallet.balance)), String(walletVersion(wallet))]
+				: []),
 		)
 		.then((result): SpendHoldResult => {
 			if (
 				!Array.isArray(result) ||
-				result.length < 6 ||
+				result.length < (wallet ? 7 : 6) ||
 				(result[0] !== 0 && result[0] !== 1)
 			) {
 				throw new Error("Invalid spend hold result");
 			}
-			const [admitted, reason, held, others, pruned, written] =
+			const [admitted, reason, held, others, pruned, written, shortfall] =
 				result.map(Number);
 			if (pruned > 0) {
 				gatewaySpendHoldsExpiredTotal.inc(pruned);
@@ -602,11 +631,13 @@ export async function reserveScopeSpend(
 				hold.state = "held";
 				track(hold);
 			}
+			hold.judged = true;
 			return {
 				allowed: admitted === 1,
 				...(reason > 0 && { limit: HEADROOM_LIMITS[reason - 1] }),
 				heldUsd: fromMicros(held),
 				inflight: others,
+				...(wallet && { shortfallUsd: fromMicros(shortfall) }),
 			};
 		});
 	// Chained, so a release waits for every round trip of this scope, including
@@ -620,22 +651,203 @@ function usd(value: number): string {
 	return `$${Math.max(0, value).toFixed(2)}`;
 }
 
+type AssertSpendHoldOptions = Omit<
+	SpendHoldOptions,
+	"estimateUsd" | "enforce"
+> & {
+	estimate: () => Promise<number | null>;
+};
+
+/** What `shadow` found out about a wallet's request, reported once at the end. */
+interface ShadowOutcome {
+	result: "admitted" | "shadow_rejected" | "shadow_cap_reached";
+	reason: string;
+	logFields: object;
+}
+
+interface HoldJudgement {
+	/** What the request's wallet cannot cover of the estimate. */
+	shortfallUsd?: number;
+	shadow?: ShadowOutcome;
+}
+
+/** Client requests that `shadow` already reported as refused. */
+const reportedRequests = new WeakSet();
+
+/**
+ * `enforce` refuses a request once, so `shadow` reports it once, whichever of
+ * its hops (fallback models, search rounds) would have been refused first.
+ */
+function reportShadow(
+	c: Pick<Context, "header">,
+	outcome: ShadowOutcome | undefined,
+): void {
+	if (!outcome) {
+		return;
+	}
+	const { result, reason, logFields } = outcome;
+	if (result !== "admitted") {
+		const request =
+			getCurrentInflightScope() ?? requestLogContext.getStore() ?? c;
+		if (reportedRequests.has(request)) {
+			return;
+		}
+		reportedRequests.add(request);
+		logger.info(
+			result === "shadow_rejected"
+				? "Org in-flight spend hold would reject (shadow)"
+				: "Reached org spend cap would reject (shadow)",
+			logFields,
+		);
+	}
+	gatewaySpendHoldsTotal.inc({ result, reason });
+}
+
+/**
+ * Like `assertSpendLimit`, for a wallet that cannot cover its request: refuses
+ * it with `enforce`, and returns what to report with `shadow`.
+ */
+async function judgeShortfall(
+	c: Pick<Context, "header">,
+	org: SpendCapOrg,
+	shortfallUsd = 0,
+): Promise<ShadowOutcome | undefined> {
+	if (shortfallUsd <= 0) {
+		return undefined;
+	}
+	const mode = getSpendHoldMode();
+	const enforce = mode === "enforce";
+	const { allowed, period, retryAfter } = await checkSpendLimit(org, {
+		record: enforce,
+	});
+	if (allowed) {
+		return undefined;
+	}
+	if (enforce) {
+		throw endUserLimitError(c, retryAfter);
+	}
+	return {
+		result: "shadow_cap_reached",
+		reason: period ?? "",
+		logFields: { organizationId: org.id, mode, limit: period },
+	};
+}
+
+/**
+ * USD that running and not yet billed requests hold of a wallet. A video's own
+ * check reads the other videos from their jobs. Fail-open, like the holds.
+ */
+export async function getWalletHeldUsd(
+	walletId: string,
+	{ videos }: { videos: boolean },
+): Promise<number> {
+	try {
+		const holds = await redisClient.hgetall(walletHoldKey(walletId));
+		return Object.entries(holds).reduce((sum, [field, value]) => {
+			const [micros, expiresAt] = value.split("|").map(Number);
+			const counts =
+				field !== "balance" &&
+				(videos || !isWalletVideoHold(field)) &&
+				expiresAt > Date.now();
+			return counts ? sum + fromMicros(micros) : sum;
+		}, 0);
+	} catch (error) {
+		logger.error("Error reading wallet holds:", error as Error);
+		return 0;
+	}
+}
+
+/**
+ * A wallet's request that takes no hold is judged once a cap is reached, on
+ * what the wallet has left now.
+ */
+async function judgeUnheldWallet(
+	c: Pick<Context, "header">,
+	{ org, wallet, estimate }: AssertSpendHoldOptions,
+): Promise<HoldJudgement | undefined> {
+	if (!wallet || (await checkSpendLimit(org, { record: false })).allowed) {
+		return undefined;
+	}
+	let estimateUsd: number | null;
+	try {
+		estimateUsd = await withTimeout(estimate(), RESERVE_TIMEOUT_MS, "estimate");
+	} catch (error) {
+		logger.warn("Wallet estimate failed open", {
+			organizationId: org.id,
+			reason: String(error),
+		});
+		return undefined;
+	}
+	const heldUsd = await getWalletHeldUsd(wallet.id, { videos: true });
+	const current = await findWalletByIdFresh(wallet.id);
+	const leftUsd = Math.max(0, Number(current?.balance ?? 0) - heldUsd);
+	const shortfallUsd = Math.max(0, (estimateUsd ?? 0) - leftUsd);
+	return { shortfallUsd, shadow: await judgeShortfall(c, org, shortfallUsd) };
+}
+
 /**
  * Hold the current request's worst-case cost, rejecting with a retryable 429
  * when the org's running requests already use the headroom. A no-op when holds
  * are off, for enterprise orgs and trust tiers above the hold ceiling, without
  * an in-flight scope (the org limiter is off or bypassed), and on any error.
+ * With a wallet, only what it cannot cover counts, and a cap that is already
+ * reached rejects that too, held or not. The wallet may be cached, so one that
+ * changed since then is judged again, and only the last judgement is reported.
  */
 export async function assertSpendHold(
 	c: Pick<Context, "header">,
-	options: Omit<SpendHoldOptions, "estimateUsd" | "enforce"> & {
-		estimate: () => Promise<number | null>;
-	},
+	options: AssertSpendHoldOptions,
 ): Promise<void> {
-	const mode = getSpendHoldMode();
-	const { org } = options;
-	if (mode === "off" || org.plan === "enterprise") {
+	const { org, wallet } = options;
+	if (!wallet) {
+		await holdOrReject(c, options);
 		return;
+	}
+	// Only caps limit a wallet's requests.
+	if (
+		getSpendHoldMode() === "off" ||
+		!isSpendCapEnabled() ||
+		!isCappedOrg(org)
+	) {
+		return;
+	}
+	let judged: HoldJudgement | undefined;
+	let refusal: Error | undefined;
+	try {
+		judged = await holdOrReject(c, options);
+		// Covered by a cached balance, so a reached cap needs the current one.
+		if (
+			!judged?.shortfallUsd &&
+			(await checkSpendLimit(org, { record: false })).allowed
+		) {
+			reportShadow(c, judged?.shadow);
+			return;
+		}
+	} catch (error) {
+		refusal = error as Error;
+	}
+	const current = await findWalletByIdFresh(wallet.id);
+	if (current && walletVersion(current) > walletVersion(wallet)) {
+		c.header("Retry-After", undefined);
+		judged = await holdOrReject(c, { ...options, wallet: current });
+	} else if (refusal) {
+		throw refusal;
+	}
+	reportShadow(c, judged?.shadow);
+}
+
+/**
+ * One judgement of a request, or nothing when it was not judged. Reports it,
+ * except a wallet's with `shadow`, which can be judged again.
+ */
+async function holdOrReject(
+	c: Pick<Context, "header">,
+	options: AssertSpendHoldOptions,
+): Promise<HoldJudgement | undefined> {
+	const mode = getSpendHoldMode();
+	const { org, wallet } = options;
+	if (mode === "off" || org.plan === "enterprise") {
+		return undefined;
 	}
 	const scope = getCurrentInflightScope();
 	const resolveTier = scope?.resolveTier;
@@ -650,11 +862,11 @@ export async function assertSpendHold(
 		scope.organizationId !== org.id ||
 		scope.spendHold?.state === "released"
 	) {
-		return;
+		return await judgeUnheldWallet(c, options);
 	}
 
-	let result: SpendHoldResult;
-	let estimateUsd: number | null;
+	let result: SpendHoldResult | undefined;
+	let estimateUsd: number | null = null;
 	try {
 		// Earlier gates may not have resolved the tier yet; bound it like the rest.
 		const tier = await withTimeout(
@@ -662,30 +874,29 @@ export async function assertSpendHold(
 			RESERVE_TIMEOUT_MS,
 			"tier lookup",
 		);
-		if (tier.tier > getSpendHoldMaxTier()) {
-			return;
+		if (tier.tier <= getSpendHoldMaxTier()) {
+			// A slow price or discount lookup must not hold the request up either.
+			estimateUsd = await withTimeout(
+				options.estimate(),
+				RESERVE_TIMEOUT_MS,
+				"estimate",
+			);
+			if (estimateUsd === null) {
+				gatewaySpendHoldsTotal.inc({ result: "skipped", reason: "" });
+				return undefined;
+			}
+			// One round trip under a deadline; one that lands after it is still
+			// tracked and released with the scope.
+			result = await withTimeout(
+				reserveScopeSpend(scope, tier, {
+					...options,
+					estimateUsd,
+					enforce: mode === "enforce",
+				}),
+				RESERVE_TIMEOUT_MS,
+				"reservation",
+			);
 		}
-		// A slow price or discount lookup must not hold the request up either.
-		estimateUsd = await withTimeout(
-			options.estimate(),
-			RESERVE_TIMEOUT_MS,
-			"estimate",
-		);
-		if (estimateUsd === null) {
-			gatewaySpendHoldsTotal.inc({ result: "skipped", reason: "" });
-			return;
-		}
-		// One round trip under a deadline; one that lands after it is still
-		// tracked and released with the scope.
-		result = await withTimeout(
-			reserveScopeSpend(scope, tier, {
-				...options,
-				estimateUsd,
-				enforce: mode === "enforce",
-			}),
-			RESERVE_TIMEOUT_MS,
-			"reservation",
-		);
 	} catch (error) {
 		gatewaySpendHoldsTotal.inc({ result: "fail_open", reason: "" });
 		// A latency spike would otherwise log an error for every request.
@@ -697,7 +908,10 @@ export async function assertSpendHold(
 		} else {
 			logger.error("Error reserving in-flight spend:", error as Error);
 		}
-		return;
+		return undefined;
+	}
+	if (!result || estimateUsd === null) {
+		return await judgeUnheldWallet(c, options);
 	}
 
 	const reason = result.limit ?? "";
@@ -711,13 +925,25 @@ export async function assertSpendHold(
 		availableCreditsUsd: options.availableCreditsUsd,
 	};
 	if (result.allowed) {
+		const { shortfallUsd } = result;
+		if (wallet && mode === "shadow") {
+			return {
+				shortfallUsd,
+				shadow: (await judgeShortfall(c, org, shortfallUsd)) ?? {
+					result: result.limit ? "shadow_rejected" : "admitted",
+					reason,
+					logFields,
+				},
+			};
+		}
 		if (result.limit) {
 			gatewaySpendHoldsTotal.inc({ result: "shadow_rejected", reason });
 			logger.info("Org in-flight spend hold would reject (shadow)", logFields);
 		} else {
 			gatewaySpendHoldsTotal.inc({ result: "admitted", reason });
 		}
-		return;
+		await judgeShortfall(c, org, shortfallUsd);
+		return { shortfallUsd };
 	}
 
 	gatewaySpendHoldsTotal.inc({ result: "rejected", reason });
@@ -733,11 +959,14 @@ export async function assertSpendHold(
 					: "inflight_spend",
 	});
 
+	if (wallet) {
+		throw endUserLimitError(c, SPEND_HOLD_RETRY_AFTER_SECONDS);
+	}
 	c.header("Retry-After", String(SPEND_HOLD_RETRY_AFTER_SECONDS));
 	const room =
 		result.limit === "daily" || result.limit === "monthly"
 			? `its remaining ${result.limit} spend limit`
-			: `its ${usd(options.availableCreditsUsd)} credit balance`;
+			: `its ${usd(options.availableCreditsUsd ?? 0)} credit balance`;
 	throw new HTTPException(429, {
 		message: `Organization ${org.id} has ${result.inflight} running request(s) that may cost up to ${usd(result.heldUsd)}, and this request may cost up to ${usd(estimateUsd)}; together they exceed ${room}. Retry when running requests finish, lower max_tokens, or add credits.`,
 	});

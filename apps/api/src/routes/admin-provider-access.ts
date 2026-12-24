@@ -2,6 +2,7 @@ import { OpenAPIHono } from "@hono/zod-openapi";
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
+import { listAdminProviders } from "@/lib/admin-providers.js";
 import { adminMiddleware } from "@/middleware/admin.js";
 import { createRoute } from "@/utils/create-route.js";
 
@@ -13,7 +14,6 @@ import {
 	parseProviderAccessMappingRef,
 	PROVIDER_ACCESS_RESTRICTION_MODES,
 	providerAccessMappingRef,
-	providers,
 	type ModelDefinition,
 	type ProviderAccessRestriction,
 } from "@llmgateway/models";
@@ -64,14 +64,8 @@ type AccessOptions = z.infer<typeof optionsSchema>;
  * still be saved; the dashboard offers active ones only.
  */
 async function loadAccessOptions(): Promise<AccessOptions> {
-	const [dbProviders, dbModels, dbMappings] = await Promise.all([
-		db
-			.select({
-				id: tables.provider.id,
-				name: tables.provider.name,
-				status: tables.provider.status,
-			})
-			.from(tables.provider),
+	const [providerOptions, dbModels, dbMappings] = await Promise.all([
+		listAdminProviders(),
 		db
 			.select({ id: tables.model.id, name: tables.model.name })
 			.from(tables.model),
@@ -83,15 +77,6 @@ async function loadAccessOptions(): Promise<AccessOptions> {
 			.from(tables.modelProviderMapping),
 	]);
 
-	const providerOptions = new Map<string, AccessOptions["providers"][number]>();
-	for (const { id, name } of providers) {
-		providerOptions.set(id, { id, name, status: "active" });
-	}
-	for (const provider of dbProviders) {
-		if (!providerOptions.has(provider.id)) {
-			providerOptions.set(provider.id, provider);
-		}
-	}
 	const modelNames = new Map<string, string>();
 	const mappings = new Map<string, { providerId: string; modelId: string }>();
 	const addMapping = (providerId: string, modelId: string) => {
@@ -119,7 +104,9 @@ async function loadAccessOptions(): Promise<AccessOptions> {
 	const byId = (a: { id: string }, b: { id: string }) =>
 		a.id.localeCompare(b.id);
 	return {
-		providers: Array.from(providerOptions.values()).sort(byId),
+		providers: providerOptions
+			.map(({ id, name, status }) => ({ id, name, status }))
+			.sort(byId),
 		models: Array.from(modelNames, ([id, name]) => ({ id, name })).sort(byId),
 		mappings: Array.from(mappings.values()).sort((a, b) =>
 			providerAccessMappingRef(a.providerId, a.modelId).localeCompare(

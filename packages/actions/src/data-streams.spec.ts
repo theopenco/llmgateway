@@ -215,6 +215,28 @@ describe("data streams", () => {
 		expect(received).toHaveLength(1);
 	});
 
+	test("sends the general reason for old free text on a block", async () => {
+		await db.insert(tables.auditLog).values({
+			id: "old-block",
+			createdAt: new Date(Date.now() - 60_000),
+			organizationId: ORG_ID,
+			userId: USER_ID,
+			action: "organization.block",
+			resourceType: "organization",
+			resourceId: ORG_ID,
+			metadata: { blockReason: "internal free text", source: "admin" },
+		});
+		const stream = await seedStream(new Date(Date.now() - TEN_MINUTES_MS));
+		expect(await runDataStream(stream)).toEqual({ delivered: 1 });
+		expect(received[0]?.raw).not.toContain("internal free text");
+		expect(received[0]?.body.events[0]).toMatchObject({
+			metadata: {
+				blockReason: "Activity that violates our Terms of Use",
+				source: "admin",
+			},
+		});
+	});
+
 	test("does not redeliver rows whose created_at has microseconds", async () => {
 		// One statement, so both rows share the database's now() to the microsecond.
 		await db.insert(tables.auditLog).values(

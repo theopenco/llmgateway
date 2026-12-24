@@ -220,7 +220,7 @@ async function suspendOrganization(
 }
 
 /** A confirmed case, or an open one with an automatic suspension. */
-const caseHoldsSuspension = or(
+export const caseHoldsSuspension = or(
 	eq(childSafetyReviewCase.status, "suspended"),
 	and(
 		eq(childSafetyReviewCase.status, "open"),
