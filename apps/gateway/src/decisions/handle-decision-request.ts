@@ -1214,6 +1214,19 @@ export async function handleDecisionRequest(
 				upstreamResponse.headers,
 			);
 
+			// A Cloudflare 200 without answers is a failed call, not refusals to bill.
+			if (
+				providerId === "cloudflare" &&
+				upstreamResponse.ok &&
+				!asRecord(asRecord(upstreamJson).result).answers
+			) {
+				upstreamResponse = new Response(null, {
+					status: 502,
+					statusText: "Cloudflare answered without a result",
+					headers: upstreamResponse.headers,
+				});
+			}
+
 			if (!upstreamResponse.ok) {
 				const status = upstreamResponse.status;
 				if (attempt.envVarName !== undefined) {

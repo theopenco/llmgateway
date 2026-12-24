@@ -2,6 +2,7 @@ import { describe, expect, test, vi } from "vitest";
 
 import { app } from "@/app.js";
 import { settleVideoHashStore } from "@/chat/tools/video-hash-store.js";
+import { getTrackedKeyMetrics } from "@/lib/api-key-health.js";
 import { waitForPendingWork } from "@/lib/pending-work.js";
 import { resetBlockedSafetyIdentifierReports } from "@/lib/report-blocked-safety-identifier.js";
 import { createGatewayApiTestHarness } from "@/test-utils/gateway-api-test-harness.js";
@@ -674,6 +675,48 @@ describe("decisions", () => {
 			expect(Number(log.cost)).toBe(0);
 		},
 	);
+
+	test("/v1/decisions fails unbilled when Cloudflare answers 200 without a result", async () => {
+		await seedApiKey("decisions-clef-empty");
+		await seedProviderKey("decisions-clef-empty", "cloudflare");
+		const originalFetch = globalThis.fetch;
+		const fetch = vi
+			.spyOn(globalThis, "fetch")
+			.mockImplementation(async (input, init) => {
+				const url = input instanceof Request ? input.url : input.toString();
+				return url.startsWith(harness.mockServerUrl)
+					? Response.json({
+							result: null,
+							success: false,
+							errors: [{ code: 3040, message: "Out of capacity" }],
+							messages: [],
+						})
+					: await originalFetch(input, init);
+			});
+		try {
+			const res = await postDecision("decisions-clef-empty", {
+				model: "cloudflare/clef-2",
+				input: "hello",
+				questions: [QUESTIONS[1]],
+			});
+
+			const json = await res.json();
+			expect(res.status, JSON.stringify(json)).toBe(502);
+			expect(json.answers).toBeUndefined();
+			const [log] = await waitForLogs(1);
+			expect(log.hasError).toBe(true);
+			expect(Number(log.cost)).toBe(0);
+			expect(log.errorDetails?.responseText).toContain("Out of capacity");
+			expect(
+				getTrackedKeyMetrics(
+					"provider-key-decisions-clef-empty",
+					"@cf/cloudflare/clef-2",
+				).consecutiveErrors,
+			).toBe(1);
+		} finally {
+			fetch.mockRestore();
+		}
+	});
 
 	test.each(["own", "managed"])(
 		"/v1/decisions calls Clef on the account of the %s key",
