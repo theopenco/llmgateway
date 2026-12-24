@@ -1,3 +1,7 @@
+import { isDeepStrictEqual } from "node:util";
+
+import { HTTPException } from "hono/http-exception";
+
 import {
 	collectProviderEnvCredentials,
 	countEnvCredentialsByVariant,
@@ -5,8 +9,6 @@ import {
 } from "@llmgateway/actions";
 import { db, type InferSelectModel, type tables } from "@llmgateway/db";
 import { getProviderDefinition } from "@llmgateway/models";
-
-import { getContentFilterSettings } from "./content-filter-settings.js";
 
 import type { ProviderKeyVariant } from "@llmgateway/db";
 import type { ContentFilterSettings } from "@llmgateway/shared";
@@ -94,23 +96,44 @@ export function coversInternalChecks(
 	);
 }
 
-/**
- * Why a credential change must not go through unconfirmed: it takes away the
- * last credential the content filter can check requests with, and the filter
- * fails open. Null when it does not. `next` is the credential after the
- * change, null when it is deleted.
- */
-export async function findUncheckedRequestsRisk(
-	provider: string,
-	id: string,
-	next: CoverageKey | null,
-): Promise<string | null> {
-	const used: string[] = contentFilterProviders(
-		await getContentFilterSettings(),
+/** The kinds left unchecked while others are checked; none when all are alike. */
+function findKindGap(
+	keys: readonly CoverageKey[],
+	hasEnvKey: boolean,
+): ProviderKeyVariant[] {
+	const uncovered = PROVIDER_KEY_VARIANTS.filter(
+		(kind) => !coversInternalChecks(keys, hasEnvKey, kind),
 	);
-	if (!used.includes(provider)) {
-		return null;
-	}
+	return uncovered.length < PROVIDER_KEY_VARIANTS.length ? uncovered : [];
+}
+
+/**
+ * What a credential change does to internal checks. `gap` lists the kinds of
+ * organizations left unchecked while others stay checked, when the change makes
+ * or widens that gap; it is never allowed. `losesAll` is the loss of the last
+ * credential for everybody, which an admin can confirm. Without audiences every
+ * kind is covered alike, so there is never a gap.
+ */
+export function judgeCoverageChange(
+	before: readonly CoverageKey[],
+	after: readonly CoverageKey[],
+	hasEnvKey: boolean,
+): { gap: ProviderKeyVariant[]; losesAll: boolean } {
+	const existing = findKindGap(before, hasEnvKey);
+	const gap = findKindGap(after, hasEnvKey);
+	const covers = (keys: readonly CoverageKey[]) =>
+		PROVIDER_KEY_VARIANTS.some((kind) =>
+			coversInternalChecks(keys, hasEnvKey, kind),
+		);
+	return {
+		gap: gap.some((kind) => !existing.includes(kind)) ? gap : [],
+		losesAll: covers(before) && !covers(after),
+	};
+}
+
+async function loadCoverage(
+	provider: string,
+): Promise<{ keys: CoverageKey[]; hasEnvKey: boolean }> {
 	const [keys, inventory] = await Promise.all([
 		db.query.providerKey.findMany({
 			where: {
@@ -124,21 +147,87 @@ export async function findUncheckedRequestsRisk(
 	const envCredentials = inventory
 		? (inventory.providers[provider] ?? [])
 		: collectProviderEnvCredentials(provider);
-	const hasEnvKey = countEnvCredentialsByVariant(envCredentials).default > 0;
-	const others = keys.filter((key) => key.id !== id);
-	const after = next ? [...others, next] : others;
-	const uncovered = PROVIDER_KEY_VARIANTS.filter(
-		(kind) =>
-			coversInternalChecks(keys, hasEnvKey, kind) &&
-			!coversInternalChecks(after, hasEnvKey, kind),
-	);
-	if (uncovered.length === 0) {
+	return {
+		keys,
+		hasEnvKey: countEnvCredentialsByVariant(envCredentials).default > 0,
+	};
+}
+
+function providerName(provider: string): string {
+	return getProviderDefinition(provider)?.name ?? provider;
+}
+
+function refuseKindGap(provider: string, gap: ProviderKeyVariant[]): never {
+	const name = providerName(provider);
+	const kinds = gap.map((kind) => KIND_NAMES[kind]).join(" and ");
+	throw new HTTPException(409, {
+		message: `Not saved: no ${name} credential would run our content checks for ${kinds} organizations, so their requests would go through unchecked while others are checked. First add a ${name} credential set to "Internal checks only"; it covers every organization.`,
+	});
+}
+
+/**
+ * Why a credential change must not go through unconfirmed: it takes away the
+ * last credential the content filter can check requests with, and the filter
+ * fails open. Null when it does not. `next` is the credential after the
+ * change, null when it is deleted. Throws a 409 for a change that leaves only
+ * some kinds of organizations unchecked: that one cannot be confirmed.
+ */
+export async function findUncheckedRequestsRisk(
+	settings: ContentFilterSettings,
+	provider: string,
+	id: string,
+	next: CoverageKey | null,
+): Promise<string | null> {
+	const used: string[] = contentFilterProviders(settings);
+	if (!used.includes(provider)) {
 		return null;
 	}
-	const name = getProviderDefinition(provider)?.name ?? provider;
-	const whose =
-		uncovered.length === PROVIDER_KEY_VARIANTS.length
-			? ""
-			: ` of ${uncovered.map((kind) => KIND_NAMES[kind]).join(" and ")} organizations`;
-	return `This leaves no ${name} credential for internal checks${whose}: the content filter would let ${whose && "their "}requests through unchecked. Keep or add one used for "Everything" or "Internal checks only", or confirm to go ahead anyway.`;
+	const { keys, hasEnvKey } = await loadCoverage(provider);
+	const others = keys.filter((key) => key.id !== id);
+	const { gap, losesAll } = judgeCoverageChange(
+		keys,
+		next ? [...others, next] : others,
+		hasEnvKey,
+	);
+	if (gap.length > 0) {
+		refuseKindGap(provider, gap);
+	}
+	return losesAll
+		? `This leaves no ${providerName(provider)} credential for internal checks: the content filter would let requests through unchecked. Keep or add one used for "Everything" or "Internal checks only", or confirm to go ahead anyway.`
+		: null;
+}
+
+/** The settings that decide which requests are checked, and by whom. */
+function checkedRequests(settings: ContentFilterSettings) {
+	return {
+		enabled: settings.enabled,
+		classifier: settings.classifier,
+		shadowClassifiers: settings.shadowClassifiers,
+		moderateImages: settings.moderateImages,
+		lowTrustImages: settings.lowTrustSexualImages.enabled,
+		providerIds: settings.providerIds,
+		enforceProviderIds: settings.enforceProviderIds,
+		devPassEnforceProviderIds: settings.devPassEnforceProviderIds,
+	};
+}
+
+/**
+ * Refuse content filter settings under which only some kinds of organizations
+ * would be checked, because no credential of a provider the filter calls covers
+ * the others. A save that leaves the checked requests as they are goes through.
+ */
+export async function assertSettingsCoverEveryKind(
+	stored: ContentFilterSettings,
+	next: ContentFilterSettings,
+): Promise<void> {
+	if (isDeepStrictEqual(checkedRequests(stored), checkedRequests(next))) {
+		return;
+	}
+	for (const provider of contentFilterProviders(next)) {
+		const { keys, hasEnvKey } = await loadCoverage(provider);
+		const gap = findKindGap(keys, hasEnvKey);
+		if (gap.length > 0) {
+			refuseKindGap(provider, gap);
+		}
+	}
 }

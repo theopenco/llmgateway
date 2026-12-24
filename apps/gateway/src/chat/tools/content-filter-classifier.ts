@@ -3,6 +3,7 @@ import { isEuGatewayMode } from "@/lib/eu-mode.js";
 
 import { logger, toError } from "@llmgateway/logger";
 
+import { reportSkippedContentCheck } from "./content-filter-skips.js";
 import {
 	checkInternalContentFilter,
 	hasInternalContentFilterCredential,
@@ -352,6 +353,13 @@ export async function evaluateContentFilterWithClassifiers(options: {
 		result = existing;
 	} else {
 		if (!(await isClassifierAvailable(plan.classifier, options))) {
+			if (options.classifierAllowed(plan.classifier)) {
+				reportSkippedContentCheck({
+					classifier: plan.classifier,
+					check: "deciding",
+					organizationId: context.organizationId,
+				});
+			}
 			return null;
 		}
 		result = await runContentFilterClassifier(
@@ -539,6 +547,11 @@ async function runImageCheck(
 	requestSignal: AbortSignal | undefined,
 ): Promise<(OpenAIContentFilterCheckResult & { durationMs: number }) | null> {
 	if (!(await hasOpenAIContentFilterCredential(context.organizationId))) {
+		reportSkippedContentCheck({
+			classifier: "openai",
+			check: "images",
+			organizationId: context.organizationId,
+		});
 		return null;
 	}
 	const startTime = performance.now();

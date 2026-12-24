@@ -2,11 +2,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { encryptProviderKeyForStorage } from "@llmgateway/actions";
 import { cdb, eq, type ProviderKeyVariant, tables } from "@llmgateway/db";
+import { contentFilterChecksSkippedTotal } from "@llmgateway/instrumentation/metrics";
+import { logger } from "@llmgateway/logger";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 
 import { app } from "./app.js";
 import { resetContentFilterCredentialCooldowns } from "./chat/tools/content-filter-credential.js";
+import { resetSkippedContentCheckLog } from "./chat/tools/content-filter-skips.js";
 import { checkOpenAIContentFilter } from "./chat/tools/openai-content-filter.js";
+import { PROVIDER_UNAVAILABLE_MESSAGE } from "./chat/tools/resolve-platform-credential.js";
 import { resetKeyHealth } from "./lib/api-key-health.js";
 import { createGatewayApiTestHarness } from "./test-utils/gateway-api-test-harness.js";
 import { clearCache } from "./test-utils/test-helpers.js";
@@ -53,6 +57,7 @@ describe("managed key audience through the gateway", () => {
 		id: string,
 		audience: ProviderKeyVariant[] | null,
 		sortOrder: number,
+		values: Partial<typeof tables.providerKey.$inferInsert> = {},
 	) {
 		await cdb.insert(tables.providerKey).values({
 			id,
@@ -63,6 +68,7 @@ describe("managed key audience through the gateway", () => {
 			audience,
 			config: { baseUrl: harness.mockServerUrl },
 			...encryptProviderKeyForStorage(`token-${id}`, id, null),
+			...values,
 		});
 	}
 
@@ -93,7 +99,7 @@ describe("managed key audience through the gateway", () => {
 	}
 
 	async function send(
-		endpoint: (typeof ENDPOINTS)[number],
+		endpoint: (typeof ENDPOINTS)[number] | "mistral",
 		sessionId?: string,
 	) {
 		sequence++;
@@ -101,6 +107,10 @@ describe("managed key audience through the gateway", () => {
 		const messages = [{ role: "user", content: input }];
 		const requests = {
 			chat: ["/v1/chat/completions", { model: "openai/gpt-4.1", messages }],
+			mistral: [
+				"/v1/chat/completions",
+				{ model: "mistral/mistral-large-latest", messages },
+			],
 			stream: [
 				"/v1/chat/completions",
 				{ model: "openai/gpt-4.1", messages, stream: true },
@@ -156,10 +166,19 @@ describe("managed key audience through the gateway", () => {
 			vi.stubEnv("LLM_OPENAI_API_KEY", "token-env");
 			vi.stubEnv("LLM_OPENAI_BASE_URL", harness.mockServerUrl);
 			const attempts = observeUpstream();
+			const warn = vi.spyOn(logger, "warn");
 			const { status, text } = await send(endpoint);
-			expect(status, text).toBeGreaterThanOrEqual(400);
-			expect(status).not.toBe(429);
+			expect(status, text).toBe(500);
 			expect(attempts).toEqual([]);
+			// Neutral for the customer, the reason in the logs.
+			expect(text).toContain(PROVIDER_UNAVAILABLE_MESSAGE);
+			expect(text).not.toMatch(/credential|variant|region|enterprise|managed/i);
+			expect(warn).toHaveBeenCalledWith(
+				expect.stringMatching(
+					/No managed credential available for provider: openai \(.*variant: enterprise/,
+				),
+				{ organizationId: "org-id" },
+			);
 		},
 	);
 
@@ -183,6 +202,70 @@ describe("managed key audience through the gateway", () => {
 			.where(eq(tables.providerKey.id, "first"));
 		expect((await send("chat", "audience-session")).status).toBe(200);
 		expect(attempts).toEqual(["first", "second"]);
+	});
+
+	it("counts and logs the checks an enterprise request skips for lack of a key", async () => {
+		const skipped = async () =>
+			(await contentFilterChecksSkippedTotal.get()).values.map(
+				({ labels, value }) => ({ ...labels, value }),
+			);
+		contentFilterChecksSkippedTotal.reset();
+		resetSkippedContentCheckLog();
+		await harness.setContentFilterSettings({
+			providerIds: ["mistral"],
+			enforceProviderIds: ["mistral"],
+			enforce: true,
+			enforceEnterprise: true,
+			classifier: "openai",
+		});
+		await seedKey("mistral", null, 0, { provider: "mistral" });
+		await seedKey("no-ent", NOT_ENTERPRISE, 0);
+		// Covers enterprise until it reaches its spend limit.
+		await seedKey("checks", null, 1, { trafficScope: "internal" });
+		const attempts = observeUpstream();
+		const warn = vi.spyOn(logger, "warn");
+		const warnings = () =>
+			warn.mock.calls.filter(([message]) =>
+				message.startsWith("Content check skipped"),
+			);
+
+		const covered = await send("mistral");
+		expect(covered.status, covered.text).toBe(200);
+		expect([...attempts].sort()).toEqual(["checks", "mistral"]);
+		expect(await skipped()).toEqual([]);
+
+		await cdb
+			.update(tables.providerKey)
+			.set({ status: "inactive" })
+			.where(eq(tables.providerKey.id, "checks"));
+		await clearCache();
+		attempts.length = 0;
+		for (let count = 1; count <= 2; count++) {
+			const { status, text } = await send("mistral");
+			expect(status, text).toBe(200);
+			await vi.waitFor(async () => {
+				expect(await skipped()).toEqual([
+					{
+						classifier: "openai",
+						check: "deciding",
+						organization_kind: "enterprise",
+						value: count,
+					},
+				]);
+			});
+		}
+		expect(attempts).toEqual(["mistral", "mistral"]);
+		expect(warnings()).toEqual([
+			[
+				"Content check skipped: no credential",
+				{
+					classifier: "openai",
+					check: "deciding",
+					organizationKind: "enterprise",
+					organizationId: "org-id",
+				},
+			],
+		]);
 	});
 
 	it("keeps the content filter's own calls to the organization's keys", async () => {

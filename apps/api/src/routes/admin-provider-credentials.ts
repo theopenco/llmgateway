@@ -8,6 +8,7 @@ import {
 	listAirsideModelIds,
 	validateAirsideKey,
 } from "@/lib/airside-provider-key.js";
+import { getContentFilterSettings } from "@/lib/content-filter-settings.js";
 import {
 	findUncheckedRequestsRisk,
 	PROVIDER_KEY_VARIANTS,
@@ -72,6 +73,7 @@ import {
 	validateProviderKey,
 	getInvalidManagedCredentialHostnameLabels,
 } from "@llmgateway/actions";
+import { logPlatformAuditEvent } from "@llmgateway/audit";
 import {
 	and,
 	asc,
@@ -121,6 +123,7 @@ import { assertProviderBaseUrlAllowed } from "./keys-provider.js";
 
 import type { ServerTypes } from "@/vars.js";
 import type {
+	InferSelectModel,
 	ProviderKeyTrafficScope,
 	ProviderKeyVariant,
 } from "@llmgateway/db";
@@ -144,7 +147,7 @@ const uncheckedRequestsResponse = {
 		},
 	},
 	description:
-		"The change leaves the content filter without a credential. Repeat it with `allowUncheckedRequests` to go ahead.",
+		"The change leaves the content filter without a credential. With `code`, repeat it with `allowUncheckedRequests` to go ahead; without, only some kinds of organizations would go unchecked and it is always refused.",
 };
 
 export const adminProviderCredentials = new OpenAPIHono<ServerTypes>();
@@ -475,6 +478,36 @@ async function normalizeDedicatedOrganizationIds(
 		});
 	}
 	return unique;
+}
+
+/** Records who changed the kinds a credential serves; nothing when they stay. */
+async function auditAudienceChange(
+	actor: { id: string; email: string },
+	key: Pick<
+		InferSelectModel<typeof tables.providerKey>,
+		"id" | "provider" | "audience"
+	>,
+	previous: ProviderKeyVariant[] | null,
+	executor: Parameters<typeof logPlatformAuditEvent>[1],
+) {
+	if (key.audience?.join() === previous?.join()) {
+		return;
+	}
+	await logPlatformAuditEvent(
+		{
+			userId: actor.id,
+			action: "provider_key.audience_updated",
+			resourceType: "provider_key",
+			resourceId: key.id,
+			metadata: {
+				actorEmail: actor.email,
+				provider: key.provider,
+				old: previous,
+				new: key.audience,
+			},
+		},
+		executor,
+	);
 }
 
 /** Dedupes the submitted kinds into canonical order; null stays null. */
@@ -2589,15 +2622,20 @@ adminProviderCredentials.openapi(createCredential, async (c) => {
 	const id = shortid();
 	// A first managed credential retires the env vars, so even adding one can
 	// leave the filter without a credential.
-	const risk = await findUncheckedRequestsRisk(body.provider, id, {
+	const risk = await findUncheckedRequestsRisk(
+		await getContentFilterSettings(),
+		body.provider,
 		id,
-		provider: body.provider,
-		status: "active",
-		variant,
-		audience,
-		trafficScope: body.trafficScope ?? "all",
-		dedicatedOrganizationIds,
-	});
+		{
+			id,
+			provider: body.provider,
+			status: "active",
+			variant,
+			audience,
+			trafficScope: body.trafficScope ?? "all",
+			dedicatedOrganizationIds,
+		},
+	);
 	if (risk && !body.allowUncheckedRequests) {
 		return c.json({ code: "unchecked_requests" as const, message: risk }, 409);
 	}
@@ -2662,6 +2700,7 @@ adminProviderCredentials.openapi(createCredential, async (c) => {
 					.where(eq(tables.providerKey.id, carrier.providerKeyId));
 			}
 		}
+		await auditAudienceChange(user, row, null, tx);
 		return row;
 	});
 
@@ -2993,10 +3032,12 @@ adminProviderCredentials.openapi(updateCredential, async (c) => {
 		);
 	}
 
-	const risk = await findUncheckedRequestsRisk(existing.provider, id, {
-		...existing,
-		...updates,
-	});
+	const risk = await findUncheckedRequestsRisk(
+		await getContentFilterSettings(),
+		existing.provider,
+		id,
+		{ ...existing, ...updates },
+	);
 	if (risk && !body.allowUncheckedRequests) {
 		return c.json({ code: "unchecked_requests" as const, message: risk }, 409);
 	}
@@ -3040,24 +3081,30 @@ adminProviderCredentials.openapi(updateCredential, async (c) => {
 	// The status predicate pins the deleted-or-not state the read saw, so a
 	// concurrent delete cannot have this write resurrect (or rotate the token
 	// of) a row soft-deleted between the read above and this statement.
-	const [updated] = await cdb
-		.update(tables.providerKey)
-		.set(updates)
-		.where(
-			and(
-				eq(tables.providerKey.id, id),
-				eq(tables.providerKey.managed, true),
-				wasDeleted
-					? inArray(tables.providerKey.status, [
-							...REMOVED_PROVIDER_KEY_STATUSES,
-						])
-					: notInArray(tables.providerKey.status, [
-							...REMOVED_PROVIDER_KEY_STATUSES,
-						]),
-				scopeGuard,
-			),
-		)
-		.returning();
+	const updated = await cdb.transaction(async (tx) => {
+		const [row] = await tx
+			.update(tables.providerKey)
+			.set(updates)
+			.where(
+				and(
+					eq(tables.providerKey.id, id),
+					eq(tables.providerKey.managed, true),
+					wasDeleted
+						? inArray(tables.providerKey.status, [
+								...REMOVED_PROVIDER_KEY_STATUSES,
+							])
+						: notInArray(tables.providerKey.status, [
+								...REMOVED_PROVIDER_KEY_STATUSES,
+							]),
+					scopeGuard,
+				),
+			)
+			.returning();
+		if (row && updates.audience !== undefined) {
+			await auditAudienceChange(user, row, existing.audience, tx);
+		}
+		return row;
+	});
 
 	if (!updated) {
 		if (scopeGuard) {
@@ -3594,7 +3641,12 @@ adminProviderCredentials.openapi(deleteCredential, async (c) => {
 	if (!existing) {
 		throw new HTTPException(404, { message: "Credential not found" });
 	}
-	const risk = await findUncheckedRequestsRisk(existing.provider, id, null);
+	const risk = await findUncheckedRequestsRisk(
+		await getContentFilterSettings(),
+		existing.provider,
+		id,
+		null,
+	);
 	if (risk && c.req.valid("query").allowUncheckedRequests !== "true") {
 		return c.json({ code: "unchecked_requests" as const, message: risk }, 409);
 	}

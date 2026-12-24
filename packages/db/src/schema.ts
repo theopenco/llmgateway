@@ -6006,6 +6006,8 @@ export const dataStream = snakeCase.table(
 export const platformAuditLogActions = [
 	// Daily worker run that enables newly working models on a managed credential.
 	"provider_key.models_synced",
+	// The kinds of organizations a managed credential serves, set by an admin.
+	"provider_key.audience_updated",
 	// Trust & safety access to preserved content filter payloads.
 	"content_filter_flagged_payload.list",
 	"content_filter_flagged_payload.view",
@@ -6045,6 +6047,14 @@ export interface ProviderKeyModelSyncMetadata {
 	/** Models that passed and were appended to `allowedModels`. */
 	added: string[];
 	failed: { model: string; statusCode?: number; error?: string }[];
+}
+
+/** Metadata of a `provider_key.audience_updated` entry; null when unset. */
+export interface ProviderKeyAudienceAuditMetadata {
+	actorEmail: string;
+	provider: string;
+	old: ProviderKeyVariant[] | null;
+	new: ProviderKeyVariant[] | null;
 }
 
 /** Metadata of a `content_filter_flagged_payload.*` entry. */
@@ -6135,6 +6145,7 @@ export const platformAuditLog = snakeCase.table(
 		resourceId: text(),
 		metadata: jsonb().$type<
 			| ProviderKeyModelSyncMetadata
+			| ProviderKeyAudienceAuditMetadata
 			| FlaggedPayloadAuditMetadata
 			| LegalHoldAuditMetadata
 			| OrganizationBlockAuditMetadata

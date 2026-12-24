@@ -285,6 +285,24 @@ describe("admin provider credentials", () => {
 			audience: ["default", "plans"],
 			previousAudience: null,
 		});
+		const audited = async (id = credential.id) =>
+			(
+				await db.query.platformAuditLog.findMany({
+					where: { resourceId: { eq: id } },
+					orderBy: { createdAt: "asc" },
+				})
+			).map(({ action, metadata }) => ({ action, metadata }));
+		const auditEntry = (old: string[] | null, next: string[] | null) => ({
+			action: "provider_key.audience_updated",
+			metadata: {
+				actorEmail: "admin@example.com",
+				provider: "mistral",
+				old,
+				new: next,
+			},
+		});
+		// None for the edits above that left it unset.
+		expect(await audited()).toEqual([auditEntry(null, ["default", "plans"])]);
 		expect((await list())[0].audience).toEqual(["default", "plans"]);
 		// A form that does not know the setting keeps it.
 		expect((await patch({ variant: "enterprise" })).status).toBe(200);
@@ -326,12 +344,20 @@ describe("admin provider credentials", () => {
 			skipValidation: true,
 		});
 		expect(created.status).toBe(201);
-		expect(
-			((await created.json()) as { credential: Credential }).credential,
-		).toMatchObject({
+		const createdCredential = (
+			(await created.json()) as { credential: Credential }
+		).credential;
+		expect(createdCredential).toMatchObject({
 			variant: "enterprise",
 			audience: ["enterprise", "plans"],
 		});
+		expect(await audited()).toEqual([
+			auditEntry(null, ["default", "plans"]),
+			auditEntry(["default", "plans"], null),
+		]);
+		expect(await audited(createdCredential.id)).toEqual([
+			auditEntry(null, ["enterprise", "plans"]),
+		]);
 	});
 
 	describe("last credential of the content filter", () => {
@@ -438,22 +464,62 @@ describe("admin provider credentials", () => {
 			},
 		);
 
-		test("refuses to exclude a kind of organization no other one covers", async () => {
+		test("refuses to leave only some kinds unchecked, whatever was confirmed", async () => {
 			const id = await add("all");
-			const audience = ["default", "plans"];
-			const refused = await send("PATCH", id, { audience });
-			expect(refused.status).toBe(409);
-			expect(((await refused.json()) as { message: string }).message).toContain(
-				"of enterprise organizations",
+			const refusal = async (body: Record<string, unknown>) => {
+				const res = await send("PATCH", id, body);
+				expect(res.status).toBe(409);
+				return (await res.json()) as { code?: string; message: string };
+			};
+			const noEnterprise = await refusal({ audience: ["default", "plans"] });
+			expect(noEnterprise.message).toContain("for enterprise organizations");
+			expect(noEnterprise.message).toContain('"Internal checks only"');
+			// No code: the page offers no way to confirm.
+			expect(noEnterprise.code).toBeUndefined();
+			// A confirmation of an earlier warning does not carry to another gap.
+			const noDevPass = await refusal({
+				audience: ["default", "enterprise"],
+				allowUncheckedRequests: true,
+			});
+			expect(noDevPass.message).toContain(
+				"for DevPass and Chat plan organizations",
 			);
-
-			const other = await add("all");
-			expect((await send("PATCH", id, { audience })).status).toBe(200);
-			// The other one is now the last for enterprise only.
-			expect((await send("DELETE", other)).status).toBe(409);
 			expect(
-				(await send("PATCH", id, { audience: ["enterprise"] })).status,
+				(
+					await refusal({
+						audience: ["default"],
+						allowUncheckedRequests: true,
+					})
+				).message,
+			).toContain("for enterprise and DevPass and Chat plan organizations");
+			expect(
+				await db.query.providerKey.findFirst({
+					where: { id: { eq: id } },
+					columns: { audience: true, variant: true },
+				}),
+			).toEqual({ audience: null, variant: "default" });
+
+			const internal = await add("internal");
+			expect(
+				(await send("PATCH", id, { audience: ["default", "plans"] })).status,
 			).toBe(200);
+			// The other one is now the last for enterprise only.
+			expect(
+				(await send("DELETE", `${internal}?allowUncheckedRequests=true`))
+					.status,
+			).toBe(409);
+		});
+
+		test("refuses a first credential that covers only some kinds", async () => {
+			const res = await create({
+				provider: "openai",
+				token: "test-coverage-token",
+				audience: ["default", "plans"],
+				allowUncheckedRequests: true,
+				skipValidation: true,
+			});
+			expect(res.status).toBe(409);
+			expect(await list()).toHaveLength(0);
 		});
 
 		test("counts the env var only while no credential serves customers", async () => {

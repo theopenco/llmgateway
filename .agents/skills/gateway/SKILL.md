@@ -66,7 +66,10 @@ exactly (NULL: `variant` and its fallback decide). Every selection goes through
 `narrowManagedKeysToVariant`; a path that starts new work on a credential by
 id checks `managedKeyAdmitsKind` (polling a submitted video job does not: it stays
 on the key that created it). Internal calls pass the organization's id to
-`resolveContentFilterCredential` and `hasContentFilterCredential` for it.
+`resolveContentFilterCredential` and `hasContentFilterCredential` for it. The admin
+API refuses a save that leaves only some kinds without a credential for the content
+filter (`internal-check-coverage.ts`); a check skipped anyway counts in
+`content_filter_checks_skipped_total`.
 
 `spreadModerationKeys` (admin content filter setting, off by default) spreads
 OpenAI moderation, `/v1/moderations` included, over the eligible managed keys

@@ -174,6 +174,25 @@ function excludedKinds(audience: Variant[]): Variant[] {
 	return VARIANT_ORDER.filter((kind) => !audience.includes(kind));
 }
 
+/** What limiting a credential to these kinds means for them and the others. */
+function audienceHint(audience: Variant[]): string {
+	if (audience.length === 0) {
+		return "Select at least one.";
+	}
+	const excluded = excludedKinds(audience);
+	const plans = audience.filter((kind) => kind !== "default");
+	return [
+		excluded.length > 0
+			? `Never used for ${kindList(excluded)}, not even as a fallback. Without another credential they cannot use this provider.`
+			: "Serves every kind, also those with a credential of their own.",
+		plans.length > 0
+			? `All ${kindList(plans)} traffic moves to the credentials set for it: with only this one, retries have no second.`
+			: "",
+	]
+		.filter(Boolean)
+		.join(" ");
+}
+
 /**
  * Sentinel for "no region pinned". Radix Select cannot hold an empty string as
  * an item value, and the API models an unpinned credential as a null region.
@@ -2610,11 +2629,7 @@ function CredentialDialog({
 									: isDedicated
 										? "Serves only the dedicated organizations below, whatever their plan."
 										: audience
-											? audience.length === 0
-												? "Select at least one."
-												: excludedKinds(audience).length === 0
-													? "Serves every kind, also those with a credential of their own."
-													: `Never used for ${kindList(excludedKinds(audience))}, not even as a fallback. Without another credential they cannot use this provider.`
+											? audienceHint(audience)
 											: variant === "default"
 												? "Serves every organization that has no credential for its own audience."
 												: `Serves only these organizations, the way ${

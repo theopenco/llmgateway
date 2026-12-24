@@ -18,7 +18,10 @@ import {
 import { runInternalWebSearch } from "@/chat/tools/internal-web-search.js";
 import { classifyRequest } from "@/chat/tools/jev-request-classifier.js";
 import { checkOpenAIContentFilter } from "@/chat/tools/openai-content-filter.js";
-import { resolvePlatformCredential } from "@/chat/tools/resolve-platform-credential.js";
+import {
+	PROVIDER_UNAVAILABLE_MESSAGE,
+	resolvePlatformCredential,
+} from "@/chat/tools/resolve-platform-credential.js";
 import { planWebSearch } from "@/chat/tools/web-search-planner.js";
 
 import {
@@ -60,6 +63,16 @@ import { withManagedKeySelection } from "./managed-key-selection.js";
 import type { ClassifierRequestContext } from "@/chat/tools/log-classifier-usage.js";
 
 const ORG_ID = "test-org-managed-keys";
+
+/** Neutral for the customer; the cause keeps the reason for the logs. */
+const NO_CREDENTIAL_ERROR = {
+	message: PROVIDER_UNAVAILABLE_MESSAGE,
+	cause: {
+		message: expect.stringContaining(
+			"No managed credential available for provider: openai",
+		),
+	},
+};
 
 // Managed-credential lookups are cached per provider, and the cleanups below
 // delete rows without busting that cache. Leave none of it for the next spec
@@ -963,7 +976,7 @@ describe("managed credential audience", () => {
 					region: undefined,
 					requiresServiceTier: false,
 				}),
-			).rejects.toThrow(/No managed credential available for provider: openai/);
+			).rejects.toMatchObject(NO_CREDENTIAL_ERROR);
 		} finally {
 			if (previous === undefined) {
 				Reflect.deleteProperty(process.env, "LLM_OPENAI_API_KEY");
@@ -1254,7 +1267,7 @@ describe("allowedModels restriction", () => {
 					region: undefined,
 					requiresServiceTier: false,
 				}),
-			).rejects.toThrow(/No managed credential available for provider: openai/);
+			).rejects.toMatchObject(NO_CREDENTIAL_ERROR);
 		} finally {
 			if (previousEnvKey === undefined) {
 				delete process.env.LLM_OPENAI_API_KEY;
@@ -1375,7 +1388,7 @@ describe("organization-dedicated managed credentials", () => {
 				requiresServiceTier: false,
 				excludedProviderKeyIds: new Set(["dedicated-key"]),
 			}),
-		).rejects.toThrow(/No managed credential available for provider: openai/);
+		).rejects.toMatchObject(NO_CREDENTIAL_ERROR);
 	});
 
 	it("does not supersede the env vars for other organizations", async () => {
@@ -1661,7 +1674,7 @@ describe("organization-dedicated managed credentials", () => {
 					requiresServiceTier: false,
 					excludedProviderKeyIds: new Set(["fallback-key", "locked-key"]),
 				}),
-			).rejects.toThrow(/No managed credential available for provider: openai/);
+			).rejects.toMatchObject(NO_CREDENTIAL_ERROR);
 			expect(
 				await managedKeyServesOrganization(
 					{
