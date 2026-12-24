@@ -30,11 +30,18 @@ import {
 import { canWrite } from "@/lib/admin-role";
 import { useAdminRole } from "@/lib/admin-role-context";
 import { apiErrorMessage } from "@/lib/api-error";
+import { blockGroupHint } from "@/lib/content-filter-groups";
 import { useApi } from "@/lib/fetch-client";
 
+import {
+	CONTENT_FILTER_ADDITIONAL_BLOCK_GROUPS,
+	CONTENT_FILTER_BLOCK_GROUPS,
+} from "@llmgateway/shared";
 import { MultiProviderSelector } from "@llmgateway/shared/components";
 
 import type { ContentFilterSettingsInput } from "@/lib/admin-settings";
+import type { AnyBlockGroup, BlockGroup } from "@/lib/content-filter-groups";
+import type { ContentFilterAdditionalBlockGroup } from "@llmgateway/shared";
 
 interface ContentFilterProvider {
 	id: string;
@@ -53,14 +60,23 @@ const CLASSIFIER_LABELS: Record<Classifier, string> = {
 	internal: "Internal classifier",
 };
 
-type BlockGroup = NonNullable<
-	ContentFilterSettingsInput["blockGroups"]
->[number];
-
 const BLOCK_GROUP_LABELS: Record<BlockGroup, string> = {
 	csam: "Child safety (CSAM)",
 	sexual: "Sexual content",
 	cyber: "Cyber abuse",
+};
+
+const ANY_BLOCK_GROUP_LABELS: Record<AnyBlockGroup, string> = {
+	...BLOCK_GROUP_LABELS,
+	violence: "Violence",
+	hate_harassment: "Hate, harassment and coercion",
+	self_harm: "Self-harm and mental health",
+	illicit: "Illicit activity",
+	deception: "Fraud and deception",
+	evasion: "Filter evasion",
+	minor_safety: "Minor safety, other signals",
+	explicit: "Explicit content, other signals",
+	general_harm: "General harm, no specific policy",
 };
 
 type FallbackMode = NonNullable<
@@ -243,6 +259,7 @@ interface ContentFilterSettingsFormProps {
 		moderateImages: boolean;
 		moderateEmbeddings: boolean;
 		blockGroups: BlockGroup[] | null;
+		additionalBlockGroups?: ContentFilterAdditionalBlockGroup[];
 		csamScoreThreshold: number;
 		csamBlockScoreThreshold?: number | null;
 		lowTrustImageMinorsThreshold?: number | null;
@@ -322,9 +339,10 @@ export function ContentFilterSettingsForm({
 		settings.moderateEmbeddings,
 	);
 	const [limitGroups, setLimitGroups] = useState(settings.blockGroups !== null);
-	const [blockGroups, setBlockGroups] = useState<BlockGroup[]>(
-		settings.blockGroups ?? [],
-	);
+	const [blockGroups, setBlockGroups] = useState<AnyBlockGroup[]>([
+		...(settings.blockGroups ?? []),
+		...(settings.additionalBlockGroups ?? []),
+	]);
 	const [csamThreshold, setCsamThreshold] = useState(
 		String(settings.csamScoreThreshold),
 	);
@@ -614,7 +632,14 @@ export function ContentFilterSettingsForm({
 			enforceEnterprise: savedEnforceEnterprise,
 			internalScope,
 			moderateEmbeddings,
-			blockGroups: limitGroups ? blockGroups : null,
+			blockGroups: limitGroups
+				? CONTENT_FILTER_BLOCK_GROUPS.filter((g) => blockGroups.includes(g))
+				: null,
+			additionalBlockGroups: limitGroups
+				? CONTENT_FILTER_ADDITIONAL_BLOCK_GROUPS.filter((g) =>
+						blockGroups.includes(g),
+					)
+				: [],
 			providerIds,
 			imageSafety: savedImageSafety,
 			videoSafety: savedVideoSafety,
@@ -811,24 +836,47 @@ export function ContentFilterSettingsForm({
 					</div>
 				</div>
 				{limitGroups ? (
-					<div className="flex flex-wrap gap-4 pl-12">
-						{(Object.keys(BLOCK_GROUP_LABELS) as BlockGroup[]).map((group) => (
-							<label key={group} className="flex items-center gap-2 text-sm">
-								<Checkbox
-									checked={blockGroups.includes(group)}
-									disabled={pending || readOnly}
-									onCheckedChange={(checked) => {
-										setSaved(false);
-										setBlockGroups((current) =>
-											checked === true
-												? [...current.filter((g) => g !== group), group]
-												: current.filter((g) => g !== group),
-										);
-									}}
-								/>
-								{BLOCK_GROUP_LABELS[group]}
-							</label>
-						))}
+					<div className="grid grid-cols-1 gap-4 sm:pl-12 md:grid-cols-2 xl:grid-cols-3">
+						{(Object.keys(ANY_BLOCK_GROUP_LABELS) as AnyBlockGroup[]).map(
+							(group) => {
+								const id = fieldId(`block-group-${group}`);
+								return (
+									<div key={group} className="flex items-start gap-2">
+										<Checkbox
+											id={id}
+											aria-describedby={`${id}-hint`}
+											checked={blockGroups.includes(group)}
+											disabled={pending || readOnly}
+											onCheckedChange={(checked) => {
+												setSaved(false);
+												setBlockGroups((current) =>
+													checked === true
+														? [...current.filter((g) => g !== group), group]
+														: current.filter((g) => g !== group),
+												);
+											}}
+										/>
+										<div className="min-w-0 space-y-1">
+											<Label htmlFor={id}>
+												{ANY_BLOCK_GROUP_LABELS[group]}
+											</Label>
+											<p
+												id={`${id}-hint`}
+												className="break-words text-xs text-muted-foreground"
+											>
+												{blockGroupHint(group, {
+													classifier,
+													fallback: fallbackMode,
+													moderateImages,
+													lowTrustImages: lowTrustEnabled,
+													eu,
+												})}
+											</p>
+										</div>
+									</div>
+								);
+							},
+						)}
 					</div>
 				) : null}
 			</div>
@@ -1389,6 +1437,11 @@ export function ContentFilterSettingsForm({
 							before the fallback decides: 60 seconds for OpenAI moderation and
 							Jev, 5 seconds for the internal classifier. A shadow verdict that
 							is not in by then is awaited for up to 2 more seconds.
+						</p>
+						<p className="text-xs text-muted-foreground">
+							By default the internal classifier reads the whole conversation
+							and OpenAI only the latest turn. With Enforce, a request can then
+							be blocked for text in an earlier turn that OpenAI passed.
 						</p>
 					</div>
 				</>

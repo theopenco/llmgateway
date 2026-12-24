@@ -357,6 +357,21 @@ describe("convertResponsesInputToMessages", () => {
 		]);
 	});
 
+	it.each([
+		["image/png", "iVBORw0KGgo="],
+		["image/jpeg", "/9j/4AAQSkY="],
+	])("labels a replayed %s image with its own type", (mimeType, result) => {
+		const input = [
+			{ type: "image_generation_call", id: "ig_123", result },
+			{ role: "user", content: "Make the background blue" },
+		] as Parameters<typeof convertResponsesInputToMessages>[0];
+
+		expect(convertResponsesInputToMessages(input)[0]!.content).toContainEqual({
+			type: "image_url",
+			image_url: { url: `data:${mimeType};base64,${result}` },
+		});
+	});
+
 	it("keeps an explicit prompt cache breakpoint on a replayed output_text part", () => {
 		// Only a marker that survives request validation can reach the provider,
 		// so this goes through the schema the route parses with. The sibling
@@ -3173,5 +3188,118 @@ describe("model refusals in Responses output", () => {
 		expect(message.content).toEqual([
 			{ type: "refusal", refusal: "I can't help." },
 		]);
+	});
+});
+
+describe("streaming image generation in Responses output", () => {
+	it("emits image_generation_call items from streaming delta.images", () => {
+		const state = createStreamingState(
+			"google-ai-studio/gemini-2.5-flash-image",
+		);
+		const pngBase64 = "iVBORw0KGgoAAAANSUhEUg==";
+		const events = [
+			...processStreamChunk(
+				{ choices: [{ delta: { content: "Here is your image." } }] },
+				state,
+			),
+			...processStreamChunk(
+				{
+					choices: [
+						{
+							delta: {
+								images: [
+									{
+										type: "image_url",
+										image_url: { url: `data:image/png;base64,${pngBase64}` },
+									},
+									{
+										type: "image_url",
+										image_url: { url: "https://example.com/ignored.png" },
+									},
+								],
+							},
+						},
+					],
+				},
+				state,
+			),
+			...processStreamChunk(
+				{ choices: [{ delta: {}, finish_reason: "stop" }] },
+				state,
+			),
+			...createCompletionEvents(state),
+		];
+
+		const parsed = events.map((e) => JSON.parse(e.data));
+		const added = parsed.find(
+			(e) =>
+				e.type === "response.output_item.added" &&
+				e.item.type === "image_generation_call",
+		);
+		const done = parsed.find(
+			(e) =>
+				e.type === "response.output_item.done" &&
+				e.item.type === "image_generation_call",
+		);
+		expect(added).toBeDefined();
+		expect(done).toBeDefined();
+		expect(added.output_index).toBe(1);
+		expect(done.output_index).toBe(1);
+		expect(added.item).toMatchObject({
+			type: "image_generation_call",
+			status: "in_progress",
+			result: null,
+		});
+		expect(done.item).toEqual({
+			type: "image_generation_call",
+			id: added.item.id,
+			status: "completed",
+			result: pngBase64,
+		});
+
+		const completed = parsed.find((e) => e.type === "response.completed");
+		expect(completed.response.output.map((i: any) => i.type)).toEqual([
+			"message",
+			"image_generation_call",
+		]);
+		expect(completed.response.output[1]).toEqual(done.item);
+	});
+
+	it("skips a streamed SVG image that the text already contains", () => {
+		const state = createStreamingState("quiver/arrow-2.5");
+		const svg = '<svg viewBox="0 0 8 8"><text>né</text></svg>';
+		const text = `\`\`\`svg\n${svg}\n\`\`\``;
+		const deltas = [
+			{ content: text.slice(0, 20) },
+			{ content: text.slice(20) },
+			{
+				images: [
+					{
+						type: "image_url",
+						image_url: {
+							url: `data:image/svg+xml;base64,${Buffer.from(svg).toString("base64")}`,
+						},
+					},
+				],
+			},
+		];
+		const events = [
+			...deltas.flatMap((delta) =>
+				processStreamChunk({ choices: [{ delta }] }, state),
+			),
+			...createCompletionEvents(state),
+		].map((e) => JSON.parse(e.data));
+
+		expect(
+			events
+				.filter((e) => e.type === "response.output_item.added")
+				.map((e) => e.item.type),
+		).toEqual(["message"]);
+		const completed = events.find((e) => e.type === "response.completed");
+		expect(completed.response.output).toHaveLength(1);
+		expect(completed.response.output[0]).toMatchObject({
+			type: "message",
+			content: [{ type: "output_text", text }],
+		});
 	});
 });

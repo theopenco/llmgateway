@@ -1004,7 +1004,11 @@ async function attemptOpenAIContentFilterRequest(
 		upstreamText = await upstreamResponse.text();
 	} catch (error) {
 		if (!isCancellationError(error)) {
-			reportContentFilterCredentialResult(credential, 0);
+			reportContentFilterCredentialResult(
+				credential,
+				OPENAI_MODERATION_MODEL,
+				0,
+			);
 		}
 		if (signal.aborted || isCancellationError(error)) {
 			throw error;
@@ -1032,6 +1036,7 @@ async function attemptOpenAIContentFilterRequest(
 
 	reportContentFilterCredentialResult(
 		credential,
+		OPENAI_MODERATION_MODEL,
 		upstreamResponse.status,
 		upstreamText,
 	);

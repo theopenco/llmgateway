@@ -156,6 +156,7 @@ import {
 import { getProviderMetricsForRouting } from "@/lib/provider-metrics-for-routing.js";
 import {
 	checkProviderRateLimit,
+	describeProviderRateLimitRejection,
 	filterRateLimitedProviders,
 	getExceededProviderRateLimitLabels,
 	getProviderRateLimitBypassReason,
@@ -164,7 +165,6 @@ import {
 	peekProviderRateLimit,
 	pickNonRateLimitedCandidates,
 } from "@/lib/provider-rate-limit.js";
-import { providerRateLimitWindows } from "@/lib/rate-limit-windows.js";
 import { reportBlockedSafetyIdentifier } from "@/lib/report-blocked-safety-identifier.js";
 import { markRequestLogged } from "@/lib/request-log-context.js";
 import { getResponsesContext } from "@/lib/responses-context.js";
@@ -3862,22 +3862,7 @@ chat.openapi(completions, async (c) => {
 			});
 			throw new HTTPException(503, { message });
 		}
-		if (result.retryAfter) {
-			c.header("Retry-After", result.retryAfter.toString());
-			c.header("RateLimit-Reset", result.retryAfter.toString());
-			c.header(
-				"X-RateLimit-Reset",
-				(Math.floor(Date.now() / 1000) + result.retryAfter).toString(),
-			);
-		}
-		c.header("RateLimit-Remaining", "0");
-		const blockedLimits = result.blockedBy
-			.map(
-				(window) =>
-					`${result.limits[window].limit} ${providerRateLimitWindows[window].label}`,
-			)
-			.join(" and ");
-		const message = `Rate limit exceeded: maximum ${blockedLimits} for this provider/model. Please try again later.`;
+		const message = describeProviderRateLimitRejection(c, result);
 		await logGatewayRejection({
 			message,
 			statusCode: 429,

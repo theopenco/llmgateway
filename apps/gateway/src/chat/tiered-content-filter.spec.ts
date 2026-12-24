@@ -207,6 +207,7 @@ describe("tiered gateway content filter", () => {
 			flagged: true,
 			matchedCategories: ["violence"],
 			matchedGroups: [],
+			matchedAdditionalGroups: ["violence"],
 			categoryScores: { violence: 0.95, hate: 0.1 },
 			matchedInputTypes: ["text"],
 			categoryInputTypes: { violence: ["text"] },
@@ -488,6 +489,34 @@ describe("tiered gateway content filter", () => {
 			action: "blocked",
 			matchedCategories: ["sexual/minors"],
 			matchedGroups: ["csam"],
+		});
+	});
+
+	test("blocks an additional group with the neutral message", async () => {
+		await harness.setContentFilterSettings({
+			providerIds: ["llmgateway"],
+			enforce: true,
+			blockGroups: [],
+			additionalBlockGroups: ["violence"],
+		});
+		moderation([
+			{
+				flagged: false,
+				category_scores: { violence: 0.95, "sexual/minors": 0.02 },
+			},
+		]);
+		const res = await chat("tier-additional-group");
+		expect((await res.json()).choices[0]).toMatchObject({
+			finish_reason: "content_filter",
+			message: { content: GATEWAY_CONTENT_FILTER_MESSAGE },
+		});
+		expect(
+			(await waitForLogByRequestId("tier-additional-group"))
+				.gatewayContentFilterEvaluation,
+		).toMatchObject({
+			action: "blocked",
+			matchedGroups: ["csam"],
+			matchedAdditionalGroups: ["violence"],
 		});
 	});
 

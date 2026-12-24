@@ -21,7 +21,8 @@ appId: io.llmgateway.lounge
 - extendedWaitUntil:
     visible: "This workspace has no allowance left for this model."
     timeout: 20000
-- assertVisible: "Start recording"
+- assertVisible: "Try again"
+- assertVisible: "Record again"
 - tapOn: "Cancel dictation"
 - extendedWaitUntil:
     notVisible: "Dictate a message"

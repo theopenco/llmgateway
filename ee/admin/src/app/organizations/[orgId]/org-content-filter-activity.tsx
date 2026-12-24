@@ -7,6 +7,11 @@ import { useSearchParams } from "next/navigation";
 import { useState } from "react";
 import { Bar, BarChart, CartesianGrid, XAxis, YAxis } from "recharts";
 
+import {
+	ContentFilterFailedChecks,
+	ContentFilterRate,
+	ContentFilterShadows,
+} from "@/components/content-filter-coverage";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -47,12 +52,8 @@ const chartConfig = {
 	sampledCount: { label: "Sampled", color: "hsl(221 83% 53%)" },
 	violationCount: { label: "Violations", color: "hsl(32 95% 44%)" },
 	blockedCount: { label: "Blocked", color: "hsl(0 84% 60%)" },
+	failedCount: { label: "Failed checks", color: "hsl(262 60% 60%)" },
 } satisfies ChartConfig;
-
-const percentFormatter = new Intl.NumberFormat("en-US", {
-	style: "percent",
-	maximumFractionDigits: 1,
-});
 
 const MODELS_PAGE_SIZE = 10;
 
@@ -94,8 +95,8 @@ function ModelsTable({ models }: { models: ModelBreakdown[] }) {
 							<TableCell className="text-right tabular-nums">
 								{formatNumber(model.violationCount)}
 							</TableCell>
-							<TableCell className="text-right tabular-nums">
-								{percentFormatter.format(model.violationRate)}
+							<TableCell className="text-right">
+								<ContentFilterRate figures={model} />
 							</TableCell>
 							<TableCell className="text-right tabular-nums">
 								{formatNumber(model.blockedCount)}
@@ -157,7 +158,8 @@ export function OrgContentFilterActivity({ orgId }: { orgId: string }) {
 	const bucket = data?.bucket ?? "day";
 	const formatTimestamp = (ts: string) =>
 		format(new Date(ts), bucket === "hour" ? "MMM d HH:mm" : "MMM d");
-	const hasActivity = (data?.totals.sampledCount ?? 0) > 0;
+	// Not sampledCount: when every check failed, that is what the card shows.
+	const hasActivity = (data?.totals.coverage.checkedCount ?? 0) > 0;
 
 	return (
 		<Card id="content-filter" className="scroll-mt-20">
@@ -173,8 +175,8 @@ export function OrgContentFilterActivity({ orgId }: { orgId: string }) {
 							over the selected window, and how many crossed their tier&apos;s
 							thresholds, broken down by category, by the model the request was
 							routed to and by the API key that sent it. Sampled counts checks
-							with a result; blocked is the subset rejected before reaching the
-							model.
+							with a result; failed checks have no full result; blocked is the
+							subset rejected before reaching the model.
 						</CardDescription>
 					</div>
 					<div className="flex flex-col items-end gap-1">
@@ -214,11 +216,11 @@ export function OrgContentFilterActivity({ orgId }: { orgId: string }) {
 					</div>
 				) : !data || !hasActivity ? (
 					<div className="flex h-[300px] items-center justify-center text-sm text-muted-foreground">
-						No sampled requests in this time window
+						No checked requests in this time window
 					</div>
 				) : (
 					<>
-						<div className="mb-4 flex flex-wrap items-center gap-x-6 gap-y-2 text-sm">
+						<div className="mb-4 flex flex-wrap items-start gap-x-6 gap-y-2 text-sm">
 							<div>
 								<span className="text-muted-foreground">Sampled</span>
 								<p className="text-xl font-semibold tabular-nums">
@@ -233,15 +235,24 @@ export function OrgContentFilterActivity({ orgId }: { orgId: string }) {
 							</div>
 							<div>
 								<span className="text-muted-foreground">Rate</span>
-								<p className="text-xl font-semibold tabular-nums">
-									{percentFormatter.format(data.totals.violationRate)}
-								</p>
+								<ContentFilterRate
+									figures={data.totals}
+									className="text-xl font-semibold"
+								/>
 							</div>
 							<div>
 								<span className="text-muted-foreground">Blocked</span>
 								<p className="text-xl font-semibold tabular-nums">
 									{formatNumber(data.totals.blockedCount)}
 								</p>
+							</div>
+							<div>
+								<span className="text-muted-foreground">Failed checks</span>
+								<ContentFilterFailedChecks
+									coverage={data.totals.coverage}
+									mainFailure={data.totals.mainFailure}
+									className="text-xl font-semibold"
+								/>
 							</div>
 							{data.topCategories.length > 0 ? (
 								<div className="flex flex-wrap items-center gap-1.5">
@@ -254,6 +265,19 @@ export function OrgContentFilterActivity({ orgId }: { orgId: string }) {
 								</div>
 							) : null}
 						</div>
+						{data.shadows.length > 0 ? (
+							<div className="mb-4 rounded-md border border-dashed p-3">
+								<p className="text-sm font-medium">
+									Shadow classifiers (not in Blocked)
+								</p>
+								<p className="mb-3 text-xs text-muted-foreground">
+									Scored the same requests in the background, apart from the
+									other figures. With the fallback on Enforce they can block;
+									Blocked leaves those blocks out.
+								</p>
+								<ContentFilterShadows shadows={data.shadows} />
+							</div>
+						) : null}
 						<ChartContainer
 							config={chartConfig}
 							className="aspect-auto h-[260px] w-full"
@@ -303,6 +327,11 @@ export function OrgContentFilterActivity({ orgId }: { orgId: string }) {
 									fill="var(--color-blockedCount)"
 									radius={2}
 								/>
+								<Bar
+									dataKey="failedCount"
+									fill="var(--color-failedCount)"
+									radius={2}
+								/>
 							</BarChart>
 						</ChartContainer>
 						{data.topModels.length > 0 ? (
@@ -310,7 +339,10 @@ export function OrgContentFilterActivity({ orgId }: { orgId: string }) {
 						) : null}
 						{data.topApiKeys.length > 0 ? (
 							<div className="mt-4">
-								<p className="mb-2 text-sm font-medium">API keys</p>
+								<p className="text-sm font-medium">API keys</p>
+								<p className="mb-2 text-xs text-muted-foreground">
+									Failed checks are not recorded per API key.
+								</p>
 								<Table>
 									<TableHeader>
 										<TableRow>
@@ -348,8 +380,8 @@ export function OrgContentFilterActivity({ orgId }: { orgId: string }) {
 												<TableCell className="text-right tabular-nums">
 													{formatNumber(key.violationCount)}
 												</TableCell>
-												<TableCell className="text-right tabular-nums">
-													{percentFormatter.format(key.violationRate)}
+												<TableCell className="text-right">
+													<ContentFilterRate figures={key} />
 												</TableCell>
 												<TableCell className="text-right tabular-nums">
 													{formatNumber(key.blockedCount)}

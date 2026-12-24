@@ -264,6 +264,11 @@
 			"import": "./dist/log-retention.js",
 			"default": "./dist/log-retention.js"
 		},
+		"./provider-errors": {
+			"types": "./dist/provider-errors/index.d.ts",
+			"import": "./dist/provider-errors/index.js",
+			"default": "./dist/provider-errors/index.js"
+		},
 		"./routing-telemetry": {
 			"types": "./dist/routing-telemetry.d.ts",
 			"import": "./dist/routing-telemetry.js",

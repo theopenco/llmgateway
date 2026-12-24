@@ -1916,6 +1916,7 @@ export function transformStreamingToOpenai(
 		case "hetzner":
 		case "prime-intellect":
 		case "xiaomi":
+		case "tencent":
 		case "vertex-openai":
 		case "llmgateway": {
 			// Mistral streams thinking models' content as typed chunks; flatten

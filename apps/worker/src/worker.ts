@@ -6,6 +6,7 @@ import { z } from "zod";
 
 import {
 	checkAndReserveTopUp,
+	flushInternalCredentialCalls,
 	flushLimitHits,
 	listActiveDataStreams,
 	loadActiveDataStream,
@@ -214,6 +215,9 @@ const MODEL_HISTORY_RETENTION_LOCK_KEY = "model_history_retention_cleanup";
 const END_USER_SESSION_CLEANUP_LOCK_KEY = "end_user_session_cleanup";
 const API_KEY_EXPIRATION_LOCK_KEY = "api_key_expiration";
 const LIMIT_HIT_FLUSH_LOCK_KEY = "limit_hit_flush";
+const INTERNAL_CREDENTIAL_CALLS_FLUSH_LOCK_KEY =
+	"internal_credential_calls_flush";
+const INTERNAL_CREDENTIAL_CALLS_FLUSH_INTERVAL_MS = 60_000;
 const STALE_TOPUP_PI_LOCK_KEY = "stale_topup_pi_cancel";
 const WEBHOOK_DELIVERY_LOCK_KEY = "platform_webhook_delivery";
 const MARGIN_PAYOUT_LOCK_KEY = "margin_payout";
@@ -3815,6 +3819,34 @@ async function runLimitHitFlushLoop() {
 	}
 }
 
+async function runInternalCredentialCallsFlushLoop() {
+	activeLoops++;
+	logger.info("Starting internal credential calls flush loop...");
+	try {
+		while (!isStopRequested()) {
+			try {
+				if (await acquireLock(INTERNAL_CREDENTIAL_CALLS_FLUSH_LOCK_KEY)) {
+					try {
+						await flushInternalCredentialCalls();
+					} finally {
+						await releaseLock(INTERNAL_CREDENTIAL_CALLS_FLUSH_LOCK_KEY);
+					}
+				}
+				await interruptibleSleep(INTERNAL_CREDENTIAL_CALLS_FLUSH_INTERVAL_MS);
+			} catch (error) {
+				logger.error(
+					"Error in internal credential calls flush loop",
+					error instanceof Error ? error : new Error(String(error)),
+				);
+				await interruptibleSleep(5000);
+			}
+		}
+	} finally {
+		activeLoops--;
+		logger.info("Internal credential calls flush loop stopped");
+	}
+}
+
 // Client-confirmation credit top-ups (create-payment-intent hands the browser
 // a client secret to confirm later) can be abandoned. Their velocity
 // reservation self-expires with its TTL, but the client secret stays
@@ -4625,6 +4657,9 @@ export async function startWorker() {
 	const role = getWorkerRole();
 	isWorkerRunning = true;
 	resetShutdown();
+	// Node keeps the full URL of a process's first 250 requests for the
+	// performance timeline, which nothing here reads.
+	performance.setResourceTimingBufferSize(0);
 	logger.info(`Starting worker application (role: ${role})...`);
 
 	// A log-queue worker only drains LOG_QUEUE: no model sync, singleton
@@ -4776,6 +4811,7 @@ export async function startWorker() {
 	void runEndUserSessionCleanupLoop();
 	void runApiKeyExpirationLoop();
 	void runLimitHitFlushLoop();
+	void runInternalCredentialCallsFlushLoop();
 	void runStaleTopUpPiCancelLoop();
 	void runWebhookDeliveryLoop();
 	void runMarginPayoutLoop();

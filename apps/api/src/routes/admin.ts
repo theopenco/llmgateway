@@ -203,6 +203,7 @@ import {
 	MIN_BULK_BLOCK_SEARCH_LENGTH,
 	CONTENT_FILTER_CLASSIFIERS,
 	CONTENT_FILTER_FALLBACK_MODES,
+	CONTENT_FILTER_ADDITIONAL_BLOCK_GROUPS,
 	CONTENT_FILTER_BLOCK_GROUPS,
 	CONTENT_FILTER_INTERNAL_SCOPES,
 	CHILD_SAFETY_MIN_THRESHOLD,
@@ -219,6 +220,8 @@ import {
 	isValidSystemBannerLink,
 	LOG_ERROR_TYPES,
 	modelErrorRateAlertsSettingsSchema,
+	MODERATION_MODEL_ID,
+	MODERATION_PROVIDER_ID,
 	parseUsedModel,
 	resolveTrustTierOverride,
 	SYSTEM_BANNER_SEVERITIES,
@@ -6357,6 +6360,23 @@ const deleteOrganizationRateLimit = createRoute({
 	},
 });
 
+/**
+ * {@link validateProviderAndModel}, plus the moderation model: it is outside
+ * the catalogue, but `/v1/moderations` is rate limited under its id.
+ */
+async function validateRateLimitTarget(
+	provider: string | null,
+	model: string | null,
+): Promise<{ error?: string }> {
+	if (
+		model === MODERATION_MODEL_ID &&
+		(provider === null || provider === MODERATION_PROVIDER_ID)
+	) {
+		return {};
+	}
+	return await validateProviderAndModel(provider, model);
+}
+
 type RateLimitType = z.infer<typeof rateLimitSchema>["limitType"];
 
 // Each row carries one window; the others stay null.
@@ -6436,7 +6456,7 @@ async function updateRateLimit(
 
 			const provider = body.provider ?? null;
 			const model = body.model ?? null;
-			const validation = await validateProviderAndModel(provider, model);
+			const validation = await validateRateLimitTarget(provider, model);
 			if (validation.error) {
 				throw new HTTPException(400, { message: validation.error });
 			}
@@ -6487,7 +6507,7 @@ admin.openapi(createGlobalRateLimit, async (c) => {
 	const model = body.model ?? null;
 
 	// Validate provider/model
-	const validation = await validateProviderAndModel(provider, model);
+	const validation = await validateRateLimitTarget(provider, model);
 	if (validation.error) {
 		throw new HTTPException(400, { message: validation.error });
 	}
@@ -6716,6 +6736,9 @@ const contentFilterSettingsResponseSchema = z
 		moderateImages: z.boolean(),
 		moderateEmbeddings: z.boolean(),
 		blockGroups: z.array(z.enum(CONTENT_FILTER_BLOCK_GROUPS)).nullable(),
+		additionalBlockGroups: z.array(
+			z.enum(CONTENT_FILTER_ADDITIONAL_BLOCK_GROUPS),
+		),
 		csamScoreThreshold: z.number(),
 		// Null: same as `csamScoreThreshold`.
 		csamBlockScoreThreshold: z.number().nullable(),
@@ -6779,6 +6802,9 @@ const updateContentFilterSettingsRoute = createRoute({
 						decidingFailureFallbackGroups: z
 							.array(z.enum(CONTENT_FILTER_BLOCK_GROUPS))
 							.optional(),
+						additionalBlockGroups: z
+							.array(z.enum(CONTENT_FILTER_ADDITIONAL_BLOCK_GROUPS))
+							.optional(),
 						preserveFlaggedPayloadsEnterprise: z.boolean().optional(),
 						preserveFlaggedGroups: z
 							.array(z.enum(CONTENT_FILTER_BLOCK_GROUPS))
@@ -6840,6 +6866,7 @@ function contentFilterSettingsResponse(settings: ContentFilterSettings) {
 		moderateImages: settings.moderateImages,
 		moderateEmbeddings: settings.moderateEmbeddings,
 		blockGroups: settings.blockGroups,
+		additionalBlockGroups: settings.additionalBlockGroups,
 		csamScoreThreshold: settings.csamScoreThreshold,
 		csamBlockScoreThreshold: settings.csamBlockScoreThreshold ?? null,
 		lowTrustImageMinorsThreshold: settings.lowTrustImageMinorsThreshold ?? null,
@@ -6882,6 +6909,8 @@ admin.openapi(updateContentFilterSettingsRoute, async (c) => {
 		decidingFailureFallbackGroups:
 			input.decidingFailureFallbackGroups ??
 			stored.decidingFailureFallbackGroups,
+		additionalBlockGroups:
+			input.additionalBlockGroups ?? stored.additionalBlockGroups,
 		preserveFlaggedPayloadsEnterprise:
 			input.preserveFlaggedPayloadsEnterprise ??
 			stored.preserveFlaggedPayloadsEnterprise,
@@ -7713,7 +7742,7 @@ admin.openapi(createOrganizationRateLimit, async (c) => {
 	}
 
 	// Validate provider/model
-	const validation = await validateProviderAndModel(provider, model);
+	const validation = await validateRateLimitTarget(provider, model);
 	if (validation.error) {
 		throw new HTTPException(400, { message: validation.error });
 	}
@@ -7860,7 +7889,21 @@ const getAvailableRateLimitOptions = createRoute({
 });
 
 admin.openapi(getAvailableRateLimitOptions, async (c) => {
-	return c.json(await getProviderModelOptions());
+	const options = await getProviderModelOptions();
+	return c.json({
+		...options,
+		mappings: [
+			...options.mappings,
+			{
+				providerId: MODERATION_PROVIDER_ID,
+				providerName: "OpenAI",
+				modelId: MODERATION_MODEL_ID,
+				modelName: "OpenAI Moderation",
+				family: "openai",
+				source: "catalogue" as const,
+			},
+		],
+	});
 });
 
 // ==================== Provider & Model Stats ====================
