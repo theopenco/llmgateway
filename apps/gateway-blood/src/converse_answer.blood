@@ -375,7 +375,7 @@ pub fn on_event(mut s: gateway.stream.Stream, event: std.json.DocNode, mut out: 
         s.reported = .Some(failed.clone())
         fail .Error
     }
-    let has_total = false
+    let lacks_total = false
     match kind {
         "messageStart" => push_delta(mut s, "\"role\":\"assistant\"", .None, .None, mut out),
         "contentBlockStart" => start_block(mut s, event, mut out)?,
@@ -384,13 +384,14 @@ pub fn on_event(mut s: gateway.stream.Stream, event: std.json.DocNode, mut out: 
         "metadata" => {
             if gateway.completion.is_truthy(event.get("usage")) && event.get("usage") is .Some(node) {
                 let found = read_usage(node, true)?
-                has_total = found.total_tokens is .Some(_)
+                lacks_total = found.total_tokens is .None
                 count(mut s, found, mut out)
+                gateway.stream.note_count(mut s, found.completion_tokens, .None)
             }
         },
         _ => {},
     }
-    if !has_total && s.usage.prompt_tokens is .Some(prompt) && s.usage.completion_tokens is .Some(completion) {
+    if lacks_total && s.usage.prompt_tokens is .Some(prompt) && s.usage.completion_tokens is .Some(completion) {
         s.usage.total_tokens = .Some(prompt + completion)
     }
     estimate(mut s)

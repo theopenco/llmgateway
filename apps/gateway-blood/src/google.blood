@@ -1152,8 +1152,9 @@ priv fn next_word(mut seed: u64) -> u64 {
 @derive(Copy)
 priv struct Counts {
     prompt: Option<u64>,
-    /// Text and thoughts.
+    /// Text and thoughts, and without an estimate for the text.
     completion: u64,
+    reported: u64,
     reasoning: Option<u64>,
     cached: Option<u64>,
     /// Tokens read from the results of Google's own tools, billed by nobody but counted in the total.
@@ -1174,7 +1175,9 @@ priv fn read_counts(usage: std.json.DocNode, estimate: u64, streamed: bool) -> C
     let total = gateway.completion.count_in(usage, "totalTokenCount", streamed)?
     let tool_use = gateway.completion.count_in(usage, "toolUsePromptTokenCount", streamed)? ?? 0
     let text = estimate
+    let is_counted = false
     if gateway.completion.count_in(usage, "candidatesTokenCount", streamed)? is .Some(candidates) {
+        is_counted = true
         text = candidates
         // Some deployments count the thoughts among the candidates' tokens.
         if reasoning is .Some(thoughts) && thoughts > 0 && candidates > 0 && prompt is .Some(asked) && total is .Some(all)
@@ -1182,7 +1185,7 @@ priv fn read_counts(usage: std.json.DocNode, estimate: u64, streamed: bool) -> C
             text = if candidates > thoughts { candidates - thoughts } else { 0 }
         }
     }
-    Counts { prompt, completion: text + (reasoning ?? 0), reasoning, cached: gateway.completion.count_in(usage, "cachedContentTokenCount", streamed)?, tool_use, images_in: media_tokens(usage.get("promptTokensDetails"), "IMAGE", streamed)?, images_out: media_tokens(usage.get("candidatesTokensDetails"), "IMAGE", streamed)? }
+    Counts { prompt, completion: text + (reasoning ?? 0), reported: if is_counted { text + (reasoning ?? 0) } else { reasoning ?? 0 }, reasoning, cached: gateway.completion.count_in(usage, "cachedContentTokenCount", streamed)?, tool_use, images_in: media_tokens(usage.get("promptTokensDetails"), "IMAGE", streamed)?, images_out: media_tokens(usage.get("candidatesTokensDetails"), "IMAGE", streamed)? }
 }
 
 /// The tier with prices of its own that Google says it served (`resolveServedServiceTier`).
@@ -1498,6 +1501,7 @@ priv fn count(mut s: gateway.stream.Stream, c: Counts) {
     if c.cached is .Some(_) { s.usage.cached_tokens = c.cached }
     if c.images_in is .Some(_) { s.usage.image_input_tokens = c.images_in }
     if c.images_out is .Some(_) { s.usage.image_output_tokens = c.images_out }
+    gateway.stream.note_count(mut s, .Some(c.reported), c.reasoning, c.images_out)
 }
 
 /// Once there is a finish reason, counts that are missing or zero are estimated.

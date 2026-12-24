@@ -314,6 +314,13 @@ pub fn project(rows: std.json.DocNode) -> Read<Project> {
     .Defer("project row shape")
 }
 
+/// `ACCOUNT_BLOCK_REASONS`: what a customer may be told. Any other text, which staff may have written for
+/// themselves, reads as the second.
+priv const BLOCK_REASONS: [str; 5] = [
+    "Content that violates our Terms of Use", "Activity that violates our Terms of Use", "Sharing or reselling of account access",
+    "Multiple accounts created to bypass limits", "A payment dispute on this account",
+]
+
 /// Why an organization may not make requests at all.
 priv fn organization_block(row: std.json.DocNode) -> Option<gateway.auth.Refusal> {
     let child_safety = "This organization is suspended pending a review under our Terms of Use. Please contact support."
@@ -324,7 +331,8 @@ priv fn organization_block(row: std.json.DocNode) -> Option<gateway.auth.Refusal
         if reason.is_empty() {
             return .Some(refuse(410, "Organization has been disabled and is no longer accessible"))
         }
-        return .Some(refuse(410, "Your account has been blocked. Reason: $reason"))
+        let shown = if reason == "child_safety_review" { child_safety } else if BLOCK_REASONS.any({ known => known == reason }) { reason } else { BLOCK_REASONS[1] }
+        return .Some(refuse(410, "Your account has been blocked. Reason: $shown"))
     }
     if under_review && text_is(row, ORG_STATUS, "inactive") { return .Some(refuse(403, child_safety)) }
     if is_true(row, ORG_RISK_FLAGGED) {

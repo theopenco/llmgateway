@@ -194,6 +194,9 @@ priv const MAX_NAME: u64 = 512
 /// `MAX_ERROR_TEXT_LENGTH`.
 priv const MAX_ERROR_TEXT: u64 = 10_000
 
+/// `MAX_FINISH_REASON_LENGTH`.
+priv const MAX_FINISH_REASON: u64 = 512
+
 /// Appends the row of a request the provider answered, or whose stream broke or was left.
 pub fn push(mut out: std.bytes.Bytes, e: Entry) {
     let failed = e.failure.is_some() || e.error_details_json.is_some()
@@ -218,7 +221,8 @@ pub fn push(mut out: std.bytes.Bytes, e: Entry) {
         e.finish_reason
     }
     push_text(mut out, ",\"reasoningContent\":", if e.retain { e.reasoning } else { .None })
-    push_text(mut out, ",\"finishReason\":", reason)
+    out.push_str(",\"finishReason\":")
+    if reason is .Some(text) { push_start(mut out, text, MAX_FINISH_REASON, "") } else { out.push_str("null") }
     let known: Option<view str> = if failed || e.canceled { .None } else { e.unified }
     text_field(mut out, ",\"unifiedFinishReason\":", known ?? unified_finish_reason(reason ?? "", e.used_provider))
     push_outcome(mut out, e, failed)

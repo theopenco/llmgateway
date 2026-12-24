@@ -280,7 +280,7 @@ pub fn on_event(mut s: gateway.stream.Stream, event: std.json.DocNode, mut out: 
     if s.finish_reason is .Some(_) && !s.anthropic.sent_reason {
         s.unsent_finish_reason = .Some(client_reason(s.finish_reason, s.anthropic.calls.len() > 0).to_owned())
     }
-    count(mut s, counts)
+    count(mut s, counts, kind == "message_start")
 }
 
 /// The `stop_reason` of an event or its delta, unless it is null or empty.
@@ -565,7 +565,7 @@ priv fn push_counts(mut json: std.bytes.Bytes, counts: Option<Counts>) {
 }
 
 /// Takes over what an event counted. Once there is a finish reason, missing counts are estimated.
-priv fn count(mut s: gateway.stream.Stream, counts: Option<Counts>) {
+priv fn count(mut s: gateway.stream.Stream, counts: Option<Counts>, opens: bool) {
     if counts is .Some(found) {
         if found.usage.prompt_tokens is .Some(_) { s.usage.prompt_tokens = found.usage.prompt_tokens }
         if found.usage.completion_tokens is .Some(_) { s.usage.completion_tokens = found.usage.completion_tokens }
@@ -574,6 +574,7 @@ priv fn count(mut s: gateway.stream.Stream, counts: Option<Counts>) {
         if found.usage.cache_write_tokens is .Some(_) { s.usage.cache_write_tokens = found.usage.cache_write_tokens }
         if found.usage.cache_write_5m_tokens is .Some(_) { s.usage.cache_write_5m_tokens = found.usage.cache_write_5m_tokens }
         if found.usage.cache_write_1h_tokens is .Some(_) { s.usage.cache_write_1h_tokens = found.usage.cache_write_1h_tokens }
+        gateway.stream.note_count(mut s, found.usage.completion_tokens, found.usage.reasoning_tokens, .None, opens)
     }
     let prompt = s.usage.prompt_tokens ?? 0
     let completion = s.usage.completion_tokens ?? 0

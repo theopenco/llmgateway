@@ -141,6 +141,14 @@
 		"reason": "TypeScript counts a request against the rate limit as soon as its head is there. Blood begins once the body is complete, so a request that never arrives costs nothing. The client gets the same 400."
 	},
 	{
+		"case": "http/body-shorter-than-length",
+		"area": "log",
+		"path": "rows",
+		"a": "1",
+		"b": "0",
+		"reason": "TypeScript logs a request whose client leaves during the upload. Blood begins once the body is complete, so there is no request to log."
+	},
+	{
 		"case": "video/client/reads-slowly",
 		"area": "state",
 		"path": "drizzle:cache:.*:video-job:.*",

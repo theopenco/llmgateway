@@ -157,6 +157,17 @@ if (has("costs-cases")) {
 		quotes: used.length,
 	});
 }
+if (has("costs-left")) {
+	const kept = cover(load("costs-left"), ([sizes, steps, most, bill]) => [
+		...pairs([sizes.length, String(most), size(bill[0]), size(bill[1])]),
+		...steps.map(([kind, , , , ...rest], at) =>
+			kind === "count"
+				? `${steps[at - 1]?.[0]} ${steps[at].slice(1, 4).map(size).join(" ")} ${rest}`
+				: `${kind} after ${steps[at - 1]?.[0]}`,
+		),
+	]);
+	save("costs-left", kept);
+}
 if (has("costs-prices")) {
 	const { quotes, cases, refused, holds, baselines, images } =
 		load("costs-prices");

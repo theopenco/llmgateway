@@ -69,6 +69,8 @@ pub struct Stream {
     pub rejection: Option<gateway.retry.Failed> = .None,
     /// The error the stream ended with, after it had begun well.
     pub reported: Option<gateway.retry.Failed> = .None,
+    /// The tokens of an image nobody asked a size for, then of those in every size the model has.
+    pub image_sizes: Vec<u64> = [],
     /// Whether the provider's content filter broke the stream off. TypeScript calls that an answer.
     pub is_blocked: bool = false,
     /// Stands in when the upstream reports no prompt tokens.
@@ -94,6 +96,10 @@ pub struct Stream {
     /// Whether an event brought tool calls, even ones too bare to keep.
     priv saw_calls: bool = false,
     priv calls: Vec<ToolCall> = [],
+    /// The provider's last counts, and an estimate of what they leave out. Set by [[note_count]] and [[leave]].
+    priv last_count: Option<Count> = .None,
+    priv image_report: Option<ImageReport> = .None,
+    priv uncounted: u64 = 0,
     /// Whether the upstream sent `[DONE]` without a finish reason.
     priv assumed_reason: bool = false,
     /// The last event that was no JSON.
@@ -130,6 +136,9 @@ priv struct ToolCall {
     /// The logged JSON on both sides of the arguments' value.
     head: std.bytes.Bytes,
     tail: std.bytes.Bytes,
+    /// Whether a count of the provider's covers the name, and how many bytes of the arguments.
+    is_counted: bool = false,
+    counted: u64 = 0,
 }
 
 /// JavaScript tells a missing `index` from null when it looks for the call a piece belongs to.

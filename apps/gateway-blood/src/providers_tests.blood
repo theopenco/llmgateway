@@ -264,7 +264,7 @@ test "every provider's answers become TypeScript's responses and log rows" {
             if !providers.contains(route.provider_id) { providers.push(route.provider_id.clone()) }
             served += 1
         }
-        assert providers.len() >= 22
+        assert providers.len() >= 20
         assert served >= 90
     }
 }

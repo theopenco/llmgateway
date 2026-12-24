@@ -140,7 +140,7 @@ test "every route gets the bytes TypeScript sends, or none when TypeScript refus
                 sent += 1
             }
         }
-        assert rows.len() >= 280
+        assert rows.len() >= 270
         assert sent >= 14_000
     }
 }

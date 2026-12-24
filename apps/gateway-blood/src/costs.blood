@@ -73,11 +73,11 @@ pub struct Prices {
 }
 
 /// Prices per token of images. A service tier changes them like any other token price.
-@derive(Copy)
 priv struct Images {
     output: Num,
-    /// What an image counts for when the provider does not say.
+    /// What an image counts for when the provider does not say, and what those of every size do.
     tokens_each: u64,
+    sizes: Vec<u64> = [],
     /// `None` when images sent in cost as much as text.
     input: Option<Num> = .None,
 }
@@ -180,7 +180,13 @@ pub struct Exchange {
     pub sums_total: bool = true,
     /// Whether the usage of a stream came in an event after the one with the finish reason.
     pub usage_after_finish: bool = true,
+    /// For a stream its client has left.
+    pub left: Option<Left> = .None,
 }
+
+/// The output tokens the request is billed for then, if there was any output.
+@derive(Copy)
+pub struct Left { pub output: Option<u64> }
 
 /// What a finished request is billed and logged with.
 pub struct Settled {
@@ -348,6 +354,12 @@ pub fn settle(prices: Prices, usage: gateway.types.Usage, discount: Multiplier, 
     if logged.total_tokens.is_none() || (streamed && (estimate_prompt || estimate_completion)) {
         logged.total_tokens = .Some(sum(logged.prompt_tokens, logged.completion_tokens))
     }
+    if exchange.left is .Some(left) && left.output != usage.completion_tokens {
+        // A reported total can hold tokens that are in neither count, such as those Google's own tools read.
+        let others = (usage.total_tokens ?? 0).saturating_sub(usage.completion_tokens ?? 0)
+        logged.completion_tokens = left.output
+        logged.total_tokens = .Some(sum(.Some(std.num.max(others, logged.prompt_tokens ?? 0)), left.output))
+    }
     // A failed stream is not billed for output nobody counted.
     let costs: gateway.types.Costs = if failed {
         calculate(prices, logged, exchange.prompt_text, "", discount, exchange.terms, exchange.retain)
@@ -441,6 +453,21 @@ pub fn storage_cost(prompt_tokens: Option<u64>, completion_tokens: Option<u64>, 
         if rest > 0 { place = place / 10 }
     }
     out
+}
+
+/// Where the estimate of what a stream delivered ends that its client has left: at what the body `sent` asked for,
+/// and at what the deployment can write.
+pub fn output_limit(prices: Prices, sent: Option<f64>) -> u64 {
+    let most = if prices.max_output > 0 { prices.max_output } else { std.u64.MAX }
+    if sent is .Some(asked) && asked > 0.0 { std.num.min(most, asked.to_u64()) } else { most }
+}
+
+/// See [[gateway.stream.Stream.image_sizes]].
+pub fn image_sizes(prices: Prices) -> Vec<u64> {
+    let .Some(images) = prices.images else { return [] }
+    let sizes: Vec<u64> = [images.tokens_each]
+    for size in images.sizes { if size != images.tokens_each { sizes.push(size) } }
+    sizes
 }
 
 /// `resolveMaxOutputTokens`: the most tokens a request may produce. `requested` is the caller's
@@ -643,7 +670,15 @@ pub fn parse_prices(node: std.json.DocNode) -> Prices fails { gateway.catalogue.
 
 priv fn parse_images(node: std.json.DocNode) -> Images fails { gateway.catalogue.Invalid } {
     let .Some(tokens_each) = gateway.catalogue.optional_count(node, "tokensPerImage")? else { fail gateway.catalogue.Invalid { field: "tokensPerImage" } }
-    Images { output: amount(node, "output")?, tokens_each, input: if node.get("input").is_some() { .Some(amount(node, "input")?) } else { .None } }
+    let sizes: Vec<u64> = []
+    if node.get("sizes") is .Some(list) {
+        let items = list.elems()
+        while items.next(list) is .Some(item) {
+            let .Some(size) = item.as_u64() else { fail gateway.catalogue.Invalid { field: "sizes" } }
+            sizes.push(size)
+        }
+    }
+    Images { output: amount(node, "output")?, tokens_each, sizes, input: if node.get("input").is_some() { .Some(amount(node, "input")?) } else { .None } }
 }
 
 priv fn parse_rates(node: std.json.DocNode) -> Rates fails { gateway.catalogue.Invalid } {

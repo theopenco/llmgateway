@@ -126,43 +126,126 @@ pub fn record_commands(s: gateway.limits.Settings, organization_id: str, cost_us
     commands
 }
 
-/// Reserves a request's worst-case cost next to the organization's other running requests.
-pub const RESERVE_SPEND_HOLD: str = """
+/// What the scripts for holds have in common, those for wallets of end users included: such a wallet leaves what
+/// it cannot cover in the organization's hash.
+priv const HOLD_HELPERS: str = """
 
     if redis.replicate_commands then redis.replicate_commands() end
     local t = redis.call('TIME')
     local now = tonumber(t[1]) * 1000.0 + math.floor(tonumber(t[2]) / 1000)
+    local pruned = 0
+    local function text(number)
+      return tostring(math.floor(number))
+    end
+    -- What is left of a field and until when. Drops one that is over or malformed.
+    local function read(key, field, value)
+      local total, last = 0, nil
+      for amount, expires in string.gmatch(value, '(%d+)|(%d+)') do
+        expires = tonumber(expires)
+        if expires > now then
+          total = total + tonumber(amount)
+          last = math.max(last or 0, expires)
+        end
+      end
+      if not last then
+        redis.call('HDEL', key, field)
+        pruned = pruned + 1
+        return nil
+      end
+      return total, last
+    end
+    local function keep(key, ms)
+      if redis.call('PTTL', key) < ms then
+        redis.call('PEXPIRE', key, ms)
+      end
+    end
+    local function write(key, field, amount, expires)
+      redis.call('HSET', key, field, text(amount) .. '|' .. text(expires))
+      keep(key, math.floor((expires - now) * 2))
+    end
 
+    local function setBalance(walletKey, micros, version)
+      local stored = redis.call('HGET', walletKey, 'balance')
+      local expires, current = string.match(stored or '|0|0', '|(%d+)|(%d+)$$')
+      if tonumber(version) >= tonumber(current) or tonumber(expires) <= now then
+        redis.call('HSET', walletKey, 'balance', micros .. '|' .. text(now + 120000) .. '|' .. version)
+      end
+      keep(walletKey, 120000)
+    end
+    local function share(walletKey, orgKey)
+      local entries = redis.call('HGETALL', walletKey)
+      local parts, ends, order = {}, {}, {}
+      local held = 0
+      local balance = nil
+      for i = 1, #entries, 2 do
+        if entries[i] == 'balance' then
+          balance = math.max(0, tonumber(string.match(entries[i + 1], '^-?%d+')))
+        else
+          local amount, expires = read(walletKey, entries[i], entries[i + 1])
+          if amount then
+            local part = math.floor(expires / 10000)
+            if not parts[part] then
+              order[#order + 1] = part
+            end
+            parts[part] = (parts[part] or 0) + amount
+            ends[part] = math.max(ends[part] or 0, expires)
+            held = held + amount
+          end
+        end
+      end
+      local uncovered = balance and held - balance or 0
+      if uncovered <= 0 then
+        redis.call('HDEL', orgKey, walletKey)
+        return held, balance or 0
+      end
+      table.sort(order)
+      local field = {}
+      local last = now
+      for _, part in ipairs(order) do
+        if uncovered <= 0 then break end
+        local amount = math.min(parts[part], uncovered)
+        uncovered = uncovered - amount
+        last = ends[part]
+        field[#field + 1] = text(amount) .. '|' .. text(last)
+      end
+      redis.call('HSET', orgKey, walletKey, table.concat(field, ','))
+      keep(orgKey, math.floor((last - now) * 2))
+      return held, balance
+    end
+
+    """
+
+/// Reserves a request's worst-case cost next to the organization's other running requests.
+priv const RESERVE_SPEND_HOLD: str = """
+
+    local amount = tonumber(ARGV[2])
+    local expires = now + tonumber(ARGV[3])
+    local walletAmount = amount
+    local own = nil
+    if KEYS[4] then
+      setBalance(KEYS[4], ARGV[9], ARGV[10])
+      local stored = redis.call('HGET', KEYS[4], ARGV[1])
+      own = stored and read(KEYS[4], ARGV[1], stored) or nil
+      redis.call('HDEL', KEYS[4], ARGV[1])
+      local walletHeld, balance = share(KEYS[4], KEYS[1])
+      walletAmount = math.max(own or 0, amount)
+      amount = math.max(0, walletAmount - math.max(0, balance - walletHeld))
+    end
     local entries = redis.call('HGETALL', KEYS[1])
     local held = 0
     local others = 0
-    local pruned = 0
-    local own = nil
     for i = 1, #entries, 2 do
-      local value = entries[i + 1]
-      local sep = string.find(value, '|', 1, true)
-      local amount = nil
-      local expires = nil
-      if sep then
-        amount = tonumber(string.sub(value, 1, sep - 1))
-        expires = tonumber(string.sub(value, sep + 1))
-      end
-      if amount == nil or expires == nil or expires <= now then
-        redis.call('HDEL', KEYS[1], entries[i])
-        pruned = pruned + 1
-      elseif entries[i] == ARGV[1] then
-        own = amount
-      else
-        held = held + amount
+      local value = read(KEYS[1], entries[i], entries[i + 1])
+      if value and entries[i] == ARGV[1] then
+        own = value
+        amount = math.max(own, amount)
+      elseif value then
+        held = held + value
         others = others + 1
       end
     end
-    local amount = tonumber(ARGV[2])
-    local lease = tonumber(ARGV[3])
     local reason = 0
-    if own then
-      amount = math.max(own, amount)
-    elseif others > 0 and ARGV[8] ~= '1' then
+    if not own and others > 0 and ARGV[8] ~= '1' and amount > 0 then
       for i = 1, 3 do
         local room = tonumber(ARGV[i + 3])
         if room then
@@ -177,32 +260,31 @@ pub const RESERVE_SPEND_HOLD: str = """
         end
       end
     end
+    local shortfall = KEYS[4] and amount or nil
     if reason > 0 then
-      return {ARGV[7] == '1' and 0 or 1, reason, held, others, pruned, 0}
+      return {ARGV[7] == '1' and 0 or 1, reason, held, others, pruned, 0, shortfall}
     end
-    redis.call('HSET', KEYS[1], ARGV[1], tostring(math.floor(amount)) .. '|' .. tostring(math.floor(now + lease)))
-    if redis.call('PTTL', KEYS[1]) < lease * 2 then
-      redis.call('PEXPIRE', KEYS[1], lease * 2)
+    if KEYS[4] then
+      write(KEYS[4], ARGV[1], walletAmount, expires)
+      share(KEYS[4], KEYS[1])
+    else
+      write(KEYS[1], ARGV[1], amount, expires)
     end
-    return {1, 0, held, others, pruned, 1}
+    return {1, 0, held, others, pruned, 1, shortfall}
 
     """
 
 /// Extends the lease of a hold that still exists.
-pub const RENEW_SPEND_HOLD: str = """
+priv const RENEW_SPEND_HOLD: str = """
 
-    if redis.replicate_commands then redis.replicate_commands() end
-    local t = redis.call('TIME')
-    local now = tonumber(t[1]) * 1000.0 + math.floor(tonumber(t[2]) / 1000)
-
-    local value = redis.call('HGET', KEYS[1], ARGV[1])
-    if not value then return 0 end
-    local sep = string.find(value, '|', 1, true)
-    if not sep then return 0 end
-    local lease = tonumber(ARGV[2])
-    redis.call('HSET', KEYS[1], ARGV[1], string.sub(value, 1, sep - 1) .. '|' .. tostring(math.floor(now + lease)))
-    if redis.call('PTTL', KEYS[1]) < lease * 2 then
-      redis.call('PEXPIRE', KEYS[1], lease * 2)
+    local stored = redis.call('HGET', KEYS[1], ARGV[1])
+    local amount = stored and read(KEYS[1], ARGV[1], stored)
+    if not amount then
+      return 0
+    end
+    write(KEYS[1], ARGV[1], amount, now + tonumber(ARGV[2]))
+    if KEYS[2] then
+      share(KEYS[1], KEYS[2])
     end
     return 1
 
@@ -240,7 +322,7 @@ pub fn reserve_command(
 ) -> Vec<str> {
     [
         "eval",
-        RESERVE_SPEND_HOLD,
+        "$HOLD_HELPERS$RESERVE_SPEND_HOLD",
         "3",
         hold_key(organization_id),
         daily_key(organization_id, now_ms),
@@ -307,7 +389,7 @@ pub fn hold_refusal(h: Hold, organization_id: str, estimate_usd: f64, available_
 
 /// Renews a hold; the reply is 0 when it is gone.
 pub fn renew_hold_command(s: gateway.limits.Settings, organization_id: str, field: str) -> Vec<str> {
-    ["eval", RENEW_SPEND_HOLD, "1", hold_key(organization_id), field.clone(), "${lease_ms(s)}"]
+    ["eval", "$HOLD_HELPERS$RENEW_SPEND_HOLD", "1", hold_key(organization_id), field.clone(), "${lease_ms(s)}"]
 }
 
 /// Drops the hold once the response has ended.

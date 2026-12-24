@@ -13,7 +13,7 @@ pub fn is_valid(settings: std.json.DocNode) -> bool {
     all_fields(settings, { name, value => match name {
         "enabled" | "enforce" | "enforceEnterprise" | "moderateImages" | "moderateEmbeddings" | "preserveFlaggedPayloads"
             | "preserveFlaggedPayloadsEnterprise" | "preserveFlaggedImages" | "hashFlaggedPayloadImages" | "storeImageHashes"
-            | "storeVideoHashes" => value.is_bool(),
+            | "storeVideoHashes" | "spreadModerationKeys" => value.is_bool(),
         "providerIds" | "enforceProviderIds" | "devPassEnforceProviderIds" => all_items(value, { item => item.is_str() }),
         "sampleRatePercent" | "enforceSampleRatePercent" => is_between(value, 0.0, 100.0),
         "classifier" => is_one_of(value, CLASSIFIERS),
@@ -21,6 +21,8 @@ pub fn is_valid(settings: std.json.DocNode) -> bool {
         "decidingFailureFallback" => is_one_of(value, FALLBACKS),
         "internalScope" | "openaiScope" => is_one_of(value, SCOPES),
         "blockGroups" => value.is_null() || all_items(value, { item => is_one_of(item, GROUPS) }),
+        // Those it does not know are left out.
+        "additionalBlockGroups" => value.is_array(),
         "decidingFailureFallbackGroups" | "preserveFlaggedGroups" => all_items(value, { item => is_one_of(item, GROUPS) }),
         "csamScoreThreshold" | "csamBlockScoreThreshold" | "lowTrustImageMinorsThreshold" => is_between(value, 0.0, 1.0),
         "preserveImagesMinorsThreshold" => is_between(value, 0.5, 1.0),

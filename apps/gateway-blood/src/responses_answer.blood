@@ -616,7 +616,7 @@ priv fn calls_function(response: std.json.DocNode) -> bool {
 
 /// A count replaces the last one.
 priv fn count_usage(mut s: gateway.stream.Stream, usage: Option<gateway.types.Usage>) {
-    let has_total = false
+    let lacks_total = false
     if usage is .Some(counts) {
         if counts.prompt_tokens is .Some(_) { s.usage.prompt_tokens = counts.prompt_tokens }
         if counts.completion_tokens is .Some(_) { s.usage.completion_tokens = counts.completion_tokens }
@@ -627,9 +627,10 @@ priv fn count_usage(mut s: gateway.stream.Stream, usage: Option<gateway.types.Us
             s.usage.cache_write_tokens = counts.cache_write_tokens
             s.usage.cache_write_5m_tokens = counts.cache_write_5m_tokens
         }
-        has_total = counts.total_tokens is .Some(_)
+        lacks_total = counts.total_tokens is .None && (counts.prompt_tokens is .Some(_) || counts.completion_tokens is .Some(_))
+        gateway.stream.note_count(mut s, counts.completion_tokens, counts.reasoning_tokens)
     }
-    if !has_total && s.usage.prompt_tokens is .Some(prompt) && s.usage.completion_tokens is .Some(completion) {
+    if lacks_total && s.usage.prompt_tokens is .Some(prompt) && s.usage.completion_tokens is .Some(completion) {
         s.usage.total_tokens = .Some(prompt + completion)
     }
     if s.finish_reason is .Some(_) { gateway.stream.estimate(mut s) }

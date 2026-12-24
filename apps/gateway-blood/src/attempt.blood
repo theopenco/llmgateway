@@ -460,6 +460,7 @@ priv fn send(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) ne
     if streaming {
         c.attempt.stream = gateway.stream.Stream.for_route(c.request, r.routes[route], gateway.ids.word(mut r.entropy))
         c.attempt.stream.buffer_mb = r.cfg.stream_buffer_mb
+        c.attempt.stream.image_sizes = gateway.costs.image_sizes(r.prices[route])
     }
     if !gateway.server.send_link(mut r, l) {
         gateway.server.drop_link(mut r, l)
@@ -1150,7 +1151,7 @@ priv fn cancel(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) 
     let l = r.flights[f].link
     if l != gateway.server.NONE { gateway.server.drop_link(mut r, l) }
     c.attempt.canceled = true
-    gateway.stream.close_texts(mut c.attempt.stream)
+    gateway.stream.leave(mut c.attempt.stream)
     c.attempt.finished_ms = r.now_ms
     gateway.ending.ask_discounts(mut r, mut c, f, .LogDiscounts)
 }

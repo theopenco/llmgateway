@@ -116,7 +116,7 @@ A trap ends the whole process, not one request, so nothing indexes into data fro
   ported. Of the process log only the line about a refused key is.
 - Providers are asked over HTTP/1.1 and TLS 1.3, for uncompressed responses.
 - A request starts once its body is complete. TypeScript counts it against the rate limit as soon as its head
-  is there.
+  is there, and logs it when its client leaves during the upload.
 - A stream is over with `[DONE]`. TypeScript reads on, and makes an unbilled error of a connection that
   breaks after it.
 - A stream whose provider counts in fractions, negative numbers or text is billed with whole numbers.

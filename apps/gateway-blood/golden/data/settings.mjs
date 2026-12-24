@@ -1,9 +1,8 @@
 // Which values TypeScript takes for each setting of the content filter, as one digit per value.
 import { dist, save } from "./lib.mjs";
 
-const { contentFilterSettingsSchema: schema } = await dist(
-	"packages/shared/dist/index.js",
-);
+const { contentFilterSettingsSchema: schema, parseContentFilterSettings } =
+	await dist("packages/shared/dist/index.js");
 
 const values = [
 	...[true, false, null, "true", {}, { enabled: true }, { enabled: 1 }],
@@ -13,9 +12,19 @@ const values = [
 	...["openai", "jev", "internal", "off", "monitor", "enforce", "full"],
 	...["latest_turn", "open", "closed", "closed_low_trust", "csam", ""],
 	...[[], ["openai"], ["openai", "jev"], ["openai", 1], [null], ["x"]],
-	...[["csam"], ["csam", "cyber"], ["csam", "x"]],
+	...[["csam"], ["csam", "cyber"], ["csam", "x"], ["violence"]],
 ];
-const taken = (settings) => (schema.safeParse(settings).success ? "1" : "0");
+/** One value out of bounds makes TypeScript fall back to the defaults for all, so this one does not come back. */
+const taken = (settings) => {
+	const [name, value] =
+		"sampleRatePercent" in settings
+			? ["csamScoreThreshold", 0.123]
+			: ["sampleRatePercent", 12.3];
+	const read = parseContentFilterSettings(
+		JSON.stringify({ [name]: value, ...settings }),
+	);
+	return read[name] === value ? "1" : "0";
+};
 const judge = (names, wrap) =>
 	Object.fromEntries(
 		names.map((name) => [

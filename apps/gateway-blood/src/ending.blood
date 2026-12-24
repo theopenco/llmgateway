@@ -118,6 +118,12 @@ priv fn price(r: gateway.server.Reactor, mut c: gateway.chat.Chat, tells: bool =
     } else {
         gateway.types.Usage {}
     }
+    let left: Option<gateway.costs.Left> = .None
+    if c.attempt.canceled && streamed && !early {
+        let most = gateway.costs.output_limit(r.prices[route], gateway.wire.sent_max_tokens(c.request, r.routes[route]))
+        left = .Some(gateway.costs.Left { output: gateway.stream.left_tokens(c.attempt.stream, most) })
+        if gateway.stream.left_image_tokens(c.attempt.stream) is .Some(tokens) { usage.image_output_tokens = .Some(tokens) }
+    }
     if tells && usage.completion_tokens is .Some(0) {
         content.push(called)
         called = ""
@@ -133,6 +139,7 @@ priv fn price(r: gateway.server.Reactor, mut c: gateway.chat.Chat, tells: bool =
         terms,
         // The other APIs' readers leave a total out when TypeScript does.
         sums_total: r.routes[route].mapping.wire is .OpenAi && traits.sums_total_tokens,
+        left,
     })
     if r.unbilled[route] { settled.costs = gateway.types.Costs { data_storage: settled.costs.data_storage.clone() } }
     // An estimate of the reasoning is logged, but never billed.

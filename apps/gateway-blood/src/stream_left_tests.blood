@@ -1,0 +1,56 @@
+/// Plays the streams of golden/costs/golden-left.mjs and compares what is billed when the client leaves.
+namespace gateway.stream
+
+priv fn number_at(node: std.json.DocNode, index: u64) -> Option<u64> { if node.at(index) is .Some(value) { value.as_u64() } else { .None } }
+
+priv fn text_at(node: std.json.DocNode, index: u64) -> str {
+    let unit = if node.at(index) is .Some(value) { value.as_str() ?? "" } else { "" }
+    unit.repeat(number_at(node, index + 1) ?? 0)
+}
+
+priv fn play(mut s: Stream, step: std.json.DocNode) fails { std.json.Bad, gateway.completion.Fault } {
+    let kind = if step.at(0) is .Some(node) { node.as_str() ?? "" } else { "" }
+    match kind {
+        "text" => add_content(mut s, text_at(step, 1)),
+        "thought" => add_reasoning(mut s, text_at(step, 1)),
+        "refusal" => s.refusal.push_str(text_at(step, 1)),
+        "image" => s.google.images += number_at(step, 1) ?? 0,
+        "call" => {
+            let json = std.bytes.Bytes.new()
+            json.push_str("[{\"id\":")
+            gateway.js.push_str(mut json, if step.at(1) is .Some(id) { id.as_str() ?? "" } else { "" })
+            json.push_str(",\"function\":{\"name\":")
+            gateway.js.push_str(mut json, if step.at(2) is .Some(name) { name.as_str() ?? "" } else { "" })
+            json.push_str(",\"arguments\":")
+            gateway.js.push_str(mut json, text_at(step, 3))
+            json.push_str("}}]")
+            let doc = std.json.Doc.parse_bytes(json)?
+            add_calls(mut s, doc.root())?
+        },
+        _ => note_count(mut s, number_at(step, 1), number_at(step, 2), number_at(step, 3), if step.at(4) is .Some(opens) { opens.as_bool() ?? false } else { false }),
+    }
+}
+
+test "a stream its client leaves is billed like TypeScript bills it" {
+    provide { std.sys.Host } {
+        let doc = std.json.Doc.parse(std.sys.Fs.read_text("testdata/costs-left.json")?)?
+        let root = doc.root()
+        let checked: u64 = 0
+        let cases = root.elems()
+        while cases.next(root) is .Some(item) {
+            let s = Stream.new("m", 0)
+            let .Some(sizes) = item.at(0) else { continue }
+            for i in 0..sizes.len() { s.image_sizes.push(number_at(sizes, i) ?? 0) }
+            let .Some(steps) = item.at(1) else { continue }
+            let each = steps.elems()
+            while each.next(steps) is .Some(step) { play(mut s, step)? }
+            leave(mut s)
+            let .Some(want) = item.at(3) else { continue }
+            let what = std.bytes.to_str(item.raw_bytes()) ?? ""
+            std.test.assert_eq(what, left_tokens(s, number_at(item, 2) ?? std.u64.MAX), number_at(want, 0))
+            std.test.assert_eq(what, left_image_tokens(s), number_at(want, 1))
+            checked += 1
+        }
+        assert checked > 100
+    }
+}

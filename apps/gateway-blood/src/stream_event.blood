@@ -61,8 +61,12 @@ priv fn parsed_event(mut s: Stream, root: std.json.DocNode, is_flat: bool, mut o
         if choices is .Some(list) { collect(mut s, list) }
     }
     if choices is .Some(list) { note_reason(mut s, list, is_flat) }
-    if usage is .Some(node) { count_usage(mut s, node, counts, forwards_usage) }
-    if counts.total_tokens is .None && s.usage.prompt_tokens is .Some(prompt) && s.usage.completion_tokens is .Some(completion) {
+    if usage is .Some(node) {
+        count_usage(mut s, node, counts, forwards_usage)
+        note_count(mut s, counts.completion_tokens, counts.reasoning_tokens)
+    }
+    let has_counts = counts.prompt_tokens is .Some(_) || counts.completion_tokens is .Some(_)
+    if has_counts && counts.total_tokens is .None && s.usage.prompt_tokens is .Some(prompt) && s.usage.completion_tokens is .Some(completion) {
         s.usage.total_tokens = .Some(prompt + completion)
     }
     if s.finish_reason is .Some(_) && s.failed_reason is .None { estimate(mut s) }

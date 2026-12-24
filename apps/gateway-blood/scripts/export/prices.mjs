@@ -98,7 +98,8 @@ function billedEntry(model, mapping) {
 
 /**
  * What images cost of which a chat did not ask for a size: the price of a token, how many an image has
- * when the provider does not say, and the price of a token of the images the provider says it read.
+ * when the provider does not say and in every size, and the price of a token of the images the provider
+ * says it read.
  */
 function imagesOf(model, entry) {
 	if (!model.output?.includes("image")) {
@@ -107,6 +108,9 @@ function imagesOf(model, entry) {
 	return {
 		output: entry.imageOutputPrice,
 		tokensPerImage: entry.imageOutputTokensByResolution?.default,
+		sizes: [
+			...new Set(Object.values(entry.imageOutputTokensByResolution ?? {})),
+		],
 		input: entry.imageInputPrice,
 	};
 }

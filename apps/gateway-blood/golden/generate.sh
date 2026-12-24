@@ -52,7 +52,7 @@ costs() {
 	kill "$provider" "$gateway"
 	wait "$provider" "$gateway" || true
 	node "$here/costs/capture-ends.mjs"
-	for name in costs prices discounts rows; do node "$here/costs/golden-$name.mjs"; done
+	for name in costs prices discounts rows left; do node "$here/costs/golden-$name.mjs"; done
 }
 
 data() {
