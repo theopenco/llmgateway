@@ -12,14 +12,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5]
+        shard: [1, 2, 3, 4, 5, 6]
     steps:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup
       - run: pnpm run setup
-      - run: node scratch/mutants.mjs ${{ matrix.shard }}/5
+      - run: node scratch/mutants.mjs ${{ matrix.shard }}/6
       - uses: actions/upload-artifact@v7
         if: always()
         with:
@@ -53,7 +53,7 @@ jobs:
           node apps/api/scratch-seed.mjs
           node scratch/shots.mjs
       - if: always()
-        run: tail -60 api.log admin.log
+        run: tail -n 60 api.log
       - uses: actions/upload-artifact@v7
         if: always()
         with:

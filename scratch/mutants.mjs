@@ -15,6 +15,9 @@ const ADMIN = "apps/api/src/routes/admin.ts";
 
 const MUTANTS = [
 	["control", null],
+	["control-2", null],
+	["control-3", null],
+	["control-4", null],
 	[
 		"hold-check",
 		DB,
