@@ -195,7 +195,7 @@ keyed by an org-scoped HMAC, never the text.
 
 ## Logging, streaming, shutdown
 
-- `/v1/moderations` writes one log row per request, with its attempts in `routingMetadata.routing`; other endpoints write one per attempt, linked by `retriedByLogId`. Rollups per key read rows, so they see only the key of the last moderation attempt; every failed key is in the `gateway_moderations_error` line.
+- `/v1/moderations` writes one log row per request, with its attempts in `routingMetadata.routing`; other endpoints write one per attempt, linked by `retriedByLogId`. The row is booked on the last key; the worker adds the earlier failed attempts to the per-key rollups (`apps/worker/src/services/retried-moderation-attempts.ts`), matched by `apiKeyHash`, so attempts on env keys stay uncounted. The `gateway_moderations_error` line names every failed key.
 - OpenAI's rate-limit headers are our own limits: only in log lines (`gateway_content_filter_error`, `gateway_moderations_error`), never in a response or a `log` row.
 - Pass `{ retentionLevel }` to every `insertLog` call; the one-argument form drops payloads for retaining orgs.
 - Log a pre-provider rejection in `chat.ts` with `logGatewayRejection` before throwing; `app.onError` writes no log.

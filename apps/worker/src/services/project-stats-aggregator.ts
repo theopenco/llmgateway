@@ -28,6 +28,13 @@ import {
 import { logger } from "@llmgateway/logger";
 
 import { excludeGatewayContentFilterBlocks } from "./log-filters.js";
+import {
+	getRetriedModerationFields,
+	isRetriedModeration,
+	retriedModerationAttempts,
+	retriedModerationKey,
+	retriedModerationKeyId,
+} from "./retried-moderation-attempts.js";
 
 // Configuration for project stats refresh interval (defaults to 60 seconds)
 export const PROJECT_STATS_REFRESH_INTERVAL_SECONDS =
@@ -1021,6 +1028,49 @@ async function recalculateProviderKeyHourlyStats(
 			),
 		)
 		.groupBy(log.projectId, log.providerKeyId);
+
+	const retried = await database
+		.select({
+			projectId: log.projectId,
+			providerKeyId: retriedModerationKeyId.as("providerKeyId"),
+			...getRetriedModerationFields(),
+		})
+		.from(log)
+		.innerJoin(retriedModerationAttempts, sql`true`)
+		.innerJoin(retriedModerationKey, sql`true`)
+		.where(
+			and(
+				inArray(log.projectId, projectIds),
+				hourLogWindow(hourTimestamp, window),
+				isRetriedModeration,
+			),
+		)
+		.groupBy(log.projectId, retriedModerationKeyId);
+	// Merged before the write: the upsert replaces a bucket, and one insert may
+	// name a key only once.
+	for (const attempts of retried) {
+		const row = rows.find(
+			({ projectId, providerKeyId }) =>
+				projectId === attempts.projectId &&
+				providerKeyId === attempts.providerKeyId,
+		);
+		if (row) {
+			row.requestCount += attempts.requestCount;
+			row.errorCount += attempts.errorCount;
+			row.gatewayErrorCount += attempts.gatewayErrorCount;
+			row.upstreamErrorCount += attempts.upstreamErrorCount;
+		} else {
+			rows.push({
+				...attempts,
+				clientErrorCount: 0,
+				cacheCount: 0,
+				inputTokens: "0",
+				outputTokens: "0",
+				totalTokens: "0",
+				cost: 0,
+			});
+		}
+	}
 
 	for (let offset = 0; offset < rows.length; offset += STATS_WRITE_BATCH_SIZE) {
 		await database

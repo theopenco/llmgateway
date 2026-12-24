@@ -36,9 +36,25 @@ describe("provider key hourly stats aggregation", () => {
 		cached?: boolean;
 		hasError?: boolean;
 		unifiedFinishReason?: string;
+		canceled?: boolean;
+		attempts?: { key: string; status: number }[];
+		apiOrigin?: "moderations" | "chat-completions";
 	}) =>
 		db.insert(log).values({
 			requestId: `pk-stats-request-${randomUUID()}`,
+			canceled: values.canceled ?? false,
+			apiOrigin: values.apiOrigin ?? "chat-completions",
+			routingMetadata: values.attempts && {
+				routing: values.attempts.map(({ key, status }) => ({
+					provider: "openai",
+					model: "openai-moderation",
+					status_code: status,
+					error_type: status === 200 ? "none" : "upstream_error",
+					succeeded: status === 200,
+					apiKeyHash: `hash-${key}-${suffix}`,
+					credentialSource: "platform" as const,
+				})),
+			},
 			organizationId: ids.orgId,
 			projectId: ids.projectId,
 			apiKeyId: ids.apiKeyId,
@@ -208,6 +224,158 @@ describe("provider key hourly stats aggregation", () => {
 		const stats = await readStats();
 		expect(stats!.requestCount).toBe(1);
 		expect(Number(stats!.cost)).toBeCloseTo(0.04, 6);
+	});
+
+	describe("moderation requests that tried several keys", () => {
+		const keyId = (name: string) => `pk-stats-${name}-${suffix}`;
+
+		const readKey = async (name: string) => {
+			const row = await db.query.providerKeyHourlyStats.findFirst({
+				where: { providerKeyId: { eq: keyId(name) } },
+			});
+			return (
+				row && {
+					requests: row.requestCount,
+					errors: row.errorCount,
+					gateway: row.gatewayErrorCount,
+					upstream: row.upstreamErrorCount,
+					cost: Number(row.cost),
+				}
+			);
+		};
+
+		const insertManagedKey = (
+			name: string,
+			values: { token?: string; status?: "active" | "deleted" } = {},
+		) =>
+			db.insert(tables.providerKey).values({
+				id: keyId(name),
+				tokenCiphertext: "encrypted",
+				tokenHash: `hash-${values.token ?? name}-${suffix}`,
+				tokenMasked: "masked",
+				provider: "openai",
+				managed: true,
+				status: values.status ?? "active",
+			});
+
+		beforeEach(async () => {
+			await insertManagedKey("first");
+			await insertManagedKey("second");
+			await insertManagedKey("third");
+		});
+
+		afterEach(async () => {
+			for (const name of ["first", "second", "third", "copy"]) {
+				await db
+					.delete(providerKeyHourlyStats)
+					.where(eq(providerKeyHourlyStats.providerKeyId, keyId(name)));
+				await db
+					.delete(tables.providerKey)
+					.where(eq(tables.providerKey.id, keyId(name)));
+			}
+		});
+
+		test("books each failed attempt on the key that failed", async () => {
+			// Recovered on the third key.
+			await insertLog({
+				apiOrigin: "moderations",
+				providerKeyId: keyId("third"),
+				cost: 0.01,
+				attempts: [
+					{ key: "first", status: 429 },
+					{ key: "second", status: 401 },
+					{ key: "third", status: 200 },
+				],
+			});
+			// Failed on both keys: the row already stands for the second one.
+			await insertLog({
+				apiOrigin: "moderations",
+				providerKeyId: keyId("second"),
+				cost: 0,
+				hasError: true,
+				unifiedFinishReason: "upstream_error",
+				attempts: [
+					{ key: "first", status: 0 },
+					{ key: "second", status: 500 },
+				],
+			});
+
+			// Twice: a bucket is replaced, never added to itself.
+			await refreshCurrentHourStats();
+			await refreshCurrentHourStats();
+
+			expect(await readKey("first")).toEqual({
+				requests: 2,
+				errors: 2,
+				gateway: 0,
+				upstream: 2,
+				cost: 0,
+			});
+			expect(await readKey("second")).toEqual({
+				requests: 2,
+				errors: 2,
+				gateway: 1,
+				upstream: 1,
+				cost: 0,
+			});
+			expect(await readKey("third")).toEqual({
+				requests: 1,
+				errors: 0,
+				gateway: 0,
+				upstream: 0,
+				cost: 0.01,
+			});
+		});
+
+		test("counts every failed key when the caller hung up on the last one", async () => {
+			await insertLog({
+				apiOrigin: "moderations",
+				providerKeyId: keyId("second"),
+				cost: 0,
+				canceled: true,
+				unifiedFinishReason: "canceled",
+				attempts: [{ key: "first", status: 429 }],
+			});
+
+			await refreshCurrentHourStats();
+
+			expect(await readKey("first")).toMatchObject({ requests: 1, errors: 1 });
+			expect(await readKey("second")).toMatchObject({ requests: 1, errors: 0 });
+		});
+
+		test("counts an attempt once when two stored keys share a token", async () => {
+			await insertManagedKey("copy", { token: "first", status: "deleted" });
+			await insertLog({
+				apiOrigin: "moderations",
+				providerKeyId: keyId("second"),
+				cost: 0,
+				attempts: [
+					{ key: "first", status: 429 },
+					{ key: "second", status: 200 },
+				],
+			});
+
+			await refreshCurrentHourStats();
+
+			expect(await readKey("first")).toMatchObject({ requests: 1, errors: 1 });
+			expect(await readKey("copy")).toBeUndefined();
+		});
+
+		test("leaves the other endpoints alone: they have a row per attempt", async () => {
+			await insertLog({
+				providerKeyId: keyId("second"),
+				cost: 0,
+				attempts: [
+					{ key: "first", status: 429 },
+					{ key: "second", status: 200 },
+				],
+			});
+
+			await refreshCurrentHourStats();
+
+			expect(await readKey("first")).toBeUndefined();
+			expect(await readKey("second")).toMatchObject({ requests: 1, errors: 0 });
+		});
 	});
 
 	test("keeps per-project rows separate for a shared credential", async () => {

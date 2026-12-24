@@ -154,7 +154,16 @@ describe("/v1/moderations attempts", () => {
 			},
 			expect.objectContaining({ status_code: 429, succeeded: false }),
 		]);
-		expect(routing![0].apiKeyHash).not.toBe(routing![1].apiKeyHash);
+		// How the worker books each attempt on its key.
+		expect(log.apiOrigin).toBe("moderations");
+		expect(log.usedProvider).toBe("openai");
+		const stored = await db.query.providerKey.findMany({
+			where: { id: { in: KEYS } },
+			orderBy: { sortOrder: "asc" },
+		});
+		expect(routing!.map(({ apiKeyHash }) => apiKeyHash)).toEqual(
+			stored.slice(0, 2).map(({ tokenHash }) => tokenHash),
+		);
 
 		expect(lines).toHaveLength(1);
 		const rateLimit = {

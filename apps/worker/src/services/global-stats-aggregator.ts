@@ -25,6 +25,13 @@ import {
 	getBaseAggregationFields,
 	providerMarginAmountField,
 } from "./project-stats-aggregator.js";
+import {
+	getRetriedModerationFields,
+	isRetriedModeration,
+	retriedModerationAttempts,
+	retriedModerationKey,
+	retriedModerationKeyId,
+} from "./retried-moderation-attempts.js";
 
 export const GLOBAL_STATS_INTERVAL_SECONDS =
 	Number(process.env.GLOBAL_STATS_INTERVAL_SECONDS) || 3600;
@@ -329,27 +336,38 @@ export async function aggregateProviderKeyWindowIntoStats(
 			ORG_KIND_SQL,
 		);
 
-	const keyValues = providerKeyRows.map(
-		({
-			providerKeyId,
-			usedModel,
-			usedProvider,
-			usedMode,
-			orgKind,
-			...stats
-		}) => ({
-			...(hourly
-				? { hourTimestamp: sql`${bucketTimestamp}::timestamp` }
-				: { dayTimestamp: sql`${bucketTimestamp}::timestamp` }),
-			providerKeyId,
-			usedModel,
-			usedProvider,
-			usedMode,
-			orgKind,
-			...stats,
-		}),
-	);
-	for (const chunk of chunkRows(keyValues)) {
+	const retriedRows = await database
+		.select({
+			providerKeyId: retriedModerationKeyId.as("providerKeyId"),
+			usedModel: log.usedModel,
+			usedProvider: log.usedProvider,
+			usedMode: log.usedMode,
+			orgKind: ORG_KIND_EXPR,
+			...getRetriedModerationFields(),
+			nonStreamedCount: sql<number>`count(*)::int`.as("nonStreamedCount"),
+		})
+		.from(log)
+		.leftJoin(organization, eq(log.organizationId, organization.id))
+		.innerJoin(retriedModerationAttempts, sql`true`)
+		.innerJoin(retriedModerationKey, sql`true`)
+		.where(and(window, isRetriedModeration))
+		.groupBy(
+			retriedModerationKeyId,
+			log.usedModel,
+			log.usedProvider,
+			log.usedMode,
+			ORG_KIND_SQL,
+		);
+
+	const bucket = hourly
+		? { hourTimestamp: sql`${bucketTimestamp}::timestamp` }
+		: { dayTimestamp: sql`${bucketTimestamp}::timestamp` };
+	// Apart, because one insert may name a key only once; the upsert adds them up.
+	const chunks = [
+		...chunkRows(providerKeyRows.map((row) => ({ ...bucket, ...row }))),
+		...chunkRows(retriedRows.map((row) => ({ ...bucket, ...row }))),
+	];
+	for (const chunk of chunks) {
 		await database
 			.insert(keyTable)
 			.values(chunk)

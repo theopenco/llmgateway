@@ -15,6 +15,7 @@ import {
 	log,
 	organization,
 	project,
+	tables,
 	user,
 } from "@llmgateway/db";
 
@@ -54,6 +55,8 @@ describe("global stats aggregation", () => {
 		providerMarginPercent?: number;
 		cached?: boolean;
 		providerKeyId?: string;
+		apiOrigin?: "moderations";
+		routingMetadata?: (typeof log.$inferInsert)["routingMetadata"];
 	}) =>
 		db.insert(log).values({
 			requestId: `global-stats-request-${randomUUID()}`,
@@ -66,6 +69,8 @@ describe("global stats aggregation", () => {
 			providerMarginPercent: values.providerMarginPercent,
 			cached: values.cached ?? false,
 			providerKeyId: values.providerKeyId,
+			apiOrigin: values.apiOrigin,
+			routingMetadata: values.routingMetadata,
 			promptTokens: "10",
 			completionTokens: "20",
 			totalTokens: values.totalTokens ?? "30",
@@ -480,5 +485,94 @@ describe("global stats aggregation", () => {
 		expect(
 			(await readModelStats()).reduce((sum, row) => sum + row.requestCount, 0),
 		).toBe(3);
+	});
+
+	test("books a moderation request's failed attempts on the keys that failed", async () => {
+		const failedKeyId = `global-stats-failed-key-${suffix}`;
+		const lastKeyId = `global-stats-last-key-${suffix}`;
+		await db.insert(tables.providerKey).values(
+			[failedKeyId, lastKeyId].map((id) => ({
+				id,
+				tokenCiphertext: "encrypted",
+				tokenHash: `hash-${id}`,
+				tokenMasked: "masked",
+				provider: "openai",
+				managed: true,
+			})),
+		);
+		const attempt = (keyId: string, status: number) => ({
+			provider: "openai",
+			model: "openai-moderation",
+			status_code: status,
+			error_type: status === 200 ? "none" : "upstream_error",
+			succeeded: status === 200,
+			apiKeyHash: `hash-${keyId}`,
+			credentialSource: "platform" as const,
+		});
+		try {
+			await insertLog({
+				organizationId: ids.paygOrgId,
+				projectId: ids.paygProjectId,
+				usedMode: "credits",
+				cost: 0.01,
+				providerKeyId: lastKeyId,
+				apiOrigin: "moderations",
+				routingMetadata: {
+					routing: [attempt(failedKeyId, 429), attempt(lastKeyId, 200)],
+				},
+			});
+			// The failed key also served a request of its own.
+			await insertLog({
+				organizationId: ids.paygOrgId,
+				projectId: ids.paygProjectId,
+				usedMode: "credits",
+				cost: 0.02,
+				providerKeyId: failedKeyId,
+				apiOrigin: "moderations",
+			});
+
+			await aggregate();
+			await db.transaction((tx) =>
+				aggregateProviderKeyWindowIntoStats(tx, WINDOW_START, HOUR_MS, true),
+			);
+
+			for (const table of [
+				globalProviderKeyModelStats,
+				globalHourlyProviderKeyModelStats,
+			]) {
+				const rows = await db
+					.select()
+					.from(table)
+					.where(eq(table.usedModel, ids.model));
+				expect(rows).toHaveLength(2);
+				expect(
+					rows.find((row) => row.providerKeyId === failedKeyId),
+				).toMatchObject({
+					requestCount: 2,
+					nonStreamedCount: 2,
+					completedCount: 1,
+					errorCount: 1,
+					upstreamErrorCount: 1,
+					gatewayErrorCount: 0,
+					cost: 0.02,
+				});
+				expect(
+					rows.find((row) => row.providerKeyId === lastKeyId),
+				).toMatchObject({ requestCount: 1, errorCount: 0, cost: 0.01 });
+			}
+			// The totals still count requests, not attempts.
+			expect(
+				(await readModelStats()).reduce(
+					(sum, row) => sum + row.requestCount,
+					0,
+				),
+			).toBe(2);
+		} finally {
+			for (const id of [failedKeyId, lastKeyId]) {
+				await db
+					.delete(tables.providerKey)
+					.where(eq(tables.providerKey.id, id));
+			}
+		}
 	});
 });
