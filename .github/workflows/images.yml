@@ -56,10 +56,24 @@ jobs:
       (github.event_name != 'pull_request' && needs.setup.result == 'success') ||
       (github.event_name == 'pull_request')
     runs-on: ${{ matrix.platform == 'linux/arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
+    # The Blood gateway is an experiment with a pre-alpha compiler. It must not hold up the other images.
+    continue-on-error: ${{ matrix.app == 'gateway-blood' }}
     strategy:
       fail-fast: false
       matrix:
-        app: [api, gateway, playground, ui, docs, worker, admin, code, airside]
+        app:
+          [
+            api,
+            gateway,
+            gateway-blood,
+            playground,
+            ui,
+            docs,
+            worker,
+            admin,
+            code,
+            airside,
+          ]
         platform: ${{ github.event_name == 'pull_request' && fromJSON('["linux/amd64"]') || fromJSON('["linux/amd64", "linux/arm64"]') }}
     permissions:
       contents: read
@@ -117,6 +131,7 @@ jobs:
       - name: Build and conditionally push by digest
         id: build
         continue-on-error: true
+        timeout-minutes: ${{ matrix.app == 'gateway-blood' && 20 || 360 }}
         uses: docker/build-push-action@v7.4.0
         with:
           context: .
@@ -137,6 +152,7 @@ jobs:
       - name: Retry build without layer cache
         id: retry
         if: steps.build.outcome == 'failure'
+        timeout-minutes: ${{ matrix.app == 'gateway-blood' && 20 || 360 }}
         uses: docker/build-push-action@v7.4.0
         with:
           context: .
@@ -152,6 +168,12 @@ jobs:
             TURBO_TEAM=TURBO_TEAM
           build-args: |
             APP_VERSION=${{ github.event_name == 'pull_request' && 'pr-test' || needs.setup.outputs.image_tag }}
+
+      - name: Start the Blood gateway (pull requests only)
+        if: github.event_name == 'pull_request' && matrix.app == 'gateway-blood'
+        run: |
+          docker run -d --name gateway-blood -p 4001:80 -e GATEWAY_API_KEY_HASH_SECRET=test ghcr.io/${{ github.repository }}-gateway-blood
+          curl -fsS --retry 10 --retry-delay 1 --retry-all-errors http://localhost:4001/livez || { docker logs gateway-blood; exit 1; }
 
       - name: Export digest (main branch only)
         if: github.event_name != 'pull_request'
@@ -175,9 +197,22 @@ jobs:
       - setup
       - build-split
     if: needs.setup.result == 'success' && github.event_name != 'pull_request'
+    continue-on-error: ${{ matrix.app == 'gateway-blood' }}
     strategy:
       matrix:
-        app: [api, gateway, playground, ui, docs, worker, admin, code, airside]
+        app:
+          [
+            api,
+            gateway,
+            gateway-blood,
+            playground,
+            ui,
+            docs,
+            worker,
+            admin,
+            code,
+            airside,
+          ]
     permissions:
       contents: read
       packages: write
@@ -188,6 +223,9 @@ jobs:
           path: ${{ runner.temp }}/digests
           pattern: digests-${{ matrix.app }}-*
           merge-multiple: true
+
+      - name: Check that both platforms are there
+        run: test "$(find "${{ runner.temp }}/digests" -type f | wc -l)" -eq 2
 
       - name: Login to GitHub Container Registry
         uses: docker/login-action@v4.7.0

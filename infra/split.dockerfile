@@ -150,6 +150,30 @@ RUN --mount=type=cache,target=/root/.local/share/pnpm/store pnpm --filter=airsid
 COPY . .
 RUN --mount=type=cache,target=/app/.turbo --mount=type=secret,id=TURBO_TOKEN,env=TURBO_TOKEN --mount=type=secret,id=TURBO_TEAM,env=TURBO_TEAM pnpm run build --filter=airside
 
+# Compiler for the Blood gateway. A new version also needs `blood pkg update` in apps/gateway-blood.
+FROM base-builder AS blood-toolchain
+ENV BLOOD_VERSION=0.0.22
+RUN case "$(uname -m)" in \
+        aarch64) ARCH=arm64; SHA256=2a40114ff137097ea3910351f8859762712af567d5d4387ccf92ed15071da468 ;; \
+        x86_64) ARCH=x86_64; SHA256=f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b ;; \
+        *) echo "unsupported arch: $(uname -m)" >&2; exit 1 ;; \
+    esac && \
+    curl -fsSL --retry 3 "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-${ARCH}.tar.gz" -o /tmp/blood.tar.gz && \
+    echo "${SHA256}  /tmp/blood.tar.gz" | sha256sum -c - && \
+    mkdir -p /opt/blood && \
+    tar -xzf /tmp/blood.tar.gz -C /opt/blood && \
+    rm /tmp/blood.tar.gz
+
+# Builder for the Blood gateway
+FROM gateway-builder AS gateway-blood-builder
+RUN apt-get update && apt-get install -y --no-install-recommends clang-16 lld-16 && rm -rf /var/lib/apt/lists/*
+COPY --from=blood-toolchain /opt/blood /opt/blood
+ENV PATH="/opt/blood:$PATH"
+WORKDIR /app/apps/gateway-blood
+# Models and prices come from the compiled TypeScript.
+RUN node scripts/export-catalogue.mjs
+RUN blood pkg fetch && blood build gateway.main -o bin/gateway
+
 FROM debian:12-slim AS runtime
 
 # Install base runtime dependencies
@@ -205,6 +229,21 @@ EXPOSE 80
 ENV PORT=80
 ENV NODE_ENV=production
 CMD ["node", "--enable-source-maps", "dist/serve.js"]
+
+# Blood gateway runtime stage. The binary needs nothing but glibc and the certificate authorities.
+FROM debian:12-slim AS gateway-blood
+WORKDIR /app
+COPY --from=base-builder /usr/bin/tini /tini
+COPY --from=base-builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=gateway-blood-builder /app/apps/gateway-blood/bin/gateway /app/apps/gateway-blood/catalogue.json ./
+EXPOSE 80
+ENV PORT=80
+ENV NODE_ENV=production
+ENV GATEWAY_CATALOGUE=/app/catalogue.json
+ENTRYPOINT ["/tini", "--"]
+ARG APP_VERSION
+ENV APP_VERSION=$APP_VERSION
+CMD ["/app/gateway"]
 
 # UI runtime stage
 FROM runtime AS ui
