@@ -166,12 +166,14 @@ function logJevError(
 /**
  * Whether Jev moderation can run at all (a TypeSafe credential is configured).
  */
-export async function hasJevContentFilterCredential(): Promise<boolean> {
+export async function hasJevContentFilterCredential(
+	organizationId: string,
+): Promise<boolean> {
 	// EU mode: Jev runs outside the EU.
 	if (isEuGatewayMode()) {
 		return false;
 	}
-	return await hasContentFilterCredential("typesafe");
+	return await hasContentFilterCredential("typesafe", organizationId);
 }
 
 /**
@@ -229,6 +231,7 @@ export async function checkJevContentFilter(
 			"typesafe",
 			JEV_SYSTEMONE_PATH,
 			JEV_MODERATION_MODEL,
+			context.organizationId,
 		);
 
 		const upstreamResponse = await fetch(credential.url, {

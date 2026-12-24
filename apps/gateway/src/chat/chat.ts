@@ -3393,21 +3393,28 @@ chat.openapi(completions, async (c) => {
 	// - hybrid mode: providers with a DB key keep all regions (user chose their region);
 	//   providers without a DB key are filtered like credits mode
 	// - api-keys mode: no filtering (all regions available, user picks via DB key)
+	const initialOrganizationLookup = findOrganizationById(
+		project.organizationId,
+	);
 	const [managedRegionAvailability, dbProviderKeys, initialOrganization] =
 		await Promise.all([
 			project.mode === "api-keys"
 				? EMPTY_MANAGED_PROVIDER_AVAILABILITY
-				: findManagedProviderAvailability(
-						undefined,
-						undefined,
-						undefined,
-						undefined,
-						project.organizationId,
+				: initialOrganizationLookup.then(
+						async (org) =>
+							await findManagedProviderAvailability(
+								undefined,
+								undefined,
+								undefined,
+								undefined,
+								project.organizationId,
+								getLicensedOrganizationEnvVariant(org),
+							),
 					),
 			project.mode === "hybrid"
 				? findActiveProviderKeys(project.organizationId)
 				: [],
-			findOrganizationById(project.organizationId),
+			initialOrganizationLookup,
 		]);
 	if (project.mode === "credits") {
 		modelInfo = {
@@ -8371,6 +8378,7 @@ chat.openapi(completions, async (c) => {
 	const pinnedCredential = usedProviderEncryptsReasoning()
 		? await resolveReasoningCredentialPin({
 				organizationId: project.organizationId,
+				variant: envVariant,
 				projectMode: project.mode,
 				provider: usedProvider,
 				model: usedInternalModel,
@@ -10458,6 +10466,7 @@ chat.openapi(completions, async (c) => {
 						[query],
 						webSearchTool!,
 						requestId,
+						project.organizationId,
 					),
 				streamResponse: (pipe) =>
 					streamSSE(c, async (sseStream) => {
@@ -10487,6 +10496,7 @@ chat.openapi(completions, async (c) => {
 						messages as BaseMessage[],
 						webSearchTool.forced === true,
 						requestId,
+						project.organizationId,
 					)
 				: null;
 		const queries =
@@ -10496,7 +10506,13 @@ chat.openapi(completions, async (c) => {
 					? plan.queries
 					: [fallbackQuery];
 		const search = queries
-			? await runInternalWebSearch(engine, queries, webSearchTool, requestId)
+			? await runInternalWebSearch(
+					engine,
+					queries,
+					webSearchTool,
+					requestId,
+					project.organizationId,
+				)
 			: null;
 		// `tool_choice: {type: "web_search"}` demands a search: answering
 		// without one would hide that it never ran.
