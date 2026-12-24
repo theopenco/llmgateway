@@ -1,8 +1,20 @@
 import ExcelJS from "exceljs";
+import * as unpdf from "unpdf";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { utils, write } from "xlsx";
 
-import { ExtractedTextTooLongError, extractFileText } from "./file-extract.js";
+import {
+	ExtractedTextTooLongError,
+	extractFileText,
+	InvalidPdfError,
+} from "./file-extract.js";
+
+import type * as UnpdfModule from "unpdf";
+
+vi.mock("unpdf", async (importOriginal) => {
+	const actual = await importOriginal<typeof UnpdfModule>();
+	return { ...actual, getDocumentProxy: vi.fn(actual.getDocumentProxy) };
+});
 
 async function buildXlsx(
 	sheetName: string,
@@ -209,14 +221,27 @@ describe("extractFileText", () => {
 		}
 	});
 
-	it("rejects invalid PDF data", async () => {
+	it.each([
+		["no PDF header", "not a real pdf"],
+		["a header past the first 1,024 bytes", `${" ".repeat(1020)}%PDF-1.4`],
+	])("rejects %s before pdf.js sees it", async (_label, content) => {
+		vi.mocked(unpdf.getDocumentProxy).mockClear();
 		await expect(
-			extractFileText(
-				"broken.pdf",
-				"application/pdf",
-				Buffer.from("not a real pdf"),
-			),
-		).rejects.toThrow();
+			extractFileText("broken.pdf", "application/pdf", Buffer.from(content)),
+		).rejects.toThrow(InvalidPdfError);
+		expect(unpdf.getDocumentProxy).not.toHaveBeenCalled();
+	});
+
+	it("hands a PDF whose header ends at byte 1,024 to pdf.js", async () => {
+		vi.mocked(unpdf.getDocumentProxy).mockClear();
+		await extractFileText(
+			"broken.pdf",
+			"application/pdf",
+			Buffer.from(`${" ".repeat(1019)}%PDF-1.4`),
+		).catch((error: unknown) => {
+			expect(error).not.toBeInstanceOf(InvalidPdfError);
+		});
+		expect(unpdf.getDocumentProxy).toHaveBeenCalledTimes(1);
 	});
 });
 

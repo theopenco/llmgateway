@@ -8,6 +8,9 @@ import type { WorkSheet } from "xlsx";
 // stays safe even if called from a new code path without an upstream guard.
 const MAX_EXTRACT_BYTES = 10_000_000;
 const MAX_EXTRACT_CHARS = 500_000;
+const PDF_HEADER = "%PDF-";
+// Some writers put bytes before the header; pdf.js looks this far for it.
+const PDF_HEADER_SEARCH_BYTES = 1024;
 
 function isPdf(name: string, mimeType: string) {
 	return mimeType === "application/pdf" || name.toLowerCase().endsWith(".pdf");
@@ -34,6 +37,8 @@ function csvEscape(value: string) {
 }
 
 export class ExtractedTextTooLongError extends Error {}
+
+export class InvalidPdfError extends Error {}
 
 // Counts characters as rows are built, so a spreadsheet whose declared size
 // is far larger than its contents stops at the caller's text cap instead of
@@ -136,6 +141,9 @@ export async function extractFileText(
 	}
 
 	if (isPdf(name, mimeType)) {
+		if (!buffer.subarray(0, PDF_HEADER_SEARCH_BYTES).includes(PDF_HEADER)) {
+			throw new InvalidPdfError(`${name} is not a valid PDF file`);
+		}
 		// verbosity 0 (VerbosityLevel.ERRORS): pdf.js logs recoverable parse
 		// warnings for malformed uploads ("Indexing all PDF objects", missing
 		// fonts) that surface as production error alerts.
