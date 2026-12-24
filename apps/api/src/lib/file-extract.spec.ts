@@ -1,5 +1,5 @@
 import ExcelJS from "exceljs";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { utils, write } from "xlsx";
 
 import { ExtractedTextTooLongError, extractFileText } from "./file-extract.js";
@@ -217,5 +217,68 @@ describe("extractFileText", () => {
 				Buffer.from("not a real pdf"),
 			),
 		).rejects.toThrow();
+	});
+});
+
+describe("extractFileText workbook lookups", () => {
+	const globals = [Object, Object.prototype];
+	const ownKeys = () => globals.map((target) => Reflect.ownKeys(target));
+
+	// Restore after a failure, so it does not carry over to other tests.
+	const before = ownKeys();
+	afterEach(() => {
+		globals.forEach((target, index) => {
+			for (const key of Reflect.ownKeys(target)) {
+				if (!before[index].includes(key)) {
+					Reflect.deleteProperty(target, key);
+				}
+			}
+		});
+	});
+
+	it("keeps sheet name lookups inside the workbook", async () => {
+		const workbook = new ExcelJS.Workbook();
+		workbook.addWorksheet("constructor").addRow(["total", 42]);
+		workbook.definedNames.add("constructor!$A$1:$B$1", "Totals");
+		const buffer = Buffer.from(await workbook.xlsx.writeBuffer());
+
+		const text = await extractFileText("totals.xlsx", "", buffer);
+
+		expect(text).toBe("# constructor\ntotal,42");
+		expect(ownKeys()).toEqual(before);
+	});
+
+	it("keeps formatting rule lookups inside the workbook", async () => {
+		const workbook = new ExcelJS.Workbook();
+		const sheet = workbook.addWorksheet("Rules");
+		sheet.addRow(["total", 42]);
+		sheet.addConditionalFormatting({
+			ref: "A1:A1",
+			rules: [
+				{ type: "expression", priority: 1, formulae: ["TRUE"], style: {} },
+			],
+		});
+		const iconRule: ExcelJS.IconSetRuleType & { x14Id: string } = {
+			type: "iconSet",
+			iconSet: "3Triangles",
+			priority: 2,
+			// The writer assigns a random id; keep this one instead.
+			get x14Id() {
+				return "constructor";
+			},
+			set x14Id(_id) {},
+			cfvo: [
+				{ type: "percent", value: 0 },
+				{ type: "percent", value: 33 },
+				{ type: "percent", value: 67 },
+			],
+		};
+		sheet.addConditionalFormatting({ ref: "B1:B1", rules: [iconRule] });
+		const buffer = Buffer.from(await workbook.xlsx.writeBuffer());
+
+		const text = await extractFileText("rules.xlsx", "", buffer);
+
+		expect(text).toBe("# Rules\ntotal,42");
+		expect(ownKeys()).toEqual(before);
 	});
 });

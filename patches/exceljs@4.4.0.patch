@@ -1,0 +1,30 @@
+diff --git a/lib/utils/cell-matrix.js b/lib/utils/cell-matrix.js
+index 7c0956b76a916dd3d796c7f7d1e2db6adac60fcb..86517da3c80a0967886fd95f0d5d9b2e89d99209 100644
+--- a/lib/utils/cell-matrix.js
++++ b/lib/utils/cell-matrix.js
+@@ -4,7 +4,8 @@ const colCache = require('./col-cache');
+ class CellMatrix {
+   constructor(template) {
+     this.template = template;
+-    this.sheets = {};
++    // keyed by sheet names from the file, so no inherited keys
++    this.sheets = Object.create(null);
+   }
+ 
+   addCell(addressStr) {
+diff --git a/lib/xlsx/xform/sheet/worksheet-xform.js b/lib/xlsx/xform/sheet/worksheet-xform.js
+index b38930042cbb05dccd01c46a9adacb7a9fc59dba..9cc7e0601a5a4785da1c63f3b62ad76d73ed6657 100644
+--- a/lib/xlsx/xform/sheet/worksheet-xform.js
++++ b/lib/xlsx/xform/sheet/worksheet-xform.js
+@@ -53,8 +53,9 @@ const mergeConditionalFormattings = (model, extModel) => {
+   }
+ 
+   // index model rules by x14Id
+-  const cfMap = {};
+-  const ruleMap = {};
++  // keyed by values from the file, so no inherited keys
++  const cfMap = Object.create(null);
++  const ruleMap = Object.create(null);
+   model.forEach(cf => {
+     cfMap[cf.ref] = cf;
+     cf.rules.forEach(rule => {

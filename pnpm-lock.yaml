@@ -119,6 +119,9 @@ patchedDependencies:
   braces@3.0.3:
     hash: 9b5e0028931e986b3cd7f8f344c38a3561a849ac2ca299e5c2c45bd3ebbe719a
     path: patches/braces@3.0.3.patch
+  exceljs@4.4.0:
+    hash: 19c0457c483852b26aca03ddc5610449f6b1ea8d911e4d0a64437fa0b5ea62d4
+    path: patches/exceljs@4.4.0.patch
   gray-matter@4.0.3:
     hash: 5e73cf5a4218f9a21d163ff21105495be3eea8c20af0f515db916ab0157fe5bc
     path: patches/gray-matter@4.0.3.patch
@@ -518,7 +521,7 @@ importers:
         version: 17.4.2
       exceljs:
         specifier: 4.4.0
-        version: 4.4.0
+        version: 4.4.0(patch_hash=19c0457c483852b26aca03ddc5610449f6b1ea8d911e4d0a64437fa0b5ea62d4)
       gateway:
         specifier: workspace:*
         version: link:../gateway
@@ -24269,7 +24272,7 @@ snapshots:
     dependencies:
       eventsource-parser: 3.1.1
 
-  exceljs@4.4.0:
+  exceljs@4.4.0(patch_hash=19c0457c483852b26aca03ddc5610449f6b1ea8d911e4d0a64437fa0b5ea62d4):
     dependencies:
       archiver: 5.3.2
       dayjs: 1.11.19
