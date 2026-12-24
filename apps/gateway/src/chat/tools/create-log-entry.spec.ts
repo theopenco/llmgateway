@@ -175,6 +175,21 @@ describe("createLogEntry", () => {
 			image_config: { markup: true },
 		});
 	});
+
+	it.each([
+		["google-ai-studio", "512", "0.5K"],
+		["google-vertex", "512", "0.5K"],
+		["quartz", "512", "0.5K"],
+		["google-ai-studio", "0.5K", "0.5K"],
+		["google-ai-studio", "512x512", "512x512"],
+		["google-ai-studio", "4K", "4K"],
+		["openai", "512", "512"],
+		["alibaba", "512", "512"],
+	])("logs the %s image size %s as %s", (usedProvider, size, logged) => {
+		expect(
+			entry({ usedProvider, imageConfig: { image_size: size } }).params,
+		).toEqual({ image_config: { image_size: logged } });
+	});
 });
 
 describe("client safety identifier metadata", () => {
