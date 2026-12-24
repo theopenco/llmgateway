@@ -96,8 +96,8 @@ export function EmailVerificationDialog({
 
 	/** Raised whenever the view starts over, so a late answer finds no reader. */
 	const generation = useRef(0);
-	/** Settles with the last action, so a correction is sent after what it corrects. */
-	const lastRun = useRef(Promise.resolve());
+	/** Settles with the last action sent, so a correction arrives after it. */
+	const lastAction = useRef<Promise<unknown>>(Promise.resolve());
 
 	const show = (next: View) => {
 		generation.current++;
@@ -140,34 +140,30 @@ export function EmailVerificationDialog({
 	}, [progress]);
 
 	/** Runs an action that needs the account and words its failures. */
-	const run = (
-		failure: string,
-		action: (current: Account) => Promise<Progress>,
-	) => {
-		setProgress({ status: "sending" });
-		lastRun.current = runAfter(lastRun.current, failure, action);
-	};
-
-	const runAfter = async (
-		earlier: Promise<void>,
+	const run = async (
 		failure: string,
 		action: (current: Account) => Promise<Progress>,
 	) => {
 		const started = generation.current;
-		await earlier;
+		setProgress({ status: "sending" });
 		let result: Progress;
 		try {
 			const current = await loadAccount(apiUrl);
+			await lastAction.current;
 			if (generation.current !== started) {
 				return;
 			}
 			setAccount(current);
-			result = current
-				? await action(current)
-				: {
-						status: "failed",
-						text: "Your session has ended. Please sign in again.",
-					};
+			if (current) {
+				const sent = action(current);
+				lastAction.current = Promise.allSettled([sent]);
+				result = await sent;
+			} else {
+				result = {
+					status: "failed",
+					text: "Your session has ended. Please sign in again.",
+				};
+			}
 		} catch {
 			result = { status: "failed", text: failure };
 		}
@@ -189,7 +185,7 @@ export function EmailVerificationDialog({
 
 	const handleChange = (event: FormEvent) => {
 		event.preventDefault();
-		run(NOT_CHANGED, async (current) => {
+		void run(NOT_CHANGED, async (current) => {
 			const email = newEmail.trim();
 			if (email.toLowerCase() === current.email.toLowerCase()) {
 				return {

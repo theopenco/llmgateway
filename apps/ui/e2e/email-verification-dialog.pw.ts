@@ -133,11 +133,15 @@ test("a change left before it was sent is not sent later", async ({ page }) => {
 		await route.fallback();
 	});
 	await correctPendingChange(dialog, page.waitForRequest("**/user/me"));
-	answer();
+	// The correction does not wait for a lookup that nobody needs any more.
 	await expect(
 		dialog.getByText("Check right@example.com for a confirmation link"),
 	).toBeVisible();
-	await page.waitForLoadState("networkidle");
+	const late = page.waitForResponse("**/user/me");
+	answer();
+	await (await late).finished();
+	// Long enough for the change that was left to go out.
+	await page.waitForTimeout(500);
 	expect(sent).toEqual(["right@example.com"]);
 });
 
