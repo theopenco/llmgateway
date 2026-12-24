@@ -826,7 +826,6 @@ async function drain(ctx: Ctx): Promise<Violation[]> {
 			await decide(ctx, key, "restore");
 		}
 	}
-	ctx.last = undefined;
 	const decided = await check(ctx);
 	if (decided.length > 0) {
 		return decided;
