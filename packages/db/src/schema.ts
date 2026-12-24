@@ -5903,6 +5903,8 @@ export const platformAuditLogActions = [
 	"abuse_report.update",
 	// Legal hold placed or extended on an organization by a platform admin.
 	"organization.legal_hold.extend",
+	// Save of the content filter settings, standard or EU.
+	"content_filter_settings.update",
 ] as const;
 
 export type PlatformAuditLogAction = (typeof platformAuditLogActions)[number];
@@ -5962,6 +5964,15 @@ export interface AbuseReportAuditMetadata {
 	notesChanged?: boolean;
 }
 
+/** Metadata of a `content_filter_settings.update` entry. */
+export interface ContentFilterSettingsAuditMetadata {
+	actorEmail: string;
+	/** Settings whose value changed, provider lists aside. */
+	changes: Record<string, { old: unknown; new: unknown }>;
+	/** Provider lists that changed. */
+	providers: Record<string, { added: string[]; removed: string[] }>;
+}
+
 /**
  * Platform-wide counterpart of `audit_log` for resources no organization owns,
  * such as managed provider credentials.
@@ -5982,6 +5993,7 @@ export const platformAuditLog = snakeCase.table(
 			| LegalHoldAuditMetadata
 			| ChildSafetyReviewAuditMetadata
 			| AbuseReportAuditMetadata
+			| ContentFilterSettingsAuditMetadata
 		>(),
 	},
 	(table) => [
