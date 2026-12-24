@@ -1,4 +1,5 @@
 import { redisClient } from "@/auth/config.js";
+import { errorForLog } from "@/utils/error-for-log.js";
 
 import { logger, toError } from "@llmgateway/logger";
 
@@ -43,7 +44,8 @@ export async function tryConsumeRateLimit(
 		);
 		return Number(count) <= max ? "allowed" : "limited";
 	} catch (error) {
-		logger.error("Public rate limit check failed", toError(error));
+		// A Redis error carries the command, whose key can hold an address.
+		logger.error("Public rate limit check failed", errorForLog(error));
 		return "unavailable";
 	}
 }
