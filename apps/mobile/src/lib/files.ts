@@ -31,7 +31,7 @@ async function pickContent(
 			const limit = isPdf ? maxPdfBytes : maxBytes;
 			if (stat.size > limit) {
 				throw new Error(
-					`Choose a ${isPdf ? "PDF" : "file"} smaller than ${Math.round(limit / 1_000_000)} MB.`,
+					`Choose a ${limit === maxBytes ? "file" : "PDF"} smaller than ${Math.round(limit / 1_000_000)} MB.`,
 				);
 			}
 			return {

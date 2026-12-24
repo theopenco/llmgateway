@@ -10,6 +10,7 @@ import { ExtractedTextTooLongError, extractFileText } from "./file-extract.js";
 import type * as Unpdf from "unpdf";
 
 const pdfCalls = vi.hoisted(() => ({ open: 0, getPage: 0, destroy: 0 }));
+const textItems = vi.hoisted(() => ({ read: 0 }));
 
 // Counts calls on the real document.
 vi.mock("unpdf", async (importOriginal) => {
@@ -22,9 +23,20 @@ vi.mock("unpdf", async (importOriginal) => {
 			pdfCalls.open++;
 			const pdf = await actual.getDocumentProxy(...args);
 			const { getPage, destroy } = pdf;
-			pdf.getPage = (page: number) => {
+			pdf.getPage = async (pageNumber: number) => {
 				pdfCalls.getPage++;
-				return getPage.call(pdf, page);
+				const page = await getPage.call(pdf, pageNumber);
+				const { streamTextContent } = page;
+				page.streamTextContent = (params?: object) =>
+					streamTextContent.call(page, params).pipeThrough(
+						new TransformStream({
+							transform(chunk, controller) {
+								textItems.read += chunk.items.length;
+								controller.enqueue(chunk);
+							},
+						}),
+					);
+				return page;
 			};
 			pdf.destroy = () => {
 				pdfCalls.destroy++;
@@ -323,6 +335,7 @@ describe("extractFileText PDF limits", () => {
 
 	beforeEach(() => {
 		Object.assign(pdfCalls, { open: 0, getPage: 0, destroy: 0 });
+		textItems.read = 0;
 	});
 
 	it("reads a PDF at the size limit", async () => {
@@ -406,10 +419,16 @@ describe("extractFileText PDF limits", () => {
 	it("stops at the text limit inside a long page", async () => {
 		const lines = Array.from({ length: 900 }, (_, i) => `line ${i}`);
 
+		await extractPdf(buildPdf([lines]));
+		const allItems = textItems.read;
+		textItems.read = 0;
+		pdfCalls.getPage = 0;
+
 		await expect(extractPdf(buildPdf([lines]), 10)).rejects.toMatchObject({
 			code: "too_much_text",
 		});
-		expect(pdfCalls).toEqual({ open: 1, getPage: 1, destroy: 1 });
+		expect(pdfCalls.getPage).toBe(1);
+		expect(textItems.read).toBeLessThan(allItems / 2);
 	});
 
 	it("counts collapsed text towards the limit", async () => {
