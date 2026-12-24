@@ -321,7 +321,7 @@ describe("child-safety suspension restricts owners and admins", () => {
 			const res = await request(
 				`/admin/organizations/${SUSPENDED_ORG}/status`,
 				"PATCH",
-				{ status: "deleted" },
+				{ status: "deleted", category: "other", internalComment: "Test" },
 			);
 			expect(res.status).toBe(200);
 		};

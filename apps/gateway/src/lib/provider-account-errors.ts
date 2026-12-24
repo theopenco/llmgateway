@@ -1,30 +1,25 @@
 import { parseRetryAfterMs } from "@/chat/tools/openai-content-filter.js";
-import { hasExhaustedProviderAccountError } from "@/lib/provider-funding-errors.js";
-import { hasBlockedSafetyIdentifierError } from "@/lib/safety-identifier-errors.js";
 import { buildUpstreamErrorClientPayload } from "@/lib/stealth-provider-errors.js";
+
+import {
+	ACCOUNT_WORDING_PATTERN,
+	hasBlockedSafetyIdentifierError,
+	hasExhaustedProviderAccountError,
+	PLATFORM_PROVIDER_ERROR_MESSAGE,
+	PLATFORM_PROVIDER_REJECTION_MESSAGE,
+} from "@llmgateway/shared/provider-errors";
 
 import type { OpenAIErrorBody } from "@/lib/error-response.js";
 import type { RoutingCredentialSource } from "@llmgateway/shared/routing-telemetry";
 
+export { PLATFORM_PROVIDER_ERROR_MESSAGE, PLATFORM_PROVIDER_REJECTION_MESSAGE };
+
 const PROVIDER_ACCOUNT_ERROR_HTTP_STATUS = 502;
-
-export const PLATFORM_PROVIDER_ERROR_MESSAGE =
-	"The upstream provider could not complete this request. Please retry later.";
-
-export const PLATFORM_PROVIDER_REJECTION_MESSAGE =
-	"The upstream provider rejected this request.";
 
 /** Matches the key health cooldown, after which a failing key is tried again. */
 const DEFAULT_RETRY_AFTER_SECONDS = 30;
 /** SDKs ignore a Retry-After of 60 seconds or more and retry at once. */
 const MAX_RETRY_AFTER_SECONDS = 55;
-
-/**
- * Wording about keys, billing or projects. A platform-key client error that
- * carries it keeps its status but loses the provider's text.
- */
-const ACCOUNT_WORDING_PATTERN =
-	/\bapi[ _-]?key\b|\bbilling\b|\bcredit balance\b|\bprojects?\/[\w-]+|\bproject (?:number|id)?\s*[:#]?\s*\d{6,}|\b(?:org|proj)[-_][A-Za-z0-9]{8,}/i;
 
 export interface ProviderAccountErrorResponse {
 	status: 400 | 401 | 403 | 404 | 410 | 429 | 500 | 502 | 503 | 504;

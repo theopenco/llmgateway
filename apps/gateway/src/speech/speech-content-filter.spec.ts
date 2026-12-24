@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { app } from "@/app.js";
+import { waitForPendingWork } from "@/lib/pending-work.js";
 import { createGatewayApiTestHarness } from "@/test-utils/gateway-api-test-harness.js";
 import { waitForLogByRequestId } from "@/test-utils/test-helpers.js";
 
@@ -13,6 +14,7 @@ import {
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 
 const MODERATION_URL = "https://api.openai.com/v1/moderations";
+const INTERNAL_CLASSIFIER_URL = "https://classifier.test";
 
 function speechContentFilterTests() {
 	const harness = createGatewayApiTestHarness();
@@ -22,6 +24,7 @@ function speechContentFilterTests() {
 	let speechCalls = 0;
 	let moderationBodies: string[] = [];
 	let moderationScores: Record<string, number> = {};
+	let moderationDown = false;
 
 	beforeEach(async () => {
 		previousOpenAIKey = process.env.LLM_OPENAI_API_KEY;
@@ -32,6 +35,8 @@ function speechContentFilterTests() {
 		speechCalls = 0;
 		moderationBodies = [];
 		moderationScores = { violence: 0.95, hate: 0.1 };
+		moderationDown = false;
+		vi.stubEnv("LLM_CONTENT_FILTER_INTERNAL_URL", INTERNAL_CLASSIFIER_URL);
 
 		await db.insert(tables.apiKey).values({
 			id: "token-id",
@@ -63,10 +68,21 @@ function speechContentFilterTests() {
 			if (url === MODERATION_URL) {
 				moderationCalls += 1;
 				moderationBodies.push(String(init?.body ?? ""));
+				if (moderationDown) {
+					return Response.json({ error: "down" }, { status: 503 });
+				}
 				return Response.json({
 					id: "modr-speech",
 					model: "omni-moderation-latest",
 					results: [{ flagged: true, category_scores: moderationScores }],
+				});
+			}
+			if (new URL(url).origin === INTERNAL_CLASSIFIER_URL) {
+				return Response.json({
+					tags: ["child_exploitation"],
+					reasons: ["minor_sexual_content"],
+					block: true,
+					score: 0.97,
 				});
 			}
 			if (url.endsWith("/v1/audio/speech")) {
@@ -78,6 +94,7 @@ function speechContentFilterTests() {
 
 	afterEach(() => {
 		vi.restoreAllMocks();
+		vi.unstubAllEnvs();
 		if (previousOpenAIKey === undefined) {
 			delete process.env.LLM_OPENAI_API_KEY;
 		} else {
@@ -185,6 +202,39 @@ function speechContentFilterTests() {
 			action: "blocked",
 			enforced: true,
 		});
+	});
+
+	test("blocks on the fallback verdict when the deciding check fails", async () => {
+		moderationDown = true;
+		await harness.setContentFilterSettings({
+			providerIds: ["openai"],
+			enforce: true,
+			shadowClassifiers: ["internal"],
+			decidingFailureFallback: "enforce",
+		});
+
+		const res = await speak("speech-tier-fallback");
+		expect(res.status).toBe(403);
+		expect((await res.json()).error.message).toBe(
+			GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE,
+		);
+		expect(speechCalls).toBe(0);
+
+		const log = await waitForLogByRequestId("speech-tier-fallback");
+		expect(log.finishReason).toBe("llmgateway_content_filter");
+		expect(Number(log.cost)).toBe(0);
+		expect(log.gatewayContentFilterEvaluation).toMatchObject({
+			action: "passed",
+			moderationFailed: true,
+			fallback: { classifier: "internal", action: "blocked" },
+		});
+		// The block's row alone: the 403 is not logged a second time.
+		await waitForPendingWork(10_000);
+		expect(
+			await db.query.log.findMany({
+				where: { requestId: { eq: "speech-tier-fallback" } },
+			}),
+		).toHaveLength(1);
 	});
 
 	test("points a child-safety block to help resources", async () => {

@@ -2,12 +2,16 @@ import { describe, expect, test } from "vitest";
 
 import { defaultChildSafetyReviewSettings } from "./child-safety-review.js";
 import {
+	CONTENT_FILTER_ADDITIONAL_BLOCK_GROUPS,
+	CONTENT_FILTER_BLOCK_GROUPS,
+	contentFilterSettingsSchema,
 	DEFAULT_CONTENT_FILTER_SETTINGS,
 	DEFAULT_IMAGE_SAFETY_SETTINGS,
 	DEFAULT_EU_CONTENT_FILTER_SETTINGS,
 	DEFAULT_VIDEO_SAFETY_SETTINGS,
 	GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE,
 	GATEWAY_CONTENT_FILTER_MESSAGE,
+	getContentFilterGroupCoverage,
 	getGatewayContentFilterMessage,
 	isContentFilterErrorText,
 	parseContentFilterSettings,
@@ -29,11 +33,15 @@ describe("parseContentFilterSettings", () => {
 			enforceEnterprise: false,
 			classifier: "openai",
 			shadowClassifiers: [],
+			decidingFailureFallback: "off",
+			decidingFailureFallbackGroups: ["csam", "cyber"],
 			internalScope: "full",
 			openaiScope: "latest_turn",
+			spreadModerationKeys: false,
 			moderateImages: true,
 			moderateEmbeddings: false,
 			blockGroups: null,
+			additionalBlockGroups: [],
 			csamScoreThreshold: 0.01,
 			preserveFlaggedPayloads: true,
 			preserveFlaggedPayloadsEnterprise: false,
@@ -72,11 +80,15 @@ describe("parseContentFilterSettings", () => {
 			enforceEnterprise: false,
 			classifier: "openai",
 			shadowClassifiers: [],
+			decidingFailureFallback: "off",
+			decidingFailureFallbackGroups: ["csam", "cyber"],
 			internalScope: "full",
 			openaiScope: "latest_turn",
+			spreadModerationKeys: false,
 			moderateImages: true,
 			moderateEmbeddings: false,
 			blockGroups: null,
+			additionalBlockGroups: [],
 			csamScoreThreshold: 0.01,
 			preserveFlaggedPayloads: true,
 			preserveFlaggedPayloadsEnterprise: false,
@@ -187,6 +199,8 @@ describe("EU content filter settings", () => {
 	const euFixed = {
 		classifier: "internal",
 		shadowClassifiers: [],
+		decidingFailureFallback: "off",
+		spreadModerationKeys: false,
 		moderateImages: false,
 		preserveFlaggedPayloads: false,
 		preserveFlaggedPayloadsEnterprise: false,
@@ -385,6 +399,59 @@ describe("video safety's file switch", () => {
 		expect(sendVideos({ enabled: true, sendVideos: false })).toBe(false);
 		expect(sendVideos({ enabled: false })).toBe(false);
 		expect(sendVideos({})).toBe(false);
+	});
+});
+
+describe("additional block groups", () => {
+	const stored = {
+		enforce: true,
+		blockGroups: ["csam"],
+		additionalBlockGroups: ["violence"],
+	};
+
+	test("a release without them keeps the rest of the row", () => {
+		expect(
+			contentFilterSettingsSchema
+				.omit({ additionalBlockGroups: true })
+				.parse(stored),
+		).toMatchObject({ enforce: true, blockGroups: ["csam"] });
+		// That release rejects the row over an unknown value in this list.
+		expect(CONTENT_FILTER_BLOCK_GROUPS).toEqual(["csam", "sexual", "cyber"]);
+	});
+
+	test.each([parseContentFilterSettings, parseEuContentFilterSettings])(
+		"an unknown group is dropped, not the settings",
+		(parse) => {
+			expect(
+				parse(
+					JSON.stringify({
+						...stored,
+						additionalBlockGroups: ["violence", "from_a_later_release"],
+					}),
+				),
+			).toMatchObject(stored);
+		},
+	);
+
+	test("cover every moderation category once", () => {
+		expect(getContentFilterGroupCoverage("csam")).toEqual({
+			categories: ["sexual/minors"],
+			internal: true,
+		});
+		expect(getContentFilterGroupCoverage("violence")).toEqual({
+			categories: ["violence", "violence/graphic"],
+			internal: false,
+		});
+		const covered = [
+			...CONTENT_FILTER_BLOCK_GROUPS,
+			...CONTENT_FILTER_ADDITIONAL_BLOCK_GROUPS,
+		].map((group) => ({ group, ...getContentFilterGroupCoverage(group) }));
+		const categories = covered.flatMap((entry) => entry.categories);
+		expect(categories).toHaveLength(13);
+		expect(new Set(categories).size).toBe(13);
+		for (const entry of covered) {
+			expect(entry.internal || entry.categories.length > 0).toBe(true);
+		}
 	});
 });
 

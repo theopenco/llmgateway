@@ -8,7 +8,7 @@ appId: io.llmgateway.lounge
 - tapOn:
     id: "field-search-connectors"
 - inputText: "Gmail"
-- tapOn: "Done typing"
+- pressKey: Enter
 - runFlow:
     when:
       visible: "Disconnect Gmail"
@@ -17,15 +17,23 @@ appId: io.llmgateway.lounge
       - tapOn: "Disconnect"
 - tapOn: "Connect Gmail"
 - runFlow: helpers/connector-browser.yaml
-- tapOn: "Cancel"
+# Looking at the screen while iOS closes the browser hangs the test driver. A tap
+# with "repeat" does not look, and ending the browser keeps later looks short.
+- tapOn:
+    text: "Cancel"
+    repeat: 1
+- stopApp: com.apple.SafariViewService
 - extendedWaitUntil:
-    visible: "Sign-in cancelled.*"
-    timeout: 20000
+    visible: "Sign-in cancelled"
+    timeout: 10000
 - tapOn: "Connect Gmail"
 - runFlow: helpers/connector-browser.yaml
-- tapOn: "Allow access"
+- tapOn:
+    text: "Allow access"
+    repeat: 1
+- stopApp: com.apple.SafariViewService
 - extendedWaitUntil:
-    visible: "Connected to Gmail."
+    visible: "Reconnect Gmail"
     timeout: 20000
 - launchApp
 - runFlow:
@@ -35,7 +43,7 @@ appId: io.llmgateway.lounge
 - tapOn:
     id: "field-search-connectors"
 - inputText: "Gmail"
-- tapOn: "Done typing"
+- pressKey: Enter
 - assertVisible: "Reconnect Gmail"
 - tapOn: "Enable Gmail"
 - extendedWaitUntil:
@@ -49,18 +57,23 @@ appId: io.llmgateway.lounge
 - tapOn:
     id: "field-search-connectors"
 - inputText: "Gmail"
-- tapOn: "Done typing"
-- assertVisible: "Paused"
+- pressKey: Enter
+- extendedWaitUntil:
+    visible: "Paused"
+    timeout: 15000
 - tapOn: "Enable Gmail"
 - extendedWaitUntil:
     visible: "Connected"
     timeout: 15000
 - tapOn: "Reconnect Gmail"
 - runFlow: helpers/connector-browser.yaml
-- tapOn: "Decline access"
+- tapOn:
+    text: "Decline access"
+    repeat: 1
+- stopApp: com.apple.SafariViewService
 - extendedWaitUntil:
-    visible: "Sign-in cancelled.*"
-    timeout: 20000
+    visible: "Sign-in cancelled"
+    timeout: 10000
 - assertVisible: "Reconnect Gmail"
 - tapOn: "Disconnect Gmail"
 - tapOn: "Disconnect"
@@ -75,6 +88,6 @@ appId: io.llmgateway.lounge
 - tapOn:
     id: "field-search-connectors"
 - inputText: "Gmail"
-- tapOn: "Done typing"
+- pressKey: Enter
 - assertVisible: "Connect Gmail"
 - assertNotVisible: "Disconnect Gmail"

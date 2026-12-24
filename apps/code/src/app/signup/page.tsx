@@ -98,6 +98,7 @@ function SignupForm() {
 							plan: selectedPlan,
 							method: "email",
 						});
+						posthog.capture("signup_completed", { method: "email" });
 					}
 					trackSignupConversion({
 						email: values.email,

@@ -42,6 +42,9 @@ export function useFollowingList<Item>(enabled = true) {
 			onScrollBeginDrag: () => {
 				followingRef.current = false;
 			},
+			onScrollToTop: () => {
+				followingRef.current = false;
+			},
 			onScrollEndDrag: updateFollowing,
 			onMomentumScrollEnd: updateFollowing,
 			onLayout: ({ nativeEvent }: LayoutChangeEvent) => {

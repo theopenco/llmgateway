@@ -12,7 +12,7 @@ Skills: `local-stack`, `testing`, `verify`, `database`, `migrations`, `gateway`,
 
 Run all `pnpm` commands from the repository root, not from app directories.
 
-- `pnpm install` - Install all dependencies with the pinned pnpm (10.28.1, `.tool-versions` and `packageManager`); a newer pnpm can reject the `xlsx` sheetjs tarball. Run it first in a fresh worktree.
+- `pnpm install` - Install all dependencies with the pinned pnpm (10.28.1, `.tool-versions` and `packageManager`). Run it first in a fresh worktree.
 - `pnpm setup` - Full setup. DESTROYS the compose project's volumes (`docker compose down -v`: all local Postgres and Redis data); run it only after confirming your own project name (`local-stack` skill).
 - `docker compose -p "llmgateway${STACK_SUFFIX}" up -d` - Start PostgreSQL and Redis services; always pass `-p` (or export `COMPOSE_PROJECT_NAME`), see `local-stack`
 - `pnpm wait-for-services` - Block until Postgres (including the `test` database) and both Redis instances accept connections. Run it before `pnpm push`/`pnpm seed` after starting the stack.
@@ -90,12 +90,14 @@ When creating a package in `packages/`, copy `package.json`, `tsconfig.json`, `.
 - Do not add caching or memoization around `process.env` reads unless there is a measured hot-path need.
 - Always use pnpm for package management. When bumping pnpm, update both `.tool-versions` and `packageManager` in the root `package.json`; Dependabot reads only `packageManager` and otherwise regenerates the lockfile with a newer pnpm that CI rejects.
 - Security gating is enforced server-side; UI gates are UX only.
+- Every admin path that blocks an organization records it with `recordOrganizationBlock` (`@llmgateway/db`), which requires an internal category and comment. Those, `organization_note` and `sign_in_record` are staff only; `organization-block-privacy.spec.ts` fails when a file outside its allowlist mentions them, and `admin-org-block-notes.spec.ts` checks the customer responses. Show a customer a block reason only through `customerBlockReason` or `accountBlockMessage`.
 - Hash or HMAC with an existing deployment secret — `getApiKeyHashSecret()` from `@llmgateway/shared/api-key-hash`, with a domain-separation prefix. New secrets come from required env vars with no default value.
 - Do all money math with `Decimal` from `decimal.js`.
 - Chart tooltips list series by value, descending: use `ChartTooltipContent`, or `sortTooltipPayload`/`sortByValueDesc` from `@llmgateway/shared/chart-tooltip` in a custom tooltip.
 - NEVER query the `log` table from the gateway request path, and never fetch a user-supplied URL with a bare `fetch()` — see the `gateway` skill.
 - `log` can hold billions of rows of high-throughput, sensitive data (prompts and completions). Load the `database` skill before adding any `log` read.
 - Models and provider mappings on `origin/main` are never removed, only deactivated — see the `add-model` skill.
+- Migrations are for generic changes: schema, and data changes that apply to every install the same way. NEVER put data for a specific model or provider (picked by id, model id or name) or a one-off production fix in one. Static mappings change in `packages/models`; everything else is done in admin (catalogue or Airside settings) or by hand.
 
 ### Public repository
 

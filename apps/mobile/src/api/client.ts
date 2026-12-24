@@ -3,6 +3,7 @@ import createClient from "openapi-fetch";
 import createQueryClient from "openapi-react-query";
 
 import { ApiError, assertResponseOk } from "@/api/errors";
+import { steadyFetch } from "@/api/steady-fetch";
 import { config } from "@/config";
 
 import type { paths } from "@/lib/api/v1";
@@ -28,6 +29,7 @@ export function getSessionToken() {
 export const client = createClient<paths>({
 	baseUrl: config.apiUrl,
 	credentials: "omit",
+	fetch: steadyFetch(),
 });
 client.use({
 	onRequest({ request }) {

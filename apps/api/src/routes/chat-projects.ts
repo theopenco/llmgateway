@@ -1,11 +1,10 @@
 import { OpenAPIHono, z } from "@hono/zod-openapi";
 import { generateText, tool } from "ai";
+import { bodyLimit } from "hono/body-limit";
 import { HTTPException } from "hono/http-exception";
 
-import {
-	ExtractedTextTooLongError,
-	extractFileText,
-} from "@/lib/file-extract.js";
+import { FileExtractError } from "@/lib/file-extract-error.js";
+import { extractFileText } from "@/lib/file-extract.js";
 import { chunkText, cosineSimilarity, embedTexts } from "@/lib/rag.js";
 import { createRoute } from "@/utils/create-route.js";
 import { buildOrgHistoryFilter } from "@/utils/org-history-filter.js";
@@ -13,14 +12,22 @@ import {
 	getGatewayUrl,
 	resolvePlaygroundToken,
 } from "@/utils/playground-key.js";
+import { consumeRateLimit } from "@/utils/public-rate-limit.js";
 
 import { createLLMGateway } from "@llmgateway/ai-sdk-provider";
 import { db, tables, eq, and, count, desc, asc, inArray } from "@llmgateway/db";
+import { logger } from "@llmgateway/logger";
 import { deferDownloadsToGateway } from "@llmgateway/shared/ai-sdk-download";
-import { forwardedIpHeaders } from "@llmgateway/shared/client-ip";
+import {
+	forwardedIpHeaders,
+	getClientIpFromContext,
+	getIpRateLimitBucket,
+} from "@llmgateway/shared/client-ip";
+import { knowledgeFileRefusal } from "@llmgateway/shared/knowledge-file";
 import { LOUNGE_SOURCE } from "@llmgateway/shared/lounge-source";
 
 import type { ServerTypes } from "@/vars.js";
+import type { MiddlewareHandler } from "hono";
 
 export const chatProjects = new OpenAPIHono<ServerTypes>();
 
@@ -28,6 +35,11 @@ const MAX_FILES_PER_PROJECT = 20;
 const MAX_FILE_CONTENT_CHARS = 500_000;
 // Base64 payload cap for binary uploads (~10 MB of file data).
 const MAX_UPLOAD_BASE64_CHARS = 14_000_000;
+// Room for that payload and its JSON.
+const MAX_UPLOAD_BODY_BYTES = 15 * 1024 * 1024;
+const UPLOADS_PER_USER = 20;
+const UPLOADS_PER_IP = 60;
+const UPLOAD_WINDOW_SECONDS = 10 * 60;
 const DEFAULT_TOP_K = 6;
 const MAX_TOP_K = 20;
 // Chunks scoring below this cosine similarity are never returned; unrelated
@@ -83,8 +95,7 @@ const uploadFileSchema = z
 		mimeType: z.string().trim().min(1).max(255),
 		// Plain text content, for text-based files read client-side.
 		content: z.string().min(1).max(MAX_FILE_CONTENT_CHARS).optional(),
-		// Raw file bytes for binary formats (PDF, Excel); text is extracted
-		// server-side.
+		// Raw file bytes for binary formats (PDF); text is extracted server-side.
 		contentBase64: z.string().min(1).max(MAX_UPLOAD_BASE64_CHARS).optional(),
 	})
 	.refine(
@@ -114,6 +125,16 @@ const retrieveSchema = z.object({
 	query: z.string().trim().min(1).max(10_000),
 	topK: z.number().int().min(1).max(MAX_TOP_K).optional(),
 });
+
+function assertSupportedFile(
+	file: { name: string; mimeType: string },
+	bytes?: Buffer,
+) {
+	const message = knowledgeFileRefusal(file.name, file.mimeType, bytes);
+	if (message) {
+		throw new HTTPException(400, { message });
+	}
+}
 
 function formatProject(
 	project: {
@@ -480,10 +501,69 @@ chatProjects.openapi(deleteProject, async (c) => {
 	return c.json({ success: true });
 });
 
+async function assertProjectTakesFile(projectId: string, userId: string) {
+	await getOwnedProject(projectId, userId);
+	const [existingFiles] = await db
+		.select({ count: count() })
+		.from(tables.chatProjectFile)
+		.where(eq(tables.chatProjectFile.projectId, projectId));
+	if (existingFiles.count >= MAX_FILES_PER_PROJECT) {
+		throw new HTTPException(400, {
+			message: `Projects can hold at most ${MAX_FILES_PER_PROJECT} files`,
+		});
+	}
+}
+
+/** The address counts only uploads that the user's own limit let through. */
+async function withinUploadLimits(userId: string, clientIp: string | null) {
+	const userAllowed = await consumeRateLimit(
+		`chat_project_upload:user:${userId}`,
+		UPLOADS_PER_USER,
+		UPLOAD_WINDOW_SECONDS,
+	);
+	if (!userAllowed || !clientIp) {
+		return userAllowed;
+	}
+	return await consumeRateLimit(
+		`chat_project_upload:ip:${getIpRateLimitBucket(clientIp)}`,
+		UPLOADS_PER_IP,
+		UPLOAD_WINDOW_SECONDS,
+	);
+}
+
+/** Refuses an upload that cannot be accepted before its body is read. */
+const checkUploadAllowed: MiddlewareHandler<ServerTypes, "/:id/files"> = async (
+	c,
+	next,
+) => {
+	const user = c.get("user");
+	if (!user) {
+		throw new HTTPException(401, { message: "Unauthorized" });
+	}
+	if (!(await withinUploadLimits(user.id, getClientIpFromContext(c)))) {
+		throw new HTTPException(429, {
+			message: "Too many file uploads. Please try again in a few minutes.",
+		});
+	}
+	await assertProjectTakesFile(c.req.param("id"), user.id);
+	await next();
+};
+
 // Upload a knowledge base file: chunk, embed via the gateway, and store.
 const uploadFile = createRoute({
 	method: "post",
 	path: "/{id}/files",
+	middleware: [
+		checkUploadAllowed,
+		bodyLimit({
+			maxSize: MAX_UPLOAD_BODY_BYTES,
+			onError: () => {
+				throw new HTTPException(413, {
+					message: "The file is too large to upload",
+				});
+			},
+		}),
+	] as const,
 	request: {
 		params: z.object({ id: z.string() }),
 		body: {
@@ -514,36 +594,36 @@ chatProjects.openapi(uploadFile, async (c) => {
 
 	const { id } = c.req.valid("param");
 	const body = c.req.valid("json");
-	await getOwnedProject(id, user.id);
+	// Again: the project can change while the body is read.
+	await assertProjectTakesFile(id, user.id);
 
-	const [existingFiles] = await db
-		.select({ count: count() })
-		.from(tables.chatProjectFile)
-		.where(eq(tables.chatProjectFile.projectId, id));
-	if (existingFiles.count >= MAX_FILES_PER_PROJECT) {
-		throw new HTTPException(400, {
-			message: `Projects can hold at most ${MAX_FILES_PER_PROJECT} files`,
-		});
-	}
+	assertSupportedFile(body);
 
 	let textContent: string;
 	let fileSize: number;
 	if (body.contentBase64 !== undefined) {
 		const buffer = Buffer.from(body.contentBase64, "base64");
+		assertSupportedFile(body, buffer);
 		fileSize = buffer.length;
+		const startedAt = performance.now();
 		try {
-			textContent = await extractFileText(
+			const extracted = await extractFileText(
 				body.name,
 				body.mimeType,
 				buffer,
 				MAX_FILE_CONTENT_CHARS,
 			);
+			// PDF text can hold NUL characters, which text columns refuse.
+			textContent = extracted.replaceAll("\0", "");
 		} catch (error) {
+			const refusal = error instanceof FileExtractError ? error : undefined;
+			// The file name and parser messages are customer content.
+			logger.warn("Could not index an uploaded file", {
+				reason: refusal?.code ?? "unreadable",
+				durationMs: Math.round(performance.now() - startedAt),
+			});
 			throw new HTTPException(400, {
-				message:
-					error instanceof ExtractedTextTooLongError
-						? error.message
-						: `Could not extract text from ${body.name}`,
+				message: refusal?.message ?? `Could not extract text from ${body.name}`,
 			});
 		}
 		if (textContent.length > MAX_FILE_CONTENT_CHARS) {
@@ -553,7 +633,9 @@ chatProjects.openapi(uploadFile, async (c) => {
 		}
 	} else {
 		textContent = body.content!;
-		fileSize = Buffer.byteLength(textContent, "utf8");
+		const buffer = Buffer.from(textContent, "utf8");
+		assertSupportedFile(body, buffer);
+		fileSize = buffer.length;
 	}
 
 	const chunks = chunkText(textContent);

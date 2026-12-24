@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
 
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { redisClient } from "./redis.js";
+import { publishToQueue, QUEUE_ITEM_MAX_BYTES, redisClient } from "./redis.js";
 import {
 	ackClaimed,
 	claimFromQueue,
@@ -12,6 +12,7 @@ import {
 	recoverAbandonedClaims,
 	replaceClaimed,
 	requeueClaimed,
+	requeueClaimedLast,
 } from "./reliable-queue.js";
 
 describe("reliable queue", () => {
@@ -77,13 +78,103 @@ describe("reliable queue", () => {
 		expect(await redisClient.exists(queueProcessingKey(queue, "c1"))).toBe(0);
 	});
 
-	it("requeues the given items and acks the batch in one step", async () => {
+	it("claims items until they reach the byte limit", async () => {
+		// Two bytes per character.
+		await redisClient.lpush(queue, "é", "éé", "éé", "ééé");
+		const claim = async (maxBytes: number) =>
+			await claimFromQueue(queue, "c1", 10, undefined, maxBytes);
+
+		expect(await claim(10)).toEqual(["ééé", "éé"]);
+		// What exceeds a lower limit in an unacknowledged batch goes back.
+		expect(await claim(6)).toEqual(["ééé"]);
+		expect(await redisClient.lrange(queue, 0, -1)).toEqual(["éé", "éé", "é"]);
+		await ackClaimed(queue, "c1");
+		// An item above the limit is claimed on its own.
+		expect(await claim(1)).toEqual(["éé"]);
+	});
+
+	it("replaces a claimed batch in parts and swaps it in at once", async () => {
+		await redisClient.lpush(queue, "a", "b", "c");
+		await claimFromQueue(queue, "c1", 3);
+		const processing = queueProcessingKey(queue, "c1");
+		// Left by a consumer that stopped between two parts.
+		await redisClient.rpush(`${processing}:staged`, "stale");
+		const seen: string[][] = [];
+		const multi = redisClient.multi.bind(redisClient);
+		const spy = vi.spyOn(redisClient, "multi").mockImplementation((() => {
+			void redisClient
+				.lrange(processing, 0, -1)
+				.then((items) => seen.push(items));
+			return multi();
+		}) as typeof redisClient.multi);
+
+		expect(await replaceClaimed(queue, "c1", ["c2", "b2", "a2"], 4)).toBe(true);
+		spy.mockRestore();
+
+		// Until the swap a stop redelivers the batch as it was.
+		expect(seen).toEqual([
+			["c", "b", "a"],
+			["c", "b", "a"],
+		]);
+		expect(await redisClient.lrange(processing, 0, -1)).toEqual([
+			"c2",
+			"b2",
+			"a2",
+		]);
+		expect(await redisClient.ttl(processing)).toBe(-1);
+		expect(await redisClient.exists(`${processing}:staged`)).toBe(0);
+	});
+
+	it("requeues without sending the items again", async () => {
+		await redisClient.lpush(queue, "aaaaaaaa", "bbbbbbbb", "cccccccc");
+		await claimFromQueue(queue, "c1", 2);
+		const evalSpy = vi.spyOn(redisClient, "eval");
+
+		await requeueClaimed(queue, "c1");
+		await claimFromQueue(queue, "c1", 2);
+		await requeueClaimedLast(queue, "c1", [0, 1]);
+
+		expect(JSON.stringify(evalSpy.mock.calls)).not.toMatch(/aaaa|bbbb|cccc/);
+		evalSpy.mockRestore();
+		expect((await redisClient.lrange(queue, 0, -1)).sort()).toEqual([
+			"aaaaaaaa",
+			"bbbbbbbb",
+			"cccccccc",
+		]);
+		// A batch that was recovered meanwhile is not queued twice.
+		await requeueClaimed(queue, "c1");
+		await requeueClaimedLast(queue, "c1", [0, 1]);
+		expect(await redisClient.llen(queue)).toBe(3);
+	});
+
+	it("publishes the smaller message instead of one above the item limit", async () => {
+		const large = {
+			id: "a",
+			content: "é".repeat(QUEUE_ITEM_MAX_BYTES / 2),
+		};
+		await publishToQueue(queue, large, () => ({ id: "a" }));
+
+		expect(await redisClient.lrange(queue, 0, -1)).toEqual(['{"id":"a"}']);
+		await expect(publishToQueue(queue, large)).rejects.toThrow("item limit");
+	});
+
+	it("requeues the batch and acks it in one step", async () => {
 		await redisClient.lpush(queue, "a");
 		await claimFromQueue(queue, "c1", 1);
 
-		await requeueClaimed(queue, "c1", ["a-with-id"]);
+		await requeueClaimed(queue, "c1");
 
-		expect(await redisClient.lrange(queue, 0, -1)).toEqual(["a-with-id"]);
+		expect(await redisClient.lrange(queue, 0, -1)).toEqual(["a"]);
+		expect(await redisClient.exists(queueProcessingKey(queue, "c1"))).toBe(0);
+	});
+
+	it("requeues items behind the others", async () => {
+		await redisClient.lpush(queue, "a", "b", "c");
+		await claimFromQueue(queue, "c1", 2);
+
+		await requeueClaimedLast(queue, "c1", [1]);
+
+		expect(await redisClient.lrange(queue, 0, -1)).toEqual(["a", "b"]);
 		expect(await redisClient.exists(queueProcessingKey(queue, "c1"))).toBe(0);
 	});
 

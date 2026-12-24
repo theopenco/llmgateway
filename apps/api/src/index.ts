@@ -31,6 +31,7 @@ import { SIGN_IN_CHALLENGE_HEADER } from "@llmgateway/shared/sign-in-challenge";
 
 import { redisClient } from "./auth/config.js";
 import { authHandler } from "./auth/handler.js";
+import { storableTextMiddleware } from "./middleware/storable-text.js";
 import { tracingMiddleware } from "./middleware/tracing.js";
 import { beacon } from "./routes/beacon.js";
 import { cliSkills } from "./routes/cli-skills.js";
@@ -150,6 +151,8 @@ app.use(
 		credentials: true,
 	}),
 );
+
+app.use("*", storableTextMiddleware);
 
 app.onError((error, c) => {
 	if (error instanceof HTTPException) {

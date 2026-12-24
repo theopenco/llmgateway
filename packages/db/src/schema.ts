@@ -17,6 +17,11 @@ import {
 } from "drizzle-orm/pg-core";
 import { customAlphabet } from "nanoid";
 
+import {
+	ORGANIZATION_BLOCK_CATEGORIES,
+	type OrganizationBlockCategory,
+} from "@llmgateway/shared/account-block";
+
 import { logErrorSql, rootModelIdSql } from "./log-filters.js";
 
 import type {
@@ -216,6 +221,117 @@ export const session = snakeCase.table(
 			.references(() => user.id, { onDelete: "cascade" }),
 	},
 	(table) => [index("session_user_id_idx").on(table.userId)],
+);
+
+/**
+ * Retained sign-in record: one row per user, address and user agent. Unlike
+ * `session`, it survives sign-out, session expiry and an account block, so
+ * admins keep the addresses of blocked accounts. Staff only.
+ */
+export const signInRecord = snakeCase.table(
+	"sign_in_record",
+	{
+		id: text().primaryKey().$defaultFn(shortid),
+		userId: text()
+			.notNull()
+			.references(() => user.id, { onDelete: "cascade" }),
+		ipAddress: text().notNull(),
+		userAgent: text().notNull().default(""),
+		firstSeenAt: timestamp().notNull().defaultNow(),
+		lastSeenAt: timestamp().notNull().defaultNow(),
+		// Blocked-address review flag: this address was also used by a
+		// deactivated account. Never blocks; see BLOCKED_ADDRESS_FLAG_SETTING_ID.
+		flaggedAt: timestamp(),
+		flagSource: text({ enum: ["signup", "signin"] }),
+		flagMatchedUserId: text(),
+		flagReviewedAt: timestamp(),
+		flagReviewedByUserId: text(),
+	},
+	(table) => [
+		uniqueIndex("sign_in_record_user_ip_ua_idx").on(
+			table.userId,
+			table.ipAddress,
+			table.userAgent,
+		),
+		index("sign_in_record_ip_address_idx").on(table.ipAddress),
+		index("sign_in_record_last_seen_at_idx").on(table.lastSeenAt),
+		index("sign_in_record_flagged_at_idx")
+			.on(table.flaggedAt)
+			.where(sql`flagged_at is not null`),
+	],
+);
+
+export { ORGANIZATION_BLOCK_CATEGORIES };
+export type { OrganizationBlockCategory };
+
+export const ORGANIZATION_BLOCK_SOURCES = [
+	"admin",
+	"admin_bulk",
+	"admin_disable",
+	// Another organization whose only members were blocked with the parent.
+	"member_cascade",
+] as const;
+
+export type OrganizationBlockSource =
+	(typeof ORGANIZATION_BLOCK_SOURCES)[number];
+
+/**
+ * One row per admin block of an organization, with the internal category and
+ * comment the admin must give. Staff only: no customer-facing route,
+ * audit log entry, invoice or email may read it (organization-block-privacy.spec.ts).
+ */
+export const organizationBlock = snakeCase.table(
+	"organization_block",
+	{
+		id: text().primaryKey().$defaultFn(shortid),
+		createdAt: timestamp().notNull().defaultNow(),
+		organizationId: text()
+			.notNull()
+			.references(() => organization.id, { onDelete: "cascade" }),
+		category: text({ enum: ORGANIZATION_BLOCK_CATEGORIES }).notNull(),
+		internalComment: text().notNull(),
+		// The customer-visible reason this block set, if any.
+		customerReason: text(),
+		source: text({ enum: ORGANIZATION_BLOCK_SOURCES }).notNull(),
+		blockedByUserId: text(),
+		parentBlockId: text(),
+		// Members this block switched from active to deactivated.
+		deactivatedUserIds: text()
+			.array()
+			.notNull()
+			.default(sql`'{}'::text[]`),
+		unblockedAt: timestamp(),
+		unblockedByUserId: text(),
+		unblockComment: text(),
+	},
+	(table) => [
+		index("organization_block_organization_id_idx").on(
+			table.organizationId,
+			table.createdAt,
+		),
+		index("organization_block_parent_block_id_idx").on(table.parentBlockId),
+	],
+);
+
+/** Staff-only notes on an organization. */
+export const organizationNote = snakeCase.table(
+	"organization_note",
+	{
+		id: text().primaryKey().$defaultFn(shortid),
+		createdAt: timestamp().notNull().defaultNow(),
+		organizationId: text()
+			.notNull()
+			.references(() => organization.id, { onDelete: "cascade" }),
+		authorUserId: text(),
+		category: text({ enum: ORGANIZATION_BLOCK_CATEGORIES }),
+		body: text().notNull(),
+	},
+	(table) => [
+		index("organization_note_organization_id_idx").on(
+			table.organizationId,
+			table.createdAt,
+		),
+	],
 );
 
 export const account = snakeCase.table(
@@ -1807,6 +1923,47 @@ export const organizationInvite = snakeCase.table(
 			table.organizationId,
 			table.status,
 		),
+	],
+);
+
+// What an organization knows about an account besides its membership: the
+// addresses it had and its last removal, which auto-join respects. There is no
+// reference to the user, so that the row outlives a deleted account. Rows go
+// when the organization is closed.
+export const organizationMemberHistory = snakeCase.table(
+	"organization_member_history",
+	{
+		id: text().primaryKey().notNull().$defaultFn(shortid),
+		createdAt: timestamp().notNull().defaultNow(),
+		updatedAt: timestamp()
+			.notNull()
+			.defaultNow()
+			.$onUpdate(() => new Date()),
+		organizationId: text()
+			.notNull()
+			.references(() => organization.id, { onDelete: "cascade" }),
+		userId: text().notNull(),
+		// `getMailboxHashes` of the account's address, of its earlier ones and of
+		// the main addresses the directory (SCIM) sent for it.
+		mailboxHashes: text().array().notNull(),
+		// The main addresses the directory sent last.
+		pushedMailboxHashes: text().array(),
+		// `getExternalIdHashes` of the id the directory had for a removed member.
+		externalIdHash: text(),
+		// "directory" removals end when the directory activates the person.
+		source: text({ enum: ["team", "directory"] }),
+		removedAt: timestamp(),
+		// Set once an invitation or the directory brought the person back.
+		endedAt: timestamp(),
+		// When the audit log last said that the person was not added.
+		reportedAt: timestamp(),
+	},
+	(table) => [
+		unique("organization_member_history_organization_id_user_id_unique").on(
+			table.organizationId,
+			table.userId,
+		),
+		index("organization_member_history_user_id_idx").on(table.userId),
 	],
 );
 
@@ -4961,7 +5118,14 @@ export const CONTENT_FILTER_STATS_ALL_CATEGORY = "all";
 // Whose verdict a content filter stats row counts: the classifier that decided
 // the request, or a shadow classifier that scored it in the background and
 // never blocked. Compare classifiers by grouping on classifier, not role.
-export const contentFilterStatsRoles = ["deciding", "shadow"] as const;
+// "fallback" counts requests a shadow verdict decided because the deciding
+// classifier had none; the same verdict is in the "shadow" rows, so leave the
+// fallback rows out when summing across roles.
+export const contentFilterStatsRoles = [
+	"deciding",
+	"shadow",
+	"fallback",
+] as const;
 
 // Hourly rollup of log.gatewayContentFilterEvaluation, so abuse rates can be
 // read per organization without scanning `log`. The "all" category row carries
@@ -5281,6 +5445,8 @@ export const contentFilterFlaggedPayload = snakeCase.table(
 		endpoint: text().notNull(),
 		provider: text().notNull(),
 		model: text(),
+		// Prefixed "fallback:" when a fallback verdict flagged it; read it with
+		// parsePayloadClassifier.
 		classifier: text().notNull(),
 		tier: integer().notNull(),
 		level: text().notNull(),
@@ -5564,6 +5730,7 @@ export const auditLogActions = [
 	"team_member.invite_accept",
 	"team_member.invite_revoke",
 	"team_member.auto_join",
+	"team_member.auto_join_skipped",
 	"team_member.iam_rule.create",
 	"team_member.iam_rule.update",
 	"team_member.iam_rule.delete",
@@ -5870,6 +6037,8 @@ export const platformAuditLogActions = [
 	"abuse_report.update",
 	// Legal hold placed or extended on an organization by a platform admin.
 	"organization.legal_hold.extend",
+	// Save of the content filter settings, standard or EU.
+	"content_filter_settings.update",
 ] as const;
 
 export type PlatformAuditLogAction = (typeof platformAuditLogActions)[number];
@@ -5929,6 +6098,18 @@ export interface AbuseReportAuditMetadata {
 	notesChanged?: boolean;
 }
 
+/** Metadata of a `content_filter_settings.update` entry. */
+export interface ContentFilterSettingsAuditMetadata {
+	actorEmail: string;
+	/** Settings whose value changed, provider lists aside. */
+	changes: Record<string, { old: unknown; new: unknown }>;
+	/** Provider lists that changed: the whole list before and after, and the difference. */
+	providers: Record<
+		string,
+		{ old: string[]; new: string[]; added: string[]; removed: string[] }
+	>;
+}
+
 /**
  * Platform-wide counterpart of `audit_log` for resources no organization owns,
  * such as managed provider credentials.
@@ -5949,6 +6130,7 @@ export const platformAuditLog = snakeCase.table(
 			| LegalHoldAuditMetadata
 			| ChildSafetyReviewAuditMetadata
 			| AbuseReportAuditMetadata
+			| ContentFilterSettingsAuditMetadata
 		>(),
 	},
 	(table) => [
@@ -6677,9 +6859,9 @@ export const airsideInviteCode = snakeCase.table(
 	(table) => [uniqueIndex("airside_invite_code_code_uidx").on(table.code)],
 );
 
-// A crew invite: an owner invites a teammate by email. If no account with
-// that email exists yet, the row waits; the invitee is attached as a member
-// the first time they open the portal with that (verified) email.
+// A crew invite: an owner invites a teammate by email. Without an account whose
+// email is confirmed, the row waits; the invitee is attached as a member the
+// first time they open the portal with that email confirmed.
 export const providerCompanyInvite = snakeCase.table(
 	"provider_company_invite",
 	{
@@ -8044,6 +8226,39 @@ export const providerKeyHourlyStats = snakeCase.table(
 		),
 		index("provider_key_hourly_stats_hour_timestamp_idx").on(
 			table.hourTimestamp,
+		),
+	],
+);
+
+// Calls the gateway makes for itself (content filter, request classifier, web
+// search) per credential, hour and model. They write no `log` row with a
+// providerKeyId, so providerKeyHourlyStats never includes them. Counted in Redis
+// and added here by the worker (`flushInternalCredentialCalls`). Cost is
+// not attributed to the credential here.
+export const providerKeyInternalHourlyStats = snakeCase.table(
+	"provider_key_internal_hourly_stats",
+	{
+		id: text().primaryKey().notNull().$defaultFn(shortid),
+		createdAt: timestamp().notNull().defaultNow(),
+		updatedAt: timestamp()
+			.notNull()
+			.defaultNow()
+			.$onUpdate(() => new Date()),
+		providerKeyId: text().notNull(),
+		hourTimestamp: timestamp().notNull(),
+		// Upstream model without the provider, which is the credential's.
+		model: text().notNull(),
+		requestCount: integer().notNull().default(0),
+		clientErrorCount: integer().notNull().default(0),
+		gatewayErrorCount: integer().notNull().default(0),
+		upstreamErrorCount: integer().notNull().default(0),
+	},
+	(table) => [
+		// Also serves the per-credential window reads.
+		unique("provider_key_internal_hourly_stats_key_hour_model_unique").on(
+			table.providerKeyId,
+			table.hourTimestamp,
+			table.model,
 		),
 	],
 );

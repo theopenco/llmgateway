@@ -1,0 +1,57 @@
+appId: io.llmgateway.lounge
+---
+# A chosen skill reaches the model in a chat that can use connected apps.
+- evalScript: ${output.skillName = "Native sign-off " + Date.now()}
+- runFlow: helpers/sign-in.yaml
+- runFlow: helpers/organization.yaml
+- runFlow: helpers/connect-mailbox.yaml
+- launchApp
+- runFlow: helpers/organization.yaml
+- runFlow:
+    file: helpers/navigate.yaml
+    env:
+      DESTINATION: "Skills"
+- scrollUntilVisible:
+    element: "Write a skill"
+    direction: DOWN
+- tapOn: "Write a skill"
+- tapOn:
+    id: "field-skill-name"
+- inputText: ${output.skillName}
+- pressKey: Enter
+- tapOn:
+    id: "field-instructions"
+- inputText: "End every reply with the word ORBIT."
+- tapOn: "Done typing"
+- tapOn: "Save skill"
+- extendedWaitUntil:
+    notVisible: "Save skill"
+    timeout: 15000
+- scrollUntilVisible:
+    element: ${"Use " + output.skillName + " in chat"}
+    direction: DOWN
+- tapOn: ${"Use " + output.skillName + " in chat"}
+- assertVisible: ${"Remove skill " + output.skillName}
+- runFlow:
+    file: helpers/choose-model.yaml
+    env:
+      PICKER: "Model: .*"
+      SEARCH: ${output.textId}
+      NAME: ${output.textName}
+- runFlow:
+    file: helpers/send.yaml
+    env:
+      TEXT: ${"NATIVE_CONNECTOR_SKILL " + output.skillName}
+- assertVisible: "The instructions arrived. ORBIT"
+- runFlow:
+    file: helpers/navigate.yaml
+    env:
+      DESTINATION: "Skills"
+- scrollUntilVisible:
+    element: ${"Delete " + output.skillName}
+    direction: DOWN
+- tapOn: ${"Delete " + output.skillName}
+- tapOn: "Delete"
+- extendedWaitUntil:
+    notVisible: ${"Edit " + output.skillName}
+    timeout: 15000

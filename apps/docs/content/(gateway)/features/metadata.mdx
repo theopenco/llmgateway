@@ -35,7 +35,7 @@ Headers are recorded on chat completions, Messages (`/v1/messages`), Responses, 
 
 ## Request IDs
 
-Send an `x-request-id` header to use your own ID for a request; otherwise the gateway generates one. Surrounding whitespace is trimmed. The ID is stored on the log entry, shown as **Request ID** in the log details, and searchable with the [Activity](/learn/activity) request ID filter. IDs need not be unique: a search returns every request that used the ID.
+Send an `x-request-id` header to use your own ID for a request; otherwise the gateway generates one. Surrounding whitespace is trimmed, and an ID longer than 512 characters is shortened. The ID is stored on the log entry, shown as **Request ID** in the log details, and searchable with the [Activity](/learn/activity) request ID filter. IDs need not be unique: a search returns every request that used the ID.
 
 Responses return the ID in an `x-request-id` header, streaming or not.
 

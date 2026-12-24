@@ -8,6 +8,7 @@ import { z } from "zod";
 
 import { apiAuth, redisClient } from "@/auth/config.js";
 import { flagUserIfAbusiveIp } from "@/lib/account-risk.js";
+import { recordEmailChange } from "@/lib/member-removals.js";
 import { moveResendContact } from "@/lib/resend-contacts.js";
 import { sendTransactionalEmail } from "@/utils/email.js";
 
@@ -284,6 +285,7 @@ export async function confirmEmailChange(
 				.update(tables.user)
 				.set({ email: change.newEmail, emailVerified: true })
 				.where(eq(tables.user.id, change.userId));
+			await recordEmailChange(tx, user, change.newEmail);
 			await tx
 				.delete(tables.session)
 				.where(eq(tables.session.userId, change.userId));

@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { app } from "@/index.js";
 import {
@@ -461,6 +461,81 @@ describe("activity endpoint", () => {
 		expect(emptyDay.cost).toBe(0);
 		expect(emptyDay.totalTokens).toBe(0);
 		expect(emptyDay.modelBreakdown).toEqual([]);
+	});
+
+	test("GET /activity covers the dashboard's all-time range day by day", async () => {
+		const res = await app.request(
+			"/activity?from=2020-01-01&to=2026-12-31&timezone=Europe/Berlin",
+			{ headers: { Cookie: token } },
+		);
+
+		expect(res.status).toBe(200);
+		const { activity } = (await res.json()) as {
+			activity: { date: string }[];
+		};
+		const dates = activity.map((day) => day.date);
+		expect(dates[0]).toBe("2020-01-01");
+		expect(dates.at(-1)).toBe("2026-12-31");
+		// Seven years with two leap days.
+		expect(new Set(dates).size).toBe(2557);
+		expect(dates).toHaveLength(2557);
+	});
+
+	test("GET /activity leaves out a day the time zone skipped", async () => {
+		const res = await app.request(
+			"/activity?from=2011-12-28&to=2012-01-01&timezone=Pacific/Apia",
+			{ headers: { Cookie: token } },
+		);
+
+		const { activity } = (await res.json()) as {
+			activity: { date: string }[];
+		};
+		expect(activity.map((day) => day.date)).toEqual([
+			"2011-12-28",
+			"2011-12-29",
+			"2011-12-31",
+			"2012-01-01",
+		]);
+	});
+
+	test("GET /activity keeps covering the all-time range after ten years", async () => {
+		vi.useFakeTimers({
+			toFake: ["Date"],
+			now: new Date("2031-06-30T12:00:00Z"),
+		});
+		try {
+			await deleteAll();
+			const cookie = await createTestUser();
+			const res = await app.request(
+				"/activity?from=2020-01-01&to=2031-07-01&timezone=Pacific/Kiritimati",
+				{ headers: { Cookie: cookie } },
+			);
+			expect(res.status).toBe(200);
+			const tooLong = await app.request(
+				"/activity?from=2019-12-31&to=2031-07-01",
+				{ headers: { Cookie: cookie } },
+			);
+			expect(tooLong.status).toBe(400);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	test.each([
+		["a range over ten years", "from=2000-01-01&to=2020-01-01"],
+		["a day count over ten years", "days=3661"],
+		[
+			"a from date that is not a calendar date",
+			"from=2024-02-31&to=2024-03-01",
+		],
+		["dates before 1970", "from=0999-01-01&to=0999-01-02"],
+		["dates after 2999", "from=9999-12-30&to=9999-12-31"],
+		["a to date in another format", "from=2024-01-01&to=01/02/2024"],
+	])("GET /activity answers 400 for %s", async (_case, query) => {
+		const res = await app.request(`/activity?${query}`, {
+			headers: { Cookie: token },
+		});
+		expect(res.status).toBe(400);
 	});
 
 	test("GET /activity should filter by projectId", async () => {

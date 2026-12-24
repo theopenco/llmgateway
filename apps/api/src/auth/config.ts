@@ -4,7 +4,7 @@ import { passkey } from "@better-auth/passkey";
 import { sso } from "@better-auth/sso";
 import { instrumentBetterAuth } from "@kubiks/otel-better-auth";
 import { betterAuth } from "better-auth";
-import { APIError, createAuthMiddleware } from "better-auth/api";
+import { APIError, createAuthMiddleware, getOAuthState } from "better-auth/api";
 import { bearer, deviceAuthorization } from "better-auth/plugins";
 import { Redis } from "ioredis";
 
@@ -19,21 +19,28 @@ import {
 	signInProtection,
 	signUpHidesExistingAccounts,
 } from "@/auth/sign-in-protection.js";
+import { signInRecorder } from "@/auth/sign-in-recorder.js";
 import {
+	resolveSignupApp,
 	resolveSignupMethod,
 	isSelfServeSignupMethod,
 } from "@/auth/signup-method.js";
 import { verificationCallback } from "@/auth/verification-callback.js";
+import { captureAccountCreated } from "@/lib/account-created-event.js";
 import { flagUserIfAbusiveIp } from "@/lib/account-risk.js";
 import { getApiBaseUrl } from "@/lib/api-url.js";
 import { runInBackground } from "@/lib/background-tasks.js";
 import { skipIfChildSafetyRestricted } from "@/lib/child-safety-restriction.js";
+import { isEmailConfirmed } from "@/lib/email-confirmed.js";
+import { getGoogleSignInEmail } from "@/lib/google-sign-in.js";
 import { parseReferralCookie } from "@/lib/referral-cookie.js";
 import { findVerifiedSsoProviderIdForDomain } from "@/lib/sso-domain-verification.js";
 import { isSsoAssertedEmailTrusted } from "@/lib/sso-domains.js";
-import { acceptPendingInvitesForUser } from "@/lib/team-invites.js";
+import {
+	acceptOrganizationInvites,
+	acceptPendingInvitesForUser,
+} from "@/lib/team-invites.js";
 import { isAdminAllowlistedEmail } from "@/middleware/admin.js";
-import { posthog } from "@/posthog.js";
 import {
 	getBlockedSignupCountries,
 	isCountryBlocked,
@@ -82,6 +89,7 @@ const apiUrl = getApiBaseUrl();
 const cookieDomain = process.env.COOKIE_DOMAIN ?? "localhost";
 const uiUrl = process.env.UI_URL ?? "http://localhost:3002";
 const codeUrl = process.env.CODE_URL ?? "http://localhost:3004";
+const playgroundUrl = process.env.PLAYGROUND_URL ?? "http://localhost:3003";
 const adminUrl = process.env.ADMIN_URL ?? "http://localhost:3006";
 const airsideUrl = process.env.AIRSIDE_URL ?? "http://localhost:3007";
 const originUrls =
@@ -905,15 +913,32 @@ export const apiAuth: ReturnType<typeof instrumentBetterAuth> =
 						// browser's person once the dashboard identifies them.
 						after: async (
 							user: { id: string },
-							ctx?: { path?: string; headers?: Headers } | null,
+							ctx?: {
+								path?: string;
+								params?: Record<string, string | undefined>;
+								headers?: Headers;
+							} | null,
 						) => {
-							posthog.capture({
-								distinctId: user.id,
-								event: "account_created",
-								properties: {
-									method: resolveSignupMethod(ctx?.path),
-									country: getCountryFromHeaders(ctx?.headers),
-								},
+							// The provider's callback carries no app origin, only the
+							// return URL saved when the flow started. Reading it must
+							// never fail a sign-up.
+							const oauthState = await getOAuthState().catch(() => null);
+							captureAccountCreated(user.id, {
+								method: resolveSignupMethod(ctx?.path, ctx?.params),
+								app: resolveSignupApp(
+									[
+										oauthState?.callbackURL,
+										ctx?.headers?.get("origin"),
+										ctx?.headers?.get("referer"),
+									],
+									{
+										gateway: uiUrl,
+										devpass: codeUrl,
+										lounge: playgroundUrl,
+										airside: airsideUrl,
+									},
+								),
+								country: getCountryFromHeaders(ctx?.headers),
 							});
 						},
 					},
@@ -1009,8 +1034,32 @@ export const apiAuth: ReturnType<typeof instrumentBetterAuth> =
 					// registration stamps `domainVerified: true` (see routes/sso.ts)
 					// instead of using the plugin's DNS-TXT verification flow.
 					domainVerification: { enabled: true },
+					// The connection can know a login by a lasting id and assert another
+					// address than the account's. An invitation to it counts, too.
+					provisionUserOnEveryLogin: true,
+					provisionUser: async ({ user, userInfo, provider }) => {
+						const connection = await db.query.ssoProvider.findFirst({
+							where: { providerId: { eq: provider.providerId } },
+						});
+						const asserted: unknown = userInfo.email;
+						const loginEmail =
+							typeof asserted === "string" ? asserted.toLowerCase() : null;
+						if (
+							connection?.organizationId &&
+							loginEmail &&
+							loginEmail !== user.email &&
+							isSsoAssertedEmailTrusted(connection, loginEmail)
+						) {
+							await acceptOrganizationInvites(connection.organizationId, {
+								id: user.id,
+								email: user.email,
+								loginEmail,
+							});
+						}
+					},
 				}),
-				// Registered last so its hooks run after the app's own.
+				// Registered after the app's plugins so its hooks run after the app's
+				// own.
 				signInProtection({
 					redis: redisClient,
 					isHosted,
@@ -1020,6 +1069,8 @@ export const apiAuth: ReturnType<typeof instrumentBetterAuth> =
 					consumeAccountCreationSlot: recordAccountCreationForIp,
 					accountCreationLimitError,
 				}),
+				// Last: it records only what every hook above accepted.
+				signInRecorder(),
 			],
 			emailAndPassword: {
 				enabled: true,
@@ -1749,9 +1800,8 @@ The LLM Gateway Team`.trim();
 					// Runs before the default-org logic so invited users join their
 					// team's org instead of getting a personal default org.
 					if (
-						newSession.user.emailVerified ||
-						(ctx.path.startsWith("/sso/") && ssoEmailTrusted) ||
-						(!isHosted && !isAdminAllowlistedEmail(newSession.user.email))
+						isEmailConfirmed(newSession.user) ||
+						(ctx.path.startsWith("/sso/") && ssoEmailTrusted)
 					) {
 						await acceptPendingInvitesForUser({
 							id: userId,
@@ -1802,33 +1852,32 @@ The LLM Gateway Team`.trim();
 						}
 					}
 
-					// Google SSO domain auto-join: if this user has a Google account and
-					// their verified email domain matches an enterprise org's configured
-					// SSO domain, add them to that org as a developer. A successful join
-					// gives them an active dashboard org, so the default-org creation below
-					// is skipped (no redundant personal "Default Organization"). Existing
-					// members are a no-op. Never fatal to login.
+					// Google SSO domain auto-join: if this user signed in with Google and
+					// both that login's address and their verified email are on an
+					// enterprise org's configured SSO domain, add them to that org as a
+					// developer. A successful join gives them an active dashboard org, so
+					// the default-org creation below is skipped (no redundant personal
+					// "Default Organization"). Existing members are a no-op. Never fatal to
+					// login.
 					if (
 						!autoJoinedOrgId &&
 						newSession.user.emailVerified &&
-						dbUser?.email
+						dbUser?.email &&
+						ctx.path === "/callback/:id" &&
+						ctx.params?.id === "google"
 					) {
-						const googleAccount = await db.query.account.findFirst({
-							where: {
-								userId: { eq: userId },
-								providerId: { eq: "google" },
-							},
-						});
-						if (googleAccount) {
-							try {
+						try {
+							const loginEmail = await getGoogleSignInEmail(userId);
+							if (loginEmail) {
 								autoJoinedOrgId = await autoJoinByEmailDomain({
 									userId,
 									email: dbUser.email,
 									name: dbUser.name,
+									loginEmail,
 								});
-							} catch (error) {
-								logger.error("SSO auto-join failed", error);
 							}
+						} catch (error) {
+							logger.error("SSO auto-join failed", error);
 						}
 					}
 

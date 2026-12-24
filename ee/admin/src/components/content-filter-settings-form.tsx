@@ -4,12 +4,12 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
 
+import { ContentFilterProviderLists } from "@/components/content-filter-provider-lists";
 import {
 	DEFAULT_IMAGE_SAFETY,
 	ImageSafetySettingsFields,
 	type ImageSafetySettings,
 } from "@/components/image-safety-settings-fields";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
@@ -30,20 +30,23 @@ import {
 import { canWrite } from "@/lib/admin-role";
 import { useAdminRole } from "@/lib/admin-role-context";
 import { apiErrorMessage } from "@/lib/api-error";
+import { blockGroupHint } from "@/lib/content-filter-groups";
+import {
+	providerLists,
+	providerListsBody,
+	type ContentFilterProvider,
+	type ProviderEdits,
+} from "@/lib/content-filter-providers";
 import { useApi } from "@/lib/fetch-client";
 
-import { MultiProviderSelector } from "@llmgateway/shared/components";
+import {
+	CONTENT_FILTER_ADDITIONAL_BLOCK_GROUPS,
+	CONTENT_FILTER_BLOCK_GROUPS,
+} from "@llmgateway/shared";
 
 import type { ContentFilterSettingsInput } from "@/lib/admin-settings";
-
-interface ContentFilterProvider {
-	id: string;
-	name: string;
-	color: string | null;
-	enabled: boolean;
-	enforced: boolean;
-	devPassEnforced: boolean;
-}
+import type { AnyBlockGroup, BlockGroup } from "@/lib/content-filter-groups";
+import type { ContentFilterAdditionalBlockGroup } from "@llmgateway/shared";
 
 type Classifier = ContentFilterSettingsInput["classifier"];
 
@@ -53,14 +56,48 @@ const CLASSIFIER_LABELS: Record<Classifier, string> = {
 	internal: "Internal classifier",
 };
 
-type BlockGroup = NonNullable<
-	ContentFilterSettingsInput["blockGroups"]
->[number];
-
 const BLOCK_GROUP_LABELS: Record<BlockGroup, string> = {
 	csam: "Child safety (CSAM)",
 	sexual: "Sexual content",
 	cyber: "Cyber abuse",
+};
+
+const ANY_BLOCK_GROUP_LABELS: Record<AnyBlockGroup, string> = {
+	...BLOCK_GROUP_LABELS,
+	violence: "Violence",
+	hate_harassment: "Hate, harassment and coercion",
+	self_harm: "Self-harm and mental health",
+	illicit: "Illicit activity",
+	deception: "Fraud and deception",
+	evasion: "Filter evasion",
+	minor_safety: "Minor safety, other signals",
+	explicit: "Explicit content, other signals",
+	general_harm: "General harm, no specific policy",
+};
+
+type FallbackMode = NonNullable<
+	ContentFilterSettingsInput["decidingFailureFallback"]
+>;
+
+const FALLBACK_MODES: Record<
+	FallbackMode,
+	{ label: string; description: string }
+> = {
+	off: {
+		label: "Off",
+		description:
+			"Nothing else decides. The failed check is recorded as having no verdict.",
+	},
+	monitor: {
+		label: "Monitor",
+		description:
+			"The shadow verdict is recorded and counted as the fallback verdict. It never blocks or delays a request.",
+	},
+	enforce: {
+		label: "Enforce",
+		description:
+			"The shadow verdict also blocks, wherever the deciding classifier would have. Requests that are only logged stay on Monitor.",
+	},
 };
 
 type Scope = ContentFilterSettingsInput["internalScope"];
@@ -209,11 +246,15 @@ interface ContentFilterSettingsFormProps {
 		enforceEnterprise: boolean;
 		classifier: Classifier;
 		shadowClassifiers: Classifier[];
+		decidingFailureFallback?: FallbackMode;
+		decidingFailureFallbackGroups?: BlockGroup[];
 		internalScope: Scope;
 		openaiScope: Scope;
+		spreadModerationKeys?: boolean;
 		moderateImages: boolean;
 		moderateEmbeddings: boolean;
 		blockGroups: BlockGroup[] | null;
+		additionalBlockGroups?: ContentFilterAdditionalBlockGroup[];
 		csamScoreThreshold: number;
 		csamBlockScoreThreshold?: number | null;
 		lowTrustImageMinorsThreshold?: number | null;
@@ -266,6 +307,17 @@ export function ContentFilterSettingsForm({
 	const activeShadows = shadowClassifiers.filter(
 		(option) => option !== classifier,
 	);
+	// Null until edited, like the image hash settings below.
+	const [fallbackModeEdit, setFallbackModeEdit] = useState<FallbackMode | null>(
+		null,
+	);
+	const fallbackMode =
+		fallbackModeEdit ?? settings.decidingFailureFallback ?? "off";
+	const [fallbackGroupsEdit, setFallbackGroupsEdit] = useState<
+		BlockGroup[] | null
+	>(null);
+	const fallbackGroups =
+		fallbackGroupsEdit ?? settings.decidingFailureFallbackGroups ?? [];
 	const runsInternal =
 		eu || classifier === "internal" || activeShadows.includes("internal");
 	const runsOpenAI =
@@ -282,9 +334,10 @@ export function ContentFilterSettingsForm({
 		settings.moderateEmbeddings,
 	);
 	const [limitGroups, setLimitGroups] = useState(settings.blockGroups !== null);
-	const [blockGroups, setBlockGroups] = useState<BlockGroup[]>(
-		settings.blockGroups ?? [],
-	);
+	const [blockGroups, setBlockGroups] = useState<AnyBlockGroup[]>([
+		...(settings.blockGroups ?? []),
+		...(settings.additionalBlockGroups ?? []),
+	]);
 	const [csamThreshold, setCsamThreshold] = useState(
 		String(settings.csamScoreThreshold),
 	);
@@ -318,6 +371,9 @@ export function ContentFilterSettingsForm({
 	const [videoHashesEdit, setVideoHashesEdit] = useState<boolean | null>(null);
 	const storeVideoHashes =
 		videoHashesEdit ?? settings.storeVideoHashes ?? false;
+	const [spreadKeysEdit, setSpreadKeysEdit] = useState<boolean | null>(null);
+	const spreadModerationKeys =
+		spreadKeysEdit ?? settings.spreadModerationKeys ?? false;
 	const [imagesMinorsThreshold, setImagesMinorsThreshold] = useState(
 		String(settings.preserveImagesMinorsThreshold),
 	);
@@ -368,25 +424,27 @@ export function ContentFilterSettingsForm({
 			sexualThreshold: String(policy.sexualThreshold),
 		};
 	});
-	const [providerIds, setProviderIds] = useState<string[]>(() =>
-		settings.providers.filter((p) => p.enabled).map((p) => p.id),
-	);
-	const [enforceProviderIds, setEnforceProviderIds] = useState<string[]>(() =>
-		settings.providers.filter((p) => p.enforced).map((p) => p.id),
+	// The list the last save answered with, until the refreshed page replaces it.
+	const [savedProviders, setSavedProviders] = useState<{
+		replaces: ContentFilterProvider[];
+		providers: ContentFilterProvider[];
+	} | null>(null);
+	const providers =
+		savedProviders?.replaces === settings.providers
+			? savedProviders.providers
+			: settings.providers;
+	const [providerEdits, setProviderEdits] = useState<ProviderEdits>({});
+	const { enforceProviderIds, devPassEnforceProviderIds } = providerLists(
+		providers,
+		providerEdits,
 	);
 	const [enforceSampleRate, setEnforceSampleRate] = useState(
 		String(settings.enforceSampleRatePercent),
 	);
-	const [devPassEnforceProviderIds, setDevPassEnforceProviderIds] = useState<
-		string[]
-	>(() => settings.providers.filter((p) => p.devPassEnforced).map((p) => p.id));
 	const anyEnforced =
 		enforce ||
 		enforceProviderIds.length > 0 ||
 		devPassEnforceProviderIds.length > 0;
-	const allSelected =
-		settings.providers.length > 0 &&
-		providerIds.length >= settings.providers.length;
 	// Client-side validation; API failures come from the mutation.
 	const [validationError, setValidationError] = useState<string | null>(null);
 	const [saved, setSaved] = useState(false);
@@ -560,22 +618,35 @@ export function ContentFilterSettingsForm({
 			enabled,
 			sampleRatePercent: rate,
 			enforce,
-			enforceProviderIds,
-			devPassEnforceProviderIds,
 			enforceSampleRatePercent: enforceRate,
 			enforceEnterprise: savedEnforceEnterprise,
 			internalScope,
 			moderateEmbeddings,
-			blockGroups: limitGroups ? blockGroups : null,
-			providerIds,
+			blockGroups: limitGroups
+				? CONTENT_FILTER_BLOCK_GROUPS.filter((g) => blockGroups.includes(g))
+				: null,
+			additionalBlockGroups: limitGroups
+				? CONTENT_FILTER_ADDITIONAL_BLOCK_GROUPS.filter((g) =>
+						blockGroups.includes(g),
+					)
+				: [],
+			...providerListsBody(providers, providerEdits),
 			imageSafety: savedImageSafety,
 			videoSafety: savedVideoSafety,
 		};
 		const options = {
-			onSuccess: () => {
+			onSuccess: (data: { providers: ContentFilterProvider[] }) => {
+				setSavedProviders({
+					replaces: settings.providers,
+					providers: data.providers,
+				});
+				setProviderEdits({});
 				setEnforceEnterprise(savedEnforceEnterprise);
+				setFallbackModeEdit(null);
+				setFallbackGroupsEdit(null);
 				setImageHashesEdit(null);
 				setVideoHashesEdit(null);
+				setSpreadKeysEdit(null);
 				setSavedLowTrust({ enabled: lowTrustEnabled, ...lowTrustNumbers });
 				setSaved(true);
 				router.refresh();
@@ -615,8 +686,15 @@ export function ContentFilterSettingsForm({
 					...(hashImages !== settings.hashFlaggedPayloadImages
 						? { hashFlaggedPayloadImages: hashImages }
 						: {}),
+					...(fallbackModeEdit !== null
+						? { decidingFailureFallback: fallbackMode }
+						: {}),
+					...(fallbackGroupsEdit !== null
+						? { decidingFailureFallbackGroups: fallbackGroups }
+						: {}),
 					...(imageHashesEdit !== null ? { storeImageHashes } : {}),
 					...(videoHashesEdit !== null ? { storeVideoHashes } : {}),
+					...(spreadKeysEdit !== null ? { spreadModerationKeys } : {}),
 					...(imagesThresholdEditable &&
 					preserveImagesMinorsThreshold !==
 						settings.preserveImagesMinorsThreshold
@@ -749,24 +827,47 @@ export function ContentFilterSettingsForm({
 					</div>
 				</div>
 				{limitGroups ? (
-					<div className="flex flex-wrap gap-4 pl-12">
-						{(Object.keys(BLOCK_GROUP_LABELS) as BlockGroup[]).map((group) => (
-							<label key={group} className="flex items-center gap-2 text-sm">
-								<Checkbox
-									checked={blockGroups.includes(group)}
-									disabled={pending || readOnly}
-									onCheckedChange={(checked) => {
-										setSaved(false);
-										setBlockGroups((current) =>
-											checked === true
-												? [...current.filter((g) => g !== group), group]
-												: current.filter((g) => g !== group),
-										);
-									}}
-								/>
-								{BLOCK_GROUP_LABELS[group]}
-							</label>
-						))}
+					<div className="grid grid-cols-1 gap-4 sm:pl-12 md:grid-cols-2 xl:grid-cols-3">
+						{(Object.keys(ANY_BLOCK_GROUP_LABELS) as AnyBlockGroup[]).map(
+							(group) => {
+								const id = fieldId(`block-group-${group}`);
+								return (
+									<div key={group} className="flex items-start gap-2">
+										<Checkbox
+											id={id}
+											aria-describedby={`${id}-hint`}
+											checked={blockGroups.includes(group)}
+											disabled={pending || readOnly}
+											onCheckedChange={(checked) => {
+												setSaved(false);
+												setBlockGroups((current) =>
+													checked === true
+														? [...current.filter((g) => g !== group), group]
+														: current.filter((g) => g !== group),
+												);
+											}}
+										/>
+										<div className="min-w-0 space-y-1">
+											<Label htmlFor={id}>
+												{ANY_BLOCK_GROUP_LABELS[group]}
+											</Label>
+											<p
+												id={`${id}-hint`}
+												className="break-words text-xs text-muted-foreground"
+											>
+												{blockGroupHint(group, {
+													classifier,
+													fallback: fallbackMode,
+													moderateImages,
+													lowTrustImages: lowTrustEnabled,
+													eu,
+												})}
+											</p>
+										</div>
+									</div>
+								);
+							},
+						)}
 					</div>
 				) : null}
 			</div>
@@ -856,9 +957,9 @@ export function ContentFilterSettingsForm({
 								Preserve flagged payloads
 							</Label>
 							<p className="text-xs text-muted-foreground">
-								Keeps an encrypted copy of requests the deciding classifier
-								flags for the groups checked below, whether or not they are
-								blocked, for 90 days (one year after an NCMEC report). Only
+								Keeps an encrypted copy of requests the deciding or fallback
+								verdict flags for the groups checked below, whether or not they
+								are blocked, for 90 days (one year after an NCMEC report). Only
 								child safety is kept under zero data retention.{" "}
 								<Link
 									href="/content-filter/flagged-payloads"
@@ -1234,13 +1335,104 @@ export function ContentFilterSettingsForm({
 						<p className="text-xs text-muted-foreground">
 							Also score every sampled request with these classifiers, in the
 							background and in parallel with the deciding one. Their verdicts
-							are recorded and never block or delay a request. Each runs with
-							the same tier, input scope and image setting it would use if it
-							decided, so its flag rate compares with any other run of it on the{" "}
+							are recorded and, unless the fallback below is set to Enforce,
+							never block or delay a request. Each runs with the same tier,
+							input scope and image setting it would use if it decided, so its
+							flag rate compares with any other run of it on the{" "}
 							<Link href="/content-filter/classifiers" className="underline">
 								classifier comparison
 							</Link>
 							.
+						</p>
+					</div>
+
+					<div className="space-y-2">
+						<Label htmlFor="content-filter-fallback">
+							When the deciding classifier returns no verdict
+						</Label>
+						<Select
+							value={fallbackMode}
+							disabled={pending || readOnly}
+							onValueChange={(value) => {
+								setSaved(false);
+								setFallbackModeEdit(value as FallbackMode);
+							}}
+						>
+							<SelectTrigger id="content-filter-fallback" className="w-64">
+								<SelectValue />
+							</SelectTrigger>
+							<SelectContent>
+								{(Object.keys(FALLBACK_MODES) as FallbackMode[]).map((mode) => (
+									<SelectItem key={mode} value={mode}>
+										{FALLBACK_MODES[mode].label}
+									</SelectItem>
+								))}
+							</SelectContent>
+						</Select>
+						<ul className="space-y-1 text-xs text-muted-foreground">
+							{(Object.keys(FALLBACK_MODES) as FallbackMode[]).map((mode) => (
+								<li key={mode}>
+									<span className="font-medium text-foreground">
+										{FALLBACK_MODES[mode].label}:
+									</span>{" "}
+									{FALLBACK_MODES[mode].description}
+								</li>
+							))}
+						</ul>
+						<fieldset
+							className="space-y-2 pt-2"
+							disabled={pending || readOnly || fallbackMode === "off"}
+						>
+							<legend className="text-sm font-medium">
+								Groups the fallback may block
+							</legend>
+							<div className="flex flex-wrap gap-4">
+								{(Object.keys(BLOCK_GROUP_LABELS) as BlockGroup[]).map(
+									(group) => (
+										<div key={group} className="flex items-center gap-2">
+											<Checkbox
+												id={`content-filter-fallback-${group}`}
+												checked={fallbackGroups.includes(group)}
+												disabled={pending || readOnly || fallbackMode === "off"}
+												onCheckedChange={(checked) => {
+													setSaved(false);
+													setFallbackGroupsEdit(
+														checked === true
+															? [
+																	...fallbackGroups.filter((g) => g !== group),
+																	group,
+																]
+															: fallbackGroups.filter((g) => g !== group),
+													);
+												}}
+											/>
+											<Label htmlFor={`content-filter-fallback-${group}`}>
+												{BLOCK_GROUP_LABELS[group]}
+											</Label>
+										</div>
+									),
+								)}
+							</div>
+						</fieldset>
+						<p className="text-xs text-muted-foreground">
+							{activeShadows.length === 0
+								? "Needs a shadow classifier: without one this setting does nothing. "
+								: `The first shadow classifier with a verdict counts, in this order: ${activeShadows.map((option) => CLASSIFIER_LABELS[option]).join(", ")}. `}
+							If &quot;Block only selected groups&quot; is on, a group must be
+							selected there too; other matches are recorded only. The fallback
+							reads text, never images, and does not feed the child-safety
+							review queue, automatic suspension or the low-trust image policy.
+						</p>
+						<p className="text-xs text-muted-foreground">
+							With Enforce, the deciding check can take up to its full timeout
+							before the fallback decides: 60 seconds for OpenAI moderation and
+							Jev, 5 seconds for the internal classifier. A shadow verdict that
+							is not in by then is awaited for up to 2 more seconds.
+						</p>
+						<p className="text-xs text-muted-foreground">
+							By default the internal classifier reads the whole conversation
+							and OpenAI only the latest turn. With Enforce, a request can then
+							be blocked for text in an earlier turn that OpenAI passed.
 						</p>
 					</div>
 				</>
@@ -1312,6 +1504,35 @@ export function ContentFilterSettingsForm({
 				</div>
 			)}
 
+			{!eu && (
+				<div className="flex items-center gap-3">
+					<Switch
+						id="content-filter-spread-moderation-keys"
+						checked={spreadModerationKeys}
+						disabled={pending || readOnly}
+						onCheckedChange={(checked) => {
+							setSaved(false);
+							setSpreadKeysEdit(checked);
+						}}
+					/>
+					<div className="space-y-0.5">
+						<Label htmlFor="content-filter-spread-moderation-keys">
+							Spread OpenAI moderation over all eligible keys
+						</Label>
+						<p className="text-xs text-muted-foreground">
+							Off by default. Applies to /v1/moderations, even while sampled
+							moderation is off, and to the filter&apos;s own OpenAI calls. Each
+							call starts at the next eligible key and skips one that answered
+							429 until its retry-after has passed. Which keys are eligible does
+							not change: internal-only and dedicated keys still go first. Helps
+							only when the keys belong to different OpenAI projects or
+							organizations, because OpenAI&apos;s limits apply to those, not to
+							a key.
+						</p>
+					</div>
+				</div>
+			)}
+
 			{runsTextOnly && (
 				<div className="flex items-center gap-3">
 					<Switch
@@ -1359,114 +1580,16 @@ export function ContentFilterSettingsForm({
 				</div>
 			</div>
 
-			<div className="space-y-2">
-				<div className="flex items-center justify-between gap-3">
-					<p className="text-sm font-medium">Providers</p>
-					{!readOnly && (
-						<Button
-							type="button"
-							variant="outline"
-							size="sm"
-							disabled={pending || settings.providers.length === 0}
-							onClick={() => {
-								setSaved(false);
-								setProviderIds(
-									allSelected ? [] : settings.providers.map((p) => p.id),
-								);
-							}}
-						>
-							{allSelected ? "Unselect all" : "Select all"}
-						</Button>
-					)}
-				</div>
-				<p className="text-xs text-muted-foreground">
-					Only requests routed to an enabled provider are moderated.{" "}
-					{providerIds.length} of {settings.providers.length} selected.
-				</p>
-				{readOnly ? (
-					<div className="flex flex-wrap gap-2">
-						{settings.providers
-							.filter((p) => p.enabled)
-							.map((p) => (
-								<Badge key={p.id} variant="secondary">
-									{p.name}
-								</Badge>
-							))}
-					</div>
-				) : (
-					<MultiProviderSelector
-						providers={settings.providers}
-						selectedProviders={providerIds}
-						onProvidersChange={(next) => {
-							setSaved(false);
-							setProviderIds(next);
-						}}
-						placeholder="Search and select providers..."
-					/>
-				)}
-			</div>
-
-			<div className="space-y-2">
-				<p className="text-sm font-medium">Blocking providers</p>
-				<p className="text-xs text-muted-foreground">
-					A share of requests routed to these providers, set by the blocking
-					sample rate, is checked before the provider call and blocked on a
-					violation, even while blocking is off for everyone else. The rest are
-					monitored log-only at the sample rate above. These providers do not
-					need to be in the provider list. The enterprise and log-only
-					organization exemptions still apply.
-				</p>
-				{readOnly ? (
-					<div className="flex flex-wrap gap-2">
-						{settings.providers
-							.filter((p) => p.enforced)
-							.map((p) => (
-								<Badge key={p.id} variant="secondary">
-									{p.name}
-								</Badge>
-							))}
-					</div>
-				) : (
-					<MultiProviderSelector
-						providers={settings.providers}
-						selectedProviders={enforceProviderIds}
-						onProvidersChange={(next) => {
-							setSaved(false);
-							setEnforceProviderIds(next);
-						}}
-						placeholder="Search and select blocking providers..."
-					/>
-				)}
-			</div>
-
-			<div className="space-y-2">
-				<p className="text-sm font-medium">DevPass blocking providers</p>
-				<p className="text-xs text-muted-foreground">
-					Extra blocking providers for DevPass organizations only. They behave
-					like the blocking providers above, at the same blocking sample rate.
-				</p>
-				{readOnly ? (
-					<div className="flex flex-wrap gap-2">
-						{settings.providers
-							.filter((p) => p.devPassEnforced)
-							.map((p) => (
-								<Badge key={p.id} variant="secondary">
-									{p.name}
-								</Badge>
-							))}
-					</div>
-				) : (
-					<MultiProviderSelector
-						providers={settings.providers}
-						selectedProviders={devPassEnforceProviderIds}
-						onProvidersChange={(next) => {
-							setSaved(false);
-							setDevPassEnforceProviderIds(next);
-						}}
-						placeholder="Search and select DevPass blocking providers..."
-					/>
-				)}
-			</div>
+			<ContentFilterProviderLists
+				providers={providers}
+				edits={providerEdits}
+				onEditsChange={(edits) => {
+					setSaved(false);
+					setProviderEdits(edits);
+				}}
+				pending={pending}
+				readOnly={readOnly}
+			/>
 
 			<div className="space-y-2">
 				<Label htmlFor={fieldId("enforce-sample-rate")}>

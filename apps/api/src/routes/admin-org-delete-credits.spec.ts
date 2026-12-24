@@ -32,10 +32,17 @@ async function insertOrg(id: string, credits: string) {
 	});
 }
 
+const BLOCK_NOTE = {
+	category: "other",
+	internalComment: "Test block",
+	reason: "Activity that violates our Terms of Use",
+};
+
 async function block(orgId: string, token: string): Promise<Response> {
 	return await app.request(`/admin/organizations/${orgId}/block`, {
 		method: "POST",
-		headers: { Cookie: token },
+		headers: { Cookie: token, "Content-Type": "application/json" },
+		body: JSON.stringify(BLOCK_NOTE),
 	});
 }
 
@@ -47,7 +54,7 @@ async function setStatus(
 	return await app.request(`/admin/organizations/${orgId}/status`, {
 		method: "PATCH",
 		headers: { Cookie: token, "Content-Type": "application/json" },
-		body: JSON.stringify({ status }),
+		body: JSON.stringify({ status, ...BLOCK_NOTE }),
 	});
 }
 
@@ -77,85 +84,80 @@ describe("admin organization deletion credit guard", () => {
 		await deleteAll();
 	});
 
-	it.each(["Key sharing violates our terms.", "", "   "])(
-		"persists and displays the block reason %j",
-		async (reason) => {
-			await insertOrg("reason-org", "0");
-			await db.insert(tables.user).values({
-				id: "reason-member",
-				email: "member@example.com",
-			});
-			// The deactivation reason is shown only once the password is right.
-			await db.insert(tables.account).values({
-				id: "reason-member-credential",
-				accountId: "reason-member",
-				providerId: "credential",
-				userId: "reason-member",
-				password: await hashPassword("password123"),
-			});
-			await db.insert(tables.userOrganization).values({
-				userId: "reason-member",
-				organizationId: "reason-org",
-			});
-			const response = await app.request(
-				"/admin/organizations/reason-org/block",
-				{
-					method: "POST",
-					headers: { Cookie: cookie, "Content-Type": "application/json" },
-					body: JSON.stringify({ reason: `  ${reason}  ` }),
-				},
-			);
-			expect(response.status).toBe(200);
-			const blockReason = reason.trim() || null;
-			expect(
-				await db.query.organization.findFirst({
-					where: { id: { eq: "reason-org" } },
-				}),
-			).toMatchObject({ status: "deleted", blockReason });
-			expect(
-				await db.query.user.findFirst({
-					where: { id: { eq: "reason-member" } },
-				}),
-			).toMatchObject({ status: "deactivated", blockReason });
-			const login = await app.request("/auth/sign-in/email", {
+	it.each([
+		"Content that violates our Terms of Use",
+		"A payment dispute on this account",
+	])("persists and displays the block reason %j", async (blockReason) => {
+		await insertOrg("reason-org", "0");
+		await db.insert(tables.user).values({
+			id: "reason-member",
+			email: "member@example.com",
+		});
+		// The deactivation reason is shown only once the password is right.
+		await db.insert(tables.account).values({
+			id: "reason-member-credential",
+			accountId: "reason-member",
+			providerId: "credential",
+			userId: "reason-member",
+			password: await hashPassword("password123"),
+		});
+		await db.insert(tables.userOrganization).values({
+			userId: "reason-member",
+			organizationId: "reason-org",
+		});
+		const response = await app.request(
+			"/admin/organizations/reason-org/block",
+			{
 				method: "POST",
-				headers: { "Content-Type": "application/json" },
-				body: JSON.stringify({
-					email: "member@example.com",
-					password: "password123",
-				}),
-			});
-			expect(login.status).toBe(403);
-			expect(await login.json()).toMatchObject({
-				error: "account_deactivated",
-				message: blockReason
-					? `Your account has been blocked. Reason: ${blockReason}`
-					: "Your account has been deactivated. Please contact support.",
-			});
-			expect((await setStatus("reason-org", "active", cookie)).status).toBe(
-				200,
-			);
-			expect(
-				await db.query.organization.findFirst({
-					where: { id: { eq: "reason-org" } },
-				}),
-			).toMatchObject({ status: "active", blockReason: null });
-			expect(
-				await db.query.user.findFirst({
-					where: { id: { eq: "reason-member" } },
-				}),
-			).toMatchObject({ status: "deactivated", blockReason });
-		},
-	);
+				headers: { Cookie: cookie, "Content-Type": "application/json" },
+				body: JSON.stringify({ ...BLOCK_NOTE, reason: blockReason }),
+			},
+		);
+		expect(response.status).toBe(200);
+		expect(
+			await db.query.organization.findFirst({
+				where: { id: { eq: "reason-org" } },
+			}),
+		).toMatchObject({ status: "deleted", blockReason });
+		expect(
+			await db.query.user.findFirst({
+				where: { id: { eq: "reason-member" } },
+			}),
+		).toMatchObject({ status: "deactivated", blockReason });
+		const login = await app.request("/auth/sign-in/email", {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({
+				email: "member@example.com",
+				password: "password123",
+			}),
+		});
+		expect(login.status).toBe(403);
+		expect(await login.json()).toMatchObject({
+			error: "account_deactivated",
+			message: `Your account has been blocked. Reason: ${blockReason}`,
+		});
+		expect((await setStatus("reason-org", "active", cookie)).status).toBe(200);
+		expect(
+			await db.query.organization.findFirst({
+				where: { id: { eq: "reason-org" } },
+			}),
+		).toMatchObject({ status: "active", blockReason: null });
+		expect(
+			await db.query.user.findFirst({
+				where: { id: { eq: "reason-member" } },
+			}),
+		).toMatchObject({ status: "deactivated", blockReason });
+	});
 
-	it("rejects oversized reasons without blocking the account", async () => {
+	it("rejects a free-text reason without blocking the account", async () => {
 		await insertOrg("reason-org", "0");
 		const response = await app.request(
 			"/admin/organizations/reason-org/block",
 			{
 				method: "POST",
 				headers: { Cookie: cookie, "Content-Type": "application/json" },
-				body: JSON.stringify({ reason: "a".repeat(1001) }),
+				body: JSON.stringify({ ...BLOCK_NOTE, reason: "the flagship stuff" }),
 			},
 		);
 		expect(response.status).toBe(400);
@@ -168,7 +170,7 @@ describe("admin organization deletion credit guard", () => {
 			.update(tables.user)
 			.set({
 				status: "deactivated",
-				blockReason: "Key sharing violates our terms.",
+				blockReason: "Sharing or reselling of account access",
 			})
 			.where(eq(tables.user.id, "test-user-id"));
 		const response = await app.request("/user/me", {
@@ -177,7 +179,7 @@ describe("admin organization deletion credit guard", () => {
 		expect(response.status).toBe(403);
 		expect(await response.json()).toMatchObject({
 			message:
-				"Your account has been blocked. Reason: Key sharing violates our terms.",
+				"Your account has been blocked. Reason: Sharing or reselling of account access",
 		});
 	});
 
@@ -283,7 +285,7 @@ describe("admin organization deletion credit guard", () => {
 			{
 				method: "POST",
 				headers: { Cookie: cookie, "Content-Type": "application/json" },
-				body: JSON.stringify({ confirmForfeitCredits: "10" }),
+				body: JSON.stringify({ ...BLOCK_NOTE, confirmForfeitCredits: "10" }),
 			},
 		);
 		expect(res.status).toBe(200);
@@ -313,7 +315,7 @@ describe("admin organization deletion credit guard", () => {
 		const res = await app.request("/admin/organizations/credit-changed/block", {
 			method: "POST",
 			headers: { Cookie: cookie, "Content-Type": "application/json" },
-			body: JSON.stringify({ confirmForfeitCredits: "10.00" }),
+			body: JSON.stringify({ ...BLOCK_NOTE, confirmForfeitCredits: "10.00" }),
 		});
 		expect(res.status).toBe(409);
 		expect(await getStatus("credit-changed")).toBe("active");
@@ -396,7 +398,10 @@ describe("admin organization deletion credit guard", () => {
 			{
 				method: "POST",
 				headers: { Cookie: cookie, "Content-Type": "application/json" },
-				body: JSON.stringify({ reason: "Payment fraud" }),
+				body: JSON.stringify({
+					...BLOCK_NOTE,
+					reason: "A payment dispute on this account",
+				}),
 			},
 		);
 		expect(res.status).toBe(200);
@@ -413,7 +418,10 @@ describe("admin organization deletion credit guard", () => {
 			await db.query.organization.findFirst({
 				where: { id: { eq: "other-solo-org" } },
 			}),
-		).toMatchObject({ status: "deleted", blockReason: "Payment fraud" });
+		).toMatchObject({
+			status: "deleted",
+			blockReason: "A payment dispute on this account",
+		});
 		const audit = await db.query.auditLog.findFirst({
 			where: {
 				organizationId: { eq: "other-solo-org" },

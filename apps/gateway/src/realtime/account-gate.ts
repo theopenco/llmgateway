@@ -105,15 +105,13 @@ export async function authorizeAccount(
 		};
 	}
 
-	const organizationBlock = freshOrg
-		? getOrganizationBlockReason(freshOrg)
-		: null;
-	if (!freshOrg || organizationBlock) {
+	const blocked = freshOrg ? getOrganizationBlockReason(freshOrg) : null;
+	if (!freshOrg || blocked) {
 		return {
 			ok: false,
 			code: "organization_unavailable",
 			message:
-				organizationBlock?.message ??
+				blocked?.message ??
 				"The organization for this session is no longer active.",
 			severity: "close",
 		};

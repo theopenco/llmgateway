@@ -3,6 +3,7 @@ import { Decimal } from "decimal.js";
 import { emailDomain, isFreeMailDomain } from "@llmgateway/actions/crm";
 import { and, db, eq, gte, inArray, sql, tables } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
+import { normalizeEmailForComparison } from "@llmgateway/shared/email-comparison";
 
 /**
  * Net paid credit purchases (USD, refunds subtracted) an organization needs
@@ -102,28 +103,6 @@ export async function checkReferrerEligibility(
 		return { eligible: false, reason: "referrer_not_eligible" };
 	}
 	return { eligible: true };
-}
-
-/**
- * Collapses mailbox aliases so `a.b+x@gmail.com` and `ab@gmail.com` compare
- * equal. Dots are only insignificant for Gmail; the `+tag` suffix is dropped
- * for every domain.
- */
-export function normalizeEmailForComparison(email: string): string {
-	const lower = email.trim().toLowerCase();
-	const at = lower.lastIndexOf("@");
-	if (at < 0) {
-		return lower;
-	}
-	let local = lower.slice(0, at).split("+")[0];
-	let domain = lower.slice(at + 1);
-	if (domain === "googlemail.com") {
-		domain = "gmail.com";
-	}
-	if (domain === "gmail.com") {
-		local = local.replaceAll(".", "");
-	}
-	return `${local}@${domain}`;
 }
 
 /**
