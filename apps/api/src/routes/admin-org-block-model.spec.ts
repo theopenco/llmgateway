@@ -26,6 +26,10 @@
  *   comes back only when an admin picks them.
  * - manual-member: a member deactivated by hand never comes back, and keeps
  *   the reason unless a block from before records overwrote it.
+ * - blocked-answer: `isOrganizationBlocked` is true exactly while a recorded
+ *   block or one from before records is in force.
+ * - audit-log: the log of an active organization does not end with a block, by
+ *   which it would later count as blocked before records.
  * - customer-visible: visible reasons are the fixed customer texts; no
  *   internal comment or category in the customer audit log.
  * - route-out: the queue and the admin routes return everything to active,
@@ -59,6 +63,7 @@ import {
 	findChildSafetyRestriction,
 	inArray,
 	isNull,
+	isOrganizationBlocked,
 	openChildSafetyReviewCase,
 	sql,
 	tables,
@@ -128,6 +133,8 @@ interface Ctx {
 	 * before records.
 	 */
 	auditSaysBlocked: Set<OrgKey>;
+	/** Concurrent operations wrote its audit entries, in any order. */
+	unordered: Set<OrgKey>;
 	memberships: [UserKey, OrgKey, Role][];
 	/** Deactivated by hand. */
 	manual: Set<UserKey>;
@@ -261,8 +268,11 @@ async function adminRequest(
 function lift(ctx: Ctx, org: OrgKey) {
 	ctx.tokens[org].clear();
 	ctx.auditSaysBlocked.delete(org);
+	ctx.unordered.delete(org);
 	for (const key of ORG_KEYS) {
-		ctx.tokens[key].delete(`cascade:${org}`);
+		if (ctx.tokens[key].delete(`cascade:${org}`)) {
+			ctx.unordered.delete(key);
+		}
 		// A later block of its own replaced this one as the latest entry.
 		if (
 			ctx.tokens[key].delete(`old-cascade:${org}`) &&
@@ -452,6 +462,12 @@ async function decide(
 	return "decided";
 }
 
+/** Organizations blocked along with another, with a record. */
+const cascadeBlocked = (ctx: Ctx) =>
+	ORG_KEYS.filter((key) =>
+		[...ctx.tokens[key]].some((t) => t.startsWith("cascade:")),
+	);
+
 async function openCase(ctx: Ctx, org: OrgKey, autoSuspend: boolean) {
 	ctx.last = undefined;
 	const opened = await openChildSafetyReviewCase(
@@ -611,6 +627,29 @@ async function holds(ctx: Ctx, org: OrgKey): Promise<boolean> {
 	);
 }
 
+/** The latest block, unblock or re-enable in its audit log. */
+async function lastBlockEntry(ctx: Ctx, org: OrgKey) {
+	const entries = await db.query.auditLog.findMany({
+		where: {
+			organizationId: { eq: orgId(ctx, org) },
+			action: {
+				in: [
+					"organization.block",
+					"organization.unblock",
+					"organization.update",
+				],
+			},
+		},
+		columns: { id: true, action: true, metadata: true },
+		orderBy: { createdAt: "desc" },
+	});
+	return entries.find(
+		(entry) =>
+			entry.action !== "organization.update" ||
+			JSON.stringify(entry.metadata).includes('"newStatus":"active"'),
+	);
+}
+
 async function check(ctx: Ctx): Promise<Violation[]> {
 	const violations: Violation[] = [];
 	const add = (invariant: string, detail: string) =>
@@ -638,6 +677,19 @@ async function check(ctx: Ctx): Promise<Violation[]> {
 			add("orphan-suspension", state);
 		} else if (blocked[key] !== (ctx.tokens[key].size > 0 || held[key])) {
 			add("status", state);
+		}
+		const inForce =
+			blocked[key] && (recorded(ctx, key) || ctx.auditSaysBlocked.has(key));
+		if ((await isOrganizationBlocked(db, org.id)) !== inForce) {
+			add("blocked-answer", `${state}, expected ${inForce}`);
+		}
+		if (
+			!blocked[key] &&
+			!ctx.auditSaysBlocked.has(key) &&
+			!ctx.unordered.has(key) &&
+			(await lastBlockEntry(ctx, key))?.action === "organization.block"
+		) {
+			add("audit-log", `${key} is active, its log ends with a block`);
 		}
 		if (
 			org.blockReason !== null &&
@@ -729,8 +781,43 @@ async function check(ctx: Ctx): Promise<Violation[]> {
 	return violations;
 }
 
-/** The way out: the queue decides every case, then the admin routes. */
+/**
+ * Unblocks whatever the dialog shows, with the members that need a pick. A
+ * member an unblock should have restored by itself is not picked, so one left
+ * out shows.
+ */
+async function unblockAll(ctx: Ctx): Promise<Violation[]> {
+	for (const key of ORG_KEYS) {
+		const { preview, members } = await pickable(ctx, key);
+		const picks = members
+			.filter((m) => !m.held && ctx.unaccounted.has(m.key))
+			.map((m) => m.key);
+		if (
+			!preview.active ||
+			preview.organizations.length > 0 ||
+			picks.length > 0
+		) {
+			await unblock(ctx, key, true, picks);
+			const violations = await check(ctx);
+			if (violations.length > 0) {
+				return violations;
+			}
+		}
+	}
+	return [];
+}
+
+/**
+ * The way out: the queue decides every case and the admin routes lift the
+ * rest, in either order.
+ */
 async function drain(ctx: Ctx): Promise<Violation[]> {
+	if (ctx.rand() < 0.5) {
+		const early = await unblockAll(ctx);
+		if (early.length > 0) {
+			return early;
+		}
+	}
 	for (const key of ORG_KEYS) {
 		while (await decidableCase(ctx, key, "open")) {
 			await decide(ctx, key, "dismiss");
@@ -739,18 +826,16 @@ async function drain(ctx: Ctx): Promise<Violation[]> {
 			await decide(ctx, key, "restore");
 		}
 	}
+	ctx.last = undefined;
+	const decided = await check(ctx);
+	if (decided.length > 0) {
+		return decided;
+	}
 	// What the dialog shows is enough to get everyone out.
 	for (let round = 0; round < 3; round++) {
-		for (const key of ORG_KEYS) {
-			const { preview, members } = await pickable(ctx, key);
-			const picks = members.filter((m) => !m.held).map((m) => m.key);
-			if (
-				!preview.active ||
-				preview.organizations.length > 0 ||
-				picks.length > 0
-			) {
-				await unblock(ctx, key, true, picks);
-			}
+		const found = await unblockAll(ctx);
+		if (found.length > 0) {
+			return found;
 		}
 	}
 	const violations: Violation[] = [];
@@ -810,9 +895,21 @@ async function waitUntil(done: () => Promise<boolean>, ms: number) {
  * admin operation runs meanwhile, then the decision goes on.
  */
 async function raceDecision(ctx: Ctx) {
-	const decision = pick(ctx, ["suspend", "dismiss", "restore"] as const);
+	const decision = pick(ctx, [
+		"suspend",
+		"suspend",
+		"dismiss",
+		"restore",
+	] as const);
 	const state = decision === "restore" ? "suspended" : "open";
-	const x = await orgWithCase(ctx, state);
+	const cascaded = cascadeBlocked(ctx);
+	let x = await orgWithCase(ctx, state);
+	if (decision === "suspend" && cascaded.length > 0) {
+		x = pick(ctx, cascaded);
+		if (!(await decidableCase(ctx, x, "open"))) {
+			await openCase(ctx, x, false);
+		}
+	}
 	// Mostly an organization whose block cascaded to it, lifted at once.
 	const parents = ORG_KEYS.filter((k) => ctx.tokens[x].has(`cascade:${k}`));
 	const lifting = parents.length > 0 && ctx.rand() < 0.7;
@@ -882,12 +979,24 @@ async function raceAdmin(ctx: Ctx) {
 	);
 	const [n2, r2] = pick(
 		ctx,
-		x === y ? RACERS.filter(([n]) => n.startsWith("unblock")) : RACERS,
+		x === y ? RACERS.filter(([n]) => n === "unblock keep") : RACERS,
 	);
 	const delay = Math.floor(ctx.rand() * 10);
+	let firstDone = false;
+	const second = async () => {
+		await sleep(delay);
+		let status = await r2(ctx, y);
+		// Too early is refused: again until it lands right after the block.
+		while (x === y && status === 409 && !firstDone) {
+			status = await r2(ctx, y);
+		}
+		return status;
+	};
 	const [s1, s2] = await Promise.all([
-		r1(ctx, x),
-		sleep(delay).then(async () => await r2(ctx, y)),
+		r1(ctx, x).finally(() => {
+			firstDone = true;
+		}),
+		second(),
 	]);
 	// Which came first is up to timing: read it back.
 	if (x === y) {
@@ -916,7 +1025,28 @@ async function raceAdmin(ctx: Ctx) {
 	}
 	ctx.last = undefined;
 	ctx.unblocked = undefined;
-	return `concurrently ${n1} ${x}: ${s1} and ${n2} ${y}: ${s2}`;
+	for (const key of ORG_KEYS) {
+		ctx.unordered.add(key);
+	}
+	const log = `concurrently ${n1} ${x}: ${s1} and ${n2} ${y}: ${s2}`;
+	if (x !== y || s2 !== 200 || ctx.tokens[x].size > 0 || ctx.rand() < 0.5) {
+		return log;
+	}
+	// Entries are written after the change: here the block's lands last. The
+	// organization, disabled later, must not count as blocked for it.
+	const entry = await db.query.auditLog.findFirst({
+		where: {
+			organizationId: { eq: orgId(ctx, x) },
+			action: { eq: "organization.block" },
+		},
+		columns: { id: true },
+		orderBy: { createdAt: "desc" },
+	});
+	await db
+		.update(tables.auditLog)
+		.set({ createdAt: new Date() })
+		.where(eq(tables.auditLog.id, entry!.id));
+	return `${log}, block logged last, disable: ${await disable(ctx, x)}`;
 }
 
 type Op = [weight: number, run: (ctx: Ctx) => Promise<string>];
@@ -1004,6 +1134,18 @@ const OPS: Op[] = [
 			return `restore ${org}: ${await decide(ctx, org, "restore")}`;
 		},
 	],
+	[
+		2,
+		async (ctx) => {
+			const org = pick(
+				ctx,
+				cascadeBlocked(ctx).length > 0 ? cascadeBlocked(ctx) : ORG_KEYS,
+			);
+			const under = ctx.tokens[org].size > 0;
+			await openCase(ctx, org, false);
+			return `confirm ${under ? "under a block" : "anew"} ${org}: ${await decide(ctx, org, "suspend")}`;
+		},
+	],
 	[1, async (ctx) => await deactivateByHand(ctx)],
 	[1, async (ctx) => await customerDelete(ctx, pick(ctx, ORG_KEYS))],
 	[2, async (ctx) => await raceDecision(ctx)],
@@ -1033,6 +1175,7 @@ async function runSequence(
 		),
 		tokens: { A: new Set(), B: new Set(), S: new Set() },
 		auditSaysBlocked: new Set(),
+		unordered: new Set(),
 		memberships: [...MEMBERSHIPS],
 		manual: new Set(["Q"]),
 		overwritten: new Set(),
@@ -1058,6 +1201,10 @@ async function runSequence(
 				plan.push(
 					async () =>
 						`old re-enable ${org}: ${await reenableBeforeRecords(ctx, org, audited, membersByHand)}`,
+				);
+			} else if (ctx.rand() < 0.4) {
+				plan.push(
+					async () => `disable on top ${org}: ${await disable(ctx, org)}`,
 				);
 			}
 		}
@@ -1105,6 +1252,9 @@ const COVERED: [string, RegExp][] = [
 	["decision race", /^race \w+ \w \(decided\) with (un|re-en).*: 200/],
 	["admin race", /^concurrently .*: 200 and .*: 200/],
 	["unblock during a block", /^concurrently block A: 200 and unblock.* A: 200/],
+	["block logged last", /block logged last, disable: 200/],
+	["disable on top of an old block", /^disable on top \w: 200/],
+	["confirmation under a block", /^confirm under a block \w: decided/],
 ];
 
 describe("organization blocks, model-based", () => {

@@ -306,7 +306,7 @@ function UnblockForm({
 									<label className="flex items-start gap-2">
 										<input
 											type="checkbox"
-											className="mt-1 h-4 w-4"
+											className="mt-1 h-4 w-4 shrink-0"
 											checked={picked.includes(member.id)}
 											disabled={member.heldBy.length > 0}
 											onChange={(event) =>
@@ -328,7 +328,7 @@ function UnblockForm({
 					<label className="flex items-start gap-2 rounded-md border border-amber-500/40 bg-amber-500/5 p-3">
 						<input
 							type="checkbox"
-							className="mt-1 h-4 w-4"
+							className="mt-1 h-4 w-4 shrink-0"
 							checked={keepHeld}
 							disabled={loading}
 							onChange={(event) => setKeepHeld(event.target.checked)}
