@@ -16,6 +16,7 @@ import {
 	SelectValue,
 } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
+import { UnblockOrgButton } from "@/components/unblock-org-button";
 import { canWrite } from "@/lib/admin-role";
 import { useAdminRole } from "@/lib/admin-role-context";
 import { apiErrorMessage } from "@/lib/api-error";
@@ -23,12 +24,16 @@ import { useApi } from "@/lib/fetch-client";
 import { ORG_NOTES_QUERY_KEY } from "@/lib/org-notes";
 
 import {
+	ACCOUNT_BLOCK_REASONS,
 	ORGANIZATION_BLOCK_CATEGORIES,
 	ORGANIZATION_BLOCK_CATEGORY_LABELS,
 } from "@llmgateway/shared/account-block";
 
 import type { paths } from "@/lib/api/v1";
-import type { OrganizationBlockCategory } from "@llmgateway/shared/account-block";
+import type {
+	AccountBlockReason,
+	OrganizationBlockCategory,
+} from "@llmgateway/shared/account-block";
 
 type NotesResponse =
 	paths["/admin/organizations/{orgId}/notes"]["get"]["responses"]["200"]["content"]["application/json"];
@@ -55,6 +60,76 @@ function actorLabel(
 	fallback: string,
 ): string {
 	return user ? user.email : fallback;
+}
+
+function ReasonEditor({
+	orgId,
+	current,
+	onSaved,
+}: {
+	orgId: string;
+	current: string | null;
+	onSaved: () => void;
+}) {
+	const $api = useApi();
+	const [reason, setReason] = useState<AccountBlockReason | undefined>(
+		ACCOUNT_BLOCK_REASONS.find((value) => value === current),
+	);
+	const mutation = $api.useMutation(
+		"patch",
+		"/admin/organizations/{orgId}/block-reason",
+		{ meta: { inlineError: true }, onSuccess: onSaved },
+	);
+	return (
+		<div className="space-y-2">
+			<Label htmlFor={`reason-${orgId}`}>Reason shown to the customer</Label>
+			<div className="flex flex-wrap items-center gap-2">
+				<Select
+					value={reason ?? ""}
+					onValueChange={(value) => setReason(value as AccountBlockReason)}
+					disabled={mutation.isPending}
+				>
+					<SelectTrigger id={`reason-${orgId}`} className="min-w-72">
+						<SelectValue placeholder="Choose a reason" />
+					</SelectTrigger>
+					<SelectContent>
+						{ACCOUNT_BLOCK_REASONS.map((value) => (
+							<SelectItem key={value} value={value}>
+								{value}
+							</SelectItem>
+						))}
+					</SelectContent>
+				</Select>
+				<Button
+					size="sm"
+					variant="outline"
+					disabled={!reason || reason === current || mutation.isPending}
+					onClick={() => {
+						if (reason) {
+							mutation.mutate({
+								params: { path: { orgId } },
+								body: { reason },
+							});
+						}
+					}}
+				>
+					{mutation.isPending && (
+						<Loader2 className="mr-2 h-4 w-4 animate-spin" />
+					)}
+					Change reason
+				</Button>
+			</div>
+			<p className="text-xs text-muted-foreground">
+				For the organization, those blocked with it and the members the block
+				deactivated. The block stays.
+			</p>
+			{mutation.isError && (
+				<p className="text-sm text-destructive" role="alert">
+					{apiErrorMessage(mutation.error, "Failed to change the reason")}
+				</p>
+			)}
+		</div>
+	);
 }
 
 function AddNoteForm({
@@ -141,7 +216,13 @@ function AddNoteForm({
 }
 
 /** Staff-only block history and notes. The API refuses non-admin roles. */
-export function NotesTab({ orgId }: { orgId: string }) {
+export function NotesTab({
+	orgId,
+	orgName,
+}: {
+	orgId: string;
+	orgName: string;
+}) {
 	const $api = useApi();
 	const router = useRouter();
 	const queryClient = useQueryClient();
@@ -204,12 +285,39 @@ export function NotesTab({ orgId }: { orgId: string }) {
 								Stored reason (internal): {organization.blockReason}
 							</p>
 						) : null}
+						{readOnly ? null : (
+							<div className="space-y-3 pt-2">
+								<UnblockOrgButton
+									orgId={orgId}
+									orgName={orgName}
+									variant="full"
+								/>
+								{openBlock?.source === "admin_disable" ||
+								organization.status === "inactive" ? null : (
+									<ReasonEditor
+										key={organization.blockReason ?? ""}
+										orgId={orgId}
+										current={organization.blockReason}
+										onSaved={refresh}
+									/>
+								)}
+							</div>
+						)}
 					</div>
 				) : active && organization.deactivatedMemberCount > 0 ? (
-					<p className="rounded-lg border p-4 text-sm">
-						Active, but {organization.deactivatedMemberCount} member(s) are
-						still deactivated.
-					</p>
+					<div className="space-y-3 rounded-lg border p-4 text-sm">
+						<p>
+							Active, but {organization.deactivatedMemberCount} member(s) are
+							still deactivated.
+						</p>
+						{readOnly ? null : (
+							<UnblockOrgButton
+								orgId={orgId}
+								orgName={orgName}
+								variant="restore"
+							/>
+						)}
+					</div>
 				) : null}
 
 				<h3 className="text-sm font-semibold">Block history</h3>
