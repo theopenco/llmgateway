@@ -1,5 +1,6 @@
 import { createServer } from "node:http";
 
+import { Decimal } from "decimal.js";
 import {
 	afterAll,
 	beforeAll,
@@ -20,8 +21,8 @@ import { waitForLogs } from "./test-utils/test-helpers.js";
 
 import type { Server } from "node:http";
 
-const TEXT_PRICE = 3e-6;
-const IMAGE_PRICE = 60e-6;
+const textCost = (tokens: number) => new Decimal(tokens).times("3e-6");
+const imageCost = (tokens: number) => new Decimal(tokens).times("60e-6");
 
 const wait = (ms: number) =>
 	new Promise<void>((resolve) => {
@@ -170,7 +171,7 @@ describe("the smallest Gemini image size by either name", () => {
 			const abort = new AbortController();
 			const res = await chat(size, true, abort.signal);
 			expect(res.status).toBe(200);
-			const rest = res.text().catch(() => "");
+			const rest = res.text();
 			await allSent;
 			abort.abort();
 			// fetch can miss an abort while a body is in transit.
@@ -217,11 +218,12 @@ describe("the smallest Gemini image size by either name", () => {
 			const log = await logOf(kind, size);
 			expect(sentSize).toBe(upstreamSize);
 			expect(log.imageOutputTokens).toBe(String(tokens));
-			expect(log.imageOutputCost).toBeCloseTo(tokens * IMAGE_PRICE, 10);
+			expect(log.imageOutputCost).toBeCloseTo(imageCost(tokens).toNumber(), 10);
 			const textTokens = Number(log.completionTokens) - tokens;
-			const textCost = textTokens * TEXT_PRICE;
-			const imageCost = tokens * IMAGE_PRICE;
-			expect(log.outputCost).toBeCloseTo(textCost + imageCost, 10);
+			expect(log.outputCost).toBeCloseTo(
+				textCost(textTokens).plus(imageCost(tokens)).toNumber(),
+				10,
+			);
 		},
 	);
 
@@ -238,7 +240,7 @@ describe("the smallest Gemini image size by either name", () => {
 		};
 		const log = await logOf(kind, size);
 		expect(log.imageOutputTokens).toBe("1120");
-		expect(log.imageOutputCost).toBeCloseTo(1120 * IMAGE_PRICE, 10);
+		expect(log.imageOutputCost).toBeCloseTo(imageCost(1120).toNumber(), 10);
 	});
 
 	test("holds the same estimate before the request", async () => {
@@ -253,9 +255,9 @@ describe("the smallest Gemini image size by either name", () => {
 				outputImageCount: 1,
 				imageSize,
 			});
-		expect(await estimate("0.5K")).toBeCloseTo(747 * IMAGE_PRICE, 10);
-		expect(await estimate("512")).toBeCloseTo(747 * IMAGE_PRICE, 10);
-		expect(await estimate("1K")).toBeCloseTo(1120 * IMAGE_PRICE, 10);
+		expect(await estimate("0.5K")).toBeCloseTo(imageCost(747).toNumber(), 10);
+		expect(await estimate("512")).toBeCloseTo(imageCost(747).toNumber(), 10);
+		expect(await estimate("1K")).toBeCloseTo(imageCost(1120).toNumber(), 10);
 	});
 
 	test.each(Object.keys(kinds))("%s of 512: logs 0.5K", async (kind) => {
