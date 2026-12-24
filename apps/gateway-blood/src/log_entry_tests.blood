@@ -177,6 +177,371 @@ test "finish reasons unify like TypeScript for every provider" {
     }
 }
 
+/// Written by golden/costs/capture-ends.mjs: rows of every way a request can end, over all the APIs.
+const ENDS: str = "testdata/log-ends.json"
+
+/// The texts of a row, owned.
+priv struct Texts {
+    request_id: str,
+    organization_id: str,
+    project_id: str,
+    api_key_id: str,
+    id: str,
+    mode: str,
+    used_model: str,
+    used_provider: str,
+    requested_model: str,
+    mapping: Option<str>,
+    requested_provider: Option<str>,
+    provider_key_id: Option<str>,
+    client_request_id: Option<str>,
+    upstream_request_id: Option<str>,
+    requested_tier: Option<str>,
+    used_tier: Option<str>,
+    messages: str,
+    tools: Option<str>,
+    tool_choice: Option<str>,
+    tool_results: Option<str>,
+    effort: Option<str>,
+    response_format: Option<str>,
+    source: Option<str>,
+    headers: Option<str>,
+    identifier: Option<str>,
+    session_id: Option<str>,
+    routing: str,
+    plugin_results: Option<str>,
+    trace_id: Option<str>,
+    user_agent: Option<str>,
+    content: str,
+    reasoning: Option<str>,
+    finish_reason: Option<str>,
+    unified: str,
+    location: Option<str>,
+    category: Option<str>,
+    retried_by: Option<str>,
+}
+
+priv fn maybe(row: std.json.DocNode, key: str) -> Option<str> {
+    if row.get(key) is .Some(found) { found.as_str() } else { .None }
+}
+
+/// The JSON of a field that is set.
+priv fn json(row: std.json.DocNode, key: str) -> Option<str> {
+    let .Some(found) = row.get(key) else { return .None }
+    if found.is_null() { .None } else { .Some(std.bytes.to_str(found.raw_bytes()) ?? "") }
+}
+
+priv fn texts_of(row: std.json.DocNode) -> Texts {
+    Texts {
+        request_id: maybe(row, "requestId") ?? "",
+        organization_id: maybe(row, "organizationId") ?? "",
+        project_id: maybe(row, "projectId") ?? "",
+        api_key_id: maybe(row, "apiKeyId") ?? "",
+        id: maybe(row, "id") ?? "",
+        mode: maybe(row, "mode") ?? "",
+        used_model: maybe(row, "usedModel") ?? "",
+        used_provider: maybe(row, "usedProvider") ?? "",
+        requested_model: maybe(row, "requestedModel") ?? "",
+        mapping: maybe(row, "usedModelMapping"),
+        requested_provider: maybe(row, "requestedProvider"),
+        provider_key_id: maybe(row, "providerKeyId"),
+        client_request_id: maybe(row, "upstreamClientRequestId"),
+        upstream_request_id: maybe(row, "upstreamRequestId"),
+        requested_tier: maybe(row, "requestedServiceTier"),
+        used_tier: maybe(row, "usedServiceTier"),
+        messages: json(row, "messages") ?? "[\"not logged\"]",
+        tools: json(row, "tools"),
+        tool_choice: json(row, "toolChoice"),
+        tool_results: json(row, "toolResults"),
+        effort: maybe(row, "reasoningEffort"),
+        response_format: json(row, "responseFormat"),
+        source: maybe(row, "source"),
+        headers: json(row, "customHeaders"),
+        identifier: if row.get("params") is .Some(params) { maybe(params, "safety_identifier") } else { .None },
+        session_id: maybe(row, "sessionId"),
+        routing: json(row, "routingMetadata") ?? "null",
+        plugin_results: json(row, "pluginResults"),
+        trace_id: maybe(row, "traceId"),
+        user_agent: maybe(row, "userAgent"),
+        content: maybe(row, "content") ?? "",
+        reasoning: maybe(row, "reasoningContent"),
+        finish_reason: maybe(row, "finishReason"),
+        unified: maybe(row, "unifiedFinishReason") ?? "",
+        location: maybe(row, "inferenceLocation"),
+        category: maybe(row, "errorCategory"),
+        retried_by: maybe(row, "retriedByLogId"),
+    }
+}
+
+priv fn opt(value: Option<str>) -> Option<view str> from { value } {
+    if value is .Some(found) { .Some(found) } else { .None }
+}
+
+/// `errorDetails` of a row, or of what it was cut from.
+priv struct Details {
+    known: bool = false,
+    status_code: u64 = 0,
+    status_text: str = "",
+    response_text: str = "",
+    cause: Option<str> = .None,
+    message: Option<str> = .None,
+}
+
+priv fn details_of(golden: std.json.DocNode, row: std.json.DocNode, key: str) -> Details {
+    let .Some(found) = row.get(key) else { return Details {} }
+    if found.is_null() { return Details {} }
+    let status_code: u64 = 0
+    if found.get("statusCode") is .Some(status) { status_code = status.as_u64() ?? 0 }
+    let details = Details {
+        known: true,
+        status_code,
+        status_text: maybe(found, "statusText") ?? "",
+        response_text: maybe(found, "responseText") ?? "",
+        cause: maybe(found, "cause"),
+        message: maybe(found, "message"),
+    }
+    if maybe(golden, "body") is .Some(body) { details.response_text = body }
+    if details.message.is_some() && maybe(golden, "message") is .Some(message) { details.message = .Some(message) }
+    details
+}
+
+priv fn failure_of(d: Details) -> Option<gateway.log_entry.Failure> from { d } {
+    if !d.known { return .None }
+    .Some(gateway.log_entry.Failure {
+        status_code: d.status_code
+        status_text: d.status_text
+        response_text: d.response_text
+        cause: opt(d.cause)
+        message: opt(d.message)
+    })
+}
+
+/// What the request costs and what is counted, from the prices and from what the provider reported.
+priv fn price(golden: std.json.DocNode, row: std.json.DocNode, kind: str) -> gateway.costs.Settled fails { Broken, gateway.catalogue.Invalid } {
+    let .Some(quote) = golden.get("prices") else { return gateway.costs.Settled.nothing() }
+    let prices = gateway.costs.parse_prices(quote)?
+    let percent = "0"
+    if row.get("discount") is .Some(discount) && !discount.is_null() { percent = std.bytes.to_str(discount.raw_bytes()) ?? "0" }
+    let .Some(discount) = gateway.costs.Multiplier.from_discount(gateway.types.Discount { percent }) else { fail Broken { what: "discount" } }
+    let terms = field(golden, "terms")?
+    let tier = at(terms, 0)?.as_str() ?? ""
+    let known = gateway.costs.Terms {
+        now_ms: count(row, "enqueuedAt")?
+        service_tier: if tier.is_empty() { .None } else { .Some(tier) }
+        explicit_cache: at(terms, 1)?.as_bool() ?? false
+        content_filtered: at(terms, 2)?.as_bool() ?? false
+    }
+    let estimate = field(golden, "estimate")?.as_u64() ?? 0
+    if kind == "status" { return gateway.costs.refused(prices, estimate, discount, known) }
+    let retain = !field(row, "messages")?.is_null()
+    let usage = gateway.types.Usage { prompt_tokens: .Some(estimate), completion_tokens: .Some(0) }
+    if kind == "answer" {
+        let n = field(golden, "counts")?
+        let reported = [std.Option<u64>.None; 8]
+        for i in 0..8 {
+            if n.at(i) is .Some(cell) { reported[i] = cell.as_u64() }
+        }
+        usage = gateway.types.Usage {
+            prompt_tokens: reported[0]
+            completion_tokens: reported[1]
+            total_tokens: reported[2]
+            reasoning_tokens: reported[3]
+            cached_tokens: reported[4]
+            cache_write_tokens: reported[5]
+            cache_write_1h_tokens: reported[6]
+            cache_write_5m_tokens: reported[7]
+        }
+    }
+    let streamed = flag(row, "streamed")?
+    let failed = !field(row, "errorDetails")?.is_null()
+    let said = text(golden, "text")?
+    let tools = if failed || kind == "canceled" { "" } else { text(golden, "tools")? }
+    let prompt = text(golden, "promptText")?
+    let settled = gateway.costs.settle(prices, usage, discount, gateway.costs.Exchange {
+        prompt_tokens_estimate: estimate
+        prompt_text: prompt
+        completion_text: said
+        tool_text: tools
+        ending: if !streamed || kind == "canceled" { .Whole } else if text(golden, "finish")?.is_empty() { .Unfinished } else { .Finished }
+        retain
+        terms: known
+        sums_total: flag(golden, "sums")?
+    })
+    if failed || flag(golden, "free")? { gateway.costs.waive(mut settled.costs) }
+    settled
+}
+
+priv fn number(row: std.json.DocNode, key: str) -> Option<f64> {
+    if row.get(key) is .Some(found) { found.as_f64() } else { .None }
+}
+
+priv fn time(row: std.json.DocNode, key: str) -> Option<i64> {
+    if row.get(key) is .Some(found) { found.as_i64() } else { .None }
+}
+
+priv fn write_refusal(golden: std.json.DocNode, row: std.json.DocNode, kind: str) -> str fails { Broken } {
+    let t = texts_of(row)
+    let d = details_of(golden, row, "errorDetails")
+    let cause = d.cause ?? ""
+    let r = gateway.log_entry.Rejection {
+        retain: !field(row, "messages")?.is_null()
+        id: t.id
+        request_id: t.request_id
+        organization_id: t.organization_id
+        project_id: t.project_id
+        api_key_id: t.api_key_id
+        requested_model: t.requested_model
+        requested_provider: opt(t.requested_provider)
+        messages_json: t.messages
+        tools_json: opt(t.tools)
+        temperature: number(row, "temperature")
+        response_format_json: opt(t.response_format)
+        project_mode: t.mode
+        safety_identifier: opt(t.identifier)
+        session_id: opt(t.session_id)
+        requested_service_tier: opt(t.requested_tier)
+        trace_id: opt(t.trace_id)
+        user_agent: opt(t.user_agent)
+        streamed: flag(row, "streamed")?
+        status_code: d.status_code
+        response_text: d.response_text
+        cause: cause
+        inference_location: opt(t.location)
+        enqueued_at_ms: count(row, "enqueuedAt")?
+    }
+    let out = std.bytes.Bytes.new()
+    if kind == "rejection" {
+        gateway.log_entry.push_rejection(mut out, r)
+    } else {
+        let sent = field(golden, "sent")?
+        let model = text(sent, "model")?
+        let messages = text(sent, "messages")?
+        let user = maybe(sent, "user")
+        r.requested_model = model
+        r.messages_json = messages
+        r.safety_identifier = opt(user)
+        gateway.log_entry.push_client_error(mut out, r)
+    }
+    out.to_str() ?? ""
+}
+
+priv fn write_end(golden: std.json.DocNode, row: std.json.DocNode, kind: str) -> str fails { Broken, gateway.catalogue.Invalid } {
+    let t = texts_of(row)
+    let settled = price(golden, row, kind)?
+    let details = details_of(golden, row, "errorDetails")
+    let hidden = details_of(golden, row, "internalErrorDetails")
+    let baseline: Option<gateway.costs.Baseline> = .None
+    if maybe(row, "routingBaselineModel") is .Some(model) {
+        baseline = .Some(gateway.costs.Baseline { model, cost: number(row, "routingBaselineCost") ?? 0.0 })
+    }
+    let mapping = t.mapping ?? ""
+    let reason = t.finish_reason ?? ""
+    let e = gateway.log_entry.Entry {
+        streamed: flag(row, "streamed")?
+        canceled: flag(row, "canceled")?
+        retain: !field(row, "messages")?.is_null()
+        id: t.id
+        request_id: t.request_id
+        upstream_client_request_id: opt(t.client_request_id)
+        upstream_request_id: opt(t.upstream_request_id)
+        requested_service_tier: opt(t.requested_tier)
+        used_service_tier: opt(t.used_tier)
+        baseline: if baseline is .Some(known) { .Some(known) } else { .None }
+        organization_id: t.organization_id
+        project_id: t.project_id
+        api_key_id: t.api_key_id
+        own_key: text(row, "usedMode")? == "api-keys"
+        provider_key_id: opt(t.provider_key_id)
+        used_model: t.used_model
+        used_model_mapping: mapping
+        used_provider: t.used_provider
+        requested_model: t.requested_model
+        requested_provider: opt(t.requested_provider)
+        messages_json: t.messages
+        tools_json: opt(t.tools)
+        tool_choice_json: opt(t.tool_choice)
+        tool_results_json: opt(t.tool_results)
+        temperature: number(row, "temperature")
+        max_tokens: number(row, "maxTokens")
+        reasoning_effort: opt(t.effort)
+        response_format_json: opt(t.response_format)
+        project_mode: t.mode
+        source: opt(t.source)
+        custom_headers_json: opt(t.headers)
+        safety_identifier: opt(t.identifier)
+        session_id: opt(t.session_id)
+        routing_json: t.routing
+        plugin_results_json: opt(t.plugin_results)
+        trace_id: opt(t.trace_id)
+        user_agent: opt(t.user_agent)
+        duration_ms: count(row, "duration")?
+        time_to_first_token_ms: time(row, "timeToFirstToken")
+        time_to_first_reasoning_token_ms: time(row, "timeToFirstReasoningToken")
+        response_size: count(row, "responseSize")?.to_u64()
+        content: t.content
+        reasoning: opt(t.reasoning)
+        finish_reason: opt(t.finish_reason)
+        settled: settled
+        failure: failure_of(details)
+        failed_as: opt(t.finish_reason)
+        hidden_failure: failure_of(hidden)
+        inference_location: opt(t.location)
+        carrier: gateway.discounts.Snapshot {
+            margin_percent: number(row, "providerMarginPercent")
+            discount_percent: number(row, "providerDiscountPercent")
+        }
+        enqueued_at_ms: count(row, "enqueuedAt")?
+    }
+    let out = std.bytes.Bytes.new()
+    match kind {
+        "answer" => gateway.log_entry.push(mut out, e),
+        "canceled" => gateway.log_entry.push_canceled(mut out, e),
+        _ => gateway.log_entry.push_attempt(mut out, e, gateway.log_entry.Attempt {
+            stage: match kind { "opening" => .Opening, "status" => .Status, _ => .Body },
+            finish_reason: reason,
+            retried_by: opt(t.retried_by),
+        }),
+    }
+    out.to_str() ?? ""
+}
+
+/// The row from the first difference on, with some of what stands before it.
+priv fn from_difference(row: str, other: str) -> str {
+    let a: [u8] = row
+    let b: [u8] = other
+    let same: u64 = 0
+    while same < a.len() && same < b.len() && a[same] == b[same] { same += 1 }
+    let from = row.floor_char_boundary(same.saturating_sub(40))
+    let until = row.floor_char_boundary(std.num.min(row.len(), same + 160))
+    row[from..until]
+}
+
+test "a request leaves TypeScript's row however it ends" {
+    provide { std.sys.Host } {
+        let doc = std.json.Doc.parse(std.sys.Fs.read_text(ENDS)?)?
+        let wrong: str = ""
+        let rows = doc.root()
+        let checked: u64 = 0
+        let items = rows.elems()
+        while items.next(rows) is .Some(golden) {
+            let want = text(golden, "row")?
+            let row = std.json.Doc.parse(want)?
+            let kind = text(golden, "kind")?
+            let got = if kind == "client error" || kind == "rejection" || kind == "invalid" {
+                write_refusal(golden, row.root(), kind)?
+            } else {
+                write_end(golden, row.root(), kind)?
+            }
+            if got != want {
+                wrong.push("${text(golden, "name")?} ($kind): ${from_difference(got, want)}\n  instead of ${from_difference(want, got)}\n")
+            }
+            checked += 1
+        }
+        std.test.assert_eq(wrong, wrong.is_empty(), true)
+        assert checked == 92
+    }
+}
+
 priv fn settled() -> gateway.costs.Settled {
     gateway.costs.Settled {
         costs: gateway.types.Costs {

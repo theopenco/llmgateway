@@ -42,6 +42,30 @@ const without = (item, ...keys) =>
 const size = (n) =>
 	n === null ? "none" : n === 0 ? "0" : `e${Math.floor(Math.log10(n))}`;
 const counts = {};
+/** Writes the part of the catalogue that the routes with these labels need beside their cases. */
+const saveCatalogue = (name, labels) => {
+	const whole = JSON.parse(
+		readFileSync(new URL("../catalogue.json", import.meta.url), "utf8"),
+	);
+	const wanted = new Set(labels);
+	const models = whole.models
+		.map((model) => ({
+			...model,
+			aliases: [],
+			providers: model.providers.filter(({ providerId }) =>
+				wanted.has(`${providerId}/${model.id}`),
+			),
+		}))
+		.filter((model) => model.providers.length > 0);
+	const used = new Set(
+		models.flatMap((model) => model.providers.map((p) => p.providerId)),
+	);
+	save(name, {
+		...whole,
+		models,
+		providers: whole.providers.filter(({ id }) => used.has(id)),
+	});
+};
 
 // --- costs ---
 if (has("costs-cases")) {
@@ -133,6 +157,37 @@ if (has("costs-cases")) {
 		quotes: used.length,
 	});
 }
+if (has("costs-prices")) {
+	const { quotes, cases, refused, holds, baselines } = load("costs-prices");
+	// Every quote stays in each of its bands and periods, one quote of every kind with everything else.
+	const kind = ({ schedule, bands, ...rest }) =>
+		`${JSON.stringify(schedule)} ${bands.length} ${Object.keys(bands[0].rates)} ${rest.flex} ${rest.priority} ${rest.contentFilter} ${rest.request}`;
+	const kept = {
+		quotes,
+		cases: cover(cases, ([quote, now, counts, how, , costs]) => [
+			`${quote} ${costs[12]} ${costs[13]}`,
+			...(costs[7] === null
+				? []
+				: [
+						`${kind(quotes[quote])} ${how}`,
+						`${counts.slice(2).map((n) => (n === null ? "none" : n === 0 ? "0" : n > counts[0] ? "more" : "x"))}`,
+						`${JSON.stringify(quotes[quote].schedule)} ${new Date(now).toISOString()}`,
+					]),
+		]),
+		refused: cover(refused, ([quote, , prompt, discount]) => [
+			`${kind(quotes[quote])} ${size(prompt)}`,
+			discount,
+		]),
+		holds: cover(holds, ([quote, , prompt, asked, sent, tier]) => [
+			`${quote}`,
+			`${size(prompt)} ${size(asked && Math.abs(asked))} ${size(sent)}`,
+			`${kind(quotes[quote])} ${tier}`,
+		]),
+		baselines: baselines.slice(0, 60),
+	};
+	save("costs-prices", kept);
+	counts.prices = Object.values(kept).map((items) => items.length);
+}
 if (has("costs-decimal")) {
 	const shape = (text) =>
 		`${text.replace(/e.*/, "").replace(".", "").length} ${(text.split(".")[1] ?? "").replace(/e.*/, "").length > 0} ${/e-/.test(text) ? "e" : ""}`;
@@ -175,6 +230,23 @@ if (has("costs-discounts")) {
 	save("costs-discounts", { now, cases: kept });
 	counts.discounts = kept.length;
 }
+if (has("log-ends")) {
+	// Without retention a row only loses its texts, so one of each kind stands for the rest.
+	const rows = load("log-ends").filter(
+		({ name }) =>
+			!/^invalid long .|^(timeout|fallback|own key).* none$|^(plain|tier long|explicit cache|mistral length|sensitive|service tier|fallback the other way|limited|unauthorized|gemini safety|hybrid|own key|canceled early long) streamed/.test(
+				name,
+			),
+	);
+	const kept = cover(rows, ({ name, kind }) => [
+		name.endsWith(" none")
+			? `${kind} ${name.includes(" streamed")} none`
+			: name,
+		`${name} ${kind}`.replace(/.* none /, "none "),
+	]);
+	save("log-ends", kept);
+	counts.ends = kept.length;
+}
 if (has("costs-rows")) {
 	const { rows, reasons } = load("costs-rows");
 	// Without retention a row only loses its texts, so these stand for the rest.
@@ -208,48 +280,6 @@ if (has("costs-rows")) {
 	});
 }
 
-// --- routing ---
-if (has("route-scores")) {
-	const cases = load("route-scores");
-	const kept = cover(cases, (item) => {
-		const [provider, model] = item.label.split("/");
-		return [
-			item.label,
-			...pairs([
-				JSON.stringify(item.rows)
-					.replaceAll(`"${model}"`, "")
-					.replaceAll(`"${provider}"`, ""),
-				item.stream,
-				item.explores,
-				JSON.stringify(item.noFallback),
-				item.uptimeAllows,
-			]),
-			...pairs([
-				item.percent,
-				item.attempts.length,
-				item.explores,
-				item.stream,
-			]),
-			`${item.promptTokens}`,
-		];
-	});
-	save("route-scores", kept);
-	counts.scores = kept.length;
-}
-if (has("route-decisions")) {
-	let bare = 0;
-	const seen = new Set();
-	const kept = load("route-decisions").filter((item) => {
-		if (item.why === "BareModel") {
-			return bare++ % 12 === 0;
-		}
-		const key = `${item.model} ${item.why} ${item.native !== undefined} ${item.error?.message}`;
-		return !seen.has(key) && seen.add(key);
-	});
-	save("route-decisions", kept);
-	counts.decisions = kept.length;
-}
-
 // --- answers ---
 const LOG = [
 	"id",
@@ -280,21 +310,45 @@ const read = (item) => ({
 		LOG.filter((key) => key in item.log).map((key) => [key, item.log[key]]),
 	),
 });
+for (const name of ["answer-whole", "answer-streams"].filter(has)) {
+	const { cases, ...rest } = load(name);
+	// Most of what clients get is the same from case to case, so each piece is stored once.
+	const cut = (text) => text.split(/(?=data: |,"usage":|,"metadata":)/);
+	const uses = new Map();
+	for (const { client } of cases.flatMap(({ results }) => results)) {
+		for (const piece of cut(client)) {
+			uses.set(piece, (uses.get(piece) ?? 0) + 1);
+		}
+	}
+	const shared = [...uses]
+		.filter(([piece, times]) => times > 1 && piece.length > 20)
+		.map(([piece]) => piece);
+	const places = new Map(shared.map((piece, at) => [piece, at]));
+	const present = (item) =>
+		Object.fromEntries(
+			Object.entries(item).filter(([, value]) => value !== null),
+		);
+	save(name, {
+		...rest,
+		shared,
+		cases: cases.map((item) => ({
+			...item,
+			results: item.results.map((result) => ({
+				...without(result, "status", "attempts"),
+				client: cut(result.client).map((piece) => places.get(piece) ?? piece),
+				row: present(result.row),
+			})),
+		})),
+	});
+	counts[name] = cases.length;
+}
 if (has("transform-completions")) {
-	const { completions, deferred } = load("transform-completions");
+	const { completions } = load("transform-completions");
 	const kept = completions.filter(({ name }) => !/^random \d\d$/.test(name));
 	save("transform-completions", {
 		completions: kept.map(read),
-		deferred: deferred.map(({ name, upstream, reason }) => ({
-			name,
-			upstream,
-			reason,
-		})),
 	});
-	Object.assign(counts, {
-		completions: kept.length,
-		completionsDeferred: deferred.length,
-	});
+	counts.completions = kept.length;
 }
 if (has("transform-streams")) {
 	const { promptTokensEstimate, streams, failures } = load("transform-streams");
@@ -326,55 +380,12 @@ if (has("transform-streams")) {
 if (has("transform-providers")) {
 	const { promptTokensEstimate, cases } = load("transform-providers");
 	const providers = new Map();
-	const outcome = ({ label, client, row, deferred }) => {
-		if (deferred) {
-			return "deferred";
-		}
-		const {
-			usedModelMapping,
-			finishReason,
-			unifiedFinishReason,
-			reasoningContent,
-			content,
-			promptTokens,
-			completionTokens,
-			totalTokens,
-			reasoningTokens,
-			cachedTokens,
-			usedServiceTier,
-			responseSize,
-		} = JSON.parse(row);
-		const seen = client
-			.replaceAll(/"metadata":\{.*?"discount":[^}]*\}/g, "")
-			.replaceAll(/"\w*cost\w*":[^,{}\]]+/g, "")
-			.replaceAll(/chatcmpl-\d+/g, "")
-			.replaceAll(/"created":\d+/g, "")
-			.replaceAll(label, "")
-			.replaceAll(/case-\d+/g, "");
-		return JSON.stringify(
-			[
-				seen,
-				finishReason,
-				unifiedFinishReason,
-				reasoningContent,
-				content,
-				promptTokens,
-				completionTokens,
-				totalTokens,
-				reasoningTokens,
-				cachedTokens,
-				usedServiceTier,
-				responseSize,
-			].map((part) =>
-				typeof part === "string" ? part.replaceAll(usedModelMapping, "") : part,
-			),
-		);
-	};
 	const seen = new Set();
 	const kept = cases.filter((item) => {
 		const [provider] = item.label.split("/");
 		const kind = item.name.slice(item.label.length + 1);
-		const fresh = [`${kind} ${outcome(item)}`];
+		// How the ways of reading differ is in answer-*.json; these have whole rows.
+		const fresh = [kind];
 		if (/ (json plain|stream thinks)$/.test(item.name)) {
 			fresh.push(`${provider} ${kind}`);
 		}
@@ -389,14 +400,15 @@ if (has("transform-providers")) {
 	});
 	save("transform-providers", {
 		promptTokensEstimate,
-		cases: kept.map((item) =>
-			item.deferred ? without(item, "client", "row", "requestId") : item,
-		),
+		cases: kept,
 	});
+	saveCatalogue(
+		"transform-providers-catalogue",
+		kept.map(({ label }) => label),
+	);
 	Object.assign(counts, {
 		providers: Object.fromEntries(providers),
-		served: kept.filter((item) => !item.deferred).length,
-		handedBack: kept.filter((item) => item.deferred).length,
+		served: kept.length,
 		kinds: new Set(kept.map((item) => item.name.slice(item.label.length + 1)))
 			.size,
 		allKinds: new Set(
@@ -415,15 +427,17 @@ if (has("transform-tools")) {
 				: without(item, "status", "sawError"),
 		),
 	});
+	saveCatalogue(
+		"transform-tools-catalogue",
+		[requests, refused, answers].flat().map(({ label }) => label),
+	);
 }
 if (has("transform-requests")) {
-	const { requests, refused, jsonTexts, userAgents } =
-		load("transform-requests");
+	const { requests, refused, jsonTexts } = load("transform-requests");
 	save("transform-requests", {
 		requests,
 		refused: refused.map((item) => without(item, "status")),
 		jsonTexts,
-		userAgents,
 	});
 }
 

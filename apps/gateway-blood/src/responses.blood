@@ -1,0 +1,602 @@
+/// OpenAI's Responses API: what the catalogue says about a mapping, and the body sent, the way the
+/// Responses branches of `prepareRequestBody` write it. `responses_answer.blood` reads what comes back,
+/// `responses_pins.blood` keeps encrypted reasoning with its credential.
+namespace gateway.responses
+
+/// What the catalogue says about a mapping served this way, written by `scripts/export/responses.mjs`.
+pub struct Traits {
+    /// Goes in front of the model's name in some regions.
+    model_prefix: str,
+    /// Sent when the caller asks for no effort.
+    default_effort: Option<str>,
+    /// What each effort a caller may ask for is sent as, or refused with.
+    efforts: Vec<Effort>,
+    summary: Option<str>,
+    sends_context: bool,
+    /// Whether the provider is told not to store the answer.
+    stores_nothing: bool,
+    asks_for_encrypted_reasoning: bool,
+    cache_retentions: Vec<str>,
+    /// The cache modes in which only the caller's own markers may write to the cache.
+    explicit_cache_modes: Vec<str>,
+    takes_cache_key: bool,
+    /// Whether a request without a cache key gets one made from its first messages.
+    derives_cache_key: bool,
+    sends_safety_identifier: bool,
+    /// `strict` of a tool that does not say.
+    strict_by_default: Option<bool>,
+    /// The modes of `tool_choice` sent as asked. The others become `auto`.
+    choices: Vec<str>,
+    sends_parallel_tool_calls: bool,
+    /// Sent whatever the caller asks for.
+    fixed_temperature: Option<f64>,
+    min_output_tokens: f64,
+    sends_verbosity: bool,
+    /// Whether a stream's tool calls are logged. TypeScript loses them for some providers.
+    keeps_streamed_calls: bool,
+    /// Whether an event that holds nothing at all is dropped.
+    drops_filter_events: bool,
+    /// Whether `service_tier` in an answer names the prices it was served at, and whether the client
+    /// is told.
+    reads_service_tier: bool,
+    shows_service_tier: bool,
+    /// Whether encrypted reasoning only works with the credential that produced it. Then every payload of
+    /// an answer gets a pin.
+    pub binds_reasoning: bool,
+}
+
+priv struct Effort {
+    asked: str,
+    /// Empty when nothing is sent for it.
+    sent: str = "",
+    /// TypeScript's message when it refuses the request.
+    refusal: Option<str> = .None,
+}
+
+/// What a stream remembers between events.
+pub struct State {
+    /// The next chunk is put together in here.
+    pub chunk: std.bytes.Bytes = std.bytes.Bytes.new(),
+    pub keeps_calls: bool = true,
+    pub drops_filter_events: bool = false,
+    pub reads_tier: bool = false,
+    pub binds_reasoning: bool = false,
+    /// Whether some item was finished, and whether the whole answer was.
+    pub saw_item_end: bool = false,
+    pub saw_completed: bool = false,
+}
+
+const MARKER: str = "openai-responses-v1"
+
+// ---------------------------------------------------------------------------
+// Traits
+// ---------------------------------------------------------------------------
+
+/// Reads the `wireTraits` of a mapping.
+pub fn parse_traits(node: std.json.DocNode) -> Traits fails { gateway.catalogue.Invalid } {
+    if !node.is_object() { fail gateway.catalogue.Invalid { field: "wireTraits" } }
+    Traits {
+        model_prefix: gateway.catalogue.text(node, "modelPrefix")?
+        default_effort: gateway.catalogue.optional_text(node, "defaultEffort")?
+        efforts: parse_efforts(node)?
+        summary: gateway.catalogue.optional_text(node, "summary")?
+        sends_context: gateway.catalogue.flag(node, "sendsContext")?
+        stores_nothing: gateway.catalogue.flag(node, "storesNothing")?
+        asks_for_encrypted_reasoning: gateway.catalogue.flag(node, "asksForEncryptedReasoning")?
+        cache_retentions: gateway.catalogue.texts(node, "cacheRetentions")?
+        explicit_cache_modes: gateway.catalogue.texts(node, "explicitCacheModes")?
+        takes_cache_key: gateway.catalogue.flag(node, "takesCacheKey")?
+        derives_cache_key: gateway.catalogue.flag(node, "derivesCacheKey")?
+        sends_safety_identifier: gateway.catalogue.flag(node, "sendsSafetyIdentifier")?
+        strict_by_default: if node.get("strictByDefault") is .Some(strict) { strict.as_bool() } else { .None }
+        choices: gateway.catalogue.texts(node, "choices")?
+        sends_parallel_tool_calls: gateway.catalogue.flag(node, "sendsParallelToolCalls")?
+        fixed_temperature: gateway.catalogue.optional_number(node, "fixedTemperature")?
+        min_output_tokens: gateway.catalogue.optional_number(node, "minOutputTokens")? ?? 0.0
+        sends_verbosity: gateway.catalogue.flag(node, "sendsVerbosity")?
+        keeps_streamed_calls: gateway.catalogue.flag(node, "keepsStreamedCalls")?
+        drops_filter_events: gateway.catalogue.flag(node, "dropsFilterEvents")?
+        reads_service_tier: gateway.catalogue.flag(node, "readsServiceTier")?
+        shows_service_tier: gateway.catalogue.flag(node, "showsServiceTier")?
+        binds_reasoning: gateway.catalogue.flag(node, "bindsReasoning")?
+    }
+}
+
+priv fn parse_efforts(node: std.json.DocNode) -> Vec<Effort> fails { gateway.catalogue.Invalid } {
+    let efforts: Vec<Effort> = []
+    if node.get("efforts") is .Some(sent) {
+        let fields = sent.fields()
+        while fields.next(sent) is .Some(field) { efforts.push(Effort { asked: field.key_str(), sent: field.value.as_str() ?? "" }) }
+    }
+    if node.get("refusedEfforts") is .Some(refused) {
+        let fields = refused.fields()
+        while fields.next(refused) is .Some(field) { efforts.push(Effort { asked: field.key_str(), refusal: field.value.as_str() }) }
+    }
+    if efforts.len() == 0 { fail gateway.catalogue.Invalid { field: "efforts" } }
+    efforts
+}
+
+priv fn find_effort(traits: Traits, asked: str) -> Option<view Effort> from { traits } {
+    for i in 0..traits.efforts.len() {
+        if traits.efforts[i].asked == asked { return traits.efforts.get_view(i) }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Request
+// ---------------------------------------------------------------------------
+
+/// Whether this module sends `req` to `route` exactly as TypeScript does. If not, TypeScript serves it.
+pub fn takes(req: gateway.types.ChatRequest, route: gateway.types.Route) -> bool {
+    let .Some(traits) = route.mapping.responses else { return false }
+    let mapping = route.mapping
+    // Anthropic's `effort` and a budget in tokens are refused by every mapping of this API, and so is
+    // whatever the model cannot do.
+    if req.effort is .Some(_) || req.reasoning_max_tokens is .Some(_) { return false }
+    if req.tools is .Some(_) && !mapping.tools { return false }
+    if req.response_format_type == "json_object" && !mapping.json_output { return false }
+    if req.response_format_type == "json_schema" && !mapping.json_output_schema { return false }
+    if req.verbosity is .Some(_) && !traits.sends_verbosity { return false }
+    if req.ends_with_assistant && !mapping.takes_prefill { return false }
+    if req.stream && !mapping.streaming { return false }
+    refusal(req, route) is .None
+}
+
+/// Why TypeScript refuses to send `req` to `route`, if it does: a 400 with this message, logged as the
+/// client's error.
+pub fn refusal(req: gateway.types.ChatRequest, route: gateway.types.Route) -> Option<str> {
+    let .Some(traits) = route.mapping.responses else { return .None }
+    if req.reasoning_effort is .Some(asked) && find_effort(traits, asked) is .Some(effort) && effort.refusal is .Some(message) {
+        return .Some(message.clone())
+    }
+    if req.has_tool_results {
+        let doc = std.json.Doc.parse(sent_messages(req)) catch { std.json.Bad { .. } => return .None }
+        let input = std.bytes.Bytes.with_capacity(sent_messages(req).len())
+        if !push_input(mut input, doc.root()) {
+            return .Some("tool message could not be matched to a preceding tool call; the Responses API requires every function_call_output to reference a function_call (supply tool_call_id)")
+        }
+    }
+    .None
+}
+
+/// The messages without the ones no provider gets.
+priv fn sent_messages(req: gateway.types.ChatRequest) -> view str from { req } {
+    if req.history_json is .Some(history) { return history }
+    req.messages_json
+}
+
+/// `max_output_tokens` as sent.
+pub fn sent_max_tokens(req: gateway.types.ChatRequest, route: gateway.types.Route) -> Option<f64> {
+    let .Some(traits) = route.mapping.responses else { return .None }
+    let .Some(asked) = gateway.chat_request.sampling(req, route.mapping).max_tokens else { return .None }
+    .Some(if asked < traits.min_output_tokens { traits.min_output_tokens } else { asked })
+}
+
+/// The effort in the body, shown to the client as `used_reasoning_effort`: `None` prints as null.
+pub fn applied_effort(req: gateway.types.ChatRequest, route: gateway.types.Route) -> Option<str> {
+    let .Some(traits) = route.mapping.responses else { return .None }
+    let .Some(asked) = req.reasoning_effort else { return traits.default_effort.clone() }
+    if find_effort(traits, asked) is .Some(effort) && effort.sent != "" { return .Some(effort.sent.clone()) }
+    .None
+}
+
+/// Appends the request body.
+pub fn push_body(mut out: std.bytes.Bytes, req: gateway.types.ChatRequest, route: gateway.types.Route, with: gateway.types.Outgoing) {
+    let .Some(traits) = route.mapping.responses else { return }
+    // `parse` wrote these messages, so they are JSON.
+    let doc = std.json.Doc.parse(sent_messages(req)) catch { std.json.Bad { .. } => return }
+    let messages = doc.root()
+    out.push_str("{\"model\":\"")
+    // Neither part of the name holds anything to escape.
+    out.push_str(traits.model_prefix)
+    out.push_str(if with.model == "" { route.mapping.external_id } else { with.model })
+    out.push_str("\",\"input\":")
+    let _ = push_input(mut out, messages)
+    push_reasoning(mut out, req, route, traits)
+    if traits.stores_nothing { out.push_str(",\"store\":false") }
+    if traits.asks_for_encrypted_reasoning { out.push_str(",\"include\":[\"reasoning.encrypted_content\"]") }
+    let writes_cache = with.cache_mode != "off"
+    if writes_cache && req.prompt_cache_retention is .Some(retention) && traits.cache_retentions.contains(retention) {
+        push_text(mut out, "prompt_cache_retention", retention)
+    }
+    if traits.explicit_cache_modes.contains(with.cache_mode) { out.push_str(",\"prompt_cache_options\":{\"mode\":\"explicit\"}") }
+    if writes_cache && with.prompt_cache_key is .Some(key) && traits.takes_cache_key {
+        push_text(mut out, "prompt_cache_key", key)
+    } else if writes_cache && with.prompt_cache_key is .None && traits.derives_cache_key {
+        push_text(mut out, "prompt_cache_key", conversation_cache_key(messages))
+    }
+    if traits.sends_safety_identifier && with.safety_identifier is .Some(id) { push_text(mut out, "safety_identifier", id) }
+    if req.stream { out.push_str(",\"stream\":true") }
+    if req.tools is .Some(tools) { push_tools(mut out, tools, traits) }
+    let sampling = gateway.chat_request.sampling(req, route.mapping)
+    if traits.fixed_temperature is .Some(fixed) {
+        push_number(mut out, "temperature", fixed)
+    } else if sampling.temperature is .Some(temperature) {
+        push_number(mut out, "temperature", temperature)
+    }
+    if sampling.max_tokens is .Some(most) { push_number(mut out, "max_output_tokens", if most < traits.min_output_tokens { traits.min_output_tokens } else { most }) }
+    push_text_options(mut out, req, traits)
+    out.push_byte('}')
+}
+
+/// Appends the header lines that depend on the request. This API has none.
+pub fn push_headers(mut out: std.bytes.Bytes, req: gateway.types.ChatRequest, route: gateway.types.Route, with: gateway.types.Outgoing) {}
+
+priv fn push_text(mut out: std.bytes.Bytes, key: str, value: [u8]) {
+    out.push_str(",\"")
+    out.push_str(key)
+    out.push_str("\":")
+    gateway.js.push_bytes(mut out, value)
+}
+
+priv fn push_number(mut out: std.bytes.Bytes, key: str, value: f64) {
+    out.push_str(",\"")
+    out.push_str(key)
+    out.push_str("\":")
+    gateway.js.push_number(mut out, value)
+}
+
+priv fn push_reasoning(mut out: std.bytes.Bytes, req: gateway.types.ChatRequest, route: gateway.types.Route, traits: Traits) {
+    out.push_str(",\"reasoning\":{")
+    let first = true
+    if applied_effort(req, route) is .Some(effort) {
+        gateway.completion.push_key(mut out, "effort", mut first)
+        gateway.js.push_str(mut out, effort)
+    }
+    if traits.summary is .Some(summary) {
+        gateway.completion.push_key(mut out, "summary", mut first)
+        gateway.js.push_str(mut out, summary)
+    }
+    if traits.sends_context && req.reasoning_context is .Some(context) {
+        gateway.completion.push_key(mut out, "context", mut first)
+        gateway.js.push_str(mut out, context)
+    }
+    out.push_byte('}')
+}
+
+/// The tools, how the model may choose among them, and whether it may call several at once.
+priv fn push_tools(mut out: std.bytes.Bytes, tools: gateway.types.Tools, traits: Traits) {
+    let doc = std.json.Doc.parse(tools.completed_json ?? tools.json) catch { std.json.Bad { .. } => return }
+    let list = doc.root()
+    out.push_str(",\"tools\":[")
+    let items = list.elems()
+    let first = true
+    while items.next(list) is .Some(tool) {
+        let .Some(function) = tool.get("function") else { continue }
+        if !first { out.push_byte(',') }
+        first = false
+        out.push_str("{\"type\":\"function\"")
+        if function.get("name") is .Some(name) { push_field(mut out, "name", name) }
+        if function.get("description") is .Some(description) { push_field(mut out, "description", description) }
+        if function.get("parameters") is .Some(parameters) { push_field(mut out, "parameters", parameters) }
+        let asked = traits.strict_by_default
+        if function.get("strict") is .Some(node) && node.as_bool() is .Some(own) { asked = .Some(own) }
+        if asked is .Some(strict) { out.push_str(if strict { ",\"strict\":true" } else { ",\"strict\":false" }) }
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    if tools.choice_json is .Some(choice) {
+        out.push_str(",\"tool_choice\":")
+        push_choice(mut out, choice, tools.choice_mode, traits)
+    }
+    if traits.sends_parallel_tool_calls && tools.parallel_tool_calls is .Some(parallel) {
+        out.push_str(if parallel { ",\"parallel_tool_calls\":true" } else { ",\"parallel_tool_calls\":false" })
+    }
+}
+
+/// A named function is nested in chat completions and flat here.
+priv fn push_choice(mut out: std.bytes.Bytes, choice: str, mode: str, traits: Traits) {
+    if !traits.choices.contains(mode) {
+        out.push_str("\"auto\"")
+        return
+    }
+    if mode != "function" {
+        out.push_str(choice)
+        return
+    }
+    let doc = std.json.Doc.parse(choice) catch { std.json.Bad { .. } => return }
+    out.push_str("{\"type\":\"function\"")
+    if doc.root().get("function") is .Some(function) && function.get("name") is .Some(name) { push_field(mut out, "name", name) }
+    out.push_byte('}')
+}
+
+priv fn push_field(mut out: std.bytes.Bytes, key: str, value: std.json.DocNode) {
+    out.push_str(",\"")
+    out.push_str(key)
+    out.push_str("\":")
+    gateway.completion.push_value(mut out, value)
+}
+
+/// `text`: the format of the answer and how wordy it is.
+priv fn push_text_options(mut out: std.bytes.Bytes, req: gateway.types.ChatRequest, traits: Traits) {
+    let first = true
+    let mark = out.len()
+    out.push_str(",\"text\":{")
+    if req.response_format_type == "json_object" {
+        gateway.completion.push_key(mut out, "format", mut first)
+        out.push_str("{\"type\":\"json_object\"}")
+    } else if req.response_format_type == "json_schema" && req.response_format_json is .Some(json) {
+        let doc = std.json.Doc.parse(json) catch { std.json.Bad { .. } => return }
+        if doc.root().get("json_schema") is .Some(asked) {
+            gateway.completion.push_key(mut out, "format", mut first)
+            out.push_str("{\"type\":\"json_schema\"")
+            for key in ["name", "schema", "strict"] { if asked.get(key) is .Some(value) { push_field(mut out, key, value) } }
+            out.push_byte('}')
+        }
+    }
+    if traits.sends_verbosity && req.verbosity is .Some(verbosity) {
+        gateway.completion.push_key(mut out, "verbosity", mut first)
+        gateway.js.push_str(mut out, verbosity)
+    }
+    if first { out.truncate(mark) } else { out.push_byte('}') }
+}
+
+// ---------------------------------------------------------------------------
+// Input items
+// ---------------------------------------------------------------------------
+
+/// A call no result has answered yet.
+priv struct Call { id: str, name: str }
+
+/// Appends the messages as the flat list of items this API takes. False when a tool's result answers
+/// no call that can be told, which TypeScript refuses.
+priv fn push_input(mut out: std.bytes.Bytes, messages: std.json.DocNode) -> bool {
+    out.push_byte('[')
+    let first = true
+    let open: Vec<Call> = []
+    let items = messages.elems()
+    while items.next(messages) is .Some(message) {
+        let role = text_at(message, "role")
+        if role == "tool" {
+            let .Some(at) = find_call(open, text_at(message, "tool_call_id"), text_at(message, "name")) else { return false }
+            if open[at].id == "" { return false }
+            push_comma(mut out, mut first)
+            out.push_str("{\"type\":\"function_call_output\"")
+            push_text(mut out, "call_id", open[at].id)
+            out.push_str(",\"output\":")
+            push_result(mut out, message.get("content"))
+            out.push_byte('}')
+            let _ = try open.remove(at)
+        } else if role == "assistant" {
+            push_turn(mut out, message, mut first, mut open)
+        } else {
+            push_comma(mut out, mut first)
+            push_message(mut out, role, message.get("content"), "")
+        }
+    }
+    out.push_byte(']')
+    true
+}
+
+priv fn push_comma(mut out: std.bytes.Bytes, mut first: bool) {
+    if !first { out.push_byte(',') }
+    first = false
+}
+
+/// A copy of the text under `key`, empty when there is none.
+priv fn text_at(node: std.json.DocNode, key: str) -> str {
+    if node.get(key) is .Some(found) { found.as_str() ?? "" } else { "" }
+}
+
+/// Appends `,"name":` and the text under `key`, without a copy in between.
+priv fn push_text_at(mut out: std.bytes.Bytes, name: str, node: std.json.DocNode, key: str) {
+    if node.get(key) is .Some(found) && found.as_str_bytes() is .Some(text) { push_text(mut out, name, text) } else { push_text(mut out, name, b"") }
+}
+
+/// The call a result belongs to: by id, else by a name only one open call has, else the only open one.
+priv fn find_call(open: Vec<Call>, id: str, name: str) -> Option<u64> {
+    if id != "" {
+        for at in 0..open.len() { if open[at].id == id { return .Some(at) } }
+        return .None
+    }
+    if name != "" {
+        let found: Option<u64> = .None
+        let matches: u64 = 0
+        for at in 0..open.len() {
+            if open[at].name == name {
+                matches += 1
+                found = .Some(at)
+            }
+        }
+        if matches == 1 { return found }
+    }
+    if open.len() == 1 { .Some(0) } else { .None }
+}
+
+/// A result's text. A list of parts is sent as the JSON it is.
+priv fn push_result(mut out: std.bytes.Bytes, content: Option<std.json.DocNode>) {
+    let .Some(node) = content else {
+        out.push_str("\"\"")
+        return
+    }
+    if node.as_str_bytes() is .Some(text) {
+        gateway.js.push_bytes(mut out, text)
+    } else if node.is_array() {
+        let parts = std.bytes.Bytes.with_capacity(256)
+        push_plain_parts(mut parts, node)
+        gateway.js.push_bytes(mut out, parts)
+    } else {
+        out.push_str("\"\"")
+    }
+}
+
+/// Text parts without the cache markers and signatures other providers take.
+priv fn push_plain_parts(mut out: std.bytes.Bytes, content: std.json.DocNode) {
+    out.push_byte('[')
+    let first = true
+    let parts = content.elems()
+    while parts.next(content) is .Some(part) {
+        push_comma(mut out, mut first)
+        out.push_str("{\"type\":\"text\"")
+        push_text_at(mut out, "text", part, "text")
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+}
+
+/// An earlier answer: the reasoning it carries, its calls, and its texts where they stood among them.
+priv fn push_turn(mut out: std.bytes.Bytes, turn: std.json.DocNode, mut first: bool, mut open: Vec<Call>) {
+    let replays = push_replayed_reasoning(mut out, turn, mut first)
+    let content = gateway.completion.present(turn, "content")
+    let calls = gateway.completion.present(turn, "tool_calls")
+    let call_count: u64 = if calls is .Some(list) { list.len() } else { 0 }
+    let texts = gateway.completion.present(turn, "message_items")
+    if texts is .Some(list) && list.len() == 0 { texts = .None }
+    if replays && content is .None && call_count == 0 { return }
+    if texts is .None && call_count == 0 {
+        push_comma(mut out, mut first)
+        push_message(mut out, "assistant", content, text_at(turn, "phase"))
+        return
+    }
+    let at: u64 = 0
+    let leads = gateway.completion.is_truthy(turn.get("content_before_tool_calls"))
+    if calls is .Some(list) {
+        let items = list.elems()
+        let index: u64 = 0
+        while items.next(list) is .Some(call) {
+            if texts is .Some(found) {
+                push_texts(mut out, found, index, call_count, mut at, mut first)
+            } else if index == 0 && leads && content is .Some(_) {
+                push_comma(mut out, mut first)
+                push_message(mut out, "assistant", content, text_at(turn, "phase"))
+            }
+            push_call(mut out, call, mut first, mut open)
+            index += 1
+        }
+    }
+    if texts is .Some(found) {
+        push_texts(mut out, found, std.u64.MAX, call_count, mut at, mut first)
+    } else if !leads && content is .Some(_) {
+        push_comma(mut out, mut first)
+        push_message(mut out, "assistant", content, text_at(turn, "phase"))
+    }
+}
+
+priv fn push_call(mut out: std.bytes.Bytes, call: std.json.DocNode, mut first: bool, mut open: Vec<Call>) {
+    // The schema of a request leaves no call without a function.
+    let .Some(function) = call.get("function") else { return }
+    push_comma(mut out, mut first)
+    out.push_str("{\"type\":\"function_call\"")
+    push_text_at(mut out, "call_id", call, "id")
+    push_text_at(mut out, "name", function, "name")
+    push_text_at(mut out, "arguments", function, "arguments")
+    out.push_byte('}')
+    open.push(Call { id: text_at(call, "id"), name: text_at(function, "name") })
+}
+
+/// The texts of a turn that wrote several, from `at` up to the first that came after more than
+/// `emitted` calls.
+priv fn push_texts(mut out: std.bytes.Bytes, texts: std.json.DocNode, emitted: u64, call_count: u64, mut at: u64, mut first: bool) {
+    while texts.at(at) is .Some(item) {
+        let before = if item.get("preceding_tool_calls") is .Some(node) { node.as_u64() ?? call_count } else { call_count }
+        if before > emitted { return }
+        push_comma(mut out, mut first)
+        push_message(mut out, "assistant", item.get("text"), text_at(item, "phase"))
+        at += 1
+    }
+}
+
+priv fn push_message(mut out: std.bytes.Bytes, role: str, content: Option<std.json.DocNode>, phase: str) {
+    let opening = if role == "assistant" { "{\"type\":\"output_text\"" } else { "{\"type\":\"input_text\"" }
+    out.push_str("{\"role\":")
+    gateway.js.push_bytes(mut out, role)
+    out.push_str(",\"content\":[")
+    if content is .Some(list) && list.is_array() {
+        let first = true
+        let parts = list.elems()
+        while parts.next(list) is .Some(part) {
+            push_comma(mut out, mut first)
+            out.push_str(opening)
+            push_text_at(mut out, "text", part, "text")
+            out.push_byte('}')
+        }
+    } else {
+        out.push_str(opening)
+        if content is .Some(node) && node.as_str_bytes() is .Some(text) { push_text(mut out, "text", text) } else { push_text(mut out, "text", b"") }
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    if phase != "" { push_text(mut out, "phase", phase) }
+    out.push_byte('}')
+}
+
+/// Sends back the encrypted reasoning of an earlier answer. Answers whether there was any.
+priv fn push_replayed_reasoning(mut out: std.bytes.Bytes, turn: std.json.DocNode, mut first: bool) -> bool {
+    let .Some(details) = turn.get("reasoning_details") else { return false }
+    let found = false
+    let items = details.elems()
+    while items.next(details) is .Some(detail) {
+        if !is_sealed(detail) || text_at(detail, "data") == "" { continue }
+        found = true
+        push_comma(mut out, mut first)
+        out.push_str("{\"type\":\"reasoning\"")
+        if detail.get("id") is .Some(id) && id.is_str() { push_field(mut out, "id", id) }
+        out.push_str(",\"summary\":[]")
+        push_text_at(mut out, "encrypted_content", detail, "data")
+        out.push_byte('}')
+    }
+    found
+}
+
+/// Whether a detail is encrypted reasoning of this API, which the gateway marks when it hands it out.
+priv fn is_sealed(detail: std.json.DocNode) -> bool {
+    text_at(detail, "type") == "reasoning.encrypted" && text_at(detail, "format") == MARKER
+}
+
+// ---------------------------------------------------------------------------
+// Cache keys
+// ---------------------------------------------------------------------------
+
+/// The `prompt_cache_key` sent upstream for the caller's own key or session id. `secret` is the first
+/// entry of `GATEWAY_API_KEY_HASH_SECRET`.
+pub fn hash_cache_key(secret: str, key: str) -> str {
+    let text = std.bytes.Bytes.with_capacity(key.len() + 17)
+    text.push_str("prompt-cache-key:")
+    text.push_str(key)
+    short_hex(std.crypto.hmac_sha256(secret, text))
+}
+
+/// A cache key all turns of a conversation share: a hash of its leading system messages and the one
+/// after them (`deriveConversationCacheKey`).
+pub fn conversation_cache_key(messages: std.json.DocNode) -> str {
+    let text = std.bytes.Bytes.with_capacity(1024)
+    text.push_byte('[')
+    let first = true
+    let items = messages.elems()
+    while items.next(messages) is .Some(message) {
+        // A turn with nothing but reasoning is gone by the time the key is made.
+        if message.get("reasoning_details") is .Some(_) && says_nothing(message) { continue }
+        push_comma(mut text, mut first)
+        let role = text_at(message, "role")
+        text.push_str("{\"role\":")
+        gateway.js.push_bytes(mut text, role)
+        if message.get("content") is .Some(content) {
+            text.push_str(",\"content\":")
+            if content.is_array() { push_plain_parts(mut text, content) } else { gateway.completion.push_value(mut text, content) }
+        }
+        text.push_byte('}')
+        if role != "system" { break }
+    }
+    text.push_byte(']')
+    short_hex(std.crypto.sha256(text))
+}
+
+/// Whether an assistant turn has neither text nor calls.
+priv fn says_nothing(message: std.json.DocNode) -> bool {
+    if text_at(message, "role") != "assistant" { return false }
+    if gateway.completion.present(message, "tool_calls") is .Some(calls) && calls.len() > 0 { return false }
+    let .Some(content) = gateway.completion.present(message, "content") else { return true }
+    if content.as_str_bytes() is .Some(text) { return gateway.completion.is_blank(text) }
+    let parts = content.elems()
+    while parts.next(content) is .Some(part) { if !gateway.completion.is_blank(text_at(part, "text")) { return false } }
+    true
+}
+
+/// The first half of a hash in lowercase hex.
+priv fn short_hex(hash: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(32)
+    for i in 0u64..16 { out.push_hex(hash[i].to_u64(), 2, .Lower) }
+    out.into_str_lossy()
+}
+

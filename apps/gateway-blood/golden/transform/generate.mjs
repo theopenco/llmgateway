@@ -8,50 +8,46 @@ import { setTimeout as sleep } from "node:timers/promises";
 import * as cases from "./cases.mjs";
 import * as providerCases from "./provider-cases.mjs";
 
-const { WT, BENCH_ROOT, GOLDEN_OUT } = process.env;
+const { WT, GOLDEN_OUT } = process.env;
 const { GATEWAY_PORT, UPSTREAM_PORT, REDIS_PORT } = process.env;
 const { encodeChatMessages, messageContentToString } = await import(
 	`${WT}/apps/gateway/dist/chat/tools/tokenizer.js`
-);
-const { detectCodingAgentFromUserAgent } = await import(
-	`${WT}/apps/gateway/dist/chat/tools/detect-coding-agent.js`
 );
 
 const catalogue = JSON.parse(
 	readFileSync(`${WT}/apps/gateway-blood/catalogue.json`, "utf8"),
 );
-const ported = catalogue.providers.filter((provider) => provider.native);
-for (const provider of ported) {
-	process.env[provider.apiKeyEnv] ??= `sk-${provider.id}`;
+const { providers } = await import(`${WT}/packages/models/dist/index.js`);
+const { getProviderDefaultBaseUrl } = await import(
+	`${WT}/packages/actions/dist/provider-default-base-urls.js`
+);
+const speaksOpenai = (mapping) => mapping.native && mapping.wire === "openai";
+/** The providers of Chat Completions that need a key and nothing else to be reached. */
+const ported = providers.filter(
+	({ id, env, regionConfig }) =>
+		!regionConfig &&
+		getProviderDefaultBaseUrl(id) &&
+		Object.keys(env.required).join() === "apiKey" &&
+		catalogue.models.some((model) =>
+			model.providers.some(
+				(mapping) => mapping.providerId === id && speaksOpenai(mapping),
+			),
+		),
+);
+for (const { id, env } of ported) {
+	process.env[env.required.apiKey] ??= `sk-${id}`;
 }
 process.env.PROBE_ORIGINS = ported
-	.map((provider) => new URL(provider.defaultBaseUrl).origin)
+	.map(({ id }) => new URL(getProviderDefaultBaseUrl(id)).origin)
 	.join(",");
 
 let reply = "";
 let seen = [];
-/** Where the last call went, and the headers a provider can tell apart. */
-let target = null;
-const COMMON_HEADERS = new Set(
-	"accept accept-encoding accept-language authorization connection content-length content-type host sec-fetch-mode traceparent tracestate transfer-encoding user-agent x-cloud-trace-context x-probe-origin x-request-id".split(
-		" ",
-	),
-);
 const upstream = http.createServer((req, res) => {
 	const chunks = [];
 	req.on("data", (chunk) => chunks.push(chunk));
 	req.on("end", () => {
 		seen.push(Buffer.concat(chunks).toString("utf8"));
-		const origin =
-			req.headers["x-probe-origin"] ?? process.env.LLM_OPENAI_BASE_URL;
-		target = {
-			url: `${origin}${req.url}`,
-			authorization: req.headers.authorization,
-			// Whatever is not on every call, by name only: the ids in them are random.
-			headers: Object.keys(req.headers)
-				.filter((name) => !COMMON_HEADERS.has(name))
-				.sort(),
-		};
 		const streaming = JSON.parse(seen.at(-1)).stream;
 		res.writeHead(200, {
 			"content-type": streaming ? "text/event-stream" : "application/json",
@@ -158,7 +154,7 @@ const run = async (body, upstreamBody, wantsLog = true) => {
 			await sleep(10);
 		}
 	}
-	return { id, ...response, sent: seen, target, log, row };
+	return { id, ...response, sent: seen, log, row };
 };
 
 const logFields = (log) => ({
@@ -240,11 +236,6 @@ for (const [name, upstreamBody] of cases.completions) {
 		log: logFields(result.log),
 	});
 }
-const deferred = [];
-for (const [name, upstreamBody, reason] of cases.deferred) {
-	const { status, body } = await run(ask(false), upstreamBody, false);
-	deferred.push({ name, upstream: upstreamBody, reason, status, client: body });
-}
 
 const streams = [];
 for (const [name, upstreamBody] of cases.streams) {
@@ -268,7 +259,8 @@ const routes = catalogue.models.flatMap((model) =>
 	model.providers
 		.filter(
 			(mapping) =>
-				mapping.native &&
+				speaksOpenai(mapping) &&
+				ported.some((provider) => provider.id === mapping.providerId) &&
 				(mapping.deactivatedAtMs ?? Infinity) > Date.now() &&
 				mapping.streaming,
 		)
@@ -280,112 +272,33 @@ const routes = catalogue.models.flatMap((model) =>
 		})),
 );
 
-// The bytes TypeScript sends for every route, against what `push_upstream_body` writes.
-const SAMPLING = {
-	temperature: 0.5,
-	max_tokens: 100,
-	top_p: 0.9,
-	frequency_penalty: 0.1,
-	presence_penalty: 0.2,
-};
-const turnsOf = (prompt) => [
-	{ role: "system", content: [{ type: "text", text: prompt }] },
-	{ role: "user", content: "one", name: "n" },
-	{ role: "assistant", content: "two" },
-	{ role: "user", content: "three" },
-];
-const mismatches = [];
-for (const { label, mapping, provider } of routes) {
-	const sampling = Object.fromEntries(
-		Object.entries(SAMPLING).filter(
-			([name]) => !mapping.deferredParameters.includes(name),
-		),
-	);
-	for (const stream of [false, true]) {
-		const messages = turnsOf("s".repeat(stream ? 12_000 : 10));
-		const { status, sent, log } = await run(
-			cased({ model: label, messages, stream, ...sampling }),
-			stream ? providerCases.streams[0][1] : providerCases.completions[0][1],
-		);
-		const expected = JSON.stringify({
-			model: mapping.externalId,
-			messages,
-			stream,
-			...(provider.forwardsSafetyIdentifier && {
-				safety_identifier: JSON.parse(sent[0] ?? "{}").safety_identifier,
-			}),
-			...(stream && { stream_options: { include_usage: true } }),
-			...sampling,
-		});
-		const base =
-			provider.id === "openai"
-				? process.env.LLM_OPENAI_BASE_URL
-				: provider.defaultBaseUrl;
-		const headers = provider.native.sendsClientRequestId
-			? ["x-client-request-id"]
-			: [];
-		if (
-			status !== 200 ||
-			!log ||
-			sent.length !== 1 ||
-			sent[0] !== expected ||
-			target.url !== `${base}${provider.native.chatPath}` ||
-			target.authorization !== `Bearer ${process.env[provider.apiKeyEnv]}` ||
-			JSON.stringify(target.headers) !== JSON.stringify(headers)
-		) {
-			mismatches.push({ label, stream, status, sent, target, expected });
-		}
-	}
-}
-if (mismatches.length > 0) {
-	writeFileSync(
-		`${BENCH_ROOT}/golden/mismatches.json`,
-		JSON.stringify(mismatches, null, "\t"),
-	);
-	throw new Error(
-		`${mismatches.length} upstream requests differ: ${mismatches.map(({ label }) => label).join(", ")}`,
-	);
-}
-
 // Every provider answers one of each; every combination of traits also gets the full set.
 const covered = new Set();
 const once = (key) => !covered.has(key) && covered.add(key);
 const providerRuns = [];
 for (const { label, mapping, provider } of routes) {
-	const { reasoning } = mapping;
-	const {
-		chatPath: _path,
-		sendsClientRequestId: _id,
-		...traits
-	} = provider.native;
-	const full = once(JSON.stringify([traits, reasoning]));
-	if (!once(`${provider.id} ${reasoning}`) && !full) {
+	const full = once(JSON.stringify(mapping.answers));
+	if (!once(`${provider.id} ${mapping.reasoning}`) && !full) {
 		continue;
 	}
 	for (const [kind, all, some] of [
 		["json", providerCases.completions, providerCases.everyCompletion],
 		["stream", providerCases.streams, providerCases.everyStream],
 	]) {
-		for (const [name, upstreamBody, defers] of full ? all : some) {
+		for (const [name, upstreamBody] of full ? all : some) {
 			const stream = kind === "stream";
 			const title = `${label} ${kind} ${name}`;
-			const deferred = defers?.(provider.native) ?? false;
 			const body = cased({ ...JSON.parse(ask(stream)), model: label });
-			const result = await run(body, upstreamBody, !deferred);
-			if (!deferred) {
-				expectOk(title, result);
-			}
+			const result = await run(body, upstreamBody);
+			expectOk(title, result);
 			providerRuns.push({
 				name: title,
 				label,
 				stream,
-				deferred,
 				requestId: result.id,
 				upstream: upstreamBody,
-				...(!deferred && {
-					client: result.body,
-					row: result.row,
-				}),
+				client: result.body,
+				row: result.row,
 			});
 		}
 	}
@@ -409,16 +322,12 @@ write("requests", {
 	requests,
 	refused,
 	jsonTexts: cases.jsonTexts.map((text) => ({ text, valid: parses(text) })),
-	userAgents: cases.userAgents.map((value) => ({
-		value,
-		agent: detectCodingAgentFromUserAgent(value) ?? null,
-	})),
 });
-write("completions", { completions, deferred });
+write("completions", { completions });
 write("streams", { promptTokensEstimate, streams, failures });
 write("providers", { promptTokensEstimate, cases: providerRuns });
 console.log(
-	`${routes.length} routes on ${ported.length} providers sent the expected request, ${covered.size} trait and provider sets`,
+	`${routes.length} routes on ${ported.length} providers, ${covered.size} trait and provider sets`,
 );
 console.log(
 	Object.entries({
@@ -426,14 +335,13 @@ console.log(
 		requests,
 		refused,
 		completions,
-		deferred,
 		streams,
 		failures,
 	})
 		.map(([name, list]) => `${name} ${list.length}`)
 		.join(", "),
 );
-for (const list of [refused, deferred, failures]) {
+for (const list of [refused, failures]) {
 	for (const item of list) {
 		console.log(item.status, item.reason ?? "", item.name);
 	}

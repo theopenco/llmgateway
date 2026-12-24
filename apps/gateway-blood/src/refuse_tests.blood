@@ -1,0 +1,586 @@
+/// Refusals against answers, log rows and Redis commands of the running TypeScript gateway, written by
+/// golden/refuse/capture.mjs, schema.mjs and budgets.mjs.
+namespace gateway.refuse_tests
+
+priv struct Broken { what: str }
+
+priv fn golden(name: str) -> std.json.Doc needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let doc = std.json.Doc.new()
+    doc.parse_into_with(std.sys.Fs.read_text("testdata/refuse-$name.json")?, std.json.ParseOptions { max_depth: 512 })?
+    doc
+}
+
+priv fn field(node: std.json.DocNode, key: str) -> std.json.DocNode from { node } fails { Broken } {
+    let .Some(found) = node.get(key) else { fail Broken { what: "missing $key" } }
+    found
+}
+
+priv fn text(node: std.json.DocNode, key: str) -> str fails { Broken } { field(node, key)?.as_str() ?? "" }
+
+priv fn printed(node: std.json.DocNode) -> str {
+    let out = std.bytes.Bytes.new()
+    gateway.js.push_node(mut out, node)
+    out.into_str_lossy()
+}
+
+priv fn commands_json(commands: Vec<Vec<str>>) -> str {
+    let out = std.bytes.Bytes.new()
+    for command in commands {
+        out.push_byte('[')
+        for i in 0..command.len() {
+            if i > 0 { out.push_byte(',') }
+            gateway.js.push_str(mut out, command[i])
+        }
+        out.push_byte(']')
+    }
+    out.into_str_lossy()
+}
+
+test "bodies are refused with zod's complaints" {
+    provide { std.sys.Host } {
+        let doc = golden("validation")?
+        let cases = doc.root()
+        let each = cases.elems()
+        let judged: u64 = 0
+        let deferred: u64 = 0
+        while each.next(cases) is .Some(case) {
+            let body = text(case, "body")?
+            let want = field(case, "issues")?.as_str() ?? "accepted"
+            match gateway.validate.body(body) {
+                .Accepted => assert "$body accepted" == "$body $want",
+                .Refused { refusal, issues } => {
+                    assert "$body $issues" == "$body $want"
+                    assert refusal.message == "Invalid request parameters"
+                },
+                .Defer => deferred += 1,
+            }
+            judged += 1
+            assert gateway.refuse.raw(body).safety_identifier == field(case, "params")?.as_str()
+        }
+        // Most of the deferred ones hold images, files or features that stay in TypeScript anyway.
+        assert judged - deferred > 180
+    }
+}
+
+/// The value of a header line of the golden answer.
+priv fn header(head: str, name: str) -> Option<str> {
+    for line in head.split("\r\n") {
+        if line.starts_with("$name: ") { return .Some(line.replace("$name: ", "")) }
+    }
+    .None
+}
+
+priv fn number_after(line: str, mark: str) -> f64 {
+    let parts = line.split(mark)
+    if parts.len() < 2 { return 0.0 }
+    std.num.parse_f64(parts[1].split(";")[0]) ?? 0.0
+}
+
+/// The request window's headers under those of the refusal.
+priv fn window_of(head: str, refused_by_limiter: bool) -> Option<gateway.limits.RateHeaders> {
+    if refused_by_limiter { return .None }
+    let .Some(policy) = header(head, "ratelimit-policy") else { return .None }
+    .Some(gateway.limits.RateHeaders {
+        limit: number_after(policy, ";q="),
+        remaining: number_after(header(head, "ratelimit") ?? "", ";r="),
+        window: number_after(policy, ";w="),
+        reset_at: std.num.parse_f64(header(head, "x-ratelimit-reset") ?? "") ?? 0.0,
+    })
+}
+
+/// The refusal as the modules word it, for the cases that need no database row.
+priv fn worded(case: str, body: str, status: u16, now: i64) -> Option<gateway.auth.Refusal> {
+    let name = case.replace(", bare stream", "")
+    let pinned: Option<str> = if name == case { .Some("openai") } else { .None }
+    // Without a provider [[gateway.choose]] finds none that fits, and words it.
+    if pinned.is_none() && (name == "apikeys" || name.starts_with("max_tokens") || name == "own request id, late") { return .None }
+    if status == 415 { return .Some(gateway.refuse.wrong_content_type()) }
+    if name.starts_with("no key") && status == 401 { return .Some(gateway.refuse.no_key()) }
+    if status == 429 { return limited(name, now) }
+    if name == "malformed key" { return .Some(gateway.refuse.no_key()) }
+    if name == "routing with provider" { return .Some(gateway.refuse.routing_with_provider()) }
+    if name == "apikeys" { return .Some(gateway.refuse.no_provider_key("openai")) }
+    if name == "effort" { return .Some(gateway.refuse.no_effort("gpt-4o-mini", "openai")) }
+    if name == "max_tokens" { return gateway.refuse.max_tokens(99999.0, .Some(16384), "gpt-4o-mini", false) }
+    if name == "max_tokens odd" { return gateway.refuse.max_tokens(99999.5, .Some(16384), "gpt-4o-mini", false) }
+    if name == "own request id, late" { return gateway.refuse.max_tokens(1000000.0, .Some(16384), "gpt-4o-mini", false) }
+    judged(body, status)
+}
+
+/// The refusal of a request that wants what its model cannot do, by the catalogue.
+priv fn incapable(catalogue: gateway.catalogue.Catalogue, body: str) -> Option<gateway.auth.Refusal> fails { Broken, std.json.Bad } {
+    let doc = std.json.Doc.parse(body)?
+    let sent = doc.root()
+    let parts = text(sent, "model")?.split("/")
+    let model_id = parts[parts.len() - 1].clone()
+    let provider: Option<str> = if parts.len() > 1 { .Some(parts[0].clone()) } else { .None }
+    let .Some(model) = catalogue.model(model_id) else { fail Broken { what: "no model $model_id" } }
+    let able = gateway.refuse.Abilities {}
+    for mapping in model.providers {
+        if provider is .Some(name) && mapping.provider_id != name { continue }
+        able = able.or(gateway.refuse.Abilities.of(mapping))
+    }
+    let format = if sent.get("response_format") is .Some(format) { text(format, "type")? } else { "" }
+    let reasoning = if sent.get("reasoning") is .Some(reasoning) { printed(reasoning) } else { "" }
+    let asked = gateway.refuse.Asked {
+        prefill: body.contains("\"role\":\"assistant\""),
+        json_output: format == "json_object",
+        json_schema: format == "json_schema",
+        reasoning_effort: sent.get("reasoning_effort").is_some(),
+        verbosity: sent.get("verbosity").is_some(),
+        reasoning_budget: reasoning.contains("max_tokens"),
+        standard_mode: reasoning.contains("standard"),
+        pro_mode: reasoning.contains("pro"),
+        tools: sent.get("tools").is_some() || sent.get("tool_choice").is_some(),
+    }
+    gateway.refuse.unsupported(asked, able, model_id, provider)
+}
+
+/// The same for the limits of an organization.
+priv fn limited(name: str, now: i64) -> Option<gateway.auth.Refusal> {
+    if name.starts_with("rpm") {
+        let oldest = "${now - 40_000}"
+        // capture.mjs filled the window 40 seconds before.
+        return .Some(gateway.limits.rpm_refusal(gateway.limits.Settings {}, 600.0, .Some(oldest), now))
+    }
+    if name == "inflight" { return .Some(gateway.limits.inflight_refusal(5.0, now)) }
+    if name == "inflightraised" { return .Some(gateway.limits.inflight_refusal(10.0, now)) }
+    if name == "enterprisebusy" { return .Some(gateway.limits.inflight_refusal(2000.0, now)) }
+    if name == "capdaily" { return .Some(gateway.spend.cap_refusal(.Daily, gateway.limits.DEFAULT_TIERS[0].grants, "refuse-org-capdaily", now)) }
+    if name == "capmonthly" { return .Some(gateway.spend.cap_refusal(.Monthly, gateway.limits.DEFAULT_TIERS[1].grants, "refuse-org-capmonthly", now)) }
+    if name == "hold" {
+        return .Some(gateway.spend.hold_refusal(
+            gateway.spend.Hold { allowed: false, written: false, short_of: 1, held_micros: 1_004_600, others: 2 },
+            "refuse-org-hold", 0.008848, 1.005,
+        ))
+    }
+    if name == "holddaily" || name == "holdmonthly" {
+        let short_of: i64 = if name == "holddaily" { 2 } else { 3 }
+        let hold = gateway.spend.Hold { allowed: false, written: false, short_of, held_micros: 5_000_000, others: 1 }
+        return .Some(gateway.spend.hold_refusal(hold, "refuse-org-holddaily", 0.008848, 100.0))
+    }
+    .None
+}
+
+/// The refusal of a body that is broken or has the wrong shape.
+priv fn judged(body: str, status: u16) -> Option<gateway.auth.Refusal> {
+    let found: Option<gateway.auth.Refusal> = .None
+    if status != 400 { return found }
+    let verdict = gateway.validate.body(body)
+    if verdict is .Refused { refusal, .. } { found = .Some(refusal.clone()) }
+    found
+}
+
+/// The refusal read back from its answer, for the cases whose words other tests check.
+priv fn read_back(json: std.json.DocNode, status: u16) -> gateway.auth.Refusal fails { Broken } {
+    let error = field(json, "error")?
+    let refusal = gateway.auth.Refusal { status, message: text(error, "message")? }
+    let code = field(error, "code")?.as_str()
+    if code != gateway.refuse.code_of(refusal) { refusal.code = code }
+    refusal
+}
+
+/// The value of a header the caller sent.
+priv fn sent(request: std.json.DocNode, name: str) -> Option<str> fails { Broken } {
+    let lines = field(request, "head")?
+    let each = lines.elems()
+    while each.next(lines) is .Some(line) {
+        let said = line.as_str() ?? ""
+        if said.starts_with("$name: ") { return .Some(said.replace("$name: ", "").trim()) }
+    }
+    .None
+}
+
+/// The time in a command: that of the admission to the request window, or of the last request.
+priv fn time_of(commands: std.json.DocNode, key: str, at: u64) -> i64 {
+    let list = commands.elems()
+    while list.next(commands) is .Some(command) {
+        let .Some(name) = command.at(if at == 2 { 1 } else { 3 }) else { continue }
+        if !(name.as_str() ?? "").starts_with(key) { continue }
+        if command.at(at) is .Some(ms) { return std.num.parse_i64((ms.as_str() ?? "").split(":")[0]) ?? 0 }
+    }
+    0
+}
+
+/// One line per command, without the time of the last request, which TypeScript takes a moment before
+/// that of the row, and with the reads as capture.mjs writes them.
+priv fn comparable(command: Vec<str>) -> str {
+    let line = std.bytes.Bytes.new()
+    for i in 0..command.len() {
+        if i > 0 { line.push_byte(' ') }
+        line.push_str(if i == 2 && command[1].starts_with("org_activity:") { "<now>" } else { command[i] })
+    }
+    line.into_str_lossy()
+}
+
+/// Everything the driver sends for a refusal, reads included, answered with the rows TypeScript had in
+/// its cache. The row comes last.
+priv fn drive(mut l: gateway.refuse.Leaving, about: gateway.refuse.Request, cached: std.json.DocNode, counted: i64, now: i64) -> Vec<str> fails { Broken } {
+    let out: Vec<str> = []
+    for _ in 0..20 {
+        match l.next(about, "log_queue_production", now) {
+            .Read(query) => {
+                out.push(comparable(gateway.queries.read_command(query, "v")).replace("drizzle:cache:v:", "cache:"))
+                if cached.get(query.key) is .Some(rows) {
+                    l.rows(about, rows)
+                } else {
+                    out.push("no rows for ${query.key}")
+                    l.failed()
+                }
+            },
+            .Count(commands) => {
+                for command in commands { out.push(comparable(command)) }
+                l.counted(.Some(counted))
+            },
+            .Send(commands) => {
+                for command in commands { out.push(comparable(command)) }
+            },
+            .Answer => return out,
+        }
+    }
+    fail Broken { what: "endless refusal" }
+}
+
+/// Whether a captured command belongs to letting a request in or out or to choosing its provider, not to
+/// refusing it.
+priv fn is_admission(line: str) -> bool {
+    line.starts_with("get preferred_provider:") || line.starts_with("eval ") || line.starts_with("zrem ") || line.starts_with("hdel ") || line.starts_with("mget spend_cap:") || line.starts_with("lrange ")
+}
+
+/// The request as chat.ts understood it, from the row it logged.
+priv fn optional(node: std.json.DocNode, key: str) -> Option<str> {
+    let .Some(found) = node.get(key) else { return .None }
+    if found.is_null() { return .None }
+    .Some(found.as_str() ?? printed(found))
+}
+
+priv fn borrowed(value: Option<str>) -> Option<view str> from { value } {
+    if value is .Some(text) { .Some(text) } else { .None }
+}
+
+priv fn bytes_of(value: Option<str>) -> Option<[u8]> from { value } {
+    if value is .Some(text) { .Some(text) } else { .None }
+}
+
+priv fn found_in(cached: std.json.DocNode, query: gateway.queries.Query) -> std.json.DocNode from { cached } {
+    cached.get(query.key) ?? cached
+}
+
+/// The refusal by what the database says about the caller, in the order of chat.ts. The checks that need
+/// more than these rows are left out.
+priv fn by_rows(cached: std.json.DocNode, hashes: Vec<str>, now: i64) -> Option<gateway.auth.Refusal> {
+    if hashes.is_empty() { return .Some(gateway.refuse.no_key()) }
+    let key = gateway.rows.api_key(found_in(cached, gateway.queries.api_key(hashes)), "")
+    if key is .Refused(refusal) { return .Some(refusal.clone()) }
+    let .Plain(caller) = key else { return .None }
+    let project = gateway.rows.project(found_in(cached, gateway.queries.project(caller.project_id)))
+    if project is .Refused(refusal) { return .Some(refusal.clone()) }
+    let .Plain(home) = project else { return .None }
+    if gateway.rows.expired(caller, now) is .Some(refusal) { return .Some(refusal.clone()) }
+    if gateway.budget.key_refusal(caller.budget, caller.used, now) is .Some(refusal) { return .Some(refusal.clone()) }
+    let .Plain(owner) = gateway.rows.organization(found_in(cached, gateway.queries.organization(home.organization_id))) else { return .None }
+    if owner.blocked is .Some(refusal) { return .Some(refusal.clone()) }
+    if gateway.spend.credits_refusal(owner, home.mode, false) is .Some(refusal) { return .Some(refusal.clone()) }
+    gateway.spend.retention_refusal(owner)
+}
+
+/// Notes where two texts part.
+priv fn same(mut wrong: Vec<str>, name: str, got: str, want: str) {
+    if got == want { return }
+    let at: u64 = 0
+    let ours: [u8] = got
+    let theirs: [u8] = want
+    while at < ours.len() && at < theirs.len() && ours[at] == theirs[at] { at += 1 }
+    let from = if at > 40 { at - 40 } else { 0 }
+    let left = std.text.from_utf8_lossy(ours[from..std.num.min(ours.len(), at + 80)])
+    let right = std.text.from_utf8_lossy(theirs[from..std.num.min(theirs.len(), at + 80)])
+    wrong.push("$name: $left <> $right")
+}
+
+/// Plays one captured refusal and notes what differs; `false` when another test checks its words.
+priv fn check_case(mut wrong: Vec<str>, catalogue: gateway.catalogue.Catalogue, case: std.json.DocNode, cached: std.json.DocNode) -> bool fails { Broken, std.json.Bad } {
+    let name = text(case, "name")?
+    let answer = text(case, "response")?
+    let parts = answer.split("\r\n\r\n")
+    let head = parts[0].clone()
+    let status = (std.num.parse_i64(head.split(" ")[1]) ?? 0).to_u16()
+    let request = field(case, "request")?
+    let body = text(request, "body")?
+    let commands = field(case, "commands")?
+    let by_limiter = name.starts_with("rpm") || name.starts_with("inflight") || name.starts_with("enterprisebusy")
+    let now = time_of(commands, "org_activity:", 2)
+    if by_limiter { now = time_of(commands, "rate_limit:org_", 6) }
+    let json = std.json.Doc.parse(parts[1])?
+    let refusal = read_back(json.root(), status)?
+    let own_words = false
+    let authorization = sent(request, "authorization")?
+    let x_api_key = sent(request, "x-api-key")?
+    let hashes: Vec<str> = []
+    if gateway.auth.token_from(bytes_of(authorization), bytes_of(x_api_key)) is .Some(token) {
+        hashes.push(gateway.auth.fingerprint(token, "llmgateway-dev-api-key-hash-secret"))
+    }
+    let known = if name.starts_with("unable ") { incapable(catalogue, body)? } else { worded(name, body, status, now) }
+    if known is .Some(known) {
+        refusal = known.clone()
+        own_words = true
+    } else if status != 400 && by_rows(cached, hashes, now) is .Some(found) {
+        refusal = found.clone()
+        own_words = true
+    }
+    let row_text = field(case, "row")?.as_str() ?? "{}"
+    let row_doc = std.json.Doc.parse(row_text)?
+    let row = row_doc.root()
+
+    let organization_id = optional(row, "organizationId")
+    let owner = optional(row, "organizationId") ?? ""
+    if organization_id.is_none() && name.starts_with("rpm") { organization_id = .Some("refuse-org-rpm") }
+    let request_id = header(head, "x-request-id") ?? ""
+    let id = optional(row, "id") ?? ""
+    let context = header(head, "x-cloud-trace-context") ?? ""
+    let trace = header(head, "x-trace-id") ?? ""
+    let source = optional(row, "source")
+    let agent = sent(request, "user-agent")?
+    let custom = optional(row, "customHeaders")
+    let project_id = optional(row, "projectId") ?? ""
+    let api_key_id = optional(row, "apiKeyId") ?? ""
+    let requested_model = optional(row, "requestedModel") ?? ""
+    let requested_provider = optional(row, "requestedProvider")
+    let messages = optional(row, "messages") ?? "[]"
+    let tier = optional(row, "requestedServiceTier")
+    let about = gateway.refuse.Request {
+        hashes,
+        organization_id: borrowed(organization_id),
+        request_id,
+        id,
+        trace_context: context,
+        trace_id: trace,
+        source: borrowed(source),
+        user_agent: borrowed(agent),
+        custom_headers_json: borrowed(custom),
+        rate: window_of(head, by_limiter),
+    }
+    if !by_limiter && status != 415 { about.body = .Some(body) }
+    if refusal.logged.is_some() {
+        about.understood = .Some(gateway.log_entry.Rejection {
+            retain: field(row, "messages")?.is_array(),
+            id,
+            request_id,
+            organization_id: owner,
+            project_id,
+            api_key_id,
+            requested_model,
+            requested_provider: borrowed(requested_provider),
+            messages_json: messages,
+            project_mode: "credits",
+            requested_service_tier: borrowed(tier),
+            trace_id: .Some(trace),
+            streamed: field(row, "streamed")?.as_bool() ?? false,
+            status_code: 0,
+            response_text: "",
+            cause: "",
+            enqueued_at_ms: 0,
+        })
+    }
+
+    let logged_at = if row.get("enqueuedAt") is .Some(at) { at.as_i64() ?? 0 } else { now }
+    let l = gateway.refuse.Leaving.new(refusal.clone())
+    // Of the eleventh refusal in a minute no row is kept.
+    let got = drive(mut l, about, cached, if name.starts_with("rpm, sampled out") { 11 } else { 1 }, logged_at)?
+    let want: Vec<str> = []
+    let list = commands.elems()
+    while list.next(commands) is .Some(command) {
+        let words: Vec<str> = []
+        let each = command.elems()
+        while each.next(command) is .Some(word) { words.push(word.as_str() ?? "") }
+        if words.len() > 2 && words[2] == "<row>" { words[2] = row_text.clone() }
+        let line = comparable(words)
+        if !is_admission(line) { want.push(line) }
+    }
+    // Before them stand the reads of the checks the request passed.
+    let skipped = if want.len() > got.len() { want.len() - got.len() } else { 0 }
+    for i in 0..got.len() {
+        same(mut wrong, name, got[i], if i + skipped < want.len() { want[i + skipped].clone() } else { "nothing" })
+    }
+    for i in 0..skipped {
+        if !want[i].starts_with("mget cache:") && !want[i].starts_with("get cache:") { same(mut wrong, name, "nothing", want[i]) }
+    }
+
+    let out = std.bytes.Bytes.new()
+    let connection = if header(head, "Keep-Alive") is .Some(kept) {
+        "Connection: keep-alive\r\nKeep-Alive: $kept\r\n\r\n"
+    } else {
+        "Connection: close\r\n\r\n"
+    }
+    l.push_answer(mut out, about, "Date: ${header(head, "Date") ?? ""}\r\n", connection)
+    same(mut wrong, name, out.into_str_lossy(), answer)
+    own_words
+}
+
+/// Plays every case of a golden file. `worded` is how many of them must be worded by the modules.
+priv fn check_all(name: str, worded: u64) needs { std.sys.Fs } fails { Broken, std.Malformed, std.json.Bad, std.sys.IoError, gateway.catalogue.Invalid } {
+    let doc = golden(name)?
+    let rows = golden("rows")?
+    let catalogue = gateway.catalogue.parse(std.sys.Fs.read_text("catalogue.json")?)?
+    let cases = doc.root()
+    let each = cases.elems()
+    let wrong: Vec<str> = []
+    let own_words: u64 = 0
+    while each.next(cases) is .Some(case) {
+        if check_case(mut wrong, catalogue, case, rows.root())? { own_words += 1 }
+    }
+    if !wrong.is_empty() { fail Broken { what: std.text.join(wrong, "\n") } }
+    if own_words < worded { fail Broken { what: "only $own_words refusals worded" } }
+}
+
+priv fn differences(name: str, worded: u64) -> str needs { std.sys.Fs } {
+    check_all(name, worded) catch {
+        Broken { what } => return what,
+        _ => return "unreadable golden data",
+    }
+    ""
+}
+
+test "answers, rows and commands equal the running gateway's" {
+    provide { std.sys.Host } {
+        assert differences("answers", 70) == ""
+    }
+}
+
+test "the same for requests without a provider, for streams, and for what a model cannot do" {
+    provide { std.sys.Host } {
+        assert differences("variants", 67) == ""
+    }
+}
+
+priv fn cell(row: std.json.DocNode, at: u64) -> Option<f64> {
+    let .Some(node) = row.at(at) else { return .None }
+    let .Some(found) = node.as_str() else { return .None }
+    let x = std.num.parse_f64(found) catch { std.Malformed { .. } => return .None }
+    .Some(x)
+}
+
+priv fn span_at(row: std.json.DocNode, at: u64) -> Option<gateway.budget.Span> {
+    let .Some(count) = row.at(at) else { return .None }
+    let .Some(unit) = row.at(at + 1) else { return .None }
+    if count.is_null() || unit.is_null() { return .None }
+    gateway.budget.span_of(count.as_i64() ?? 0, unit.as_str() ?? "")
+}
+
+/// A budget from four columns of a golden, starting at `at`.
+priv fn budget_at(row: std.json.DocNode, at: u64) -> gateway.budget.Budget {
+    let recurring = cell(row, at + 1)
+    gateway.budget.Budget { total: cell(row, at), recurring, span: if recurring.is_some() { span_at(row, at + 2) } else { .None } }
+}
+
+test "keys reach their limits when TypeScript says so" {
+    provide { std.sys.Host } {
+        let doc = golden("budgets")?
+        let cases = field(doc.root(), "keys")?
+        let each = cases.elems()
+        while each.next(cases) is .Some(case) {
+            let .Some(now) = case.at(0) else { fail Broken { what: "now" } }
+            let .Some(started) = case.at(3) else { fail Broken { what: "start" } }
+            let .Some(want) = case.at(8) else { fail Broken { what: "refusal" } }
+            let budget = gateway.budget.Budget { total: cell(case, 4), recurring: cell(case, 6), span: span_at(case, 1) }
+            let used = gateway.budget.Used { total: cell(case, 5) ?? 0.0, period: cell(case, 7) ?? 0.0, period_started_ms: started.as_i64() }
+            let said: Option<str> = .None
+            if gateway.budget.key_refusal(budget, used, now.as_i64() ?? 0) is .Some(refusal) { said = .Some(refusal.message.clone()) }
+            let wanted: Option<str> = if want.at(1) is .Some(message) { message.as_str() } else { .None }
+            assert "${printed(case)} $said" == "${printed(case)} $wanted"
+        }
+        let windows = field(doc.root(), "windows")?
+        let times = windows.elems()
+        while times.next(windows) is .Some(case) {
+            let .Some(span) = span_at(case, 1) else { fail Broken { what: "span" } }
+            let .Some(now) = case.at(0) else { fail Broken { what: "now" } }
+            let .Some(want) = case.at(3) else { fail Broken { what: "start" } }
+            assert "$span ${gateway.budget.window_start(span, now.as_i64() ?? 0)}" == "$span ${want.as_i64() ?? 0}"
+        }
+    }
+}
+
+test "members are held to the budgets TypeScript finds" {
+    provide { std.sys.Host } {
+        let doc = golden("budgets")?
+        let cases = field(doc.root(), "members")?
+        let each = cases.elems()
+        while each.next(cases) is .Some(case) {
+            let rows = std.json.Doc.parse("[${printed(field(case, "row")?)}]")?
+            let defaults = budget_at(field(case, "defaults")?, 0)
+            let .Plain(found) = gateway.rows.member_policies(rows.root(), defaults) else { fail Broken { what: "policies" } }
+            let want = field(case, "policies")?
+            assert found.len() == want.len()
+            for i in 0..found.len() {
+                let .Some(policy) = want.at(i) else { fail Broken { what: "policy" } }
+                let .Some(source) = policy.at(0) else { fail Broken { what: "source" } }
+                assert found[i].of_team == ((source.as_str() ?? "") == "team")
+                assert found[i].budget == budget_at(policy, 1)
+            }
+        }
+    }
+}
+
+test "budget queries equal drizzle's" {
+    provide { std.sys.Host } {
+        let doc = golden("budgets")?
+        let cases = field(doc.root(), "queries")?
+        let each = cases.elems()
+        let checked: u64 = 0
+        while each.next(cases) is .Some(case) {
+            let name = text(case, "name")?
+            let args = field(case, "args")?
+            let org = text(args, "org") ?? ""
+            let user = text(args, "user") ?? ""
+            let project = text(args, "project") ?? ""
+            let now = if args.get("now") is .Some(ms) { ms.as_i64() ?? 0 } else { 0 }
+            let span = gateway.budget.span_of(if args.get("value") is .Some(n) { n.as_i64() ?? 1 } else { 1 }, text(args, "unit") ?? "hour") ?? gateway.budget.Span { count: 1, unit: .Hour }
+            let query = match name {
+                "organization_fresh" => gateway.queries.organization_fresh(org),
+                "project_spend" => gateway.queries.project_spend(project),
+                "member_keys" => gateway.queries.member_keys(user, org),
+                "project_period_spend" => gateway.queries.project_period_spend(project, span, now),
+                "carrier_margin" => gateway.queries.carrier_margin("llmgateway"),
+                "member_grant" => gateway.queries.member_grant(text(args, "member")?, project),
+                "team_grant" => gateway.queries.team_grant(text(args, "team")?, project),
+                _ => {
+                    let ids: Vec<str> = []
+                    let list = field(args, "ids")?
+                    let items = list.elems()
+                    while items.next(list) is .Some(id) { ids.push(id.as_str() ?? "") }
+                    gateway.queries.member_period_spend(org, user, ids, span, now)
+                },
+            }
+            assert query.sql == text(case, "sql")?
+            let read = field(case, "read")?
+            let version = "ca35d9358e278234"
+            assert "$name ${commands_json([gateway.queries.read_command(query, version)])}" == "$name ${printed(read)}"
+            let shared = field(case, "coalesce")?
+            if !name.ends_with("_grant") && shared.at(0) is .Some(key) { assert query.coalesce == (key.as_str() ?? "") }
+            checked += 1
+        }
+        assert checked == 12
+    }
+}
+
+test "spend caps are refused with TypeScript's words and times" {
+    provide { std.sys.Host } {
+        let doc = golden("budgets")?
+        let cases = field(doc.root(), "caps")?
+        let each = cases.elems()
+        let s = gateway.limits.Settings {}
+        while each.next(cases) is .Some(case) {
+            let now = field(case, "now")?.as_i64() ?? 0
+            let tier = gateway.limits.tier(s, 0, field(case, "pin")?.as_i64(), 0.0, now)
+            let daily = text(case, "daily")?
+            let monthly = text(case, "monthly")?
+            let .Some(period) = gateway.spend.reached_cap(tier, .Some(daily), .Some(monthly)) else { fail Broken { what: "cap" } }
+            let refusal = gateway.spend.cap_refusal(period, tier, "o-1", now)
+            let .Some(message) = field(case, "refusal")?.at(1) else { fail Broken { what: "message" } }
+            assert refusal.message == (message.as_str() ?? "")
+            let headers = field(case, "headers")?
+            let limited = refusal.limited ?? gateway.limits.Limited {}
+            assert gateway.limits.number_text(limited.retry_after ?? 0.0) == text(headers, "retry-after")?
+            assert gateway.limits.number_text(limited.x_reset_at ?? 0.0) == text(headers, "x-ratelimit-reset")?
+        }
+    }
+}

@@ -1,0 +1,592 @@
+/// Answers and events of the Anthropic Messages API, read into the shapes TypeScript makes of them.
+namespace gateway.anthropic
+
+// ---------------------------------------------------------------------------
+// A whole answer
+// ---------------------------------------------------------------------------
+
+/// Reads the 2xx answer of a request that did not ask for a stream.
+pub fn read(body: [u8], route: gateway.types.Route, now_ms: i64) -> gateway.completion.Reply fails { gateway.completion.Fault } {
+    let .Some(traits) = route.mapping.anthropic else { fail .Unsupported }
+    let doc = std.json.Doc.parse_bytes_with(body, gateway.completion.STRICT) catch {
+        std.json.Bad { .. } => {
+            // JavaScript reads it without a byte order mark and with broken UTF-8 replaced.
+            let marked = std.bytes.starts_with(body, b"\xef\xbb\xbf")
+            if marked || !std.bytes.is_valid_utf8(body) { return read(std.text.from_utf8_lossy(if marked { body[3..] } else { body }), route, now_ms)? }
+            fail if gateway.heal.is_json(body) { gateway.completion.Fault.Unsupported } else { gateway.completion.Fault.Malformed }
+        }
+    }
+    let root = doc.root()
+    if !root.is_object() { fail .Malformed }
+    if gateway.completion.is_truthy(root.get("error")) { fail .Error }
+    if root.get("choices") is .Some(_) || root.get("usageMetadata") is .Some(_) { fail .Unsupported }
+    if root.get("safeguard_results") is .Some(results) && results.is_array() && results.len() > 0 { fail .Unsupported }
+    let answer = Answer {
+        content: std.bytes.Bytes.with_capacity(body.len())
+        thinking: std.bytes.Bytes.new()
+        calls: std.bytes.Bytes.new()
+        details: std.bytes.Bytes.new()
+    }
+    if gateway.completion.present(root, "content") is .Some(blocks) { read_blocks(mut answer, blocks, traits.signer)? }
+    let reason: Option<str> = .None
+    if gateway.completion.present(root, "stop_reason") is .Some(node) {
+        reason = node.as_str()
+        if reason is .None { fail .Unsupported }
+    }
+    let usage = gateway.types.Usage {}
+    if root.get("usage") is .Some(node) && gateway.completion.is_truthy(.Some(node)) { usage = read_usage(node)? }
+    let prompt = usage.prompt_tokens ?? 0
+    let completion = usage.completion_tokens ?? 0
+    if prompt > 0 && completion > 0 { usage.total_tokens = .Some(prompt + completion) }
+    let json = std.bytes.Bytes.with_capacity(body.len() + 512)
+    json.push_str("{\"id\":\"chatcmpl-")
+    json.push_i64(now_ms)
+    json.push_str("\",\"object\":\"chat.completion\",\"created\":")
+    json.push_i64(now_ms / 1000)
+    json.push_str(",\"model\":null,\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":")
+    gateway.js.push_bytes(mut json, answer.content)
+    json.push_str(",\"reasoning\":")
+    gateway.js.push_bytes(mut json, answer.thinking)
+    if answer.calls.len() > 0 {
+        answer.calls.push_byte(']')
+        json.push_str(",\"tool_calls\":")
+        json.push_bytes(answer.calls)
+    }
+    if answer.details.len() > 0 {
+        json.push_str(",\"reasoning_details\":")
+        json.push_bytes(answer.details)
+        json.push_byte(']')
+    }
+    json.push_str("},\"finish_reason\":\"")
+    json.push_str(client_reason(reason, answer.calls.len() > 0))
+    // `gateway.completion.push` fills both in.
+    json.push_str("\"}],\"usage\":null,\"metadata\":null}")
+    let calls: Option<str> = if answer.calls.len() > 0 { .Some(answer.calls.into_str_lossy()) } else { .None }
+    gateway.completion.Reply.translated(
+        move json,
+        if answer.content.len() > 0 { .Some(answer.content.into_str_lossy()) } else { .None },
+        .Some(answer.thinking.into_str_lossy()),
+        move calls,
+        move reason,
+        move usage,
+        gateway.js.utf16_len(body),
+    )
+}
+
+/// The client's name for a stop reason (`mapFinishReasonToOpenai`).
+priv fn client_reason(reason: Option<str>, calls_tools: bool) -> view str from {} {
+    let .Some(name) = reason else { return if calls_tools { "tool_calls" } else { "stop" } }
+    match name {
+        "" => if calls_tools { "tool_calls" } else { "stop" },
+        "max_tokens" | "length" | "model_length" | "model_context_window_exceeded" | "schema_enforcement_failed" => "length",
+        "tool_use" | "tool_calls" => "tool_calls",
+        "refusal" | "sensitive" | "content_filter" => "content_filter",
+        _ => "stop",
+    }
+}
+
+/// What the content blocks of an answer add up to. The lists lack their closing bracket.
+priv struct Answer {
+    content: std.bytes.Bytes,
+    thinking: std.bytes.Bytes,
+    calls: std.bytes.Bytes,
+    details: std.bytes.Bytes,
+}
+
+priv fn read_blocks(mut answer: Answer, blocks: std.json.DocNode, signer: str) fails { gateway.completion.Fault } {
+    if !blocks.is_array() { fail .Unsupported }
+    let items = blocks.elems()
+    let index: u64 = 0
+    while items.next(blocks) is .Some(block) {
+        if !block.is_object() { fail .Unsupported }
+        let kind = if block.get("type") is .Some(node) { node.as_str_bytes() ?? b"" } else { b"" }
+        if std.bytes.eq(kind, b"text") {
+            if gateway.completion.present(block, "citations") is .Some(list) && list.is_array() && list.len() > 0 { fail .Unsupported }
+            append_text(mut answer.content, block, "text")?
+        } else if std.bytes.eq(kind, b"thinking") {
+            append_text(mut answer.thinking, block, "thinking")?
+            if block.get("signature") is .Some(signature) && signature.as_str_bytes() is .Some(text) {
+                answer.details.push_byte(if answer.details.len() == 0 { '[' } else { ',' })
+                push_thought(mut answer.details, signer, text_at(block, "thinking"), text, index)
+            }
+        } else if std.bytes.eq(kind, b"redacted_thinking") {
+            if block.get("data") is .Some(data) && data.as_str_bytes() is .Some(text) {
+                answer.details.push_byte(if answer.details.len() == 0 { '[' } else { ',' })
+                push_redacted(mut answer.details, signer, text, index)
+            }
+        } else if std.bytes.eq(kind, b"tool_use") {
+            answer.calls.push_byte(if answer.calls.len() == 0 { '[' } else { ',' })
+            push_call(mut answer.calls, block)
+        } else if is_server_tool(kind) {
+            fail .Unsupported
+        }
+        index += 1
+    }
+}
+
+/// Blocks of tools that run at Anthropic, which only requests TypeScript serves can bring about.
+priv fn is_server_tool(kind: [u8]) -> bool {
+    std.bytes.eq(kind, b"server_tool_use") || std.bytes.ends_with(kind, b"_tool_result")
+}
+
+priv fn append_text(mut to: std.bytes.Bytes, block: std.json.DocNode, key: str) fails { gateway.completion.Fault } {
+    let .Some(node) = gateway.completion.present(block, key) else { return }
+    let .Some(text) = node.as_str_bytes() else { fail .Unsupported }
+    to.push_bytes(text)
+}
+
+priv fn push_call(mut out: std.bytes.Bytes, block: std.json.DocNode) {
+    out.push_byte('{')
+    if block.get("id") is .Some(id) {
+        out.push_str("\"id\":")
+        gateway.completion.push_value(mut out, id)
+        out.push_byte(',')
+    }
+    out.push_str("\"type\":\"function\",\"function\":{")
+    if block.get("name") is .Some(name) {
+        out.push_str("\"name\":")
+        gateway.completion.push_value(mut out, name)
+    }
+    if block.get("input") is .Some(input) {
+        out.push_str(if block.get("name") is .Some(_) { ",\"arguments\":" } else { "\"arguments\":" })
+        let json = std.bytes.Bytes.with_capacity(128)
+        gateway.completion.push_value(mut json, input)
+        gateway.js.push_bytes(mut out, json)
+    }
+    out.push_str("}}")
+}
+
+/// A signed thought as an entry of `reasoning_details`.
+priv fn push_thought(mut out: std.bytes.Bytes, signer: str, text: [u8], signature: [u8], index: u64) {
+    out.push_str("{\"type\":\"reasoning.text\",\"text\":")
+    gateway.js.push_bytes(mut out, text)
+    out.push_str(",\"signature\":")
+    push_sealed(mut out, signer, signature)
+    push_detail_end(mut out, index)
+}
+
+priv fn push_redacted(mut out: std.bytes.Bytes, signer: str, data: [u8], index: u64) {
+    out.push_str("{\"type\":\"reasoning.encrypted\",\"data\":")
+    push_sealed(mut out, signer, data)
+    push_detail_end(mut out, index)
+}
+
+priv fn push_detail_end(mut out: std.bytes.Bytes, index: u64) {
+    out.push_str(",\"format\":\"")
+    out.push_str(THINKING_FORMAT)
+    out.push_str("\",\"block_index\":")
+    out.push_u64(index)
+    out.push_byte('}')
+}
+
+priv fn push_sealed(mut out: std.bytes.Bytes, signer: str, opaque: [u8]) {
+    let sealed = std.bytes.Bytes.with_capacity(signer.len() + opaque.len() + 1)
+    sealed.push_str(signer)
+    sealed.push_byte(':')
+    sealed.push_bytes(opaque)
+    gateway.js.push_bytes(mut out, sealed)
+}
+
+/// The counts of a `usage` object as far as it has any (`extractTokenUsage`). Anthropic counts cached
+/// tokens beside the input, OpenAI within it.
+priv fn read_usage(usage: std.json.DocNode) -> gateway.types.Usage fails { gateway.completion.Fault } {
+    if !usage.is_object() { fail .Unsupported }
+    let input = gateway.completion.count(usage, "input_tokens")? ?? 0
+    let written = gateway.completion.count(usage, "cache_creation_input_tokens")? ?? 0
+    let cached = gateway.completion.count(usage, "cache_read_input_tokens")? ?? 0
+    let minutes: Option<u64> = .None
+    let hour: Option<u64> = .None
+    if gateway.completion.present(usage, "cache_creation") is .Some(split) {
+        minutes = gateway.completion.count(split, "ephemeral_5m_input_tokens")?
+        hour = gateway.completion.count(split, "ephemeral_1h_input_tokens")?
+    }
+    let thought: Option<u64> = .None
+    if gateway.completion.present(usage, "output_tokens_details") is .Some(details) { thought = gateway.completion.count(details, "thinking_tokens")? }
+    if thought is .None { thought = gateway.completion.count(usage, "reasoning_output_tokens")? }
+    gateway.types.Usage {
+        prompt_tokens: .Some(input + written + cached)
+        completion_tokens: gateway.completion.count(usage, "output_tokens")?
+        reasoning_tokens: thought
+        cached_tokens: .Some(cached)
+        cache_write_tokens: .Some(written)
+        cache_write_5m_tokens: if (minutes ?? 0) > 0 { minutes } else { .None }
+        cache_write_1h_tokens: if (hour ?? 0) > 0 { hour } else { .None }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// A stream
+// ---------------------------------------------------------------------------
+
+/// What a stream remembers between events.
+pub struct State {
+    /// Thinking whose signature has not come yet.
+    pub thoughts: Vec<OpenThought> = [],
+    pub calls: Vec<OpenCall> = [],
+    /// Whether the client got a finish reason.
+    pub sent_reason: bool = false,
+}
+
+pub struct OpenThought {
+    /// Its content block.
+    index: u64,
+    text: std.bytes.Bytes,
+}
+
+/// What the client is told again with every piece of a call's arguments.
+pub struct OpenCall {
+    index: u64,
+    id: str,
+    name: str,
+}
+
+/// Content blocks beyond this index are TypeScript's: it logs an empty slot for each one before.
+priv const MAX_BLOCKS: u64 = 4096
+
+/// Handles one event of a stream: writes what the client gets for it and counts what it brought.
+pub fn on_event(mut s: gateway.stream.Stream, event: std.json.DocNode, mut out: std.bytes.Bytes) fails { gateway.completion.Fault } {
+    if !event.is_object() || event.get("choices") is .Some(_) { fail .Unsupported }
+    if gateway.completion.is_truthy(event.get("error")) { fail .Error }
+    let kind = text_at(event, "type")
+    let stop_reason = reason_in(event)?
+    let delta_reason: Option<str> = .None
+    if event.get("delta") is .Some(delta) { delta_reason = reason_in(delta)? }
+    if kind == "message_stop" && stop_reason is .None && s.finish_reason is .None && is_silent_stream(s) {
+        s.is_over = true
+        return
+    }
+    let counts = event_counts(event)?
+    let json = std.bytes.Bytes.with_capacity(256)
+    let shown: Option<str> = .None
+    match kind {
+        "message_start" => open_chunk(mut json, s, event, true),
+        "content_block_start" => if !start_block(mut s, event, mut json)? { return },
+        "content_block_stop" => return,
+        "content_block_delta" => add_piece(mut s, event, mut json)?,
+        "ping" => if stop_reason is .None && !has_text(event) { return } else { fail .Unsupported },
+        _ => {
+            if kind == "message_delta" && has_safeguards(event) { fail .Unsupported }
+            shown = if kind == "message_delta" && delta_reason is .Some(_) { delta_reason.clone() } else { stop_reason.clone() }
+            open_chunk(mut json, s, event, false)
+            // Text outside a block is still text.
+            if shown is .None && kind != "message_stop" { add_text(mut s, event, mut json)? }
+        },
+    }
+    // A signature comes in a chunk without `usage`, which is closed already.
+    if json.len() > 0 && !std.bytes.ends_with(json, b"}") { close_chunk(mut json, shown, counts) }
+    gateway.stream.push_chunk(mut s, json, mut out)
+    if shown is .Some(_) { s.anthropic.sent_reason = true }
+    if kind == "message_delta" && delta_reason is .Some(_) {
+        s.finish_reason = move delta_reason
+    } else if kind == "message_stop" || stop_reason is .Some(_) {
+        if stop_reason is .Some(_) { s.finish_reason = move stop_reason } else if s.finish_reason is .None { s.finish_reason = .Some("end_turn") }
+    } else if delta_reason is .Some(_) {
+        s.finish_reason = move delta_reason
+    }
+    s.unsent_finish_reason = .None
+    if s.finish_reason is .Some(_) && !s.anthropic.sent_reason {
+        s.unsent_finish_reason = .Some(client_reason(s.finish_reason, s.anthropic.calls.len() > 0).to_owned())
+    }
+    count(mut s, counts)
+}
+
+/// The `stop_reason` of an event or its delta, unless it is null or empty.
+priv fn reason_in(node: std.json.DocNode) -> Option<str> fails { gateway.completion.Fault } {
+    let .Some(value) = node.get("stop_reason") else { return .None }
+    if !gateway.completion.is_truthy(.Some(value)) { return .None }
+    let .Some(reason) = value.as_str() else { fail .Unsupported }
+    .Some(move reason)
+}
+
+priv fn has_text(event: std.json.DocNode) -> bool {
+    if event.get("delta") is .Some(delta) { gateway.completion.is_truthy(delta.get("text")) } else { false }
+}
+
+/// Results of Anthropic's own safeguards, which only requests TypeScript serves ask for.
+priv fn has_safeguards(event: std.json.DocNode) -> bool {
+    if event.get("delta") is .Some(delta) && delta.get("safeguard_results") is .Some(results) { results.is_array() && results.len() > 0 } else { false }
+}
+
+priv fn is_silent_stream(s: gateway.stream.Stream) -> bool {
+    s.anthropic.calls.len() == 0 && gateway.completion.is_blank(s.content) && gateway.completion.is_blank(s.refusal) && gateway.completion.is_blank(s.reasoning)
+}
+
+/// Appends a chunk up to the opening brace of its delta.
+priv fn open_chunk(mut json: std.bytes.Bytes, s: gateway.stream.Stream, event: std.json.DocNode, names_message: bool) {
+    json.push_str("{\"id\":")
+    let has_id = false
+    if names_message && event.get("message") is .Some(message) && gateway.completion.present(message, "id") is .Some(id) {
+        gateway.completion.push_value(mut json, id)
+        has_id = true
+    } else if gateway.completion.present(event, "id") is .Some(id) {
+        gateway.completion.push_value(mut json, id)
+        has_id = true
+    }
+    if !has_id { push_new_id(mut json, s.now_ms) }
+    json.push_str(",\"object\":\"chat.completion.chunk\",\"created\":")
+    if gateway.completion.present(event, "created") is .Some(created) { gateway.completion.push_value(mut json, created) } else { json.push_i64(s.now_ms / 1000) }
+    push_choice_start(mut json, s)
+}
+
+priv fn push_new_id(mut json: std.bytes.Bytes, now_ms: i64) {
+    json.push_str("\"chatcmpl-")
+    json.push_i64(now_ms)
+    json.push_byte('"')
+}
+
+priv fn push_choice_start(mut json: std.bytes.Bytes, s: gateway.stream.Stream) {
+    json.push_str(",\"model\":")
+    gateway.js.push_str(mut json, gateway.stream.label_of(s))
+    json.push_str(",\"choices\":[{\"index\":0,\"delta\":{")
+}
+
+/// Ends a chunk after the members of its delta that come before the role.
+priv fn close_chunk(mut json: std.bytes.Bytes, reason: Option<str>, counts: Option<Counts>) {
+    json.push_str("\"role\":\"assistant\"},\"finish_reason\":")
+    if reason is .Some(_) { gateway.js.push_str(mut json, client_reason(reason, false)) } else { json.push_str("null") }
+    json.push_str("}],\"usage\":")
+    push_counts(mut json, counts)
+    json.push_byte('}')
+}
+
+/// `delta.text`, for whatever event. Answers whether there was any.
+priv fn add_text(mut s: gateway.stream.Stream, event: std.json.DocNode, mut json: std.bytes.Bytes) -> bool fails { gateway.completion.Fault } {
+    let .Some(delta) = event.get("delta") else { return false }
+    let .Some(node) = delta.get("text") else { return false }
+    if !gateway.completion.is_truthy(.Some(node)) { return false }
+    let .Some(text) = node.as_str_bytes() else { fail .Unsupported }
+    json.push_str("\"content\":")
+    gateway.js.push_bytes(mut json, text)
+    json.push_byte(',')
+    gateway.stream.add_content(mut s, text)
+    true
+}
+
+/// The start of a content block. False when the client gets nothing for it.
+priv fn start_block(mut s: gateway.stream.Stream, event: std.json.DocNode, mut json: std.bytes.Bytes) -> bool fails { gateway.completion.Fault } {
+    let .Some(block) = event.get("content_block") else { return false }
+    let kind = text_at(block, "type")
+    if is_server_tool(kind) { fail .Unsupported }
+    if kind == "redacted_thinking" && block.get("data") is .Some(node) && node.as_str_bytes() is .Some(data) {
+        open_signed_chunk(mut json, s)
+        push_redacted(mut json, provider_of(s), data, block_index(event)?)
+        json.push_str("],\"role\":\"assistant\"},\"finish_reason\":null}]}")
+        return true
+    }
+    if kind != "tool_use" { return false }
+    let index = block_index(event)?
+    let id = text_at(block, "id")
+    let name = text_at(block, "name")
+    if id == "" || name == "" { fail .Unsupported }
+    open_chunk(mut json, s, event, false)
+    json.push_str("\"tool_calls\":[{\"index\":")
+    json.push_u64(index)
+    json.push_str(",\"id\":")
+    gateway.js.push_str(mut json, id)
+    json.push_str(",\"type\":\"function\",\"function\":{\"name\":")
+    gateway.js.push_str(mut json, name)
+    json.push_str(",\"arguments\":\"\"}}],")
+    gateway.stream.place_call(mut s, index, id, name)?
+    s.anthropic.calls.retain({ call => call.index != index })
+    s.anthropic.calls.push(OpenCall { index, id: move id, name: move name })
+    true
+}
+
+/// The index of an event's content block.
+priv fn block_index(event: std.json.DocNode) -> u64 fails { gateway.completion.Fault } {
+    let .Some(node) = event.get("index") else { fail .Unsupported }
+    let .Some(index) = node.as_u64() else { fail .Unsupported }
+    if index > MAX_BLOCKS { fail .Unsupported }
+    index
+}
+
+/// `provider/model` up to the slash: whoever signs the thinking.
+priv fn provider_of(s: gateway.stream.Stream) -> str {
+    let label = gateway.stream.label_of(s)
+    let slash = label.find("/") catch { std.NotFound { .. } => label.len() }
+    label[..slash]
+}
+
+/// A chunk with reasoning details always gets an id of its own.
+priv fn open_signed_chunk(mut json: std.bytes.Bytes, s: gateway.stream.Stream) {
+    json.push_str("{\"id\":")
+    push_new_id(mut json, s.now_ms)
+    json.push_str(",\"object\":\"chat.completion.chunk\",\"created\":")
+    json.push_i64(s.now_ms / 1000)
+    push_choice_start(mut json, s)
+    json.push_str("\"reasoning_details\":[")
+}
+
+/// A piece of a content block: text, thinking, its signature or arguments of a call.
+priv fn add_piece(mut s: gateway.stream.Stream, event: std.json.DocNode, mut json: std.bytes.Bytes) fails { gateway.completion.Fault } {
+    let .Some(delta) = event.get("delta") else {
+        open_chunk(mut json, s, event, false)
+        return
+    }
+    let kind = text_at(delta, "type")
+    if !has_text(event) && kind == "signature_delta" && delta.get("signature") is .Some(node) && node.as_str_bytes() is .Some(signature) {
+        let index = block_index(event)?
+        open_signed_chunk(mut json, s)
+        let thought = take_thought(mut s.anthropic, index)
+        push_thought(mut json, provider_of(s), thought, signature, index)
+        json.push_str("],\"role\":\"assistant\"},\"finish_reason\":null}]}")
+        return
+    }
+    open_chunk(mut json, s, event, false)
+    if add_text(mut s, event, mut json)? { return }
+    if kind == "thinking_delta" {
+        if !gateway.completion.is_truthy(delta.get("thinking")) { return }
+        let .Some(node) = delta.get("thinking") else { return }
+        let .Some(thought) = node.as_str_bytes() else { fail .Unsupported }
+        json.push_str("\"reasoning\":")
+        gateway.js.push_bytes(mut json, thought)
+        json.push_byte(',')
+        extend_thought(mut s.anthropic, block_index(event)?, thought)
+        gateway.stream.add_reasoning(mut s, thought)
+    } else if kind == "input_json_delta" || delta.get("partial_json") is .Some(_) {
+        add_arguments(mut s, block_index(event)?, gateway.completion.present(delta, "partial_json"), mut json)?
+    }
+}
+
+priv fn add_arguments(mut s: gateway.stream.Stream, index: u64, piece: Option<std.json.DocNode>, mut json: std.bytes.Bytes) fails { gateway.completion.Fault } {
+    json.push_str("\"tool_calls\":[{\"index\":")
+    json.push_u64(index)
+    json.push_str(",\"function\":{\"arguments\":")
+    let has_more = false
+    if piece is .Some(node) {
+        let .Some(arguments) = node.as_str_bytes() else { fail .Unsupported }
+        gateway.js.push_bytes(mut json, arguments)
+        gateway.stream.extend_call_at(mut s, index, arguments)
+        has_more = arguments.len() > 0
+    } else {
+        json.push_str("\"\"")
+    }
+    for call in s.anthropic.calls {
+        if !has_more || call.index != index { continue }
+        json.push_str(",\"name\":")
+        gateway.js.push_str(mut json, call.name)
+        json.push_str("},\"id\":")
+        gateway.js.push_str(mut json, call.id)
+        json.push_str(",\"type\":\"function\"}],")
+        return
+    }
+    json.push_str("}}],")
+    if s.anthropic.calls.len() == 0 {
+        // Arguments of a call that never began. TypeScript logs an empty list for them.
+        let none = std.json.Doc.parse("[]") catch { std.json.Bad { .. } => return }
+        gateway.stream.add_calls(mut s, none.root())?
+    }
+}
+
+priv fn extend_thought(mut state: State, index: u64, text: [u8]) {
+    for thought in mut state.thoughts {
+        if thought.index == index {
+            thought.text.push_bytes(text)
+            return
+        }
+    }
+    let first = std.bytes.Bytes.with_capacity(text.len())
+    first.push_bytes(text)
+    state.thoughts.push(OpenThought { index, text: move first })
+}
+
+/// The thinking of a block that got its signature.
+priv fn take_thought(mut state: State, index: u64) -> std.bytes.Bytes {
+    for at in 0..state.thoughts.len() {
+        if state.thoughts[at].index != index { continue }
+        let found = state.thoughts.swap_remove(at) catch { std.NotFound { .. } => return std.bytes.Bytes.new() }
+        return move found.text
+    }
+    std.bytes.Bytes.new()
+}
+
+/// The token counts of one event.
+priv struct Counts {
+    usage: gateway.types.Usage,
+    /// Whether the client is told about the prompt and about the completion.
+    shows_prompt: bool,
+    shows_completion: bool,
+}
+
+/// `message.usage`, else `usage`.
+priv fn event_counts(event: std.json.DocNode) -> Option<Counts> fails { gateway.completion.Fault } {
+    if gateway.completion.present(event, "message") is .Some(message) && gateway.completion.present(message, "usage") is .Some(node) { return counts_in(node)? }
+    if gateway.completion.present(event, "usage") is .Some(node) { return counts_in(node)? }
+    .None
+}
+
+priv fn counts_in(node: std.json.DocNode) -> Option<Counts> fails { gateway.completion.Fault } {
+    if !gateway.completion.is_truthy(.Some(node)) { return .None }
+    let usage = read_usage(node)?
+    let shows_prompt = node.get("input_tokens") is .Some(_) || node.get("cache_creation_input_tokens") is .Some(_) || node.get("cache_read_input_tokens") is .Some(_)
+    if node.get("output_tokens") is .Some(tokens) && tokens.is_null() { fail .Unsupported }
+    if !shows_prompt && node.get("cache_creation") is .None {
+        usage.prompt_tokens = .None
+        usage.cached_tokens = .None
+        usage.cache_write_tokens = .None
+    }
+    let shows_completion = usage.completion_tokens is .Some(_)
+    .Some(Counts { usage: move usage, shows_prompt, shows_completion })
+}
+
+/// The usage of a chunk (`normalizeAnthropicUsage`).
+priv fn push_counts(mut json: std.bytes.Bytes, counts: Option<Counts>) {
+    let .Some(found) = counts else {
+        json.push_str("null")
+        return
+    }
+    if !found.shows_prompt && !found.shows_completion {
+        json.push_str("null")
+        return
+    }
+    let prompt = found.usage.prompt_tokens ?? 0
+    let completion = found.usage.completion_tokens ?? 0
+    json.push_byte('{')
+    if found.shows_prompt {
+        json.push_str("\"prompt_tokens\":")
+        json.push_u64(prompt)
+        json.push_byte(',')
+    }
+    if found.shows_completion {
+        json.push_str("\"completion_tokens\":")
+        json.push_u64(completion)
+        json.push_byte(',')
+    }
+    if found.shows_prompt && found.shows_completion {
+        json.push_str("\"total_tokens\":")
+        json.push_u64(prompt + completion)
+        json.push_byte(',')
+    }
+    json.push_str("\"prompt_tokens_details\":{\"cached_tokens\":")
+    json.push_u64(if found.shows_prompt { found.usage.cached_tokens ?? 0 } else { 0 })
+    let written = if found.shows_prompt { found.usage.cache_write_tokens ?? 0 } else { 0 }
+    if written > 0 {
+        json.push_str(",\"cache_write_tokens\":")
+        json.push_u64(written)
+        json.push_str(",\"cache_creation_tokens\":")
+        json.push_u64(written)
+    }
+    json.push_str("}}")
+}
+
+/// Takes over what an event counted. Once there is a finish reason, missing counts are estimated.
+priv fn count(mut s: gateway.stream.Stream, counts: Option<Counts>) {
+    if counts is .Some(found) {
+        if found.usage.prompt_tokens is .Some(_) { s.usage.prompt_tokens = found.usage.prompt_tokens }
+        if found.usage.completion_tokens is .Some(_) { s.usage.completion_tokens = found.usage.completion_tokens }
+        if found.usage.reasoning_tokens is .Some(_) { s.usage.reasoning_tokens = found.usage.reasoning_tokens }
+        if found.usage.cached_tokens is .Some(_) { s.usage.cached_tokens = found.usage.cached_tokens }
+        if found.usage.cache_write_tokens is .Some(_) { s.usage.cache_write_tokens = found.usage.cache_write_tokens }
+        if found.usage.cache_write_5m_tokens is .Some(_) { s.usage.cache_write_5m_tokens = found.usage.cache_write_5m_tokens }
+        if found.usage.cache_write_1h_tokens is .Some(_) { s.usage.cache_write_1h_tokens = found.usage.cache_write_1h_tokens }
+    }
+    let prompt = s.usage.prompt_tokens ?? 0
+    let completion = s.usage.completion_tokens ?? 0
+    if s.finish_reason is .Some(_) && (prompt == 0 || completion == 0) {
+        if prompt == 0 { prompt = s.prompt_estimate }
+        if completion == 0 { completion = gateway.completion.estimate_tokens(gateway.stream.response_size(s)) }
+        s.usage.prompt_tokens = .Some(prompt)
+        s.usage.completion_tokens = .Some(completion)
+    }
+    if s.usage.prompt_tokens is .Some(_) && s.usage.completion_tokens is .Some(_) { s.usage.total_tokens = .Some(prompt + completion) }
+}

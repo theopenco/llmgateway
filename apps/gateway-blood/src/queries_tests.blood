@@ -127,6 +127,7 @@ priv fn build(case: std.json.DocNode) -> gateway.queries.Query fails { Broken } 
         "carrier_margins" => gateway.queries.carrier_margins(provider, model),
         "score_multipliers" => gateway.queries.score_multipliers(provider, model),
         "managed_provider_keys" => gateway.queries.managed_provider_keys(provider),
+        "provider_key_caps" => gateway.queries.provider_key_caps(string(set, "key")?),
         "content_filter_setting" => gateway.queries.content_filter_setting(),
         "caching_settings" => gateway.queries.caching_settings(project),
         "provider_metrics" => gateway.queries.provider_metrics(model, integer(case, "now")?),
@@ -175,7 +176,7 @@ test "every statement, param, key and cache command equals drizzle's" {
             assert gateway.queries.rows_json(oids(field(case, "oids")?), cells(field(case, "rows")?))? == rows
             checked += 1
         }
-        assert checked == 61
+        assert checked == 63
     }
 }
 

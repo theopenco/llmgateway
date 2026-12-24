@@ -127,7 +127,6 @@ export const completions = [
 	[
 		"no total",
 		completion(hello, { usage: { prompt_tokens: 27, completion_tokens: 16 } }),
-		(traits) => !traits.sumsTotalTokens,
 	],
 	["end turn", completion(hello, {}, "end_turn")],
 	["length", completion(hello, {}, "length")],

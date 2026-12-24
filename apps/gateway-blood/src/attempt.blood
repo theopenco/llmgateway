@@ -1,0 +1,1088 @@
+/// The provider's work: where the request goes and with which key, what comes back, and what is tried
+/// next when nothing good did. The decisions are [[gateway.retry]]'s, the texts [[gateway.failure]]'s.
+namespace gateway.attempt
+
+/// Which question the search for a key answers.
+@derive(Copy, Eq, Show)
+pub enum Purpose {
+    /// The first attempt.
+    First,
+    /// The same provider again, see [[gateway.retry.Next]].
+    Same,
+    /// Another provider.
+    Other,
+}
+
+pub struct Attempt {
+    /// Position of the deployment in `r.routes`.
+    pub route: u64 = 0,
+    /// The provider was asked. From here on the request is no longer refused.
+    pub called: bool = false,
+    /// A failed attempt is in the log, so TypeScript cannot start over.
+    pub logged: bool = false,
+    pub purpose: Purpose = .First,
+    pub endpoint: Option<gateway.endpoint.Endpoint> = .None,
+    pub run: gateway.retry.Run = gateway.retry.Run.new(0, 0),
+    pub failed: Option<gateway.retry.Failed> = .None,
+    /// What follows the failed attempt, and the key and address it was given.
+    pub next: gateway.retry.Next = .GiveUp,
+    pub spare: Option<gateway.purse.Key> = .None,
+    priv spare_endpoint: Option<gateway.endpoint.Endpoint> = .None,
+    /// The deployment that failed last, while another one is looked for, and the one that is tried.
+    pub last: u64 = 0,
+    priv picked_provider: str = "",
+    priv picked_location: Option<str> = .None,
+    /// Every attempt so far, as the caller and the log see them.
+    pub list: Vec<gateway.choose.Attempt> = [],
+    /// Where to go once an access token was bought.
+    priv then: gateway.chat.Step = .GateKey,
+    priv account: Option<gateway.gcp.ServiceAccount> = .None,
+    // The attempt that runs.
+    pub client_request_id: str = "",
+    /// Milliseconds since the epoch at which the provider was called.
+    pub called_ms: i64 = 0,
+    pub finished_ms: i64 = 0,
+    pub first_token_ms: Option<i64> = .None,
+    pub first_reasoning_ms: Option<i64> = .None,
+    pub upstream_request_id: Option<str> = .None,
+    pub upstream_length: Option<u64> = .None,
+    pub status: u16 = 0,
+    priv status_text: str = "",
+    /// The header lines of an answer with an error status.
+    priv lines: std.bytes.Bytes = std.bytes.Bytes.new(),
+    pub stream: gateway.stream.Stream = gateway.stream.Stream.new("", 0),
+    pub body: std.bytes.Bytes = std.bytes.Bytes.new(),
+    pub reply: Option<gateway.completion.Reply> = .None,
+    pub verdict: Option<gateway.completion.Verdict> = .None,
+    /// How the connection broke after the client had seen part of the answer.
+    pub broken: Option<gateway.failure.Cause> = .None,
+    /// The client left while the provider was working.
+    pub canceled: bool = false,
+    /// Part of the provider's stream has arrived.
+    pub streaming: bool = false,
+    pub pinged_ms: i64 = 0,
+}
+
+pub fn Attempt.new() -> Attempt { Attempt {} }
+
+/// How often TypeScript writes a comment into an open stream.
+priv const PING_MS: i64 = 15_000
+priv const MAX_REQUEST_ID: u64 = 255
+
+pub fn provider_of(r: gateway.server.Reactor, c: gateway.chat.Chat) -> str { r.routes[c.attempt.route].provider_id.clone() }
+
+pub fn model_of(r: gateway.server.Reactor, c: gateway.chat.Chat) -> str { r.routes[c.attempt.route].model.id.clone() }
+
+/// The region keys are looked up for. A retry asks for the one the first attempt ended up in.
+pub fn zone_of(r: gateway.server.Reactor, c: gateway.chat.Chat) -> Option<str> {
+    if c.attempt.purpose is .Same { r.routes[c.attempt.route].location.clone() } else { r.routes[c.attempt.route].mapping.location.clone() }
+}
+
+// The deployment
+
+/// Whether this gateway can serve the deployment at `route` at all.
+priv fn is_served(r: gateway.server.Reactor, route: u64) -> bool {
+    r.routes[route].mapping.native && r.routes[route].mapping.endpoint is .Some(_) && r.priced[route]
+}
+
+/// Takes the deployment that was chosen. False when TypeScript has to serve it.
+pub fn choose_route(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat) -> bool {
+    c.attempt.route = r.offsets[c.choice.model] + c.choice.used
+    if !is_served(r, c.attempt.route) {
+        gateway.chat.stop(mut c, "deployment that is not ported")
+        return false
+    }
+    // What TypeScript refuses it refuses later, after checks that come first.
+    if refusal_of(r, c) is .None && !takes(r, c) {
+        gateway.chat.stop(mut c, "request this API's module does not write")
+        return false
+    }
+    true
+}
+
+/// Moves to the region the organization's own key is bound to, for a deployment that is offered in
+/// several and was chosen without one.
+pub fn settle_zone(r: gateway.server.Reactor, mut c: gateway.chat.Chat, row: gateway.credentials.KeyRow) {
+    let route = r.routes[c.attempt.route]
+    if route.mapping.location is .Some(_) { return }
+    let model = r.catalogue.models[c.choice.model]
+    if !(model.providers.any { mapping => mapping.provider_id == route.provider_id && mapping.location is .Some(_) }) { return }
+    let zone: Option<str> = .None
+    if r.catalogue.provider(route.provider_id) is .Some(provider) && provider.credentials is .Some(access) { zone = gateway.credentials.zone_of(row, access) }
+    if deployment(r, c, route.provider_id, zone) is .Some(at) && is_served(r, r.offsets[c.choice.model] + at) {
+        c.choice.used = at
+        c.attempt.route = r.offsets[c.choice.model] + at
+    } else {
+        gateway.chat.stop(mut c, "region without a deployment")
+    }
+}
+
+priv fn deployment(r: gateway.server.Reactor, c: gateway.chat.Chat, provider: str, location: Option<str>) -> Option<u64> {
+    let model = r.catalogue.models[c.choice.model]
+    for i in 0..model.providers.len() {
+        if model.providers[i].provider_id == provider && r.routes[r.offsets[c.choice.model] + i].location == location { return .Some(i) }
+    }
+    for i in 0..model.providers.len() { if model.providers[i].provider_id == provider && model.providers[i].location == location { return .Some(i) } }
+    .None
+}
+
+/// Whether the module of the deployment's API writes the request the way TypeScript does.
+pub fn takes(r: gateway.server.Reactor, c: gateway.chat.Chat) -> bool { gateway.wire.takes(c.request, r.routes[c.attempt.route]) }
+
+/// What TypeScript refuses because of the deployment that was chosen.
+pub fn refusal_of(r: gateway.server.Reactor, c: gateway.chat.Chat) -> Option<gateway.auth.Refusal> {
+    let route = r.routes[c.attempt.route]
+    let model: str = route.model.id.clone()
+    if c.request.max_tokens is .Some(asked) && gateway.refuse.max_tokens(asked, route.mapping.max_output, model, false) is .Some(refusal) { return .Some(refusal) }
+    if c.request.stream && !route.mapping.streaming { return .Some(gateway.refuse.no_streaming(model, route.provider_id)) }
+    if c.request.effort is .Some(_) && !gateway.wire.takes_effort(route) { return .Some(gateway.refuse.no_effort(model, route.provider_id)) }
+    if gateway.wire.named_max_tokens(c.request, route) is .Some(sent) { return gateway.refuse.max_tokens(sent, route.mapping.max_output, model, true) }
+    .None
+}
+
+pub fn stripped(r: gateway.server.Reactor, c: gateway.chat.Chat) -> Vec<str> {
+    gateway.chat_request.stripped_parameters(c.request, r.routes[c.attempt.route].mapping)
+}
+
+pub fn binds_reasoning(r: gateway.server.Reactor, c: gateway.chat.Chat) -> bool {
+    let at = c.attempt.route - r.offsets[c.choice.model]
+    if r.catalogue.models[c.choice.model].providers[at].routing is .Some(facts) { facts.encrypted_reasoning } else { false }
+}
+
+/// Notes that `provider` was used, or skipped, although its rate limit is used up.
+pub fn flag(mut c: gateway.chat.Chat, provider: str) {
+    let .Some(trace) = std.mem.take(mut c.choice.trace) else { return }
+    let t = trace
+    t.flag_provider(provider)
+    c.choice.trace = .Some(t)
+}
+
+// The address and the key
+
+/// Where a request goes with `key`. `None` when only TypeScript can tell, and also when the organization
+/// named the host: TypeScript then checks every address it connects to.
+priv fn aim(r: gateway.server.Reactor, route: u64, key: gateway.purse.Key, streaming: bool) -> Option<gateway.endpoint.Endpoint> {
+    let .Some(provider) = r.catalogue.provider(r.routes[route].provider_id) else { return .None }
+    let .Some(access) = provider.credentials else { return .None }
+    let .Some(endpoint) = gateway.endpoint.resolve(r.routes[route].mapping, access, key.credential, r.cfg.environment, streaming) else { return .None }
+    if endpoint.guarded || endpoint.projectless is .Some(_) || key.credential.forwards_cache_control { return .None }
+    .Some(endpoint)
+}
+
+/// Whether the key itself is a service account that buys the token to be sent.
+pub fn buys_token(r: gateway.server.Reactor, c: gateway.chat.Chat) -> bool {
+    if r.catalogue.provider(r.routes[c.attempt.route].provider_id) is .Some(provider) && provider.credentials is .Some(access) { access.service_account } else { false }
+}
+
+/// Works out where the first attempt goes. False when only TypeScript can tell.
+pub fn aim_first(r: gateway.server.Reactor, mut c: gateway.chat.Chat) -> bool {
+    let .Some(key) = c.purse.key else { return false }
+    c.attempt.endpoint = aim(r, c.attempt.route, key, c.request.stream)
+    if c.attempt.endpoint is .Some(_) { return true }
+    gateway.chat.stop(mut c, "address only TypeScript can tell")
+    false
+}
+
+/// Gets the access token of the service account that was found, then goes to `then`: from memory, from
+/// Redis, or from Google.
+pub fn ask_token(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, then: gateway.chat.Step)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random }
+{
+    c.attempt.then = then
+    let json: str = if c.attempt.spare is .Some(key) { key.credential.key.clone() } else if c.purse.key is .Some(key) { key.credential.key.clone() } else { "" }
+    let parsed: Option<gateway.gcp.ServiceAccount> = (try gateway.gcp.parse_account(json)).ok()
+    let .Some(account) = parsed else {
+        no_token(mut r, mut c, f)
+        return
+    }
+    let name = gateway.gcp.cache_key(account, r.cfg.hash_secrets[0])
+    c.attempt.account = .Some(account)
+    if r.tokens.lookup(name) is .Some(kept) && kept.is_fresh(r.now_ms) {
+        use_token(mut c, kept.token)
+        gateway.chat.go(mut r, mut c, f, then)
+        return
+    }
+    gateway.chat.to(r, mut c, .Token)
+    gateway.chat.command(mut r, f, ["get", name], gateway.chat.TOKEN_REPLY)
+}
+
+priv fn use_token(mut c: gateway.chat.Chat, token: str) {
+    if std.mem.take(mut c.attempt.spare) is .Some(key) {
+        let k = key
+        k.credential.access_token = .Some(token.clone())
+        c.attempt.spare = .Some(k)
+    } else if std.mem.take(mut c.purse.key) is .Some(key) {
+        let k = key
+        k.credential.access_token = .Some(token.clone())
+        c.purse.key = .Some(k)
+    }
+}
+
+pub fn take_token(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, tape: redis.RespTape, root: u64) {
+    let .Some(value) = gateway.reads.reply_bytes(tape, root) else { return }
+    if gateway.gcp.parse_entry(std.text.from_utf8_lossy(value)) is .Some(token) && token.is_fresh(r.now_ms) { keep_token(mut r, mut c, token) }
+}
+
+priv fn keep_token(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, token: gateway.gcp.Token) {
+    if c.attempt.account is .Some(account) { r.tokens.insert(gateway.gcp.cache_key(account, r.cfg.hash_secrets[0]), token.clone()) }
+    use_token(mut c, token.token)
+    c.attempt.account = .None
+}
+
+/// Neither memory nor Redis has a token, so Google is asked for one.
+priv fn buy_token(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    gateway.chat.to(r, mut c, .Buying)
+    let to = if r.proxy == gateway.server.NONE { gateway.server.origin_at(mut r, gateway.gcp.TOKEN_HOST, 443, true) } else { r.proxy }
+    if !gateway.server.waits_for_address(mut r, to, f) { send_token_request(mut r, mut c, f) }
+}
+
+priv fn send_token_request(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let form: Option<str> = if c.attempt.account is .Some(account) { (try gateway.gcp.token_request(account, r.now_ms)).ok() } else { .None }
+    let to = if r.proxy == gateway.server.NONE { gateway.server.origin_at(mut r, gateway.gcp.TOKEN_HOST, 443, true) } else { r.proxy }
+    let linked: Option<u64> = if form is .Some(_) { gateway.server.open_link(mut r, to, f, r.cfg.plain_timeout_ms) } else { .None }
+    let .Some(l) = linked else {
+        no_token(mut r, mut c, f)
+        return
+    }
+    let body: str = form ?? ""
+    c.attempt.body.clear()
+    let tx = std.mem.replace(mut r.links[l].tx, std.bytes.Bytes.new())
+    tx.push_str("POST ")
+    if r.proxy != gateway.server.NONE {
+        tx.push_str("https://")
+        tx.push_str(gateway.gcp.TOKEN_HOST)
+    }
+    tx.push_str(gateway.gcp.TOKEN_PATH)
+    tx.push_str(" HTTP/1.1\r\nhost: ")
+    tx.push_str(gateway.gcp.TOKEN_HOST)
+    tx.push_str("\r\nconnection: keep-alive\r\nContent-Type: application/x-www-form-urlencoded")
+    push_fetch_headers(mut tx)
+    let span = gateway.ids.hex_id(mut r.entropy, 8)
+    push_trace(mut tx, c, span)
+    tx.push_str("\r\ncontent-length: ")
+    tx.push_u64(body.len())
+    tx.push_str("\r\n\r\n")
+    tx.push_str(body)
+    r.links[l].tx = tx
+    if !gateway.server.send_link(mut r, l) {
+        gateway.server.drop_link(mut r, l)
+        no_token(mut r, mut c, f)
+    }
+}
+
+priv fn bought(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let body = std.mem.replace(mut c.attempt.body, std.bytes.Bytes.new()).into_str_lossy()
+    let token: Option<gateway.gcp.Token> = (try gateway.gcp.parse_token(c.attempt.status, body, r.now_ms)).ok()
+    c.attempt.status = 0
+    let .Some(fresh) = token else {
+        if c.attempt.purpose is .First {
+            c.attempt.account = .None
+            gateway.chat.refuse(mut c, gateway.refuse.unexpected())
+            gateway.chat.advance(mut r, mut c, f)
+            return
+        }
+        no_token(mut r, mut c, f)
+        return
+    }
+    if c.attempt.account is .Some(account) {
+        gateway.chat.send(mut r, gateway.gcp.store_command(gateway.gcp.cache_key(account, r.cfg.hash_secrets[0]), fresh, r.now_ms))
+    }
+    keep_token(mut r, mut c, fresh)
+    let then = c.attempt.then
+    gateway.chat.go(mut r, mut c, f, then)
+}
+
+/// Google cannot be asked. TypeScript may tell more about it to the caller; a retry looks elsewhere.
+priv fn no_token(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    c.attempt.account = .None
+    if c.attempt.purpose is .First {
+        gateway.chat.stop(mut c, "service account without a token")
+        gateway.chat.advance(mut r, mut c, f)
+        return
+    }
+    c.attempt.spare = .None
+    resolved(mut r, mut c, f)
+}
+
+// Sending
+
+/// Everything before the provider is settled: calls it. The client of a stream gets its response head
+/// now, not with the first token.
+pub fn begin(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    c.attempt.run = gateway.retry.Run.new(r.cfg.max_retries, r.cfg.same_key_retries)
+    c.attempt.pinged_ms = r.now_ms
+    if c.request.stream && origin_of(mut r, c) != gateway.server.NONE { gateway.ending.open_stream(mut r, c, f) }
+    call(mut r, mut c, f)
+}
+
+priv fn origin_of(mut r: gateway.server.Reactor, c: gateway.chat.Chat) -> u64 {
+    if r.proxy != gateway.server.NONE { return r.proxy }
+    if c.attempt.endpoint is .Some(endpoint) { gateway.server.origin_at(mut r, endpoint.host, endpoint.port, endpoint.secure) } else { gateway.server.NONE }
+}
+
+priv fn call(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let origin = origin_of(mut r, c)
+    if origin == gateway.server.NONE {
+        gateway.chat.stop(mut c, "no address")
+        gateway.ending.hand_over(mut r, mut c, f)
+        return
+    }
+    gateway.chat.to(r, mut c, .Address)
+    if !gateway.server.waits_for_address(mut r, origin, f) { send(mut r, mut c, f) }
+}
+
+/// The address a request waited for is known, or DNS has no answer.
+pub fn on_address(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, known: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if c.step is .Buying {
+        if known { send_token_request(mut r, mut c, f) } else { no_token(mut r, mut c, f) }
+    } else if c.step is .Address {
+        if known {
+            send(mut r, mut c, f)
+        } else {
+            ready(mut r, mut c)
+            failed(mut r, mut c, f, gateway.failure.unconnected(.Unresolved, peer_of(r, c)))
+        }
+    }
+}
+
+priv fn peer_of(r: gateway.server.Reactor, c: gateway.chat.Chat) -> gateway.failure.Peer {
+    let .Some(endpoint) = c.attempt.endpoint else { return gateway.failure.Peer {} }
+    let (host, port): (str, u16) = if r.proxy == gateway.server.NONE { (endpoint.host.clone(), endpoint.port) } else { (r.origins[r.proxy].host.clone(), r.origins[r.proxy].port) }
+    let address: str = ""
+    for origin in r.origins {
+        if origin.host == host && origin.port == port && origin.addr is .Some(addr) { address = addr.ip().text() }
+    }
+    gateway.failure.Peer { host, address, port: port.to_u64(), connect_timeout_ms: r.cfg.connect_timeout_ms }
+}
+
+/// Forgets the attempt before, so that nothing of it ends up in the log row of this one.
+priv fn ready(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat) needs { std.sys.Random } {
+    let client_id: str = "lgr_"
+    gateway.ids.push_short_id(mut r.entropy, mut client_id, 20)
+    c.attempt.client_request_id = client_id
+    c.attempt.called = true
+    c.attempt.called_ms = r.now_ms
+    c.attempt.first_token_ms = .None
+    c.attempt.first_reasoning_ms = .None
+    c.attempt.upstream_request_id = .None
+    c.attempt.upstream_length = .None
+    c.attempt.status = 0
+    c.attempt.status_text = ""
+    c.attempt.lines.clear()
+    c.attempt.body.clear()
+    c.attempt.failed = .None
+    c.attempt.streaming = false
+}
+
+priv fn send(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    ready(mut r, mut c)
+    gateway.chat.to(r, mut c, .Upstream)
+    if r.flights[f].conn == gateway.server.NONE {
+        cancel(mut r, mut c, f)
+        return
+    }
+    let route = c.attempt.route
+    let streaming = c.request.stream
+    let timeout = if streaming { r.cfg.streaming_timeout_ms } else { r.cfg.plain_timeout_ms }
+    let origin = origin_of(mut r, c)
+    let .Some(l) = gateway.server.open_link(mut r, origin, f, timeout) else {
+        failed(mut r, mut c, f, gateway.failure.unconnected(.Refused, peer_of(r, c)))
+        return
+    }
+    let child_span = gateway.ids.hex_id(mut r.entropy, 8)
+    let with = outgoing(r, c)
+    r.scratch.clear()
+    gateway.wire.push_body(mut r.scratch, c.request, r.routes[route], with)
+    let tx = std.mem.replace(mut r.links[l].tx, std.bytes.Bytes.new())
+    if c.attempt.endpoint is .Some(endpoint) {
+        tx.push_str("POST ")
+        if r.proxy != gateway.server.NONE {
+            tx.push_str(if endpoint.secure { "https://" } else { "http://" })
+            tx.push_str(endpoint.authority)
+        }
+        tx.push_str(endpoint.path)
+        tx.push_str(" HTTP/1.1\r\nhost: ")
+        tx.push_str(endpoint.authority)
+        tx.push_str("\r\nconnection: keep-alive\r\nx-request-id: ")
+        tx.push_str(c.request_id)
+        if endpoint.client_request_id_header is .Some(name) {
+            tx.push_str("\r\n")
+            tx.push_str(name)
+            tx.push_str(": ")
+            tx.push_str(c.attempt.client_request_id)
+        }
+        tx.push_str(endpoint.headers)
+    }
+    tx.push_str("\r\nContent-Type: application/json")
+    gateway.wire.push_headers(mut tx, c.request, r.routes[route], with)
+    push_fetch_headers(mut tx)
+    push_trace(mut tx, c, child_span)
+    tx.push_str("\r\ncontent-length: ")
+    tx.push_u64(r.scratch.len())
+    tx.push_str("\r\n\r\n")
+    tx.push_bytes(r.scratch)
+    r.links[l].tx = tx
+    if streaming { c.attempt.stream = gateway.stream.Stream.for_route(c.request, r.routes[route], gateway.ids.word(mut r.entropy)) }
+    if !gateway.server.send_link(mut r, l) {
+        gateway.server.drop_link(mut r, l)
+        on_broken(mut r, mut c, f, .Reset)
+    }
+}
+
+/// What `fetch` in Node.js sends, except that nothing here can undo compression.
+priv fn push_fetch_headers(mut tx: std.bytes.Bytes) {
+    tx.push_str("\r\naccept: */*\r\naccept-language: *\r\nsec-fetch-mode: cors\r\nuser-agent: node\r\naccept-encoding: identity")
+}
+
+/// Makes the call a part of the caller's trace.
+priv fn push_trace(mut tx: std.bytes.Bytes, c: gateway.chat.Chat, span: str) {
+    tx.push_str("\r\nx-cloud-trace-context: ")
+    tx.push_str(c.trace_id)
+    tx.push_byte('/')
+    tx.push_u64(gateway.ids.hex_value(span))
+    tx.push_str(if c.sampled { ";o=1\r\ntraceparent: 00-" } else { ";o=0\r\ntraceparent: 00-" })
+    tx.push_str(c.trace_id)
+    tx.push_byte('-')
+    tx.push_str(span)
+    tx.push_str(if c.sampled { "-01" } else { "-00" })
+}
+
+/// What the body needs besides the request.
+priv fn outgoing(r: gateway.server.Reactor, c: gateway.chat.Chat) -> gateway.types.Outgoing {
+    let safety: Option<str> = .None
+    if c.purse.key is .Some(key) && key.credential.forwards_safety_identifier && !(key.credential.kind is .Own) && c.organization is .Some(o) {
+        safety = .Some(o.safety_identifier.clone())
+    }
+    let key: Option<str> = if c.request.prompt_cache_key is .Some(own) { .Some(own.clone()) } else { c.session_id.clone() }
+    gateway.types.Outgoing {
+        safety_identifier: safety,
+        organization_id: c.organization_id.clone(),
+        project_id: c.project_id.clone(),
+        prompt_cache_key: if key is .Some(text) { .Some(gateway.responses.hash_cache_key(r.cfg.hash_secrets[0], text)) } else { .None },
+        cache_mode: c.purse.cache_mode.clone(),
+        cache_ttl: c.purse.cache_ttl.clone(),
+        model: if c.attempt.endpoint is .Some(endpoint) { endpoint.model.clone() } else { "" },
+        signatures: c.purse.signatures.clone(),
+        rejected_thinking: c.purse.rejected_thinking.clone(),
+        without_thinking: c.attempt.run.drops_thinking,
+    }
+}
+
+// The answer
+
+/// The response head of the exchange that runs, with the provider or with Google's token service.
+pub fn on_head(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, l: u64, f: u64, head: http.ReplyHeadSpan) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let lines = r.links[l].rx.view_of()[head.head_start..head.head_end]
+    let encoded = if gateway.upstream.header(lines, "content-encoding") is .Some(kind) { kind.len() > 0 && !std.bytes.eq(kind, "identity") } else { false }
+    let good = head.status >= 200 && head.status <= 299
+    c.attempt.status = head.status
+    if c.step is .Upstream {
+        if names_requests(c) && gateway.upstream.header(lines, "x-request-id") is .Some(value) && value.len() > 0 && value.len() <= MAX_REQUEST_ID && gateway.chat.printable(value) {
+            c.attempt.upstream_request_id = (try std.bytes.to_str(value)).ok()
+        }
+        if gateway.upstream.header(lines, "content-length") is .Some(value) { c.attempt.upstream_length = (try std.num.parse_u64(std.bytes.to_str(value) ?? "")).ok() }
+        if !good {
+            c.attempt.lines.push_bytes(lines)
+            c.attempt.status_text = std.text.from_utf8_lossy(gateway.upstream.reason_phrase(r.links[l].rx, head.head_start))
+        }
+    }
+    r.links[l].rx.consume(head.body_start)
+    if !(c.step is .Upstream) { return }
+    if encoded {
+        // Nothing here can unpack it, although nothing asked for it.
+        gateway.server.drop_link(mut r, l)
+        give_up(mut r, mut c, f, "compressed answer", gateway.failure.unfinished(.Garbled, head.status.to_u64()))
+        return
+    }
+    if gateway.retry.is_redirect(head.status.to_u64()) {
+        gateway.server.drop_link(mut r, l)
+        failed(mut r, mut c, f, gateway.retry.redirected())
+        return
+    }
+    if good && c.request.stream && r.links[l].framing is .Empty {
+        gateway.server.release_link(mut r, l)
+        if head.status == 204 { failed(mut r, mut c, f, gateway.retry.missing_body()) } else { on_events_end(mut r, mut c, f) }
+    }
+}
+
+/// Whether the provider takes an id of ours for the request. Only then is its own logged.
+pub fn names_requests(c: gateway.chat.Chat) -> bool { if c.attempt.endpoint is .Some(endpoint) { endpoint.client_request_id_header is .Some(_) } else { false } }
+
+/// Leaves a request nobody here can finish to TypeScript, or ends it as failed when it is too late for that.
+priv fn give_up(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, why: str, move why_not: gateway.retry.Failed)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random }
+{
+    if can_hand_over(r, c, f) {
+        gateway.chat.stop(mut c, why)
+        gateway.ending.hand_over(mut r, mut c, f)
+    } else {
+        failed(mut r, mut c, f, move why_not)
+    }
+}
+
+priv fn can_hand_over(r: gateway.server.Reactor, c: gateway.chat.Chat, f: u64) -> bool {
+    !c.attempt.logged && !(r.flights[f].sent is .Body) && r.flights[f].conn != gateway.server.NONE && r.fallback != gateway.server.NONE
+}
+
+pub fn on_body(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, l: u64, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if !(c.step is .Upstream || c.step is .Buying) {
+        // The stream said it was done before its connection did; the rest is framing.
+        r.body.clear()
+        if r.links[l].take_body(mut r.body) is .More { return }
+        gateway.server.release_link(mut r, l)
+        return
+    }
+    if c.step is .Upstream && c.request.stream && c.attempt.status >= 200 && c.attempt.status <= 299 {
+        r.body.clear()
+        let state = r.links[l].take_body(mut r.body)
+        if state is .Bad {
+            gateway.server.drop_link(mut r, l)
+            on_broken(mut r, mut c, f, .Garbled)
+            return
+        }
+        on_events(mut r, mut c, f, state is .Done)
+        if state is .Done && r.flights[f].link == l && r.links[l].owner == f { gateway.server.release_link(mut r, l) }
+        return
+    }
+    match r.links[l].take_body(mut c.attempt.body) {
+        .More => {},
+        .Bad => {
+            gateway.server.drop_link(mut r, l)
+            on_broken(mut r, mut c, f, .Garbled)
+        },
+        .Done => {
+            gateway.server.release_link(mut r, l)
+            complete(mut r, mut c, f)
+        },
+    }
+}
+
+/// The provider closed a response that has no length of its own: that is its end.
+pub fn on_close(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, l: u64, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    r.links[l].keep = false
+    gateway.server.release_link(mut r, l)
+    if c.step is .Upstream && c.request.stream && c.attempt.status >= 200 && c.attempt.status <= 299 {
+        on_events_end(mut r, mut c, f)
+    } else if c.step is .Upstream || c.step is .Buying {
+        complete(mut r, mut c, f)
+    }
+}
+
+/// A whole body has arrived: Google's, an error's, or the answer.
+priv fn complete(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if c.step is .Buying {
+        bought(mut r, mut c, f)
+        return
+    }
+    c.attempt.finished_ms = r.now_ms
+    let route = c.attempt.route
+    let status = c.attempt.status.to_u64()
+    if status < 200 || status > 299 {
+        let answer = gateway.retry.answered(status, c.attempt.status_text, c.attempt.body, r.routes[route].mapping.wire is .Converse, c.attempt.lines)
+        failed(mut r, mut c, f, answer)
+        return
+    }
+    let found = try gateway.completion.read_answer(c.attempt.body, c.request, r.routes[route], r.now_ms, gateway.ids.word(mut r.entropy))
+    match move found {
+        .Ok(reply) => {
+            c.attempt.verdict = .Some(gateway.completion.judge(reply, gateway.completion.transport_of(r.routes[route]), status))
+            if r.routes[route].mapping.wire is .Google {
+                let signatures = gateway.google.signatures_in(reply.tool_calls ?? "[]")
+                gateway.purse.keep_signatures(mut r, signatures)
+            }
+            c.attempt.reply = .Some(move reply)
+            gateway.ending.ask_discounts(mut r, mut c, f, .BillDiscounts)
+        },
+        .Err(fault) => {
+            let answer = gateway.completion.rejection(c.attempt.body, status)
+            if fault is .Unsupported { give_up(mut r, mut c, f, "answer only TypeScript reads", answer) } else { failed(mut r, mut c, f, answer) }
+        },
+    }
+}
+
+priv fn on_events_end(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    r.body.clear()
+    on_events(mut r, mut c, f, true)
+}
+
+/// Turns the provider's events in `r.body` into the client's.
+priv fn on_events(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, last: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    c.attempt.stream.now_ms = r.now_ms
+    c.attempt.streaming = c.attempt.streaming || r.body.len() > 0
+    r.scratch.clear()
+    let progress = gateway.stream.feed(mut c.attempt.stream, r.body, mut r.scratch)
+    if last && (progress is .More || progress is .FirstToken) { progress = gateway.stream.end(mut c.attempt.stream, mut r.scratch) }
+    if c.attempt.stream.first_token && c.attempt.first_token_ms is .None { c.attempt.first_token_ms = .Some(r.now_ms - c.attempt.called_ms) }
+    if c.attempt.stream.reasoning.len() > 0 && c.attempt.first_reasoning_ms is .None {
+        c.attempt.first_reasoning_ms = .Some(r.now_ms - c.attempt.called_ms)
+    }
+    keep_reasoning(mut r, mut c)
+    match progress {
+        .More | .FirstToken => gateway.ending.send_events(mut r, f),
+        .Done => {
+            c.attempt.finished_ms = r.now_ms
+            gateway.ending.send_events(mut r, f)
+            c.attempt.verdict = .Some(judged(r, c))
+            gateway.ending.ask_discounts(mut r, mut c, f, .BillDiscounts)
+        },
+        .Defer => {
+            c.attempt.finished_ms = r.now_ms
+            let answer = c.attempt.stream.rejection.clone() ?? gateway.retry.broken_opening("terminated")
+            failed(mut r, mut c, f, answer)
+        },
+        .Failed => {
+            if c.attempt.stream.fault is .Some(.Unsupported) && can_hand_over(r, c, f) {
+                gateway.chat.stop(mut c, "stream only TypeScript reads")
+                gateway.ending.hand_over(mut r, mut c, f)
+                return
+            }
+            // Events that came before the fault still belong to the client.
+            gateway.ending.send_events(mut r, f)
+            break_off(mut r, mut c, f, .Content)
+        },
+    }
+}
+
+priv fn judged(r: gateway.server.Reactor, c: gateway.chat.Chat) -> gateway.completion.Verdict {
+    let route = r.routes[c.attempt.route]
+    gateway.stream.judge(c.attempt.stream, c.attempt.status.to_u64(), route.provider_id, route.model.id, r.now_ms, gateway.ending.retains(c))
+}
+
+/// The verdict on a stream whose connection broke.
+priv fn cut_off(r: gateway.server.Reactor, c: gateway.chat.Chat, cause: gateway.failure.Cause) -> gateway.completion.Verdict {
+    let route = r.routes[c.attempt.route]
+    let known = gateway.failure.details(cause, c.attempt.stream, route.provider_id, route.model.id, r.now_ms)
+    gateway.completion.Verdict {
+        finish_reason: .Some("upstream_error"),
+        unified: "upstream_error",
+        failed: true,
+        unbilled: true,
+        trouble: .Some(gateway.completion.Trouble { status: known.status, status_text: known.status_text, response_text: known.response_text }),
+    }
+}
+
+/// Remembers which key produced encrypted reasoning, and the signatures of Google's tool calls, before
+/// the client gets them.
+priv fn keep_reasoning(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat) {
+    if !c.attempt.stream.bound_reasoning.is_empty() {
+        let ids = std.mem.take(mut c.attempt.stream.bound_reasoning)
+        gateway.purse.pin(mut r, c, ids)
+    }
+    if !c.attempt.stream.google.signatures.is_empty() {
+        let signatures = std.mem.take(mut c.attempt.stream.google.signatures)
+        gateway.purse.keep_signatures(mut r, signatures)
+    }
+}
+
+/// Ends a stream the client has already seen part of, or that is never tried again, with TypeScript's
+/// error event.
+priv fn break_off(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, cause: gateway.failure.Cause) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let l = r.flights[f].link
+    if l != gateway.server.NONE { gateway.server.drain_link(mut r, l) }
+    c.attempt.broken = .Some(cause)
+    c.attempt.finished_ms = r.now_ms
+    c.attempt.verdict = .Some(if cause is .Content { judged(r, c) } else { cut_off(r, c, cause) })
+    r.scratch.clear()
+    let who = who_of(r, c, c.attempt.route)
+    if c.attempt.stream.reported.clone() is .Some(failed) {
+        gateway.failure.push_reported(mut c.attempt.stream, mut r.scratch, failed, who)
+    } else {
+        gateway.failure.push_event(cause, mut c.attempt.stream, mut r.scratch, who.stealth)
+    }
+    gateway.ending.send_events(mut r, f)
+    gateway.ending.ask_discounts(mut r, mut c, f, .LogDiscounts)
+}
+
+// Failing
+
+/// The link to the provider, or to Google's token service, broke.
+pub fn on_broken(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, cause: gateway.failure.Cause) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if c.step is .Buying {
+        no_token(mut r, mut c, f)
+        return
+    }
+    if !(c.step is .Upstream) { return }
+    c.attempt.finished_ms = r.now_ms
+    let status = c.attempt.status.to_u64()
+    if status == 0 {
+        failed(mut r, mut c, f, gateway.failure.unconnected(cause, peer_of(r, c)))
+    } else if status < 200 || status > 299 {
+        let text = gateway.retry.unread_body(cause is .TimedOut)
+        failed(mut r, mut c, f, gateway.retry.answered(status, c.attempt.status_text, text, r.routes[c.attempt.route].mapping.wire is .Converse, c.attempt.lines))
+    } else if !c.request.stream {
+        failed(mut r, mut c, f, gateway.failure.unfinished(cause, status))
+    } else if r.flights[f].sent is .Body {
+        break_off(mut r, mut c, f, cause)
+    } else {
+        failed(mut r, mut c, f, gateway.failure.unopened(cause))
+    }
+}
+
+/// An attempt failed: finds out what comes next, before the attempt is logged.
+priv fn failed(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, move why_not: gateway.retry.Failed) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let l = r.flights[f].link
+    if l != gateway.server.NONE { gateway.server.drop_link(mut r, l) }
+    c.attempt.finished_ms = r.now_ms
+    c.attempt.failed = .Some(why_not)
+    let at = situation(r, c)
+    if !at.names_provider && !at.no_fallback && at.candidates > 1 && can_hand_over(r, c, f) && !serves_all(r, c) {
+        gateway.chat.stop(mut c, "fallback that is not ported")
+        gateway.ending.hand_over(mut r, mut c, f)
+        return
+    }
+    decide(mut r, mut c, f, .None)
+}
+
+/// Whether every provider the request may move on to is served here. Otherwise TypeScript starts over
+/// while it still can, and nothing is logged twice.
+priv fn serves_all(r: gateway.server.Reactor, c: gateway.chat.Chat) -> bool {
+    let .Some(trace) = c.choice.trace else { return true }
+    for entry in trace.entries {
+        let .Some(at) = deployment(r, c, entry.provider, entry.location) else { continue }
+        let route = r.offsets[c.choice.model] + at
+        if !is_served(r, route) || !gateway.wire.takes(c.request, r.routes[route]) { return false }
+    }
+    true
+}
+
+priv fn situation(r: gateway.server.Reactor, c: gateway.chat.Chat) -> gateway.retry.Situation {
+    let route = r.routes[c.attempt.route]
+    let candidates: u64 = 0
+    let others = false
+    if c.choice.trace is .Some(trace) {
+        for entry in trace.entries {
+            others = others || entry.provider != route.provider_id
+            if !is_left(c, entry.provider) { candidates += 1 }
+        }
+    }
+    let at = gateway.retry.Situation {
+        provider: route.provider_id.clone(),
+        location: route.location.clone(),
+        names_provider: c.choice.pool.provider.is_some() && !c.choice.rerouted,
+        no_fallback: c.no_fallback,
+        pinned: binds_reasoning(r, c) && gateway.responses.is_bound(sent_messages(c)),
+        sticky: c.session_id is .Some(_),
+        candidates,
+        has_other_provider: others,
+        has_encrypted_reasoning: !gateway.responses.replayed_ids(sent_messages(c)).is_empty(),
+        has_thinking: !gateway.anthropic.thinking_pins(c.request).is_empty(),
+    }
+    if c.purse.key is .Some(key) {
+        if key.credential.kind is .Environment {
+            at.variable = .Some(key.credential.variable.clone())
+            at.key_index = key.credential.index
+            at.key_count = r.cfg.environment.key_count(key.credential.variable)
+        } else {
+            at.key_id = key.credential.row_id.clone()
+        }
+    }
+    at
+}
+
+/// Whether the provider is the one the caller named and the request was moved away from.
+priv fn is_left(c: gateway.chat.Chat, provider: str) -> bool {
+    if c.choice.rerouted && c.choice.pool.provider is .Some(named) { named == provider } else { false }
+}
+
+/// The messages as sent: without what no provider gets, and without what was dropped on the way.
+priv fn sent_messages(c: gateway.chat.Chat) -> str { if c.request.history_json is .Some(json) { json.clone() } else { c.request.messages_json.clone() } }
+
+priv fn decide(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, ruled_out: Option<gateway.retry.Next>) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let .Some(failed) = c.attempt.failed.clone() else { return }
+    let at = situation(r, c)
+    let next = gateway.retry.next(mut c.attempt.run, failed, at, ruled_out)
+    c.attempt.next = next
+    c.attempt.spare = .None
+    c.stop = .None
+    match next {
+        .OtherKey => gateway.purse.find_again(mut r, mut c, f, .Same),
+        .DropEncrypted => ask_refused_pins(mut r, mut c, f),
+        .DropThinking => {
+            for pin in gateway.anthropic.thinking_pins(c.request) { gateway.purse.reject(mut r, "reasoning_credential:${c.organization_id}:${pin.digest}") }
+            gateway.purse.find_again(mut r, mut c, f, .Same)
+        },
+        .SameKey { .. } => gateway.choice.read_caps(mut r, mut c, f, [provider_of(r, c)], .RetryCap),
+        .OtherProvider | .GiveUp => log_failure(mut r, mut c, f),
+    }
+}
+
+/// The provider refused encrypted reasoning. Before the request goes on without any, the payloads it did
+/// not produce itself are marked, so that later turns leave them out.
+priv fn ask_refused_pins(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) {
+    let args: Vec<str> = ["mget"]
+    c.purse.replayed = gateway.responses.replayed_ids(sent_messages(c))
+    for id in c.purse.replayed { args.push(gateway.responses.pin_key(c.organization_id, id)) }
+    gateway.chat.to(r, mut c, .RefusedPins)
+    gateway.chat.command(mut r, f, args, gateway.chat.REFUSED_PINS_REPLY)
+}
+
+/// The search for a key has ended, successfully if there is a [[Attempt.spare]].
+pub fn resolved(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let streaming = c.request.stream
+    c.stop = .None
+    c.refusal = .None
+    let usable = false
+    if c.attempt.spare is .Some(key) {
+        c.attempt.spare_endpoint = aim(r, c.attempt.route, key, streaming)
+        usable = c.attempt.spare_endpoint is .Some(_) && refusal_of(r, c) is .None && takes(r, c)
+        if c.attempt.next is .OtherKey && !is_other_key(c, key) { usable = false }
+    }
+    if c.attempt.purpose is .Same {
+        if usable { gateway.choice.read_caps(mut r, mut c, f, [provider_of(r, c)], .RetryCap) } else { decide(mut r, mut c, f, .Some(c.attempt.next)) }
+        return
+    }
+    if usable {
+        move_on(mut r, mut c, f)
+        return
+    }
+    skip(r, mut c)
+    pick_next(mut r, mut c, f)
+}
+
+priv fn is_other_key(c: gateway.chat.Chat, key: gateway.purse.Key) -> bool {
+    let .Some(before) = c.purse.key else { return true }
+    if key.credential.kind is .Own && key.credential.row_id != before.credential.row_id { return true }
+    if key.credential.kind is .Environment && (key.credential.variable != before.credential.variable || key.credential.index != before.credential.index) { return true }
+    key.credential.key != before.credential.key
+}
+
+pub fn advance(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    match c.step {
+        .Token => {
+            if c.attempt.account is .Some(_) {
+                buy_token(mut r, mut c, f)
+                return
+            }
+            let then = c.attempt.then
+            gateway.chat.go(mut r, mut c, f, then)
+        },
+        .Pause => again(mut r, mut c, f, false),
+        .RetryTokenReady => resolved(mut r, mut c, f),
+        .RetryPair => call(mut r, mut c, f),
+        .RefusedPins => gateway.purse.find_again(mut r, mut c, f, .Same),
+        .RetryCap => {
+            let limited = !gateway.purse.count_request(mut r, mut c, provider_of(r, c))
+            if limited { decide(mut r, mut c, f, .Some(c.attempt.next)) } else { log_failure(mut r, mut c, f) }
+        },
+        .FailedDiscounts => gateway.ending.ask_carrier(mut r, mut c, f, .FailedFee),
+        .FailedFee => {
+            gateway.ending.settle_discount(r, mut c)
+            gateway.ending.ask_margins(mut r, mut c, f, .FailedCarrier)
+        },
+        .FailedCarrier => gateway.ending.count_failure(mut r, mut c, f),
+        .FailedKeyCaps => gateway.ending.write_failure(mut r, mut c, f),
+        .FailedLog => after_failure(mut r, mut c, f),
+        .NextCap => {
+            let provider = provider_of(r, c)
+            if gateway.purse.count_request(mut r, mut c, provider) {
+                gateway.purse.find_again(mut r, mut c, f, .Other)
+                return
+            }
+            flag(mut c, provider)
+            skip(r, mut c)
+            pick_next(mut r, mut c, f)
+        },
+        _ => {},
+    }
+}
+
+/// What comes next is decided: notes the attempt and asks for what its log row needs.
+priv fn log_failure(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let .Some(failed) = c.attempt.failed.clone() else { return }
+    let id: str = if c.attempt.next is .GiveUp { c.log_id.clone() } else { gateway.ids.short_id(mut r.entropy, 20) }
+    note(r, mut c, failed.status.to_u16(), failed.error_type().to_owned(), id)
+    if failed.reason is .ContentFilter && !(failed.stage is .Body) {
+        gateway.ending.ask_discounts(mut r, mut c, f, .FailedDiscounts)
+    } else {
+        gateway.ending.ask_margins(mut r, mut c, f, .FailedCarrier)
+    }
+}
+
+/// Adds an attempt to the list. `error_type` is `none` for one that succeeded.
+pub fn note(r: gateway.server.Reactor, mut c: gateway.chat.Chat, status: u16, error_type: str, log_id: str) {
+    let route = r.routes[c.attempt.route]
+    let entry = gateway.choose.Attempt {
+        provider: route.provider_id.clone(),
+        model: route.model.id.clone(),
+        location: route.location.clone(),
+        status,
+        succeeded: error_type == "none",
+        error_type: error_type.clone(),
+        log_id: log_id.clone(),
+    }
+    if c.purse.key is .Some(key) {
+        entry.key_hash = key.credential.hash.clone()
+        entry.own_key = key.own.clone()
+    }
+    c.attempt.list.push(entry)
+}
+
+/// The failed attempt is in the log.
+priv fn after_failure(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let .Some(failed) = c.attempt.failed.clone() else { return }
+    c.attempt.logged = true
+    if !(failed.reason is .ContentFilter) { report_error(mut r, c, .Some(failed.status), failed.text) }
+    let at = situation(r, c)
+    let next = c.attempt.next
+    c.attempt.run.commit(next, at)
+    match next {
+        .GiveUp => gateway.ending.answer_failure(mut r, mut c, f),
+        .SameKey { after_ms } => {
+            gateway.chat.to(r, mut c, .Pause)
+            gateway.server.wake_after(mut r, f, after_ms)
+        },
+        .OtherProvider => {
+            c.attempt.last = c.attempt.route
+            pick_next(mut r, mut c, f)
+        },
+        _ => again(mut r, mut c, f, true),
+    }
+}
+
+/// Calls the same provider once more. TypeScript goes through the choice of a provider again before every
+/// attempt but the first, which counts the request against the provider's caps and looks for a key anew.
+priv fn again(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, changes: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if c.attempt.run.fallbacks > 0 {
+        c.attempt.last = c.attempt.route
+        pick_next(mut r, mut c, f)
+    } else if changes {
+        move_on(mut r, mut c, f)
+    } else {
+        call(mut r, mut c, f)
+    }
+}
+
+/// Counts a failure against the key that was used.
+pub fn report_error(mut r: gateway.server.Reactor, c: gateway.chat.Chat, status: Option<u64>, text: str) {
+    let .Some(key) = c.purse.key else { return }
+    r.health.report_error(health_key(key), r.routes[c.attempt.route].model.id.clone(), status, text, r.now_ms)
+}
+
+pub fn report_success(mut r: gateway.server.Reactor, c: gateway.chat.Chat) {
+    let .Some(key) = c.purse.key else { return }
+    r.health.report_success(health_key(key), r.routes[c.attempt.route].model.id.clone(), r.now_ms)
+}
+
+priv fn health_key(key: gateway.purse.Key) -> str {
+    if key.credential.row_id is .Some(id) { gateway.health.stored_key(id) } else { gateway.health.env_key(key.credential.variable, key.credential.index) }
+}
+
+/// Turns to the best provider that has not failed, or ends the request when none is left.
+priv fn pick_next(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    loop {
+        let candidates: Vec<gateway.retry.Candidate> = []
+        if c.choice.trace is .Some(trace) {
+            for entry in trace.entries {
+                if is_left(c, entry.provider) { continue }
+                candidates.push(gateway.retry.Candidate {
+                    provider: entry.provider.clone(),
+                    location: entry.location.clone(),
+                    score: entry.score,
+                    meets_targets: entry.meets_targets,
+                })
+            }
+        }
+        let .Some(i) = gateway.retry.select_next(c.attempt.run, candidates) else {
+            c.attempt.route = c.attempt.last
+            gateway.ending.answer_exhausted(mut r, mut c, f)
+            return
+        }
+        let provider: str = candidates[i].provider.clone()
+        let location = candidates[i].location.clone()
+        let at = deployment(r, c, provider, location)
+        if at is .Some(used) && is_served(r, r.offsets[c.choice.model] + used) {
+            c.attempt.route = r.offsets[c.choice.model] + used
+            c.attempt.picked_provider = provider
+            c.attempt.picked_location = location
+            gateway.choice.read_caps(mut r, mut c, f, [r.routes[c.attempt.route].provider_id.clone()], .NextCap)
+            return
+        }
+        c.attempt.run.exclude(provider, location)
+        continue
+    }
+}
+
+/// The provider that was picked cannot be used after all.
+priv fn skip(r: gateway.server.Reactor, mut c: gateway.chat.Chat) {
+    c.attempt.run.exclude(c.attempt.picked_provider, c.attempt.picked_location)
+    c.attempt.route = c.attempt.last
+}
+
+/// Puts the next attempt's key and address in place of those that failed, and calls the provider.
+priv fn move_on(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    replace(mut r, mut c)
+    if !gateway.choice.ask_pair(mut r, mut c, f, .RetryPair) { call(mut r, mut c, f) }
+}
+
+priv fn replace(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat) {
+    if std.mem.take(mut c.attempt.spare) is .Some(key) { c.purse.key = .Some(key) }
+    c.attempt.endpoint = std.mem.take(mut c.attempt.spare_endpoint)
+    let at = c.attempt.route - r.offsets[c.choice.model]
+    if at != c.choice.used {
+        c.choice.used = at
+        gateway.choice.pick_effort_again(r, mut c)
+    }
+    // Another account cannot read what this one encrypted.
+    let dropped = gateway.responses.without_payloads(sent_messages(c), .None)
+    let drops = dropped is .Some(_)
+    if drops { c.request.history_json = dropped }
+    let stripped_now = stripped(r, c)
+    let keys = gateway.purse.eligible_keys(r, c)
+    let .Some(trace) = std.mem.take(mut c.choice.trace) else { return }
+    let t = trace
+    if drops { t.dropped_reasoning = true }
+    if c.purse.key is .Some(key) {
+        t.key_hash = key.credential.hash.clone()
+        t.own_key = key.own.clone()
+    }
+    t.eligible_keys = keys
+    for name in stripped_now { if !t.stripped_parameters.contains(name) { t.stripped_parameters.push(name.clone()) } }
+    c.choice.trace = .Some(t)
+}
+
+pub fn who_of(r: gateway.server.Reactor, c: gateway.chat.Chat, route: u64) -> gateway.failure.Who {
+    let named = r.routes[route]
+    gateway.failure.Who {
+        provider: named.provider_id.clone(),
+        requested_model: c.request.model.clone(),
+        requested_provider: c.choice.pool.provider.clone(),
+        model: named.model.id.clone(),
+        stealth: named.stealth,
+        moved: c.choice.rerouted,
+        no_fallback: c.no_fallback,
+    }
+}
+
+// Events from outside
+
+/// The client went away while the provider was working: the call ends, and the request is billed for its
+/// prompt or for what the client has seen.
+priv fn cancel(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let l = r.flights[f].link
+    if l != gateway.server.NONE { gateway.server.drop_link(mut r, l) }
+    c.attempt.canceled = true
+    c.attempt.finished_ms = r.now_ms
+    gateway.ending.ask_discounts(mut r, mut c, f, .LogDiscounts)
+}
+
+/// The client hung up, so what was reserved for it is free again. Answers whether the request goes on
+/// without it.
+pub fn client_gone(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    gateway.ending.release(mut r, mut c)
+    if c.step is .HandOver { return false }
+    if c.step is .Upstream { cancel(mut r, mut c, f) }
+    true
+}
+
+/// Keeps a long request alive: TypeScript comments into an open stream every 15 seconds and renews the
+/// spend hold three times per lease.
+pub fn sweep(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if c.held && c.renewed_ms > 0 && r.now_ms - c.renewed_ms > gateway.spend.lease_ms(r.cfg.limits) / 3 {
+        c.renewed_ms = r.now_ms
+        gateway.chat.send(mut r, gateway.spend.renew_hold_command(r.cfg.limits, c.organization_id, c.hold_field))
+    }
+    if c.step is .Upstream && c.request.stream && r.now_ms - c.attempt.pinged_ms >= PING_MS {
+        c.attempt.pinged_ms = r.now_ms
+        gateway.ending.send_chunk(mut r, f, gateway.stream.KEEPALIVE)
+    }
+}

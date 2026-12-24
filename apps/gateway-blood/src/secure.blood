@@ -22,6 +22,8 @@ pub enum Progress {
     Open,
     /// The session is gone and its socket is closed.
     Failed,
+    /// The same, because the server's certificate is not to be trusted.
+    Untrusted,
 }
 
 priv const TRUST: std.hot.BoxKey<std.sync.Shared<tls.TrustStore>> = std.hot.box_key<std.sync.Shared<tls.TrustStore>>();
@@ -105,9 +107,9 @@ pub fn advance(handle: u64) -> Progress needs { std.sys.Net } {
                     std.hot.box_restore<Session>(move lease, move Session.Open { stream, cut: false })
                     .Open
                 },
-                .Err(_) => {
+                .Err(e) => {
                     std.hot.box_retire<Session>(move lease)
-                    .Failed
+                    if e is tls.Error.Cert { .. } { .Untrusted } else { .Failed }
                 },
             },
             .Open { stream, cut } => {

@@ -8,6 +8,14 @@ pub enum Mode {
     Tunnel,
 }
 
+/// What the client has been sent. Comments that keep a stream alive do not count.
+@derive(Copy, Eq)
+pub enum Sent {
+    Nothing,
+    Head,
+    Body,
+}
+
 pub struct Flight {
     pub live: bool = false,
     pub gen: u32 = 0,
@@ -17,9 +25,15 @@ pub struct Flight {
     /// Replies and rows still owed before the flight can move on.
     pub pending: u64 = 0,
     pub head_only: bool = false,
-    /// A response head has been queued for the client.
-    pub answered: bool = false,
-    pub chat: gateway.chat.Chat = gateway.chat.Chat {},
+    pub sent: Sent = .Nothing,
+    /// The client went away while the request was being worked on.
+    pub left: bool = false,
+    /// Why TypeScript serves it, for `x-gateway-path`.
+    pub why: str = "",
+    /// Header lines TypeScript gets besides the caller's own.
+    pub ids: str = "",
+    /// The state of a request served here: one, or none while it is being worked on.
+    pub chat: Vec<gateway.chat.Chat> = [],
 }
 
 /// Starts serving the request at the front of connection `c`.
@@ -35,10 +49,8 @@ pub fn begin(mut r: gateway.server.Reactor, c: u64, head: http.RequestHead, body
         return
     }
     if head.method is http.Method.Get && std.bytes.eq(path, "/livez") {
-        let trace = gateway.ids.hex_id(mut r.entropy, 16)
-        let span = gateway.ids.hex_value(gateway.ids.hex_id(mut r.entropy, 8))
-        let flag = if r.cfg.samples { "1" } else { "0" }
-        reply_json(mut r, f, 200, "{\"status\":\"ok\"}", "x-cloud-trace-context: $trace/$span;o=$flag\r\nx-trace-id: $trace\r\n")
+        let trace = trace_lines(mut r)
+        reply_json(mut r, f, 200, "{\"status\":\"ok\"}", trace)
         return
     }
     if head.method is http.Method.Post && std.bytes.eq(path, "/v1/chat/completions") {
@@ -46,15 +58,25 @@ pub fn begin(mut r: gateway.server.Reactor, c: u64, head: http.RequestHead, body
             shed(mut r, f)
             return
         }
-        if gateway.chat.begin(mut r, f, head, body_at) { return }
+        let .Some(why) = gateway.chat.begin(mut r, f, head, body_at) else { return }
+        r.flights[f].why = why
     }
     gateway.fallback.start(mut r, f)
 }
 
 /// Turns a request away while too many are running, so the load balancer hears it at once instead of
 /// watching a connection hang.
-priv fn shed(mut r: gateway.server.Reactor, f: u64) needs { std.sys.Net, std.sys.Poll } {
-    reply_error(mut r, f, 529, "Gateway overloaded, please retry", "overloaded", "overloaded", "retry-after: 1\r\n")
+priv fn shed(mut r: gateway.server.Reactor, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let trace = trace_lines(mut r)
+    reply_error(mut r, f, 529, "Gateway overloaded, please retry", "overloaded", "overloaded", "retry-after: 1\r\n$trace")
+}
+
+/// The headers of an answer to a request that belongs to no trace.
+priv fn trace_lines(mut r: gateway.server.Reactor) -> str needs { std.sys.Random } {
+    let trace = gateway.ids.hex_id(mut r.entropy, 16)
+    let span = gateway.ids.hex_value(gateway.ids.hex_id(mut r.entropy, 8))
+    let flag = if r.cfg.samples { "1" } else { "0" }
+    "x-cloud-trace-context: $trace/$span;o=$flag\r\nx-trace-id: $trace\r\n"
 }
 
 priv fn take(mut r: gateway.server.Reactor, c: u64) -> u64 {
@@ -75,7 +97,7 @@ priv fn take(mut r: gateway.server.Reactor, c: u64) -> u64 {
 }
 
 /// Frees a flight whose response is complete and lets its connection continue.
-pub fn end(mut r: gateway.server.Reactor, f: u64) needs { std.sys.Net, std.sys.Poll } {
+pub fn end(mut r: gateway.server.Reactor, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     let c = r.flights[f].conn
     retire(mut r, f)
     if c != gateway.server.NONE { gateway.server.finish_response(mut r, c) }
@@ -92,7 +114,7 @@ priv fn retire(mut r: gateway.server.Reactor, f: u64) {
 }
 
 /// Answers with a small JSON body and ends the flight. `headers` are whole lines to add.
-pub fn reply_json(mut r: gateway.server.Reactor, f: u64, status: u16, body: str, headers: str = "") needs { std.sys.Net, std.sys.Poll } {
+pub fn reply_json(mut r: gateway.server.Reactor, f: u64, status: u16, body: str, headers: str = "") needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     let c = r.flights[f].conn
     let date = r.date.at(r.now_ms)
     r.conns[c].tx.push_str("HTTP/1.1 $status ${reason(status)}\r\ncontent-type: application/json\r\n$headers")
@@ -114,7 +136,7 @@ pub fn push_connection(mut r: gateway.server.Reactor, c: u64) {
 }
 
 /// Answers with the OpenAI error envelope.
-pub fn reply_error(mut r: gateway.server.Reactor, f: u64, status: u16, message: str, kind: str, code: str, headers: str = "") needs { std.sys.Net, std.sys.Poll } {
+pub fn reply_error(mut r: gateway.server.Reactor, f: u64, status: u16, message: str, kind: str, code: str, headers: str = "") needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     let body = std.bytes.Bytes.new()
     body.push_str("{\"error\":{\"message\":")
     gateway.js.push_str(mut body, message)
@@ -147,7 +169,7 @@ pub fn reason(status: u16) -> str {
 }
 
 /// New bytes on the link of a flight.
-pub fn on_bytes(mut r: gateway.server.Reactor, l: u64) needs { std.sys.Net, std.sys.Poll } {
+pub fn on_bytes(mut r: gateway.server.Reactor, l: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     let f = r.links[l].owner
     if r.flights[f].mode is .Tunnel {
         gateway.fallback.tunnel_down(mut r, l, f)
@@ -164,7 +186,7 @@ pub fn on_bytes(mut r: gateway.server.Reactor, l: u64) needs { std.sys.Net, std.
                 if r.flights[f].mode is .Native {
                     if !gateway.chat.on_head(mut r, l, f, head) { return }
                 } else {
-                    gateway.fallback.on_head(mut r, l, f, head)
+                    if !gateway.fallback.on_head(mut r, l, f, head) { return }
                 }
             },
         }
@@ -177,7 +199,7 @@ pub fn on_bytes(mut r: gateway.server.Reactor, l: u64) needs { std.sys.Net, std.
 }
 
 /// The upstream closed its side.
-pub fn on_end(mut r: gateway.server.Reactor, l: u64) needs { std.sys.Net, std.sys.Poll } {
+pub fn on_end(mut r: gateway.server.Reactor, l: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     let f = r.links[l].owner
     let complete = r.links[l].answered && r.links[l].framing is .UntilClose
     if r.flights[f].mode is .Native {
@@ -196,30 +218,49 @@ pub fn on_end(mut r: gateway.server.Reactor, l: u64) needs { std.sys.Net, std.sy
 }
 
 /// The link of a flight broke before the response was complete.
-pub fn upstream_failed(mut r: gateway.server.Reactor, f: u64, cause: gateway.failure.Cause) needs { std.sys.Net, std.sys.Poll } {
+pub fn upstream_failed(mut r: gateway.server.Reactor, f: u64, cause: gateway.failure.Cause) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     if r.flights[f].mode is .Native { gateway.chat.upstream_failed(mut r, f, cause) } else { gateway.fallback.failed(mut r, f) }
 }
 
 /// The client hung up.
-pub fn client_gone(mut r: gateway.server.Reactor, f: u64) needs { std.sys.Net, std.sys.Poll } {
+pub fn client_gone(mut r: gateway.server.Reactor, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     r.flights[f].conn = gateway.server.NONE
     // A request the provider already worked on still has to be logged, so it lives on without a client.
     if r.flights[f].mode is .Native && gateway.chat.client_gone(mut r, f) { return }
+    abandon(mut r, f)
+}
+
+/// Ends a flight whose client is gone and that has nothing left to do.
+pub fn abandon(mut r: gateway.server.Reactor, f: u64) needs { std.sys.Net, std.sys.Poll } {
     let l = r.flights[f].link
     if l != gateway.server.NONE { gateway.server.drop_link(mut r, l) }
     retire(mut r, f)
 }
 
-pub fn tunnel_up(mut r: gateway.server.Reactor, f: u64) needs { std.sys.Net, std.sys.Poll } {
+/// The address a flight waited for is known, or will not be.
+pub fn on_address(mut r: gateway.server.Reactor, f: u64, known: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if r.flights[f].mode is .Native {
+        gateway.chat.on_address(mut r, f, known)
+    } else if known {
+        gateway.fallback.send(mut r, f)
+    } else {
+        gateway.fallback.failed(mut r, f)
+    }
+}
+
+/// The pause a flight asked for is over.
+pub fn on_timer(mut r: gateway.server.Reactor, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } { gateway.chat.on_timer(mut r, f) }
+
+pub fn tunnel_up(mut r: gateway.server.Reactor, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     gateway.fallback.tunnel_up(mut r, f)
 }
 
 /// One Redis reply for a flight that asked for it.
-pub fn on_reply(mut r: gateway.server.Reactor, f: u64, gen: u32, part: u8, tape: redis.RespTape, root: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn on_reply(mut r: gateway.server.Reactor, f: u64, gen: u32, part: u16, tape: redis.RespTape, root: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     if r.flights[f].live && r.flights[f].gen == gen { gateway.chat.on_reply(mut r, f, part, tape, root) }
 }
 
-pub fn on_rows(mut r: gateway.server.Reactor, f: u64, part: u8, rows: std.json.DocNode) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn on_rows(mut r: gateway.server.Reactor, f: u64, part: u16, rows: std.json.DocNode) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     gateway.chat.on_rows(mut r, f, part, rows)
 }
 

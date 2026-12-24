@@ -1,0 +1,348 @@
+/// Golden cases recorded from the running TypeScript gateway by `golden/responses/generate.mjs`: what
+/// it sent to a scripted provider, what the client got, the log row and the pins in Redis.
+namespace gateway.responses_tests
+
+const HASH_SECRET: str = "llmgateway-dev-api-key-hash-secret"
+/// The moment the generator puts in place of every time the gateway made up.
+const NOW_MS: i64 = 1_700_000_000_000
+
+@derive(Copy)
+priv struct Broken {}
+
+priv fn list(node: std.json.DocNode, key: str) -> std.json.DocNode from { node } fails { Broken } {
+    let .Some(found) = node.get(key) else { fail Broken {} }
+    found
+}
+
+priv fn load(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } { std.sys.Fs.read_text("testdata/responses-$name.json")? }
+
+/// The routes the generator picked, one for each combination of traits.
+priv fn load_routes(root: std.json.DocNode) -> Vec<gateway.types.Route> fails { Broken, gateway.catalogue.Invalid } {
+    let routes: Vec<gateway.types.Route> = []
+    let described = list(root, "routes")?
+    let items = described.elems()
+    while items.next(described) is .Some(node) {
+        let provider = gateway.completion_tests.text(node, "provider")
+        let model = gateway.completion_tests.text(node, "model")
+        let mapping = gateway.types.Mapping {
+            provider_id: provider.clone()
+            external_id: gateway.completion_tests.text(node, "externalId")
+            location: gateway.completion_tests.optional_text(node, "region")
+            tools: gateway.catalogue.flag(node, "tools")?
+            json_output: gateway.catalogue.flag(node, "jsonOutput")?
+            json_output_schema: gateway.catalogue.flag(node, "jsonOutputSchema")?
+            takes_prefill: gateway.catalogue.flag(node, "takesPrefill")?
+            dropped_parameters: gateway.catalogue.texts(node, "dropped")?
+            max_temperature: gateway.catalogue.optional_number(node, "maxTemperature")?
+            reasoning: true
+            native: true
+            wire: .Responses
+            responses: .Some(gateway.responses.parse_traits(list(node, "traits")?)?)
+        }
+        routes.push(gateway.types.Route {
+            model: gateway.types.Model { id: model.clone(), name: model.clone(), family: "" }
+            mapping: move mapping
+            provider_id: provider.clone()
+            label: gateway.completion_tests.text(node, "name")
+        })
+    }
+    routes
+}
+
+priv fn route_of(routes: Vec<gateway.types.Route>, case: std.json.DocNode) -> view gateway.types.Route from { routes } fails { Broken } {
+    let .Some(at) = case.get("route") else { fail Broken {} }
+    let .Some(route) = routes.get_view(at.as_u64() ?? 1000) else { fail Broken {} }
+    route
+}
+
+/// What the caller of `push_body` finds out about a request, given what was sent for it.
+priv fn outgoing(req: gateway.types.ChatRequest, sent: std.json.DocNode, cache_mode: str) -> gateway.types.Outgoing {
+    let key: Option<str> = if req.prompt_cache_key is .Some(own) { .Some(own.clone()) } else { req.session_id.clone() }
+    gateway.types.Outgoing {
+        safety_identifier: gateway.completion_tests.optional_text(sent, "safety_identifier")
+        prompt_cache_key: if key is .Some(found) { .Some(gateway.responses.hash_cache_key(HASH_SECRET, found)) } else { .None }
+        cache_mode: cache_mode.clone()
+    }
+}
+
+test "bodies are TypeScript's byte for byte" {
+    provide { std.sys.Host } {
+        let golden = load("bodies")?
+        let doc = std.json.Doc.parse(golden)?
+        let routes = load_routes(doc.root())?
+        let cases = list(doc.root(), "bodies")?
+        assert cases.len() > 300
+        let refusals: u64 = 0
+        let items = cases.elems()
+        while items.next(cases) is .Some(case) {
+            let route = route_of(routes, case)?
+            let name = "${route.label} ${gateway.completion_tests.text(case, "name")}"
+            let parsed = gateway.chat_request.parse(gateway.completion_tests.text(case, "body"))
+            let .Native(req) = parsed else {
+                std.test.fail_msg("$name: not native")
+                continue
+            }
+            let .Some(upstream) = gateway.completion_tests.optional_text(case, "upstream") else {
+                // Nothing was sent: the request is refused, here or by TypeScript.
+                std.test.assert_eq("$name: taken", gateway.responses.takes(req, route), false)
+                if gateway.responses.refusal(req, route) is .Some(message) {
+                    refusals += 1
+                    gateway.completion_tests.check_same("$name: refusal", message, gateway.completion_tests.text(case, "error"))
+                }
+                continue
+            }
+            std.test.assert_eq("$name: taken", gateway.responses.takes(req, route), true)
+            let sent = std.json.Doc.parse(upstream)?
+            let out = std.bytes.Bytes.new()
+            gateway.responses.push_body(mut out, req, route, outgoing(req, sent.root(), "auto"))
+            gateway.completion_tests.check_same(name, out, upstream)
+        }
+        assert refusals >= 6
+    }
+}
+
+test "projects that limit provider caches" {
+    provide { std.sys.Host } {
+        let golden = load("bodies")?
+        let doc = std.json.Doc.parse(golden)?
+        let routes = load_routes(doc.root())?
+        let cases = list(doc.root(), "modes")?
+        assert cases.len() > 10
+        let items = cases.elems()
+        while items.next(cases) is .Some(case) {
+            let route = route_of(routes, case)?
+            let mode = gateway.completion_tests.text(case, "mode")
+            let body = "{\"model\":\"m\",\"prompt_cache_key\":\"key\",\"prompt_cache_retention\":\"in_memory\",\"messages\":[{\"role\":\"user\",\"content\":\"Say hello in one sentence 😀.\"}]}"
+            let .Native(req) = gateway.chat_request.parse(body) else { fail Broken {} }
+            let upstream = gateway.completion_tests.text(case, "upstream")
+            let sent = std.json.Doc.parse(upstream)?
+            let out = std.bytes.Bytes.new()
+            gateway.responses.push_body(mut out, req, route, outgoing(req, sent.root(), mode))
+            gateway.completion_tests.check_same("${route.label} $mode", out, upstream)
+        }
+    }
+}
+
+/// The identifiers and metadata of a recorded answer.
+priv fn meta_of(route: gateway.types.Route, case: std.json.DocNode, log: std.json.DocNode) -> gateway.completion.Meta {
+    gateway.completion.Meta {
+        used_region: route.mapping.location.clone()
+        label: route.label.clone()
+        requested_model: route.label.clone()
+        requested_provider: .Some(route.provider_id.clone())
+        used_model: route.model.id.clone()
+        used_provider: route.provider_id.clone()
+        ..gateway.completion_tests.meta_of(log, gateway.completion_tests.text(case, "requestId"))
+    }
+}
+
+/// What an answer pins, checked against the keys Redis got.
+priv fn check_pins(name: str, case: std.json.DocNode, ids: Vec<str>) needs { std.test.Asserts } fails { Broken } {
+    let pins = list(case, "pins")?
+    std.test.assert_eq("$name: pins", ids.len(), pins.len())
+    for id in ids {
+        let key = gateway.responses.pin_key("test-org-id", id)
+        let found = false
+        let items = pins.elems()
+        while items.next(pins) is .Some(pin) {
+            if gateway.completion_tests.text(pin, "key") != key { continue }
+            found = true
+            let value = gateway.completion_tests.text(pin, "value")
+            let parsed = std.json.Doc.parse(value) catch { std.json.Bad { .. } => fail Broken {} }
+            gateway.completion_tests.check_same("$name: pin", gateway.responses.pin_value(credential_of(parsed.root())), value)
+        }
+        std.test.assert_eq("$name: $key", found, true)
+    }
+}
+
+/// A count of the log row, which holds null, a number or text.
+priv fn check_count(name: str, log: std.json.DocNode, key: str, got: Option<u64>) needs { std.test.Asserts } {
+    std.test.assert_eq("$name: $key", got, gateway.completion_tests.tokens(log, key))
+}
+
+test "answers reach the client and the log like TypeScript's" {
+    provide { std.sys.Host } {
+        let golden = load("answers")?
+        let doc = std.json.Doc.parse(golden)?
+        let routes = load_routes(doc.root())?
+        let cases = list(doc.root(), "answers")?
+        assert cases.len() > 50
+        let items = cases.elems()
+        while items.next(cases) is .Some(case) {
+            let route = route_of(routes, case)?
+            let name = gateway.completion_tests.text(case, "name")
+            let log = list(case, "log")?
+            let upstream = gateway.completion_tests.text(case, "upstream")
+            let reply = gateway.responses.read(upstream, route, NOW_MS)?
+            let out = std.bytes.Bytes.new()
+            let costs = gateway.completion_tests.costs_of(log)
+            // Nobody pays for an answer that counts as failed.
+            costs.waived = gateway.catalogue.flag(log, "hasError")?
+            gateway.completion.push(mut out, reply, meta_of(route, case, log), costs)
+            gateway.completion_tests.check_same(name, out, gateway.completion_tests.text(case, "client"))
+            gateway.completion_tests.check_same("$name: content", reply.content ?? "null", gateway.completion_tests.optional_text(log, "content") ?? "null")
+            gateway.completion_tests.check_same("$name: reasoning", reply.reasoning ?? "null", gateway.completion_tests.optional_text(log, "reasoningContent") ?? "null")
+            gateway.completion_tests.check_same("$name: calls", reply.tool_calls ?? "null", gateway.completion_tests.optional_text(log, "toolResults") ?? "null")
+            // What the provider left out is estimated from the request.
+            if (reply.usage.prompt_tokens ?? 0) > 0 && (reply.usage.completion_tokens ?? 0) > 0 {
+                check_count(name, log, "promptTokens", reply.usage.prompt_tokens)
+                check_count(name, log, "completionTokens", reply.usage.completion_tokens)
+                check_count(name, log, "reasoningTokens", reply.reasoning_tokens)
+                if reply.usage.total_tokens is .Some(_) { check_count(name, log, "totalTokens", reply.usage.total_tokens) }
+            }
+            check_count(name, log, "cachedTokens", reply.usage.cached_tokens)
+            check_count(name, log, "cacheWriteTokens", reply.usage.cache_write_tokens)
+            check_count(name, log, "cacheWrite5mTokens", reply.usage.cache_write_5m_tokens)
+            std.test.assert_eq("$name: tier", reply.served_tier, gateway.completion_tests.optional_text(log, "usedServiceTier"))
+            let verdict = gateway.completion.judge(reply, gateway.completion.transport_of(route), 200)
+            std.test.assert_eq("$name: finish", verdict.finish_reason, gateway.completion_tests.optional_text(log, "finishReason"))
+            gateway.completion_tests.check_same("$name: unified", verdict.unified, gateway.completion_tests.text(log, "unifiedFinishReason"))
+            check_pins(name, case, reply.bound_reasoning)?
+        }
+    }
+}
+
+/// The credential in a pin.
+priv fn credential_of(node: std.json.DocNode) -> gateway.responses.Credential {
+    gateway.responses.Credential {
+        provider: gateway.completion_tests.text(node, "provider")
+        api_key_hash: gateway.completion_tests.text(node, "apiKeyHash")
+        source: gateway.completion_tests.text(node, "source")
+        provider_key_id: gateway.completion_tests.optional_text(node, "providerKeyId")
+        env_var_name: gateway.completion_tests.optional_text(node, "envVarName")
+    }
+}
+
+/// `ids` as the Redis keys of the generator's organization, one to a line.
+priv fn keys_of(ids: Vec<str>) -> str {
+    let out: str = ""
+    for id in ids {
+        out.push(gateway.responses.pin_key("org", id))
+        out.push("\n")
+    }
+    out
+}
+
+/// A list of texts, one to a line.
+priv fn lines_of(node: std.json.DocNode, key: str) -> str fails { Broken } {
+    let out: str = ""
+    let found = list(node, key)?
+    let items = found.elems()
+    while items.next(found) is .Some(item) {
+        out.push(item.as_str() ?? "")
+        out.push("\n")
+    }
+    out
+}
+
+test "conversations stay with the credential that can read their reasoning" {
+    provide { std.sys.Host } {
+        let golden = load("pins")?
+        let doc = std.json.Doc.parse(golden)?
+        let cases = list(doc.root(), "cases")?
+        assert cases.len() == 4
+        let items = cases.elems()
+        while items.next(cases) is .Some(case) {
+            let name = gateway.completion_tests.text(case, "name")
+            let messages = gateway.completion_tests.text(case, "messages")
+            gateway.completion_tests.check_same("$name: conversation", keys_of(gateway.responses.conversation_ids(messages)), lines_of(case, "conversation")?)
+            let bare = gateway.responses.without_payloads(messages, .None) ?? messages.clone()
+            gateway.completion_tests.check_same("$name: bare", bare, gateway.completion_tests.text(case, "bare"))
+            let ids = gateway.responses.replayed_ids(messages)
+            let replays = list(case, "replays")?
+            let runs = replays.elems()
+            while runs.next(replays) is .Some(run) {
+                let credential = credential_of(list(run, "credential")?)
+                let label = "$name, ${gateway.completion_tests.text(run, "pins")} pins, ${credential.provider}"
+                gateway.completion_tests.check_same("$label: asked", keys_of(ids), lines_of(run, "asked")?)
+                let table = list(run, "table")?
+                let pins: Vec<Option<str>> = []
+                for id in ids {
+                    let key = gateway.responses.pin_key("org", id)
+                    let found: Option<str> = .None
+                    let entries = table.elems()
+                    while entries.next(table) is .Some(entry) {
+                        if gateway.completion_tests.text(entry, "key") == key { found = gateway.completion_tests.optional_text(entry, "value") }
+                    }
+                    pins.push(move found)
+                }
+                let replay = gateway.responses.check_replay(ids, pins, credential)
+                gateway.completion_tests.check_same("$label: refreshed", keys_of(replay.refreshed), lines_of(run, "refreshed")?)
+                let left = gateway.responses.without_payloads(messages, .Some(replay.dropped.clone()))
+                std.test.assert_eq("$label: stripped", left is .Some(_), gateway.catalogue.flag(run, "stripped")?)
+                gateway.completion_tests.check_same("$label: messages", left ?? messages.clone(), gateway.completion_tests.text(run, "messages"))
+                let rejections = list(run, "rejections")?
+                let errors = rejections.elems()
+                while errors.next(rejections) is .Some(rejection) {
+                    let error = gateway.completion_tests.text(rejection, "error")
+                    let marked = gateway.responses.rejected_ids(messages, ids, pins, credential, error)
+                    gateway.completion_tests.check_same("$label: $error", keys_of(marked), lines_of(rejection, "marked")?)
+                }
+            }
+        }
+    }
+}
+
+/// The client's side of a recorded stream, fed `size` bytes at a time.
+priv fn replay(case: std.json.DocNode, route: gateway.types.Route, estimate: u64, size: u64) needs { std.test.Asserts } fails { Broken } {
+    let name = "${gateway.completion_tests.text(case, "name")} by $size"
+    let log = list(case, "log")?
+    let upstream = gateway.completion_tests.text(case, "upstream")
+    let bytes: [u8] = upstream
+    let s = gateway.stream.Stream.new(route.label.clone(), estimate)
+    s.wire = .Responses
+    s.now_ms = NOW_MS
+    s.responses = gateway.responses.start(route)
+    let out = std.bytes.Bytes.new()
+    let progress: gateway.stream.Progress = .More
+    let at: u64 = 0
+    while at < bytes.len() && (progress is .More | .FirstToken) {
+        let to = std.num.min(at + size, bytes.len())
+        progress = gateway.stream.feed(mut s, bytes[at..to], mut out)
+        at = to
+    }
+    if progress is .More | .FirstToken { progress = gateway.stream.end(mut s, mut out) }
+    let client = gateway.completion_tests.text(case, "client")
+    if !(progress is .Done) {
+        let reported: Option<gateway.retry.Failed> = std.mem.take(mut s.rejection)
+        if reported is .Some(failed) {
+            let who = gateway.failure.Who { provider: route.provider_id.clone(), requested_model: route.label.clone(), model: route.model.id.clone() }
+            gateway.failure.push_reported(mut s, mut out, failed, who)
+        } else {
+            gateway.stream.push_failure(mut s, mut out)
+        }
+        gateway.completion_tests.check_same(name, out, client)
+        return
+    }
+    gateway.stream.finish(mut s, meta_of(route, case, log), gateway.completion_tests.costs_of(log), NOW_MS, mut out)
+    gateway.completion_tests.check_same(name, out, client)
+    gateway.completion_tests.check_same("$name: content", gateway.stream.logged_content(s), gateway.completion_tests.optional_text(log, "content") ?? "")
+    gateway.completion_tests.check_same("$name: reasoning", std.text.from_utf8_lossy(s.reasoning), gateway.completion_tests.optional_text(log, "reasoningContent") ?? "")
+    gateway.completion_tests.check_same("$name: calls", gateway.stream.tool_calls(s) ?? "null", gateway.completion_tests.optional_text(log, "toolResults") ?? "null")
+    std.test.assert_eq("$name: finish", s.finish_reason, gateway.completion_tests.optional_text(log, "finishReason"))
+    std.test.assert_eq("$name: tier", s.served_tier, gateway.completion_tests.optional_text(log, "usedServiceTier"))
+    check_count(name, log, "promptTokens", s.usage.prompt_tokens)
+    check_count(name, log, "completionTokens", s.usage.completion_tokens)
+    check_count(name, log, "totalTokens", s.usage.total_tokens)
+    check_count(name, log, "reasoningTokens", gateway.stream.reasoning_tokens(s))
+    check_count(name, log, "cachedTokens", s.usage.cached_tokens)
+    check_count(name, log, "cacheWriteTokens", s.usage.cache_write_tokens)
+    check_count(name, log, "cacheWrite5mTokens", s.usage.cache_write_5m_tokens)
+    check_pins(name, case, s.bound_reasoning)?
+}
+
+test "streams reach the client and the log like TypeScript's" {
+    provide { std.sys.Host } {
+        let golden = load("streams")?
+        let doc = std.json.Doc.parse(golden)?
+        let routes = load_routes(doc.root())?
+        let estimate = gateway.completion.count(doc.root(), "promptTokensEstimate")? ?? 0
+        let cases = list(doc.root(), "streams")?
+        assert cases.len() > 25
+        let items = cases.elems()
+        while items.next(cases) is .Some(case) {
+            let route = route_of(routes, case)?
+            for size in [1u64 << 40, 700, 7] { replay(case, route, estimate, size)? }
+        }
+    }
+}

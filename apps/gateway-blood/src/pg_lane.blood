@@ -28,8 +28,8 @@ pub enum Job {
 pub enum Done {
     /// The rows of a [[Query]] as the JSON the cache stores, or `None` when Postgres failed.
     Rows { fetch: u64, gen: u32, rows: Option<str> },
-    /// Where the host of a [[Lookup]] is now.
-    Address { origin: u64, addr: std.sys.SocketAddr },
+    /// Where the host of a [[Lookup]] is now, or `None` when DNS does not know.
+    Address { origin: u64, addr: Option<std.sys.SocketAddr> },
 }
 
 /// Where a reactor receives finished jobs. `wake` interrupts its poll. Its parts are linear, so it
@@ -120,10 +120,8 @@ priv fn open(url: str) -> pg.Conn
 }
 
 priv fn find(lookup: Lookup, boxes: [Mailbox]) needs { std.sys.Dns } {
-    // On failure the address in use stays.
-    if (try gateway.config.resolve(lookup.host, lookup.port)) is .Ok(addr) {
-        deliver(lookup.reactor, .Address { origin: lookup.origin, addr }, boxes)
-    }
+    let addr = (try gateway.config.resolve(lookup.host, lookup.port)).ok()
+    deliver(lookup.reactor, .Address { origin: lookup.origin, addr }, boxes)
 }
 
 priv fn answer(mut conn: pg.Conn, job: Query, boxes: [Mailbox]) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {

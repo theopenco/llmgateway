@@ -2,11 +2,39 @@
 /// go on.
 namespace gateway.auth
 
-/// An error the TypeScript gateway answers instead of serving the request.
+/// An error the TypeScript gateway answers instead of serving the request. [[gateway.refuse]] writes
+/// the answer and says what it leaves behind.
 @derive(Eq, Show)
 pub struct Refusal {
     pub status: u16,
     pub message: str,
+    /// `error.type`, when it is not the one that belongs to the status.
+    pub kind: Option<str> = .None,
+    /// `error.code`, when it is not the one that belongs to the status.
+    pub code: Option<str> = .None,
+    /// `error.param`, else null.
+    pub param: Option<str> = .None,
+    /// Whether the answer has a `param` at all.
+    pub has_param: bool = true,
+    /// The rate limit headers it sets.
+    pub limited: Option<gateway.limits.Limited> = .None,
+    /// The limit it is counted under in the organization's statistics, see
+    /// [[gateway.limits.limit_hit_commands]].
+    pub hit: Option<str> = .None,
+    /// Whether it came before chat.ts saw the request. Its answer has no `x-request-id` unless it left a row.
+    pub early: bool = false,
+    /// Set when chat.ts logs the refusal itself. The others are logged by a middleware, in another form.
+    pub logged: Option<Logged> = .None,
+}
+
+/// What `logGatewayRejection` is given.
+@derive(Eq, Show)
+pub struct Logged {
+    pub status_text: str,
+    pub cause: str,
+    /// `errorDetails.responseText`, when it is not the message.
+    pub response_text: Option<str> = .None,
+    pub finish_reason: str = "client_error",
 }
 
 /// JavaScript's `\s` within Latin-1, the charset Node decodes headers with.

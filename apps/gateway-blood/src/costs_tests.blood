@@ -104,6 +104,7 @@ test "every golden cost matches TypeScript to the last digit" {
                 prompt_text,
                 completion_text,
                 multiplier(text(at(item, 7)?) ?? "")?,
+                Terms {},
                 at(item, 8)?.as_bool() ?? false,
             )
             let got = print(costs)
@@ -138,6 +139,165 @@ test "every golden spend hold matches TypeScript" {
             checked += 1
         }
         assert checked == 365
+    }
+}
+
+/// Written by golden/costs/golden-prices.mjs: every active text mapping of the catalogue.
+const PRICES: str = "testdata/costs-prices.json"
+
+priv fn quoted(root: std.json.DocNode) -> Vec<gateway.costs.Prices> fails { Broken, gateway.catalogue.Invalid } {
+    let known: Vec<gateway.costs.Prices> = []
+    let quotes = named(root, "quotes")?
+    let each = quotes.elems()
+    while each.next(quotes) is .Some(quote) { known.push(parse_prices(quote)?) }
+    known
+}
+
+/// The costs as `costs-prices.json` prints them.
+priv fn print_priced(costs: gateway.types.Costs) -> str {
+    let out = std.bytes.Bytes.new()
+    let plain = print(costs)
+    let body: [u8] = plain
+    // Everything but the storage at the end, which these cases do not have.
+    out.push_bytes(body[..body.len() - 4])
+    if costs.pricing_tier is .Some(name) { gateway.js.push_str(mut out, name) } else { out.push_str("null") }
+    out.push_byte(',')
+    if costs.pricing_period is .Some(name) { gateway.js.push_str(mut out, name) } else { out.push_str("null") }
+    out.push_byte(']')
+    out.to_str() ?? ""
+}
+
+priv fn checked_price(known: Vec<gateway.costs.Prices>, node: std.json.DocNode) -> view gateway.costs.Prices from { known } fails { Broken } {
+    let .Some(found) = known.get_view(node.as_u64() ?? 99999) else { fail Broken { what: "no such quote" } }
+    found
+}
+
+test "every mapping is priced like TypeScript at any size, hour and tier" {
+    provide { std.sys.Host } {
+        let doc = std.json.Doc.parse(std.sys.Fs.read_text(PRICES)?)?
+        let known = quoted(doc.root())?
+        let cases = named(doc.root(), "cases")?
+        let checked: u64 = 0
+        let items = cases.elems()
+        while items.next(cases) is .Some(item) {
+            let n = at(item, 2)?
+            let usage = gateway.types.Usage {
+                prompt_tokens: at(n, 0)?.as_u64()
+                completion_tokens: at(n, 1)?.as_u64()
+                cached_tokens: at(n, 2)?.as_u64()
+                reasoning_tokens: at(n, 3)?.as_u64()
+                cache_write_tokens: at(n, 4)?.as_u64()
+                cache_write_1h_tokens: at(n, 5)?.as_u64()
+            }
+            let how = at(item, 3)?
+            let tier = text(at(how, 0)?) ?? ""
+            let terms = Terms {
+                now_ms: at(item, 1)?.as_i64() ?? 0
+                service_tier: if tier.is_empty() { .None } else { .Some(tier) }
+                explicit_cache: at(how, 1)?.as_bool() ?? false
+                content_filtered: at(how, 2)?.as_bool() ?? false
+            }
+            let costs = calculate(checked_price(known, at(item, 0)?)?, usage, "", "", multiplier(text(at(item, 4)?) ?? "")?, terms, false)
+            let got = print_priced(costs)
+            let want = raw(at(item, 5)?)
+            if got != want { std.test.assert_eq(raw(item), got, want) }
+            checked += 1
+        }
+        assert checked == 885
+    }
+}
+
+test "a request the provider's filter refused costs its fee alone" {
+    provide { std.sys.Host } {
+        let doc = std.json.Doc.parse(std.sys.Fs.read_text(PRICES)?)?
+        let known = quoted(doc.root())?
+        let cases = named(doc.root(), "refused")?
+        let checked: u64 = 0
+        let items = cases.elems()
+        while items.next(cases) is .Some(item) {
+            let terms = Terms { now_ms: at(item, 1)?.as_i64() ?? 0 }
+            let settled = refused(checked_price(known, at(item, 0)?)?, at(item, 2)?.as_u64() ?? 0, multiplier(text(at(item, 3)?) ?? "")?, terms)
+            let got = print_priced(settled.costs)
+            let want = raw(at(item, 4)?)
+            if got != want { std.test.assert_eq(raw(item), got, want) }
+            checked += 1
+        }
+        assert checked == 93
+    }
+}
+
+test "every mapping's spend hold matches TypeScript" {
+    provide { std.sys.Host } {
+        let doc = std.json.Doc.parse(std.sys.Fs.read_text(PRICES)?)?
+        let known = quoted(doc.root())?
+        let holds = named(doc.root(), "holds")?
+        let checked: u64 = 0
+        let items = holds.elems()
+        while items.next(holds) is .Some(item) {
+            let price = checked_price(known, at(item, 0)?)?
+            let prompt = at(item, 2)?.as_u64() ?? 0
+            let asked = requested_max_tokens(at(item, 3)?.as_f64(), at(item, 4)?.as_f64())
+            let most = max_output_tokens(price, asked, prompt)
+            let tier = text(at(item, 5)?) ?? ""
+            let terms = Terms { now_ms: at(item, 1)?.as_i64() ?? 0, service_tier: if tier.is_empty() { .None } else { .Some(tier) } }
+            let cost = estimate_max_cost(price, prompt, most, multiplier(text(at(item, 6)?) ?? "")?, terms)
+            let out = std.bytes.Bytes.new()
+            push_optional(mut out, .Some(most))
+            push_optional(mut out, cost)
+            let got = out.to_str()?
+            let want = "${raw(at(item, 7)?)},${raw(at(item, 8)?)},"
+            if got != want { std.test.assert_eq(raw(item), got, want) }
+            checked += 1
+        }
+        assert checked == 516
+    }
+}
+
+test "the routing baseline is the most expensive candidate" {
+    provide { std.sys.Host } {
+        let doc = std.json.Doc.parse(std.sys.Fs.read_text(PRICES)?)?
+        let known = quoted(doc.root())?
+        let cases = named(doc.root(), "baselines")?
+        let checked: u64 = 0
+        let items = cases.elems()
+        while items.next(cases) is .Some(item) {
+            let n = at(item, 2)?
+            let usage = gateway.types.Usage {
+                prompt_tokens: at(n, 0)?.as_u64()
+                completion_tokens: at(n, 1)?.as_u64()
+                cached_tokens: at(n, 2)?.as_u64()
+                cache_write_tokens: at(n, 4)?.as_u64()
+                cache_write_1h_tokens: .Some(1)
+            }
+            let best = Baseline { model: "used/model", cost: at(item, 3)?.as_f64() ?? 0.0 }
+            let candidates = at(item, 1)?
+            let each = candidates.elems()
+            while each.next(candidates) is .Some(candidate) {
+                raise_baseline(
+                    mut best,
+                    text(at(candidate, 1)?) ?? "",
+                    checked_price(known, at(candidate, 0)?)?,
+                    usage,
+                    multiplier(text(at(candidate, 2)?) ?? "")?,
+                    at(item, 0)?.as_i64() ?? 0,
+                )
+            }
+            let out = std.bytes.Bytes.new()
+            if has_baseline(usage) {
+                out.push_byte('[')
+                gateway.js.push_str(mut out, best.model)
+                out.push_byte(',')
+                gateway.js.push_number(mut out, best.cost)
+                out.push_byte(']')
+            } else {
+                out.push_str("null")
+            }
+            let got = out.to_str()?
+            let want = raw(at(item, 4)?)
+            if got != want { std.test.assert_eq(raw(item), got, want) }
+            checked += 1
+        }
+        assert checked == 60
     }
 }
 
@@ -228,7 +388,7 @@ test "storage costs a cent per million tokens" {
 test "a waived request keeps its storage cost" {
     let .Some(price) = gateway.costs.Prices.from_mapping(mini()) else { fail Broken { what: "price" } }
     let usage = gateway.types.Usage { prompt_tokens: .Some(27), completion_tokens: .Some(16) }
-    let costs = gateway.costs.calculate(price, usage, "", "", gateway.costs.Multiplier.full(), true)
+    let costs = gateway.costs.calculate(price, usage, "", "", gateway.costs.Multiplier.full(), Terms {}, true)
     assert costs.total == .Some(0.00001365)
     gateway.costs.waive(mut costs)
     assert print(costs) == "[0,0,0,0,0,0,0,0,27,16,false,null,\"0.00000043\"]"
@@ -240,7 +400,7 @@ test "costing a request allocates nothing" {
     let usage = gateway.types.Usage { prompt_tokens: .Some(2000), completion_tokens: .Some(300), cached_tokens: .Some(1536) }
     let before = std.perf.heap_allocs()
     let left = gateway.costs.Multiplier.from_discount(discount) ?? gateway.costs.Multiplier.full()
-    let costs = gateway.costs.calculate(price, usage, "a prompt", "an answer", left, true)
+    let costs = gateway.costs.calculate(price, usage, "a prompt", "an answer", left, Terms {}, true)
     assert std.perf.heap_allocs() == before
     assert costs.total == .Some(0.00032832)
 }
@@ -258,7 +418,7 @@ pub fn bench_calculate(mut b: std.perf.Bencher) -> u64 {
     let seen: u64 = 0
     while b.step() {
         let left = gateway.costs.Multiplier.from_discount(discount) ?? gateway.costs.Multiplier.full()
-        let costs = gateway.costs.calculate(price, usage, "a prompt", "an answer", left, true)
+        let costs = gateway.costs.calculate(price, usage, "a prompt", "an answer", left, Terms {}, true)
         seen = seen.wrapping_add((costs.total ?? 0.0).to_bits())
     }
     seen

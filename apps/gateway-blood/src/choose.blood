@@ -1,0 +1,1266 @@
+/// Who may serve a request, who does, and what the log is told about it: the routing part of
+/// apps/gateway/src/chat/chat.ts with `provider-filter-reasons.ts`, `hybrid-provider-routing.ts`,
+/// `pin-default-regions.ts`, `context-tier.ts` and `preferred-provider.ts`.
+///
+/// A deployment is a position in `model.providers`. The catalogue lists a mapping with regions as its
+/// root, which has no region and stands for the provider's default one, followed by one entry per
+/// region. TypeScript keeps some lists unexpanded, which means roots only.
+namespace gateway.choose
+
+/// Whose credentials a project uses.
+@derive(Copy, Eq, Show)
+pub enum Mode { Credits, Hybrid, ApiKeys }
+
+/// The deployments of a request and what became of them on the way.
+pub struct Pool {
+    pub model: view gateway.types.Model,
+    pub now_ms: i64,
+    /// The provider and the region the caller named.
+    pub provider: Option<str>,
+    pub location: Option<str>,
+    /// `modelInfo.providers`: the active deployments, without regions unless a provider was named.
+    pub mappings: Vec<u64>,
+    /// `routingExpandedModelProviders`: the active deployments with all regions.
+    pub expanded: Vec<u64>,
+    /// `allModelProviders`: like `mappings`, with those that are retired.
+    pub everything: Vec<u64>,
+    /// Of `mappings` and of `expanded`, what the key may use; set by [[Pool.allow]].
+    pub allowed: Vec<u64> = [],
+    pub allowed_expanded: Vec<u64> = [],
+    /// Providers that dropped out before any was chosen.
+    pub filtered: Vec<Filtered> = [],
+}
+
+pub fn Pool.of(target: gateway.names.Target, now_ms: i64) -> Pool from { target } {
+    pool_of(target.model, owned(target.provider), owned(target.location), now_ms)
+}
+
+/// The deployments of a model `auto` may choose.
+pub fn Pool.unnamed(model: view gateway.types.Model, now_ms: i64) -> Pool from { model } { pool_of(model, .None, .None, now_ms) }
+
+priv fn pool_of(model: view gateway.types.Model, move provider: Option<str>, move location: Option<str>, now_ms: i64) -> Pool from { model } {
+    let named = provider.is_some()
+    let mappings: Vec<u64> = []
+    let expanded: Vec<u64> = []
+    let everything: Vec<u64> = []
+    let at: u64 = 0
+    for mapping in model.providers {
+        let listed = (named || mapping.location.is_none()) && in_location(mapping, location)
+        if listed { everything.push(at) }
+        if !is_retired(mapping, now_ms) {
+            expanded.push(at)
+            if listed { mappings.push(at) }
+        }
+        at += 1
+    }
+    Pool { model, now_ms, provider, location, mappings, expanded, everything }
+}
+
+priv fn owned(text: Option<view str>) -> Option<str> { if text is .Some(found) { .Some(found.to_owned()) } else { .None } }
+
+priv fn in_location(mapping: gateway.types.Mapping, wanted: Option<str>) -> bool {
+    let .Some(location) = wanted else { return true }
+    (mapping.location ?? "") == location
+}
+
+pub fn is_retired(mapping: gateway.types.Mapping, now_ms: i64) -> bool {
+    if mapping.deactivated_at_ms is .Some(at) { now_ms > at } else { false }
+}
+
+/// Drops the regions no platform credential reaches (`filterRegionsByAvailableKeys`), except for
+/// providers the project has keys of its own for. Not for projects in `api-keys` mode.
+pub fn Pool.keep_covered(mut pool: Pool, own: [str], covers: gateway.types.Mapping -> bool) {
+    pool.mappings = covered(pool.model, pool.mappings, own, covers)
+    pool.expanded = covered(pool.model, pool.expanded, own, covers)
+    pool.everything = covered(pool.model, pool.everything, own, covers)
+}
+
+priv fn covered(model: gateway.types.Model, list: [u64], own: [str], covers: gateway.types.Mapping -> bool) -> Vec<u64> {
+    let kept: Vec<u64> = []
+    for at in list {
+        if model.providers.get_view(at) is .Some(mapping) && (has(own, mapping.provider_id) || covers(mapping)) { kept.push(at) }
+    }
+    kept
+}
+
+/// Takes over what [[gateway.iam.evaluate]] allows.
+pub fn Pool.allow(mut pool: Pool, providers: [str]) {
+    pool.allowed = of_providers(pool.model, pool.mappings, providers)
+    pool.allowed_expanded = of_providers(pool.model, pool.expanded, providers)
+}
+
+/// Notes which providers the staff's restriction took out of an unpinned request, and of what is listed.
+pub fn Pool.restrict(mut pool: Pool, restriction: std.json.DocNode) {
+    let dropped: Vec<Filtered> = []
+    if pool.provider.is_none() { record_restricted(mut dropped, pool.model, pool.mappings, restriction) }
+    pool.filtered = dropped
+    pool.everything = unrestricted(pool.model, pool.everything, restriction)
+}
+
+priv fn unrestricted(model: gateway.types.Model, list: [u64], restriction: std.json.DocNode) -> Vec<u64> {
+    let kept: Vec<u64> = []
+    for at in list {
+        if model.providers.get_view(at) is .Some(mapping) && gateway.iam.restriction_allows(restriction, mapping.provider_id, model.id) { kept.push(at) }
+    }
+    kept
+}
+
+priv fn record_restricted(mut filtered: Vec<Filtered>, model: gateway.types.Model, list: [u64], restriction: std.json.DocNode) {
+    for at in list {
+        if model.providers.get_view(at) is .Some(mapping) && !gateway.iam.restriction_allows(restriction, mapping.provider_id, model.id) {
+            record(mut filtered, mapping.provider_id, .Restricted)
+        }
+    }
+}
+
+/// The answer when nothing is left to route to.
+pub fn Pool.empty_refusal(pool: Pool) -> Option<gateway.auth.Refusal> {
+    if !pool.allowed.is_empty() { return .None }
+    .Some(gateway.auth.Refusal {
+        status: 403,
+        message: "Access denied: No providers are allowed for model ${pool.model.id} after applying IAM rules. All active providers for this model are denied by your API key's IAM configuration.",
+    })
+}
+
+/// The only deployment of an unpinned request, which is then used without comparing anything.
+pub fn Pool.sole(pool: Pool) -> Option<u64> {
+    if pool.allowed.len() == 1 && pool.allowed_expanded.len() == 1 { .Some(pool.allowed[0]) } else { .None }
+}
+
+/// The deployments TypeScript finds a price for (`expandAllProviderRegions(modelInfo.providers)`).
+pub fn Pool.priced(pool: Pool) -> Vec<u64> {
+    if pool.provider.is_some() { return pool.mappings.clone() }
+    let listed: Vec<u64> = []
+    let at: u64 = 0
+    for mapping in pool.model.providers {
+        if !is_retired(mapping, pool.now_ms) && has_provider(pool.model, pool.mappings, mapping.provider_id) { listed.push(at) }
+        at += 1
+    }
+    listed
+}
+
+priv fn has(list: [str], wanted: str) -> bool {
+    for text in list { if text == wanted { return true } }
+    false
+}
+
+/// The providers of `list`, once per deployment, for the queries about them.
+pub fn providers_of(model: gateway.types.Model, list: [u64]) -> Vec<str> {
+    let ids: Vec<str> = []
+    for at in list { if model.providers.get_view(at) is .Some(mapping) { ids.push(mapping.provider_id.clone()) } }
+    ids
+}
+
+/// [[providers_of]] with every provider once.
+pub fn distinct_providers(model: gateway.types.Model, list: [u64]) -> Vec<str> {
+    let ids: Vec<str> = []
+    for at in list {
+        if model.providers.get_view(at) is .Some(mapping) && !ids.contains(mapping.provider_id) { ids.push(mapping.provider_id.clone()) }
+    }
+    ids
+}
+
+priv fn of_providers(model: gateway.types.Model, list: [u64], providers: [str]) -> Vec<u64> {
+    let kept: Vec<u64> = []
+    for at in list { if model.providers.get_view(at) is .Some(mapping) && has(providers, mapping.provider_id) { kept.push(at) } }
+    kept
+}
+
+priv fn has_provider(model: gateway.types.Model, list: [u64], provider: str) -> bool {
+    for at in list { if model.providers.get_view(at) is .Some(mapping) && mapping.provider_id == provider { return true } }
+    false
+}
+
+priv fn has_location(model: gateway.types.Model, list: [u64], provider: str) -> bool {
+    for at in list {
+        if model.providers.get_view(at) is .Some(mapping) && mapping.provider_id == provider && mapping.location.is_some() { return true }
+    }
+    false
+}
+
+/// `getAvailableProvidersForProjectMode`: for whom of `ids` a credential exists. `own` are the providers
+/// of the project's usable keys, `platform` whether the gateway holds a credential.
+pub fn available(mode: Mode, own: [str], ids: [str], platform: str -> bool) -> Vec<str> {
+    let found: Vec<str> = []
+    if mode != .Credits { for id in own { if has(ids, id) && !found.contains(id) { found.push(id.clone()) } } }
+    if mode != .ApiKeys { for id in ids { if !found.contains(id) && platform(id) { found.push(id.clone()) } } }
+    found
+}
+
+priv fn lock_of(locks: [(str, str)], provider: str) -> Option<view str> from { locks } {
+    for lock in locks { if lock.0 == provider { return .Some(lock.1) } }
+    .None
+}
+
+/// `preferConcreteRegionalMappings(applyPinnedDefaultRegions(…))`: one entry per region that may be
+/// used, and no root beside them. Some providers stay in their default region unless a key of the
+/// project (`locks`: provider and region) or the caller names another.
+pub fn prepare(model: gateway.types.Model, list: [u64], locks: [(str, str)], location: Option<str>) -> Vec<u64> {
+    let placed: Vec<u64> = []
+    for at in list { if model.providers.get_view(at) is .Some(mapping) && (location.is_some() || stays(model, list, mapping, locks)) { placed.push(at) } }
+    let kept: Vec<u64> = []
+    for at in placed {
+        if model.providers.get_view(at) is .Some(mapping) && (mapping.location.is_some() || !has_location(model, placed, mapping.provider_id)) { kept.push(at) }
+    }
+    kept
+}
+
+priv fn stays(model: gateway.types.Model, list: [u64], mapping: gateway.types.Mapping, locks: [(str, str)]) -> bool {
+    let .Some(facts) = mapping.routing else { return true }
+    if !facts.pins_default_location || lock_of(locks, mapping.provider_id).is_some() { return true }
+    let default_location = facts.default_location ?? ""
+    let has_default = false
+    for at in list {
+        if model.providers.get_view(at) is .Some(other) && other.provider_id == mapping.provider_id && (other.location ?? "") == default_location { has_default = true }
+    }
+    // Without a deployment in the default region the root names one that does not exist.
+    if has_location(model, list, mapping.provider_id) && !has_default { return mapping.location.is_some() }
+    mapping.location.is_none() || (mapping.location ?? "") == default_location
+}
+
+/// Why a provider dropped out, with the code the rollups count and the text the log shows.
+@derive(Copy, Eq, Show)
+pub enum Exclusion {
+    ReasoningEffort
+    UndeclaredEffort
+    ReasoningMaxTokens
+    Tools
+    ToolChoice
+    JsonOutput
+    JsonSchema
+    AssistantPrefill
+    MaxTokens
+    ContextSize
+    NoProviderKey
+    LockedRegion
+    Deprecated
+    RateLimited
+    Restricted
+}
+
+priv fn Exclusion.code(e: Exclusion) -> view str {
+    match e {
+        .ReasoningEffort | .UndeclaredEffort => "reasoning_effort",
+        .ReasoningMaxTokens => "reasoning_max_tokens",
+        .Tools => "tools",
+        .ToolChoice => "tool_choice",
+        .JsonOutput => "json_output",
+        .JsonSchema => "json_schema",
+        .AssistantPrefill => "assistant_prefill",
+        .MaxTokens => "max_tokens",
+        .ContextSize => "context_size",
+        .NoProviderKey => "no_provider_key",
+        .LockedRegion => "locked_region",
+        .Deprecated => "deprecated",
+        .RateLimited => "rate_limited",
+        .Restricted => "provider_access_restriction",
+    }
+}
+
+priv fn Exclusion.message(e: Exclusion) -> view str {
+    match e {
+        .ReasoningEffort => "reasoning_effort not supported",
+        .UndeclaredEffort => "Does not declare support for the requested reasoning effort",
+        .ReasoningMaxTokens => "reasoning_max_tokens not supported",
+        .Tools => "tools not supported",
+        .ToolChoice => "requested tool_choice not supported",
+        .JsonOutput => "json_output not supported",
+        .JsonSchema => "json_schema not supported",
+        .AssistantPrefill => "assistant prefill not supported",
+        .MaxTokens => "max_tokens exceeds provider limit",
+        .ContextSize => "context_size too small",
+        .NoProviderKey => "no provider key or managed credential available",
+        .LockedRegion => "provider key is locked to a different region",
+        .Deprecated => "mapping is deprecated",
+        .RateLimited => "provider is rate limited",
+        .Restricted => "provider access is restricted for this organization",
+    }
+}
+
+/// One element of `filteredProviders`.
+pub struct Filtered {
+    pub provider: str,
+    pub why: Vec<Exclusion> = [],
+}
+
+/// `recordFilteredProvider`.
+pub fn record(mut list: Vec<Filtered>, provider: str, why: Exclusion) {
+    for entry in mut list {
+        if entry.provider == provider {
+            if !entry.why.contains(why) { entry.why.push(why) }
+            return
+        }
+    }
+    list.push(Filtered { provider: provider.clone(), why: [why] })
+}
+
+/// What a request asks of a deployment.
+pub struct Needs {
+    pub tools: bool = false,
+    /// `none`, `required` or `function`; empty when any deployment does.
+    pub tool_choice: str = "",
+    pub reasoning_effort: Option<str> = .None,
+    pub reasoning_max_tokens: bool = false,
+    pub response_format: str = "",
+    pub max_tokens: Option<f64> = .None,
+    pub assistant_prefill: bool = false,
+    /// The provider replayed reasoning is bound to, which is never ranked out by its efforts.
+    pub reasoning_provider: Option<str> = .None,
+}
+
+pub fn Needs.of(req: gateway.types.ChatRequest) -> Needs {
+    let choice: str = if req.tools is .Some(tools) && tools.choice_json.is_some() && tools.choice_mode != "auto" { tools.choice_mode.clone() } else { "" }
+    Needs {
+        tools: req.tools.is_some(),
+        tool_choice: choice,
+        reasoning_effort: req.reasoning_effort.clone(),
+        reasoning_max_tokens: req.reasoning_max_tokens.is_some(),
+        response_format: req.response_format_type.clone(),
+        max_tokens: req.max_tokens,
+        assistant_prefill: req.ends_with_assistant,
+    }
+}
+
+priv fn honors_tool_choice(facts: gateway.scores.Facts, needs: Needs) -> bool {
+    if needs.tool_choice.is_empty() { return true }
+    if (needs.reasoning_effort ?? "") == "none" { return facts.tool_choices_without_thinking.contains(needs.tool_choice) }
+    facts.tool_choices.contains(needs.tool_choice)
+}
+
+/// `getProviderFilterReasons`. `auto` is stricter, because another model can take the request.
+priv fn misfits(mapping: gateway.types.Mapping, facts: gateway.scores.Facts, needs: Needs, strict: bool) -> Vec<Exclusion> {
+    let why: Vec<Exclusion> = []
+    if needs.reasoning_effort is .Some(effort) {
+        let undeclared = if facts.reasoning_efforts is .Some(efforts) { mapping.reasoning && !efforts.contains(effort) } else { false }
+        if (effort != "none" && !mapping.reasoning) || undeclared { why.push(.ReasoningEffort) }
+    }
+    if strict {
+        if needs.reasoning_max_tokens && !facts.reasoning_max_tokens { why.push(.ReasoningMaxTokens) }
+        if needs.tools && !mapping.tools { why.push(.Tools) }
+        if !honors_tool_choice(facts, needs) { why.push(.ToolChoice) }
+    }
+    if needs.response_format == "json_object" && !mapping.json_output { why.push(.JsonOutput) }
+    if needs.response_format == "json_schema" && !mapping.json_output_schema { why.push(.JsonSchema) }
+    if needs.assistant_prefill && !facts.assistant_prefill { why.push(.AssistantPrefill) }
+    if needs.max_tokens is .Some(wanted) && mapping.max_output is .Some(most) && wanted > most.to_f64() { why.push(.MaxTokens) }
+    why
+}
+
+/// Limits of [[eligible]] that do not come from the request.
+pub struct Limits {
+    /// Providers with a credential; `None` for any.
+    pub available: Option<Vec<str>> = .None,
+    /// Provider and region the project's keys are bound to.
+    pub locks: Vec<(str, str)> = [],
+    /// [[context_min]], for requests that name no provider.
+    pub context_min: Option<f64> = .None,
+}
+
+/// What [[eligible]] leaves out.
+pub struct Leftovers {
+    pub filtered: Vec<Filtered> = [],
+    /// Deployments that would do but do not declare the effort: the last ones to be tried.
+    pub demoted: Vec<u64> = [],
+}
+
+/// `filterEligibleModelProviders`: the deployments of `list` that can serve the request. `variants`
+/// are all of the model's that were listed.
+pub fn eligible(
+    model: gateway.types.Model,
+    variants: [u64],
+    list: [u64],
+    needs: Needs,
+    limits: Limits,
+    mut left: Leftovers,
+) -> Vec<u64> {
+    let fit: Vec<u64> = []
+    for at in list {
+        let .Some(mapping) = model.providers.get_view(at) else { continue }
+        let .Some(facts) = mapping.routing else { continue }
+        if limits.available is .Some(providers) && !providers.contains(mapping.provider_id) {
+            record(mut left.filtered, mapping.provider_id, .NoProviderKey)
+            continue
+        }
+        if lock_of(limits.locks, mapping.provider_id) is .Some(lock) && mapping.location is .Some(location) && location != lock {
+            record(mut left.filtered, mapping.provider_id, .LockedRegion)
+            continue
+        }
+        if limits.context_min is .Some(least) && mapping.context_size is .Some(size) && size.to_f64() < least {
+            record(mut left.filtered, mapping.provider_id, .ContextSize)
+            continue
+        }
+        let why = misfits(mapping, facts, needs, false)
+        for reason in why { record(mut left.filtered, mapping.provider_id, reason) }
+        if !why.is_empty() { continue }
+        // The provider still serves the request, with the variant that does not think.
+        if (needs.reasoning_effort ?? "none") == "none" && mapping.reasoning && has_plain_variant(model, variants, mapping.provider_id) { continue }
+        fit.push(at)
+    }
+    let declared = prefer_declared_effort(model, fit, needs, mut left)
+    prefer_tool_choice(model, declared, needs, mut left.filtered)
+}
+
+priv fn has_plain_variant(model: gateway.types.Model, variants: [u64], provider: str) -> bool {
+    for at in variants { if model.providers.get_view(at) is .Some(other) && other.provider_id == provider && !other.reasoning { return true } }
+    false
+}
+
+/// `preferDeclaredReasoningEffortProviders`. What it ranks out goes to `left.demoted`.
+priv fn prefer_declared_effort(model: gateway.types.Model, move list: Vec<u64>, needs: Needs, mut left: Leftovers) -> Vec<u64> {
+    let .Some(effort) = needs.reasoning_effort else { return list }
+    let declared: Vec<u64> = []
+    for at in list {
+        let .Some(mapping) = model.providers.get_view(at) else { continue }
+        let pinned = if needs.reasoning_provider is .Some(provider) { mapping.provider_id == provider } else { false }
+        if pinned || declares_effort(mapping, effort) { declared.push(at) }
+    }
+    if declared.is_empty() || declared.len() == list.len() { return list }
+    for at in list {
+        if declared.contains(at) { continue }
+        left.demoted.push(at)
+        if model.providers.get_view(at) is .Some(mapping) && !has_provider(model, declared, mapping.provider_id) {
+            record(mut left.filtered, mapping.provider_id, .UndeclaredEffort)
+        }
+    }
+    declared
+}
+
+priv fn declares_effort(mapping: gateway.types.Mapping, effort: str) -> bool {
+    if effort == "none" && !mapping.reasoning { return true }
+    if mapping.routing is .Some(facts) && facts.reasoning_efforts is .Some(efforts) { efforts.contains(effort) } else { false }
+}
+
+/// `preferToolChoiceCapableProviders`.
+priv fn prefer_tool_choice(model: gateway.types.Model, move list: Vec<u64>, needs: Needs, mut filtered: Vec<Filtered>) -> Vec<u64> {
+    if needs.tool_choice.is_empty() { return list }
+    let capable: Vec<u64> = []
+    for at in list {
+        if model.providers.get_view(at) is .Some(mapping) && mapping.routing is .Some(facts) && honors_tool_choice(facts, needs) { capable.push(at) }
+    }
+    if capable.is_empty() || capable.len() == list.len() { return list }
+    for at in list {
+        if model.providers.get_view(at) is .Some(mapping) && !has_provider(model, capable, mapping.provider_id) {
+            record(mut filtered, mapping.provider_id, .ToolChoice)
+        }
+    }
+    capable
+}
+
+/// `getContextTierMinSize`: requests that name no provider stay away from deployments whose context
+/// window is far smaller than the model's largest.
+pub fn context_min(pool: Pool) -> Option<f64> {
+    let largest: u64 = 0
+    for mapping in pool.model.providers {
+        if !is_retired(mapping, pool.now_ms) && (mapping.context_size ?? 0) > largest { largest = mapping.context_size ?? 0 }
+    }
+    if largest == 0 { return .None }
+    let least = largest.to_f64() * (1.0 - 0.1)
+    for at in pool.priced() {
+        if pool.model.providers.get_view(at) is .Some(mapping) && (mapping.context_size ?? 0).to_f64() >= least { return .Some(least) }
+    }
+    .None
+}
+
+/// The answer when no deployment is eligible for an unpinned request. `prepared` is what [[eligible]]
+/// got.
+pub fn no_provider(pool: Pool, prepared: [u64], needs: Needs, move limits: Limits, mode: Mode) -> gateway.auth.Refusal {
+    let id = pool.model.id
+    if limits.context_min.is_some() {
+        let any_window = Limits { available: limits.available.clone(), locks: limits.locks.clone() }
+        let smaller = eligible(pool.model, pool.mappings, prepared, needs, any_window, mut Leftovers {})
+        if !smaller.is_empty() {
+            let names: Vec<str> = []
+            for provider in distinct_providers(pool.model, smaller) { names.push("$provider/$id") }
+            let list = std.text.join(names, ", ")
+            return refuse("No provider serving the full context window of model $id is available. Deployments with a smaller window only serve requests that name them: $list.")
+        }
+    }
+    if needs.assistant_prefill {
+        let relaxed = Needs { assistant_prefill: false, ..needs.clone() }
+        if !eligible(pool.model, pool.mappings, prepared, relaxed, limits, mut Leftovers {}).is_empty() {
+            let audience: str = if mode is .ApiKeys { "configured" } else { "available" }
+            return refuse("No provider that accepts a trailing assistant message is available for model $id. The conversation ends on an assistant turn but none of the $audience providers support assistant prefill.")
+        }
+    }
+    if mode is .ApiKeys {
+        return refuse("No provider key set for any of the providers that support model $id. Please add the provider key in the settings or switch the project mode to credits or hybrid.")
+    }
+    refuse("No available provider could be found for model $id")
+}
+
+priv fn refuse(move message: str) -> gateway.auth.Refusal { gateway.auth.Refusal { status: 400, message } }
+
+/// `preferProvidersWithKeys`: a hybrid project uses its own keys as long as one of them can serve.
+pub fn prefer_own(mode: Mode, model: gateway.types.Model, move list: Vec<u64>, own: [str]) -> Vec<u64> {
+    if mode != .Hybrid { return list }
+    let keyed = of_providers(model, list, own)
+    if keyed.is_empty() { list } else { keyed }
+}
+
+/// `getRoutingCandidatesForProjectMode` over the caps of the candidates' providers. A session keeps its
+/// provider (`session`) at caps that allow it. Empty when every provider is at a cap that never yields.
+pub fn below_caps(
+    mode: Mode,
+    model: gateway.types.Model,
+    list: [u64],
+    caps: [gateway.caps.Peek],
+    session: Option<str>,
+    own: [str],
+) -> Vec<u64> {
+    let candidates: Vec<u64> = []
+    let free: Vec<u64> = []
+    for at in list {
+        let .Some(mapping) = model.providers.get_view(at) else { continue }
+        let state = gateway.caps.of(caps, mapping.provider_id)
+        let exempt = if session is .Some(provider) && state is .Some(peek) { mapping.provider_id == provider && peek.is_session_exempt() } else { false }
+        let limited = if state is .Some(peek) { peek.is_limited() && !exempt } else { false }
+        if state is .Some(peek) && limited && peek.is_enforced() { continue }
+        candidates.push(at)
+        if !limited { free.push(at) }
+    }
+    if mode is .Hybrid {
+        let keyed = of_providers(model, candidates, own)
+        let free_keyed = of_providers(model, free, own)
+        if !free_keyed.is_empty() { return free_keyed }
+        if !free.is_empty() { return free }
+        return if keyed.is_empty() { candidates } else { keyed }
+    }
+    if free.is_empty() { candidates } else { free }
+}
+
+/// Notes the capped providers among `considered` that are no longer candidates.
+pub fn record_limited(mut filtered: Vec<Filtered>, model: gateway.types.Model, considered: [u64], candidates: [u64], caps: [gateway.caps.Peek]) {
+    for provider in distinct_providers(model, considered) {
+        if gateway.caps.of(caps, provider) is .Some(peek) && peek.is_limited() && !has_provider(model, candidates, provider) {
+            record(mut filtered, provider, .RateLimited)
+        }
+    }
+}
+
+/// `pickNonRateLimitedCandidates`: fallbacks below their caps, or else those at caps that may yield.
+pub fn unlimited(model: gateway.types.Model, list: [u64], caps: [gateway.caps.Peek]) -> Vec<u64> {
+    let free: Vec<u64> = []
+    let yielding: Vec<u64> = []
+    for at in list {
+        let .Some(mapping) = model.providers.get_view(at) else { continue }
+        let state = gateway.caps.of(caps, mapping.provider_id)
+        if state is .Some(peek) && peek.is_limited() {
+            if !peek.is_enforced() { yielding.push(at) }
+        } else {
+            free.push(at)
+            yielding.push(at)
+        }
+    }
+    if free.is_empty() { yielding } else { free }
+}
+
+/// `collapseProvidersToBestRegionPerProvider`.
+pub fn best_locations(
+    model: gateway.types.Model,
+    priced: [u64],
+    list: [u64],
+    metrics: [gateway.scores.Metrics],
+    terms: [gateway.scores.Terms],
+    ask: gateway.scores.Ask,
+    mut draws: gateway.scores.Draws,
+) -> Vec<u64> {
+    let best: Vec<u64> = []
+    for provider in distinct_providers(model, list) {
+        let locations = of_providers(model, list, [provider.clone()])
+        let chosen = locations[0]
+        if locations.len() > 1 && gateway.scores.select(model, priced, locations, metrics, terms, ask, .None, mut draws) is .Some(picked) {
+            chosen = picked.at
+        }
+        best.push(chosen)
+    }
+    best
+}
+
+/// Whether the organization's preferred provider for the model is asked for, and set when there is
+/// none: not for a random choice, a session, targets of the request or a conversation bound to a
+/// provider.
+pub fn uses_preferred(picked: gateway.scores.Picked, ask: gateway.scores.Ask, bound: bool) -> bool {
+    if picked.reason is .Exploration || ask.session || bound { return false }
+    for entry in picked.entries { if entry.meets_targets { return false } }
+    true
+}
+
+/// Whether the conversation's own provider is asked for (`session_provider:…:conversation:…`), before
+/// the preferred one: only prompts large enough for a provider's cache.
+pub fn uses_conversation(ask: gateway.scores.Ask, bound: bool) -> bool {
+    !ask.session && !bound && ask.prompt_tokens >= gateway.scores.CACHE_PROMPT_TOKENS
+}
+
+/// What a conversation without a session is known by (`deriveConversationAffinityKey`): a hash of its
+/// messages up to the user's first one. `messages` are the validated ones, `secret` the first entry of
+/// `GATEWAY_API_KEY_HASH_SECRET`. `None` when no user speaks.
+pub fn conversation_key(messages: std.json.DocNode, secret: str) -> Option<str> {
+    let opening = std.bytes.Bytes.with_capacity(1024)
+    opening.push_byte('[')
+    let found = false
+    let items = messages.elems()
+    while items.next(messages) is .Some(message) {
+        let role = if message.get("role") is .Some(node) { node.as_str() ?? "" } else { "" }
+        opening.push_str(if opening.len() == 1 { "[" } else { ",[" })
+        gateway.js.push_str(mut opening, role)
+        for field in ["name", "content"] {
+            opening.push_byte(',')
+            if message.get(field) is .Some(node) { gateway.js.push_node(mut opening, node) } else { opening.push_str("null") }
+        }
+        opening.push_byte(']')
+        if role == "user" {
+            found = true
+            break
+        }
+    }
+    if !found { return .None }
+    opening.push_byte(']')
+    let text = std.bytes.Bytes.with_capacity(opening.len() + 32)
+    text.push_str("llmgw:conversation-affinity:v1:")
+    push_units(mut text, opening, CONVERSATION_UNITS)
+    let hash = std.crypto.hmac_sha256(secret, text)
+    let key = std.bytes.Bytes.with_capacity(32)
+    for i in 0u64..16 { key.push_hex(hash[i].to_u64(), 2, .Lower) }
+    .Some(key.into_str_lossy())
+}
+
+/// How much of the opening counts, in JavaScript's string length.
+priv const CONVERSATION_UNITS: u64 = 32768
+
+/// Appends the first `limit` UTF-16 units of `s`. Half a pair becomes the replacement character.
+priv fn push_units(mut out: std.bytes.Bytes, s: [u8], limit: u64) {
+    let units: u64 = 0
+    let at: u64 = 0
+    while at < s.len() {
+        let byte = s[at]
+        let starts = byte < 0x80 || byte >= 0xC0
+        if starts {
+            if units >= limit { break }
+            units += if byte >= 0xF0 { 2 } else { 1 }
+            if units > limit {
+                out.push_bytes(s[..at])
+                out.push_bytes([0xEF, 0xBF, 0xBD])
+                return
+            }
+        }
+        at += 1
+    }
+    out.push_bytes(s[..at])
+}
+
+/// `resolvePreferredProvider`: the preferred deployment among `candidates`, while its uptime is good and
+/// no other scores much better. When `None`, the picked one becomes the preferred provider.
+pub fn keep_preferred(model: gateway.types.Model, candidates: [u64], entries: [gateway.scores.Entry], preferred: gateway.scores.Pin) -> Option<u64> {
+    let at = find_pinned(model, candidates, preferred)?
+    let best = std.f64.INFINITY
+    let own: Option<u64> = .None
+    let i: u64 = 0
+    for entry in entries {
+        if entry.score < best { best = entry.score }
+        if own.is_none() && entry.provider == preferred.provider && (if preferred.location is .Some(location) { (entry.location ?? "") == location } else { true }) {
+            own = .Some(i)
+        }
+        i += 1
+    }
+    let entry = entries[own?]
+    if (entry.uptime ?? 100.0) < gateway.scores.PIN_UPTIME || entry.score - best > SCORE_MARGIN { return .None }
+    .Some(at)
+}
+
+/// How much better another provider has to score before the preferred one is left.
+priv const SCORE_MARGIN: f64 = 0.15
+
+/// `resolveConversationProvider`: the deployment that served the conversation before, in any region.
+pub fn keep_conversation(model: gateway.types.Model, candidates: [u64], metrics: [gateway.scores.Metrics], pin: gateway.scores.Pin) -> Option<u64> {
+    let at = find_pinned(model, candidates, pin)?
+    if gateway.scores.metrics_of(metrics, pin.provider) is .Some(m) && (m.uptime ?? 100.0) < gateway.scores.PIN_UPTIME { return .None }
+    .Some(at)
+}
+
+priv fn find_pinned(model: gateway.types.Model, candidates: [u64], pin: gateway.scores.Pin) -> Option<u64> {
+    for at in candidates { if model.providers.get_view(at) is .Some(mapping) && pin.names(mapping) { return .Some(at) } }
+    .None
+}
+
+/// A pinned provider's deployments to choose from. More than one is for [[gateway.scores.select]]; if
+/// that finds none, the first is used. `lock` is the region of the project's own key. Empty when no
+/// credential reaches the provider.
+pub fn pinned_candidates(pool: Pool, needs: Needs, lock: Option<str>) -> Vec<u64> {
+    let .Some(named) = pool.provider else { return [] }
+    let provider: str = named.clone()
+    let model = pool.model
+    let same = of_providers(model, pool.mappings, [provider.clone()])
+    if same.len() < 2 { return same }
+    let regional = concrete(model, same)
+    let fit = eligible(model, pool.mappings, regional, needs, Limits { locks: lock_list(provider, lock) }, mut Leftovers {})
+    if fit.is_empty() { [regional[0]] } else { fit }
+}
+
+priv fn lock_list(provider: str, lock: Option<str>) -> Vec<(str, str)> from {} {
+    if lock is .Some(location) { [(provider.clone(), location.clone())] } else { [] }
+}
+
+/// The entries with a region, or all when there are none.
+priv fn concrete(model: gateway.types.Model, list: [u64]) -> Vec<u64> {
+    let regional: Vec<u64> = []
+    let all: Vec<u64> = []
+    for at in list {
+        all.push(at)
+        if model.providers.get_view(at) is .Some(mapping) && mapping.location.is_some() { regional.push(at) }
+    }
+    if regional.is_empty() { all } else { regional }
+}
+
+/// The providers besides the pinned deployment `used`, once per deployment, whose keys and caps are
+/// read to replace it. Empty when there is nothing to fall back to.
+pub fn other_providers(pool: Pool, used: u64) -> Vec<str> {
+    let others: Vec<u64> = []
+    for at in pool.mappings { if at != used { others.push(at) } }
+    providers_of(pool.model, others)
+}
+
+/// Replacements for a pinned provider at its cap. They pass fewer checks than others do.
+pub fn cap_alternatives(pool: Pool, used: u64, needs: Needs, limits: Limits) -> Vec<u64> {
+    let kept: Vec<u64> = []
+    for at in prepare(pool.model, pool.allowed, limits.locks, pool.location) {
+        let .Some(mapping) = pool.model.providers.get_view(at) else { continue }
+        if at == used { continue }
+        if limits.available is .Some(providers) && !providers.contains(mapping.provider_id) { continue }
+        if limits.context_min is .Some(least) && mapping.context_size is .Some(size) && size.to_f64() < least { continue }
+        if needs.response_format == "json_object" && !mapping.json_output { continue }
+        if needs.response_format == "json_schema" && !mapping.json_output_schema { continue }
+        kept.push(at)
+    }
+    kept
+}
+
+/// Whether a pinned provider is left for another: its uptime is low, the caller allows it, and no
+/// reasoning only it can read may come back.
+pub fn leaves_pinned(pool: Pool, used: u64, metrics: [gateway.scores.Metrics], no_fallback: bool) -> bool {
+    let .Some(mapping) = pool.model.providers.get_view(used) else { return false }
+    if no_fallback { return false }
+    for at in pool.mappings {
+        if pool.model.providers.get_view(at) is .Some(other) && other.provider_id == mapping.provider_id && other.routing is .Some(facts) && facts.encrypted_reasoning { return false }
+    }
+    if gateway.scores.metrics_of(metrics, mapping.provider_id) is .Some(m) { (m.uptime ?? 100.0) < gateway.scores.LOW_UPTIME } else { false }
+}
+
+/// Replacements for a pinned provider with a low uptime.
+pub fn uptime_alternatives(pool: Pool, used: u64, needs: Needs, limits: Limits, mut left: Leftovers) -> Vec<u64> {
+    let prepared = prepare(pool.model, pool.allowed_expanded, limits.locks, pool.location)
+    let kept: Vec<u64> = []
+    // The region of a key only counts where [[prepare]] looks at it, unlike for unpinned requests.
+    let unlocked = Limits { available: limits.available.clone(), context_min: limits.context_min }
+    for at in eligible(pool.model, pool.mappings, prepared, needs, unlocked, mut left) { if at != used { kept.push(at) } }
+    // Only unpinned requests keep these as retry targets.
+    left.demoted = []
+    kept
+}
+
+/// Those of `list` with a better uptime than the pinned provider has.
+pub fn healthier(model: gateway.types.Model, list: [u64], metrics: [gateway.scores.Metrics], uptime: f64) -> Vec<u64> {
+    let kept: Vec<u64> = []
+    for at in list {
+        let .Some(mapping) = model.providers.get_view(at) else { continue }
+        let known: f64 = if gateway.scores.metrics_of(metrics, mapping.provider_id) is .Some(m) { m.uptime ?? 100.0 } else { 100.0 }
+        if known > uptime { kept.push(at) }
+    }
+    kept
+}
+
+/// What the metadata lists for a request that was not ranked: the regions of the pinned provider, or
+/// all providers of the model. `lock` is the region of the project's own key.
+pub fn listed(pool: Pool, used: u64, needs: Needs, lock: Option<str>) -> Vec<u64> {
+    let .Some(named) = pool.provider else { return pool.everything.clone() }
+    let provider: str = named.clone()
+    let model = pool.model
+    let explicit: Option<str> = if pool.location is .Some(location) { .Some(location.clone()) } else { lock.clone() }
+    let locks = lock_list(provider, explicit)
+    let same = of_providers(model, pool.everything, [provider.clone()])
+    let placed: Vec<u64> = []
+    for at in same { if model.providers.get_view(at) is .Some(mapping) && (pool.location.is_some() || stays(model, same, mapping, locks)) { placed.push(at) } }
+    let fit = eligible(model, pool.mappings, concrete(model, placed), needs, Limits { locks }, mut Leftovers {})
+    if explicit.is_none() { return fit }
+    for at in fit { if at == used { return [at] } }
+    if fit.is_empty() { [] } else { [fit[0]] }
+}
+
+/// Why a request that was not ranked went where it went.
+pub fn unranked_reason(pool: Pool) -> gateway.scores.Reason {
+    if pool.provider.is_some() { return .Direct }
+    reason_among(pool, pool.allowed.len())
+}
+
+/// The same for an unpinned request that `count` mappings could serve.
+priv fn reason_among(pool: Pool, count: u64) -> gateway.scores.Reason {
+    if count != 1 { return .FirstAvailable }
+    let providers: Vec<str> = []
+    for mapping in pool.model.providers {
+        if !is_retired(mapping, pool.now_ms) && !providers.contains(mapping.provider_id) { providers.push(mapping.provider_id.clone()) }
+    }
+    if providers.len() > 1 { .SingleAfterFiltering } else { .SingleProvider }
+}
+
+/// The metadata of a request that was not ranked. `shown` is [[listed]], `metrics` those of `shown`.
+pub fn describe(
+    pool: Pool,
+    used: u64,
+    shown: [u64],
+    metrics: [gateway.scores.Metrics],
+    terms: [gateway.scores.Terms],
+    ask: gateway.scores.Ask,
+    lock: Option<str>,
+    mut draws: gateway.scores.Draws,
+) -> Trace {
+    let model = pool.model
+    let named = pool.provider.is_some() && (pool.location.is_some() || lock.is_some())
+    let entries: Option<Vec<gateway.scores.Entry>> = .None
+    if !named && gateway.scores.select(model, pool.mappings, shown, metrics, terms, ask, .None, mut draws) is .Some(picked) {
+        entries = .Some(picked.entries.clone())
+    }
+    let list: Vec<gateway.scores.Entry> = if entries is .Some(found) { found.clone() } else { [] }
+    if entries.is_none() {
+        for at in shown {
+            let .Some(mapping) = model.providers.get_view(at) else { continue }
+            let entry = gateway.scores.single_entry(mapping, terms, pool.now_ms, if named { 1.0 } else { 0.0 }, .Named)
+            let known = gateway.scores.metrics_of(metrics, mapping.provider_id)
+            entry.uptime = .Some(if known is .Some(m) { m.uptime ?? 0.0 } else { 0.0 })
+            entry.latency = .Some(if known is .Some(m) { m.latency ?? 0.0 } else { 0.0 })
+            entry.throughput = .Some(if known is .Some(m) { m.throughput ?? 0.0 } else { 0.0 })
+            list.push(entry)
+        }
+    }
+    Trace {
+        available: providers_of(model, shown),
+        selected: provider_at(model, used),
+        reason: unranked_reason(pool),
+        entries: list,
+        filtered: pool.filtered.clone(),
+    }
+}
+
+priv fn provider_at(model: gateway.types.Model, at: u64) -> str {
+    if model.providers.get_view(at) is .Some(mapping) { mapping.provider_id.clone() } else { "" }
+}
+
+/// The candidate models of `auto` for a prompt of this size: positions in `catalogue.models`, in order.
+pub fn auto_models(catalogue: gateway.catalogue.Catalogue, prompt_tokens: u64) -> Vec<u64> {
+    let found: Vec<u64> = []
+    let at: u64 = 0
+    for model in catalogue.models {
+        if model.providers.get_view(0) is .Some(mapping) && mapping.routing is .Some(facts) {
+            if facts.auto && prompt_tokens <= (facts.auto_max_tokens ?? std.u64.MAX) { found.push(at) }
+        }
+        at += 1
+    }
+    found
+}
+
+/// Where `auto` ends when no candidate is left: positions of the model and of the deployment.
+pub fn auto_fallback(catalogue: gateway.catalogue.Catalogue) -> Option<(u64, u64)> {
+    for i in 0..catalogue.models.len() {
+        let at: u64 = 0
+        for mapping in catalogue.models[i].providers {
+            if mapping.routing is .Some(facts) && facts.auto_fallback { return .Some((i, at)) }
+            at += 1
+        }
+    }
+    .None
+}
+
+/// The metadata of a request that ended at [[auto_fallback]]: only the pseudo provider of `auto` is
+/// known. `pool` is the model's, `providers` whom [[gateway.iam.evaluate]] allows of `pool.everything`,
+/// `sampled` whether [[gateway.scores.has_usage]] of the model. An organization restricted to certain
+/// providers does not even see the pseudo provider.
+pub fn describe_fallback(
+    pool: Pool,
+    providers: [str],
+    restriction: Option<std.json.DocNode>,
+    used: u64,
+    sampled: bool,
+    ask: gateway.scores.Ask,
+    mut draws: gateway.scores.Draws,
+) -> Trace {
+    let reason = reason_among(pool, of_providers(pool.model, pool.everything, providers).len())
+    if restriction is .Some(rule) && !gateway.iam.restriction_allows(rule, "llmgateway", pool.model.id) {
+        return Trace { available: [], selected: provider_at(pool.model, used), reason, entries: [] }
+    }
+    let shape: gateway.scores.Shape = if draws.explores(ask) { .Explored } else if sampled { .Weighted } else { .Priced }
+    let entry = gateway.scores.Entry { provider: "llmgateway", score: 0.0, price: 0.0, discount: 0.0, shape }
+    Trace { available: ["llmgateway"], selected: provider_at(pool.model, used), reason, entries: [entry] }
+}
+
+/// The deployments of one `auto` candidate that can serve the request, before the caps.
+/// `pool` is the candidate's, covered and allowed like any other; `available` who has a credential.
+/// `context` is [[auto_context]], `restriction` the organization's if it has one.
+pub fn auto_candidates(
+    pool: Pool,
+    needs: Needs,
+    available: [str],
+    locks: [(str, str)],
+    context: f64,
+    restriction: Option<std.json.DocNode>,
+    mut left: Leftovers,
+) -> Vec<u64> {
+    let model = pool.model
+    let fit: Vec<u64> = []
+    let reachable = of_providers(model, prepare(model, pool.expanded, locks, .None), available)
+    if restriction is .Some(rule) { record_restricted(mut left.filtered, model, reachable, rule) }
+    for at in reachable {
+        let .Some(mapping) = model.providers.get_view(at) else { continue }
+        let .Some(facts) = mapping.routing else { continue }
+        if !pool.allowed_expanded.contains(at) { continue }
+        if facts.deprecated_at_ms is .Some(from) && pool.now_ms > from {
+            record(mut left.filtered, mapping.provider_id, .Deprecated)
+            continue
+        }
+        if (mapping.context_size ?? 8192).to_f64() < context {
+            record(mut left.filtered, mapping.provider_id, .ContextSize)
+            continue
+        }
+        let why = misfits(mapping, facts, needs, true)
+        for reason in why { record(mut left.filtered, mapping.provider_id, reason) }
+        if why.is_empty() { fit.push(at) }
+    }
+    prefer_declared_effort(model, fit, needs, mut left)
+}
+
+/// The context `auto` looks for: the prompt and `max_tokens`, or room for a usual answer.
+pub fn auto_context(prompt_tokens: u64, max_tokens: Option<f64>) -> f64 {
+    let wanted = max_tokens ?? 0.0
+    prompt_tokens.to_f64() + (if wanted == 0.0 { 4096.0 } else { wanted })
+}
+
+/// Drops the deployments of an `auto` candidate at a cap that never yields.
+pub fn auto_below_caps(model: gateway.types.Model, list: [u64], caps: [gateway.caps.Peek], session: Option<str>, mut left: Leftovers) -> Vec<u64> {
+    let kept: Vec<u64> = []
+    for at in list {
+        let .Some(mapping) = model.providers.get_view(at) else { continue }
+        if gateway.caps.of(caps, mapping.provider_id) is .Some(peek) && peek.is_limited() && peek.is_enforced() {
+            let exempt = if session is .Some(provider) { mapping.provider_id == provider && peek.is_session_exempt() } else { false }
+            if !exempt {
+                record(mut left.filtered, mapping.provider_id, .RateLimited)
+                continue
+            }
+        }
+        kept.push(at)
+    }
+    kept
+}
+
+/// What `auto` ranks a candidate model by: its cheapest deployment. The lowest wins, the first of equals.
+pub fn auto_price(model: gateway.types.Model, list: [u64], terms: [gateway.scores.Terms], now_ms: i64) -> f64 {
+    let lowest = std.f64.INFINITY
+    for at in list {
+        if model.providers.get_view(at) is .Some(mapping) {
+            let price = gateway.scores.list_price(mapping, terms, now_ms).to_f64()
+            if price < lowest { lowest = price }
+        }
+    }
+    lowest
+}
+
+/// The reasoning effort `auto` asks a deployment for when the caller named none. `list` is what the
+/// request may go to, retry targets included.
+pub fn auto_effort(model: gateway.types.Model, list: [u64], used: u64) -> Option<str> {
+    let thinks = false
+    for at in list { if model.providers.get_view(at) is .Some(mapping) { thinks = thinks || mapping.reasoning } }
+    let mapping = model.providers.get_view(used)?
+    if !thinks { return .None }
+    if mapping.routing is .Some(facts) { facts.auto_effort.clone() } else { .None }
+}
+
+/// The provider a pinned request named and did not get.
+pub enum Left {
+    /// Its uptime at the time.
+    LowUptime { provider: str, uptime: f64 }
+    RateLimited { provider: str }
+}
+
+/// A key of the organization, as its owner sees it.
+pub struct OwnKey {
+    pub id: str,
+    pub label: Option<str> = .None,
+}
+
+/// One request sent upstream.
+pub struct Attempt {
+    pub provider: str,
+    pub model: str,
+    pub location: Option<str> = .None,
+    pub status: u16,
+    pub error_type: str = "none",
+    pub succeeded: bool = true,
+    pub key_hash: str = "",
+    /// Set when a key of the organization paid; otherwise the platform did.
+    pub own_key: Option<OwnKey> = .None,
+    pub log_id: str = "",
+}
+
+/// The log row's `routingMetadata`.
+pub struct Trace {
+    pub available: Vec<str>,
+    pub selected: str,
+    pub reason: gateway.scores.Reason,
+    pub entries: Vec<gateway.scores.Entry>,
+    pub left: Option<Left> = .None,
+    /// The `x-no-fallback` header: whether it is `true`, and whether it is there.
+    pub no_fallback: bool = false,
+    pub no_fallback_header: bool = false,
+    pub filtered: Vec<Filtered> = [],
+    pub key_hash: str = "",
+    pub own_key: Option<OwnKey> = .None,
+    /// The organization's keys that could have served it; empty when the platform's did.
+    pub eligible_keys: Vec<OwnKey> = [],
+    pub stripped_parameters: Vec<str> = [],
+    /// Encrypted reasoning was left out of the messages, before the first attempt or for a later one.
+    pub dropped_reasoning: bool = false,
+}
+
+/// The metadata of a ranked choice. `used` is what was used in the end, for `reason`; `filtered` what
+/// [[eligible]] left out.
+pub fn Trace.of(pool: Pool, move picked: gateway.scores.Picked, used: u64, reason: gateway.scores.Reason, filtered: [Filtered]) -> Trace {
+    let available: Vec<str> = []
+    for entry in picked.entries { available.push(entry.provider.clone()) }
+    let merged = pool.filtered.clone()
+    for entry in filtered { for why in entry.why { record(mut merged, entry.provider, why) } }
+    Trace { available, selected: provider_at(pool.model, used), reason, entries: picked.entries.clone(), filtered: merged }
+}
+
+/// Puts the pinned provider in front of the others. `uptime` and the rest are those of the deployment
+/// `used` that was left, which may already have been a replacement.
+pub fn Trace.leave(mut t: Trace, pool: Pool, used: u64, metrics: [gateway.scores.Metrics], terms: [gateway.scores.Terms]) {
+    let .Some(provider) = pool.provider else { return }
+    let .Some(m) = gateway.scores.metrics_of(metrics, provider_at(pool.model, used)) else { return }
+    for at in pool.mappings {
+        let .Some(mapping) = pool.model.providers.get_view(at) else { continue }
+        if mapping.provider_id != provider { continue }
+        let entry = gateway.scores.single_entry(mapping, terms, pool.now_ms, -1.0, .Left)
+        entry.location = .None
+        entry.uptime = m.uptime
+        entry.latency = m.latency
+        entry.throughput = m.throughput
+        t.entries.insert(0, entry) ?? ()
+        break
+    }
+    t.left = .Some(.LowUptime { provider: provider.clone(), uptime: m.uptime ?? 0.0 })
+}
+
+/// `appendDemotedProviderScores`: deployments that were not ranked stay reachable for a retry, after all
+/// others. `hybrid` marks those that only lost to the project's own keys.
+pub fn Trace.demote(mut t: Trace, model: gateway.types.Model, list: [u64], terms: [gateway.scores.Terms], now_ms: i64, hybrid: bool) {
+    let worst: f64 = 0.0
+    for entry in t.entries { if entry.score > worst { worst = entry.score } }
+    let offset: f64 = 0.0
+    for at in list {
+        let .Some(mapping) = model.providers.get_view(at) else { continue }
+        if t.lists(mapping.provider_id) { continue }
+        t.entries.push(gateway.scores.single_entry(mapping, terms, now_ms, worst + 1000.0 + offset, if hybrid { .HybridDemoted } else { .Demoted }))
+        offset += 1.0
+    }
+}
+
+priv fn Trace.lists(t: Trace, provider: str) -> bool {
+    for entry in t.entries { if entry.provider == provider { return true } }
+    false
+}
+
+/// The deployments of `considered` a hybrid project did not rank, although no cap holds them back.
+pub fn passed_over(model: gateway.types.Model, considered: [u64], candidates: [u64], caps: [gateway.caps.Peek]) -> Vec<u64> {
+    let list: Vec<u64> = []
+    for at in considered {
+        let .Some(mapping) = model.providers.get_view(at) else { continue }
+        if has_provider(model, candidates, mapping.provider_id) { continue }
+        if gateway.caps.of(caps, mapping.provider_id) is .Some(peek) && peek.is_limited() { continue }
+        list.push(at)
+    }
+    list
+}
+
+/// Flags every provider at a cap. For an unpinned request, before [[Trace.demote]].
+pub fn Trace.flag_limited(mut t: Trace, caps: [gateway.caps.Peek]) {
+    for entry in mut t.entries { if gateway.caps.of(caps, entry.provider) is .Some(peek) && peek.is_limited() { entry.rate_limited = true } }
+}
+
+/// Flags one provider at a cap: used all the same, or skipped by a retry.
+pub fn Trace.flag_provider(mut t: Trace, provider: str) {
+    for entry in mut t.entries {
+        if entry.provider == provider {
+            entry.rate_limited = true
+            return
+        }
+    }
+}
+
+/// Appends the metadata object. Without `answered` it says nothing about attempts, because the caller
+/// left before one was decided.
+pub fn Trace.push(t: Trace, mut out: std.bytes.Bytes, attempts: [Attempt], answered: bool) {
+    out.push_str("{\"availableProviders\":")
+    push_texts(mut out, t.available)
+    out.push_str(",\"selectedProvider\":")
+    gateway.js.push_str(mut out, t.selected)
+    out.push_str(",\"selectionReason\":")
+    gateway.js.push_str(mut out, t.reason.text())
+    out.push_str(",\"providerScores\":[")
+    let first = true
+    for entry in t.entries {
+        if !first { out.push_byte(',') }
+        first = false
+        entry.push_open(mut out)
+        push_failure(mut out, entry.provider, attempts)
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    if t.left is .Some(left) {
+        match left {
+            .LowUptime { provider, uptime } => {
+                out.push_str(",\"originalProvider\":")
+                gateway.js.push_str(mut out, provider)
+                out.push_str(",\"originalProviderUptime\":")
+                gateway.js.push_number(mut out, uptime)
+            },
+            .RateLimited(provider) => {
+                out.push_str(",\"originalProvider\":")
+                gateway.js.push_str(mut out, provider)
+                out.push_str(",\"originalProviderRateLimited\":true")
+            },
+        }
+    }
+    if t.no_fallback { out.push_str(",\"noFallback\":true") }
+    if t.no_fallback_header { out.push_str(",\"xNoFallbackHeaderSet\":true") }
+    if !t.filtered.is_empty() { push_filtered(mut out, t.filtered) }
+    if !t.key_hash.is_empty() {
+        out.push_str(",\"usedApiKeyHash\":")
+        gateway.js.push_str(mut out, t.key_hash)
+        out.push_str(if t.own_key.is_some() { ",\"usedCredentialSource\":\"byok\"" } else { ",\"usedCredentialSource\":\"platform\"" })
+        if t.own_key is .Some(key) {
+            out.push_str(",\"usedProviderKeyId\":")
+            gateway.js.push_str(mut out, key.id)
+            if key.label is .Some(label) {
+                out.push_str(",\"usedProviderKeyLabel\":")
+                gateway.js.push_str(mut out, label)
+            }
+        }
+    }
+    if !t.eligible_keys.is_empty() {
+        out.push_str(",\"eligibleProviderKeys\":[")
+        first = true
+        for key in t.eligible_keys {
+            out.push_str(if first { "{\"id\":" } else { ",{\"id\":" })
+            first = false
+            gateway.js.push_str(mut out, key.id)
+            if key.label is .Some(label) {
+                out.push_str(",\"label\":")
+                gateway.js.push_str(mut out, label)
+            }
+            out.push_byte('}')
+        }
+        out.push_byte(']')
+    }
+    if !t.stripped_parameters.is_empty() {
+        out.push_str(",\"strippedParameters\":")
+        push_texts(mut out, t.stripped_parameters)
+    }
+    if t.dropped_reasoning { out.push_str(",\"encryptedReasoningDropped\":true") }
+    if answered {
+        out.push_str(",\"routing\":")
+        push_attempts(mut out, attempts)
+    }
+    out.push_byte('}')
+}
+
+priv fn push_texts(mut out: std.bytes.Bytes, list: [str]) {
+    out.push_byte('[')
+    let first = true
+    for text in list {
+        if !first { out.push_byte(',') }
+        first = false
+        gateway.js.push_str(mut out, text)
+    }
+    out.push_byte(']')
+}
+
+priv fn push_filtered(mut out: std.bytes.Bytes, list: [Filtered]) {
+    out.push_str(",\"filteredProviders\":[")
+    let first = true
+    for entry in list {
+        out.push_str(if first { "{\"providerId\":" } else { ",{\"providerId\":" })
+        first = false
+        gateway.js.push_str(mut out, entry.provider)
+        out.push_str(",\"reasons\":[")
+        let any = false
+        for why in entry.why {
+            if any { out.push_byte(',') }
+            any = true
+            gateway.js.push_str(mut out, why.message())
+        }
+        out.push_str("],\"codes\":[")
+        any = false
+        for i in 0..entry.why.len() {
+            // Two texts can share a code, which is listed once.
+            if seen_before(entry.why, i) { continue }
+            if any { out.push_byte(',') }
+            any = true
+            gateway.js.push_str(mut out, entry.why[i].code())
+        }
+        out.push_str("]}")
+    }
+    out.push_byte(']')
+}
+
+priv fn seen_before(list: [Exclusion], at: u64) -> bool {
+    for i in 0..at { if list[i].code() == list[at].code() { return true } }
+    false
+}
+
+/// Appends the `routing` array, also part of the response's metadata.
+pub fn push_attempts(mut out: std.bytes.Bytes, attempts: [Attempt]) {
+    out.push_byte('[')
+    let first = true
+    for attempt in attempts {
+        out.push_str(if first { "{\"provider\":" } else { ",{\"provider\":" })
+        first = false
+        gateway.js.push_str(mut out, attempt.provider)
+        out.push_str(",\"model\":")
+        gateway.js.push_str(mut out, attempt.model)
+        if attempt.location is .Some(location) {
+            out.push_str(",\"region\":")
+            gateway.js.push_str(mut out, location)
+        }
+        out.push_str(",\"status_code\":")
+        out.push_u64(attempt.status.to_u64())
+        out.push_str(",\"error_type\":")
+        gateway.js.push_str(mut out, attempt.error_type)
+        out.push_str(if attempt.succeeded { ",\"succeeded\":true" } else { ",\"succeeded\":false" })
+        if !attempt.key_hash.is_empty() {
+            out.push_str(",\"apiKeyHash\":")
+            gateway.js.push_str(mut out, attempt.key_hash)
+        }
+        out.push_str(if attempt.own_key.is_some() { ",\"credentialSource\":\"byok\"" } else { ",\"credentialSource\":\"platform\"" })
+        if attempt.own_key is .Some(key) {
+            out.push_str(",\"providerKeyId\":")
+            gateway.js.push_str(mut out, key.id)
+            if key.label is .Some(label) {
+                out.push_str(",\"providerKeyLabel\":")
+                gateway.js.push_str(mut out, label)
+            }
+        }
+        if !attempt.log_id.is_empty() {
+            out.push_str(",\"logId\":")
+            gateway.js.push_str(mut out, attempt.log_id)
+        }
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+}
+
+/// Flags a provider's score with its last failed attempt, even when a retry then succeeded.
+priv fn push_failure(mut out: std.bytes.Bytes, provider: str, attempts: [Attempt]) {
+    let last: Option<u64> = .None
+    for i in 0..attempts.len() { if !attempts[i].succeeded && attempts[i].provider == provider { last = .Some(i) } }
+    let .Some(at) = last else { return }
+    out.push_str(",\"failed\":true,\"status_code\":")
+    out.push_u64(attempts[at].status.to_u64())
+    out.push_str(",\"error_type\":")
+    gateway.js.push_str(mut out, attempts[at].error_type)
+}

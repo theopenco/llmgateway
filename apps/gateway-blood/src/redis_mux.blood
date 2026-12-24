@@ -9,7 +9,7 @@ pub struct Waiter {
     pub owner: u64,
     pub gen: u32,
     pub kind: u8,
-    pub part: u8,
+    pub part: u16,
 }
 
 /// Owns the replies to `AUTH` and `SELECT`.
@@ -42,8 +42,9 @@ pub fn Mux.is_up(m: Mux) -> bool { m.up }
 /// A connection attempt is still open.
 pub fn Mux.is_dialing(m: Mux) -> bool { m.fd >= 0 && !m.up }
 
-/// Replies still owed by the server.
-pub fn Mux.owed(m: Mux) -> u64 { m.waiting.len() }
+/// Whether everything sent has been answered. Closing the socket earlier can lose commands Redis has
+/// not read yet.
+pub fn Mux.is_settled(m: Mux) -> bool { m.waiting.is_empty() }
 
 /// Queues one command. Nothing is written until [[Mux.flush]].
 pub fn Mux.push(mut m: Mux, args: [str], waiter: Waiter) {

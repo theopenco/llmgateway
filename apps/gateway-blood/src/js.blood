@@ -151,7 +151,6 @@ pub fn push_node(mut out: std.bytes.Bytes, node: std.json.DocNode) {
     }
 }
 
-/// `s.length` in JavaScript: UTF-16 code units, which TypeScript uses for sizes and token estimates.
 pub fn utf16_len(s: [u8]) -> u64 {
     let n: u64 = 0
     for b in s {

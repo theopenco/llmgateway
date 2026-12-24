@@ -62,6 +62,8 @@ pub struct Settings {
     pub chat_rpm: f64 = 600.0,
     /// Age at which a slot in flight counts as leaked by a crashed gateway.
     pub inflight_stale_seconds: f64 = 1800.0,
+    /// Requests in flight an enterprise organization may have.
+    pub enterprise_inflight_limit: f64 = 2000.0,
     /// TTL of the two lifetime spend queries.
     pub spend_cache_seconds: u64 = 900,
     pub tiers: [TierRule; 5] = DEFAULT_TIERS,
@@ -99,6 +101,7 @@ pub fn settings(get: str -> Option<str>) -> Settings {
     s.window_seconds = env_number(get("GATEWAY_RATE_LIMIT_WINDOW_SECONDS"), s.window_seconds)
     s.chat_rpm = env_number(get("GATEWAY_RATE_LIMIT_CHAT_COMPLETIONS_RPM"), s.chat_rpm)
     s.inflight_stale_seconds = env_number(get("GATEWAY_ORG_INFLIGHT_STALE_SECONDS"), s.inflight_stale_seconds)
+    s.enterprise_inflight_limit = env_number(get("GATEWAY_ORG_INFLIGHT_LIMIT_ENTERPRISE"), s.enterprise_inflight_limit)
     s.spend_cache_seconds = std.num.max(1.0f64, env_number(get("GATEWAY_RATE_LIMIT_SPEND_CACHE_SECONDS"), 900.0)).to_u64()
     s.spend_caps = if get("GATEWAY_SPEND_CAPS_ENABLED") is .Some(v) { v == "true" } else { !under_test && !unit_test }
     s.hold_mode = match get("GATEWAY_SPEND_HOLD_MODE") ?? "" {
@@ -132,10 +135,12 @@ pub fn number_text(x: f64) -> str {
 }
 
 /// `YYYY-MM-DD` in UTC.
-pub fn utc_date(ms: i64) -> str {
+pub fn utc_date(ms: i64) -> str { std.time.format_date(std.time.civil_from_days(utc_day(ms))) }
+
+/// Days since the epoch.
+pub fn utc_day(ms: i64) -> i64 {
     let day = ms / DAY_MS
-    if ms % DAY_MS < 0 { day -= 1 }
-    std.time.format_date(std.time.civil_from_days(day))
+    if ms % DAY_MS < 0 { day - 1 } else { day }
 }
 
 /// Lifetime spend in USD from the rows of `queries.credits_spent` and `queries.credits_refunded`:
@@ -249,6 +254,11 @@ pub fn inflight_base(s: Settings) -> Option<f64> {
     if !s.enabled || base <= 0.0 { .None } else { .Some(base) }
 }
 
+/// [[inflight_base]] for an enterprise organization, whose limit no tier raises.
+pub fn enterprise_inflight(s: Settings) -> Option<f64> {
+    if !s.enabled || s.enterprise_inflight_limit <= 0.0 { .None } else { .Some(s.enterprise_inflight_limit) }
+}
+
 /// Asks for one of the organization's slots, held until [[release_command]].
 pub fn inflight_admission(s: Settings, organization_id: str, limit: f64, now_ms: i64, id: str) -> Admission {
     Admission {
@@ -332,4 +342,142 @@ pub fn push_x_rate_limit_headers(mut out: std.bytes.Bytes, headers: Option<RateH
     push_header(mut out, "x-ratelimit-limit", h.limit)
     push_header(mut out, "x-ratelimit-remaining", h.remaining)
     push_header(mut out, "x-ratelimit-reset", h.reset_at)
+}
+
+// Refusals
+
+/// The limit that the `ratelimit` and `ratelimit-policy` headers speak of.
+@derive(Copy, Eq, Show)
+pub enum Policy {
+    Requests { window: f64 },
+    Concurrency,
+}
+
+/// Rate limit headers of a refusal. What it leaves open stays as the request window set it.
+@derive(Copy, Eq, Show)
+pub struct Limited {
+    pub policy: Option<Policy> = .None,
+    pub limit: Option<f64> = .None,
+    pub remaining: Option<f64> = .None,
+    /// Seconds, `ratelimit-reset`.
+    pub reset: Option<f64> = .None,
+    pub retry_after: Option<f64> = .None,
+    pub x_limit: Option<f64> = .None,
+    pub x_remaining: Option<f64> = .None,
+    /// Epoch second, `x-ratelimit-reset`.
+    pub x_reset_at: Option<f64> = .None,
+}
+
+/// [[push_rate_limit_headers]] for a refusal, `retry-after` included.
+pub fn push_limited_headers(mut out: std.bytes.Bytes, headers: Option<RateHeaders>, refused: Limited) {
+    let limit = refused.limit
+    let remaining = refused.remaining
+    let reset = refused.reset
+    let policy = refused.policy
+    // `ratelimit` and `ratelimit-policy` always go together, with numbers of their own.
+    let told = (limit ?? 0.0, remaining ?? 0.0, reset ?? 0.0)
+    if headers is .Some(h) {
+        if policy is .None {
+            policy = .Some(Policy.Requests { window: h.window })
+            told = (h.limit, h.remaining, h.window)
+        }
+        if limit is .None { limit = .Some(h.limit) }
+        if remaining is .None { remaining = .Some(h.remaining) }
+        if reset is .None { reset = .Some(h.window) }
+    }
+    if policy is .Some(known) {
+        out.push_str(if known is .Concurrency { "ratelimit: \"concurrency\";r=" } else { "ratelimit: \"requests\";r=" })
+        gateway.js.push_number(mut out, told.1)
+        out.push_str(";t=")
+        gateway.js.push_number(mut out, told.2)
+        out.push_str("\r\n")
+    }
+    push_optional(mut out, "ratelimit-limit", limit)
+    if policy is .Some(known) {
+        out.push_str(if known is .Concurrency { "ratelimit-policy: \"concurrency\";q=" } else { "ratelimit-policy: \"requests\";q=" })
+        gateway.js.push_number(mut out, told.0)
+        match known {
+            .Requests { window } => {
+                out.push_str(";w=")
+                gateway.js.push_number(mut out, window)
+            },
+            .Concurrency => out.push_str(";qu=\"concurrent-requests\""),
+        }
+        out.push_str("\r\n")
+    }
+    push_optional(mut out, "ratelimit-remaining", remaining)
+    push_optional(mut out, "ratelimit-reset", reset)
+    push_optional(mut out, "retry-after", refused.retry_after)
+}
+
+/// [[push_x_rate_limit_headers]] for a refusal.
+pub fn push_x_limited_headers(mut out: std.bytes.Bytes, headers: Option<RateHeaders>, refused: Limited) {
+    let limit = refused.x_limit
+    let remaining = refused.x_remaining
+    let reset_at = refused.x_reset_at
+    if headers is .Some(h) {
+        if limit is .None { limit = .Some(h.limit) }
+        if remaining is .None { remaining = .Some(h.remaining) }
+        if reset_at is .None { reset_at = .Some(h.reset_at) }
+    }
+    push_optional(mut out, "x-ratelimit-limit", limit)
+    push_optional(mut out, "x-ratelimit-remaining", remaining)
+    push_optional(mut out, "x-ratelimit-reset", reset_at)
+}
+
+priv fn push_optional(mut out: std.bytes.Bytes, name: str, value: Option<f64>) {
+    if value is .Some(x) { push_header(mut out, name, x) }
+}
+
+/// Every header of a limit that has nothing left for `reset` seconds.
+pub fn exhausted(policy: Policy, limit: f64, reset: f64, now_ms: i64) -> Limited {
+    Limited {
+        policy: .Some(policy),
+        limit: .Some(limit),
+        remaining: .Some(0.0),
+        reset: .Some(reset),
+        retry_after: .Some(reset),
+        x_limit: .Some(limit),
+        x_remaining: .Some(0.0),
+        x_reset_at: .Some((now_ms / 1000).to_f64() + reset),
+    }
+}
+
+/// The answer when the request window is full. `oldest` is the third entry of the reply to
+/// [[admit_command]], the score of the window's oldest request.
+pub fn rpm_refusal(s: Settings, limit: f64, oldest: Option<[u8]>, now_ms: i64) -> gateway.auth.Refusal {
+    let retry_after = s.window_seconds
+    if oldest is .Some(text) {
+        let score = js_number(text)
+        if !score.is_nan() {
+            retry_after = std.num.max(1.0, ((score + s.window_seconds * 1000.0 - now_ms.to_f64()) / 1000.0).ceil())
+        }
+    }
+    gateway.auth.Refusal {
+        status: 429,
+        message: "Rate limit exceeded for /v1/chat/completions. Please retry after ${number_text(retry_after)} seconds.",
+        limited: .Some(exhausted(.Requests { window: s.window_seconds }, limit, retry_after, now_ms)),
+        hit: .Some("rpm"),
+        early: true,
+    }
+}
+
+/// The answer when all slots for requests in flight are taken. `limit` is the last one asked for.
+pub fn inflight_refusal(limit: f64, now_ms: i64) -> gateway.auth.Refusal {
+    gateway.auth.Refusal {
+        status: 429,
+        message: "Too many concurrent requests for this organization (limit: ${number_text(limit)}). Retry shortly, or reduce request concurrency.",
+        limited: .Some(exhausted(.Concurrency, limit, 1.0, now_ms)),
+        hit: .Some("concurrency"),
+        early: true,
+    }
+}
+
+/// `recordLimitHit`: counts a refusal for the organization's statistics. `kind` is `rpm`,
+/// `concurrency`, `spend_cap_daily`, `spend_cap_monthly` or `inflight_spend`; only the first two name
+/// the endpoint.
+pub fn limit_hit_commands(organization_id: str, kind: str, now_ms: i64) -> Vec<Vec<str>> {
+    let key = "limit_hits:${utc_date(now_ms)}"
+    let endpoint = if kind == "rpm" || kind == "concurrency" { "chat_completions" } else { "" }
+    [["hincrby", key.clone(), "c|$organization_id|$kind|$endpoint", "1"], ["expire", key, "259200"]]
 }

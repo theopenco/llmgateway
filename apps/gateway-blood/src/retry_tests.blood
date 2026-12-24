@@ -1,0 +1,282 @@
+/// Golden cases from the compiled TypeScript, recorded by `golden/failure/classify.mjs`.
+namespace gateway.retry_tests
+
+fn text(node: std.json.DocNode, key: str) -> str { gateway.completion_tests.text(node, key) }
+
+fn optional(node: std.json.DocNode, key: str) -> Option<str> { gateway.completion_tests.optional_text(node, key) }
+
+fn count(node: std.json.DocNode, key: str) -> u64 {
+    let .Some(found) = node.get(key) else { return 0 }
+    found.as_u64() ?? 0
+}
+
+fn flag(node: std.json.DocNode, key: str) -> bool {
+    let .Some(found) = node.get(key) else { return false }
+    found.as_bool() ?? false
+}
+
+fn list(node: std.json.DocNode, key: str) -> std.json.DocNode from { node } {
+    if node.get(key) is .Some(found) { found } else { node }
+}
+
+fn item_text(node: std.json.DocNode, at: u64) -> str {
+    let .Some(found) = node.at(at) else { return "<none>" }
+    found.as_str() ?? "<no text>"
+}
+
+fn describe(t: gateway.retry.Text, raw: str) -> str {
+    let out: str = ""
+    if gateway.retry.is_identifier_blocked(t) { out.push(" blocked") }
+    if gateway.retry.is_credential_invalid(t) { out.push(" credential") }
+    if gateway.retry.is_account_exhausted(t) { out.push(" exhausted") }
+    if gateway.retry.is_encrypted_reasoning_refused(raw) { out.push(" encrypted") }
+    if gateway.retry.is_thinking_refused(raw) { out.push(" thinking") }
+    out.trim()
+}
+
+test "error texts mean what they mean to TypeScript" {
+    provide { std.sys.Host } {
+        let golden = std.sys.Fs.read_text("testdata/failure-errors.json")?
+        let doc = std.json.Doc.parse(golden)?
+        let statuses = list(doc.root(), "statuses")
+        let texts = list(doc.root(), "texts")
+        assert texts.len() >= 700 && statuses.len() == 16
+        let items = texts.elems()
+        while items.next(texts) is .Some(item) {
+            let body = text(item, "text")
+            std.test.assert_eq("flags of $body", describe(gateway.retry.Text.of(body), body), text(item, "flags"))
+            let reasons = list(item, "reasons")
+            for i in 0..statuses.len() {
+                let .Some(node) = statuses.at(i) else { continue }
+                let status = node.as_u64() ?? 0
+                std.test.assert_eq("$status $body", gateway.retry.reason_of(status, body).name().to_owned(), item_text(reasons, i))
+            }
+        }
+    }
+}
+
+test "error answers are classified like TypeScript does" {
+    provide { std.sys.Host } {
+        let golden = std.sys.Fs.read_text("testdata/failure-errors.json")?
+        let doc = std.json.Doc.parse(golden)?
+        let answers = list(doc.root(), "answers")
+        assert answers.len() >= 150
+        let items = answers.elems()
+        while items.next(answers) is .Some(item) {
+            let body = text(item, "body")
+            let status = count(item, "status")
+            let plain = gateway.retry.answered(status, "", body, false, text(item, "headers"))
+            let want = list(item, "plain")
+            std.test.assert_eq("$status $body", plain.reason.name().to_owned(), item_text(want, 0))
+            std.test.assert_eq("$status $body: text", plain.text, body)
+            let kind = if plain.reason is .ClientError | .ContentFilter { item_text(want, 0) } else { item_text(want, 1) }
+            std.test.assert_eq("$status $body: type", plain.error_type().to_owned(), kind)
+            let converse = gateway.retry.answered(status, "", body, true, text(item, "headers"))
+            std.test.assert_eq("$status $body: Bedrock's text", converse.text, item_text(list(item, "converse"), 0))
+            std.test.assert_eq("$status $body: Bedrock", converse.reason.name().to_owned(), item_text(list(item, "converse"), 1))
+        }
+    }
+}
+
+fn check_failed(name: str, got: gateway.retry.Failed, want: std.json.DocNode) needs { std.test.Asserts } {
+    std.test.assert_eq("$name: code", got.code, text(want, "errorCode"))
+    std.test.assert_eq("$name: message", got.message, text(want, "errorMessage"))
+    std.test.assert_eq("$name: text", got.text, text(want, "errorResponseText"))
+    std.test.assert_eq("$name: reason", got.reason.name().to_owned(), text(want, "errorType"))
+    std.test.assert_eq("$name: status", got.status, count(want, "inferredStatusCode"))
+    std.test.assert_eq("$name: status text", got.status_text, text(want, "statusText"))
+}
+
+test "errors at the start of a stream are found like TypeScript finds them" {
+    provide { std.sys.Host } {
+        let golden = std.sys.Fs.read_text("testdata/failure-errors.json")?
+        let doc = std.json.Doc.parse(golden)?
+        let starts = list(doc.root(), "starts")
+        assert starts.len() >= 75
+        let items = starts.elems()
+        let n: u64 = 0
+        while items.next(starts) is .Some(item) {
+            let chunks = list(item, "chunks")
+            let s = gateway.stream.Stream.new("openai/m", 1)
+            let start = item_text(chunks, 0)
+            if start.contains("message_start") { s.wire = .Anthropic }
+            if start.contains("response.") { s.wire = .Responses }
+            let sent = std.bytes.Bytes.new()
+            for i in 0..chunks.len() {
+                let chunk = std.bytes.Bytes.new()
+                push_padded(mut chunk, item_text(chunks, i))
+                if gateway.stream.feed(mut s, chunk, mut sent) is .Defer { break }
+            }
+            let found = s.rejection.clone()
+            let name = "start $n: ${item_text(chunks, chunks.len().saturating_sub(1))}"
+            n += 1
+            let want = list(item, "error")
+            if found is .Some(got) {
+                std.test.assert_eq(name, want.is_object(), true)
+                if want.is_object() { check_failed(name, got, want) }
+            } else {
+                std.test.assert_eq(name, want.is_null(), true)
+            }
+        }
+    }
+}
+
+/// `[x*N]` stands for N times x.
+fn push_padded(mut out: std.bytes.Bytes, chunk: str) {
+    let open = chunk.find("[x*") catch { std.NotFound {} => {
+        out.push_str(chunk)
+        return
+    } }
+    let close = chunk.find_from("]", open) ?? open
+    out.push_str(chunk[..open])
+    let times = std.num.parse_u64(chunk[open + 3..close]) ?? 0
+    for _ in 0..times { out.push_byte('x') }
+    out.push_str(chunk[close + 1..])
+}
+
+test "exceptions in Amazon's event stream" {
+    provide { std.sys.Host } {
+        let golden = std.sys.Fs.read_text("testdata/failure-errors.json")?
+        let doc = std.json.Doc.parse(golden)?
+        let exceptions = list(doc.root(), "exceptions")
+        assert exceptions.len() >= 12
+        let items = exceptions.elems()
+        while items.next(exceptions) is .Some(item) {
+            let event = std.json.Doc.parse(text(item, "event"))?
+            let kind = text(event.root(), "__aws_event_type")
+            let want = list(item, "error")
+            let got = gateway.retry.bedrock_exception(kind, event.root())
+            std.test.assert_eq(kind, got.is_some(), want.is_object())
+            if got is .Some(failed) {
+                std.test.assert_eq("$kind: message", failed.message, text(want, "message"))
+                std.test.assert_eq("$kind: status", failed.status, count(want, "statusCode"))
+                std.test.assert_eq("$kind: text", failed.text, text(want, "responseText"))
+                std.test.assert_eq("$kind: code", failed.code, text(want, "eventType"))
+                std.test.assert_eq("$kind: reason", failed.reason.name().to_owned(), text(item, "reason"))
+            }
+        }
+    }
+}
+
+fn step_name(next: gateway.retry.Next) -> str {
+    match next {
+        .OtherKey => "OtherKey",
+        .DropEncrypted => "DropEncrypted",
+        .DropThinking => "DropThinking",
+        .OtherProvider => "OtherProvider",
+        .SameKey { after_ms } => "SameKey $after_ms",
+        .GiveUp => "GiveUp",
+    }
+}
+
+test "after a failure the same things are tried in the same order" {
+    provide { std.sys.Host } {
+        let golden = std.sys.Fs.read_text("testdata/failure-decisions.json")?
+        let doc = std.json.Doc.parse(golden)?
+        let runs = list(doc.root(), "runs")
+        assert runs.len() >= 300
+        let each = runs.elems()
+        let r: u64 = 0
+        while each.next(runs) is .Some(item) {
+            let run = gateway.retry.Run.new(count(item, "maxRetries"), count(item, "sameKeyMax"))
+            let attempts = list(item, "attempts")
+            for a in 0..attempts.len() {
+                let .Some(attempt) = attempts.at(a) else { continue }
+                check_attempt(mut run, attempt, "run $r attempt $a")
+            }
+            r += 1
+        }
+    }
+}
+
+fn check_attempt(mut run: gateway.retry.Run, attempt: std.json.DocNode, name: str) needs { std.test.Asserts } {
+    let at = list(attempt, "at")
+    let status = count(attempt, "status")
+    let failed = if status == 0 {
+        gateway.retry.Failed { stage: .Connect, status, status_text: "TypeError", text: "fetch failed", reason: .UpstreamError }
+    } else {
+        gateway.retry.answered(status, "", text(attempt, "text"), false, "")
+    }
+    let situation = gateway.retry.Situation {
+        provider: text(at, "provider"),
+        location: optional(at, "region"),
+        names_provider: flag(at, "named"),
+        no_fallback: flag(at, "noFallback"),
+        pinned: flag(at, "pinned"),
+        candidates: count(at, "candidates"),
+        has_other_provider: flag(at, "others"),
+        variable: if flag(at, "env") { .Some("KEYS") } else { .None },
+        key_index: count(at, "index"),
+        key_count: count(at, "keys"),
+        key_id: optional(at, "id"),
+        has_encrypted_reasoning: flag(at, "encrypted"),
+        has_thinking: flag(at, "thinking"),
+    }
+    let steps = list(attempt, "steps")
+    let taken: Option<u64> = if attempt.get("taken") is .Some(node) { node.as_u64() } else { .None }
+    let ruled_out: Option<gateway.retry.Next> = .None
+    for s in 0..steps.len() + 1 {
+        let next = gateway.retry.next(mut run, failed, situation, ruled_out)
+        std.test.assert_eq("$name step $s", step_name(next), if s < steps.len() { item_text(steps, s) } else { "GiveUp" })
+        if taken is .Some(t) && t == s {
+            run.commit(next, situation)
+            break
+        }
+        ruled_out = .Some(next)
+    }
+    let indexes = list(attempt, "indexes")
+    let got = run.failed_indexes(situation.provider, situation.location)
+    for i in 0..indexes.len() {
+        let .Some(node) = indexes.at(i) else { continue }
+        std.test.assert_eq("$name: index", got.any({ x => Option.Some(x) == node.as_u64() }), true)
+    }
+    std.test.assert_eq("$name: indexes", got.is_empty(), indexes.len() == 0)
+    let ids = list(attempt, "ids")
+    let kept = run.failed_ids(situation.provider, situation.location)
+    for i in 0..ids.len() { std.test.assert_eq("$name: id", kept.any({ x => x == item_text(ids, i) }), true) }
+    std.test.assert_eq("$name: ids", kept.is_empty(), ids.len() == 0)
+}
+
+test "the next provider is the best that is left" {
+    provide { std.sys.Host } {
+        let golden = std.sys.Fs.read_text("testdata/failure-decisions.json")?
+        let doc = std.json.Doc.parse(golden)?
+        let choices = list(doc.root(), "choices")
+        assert choices.len() >= 200
+        let each = choices.elems()
+        let n: u64 = 0
+        while each.next(choices) is .Some(item) {
+            let scores = list(item, "scores")
+            let candidates: Vec<gateway.retry.Candidate> = []
+            for i in 0..scores.len() {
+                let .Some(score) = scores.at(i) else { continue }
+                candidates.push(gateway.retry.Candidate {
+                    provider: text(score, "providerId"),
+                    location: optional(score, "region"),
+                    score: gateway.completion_tests.number(score, "score") ?? 0.0,
+                    meets_targets: flag(score, "meetsPerformanceTargets"),
+                })
+            }
+            let run = gateway.retry.Run.new(2, 2)
+            let failed = list(item, "failed")
+            for i in 0..failed.len() {
+                let .Some(route) = failed.at(i) else { continue }
+                let place: Option<str> = if route.at(1) is .Some(node) { node.as_str() } else { .None }
+                run.exclude(item_text(route, 0), place)
+            }
+            let want = list(item, "chosen")
+            if gateway.retry.select_next(run, candidates) is .Some(at) {
+                std.test.assert_eq("choice $n", candidates[at].provider, text(want, "providerId"))
+                std.test.assert_eq("choice $n: region", candidates[at].location, optional(want, "region"))
+            } else {
+                std.test.assert_eq("choice $n: none", want.is_null(), true)
+            }
+            n += 1
+        }
+        let limits = list(doc.root(), "limits")
+        for i in 0..limits.len() {
+            let .Some(item) = limits.at(i) else { continue }
+            std.test.assert_eq("limit $i", gateway.retry.same_key_limit(optional(item, "value")), count(item, "want"))
+        }
+    }
+}

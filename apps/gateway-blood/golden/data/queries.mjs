@@ -148,6 +148,8 @@ for (const set of sets) {
 			["managed_provider_keys"],
 			() => cached.listManagedProviderKeys(provider, org),
 		],
+		// Any id does; the queries only differ by it.
+		[["provider_key_caps"], () => cached.findProviderKeyRateLimits(key)],
 		[["content_filter_setting"], () => cached.getContentFilterSettings()],
 		[["caching_settings"], () => isCachingEnabled(project)],
 	];

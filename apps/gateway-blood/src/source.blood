@@ -1,0 +1,176 @@
+/// Which tool sends a request. The log names it, and for a coding agent the providers are ranked by what a
+/// long and mostly cached conversation costs.
+///
+/// The tools and how they give themselves away are in `packages/shared/src/coding-agents.ts`. The catalogue
+/// brings them here.
+namespace gateway.source
+
+pub struct Agent {
+    pub id: str,
+    /// What it says in `x-source`.
+    pub names: Vec<str>,
+    /// Patterns for its `User-Agent` and for its site in `HTTP-Referer`, see [[matches]].
+    pub products: Vec<str>,
+    pub sites: Vec<str>,
+    /// Its `X-Title` in lower case.
+    pub titles: Vec<str>,
+}
+
+pub struct Agents {
+    pub list: Vec<Agent> = [],
+    /// Pattern for the forks of one agent, which count like any other, and their name in the log.
+    pub forks: str = "",
+    pub fork_name: str = "",
+    /// The names the log keeps, and how it spells them.
+    pub logged: Map<str, str> = Map.new<str, str>(),
+}
+
+/// The headers that tell, as they were sent.
+pub struct Headers {
+    pub source: Option<str> = .None,
+    pub referer: Option<str> = .None,
+    pub title: Option<str> = .None,
+    pub user_agent: Option<str> = .None,
+}
+
+pub struct Found {
+    /// What the log calls the tool, if it knows it.
+    pub logged: Option<str> = .None,
+    pub is_agent: bool = false,
+}
+
+/// Reads the `agents` of the catalogue, written by `scripts/export/agents.mjs`.
+pub fn parse(node: std.json.DocNode) -> Agents fails { gateway.catalogue.Invalid } {
+    let agents = Agents { forks: gateway.catalogue.text(node, "forks")?, fork_name: gateway.catalogue.text(node, "forkName")? }
+    let list = gateway.catalogue.array(node, "list")?
+    let items = list.elems()
+    while items.next(list) is .Some(item) {
+        agents.list.push(Agent {
+            id: gateway.catalogue.text(item, "id")?,
+            names: gateway.catalogue.texts(item, "names")?,
+            products: gateway.catalogue.texts(item, "products")?,
+            sites: gateway.catalogue.texts(item, "sites")?,
+            titles: gateway.catalogue.texts(item, "titles")?,
+        })
+    }
+    let .Some(logged) = node.get("logged") else { fail gateway.catalogue.Invalid { field: "logged" } }
+    let fields = logged.fields()
+    while fields.next(logged) is .Some(field) { agents.logged.insert(field.key_str(), field.value.as_str() ?? "") }
+    agents
+}
+
+/// Works out the tool the way the start of `chat.ts` does. `None` when `x-source` is no name, which
+/// TypeScript refuses.
+pub fn find(agents: Agents, headers: Headers) -> Option<Found> {
+    let name: str = ""
+    if headers.source is .Some(given) && !given.is_empty() {
+        name = site_of(given)?
+    } else if headers.referer is .Some(given) {
+        name = site_of(given) ?? ""
+    }
+    let product = by_product(agents, headers.user_agent ?? "")
+    if name.is_empty() { name = product.clone() ?? "" }
+    for agent in agents.list {
+        if agent.names.contains(name) {
+            name = agent.id.clone()
+            break
+        }
+    }
+    if !is_agent(agents, name) && by_title(agents, headers.title ?? "") is .Some(id) { name = id }
+    if !is_agent(agents, name) && by_site(agents, headers.referer ?? "") is .Some(id) { name = id }
+    if !is_agent(agents, name) && product is .Some(id) { name = id }
+    .Some(Found { logged: logged_as(agents, name), is_agent: is_agent(agents, name) })
+}
+
+/// `normalizeLogSource`: how the log spells a name, if it keeps it.
+pub fn logged_as(agents: Agents, name: str) -> Option<str> {
+    if name.is_empty() { return .None }
+    let plain = bare(name)
+    if agents.logged.lookup_str(plain) is .Some(known) { return .Some(known) }
+    if matches(agents.forks, plain) { .Some(agents.fork_name.clone()) } else { .None }
+}
+
+priv fn is_agent(agents: Agents, name: str) -> bool {
+    if name.is_empty() { return false }
+    agents.list.any({ agent => agent.names.contains(name) }) || matches(agents.forks, name)
+}
+
+priv fn by_product(agents: Agents, user_agent: str) -> Option<str> {
+    let text = user_agent.trim()
+    if text.is_empty() { return .None }
+    for agent in agents.list { if agent.products.any({ pattern => matches(pattern, text) }) { return .Some(agent.id.clone()) } }
+    if matches(agents.forks, text) { .Some(agents.fork_name.clone()) } else { .None }
+}
+
+priv fn by_title(agents: Agents, title: str) -> Option<str> {
+    let plain = std.text.ascii_lower_str(title).trim()
+    for agent in agents.list { if agent.titles.contains(plain) { return .Some(agent.id.clone()) } }
+    .None
+}
+
+priv fn by_site(agents: Agents, referer: str) -> Option<str> {
+    for agent in agents.list { if agent.sites.any({ pattern => matches(pattern, referer) }) { return .Some(agent.id.clone()) } }
+    .None
+}
+
+/// `normalizeSource`: a name of letters, digits, `.`, `/` and `-`, without the scheme and `www.` in front.
+priv fn site_of(value: str) -> Option<str> {
+    let plain = bare(value)
+    for b in std.bytes.of_str(plain) {
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.' || b == '/' || b == '-') { return .None }
+    }
+    if plain.is_empty() { .None } else { .Some(plain) }
+}
+
+priv fn bare(value: str) -> str {
+    let at: u64 = 0
+    for scheme in ["https://", "http://"] { if value.starts_with(scheme) { at = scheme.len() } }
+    let rest: view str = value[at..]
+    let kept: view str = if rest.starts_with("www.") { rest[4..] } else { rest }
+    kept.to_owned()
+}
+
+/// Whether `pattern` fits somewhere in `text`, in any case. A pattern is a regular expression made of plain
+/// characters, sets like `[-_]` with or without `?`, `^` and `$`; a word boundary is written `|`.
+pub fn matches(pattern: str, text: str) -> bool {
+    let p: [u8] = pattern
+    let t: [u8] = text
+    if p.is_empty() { return false }
+    if p[0] == '^' { return fits(p, 1, t, 0) }
+    for at in 0..(t.len() + 1) { if fits(p, 0, t, at) { return true } }
+    false
+}
+
+/// Whether the rest of `p` from `from` fits `t` at `start`.
+priv fn fits(p: [u8], from: u64, t: [u8], start: u64) -> bool {
+    let i = from
+    let at = start
+    while i < p.len() {
+        match p[i] {
+            '$' => {
+                if at != t.len() { return false }
+                i += 1
+            },
+            '|' => {
+                if (at > 0 && is_word(t[at - 1])) == (at < t.len() && is_word(t[at])) { return false }
+                i += 1
+            },
+            '[' => {
+                let end = std.bytes.find_byte(p, i, p.len(), ']')
+                let optional = end + 1 < p.len() && p[end + 1] == '?'
+                let next = if optional { end + 2 } else { end + 1 }
+                if at < t.len() && std.bytes.find_byte(p, i + 1, end, t[at]) < end && fits(p, next, t, at + 1) { return true }
+                if !optional { return false }
+                i = next
+            },
+            c => {
+                if at >= t.len() || std.text.ascii_lower(t[at]) != std.text.ascii_lower(c) { return false }
+                i += 1
+                at += 1
+            },
+        }
+    }
+    true
+}
+
+priv fn is_word(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' }

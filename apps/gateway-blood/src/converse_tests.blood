@@ -1,0 +1,381 @@
+/// Golden cases recorded from the TypeScript gateway by `golden/converse/generate.mjs`.
+namespace gateway.converse
+
+const BODIES: str = "testdata/converse-bodies.json"
+const ANSWERS: str = "testdata/converse-answers.json"
+
+priv fn field(node: std.json.DocNode, key: str) -> std.json.DocNode from { node } fails { std.NotFound } {
+    let .Some(value) = node.get(key) else { fail std.NotFound {} }
+    value
+}
+
+/// Fails with the place where two long texts part.
+priv fn check_same(name: str, got: [u8], want: [u8]) needs { std.test.Asserts } {
+    if std.bytes.eq(got, want) { return }
+    let at: u64 = 0
+    while at < got.len() && at < want.len() && got[at] == want[at] { at += 1 }
+    let from = if at > 60 { at - 60 } else { 0 }
+    let got_near = std.text.from_utf8_lossy(got[from..std.num.min(got.len(), at + 120)])
+    let want_near = std.text.from_utf8_lossy(want[from..std.num.min(want.len(), at + 120)])
+    std.test.assert_eq("$name at $at\n  $got_near\n  $want_near", false, true)
+}
+
+/// The long texts, which the generator leaves out.
+priv fn lengthened(json: str) -> str {
+    let long: str = ""
+    for _i in 0u64..900 { long.push("word ") }
+    let longest: str = ""
+    for _i in 0u64..3500 { longest.push("talk ") }
+    std.text.replace(std.text.replace(json, "<long>", long), "<longest>", longest)
+}
+
+priv fn route_for(node: std.json.DocNode) -> gateway.types.Route fails { gateway.catalogue.Invalid, std.NotFound } {
+    gateway.types.Route {
+        model: gateway.types.Model { id: "m", name: "M", family: gateway.catalogue.text(node, "family")? }
+        mapping: gateway.types.Mapping {
+            provider_id: "aws-bedrock"
+            external_id: "m"
+            wire: .Converse
+            framed: true
+            max_output: gateway.catalogue.optional_count(node, "maxOutput")?
+            max_temperature: gateway.catalogue.optional_number(node, "maxTemperature")?
+            reasoning: gateway.catalogue.flag(node, "reasoning")?
+            tools: gateway.catalogue.flag(node, "tools")?
+            json_output: gateway.catalogue.flag(node, "jsonOutput")?
+            json_output_schema: gateway.catalogue.flag(node, "jsonOutputSchema")?
+            dropped_parameters: gateway.catalogue.texts(node, "droppedParameters")?
+            converse: .Some(parse_traits(field(node, "traits")?)?)
+        }
+        provider_id: "aws-bedrock"
+        label: gateway.catalogue.text(node, "label")?
+    }
+}
+
+priv fn request_in(node: std.json.DocNode) -> Option<gateway.types.ChatRequest> {
+    if gateway.chat_request.parse(lengthened(text_under(node, "body"))) is .Native(req) { .Some(req.clone()) } else { .None }
+}
+
+test "bodies are the ones TypeScript sends" {
+    provide { std.sys.Host } {
+        let golden = std.sys.Fs.read_text(BODIES)?
+        let doc = std.json.Doc.parse(golden)?
+        let root = doc.root()
+        let routes = field(root, "routes")?
+        let requests = field(root, "requests")?
+        assert routes.len() == 4
+        assert requests.len() >= 55
+        let items = requests.elems()
+        while items.next(requests) is .Some(item) {
+            let name = text_under(item, "name")
+            let .Some(req) = request_in(item) else {
+                std.test.assert_eq("$name is parsed", false, true)
+                continue
+            }
+            let indexes = field(item, "indexes")?
+            let sent = field(item, "sent")?
+            let efforts = field(item, "efforts")?
+            for at in 0..routes.len() {
+                let .Some(node) = routes.at(at) else { continue }
+                let .Some(index) = indexes.at(at) else { continue }
+                // TypeScript refuses it before it comes to a body.
+                let .Some(which) = index.as_u64() else { continue }
+                let route = route_for(node)?
+                std.test.assert_eq("$name: ${route.label} takes it", takes(req, route), true)
+                let out = std.bytes.Bytes.new()
+                push_body(mut out, req, route, gateway.types.Outgoing {})
+                let .Some(want) = sent.at(which) else { continue }
+                check_same("$name: ${route.label}", out, lengthened(want.as_str() ?? ""))
+                let effort: Option<str> = if efforts.at(at) is .Some(used) { used.as_str() } else { .None }
+                std.test.assert_eq("$name: ${route.label} effort", applied_effort(req, route), effort)
+            }
+        }
+    }
+}
+
+test "cache points follow the project's settings" {
+    provide { std.sys.Host } {
+        let golden = std.sys.Fs.read_text(BODIES)?
+        let doc = std.json.Doc.parse(golden)?
+        let root = doc.root()
+        let routes = field(root, "routes")?
+        let modes = field(root, "modes")?
+        let cached = field(root, "cached")?
+        assert cached.len() >= 10
+        let items = cached.elems()
+        while items.next(cached) is .Some(item) {
+            let name = text_under(item, "name")
+            let .Some(req) = request_in(item) else {
+                std.test.assert_eq("$name is parsed", false, true)
+                continue
+            }
+            let indexes = field(item, "indexes")?
+            let sent = field(item, "sent")?
+            let at: u64 = 0
+            let each = modes.elems()
+            while each.next(modes) is .Some(mode) {
+                let .Some(cache_mode) = mode.at(0) else { continue }
+                let .Some(cache_ttl) = mode.at(1) else { continue }
+                let with = gateway.types.Outgoing { cache_mode: cache_mode.as_str() ?? "", cache_ttl: cache_ttl.as_str() ?? "" }
+                let nodes = routes.elems()
+                while nodes.next(routes) is .Some(node) {
+                    let route = route_for(node)?
+                    let out = std.bytes.Bytes.new()
+                    push_body(mut out, req, route, with)
+                    let .Some(index) = indexes.at(at) else { continue }
+                    let .Some(want) = sent.at(index.as_u64() ?? 0) else { continue }
+                    check_same("$name: ${route.label} ${with.cache_mode} ${with.cache_ttl}", out, lengthened(want.as_str() ?? ""))
+                    at += 1
+                }
+            }
+        }
+    }
+}
+
+test "thinking the provider refused before stays out" {
+    provide { std.sys.Host } {
+        let golden = std.sys.Fs.read_text(BODIES)?
+        let doc = std.json.Doc.parse(golden)?
+        let routes = field(doc.root(), "routes")?
+        let .Some(first) = routes.at(0) else { fail std.NotFound {} }
+        let route = route_for(first)?
+        let body = "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"a\"},{\"role\":\"assistant\",\"content\":\"b\",\"reasoning_details\":[{\"type\":\"reasoning.text\",\"text\":\"t\",\"signature\":\"aws-bedrock:S\",\"format\":\"anthropic-claude-v1\",\"block_index\":0}]},{\"role\":\"user\",\"content\":\"c\"}]}"
+        let .Native(req) = gateway.chat_request.parse(body) else { fail std.NotFound {} }
+        for (with, stays) in [
+            (gateway.types.Outgoing {}, true),
+            (gateway.types.Outgoing { without_thinking: true }, false),
+            (gateway.types.Outgoing { rejected_thinking: ["aws-bedrock:S"] }, false),
+            (gateway.types.Outgoing { rejected_thinking: ["aws-bedrock:T"] }, true),
+        ] {
+            let out = std.bytes.Bytes.new()
+            push_body(mut out, req, route, with)
+            let has_thinking = std.bytes.find(out, 0, out.len(), b"reasoningContent") != out.len()
+            std.test.assert_eq("thinking", has_thinking, stays)
+        }
+    }
+}
+
+test "requests only TypeScript can write are left to it" {
+    provide { std.sys.Host } {
+        let golden = std.sys.Fs.read_text(BODIES)?
+        let doc = std.json.Doc.parse(golden)?
+        let routes = field(doc.root(), "routes")?
+        let .Some(first) = routes.at(0) else { fail std.NotFound {} }
+        let route = route_for(first)?
+        let refused = field(doc.root(), "refused")?
+        assert refused.len() == 2
+        let items = refused.elems()
+        while items.next(refused) is .Some(item) {
+            let taken = if request_in(item) is .Some(req) { takes(req, route) } else { false }
+            std.test.assert_eq(text_under(item, "name"), taken, false)
+        }
+    }
+}
+
+test "schemas are rewritten the way TypeScript does it" {
+    provide { std.sys.Host } {
+        let golden = std.sys.Fs.read_text(BODIES)?
+        let doc = std.json.Doc.parse(golden)?
+        let definitions = field(doc.root(), "definitions")?
+        let schemas = field(doc.root(), "schemas")?
+        assert schemas.len() >= 100
+        let items = schemas.elems()
+        while items.next(schemas) is .Some(item) {
+            let whole = std.bytes.Bytes.new()
+            whole.push_str("{\"type\":\"object\",\"properties\":{\"x\":")
+            gateway.completion.push_value(mut whole, field(item, "schema")?)
+            whole.push_str("},\"$$defs\":")
+            gateway.completion.push_value(mut whole, definitions)
+            whole.push_byte('}')
+            let schema = std.json.Doc.parse_bytes(whole)?
+            let out = std.bytes.Bytes.new()
+            if gateway.schema.bedrock_parameters(schema.root()) is .Some(value) { gateway.schema.push(mut out, value) }
+            check_same("schema ${text_under(item, "sent")}", out, text_under(item, "sent"))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Answers
+// ---------------------------------------------------------------------------
+
+priv fn answer_route(item: std.json.DocNode) -> gateway.types.Route {
+    gateway.types.Route {
+        model: gateway.types.Model { id: "m", name: "M", family: "f" }
+        mapping: gateway.types.Mapping { provider_id: "aws-bedrock", external_id: "m", wire: .Converse }
+        provider_id: "aws-bedrock"
+        label: text_under(item, "label")
+    }
+}
+
+/// The clock TypeScript used: the digits after `chatcmpl-` in the last id it made up.
+priv fn clock_of(client: str) -> i64 {
+    let bytes: [u8] = client
+    let .Some(at) = std.bytes.rfind(bytes, b"\"chatcmpl-1798") else { return 0 }
+    std.num.parse_i64(client[(at + 10)..(at + 23)]) ?? 0
+}
+
+/// Writes `now_ms` into every made-up id and `created`: TypeScript reads the clock anew for every event.
+priv fn with_one_clock(client: str, now_ms: i64) -> str {
+    let parts = client.split("\"chatcmpl-1798")
+    let out: str = parts[0].clone()
+    for i in 1..parts.len() {
+        let tail: view str = parts[i][9..]
+        out.push("\"chatcmpl-$now_ms$tail")
+    }
+    let timed = out.split("\"created\":1798")
+    let whole: str = timed[0].clone()
+    for i in 1..timed.len() {
+        let tail: view str = timed[i][6..]
+        whole.push("\"created\":${now_ms / 1000}$tail")
+    }
+    whole
+}
+
+priv fn logged_count(log: std.json.DocNode, key: str) -> Option<u64> {
+    let .Some(value) = log.get(key) else { return .None }
+    if value.as_str() is .Some(text) { .Some(std.num.parse_u64(text) ?? 0) } else { value.as_u64() }
+}
+
+priv fn logged_text(log: std.json.DocNode, key: str) -> str { if log.get(key) is .Some(value) { value.as_str() ?? "null" } else { "null" } }
+
+priv fn json_under(node: std.json.DocNode, key: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    if node.get(key) is .Some(value) { gateway.completion.push_value(mut out, value) } else { out.push_str("null") }
+    out
+}
+
+priv fn check_usage(name: str, usage: gateway.types.Usage, log: std.json.DocNode) needs { std.test.Asserts } {
+    std.test.assert_eq("$name: prompt", usage.prompt_tokens, logged_count(log, "promptTokens"))
+    std.test.assert_eq("$name: completion", usage.completion_tokens, logged_count(log, "completionTokens"))
+    std.test.assert_eq("$name: total", usage.total_tokens, logged_count(log, "totalTokens"))
+    std.test.assert_eq("$name: cached", usage.cached_tokens, logged_count(log, "cachedTokens"))
+    std.test.assert_eq("$name: written", usage.cache_write_tokens, logged_count(log, "cacheWriteTokens"))
+    std.test.assert_eq("$name: written 5m", usage.cache_write_5m_tokens, logged_count(log, "cacheWrite5mTokens"))
+    std.test.assert_eq("$name: written 1h", usage.cache_write_1h_tokens, logged_count(log, "cacheWrite1hTokens"))
+}
+
+/// Everything before the routing, which the caller fills in.
+priv fn before_metadata(json: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(json[..std.bytes.find(json, 0, json.len(), b",\"metadata\":")])
+    out
+}
+
+test "answers are read and rewritten like TypeScript does it" {
+    provide { std.sys.Host } {
+        let golden = std.sys.Fs.read_text(ANSWERS)?
+        let doc = std.json.Doc.parse(golden)?
+        let root = doc.root()
+        let prompt = gateway.completion.count(root, "promptTokensEstimate")? ?? 0
+        let answers = field(root, "answers")?
+        assert answers.len() >= 20
+        let items = answers.elems()
+        while items.next(answers) is .Some(item) {
+            let route = answer_route(item)
+            let name = "${text_under(item, "name")} (${route.label})"
+            let client = text_under(item, "client")
+            let log = field(item, "log")?
+            let reply = read(text_under(item, "upstream"), route, clock_of(client))?
+            // The caller estimates what is missing when it computes the costs.
+            if (reply.usage.prompt_tokens ?? 0) == 0 { reply.usage.prompt_tokens = .Some(prompt) }
+            if (reply.usage.completion_tokens ?? 0) == 0 {
+                reply.usage.completion_tokens = .Some(gateway.completion.estimate_tokens(gateway.js.utf16_len(reply.content ?? "")))
+            }
+            if reply.usage.total_tokens is .None { reply.usage.total_tokens = .Some(prompt + (reply.usage.completion_tokens ?? 0)) }
+            let meta = gateway.completion_tests.meta_of(log, text_under(item, "requestId"))
+            meta.label = route.label.clone()
+            let out = std.bytes.Bytes.new()
+            gateway.completion.push(mut out, reply, meta, gateway.completion_tests.costs_of(log))
+            check_same("$name: client", before_metadata(out), before_metadata(client))
+            std.test.assert_eq("$name: finish", reply.finish_reason ?? "null", logged_text(log, "finishReason"))
+            std.test.assert_eq("$name: content", reply.content ?? "null", logged_text(log, "content"))
+            std.test.assert_eq("$name: thoughts", reply.reasoning ?? "null", logged_text(log, "reasoningContent"))
+            std.test.assert_eq("$name: thinking tokens", reply.reasoning_tokens, logged_count(log, "reasoningTokens"))
+            check_same("$name: tool calls", reply.tool_calls ?? "null", json_under(log, "toolResults"))
+            check_usage(name, reply.usage, log)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Streams
+// ---------------------------------------------------------------------------
+
+/// The events without the routing.
+priv fn events_of(client: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let from: u64 = 0
+    while from < client.len() {
+        let at = std.bytes.find(client, from, client.len(), b",\"metadata\":")
+        out.push_bytes(client[from..at])
+        from = std.bytes.find(client, at, client.len(), b"\nid: ")
+    }
+    out
+}
+
+test "frames become events" {
+    let state = State {}
+    let events = std.bytes.Bytes.new()
+    let head: [u8] = b"\x00\x00\x00\x22\x00\x00\x00\x10\x00\x00\x00\x00\x0b:event-type\x07\x00\x01a"
+    assert unframe(mut state, head, mut events)
+    assert pending_bytes(state) == head.len()
+    assert unframe(mut state, b"{}\x00\x00\x00\x00", mut events)
+    assert pending_bytes(state) == 0
+    check_same("event", events, "data: {\"__aws_event_type\":\"a\"}\n\n")
+}
+
+priv fn check_stream(item: std.json.DocNode, step: u64, prompt: u64) needs { std.test.Asserts } fails { std.NotFound, std.Malformed } {
+    let route = answer_route(item)
+    let name = "${text_under(item, "name")} (${route.label}, $step)"
+    let client = text_under(item, "client")
+    let now_ms = clock_of(client)
+    let log = field(item, "log")?
+    let bytes = std.enc.base64_decode_vec(text_under(item, "upstream"), .Standard)?
+    let s = gateway.stream.Stream.new(route.label.clone(), prompt)
+    s.now_ms = now_ms
+    s.wire = .Converse
+    s.framed = true
+    let out = std.bytes.Bytes.new()
+    let from: u64 = 0
+    let last: gateway.stream.Progress = .More
+    while from < bytes.len() {
+        let to = std.num.min(bytes.len(), from + step)
+        last = gateway.stream.feed(mut s, bytes.view_of()[from..to], mut out)
+        if last is .Failed | .Defer { break }
+        from = to
+    }
+    if !(last is .Failed | .Defer) { last = gateway.stream.end(mut s, mut out) }
+    let failed = logged_text(log, "finishReason") == "upstream_error"
+    let why: str = if s.fault is .Some(_) { gateway.stream.failure_message(s) } else { "" }
+    std.test.assert_eq("$name: progress $last $why", "$last", if failed { "Progress.Failed" } else { "Progress.Done" })
+    if failed {
+        gateway.stream.push_failure(mut s, mut out)
+    } else {
+        let meta = gateway.completion_tests.meta_of(log, text_under(item, "requestId"))
+        meta.label = route.label.clone()
+        gateway.stream.finish(mut s, meta, gateway.completion_tests.costs_of(log), now_ms, mut out)
+    }
+    check_same("$name: events", events_of(out), events_of(with_one_clock(client, now_ms)))
+    if !failed {
+        check_usage(name, s.usage, log)
+        std.test.assert_eq("$name: finish", s.finish_reason ?? "null", logged_text(log, "finishReason"))
+        std.test.assert_eq("$name: thinking tokens", gateway.stream.reasoning_tokens(s), logged_count(log, "reasoningTokens"))
+    }
+    check_same("$name: content", gateway.stream.logged_content(s), logged_text(log, "content"))
+    let thoughts = std.text.from_utf8_lossy(s.reasoning)
+    std.test.assert_eq("$name: thoughts", if thoughts == "" { "null" } else { thoughts }, logged_text(log, "reasoningContent"))
+    check_same("$name: tool calls", gateway.stream.tool_calls(s) ?? "null", json_under(log, "toolResults"))
+}
+
+test "streams are rewritten like TypeScript does it, however they are cut" {
+    provide { std.sys.Host } {
+        let golden = std.sys.Fs.read_text(ANSWERS)?
+        let doc = std.json.Doc.parse(golden)?
+        let root = doc.root()
+        let prompt = gateway.completion.count(root, "promptTokensEstimate")? ?? 0
+        let streams = field(root, "streams")?
+        assert streams.len() >= 28
+        let items = streams.elems()
+        while items.next(streams) is .Some(item) { for step in [1_000_000u64, 1, 7, 100] { check_stream(item, step, prompt)? } }
+    }
+}

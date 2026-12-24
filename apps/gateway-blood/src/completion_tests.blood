@@ -91,26 +91,9 @@ test "client responses match TypeScript byte for byte" {
             std.test.assert_eq("$name: reasoning", reply.usage.reasoning_tokens, tokens(log, "reasoningTokens"))
             std.test.assert_eq("$name: cached", reply.usage.cached_tokens, tokens(log, "cachedTokens"))
             std.test.assert_eq("$name: finish", reply.finish_reason, optional_text(log, "finishReason"))
-            check_same("$name: unified", gateway.completion.unified_finish_reason(reply.finish_reason), text(log, "unifiedFinishReason"))
+            check_same("$name: unified", gateway.log_entry.unified_finish_reason(reply.finish_reason ?? "", "openai"), text(log, "unifiedFinishReason"))
             check_same("$name: content", reply.content ?? "null", optional_text(log, "content") ?? "null")
             if number(log, "responseSize") is .Some(size) { std.test.assert_eq("$name: size", reply.body_length.to_f64(), size) }
-        }
-    }
-}
-
-test "answers TypeScript treats specially are handed back" {
-    provide { std.sys.Host } {
-        let golden = std.sys.Fs.read_text(GOLDEN)?
-        let doc = std.json.Doc.parse(golden)?
-        let .Some(cases) = doc.root().get("deferred") else { fail std.NotFound {} }
-        assert cases.len() >= 28
-        let items = cases.elems()
-        while items.next(cases) is .Some(item) {
-            let got = match try gateway.completion.read(text(item, "upstream"), gateway.types.Traits {}) {
-                .Ok(_) => "accepted",
-                .Err(fault) => "$fault",
-            }
-            check_same(text(item, "name"), got, "Fault.${text(item, "reason")}")
         }
     }
 }
@@ -140,24 +123,17 @@ pub fn bench_completion(mut b: std.perf.Bencher) -> u64 {
     total
 }
 
-test "a body that is not UTF-8 is malformed" {
-    let body: [u8; 9] = b"{\"a\":\"\xff\"}"
-    assert (try gateway.completion.read(body, gateway.types.Traits {})).err() == .Some(gateway.completion.Fault.Malformed)
-}
-
-test "finish reasons map to the gateway's own names" {
-    assert gateway.completion.unified_finish_reason(.Some("stop")) == "completed"
-    assert gateway.completion.unified_finish_reason(.Some("length")) == "length_limit"
-    assert gateway.completion.unified_finish_reason(.Some("incomplete")) == "length_limit"
-    assert gateway.completion.unified_finish_reason(.Some("model_context_window_exceeded")) == "length_limit"
-    assert gateway.completion.unified_finish_reason(.Some("content_filter")) == "content_filter"
-    assert gateway.completion.unified_finish_reason(.Some("tool_calls")) == "tool_calls"
-    assert gateway.completion.unified_finish_reason(.Some("timeout")) == "upstream_error"
-    assert gateway.completion.unified_finish_reason(.Some("canceled")) == "canceled"
-    assert gateway.completion.unified_finish_reason(.Some("STOP")) == "unknown"
-    assert gateway.completion.unified_finish_reason(.None) == "unknown"
-    assert gateway.completion.is_upstream_failure("abort")
-    assert !gateway.completion.is_upstream_failure("stop")
+test "a body that is no answer is a failure of the provider" {
+    for (body, message) in [
+        ("[1]", "Provider response body must be a JSON object"),
+        ("{\"choices\":7}", "Provider response body has an unexpected shape"),
+        ("{\"error\":\"boom\"}", "Provider returned an error instead of a completion"),
+    ] {
+        assert (try gateway.completion.read(body, gateway.types.Traits {})).is_err()
+        let failed = gateway.completion.rejection(body, 200)
+        check_same(body, failed.message, message)
+        assert failed.stage is .Body && failed.reason is .UpstreamError && failed.status == 200
+    }
 }
 
 test "token estimates round like Math.round" {
@@ -190,8 +166,10 @@ test "helpers follow JavaScript's rules for missing and falsy values" {
     assert (try gateway.completion.count(root, "s")).is_err()
     assert gateway.completion.is_regular(root)
     let tier = std.json.Doc.parse("{\"service_tier\":\"Flex\"}")?
-    assert gateway.completion.is_priced_tier(tier.root())
-    assert !gateway.completion.is_priced_tier(root)
+    assert gateway.completion.tier_in(tier.root()) == .Flex
+    assert gateway.completion.tier_in(root) == .Silent
+    assert gateway.completion.tier_named("FAST").name() == .Some("priority")
+    assert gateway.completion.tier_named("default").name() is .None
 }
 
 test "costs without a stored or priced part are left out" {

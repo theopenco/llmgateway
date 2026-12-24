@@ -29,7 +29,7 @@ priv fn drive_spend(
         let reply = field(caps, "reply")?
         let .Some(daily) = reply.at(0) else { fail Broken { what: "daily" } }
         let .Some(monthly) = reply.at(1) else { fail Broken { what: "monthly" } }
-        if gateway.spend.caps_reached(tier, daily.as_str_bytes(), monthly.as_str_bytes()) { return true }
+        if gateway.spend.reached_cap(tier, daily.as_str_bytes(), monthly.as_str_bytes()) is .Some(_) { return true }
     }
     if field(case, "caps")?.is_null() { assert !s.spend_caps || boolean(case, "free")? }
     let .Some(estimate) = field(case, "estimate")?.as_f64() else { return false }

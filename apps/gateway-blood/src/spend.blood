@@ -11,9 +11,31 @@ const ACTIVITY_TTL_SECONDS: u64 = 2_592_000
 /// deferred by `rows.organization`.
 pub fn available_credits(organization: gateway.rows.Organization) -> f64 { organization.credits }
 
-/// Whether TypeScript reads the organization again before it refuses the request, so a top-up counts at
-/// once.
+/// Whether TypeScript reads the organization again (`queries.organization_fresh`), so a top-up counts at
+/// once. The fresh row takes the place of the cached one, whatever it says.
 pub fn needs_fresh_credits(organization: gateway.rows.Organization) -> bool { organization.credits <= 0.0 }
+
+/// The refusal of an organization that has to pay with credits and has none. `mode` is the project's. A
+/// `credits` project is checked before the spend caps, a `hybrid` one without a key of its own after
+/// them.
+pub fn credits_refusal(organization: gateway.rows.Organization, mode: gateway.rows.Mode, model_is_free: bool) -> Option<gateway.auth.Refusal> {
+    if model_is_free || available_credits(organization) > 0.0 { return .None }
+    match mode {
+        .Credits => .Some(gateway.auth.Refusal { status: 402, message: "Organization ${organization.id} has insufficient credits" }),
+        .Hybrid => .Some(gateway.auth.Refusal { status: 402, message: "No API key set for provider and organization has insufficient credits" }),
+        .ApiKeys => .None,
+    }
+}
+
+/// The refusal of an organization that pays its provider itself, or uses a free model, but cannot pay
+/// for keeping the payloads.
+pub fn retention_refusal(organization: gateway.rows.Organization) -> Option<gateway.auth.Refusal> {
+    if organization.retention_level != "retain" || available_credits(organization) > 0.0 { return .None }
+    .Some(gateway.auth.Refusal {
+        status: 402,
+        message: "Organization has insufficient credits for data retention. Data retention requires credits for storage costs ($$0.01 per 1M tokens). Please add credits or disable data retention in organization settings.",
+    })
+}
 
 pub fn daily_key(organization_id: str, now_ms: i64) -> str {
     "spend_cap:daily:$organization_id:${gateway.limits.utc_date(now_ms)}"
@@ -25,15 +47,60 @@ pub fn monthly_key(organization_id: str, now_ms: i64) -> str {
     "spend_cap:monthly:$organization_id:$month"
 }
 
+/// Whether spend caps and holds bind the organization. Enterprise ones have neither.
+pub fn is_capped(organization: gateway.rows.Organization) -> bool { !organization.enterprise }
+
 /// Reads both spend counters. `None` when no cap applies: caps are off or the model is free.
 pub fn caps_command(s: gateway.limits.Settings, organization_id: str, model_is_free: bool, now_ms: i64) -> Option<Vec<str>> {
     if !s.spend_caps || model_is_free { return .None }
     .Some(["mget", daily_key(organization_id, now_ms), monthly_key(organization_id, now_ms)])
 }
 
-/// Whether one of the counters [[caps_command]] returned has used up the tier's cap.
-pub fn caps_reached(tier: gateway.limits.Tier, daily: Option<[u8]>, monthly: Option<[u8]>) -> bool {
-    counter(daily) >= tier.daily_cap_usd || counter(monthly) >= tier.monthly_cap_usd
+/// The spend cap that is used up.
+@derive(Copy, Eq, Show)
+pub enum Period { Daily, Monthly }
+
+/// Which of the tier's caps the counters [[caps_command]] returned have used up, if any.
+pub fn reached_cap(tier: gateway.limits.Tier, daily: Option<[u8]>, monthly: Option<[u8]>) -> Option<Period> {
+    if counter(daily) >= tier.daily_cap_usd { return .Some(.Daily) }
+    if counter(monthly) >= tier.monthly_cap_usd { return .Some(.Monthly) }
+    .None
+}
+
+/// The `limitType` of [[gateway.limits.limit_hit_commands]].
+pub fn Period.hit(p: Period) -> str { if p is .Daily { "spend_cap_daily" } else { "spend_cap_monthly" } }
+
+/// Seconds until the period's counter starts anew, in UTC.
+priv fn seconds_left(p: Period, now_ms: i64) -> f64 {
+    let day = gateway.limits.utc_day(now_ms)
+    let next = day + 1
+    if p is .Monthly {
+        let today = std.time.civil_from_days(day)
+        // The 28th plus four days is always in the next month.
+        let later = std.time.civil_from_days(day - today.day.to_i64() + 32)
+        next = day - today.day.to_i64() + 32 - later.day.to_i64() + 1
+    }
+    std.num.max(1.0, ((next * 86_400_000 - now_ms).to_f64() / 1000.0).ceil())
+}
+
+pub fn cap_refusal(p: Period, tier: gateway.limits.Tier, organization_id: str, now_ms: i64) -> gateway.auth.Refusal {
+    let cap = if p is .Daily { tier.daily_cap_usd } else { tier.monthly_cap_usd }
+    let name = if p is .Daily { "daily" } else { "monthly" }
+    let left = seconds_left(p, now_ms)
+    gateway.auth.Refusal {
+        status: 429,
+        message: "Organization $organization_id has reached its $name spend limit of $$${gateway.limits.number_text(cap)}. Try again later or contact support to raise your limit.",
+        limited: .Some(gateway.limits.Limited {
+            limit: .Some(cap),
+            remaining: .Some(0.0),
+            reset: .Some(left),
+            retry_after: .Some(left),
+            x_limit: .Some(cap),
+            x_remaining: .Some(0.0),
+            x_reset_at: .Some((now_ms / 1000).to_f64() + left),
+        }),
+        hit: .Some(p.hit()),
+    }
 }
 
 /// `Number(value ?? 0) || 0`.
@@ -195,13 +262,47 @@ pub struct Hold {
     pub allowed: bool,
     /// Whether a hold now exists that needs renewing until [[release_hold_command]].
     pub written: bool,
+    /// The headroom that did not suffice: 1 the balance, 2 the daily cap, 3 the monthly one, else 0. In
+    /// shadow mode a request without headroom is allowed all the same.
+    pub short_of: i64 = 0,
+    /// What the organization's other running requests hold, and how many they are.
+    pub held_micros: i64 = 0,
+    pub others: i64 = 0,
 }
 
 /// Reads the script's six integers; `None` for a reply TypeScript throws on, which lets the request run
 /// without a hold.
 pub fn hold(reply: [i64]) -> Option<Hold> {
     if reply.len() < 6 || (reply[0] != 0 && reply[0] != 1) { return .None }
-    .Some(Hold { allowed: reply[0] == 1, written: reply[5] == 1 })
+    .Some(Hold { allowed: reply[0] == 1, written: reply[5] == 1, short_of: reply[1], held_micros: reply[2], others: reply[3] })
+}
+
+/// `$` and the amount with two decimals, as `toFixed` rounds.
+priv fn dollars(usd: f64) -> str { "$$${std.text.fmt_f64_fixed(std.num.max(0.0, usd), 2)}" }
+
+/// The `limitType` of [[gateway.limits.limit_hit_commands]] for a hold that was not allowed. TypeScript
+/// does not wait for these commands.
+pub fn hold_hit(h: Hold) -> str {
+    match h.short_of {
+        2 => "spend_cap_daily",
+        3 => "spend_cap_monthly",
+        _ => "inflight_spend",
+    }
+}
+
+/// The answer when a hold was not allowed. The hold is released all the same once the response ends.
+pub fn hold_refusal(h: Hold, organization_id: str, estimate_usd: f64, available_credits_usd: f64) -> gateway.auth.Refusal {
+    let room = match h.short_of {
+        2 => "its remaining daily spend limit",
+        3 => "its remaining monthly spend limit",
+        _ => "its ${dollars(available_credits_usd)} credit balance",
+    }
+    gateway.auth.Refusal {
+        status: 429,
+        message: "Organization $organization_id has ${h.others} running request(s) that may cost up to ${dollars(h.held_micros.to_f64() / 1000000.0)}, and this request may cost up to ${dollars(estimate_usd)}; together they exceed $room. Retry when running requests finish, lower max_tokens, or add credits.",
+        limited: .Some(gateway.limits.Limited { retry_after: .Some(5.0) }),
+        hit: .Some(hold_hit(h)),
+    }
 }
 
 /// Renews a hold; the reply is 0 when it is gone.

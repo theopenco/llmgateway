@@ -1,0 +1,110 @@
+/// Halves of UTF-16 surrogate pairs. A provider that cuts its answer by UTF-16 units sends an emoji as
+/// `"\ud83d"` in one event and `"\ude00"` in the next. JavaScript text can hold a half and Blood text
+/// cannot, so each travels as a character of its own from the last private plane of Unicode, U+10D800
+/// for `\ud800` and so on, until the client's JSON is written or the other half has come.
+namespace gateway.halves
+
+/// `json` with every half replaced by its stand-in. It has to be JSON.
+pub fn mark(json: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(json.len())
+    let at: u64 = 0
+    while at < json.len() {
+        let stop = std.bytes.find_byte(json, at, json.len(), '\\')
+        out.push_bytes(json[at..stop])
+        if stop + 1 >= json.len() { break }
+        let half = half_at(json, stop)
+        let is_pair = half is .Some(first) && first < 0x400 && half_at(json, stop + 6) is .Some(second) && second >= 0x400
+        if half is .Some(offset) && !is_pair {
+            out.push_byte(0xf4)
+            out.push_byte(0x8d)
+            out.push_byte((0xa0 + offset / 64).to_u8())
+            out.push_byte((0x80 + offset % 64).to_u8())
+            at = stop + 6
+        } else {
+            at = stop + (if is_pair { 12 } else { 2 })
+            out.push_bytes(json[stop..at])
+        }
+    }
+    out
+}
+
+/// How far the surrogate that is escaped at `at` stands behind U+D800.
+priv fn half_at(json: [u8], at: u64) -> Option<u64> {
+    if at + 6 > json.len() || json[at] != '\\' || json[at + 1] != 'u' { return .None }
+    let point: u64 = 0
+    for c in json[(at + 2)..(at + 6)] {
+        let digit = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { return .None }
+        point = point * 16 + digit.to_u64()
+    }
+    if point >= 0xd800 && point <= 0xdfff { .Some(point - 0xd800) } else { .None }
+}
+
+/// The half that stands at `at` in a text.
+priv fn mark_at(text: [u8], at: u64) -> Option<u64> {
+    if at + 4 > text.len() || text[at] != 0xf4 || text[at + 1] != 0x8d || text[at + 2] < 0xa0 { return .None }
+    .Some((text[at + 2] - 0xa0).to_u64() * 64 + (text[at + 3] - 0x80).to_u64())
+}
+
+/// Writes the halves in the JSON behind `from` as JavaScript does.
+pub fn unmark(mut out: std.bytes.Bytes, from: u64) {
+    let written = tail_of(out, from)
+    out.truncate(from)
+    let at: u64 = 0
+    while at < written.len() {
+        let stop = std.bytes.find_byte(written, at, written.len(), 0xf4)
+        out.push_bytes(written.view_of()[at..stop])
+        if stop == written.len() { return }
+        if mark_at(written, stop) is .Some(offset) {
+            out.push_str("\\u")
+            out.push_hex(0xd800 + offset, 4, .Lower)
+        } else {
+            out.push_bytes(written.view_of()[stop..(stop + 4)])
+        }
+        at = stop + 4
+    }
+}
+
+/// Puts halves together that have come to stand side by side in a text. With `is_whole` nothing follows,
+/// and one that stayed alone becomes U+FFFD.
+pub fn join(mut text: std.bytes.Bytes, is_whole: bool) {
+    if std.bytes.find(text, 0, text.len(), b"\xf4\x8d") == text.len() { return }
+    let given = tail_of(text, 0)
+    text.clear()
+    let at: u64 = 0
+    while at < given.len() {
+        let stop = std.bytes.find_byte(given, at, given.len(), 0xf4)
+        text.push_bytes(given.view_of()[at..stop])
+        if stop == given.len() { return }
+        at = stop + 4
+        let Some(first) = mark_at(given, stop) else {
+            text.push_bytes(given.view_of()[stop..at])
+            continue
+        }
+        if first < 0x400 && mark_at(given, at) is .Some(second) && second >= 0x400 {
+            let point = 0x10000 + first * 0x400 + (second - 0x400)
+            text.push_byte((0xf0 + point / 262_144).to_u8())
+            text.push_byte((0x80 + point / 4096 % 64).to_u8())
+            text.push_byte((0x80 + point / 64 % 64).to_u8())
+            text.push_byte((0x80 + point % 64).to_u8())
+            at += 4
+        } else if is_whole {
+            text.push_str("\u{fffd}")
+        } else {
+            text.push_bytes(given.view_of()[stop..at])
+        }
+    }
+}
+
+/// [[join]] for a text that is whole.
+pub fn joined(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    out.push_str(text)
+    join(mut out, true)
+    out.into_str_lossy()
+}
+
+priv fn tail_of(text: std.bytes.Bytes, from: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(text.len() - from)
+    out.push_bytes(text.view_of()[from..])
+    out
+}

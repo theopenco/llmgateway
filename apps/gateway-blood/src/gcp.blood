@@ -1,0 +1,423 @@
+/// Google's credentials: a service account buys an access token (`gcp-access-token.ts`), and an API key
+/// that names no project is asked for it (`vertex-api-key-project.ts`).
+///
+/// Everything here is pure: the caller sends the requests, keeps the entries and knows the time.
+namespace gateway.gcp
+
+/// Where tokens are bought. The `token_uri` of a service account is ignored, because an organization
+/// could point it at any host.
+pub const TOKEN_HOST: str = "oauth2.googleapis.com"
+pub const TOKEN_PATH: str = "/token"
+
+/// What the signing of a token needs of a service account.
+pub struct ServiceAccount {
+    pub client_email: str,
+    pub private_key: str,
+}
+
+/// `GcpCredentialError` with its status, or a plain error without one.
+@derive(Eq, Show)
+pub struct Rejected {
+    pub message: str,
+    /// Set when Google refused the account itself.
+    pub status: Option<u16> = .None,
+}
+
+/// `getGcpServiceAccountProjectId`.
+pub fn project_of(json: str) -> Option<str> {
+    let doc = std.json.Doc.parse(json) catch { std.json.Bad { .. } => return .None }
+    let project = text(doc.root(), "project_id")
+    if project.is_empty() { .None } else { .Some(project) }
+}
+
+priv fn text(node: std.json.DocNode, field: str) -> str {
+    if node.get(field) is .Some(value) { value.as_str() ?? "" } else { "" }
+}
+
+/// `parseServiceAccount`.
+pub fn parse_account(json: str) -> ServiceAccount fails { Rejected } {
+    let doc = std.json.Doc.parse(json) catch { std.json.Bad { .. } => fail not_an_account() }
+    let account = ServiceAccount { client_email: text(doc.root(), "client_email"), private_key: text(doc.root(), "private_key") }
+    if account.client_email.is_empty() || account.private_key.is_empty() { fail not_an_account() }
+    account
+}
+
+priv fn not_an_account() -> Rejected {
+    Rejected { message: "Invalid GCP service account key — must be valid service account JSON" }
+}
+
+/// Where the token is kept in Redis, and the name to keep it under in memory. `secret` is the first one
+/// of the keyring.
+pub fn cache_key(account: ServiceAccount, secret: str) -> str {
+    let mac = std.crypto.HmacSha256.new(secret)
+    mac.update(b"gcp-service-account-token:v2\x00")
+    mac.update(account.client_email)
+    mac.update(b"\x00")
+    mac.update(account.private_key)
+    "gcp:service-account:access_token:v3:${std.enc.hex_32(mac.finish())}"
+}
+
+/// An access token and when it stops being used, ten minutes before Google ends it.
+pub struct Token {
+    pub token: str,
+    pub expires_at_ms: i64,
+}
+
+pub fn Token.is_fresh(t: Token, now_ms: i64) -> bool { t.expires_at_ms > now_ms }
+
+/// An entry found in Redis.
+pub fn parse_entry(json: str) -> Option<Token> {
+    let doc = std.json.Doc.parse(json) catch { std.json.Bad { .. } => return .None }
+    let .Some(token) = doc.root().get("token") else { return .None }
+    let .Some(expires) = doc.root().get("expiresAt") else { return .None }
+    let .Some(found) = token.as_str() else { return .None }
+    let .Some(at) = expires.as_f64() else { return .None }
+    .Some(Token { token: found, expires_at_ms: at.to_i64() })
+}
+
+/// The command that stores a fresh token.
+pub fn store_command(key: str, t: Token, now_ms: i64) -> Vec<str> {
+    let left = (t.expires_at_ms - now_ms) / 1000
+    let out = std.bytes.Bytes.with_capacity(t.token.len() + 48)
+    out.push_str("{\"token\":")
+    gateway.js.push_str(mut out, t.token)
+    out.push_str(",\"expiresAt\":${t.expires_at_ms}}")
+    ["set", key.clone(), out.into_str_lossy(), "EX", "${std.num.max(left, 1)}"]
+}
+
+/// The body of `POST https://oauth2.googleapis.com/token`. Redirects are errors.
+pub fn token_request(account: ServiceAccount, now_ms: i64) -> str fails { Rejected } {
+    let assertion = sign_assertion(account, now_ms / 1000)?
+    "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion=$assertion"
+}
+
+/// `signJwt`.
+priv fn sign_assertion(account: ServiceAccount, issued: i64) -> str fails { Rejected } {
+    let claim = std.bytes.Bytes.with_capacity(256)
+    claim.push_str("{\"iss\":")
+    gateway.js.push_str(mut claim, account.client_email)
+    claim.push_str(",\"scope\":\"https://www.googleapis.com/auth/cloud-platform\",\"aud\":\"https://oauth2.googleapis.com/token\",\"iat\":$issued,\"exp\":${issued + 3600}}")
+    let header: str = "{\"alg\":\"RS256\",\"typ\":\"JWT\"}"
+    let input = "${std.enc.base64_str(header, .UrlNoPad)}.${std.enc.base64_str(claim, .UrlNoPad)}"
+    let .Some(signature) = sign_sha256(account.private_key, input) else {
+        fail Rejected { message: "Invalid GCP service account key: private_key could not sign a JWT" }
+    }
+    "$input.${std.enc.base64_str(signature, .UrlNoPad)}"
+}
+
+/// Reads Google's answer to [[token_request]].
+pub fn parse_token(status: u16, body: str, now_ms: i64) -> Token fails { Rejected } {
+    if status < 200 || status > 299 {
+        if status < 400 || status > 499 {
+            fail Rejected { message: "Failed to exchange JWT for GCP access token: $status" }
+        }
+        let code = refusal_code(body)
+        let detail = if code.is_empty() { "" } else { " ($code)" }
+        fail Rejected {
+            message: "GCP rejected the service account key$detail: check that the key and service account are still active",
+            status: .Some(status),
+        }
+    }
+    let doc = std.json.Doc.parse(body) catch {
+        std.json.Bad { .. } => fail Rejected { message: "GCP token endpoint returned invalid JSON" },
+    }
+    let token = text(doc.root(), "access_token")
+    if token.is_empty() { fail Rejected { message: "GCP token endpoint returned no access_token" } }
+    let lasts: f64 = 3600.0
+    if doc.root().get("expires_in") is .Some(node) && node.as_f64() is .Some(seconds) && seconds > 0.0 { lasts = seconds }
+    let kept = std.num.max(lasts - 600.0, 60.0)
+    Token { token, expires_at_ms: now_ms + (kept * 1000.0).to_i64() }
+}
+
+/// An error code of RFC 6749. Anything else from the body is not repeated.
+priv fn refusal_code(body: str) -> str {
+    let doc = std.json.Doc.parse(body) catch { std.json.Bad { .. } => return "" }
+    let code = text(doc.root(), "error")
+    let known: [str; 6] = [
+        "invalid_request", "invalid_client", "invalid_grant", "unauthorized_client", "unsupported_grant_type", "invalid_scope",
+    ]
+    for name in known { if code == name { return code } }
+    ""
+}
+
+// RSA signatures (PKCS #1 v1.5 with SHA-256). `pkg/tls` verifies them but signs with PSS only. Numbers
+// are little-endian limbs. The work is not constant time: it runs once an hour for a key, and nobody
+// outside can ask for it to be repeated or measure it.
+
+/// `DigestInfo` of SHA-256, before the digest.
+const SHA256_INFO: [u8; 19] = b"\x30\x31\x30\x0d\x06\x09\x60\x86\x48\x01\x65\x03\x04\x02\x01\x05\x00\x04\x20"
+
+/// The numbers of a private key, big-endian as in its file.
+priv struct PrivateKey {
+    n: Vec<u8>,
+    e: Vec<u8>,
+    p: Vec<u8>,
+    q: Vec<u8>,
+    dp: Vec<u8>,
+    dq: Vec<u8>,
+    q_inverse: Vec<u8>,
+}
+
+/// Signs `message` with an RSA key in PEM. `None` when the key cannot sign.
+pub fn sign_sha256(pem: str, message: str) -> Option<Vec<u8>> {
+    let .Some(key) = parse_pem(pem) else { return .None }
+    let size = key.n.len()
+    if size < 128 || size > 1024 { return .None }
+    let digest = std.crypto.Sha256.new()
+    digest.update(message)
+    let hash = digest.finish()
+    let block: Vec<u8> = [0, 1]
+    for _i in 2..(size - 52) { block.push(255) }
+    block.push(0)
+    for b in SHA256_INFO { block.push(b) }
+    for b in hash { block.push(b) }
+
+    let padded = load(block)
+    let p = load(key.p)
+    let q = load(key.q)
+    if !is_modulus(p) || !is_modulus(q) { return .None }
+    let by_p = power(padded, key.dp, p)
+    let by_q = power(padded, key.dq, q)
+    // The Chinese remainder theorem joins the two halves.
+    let gap = subtract_mod(by_p, reduce(by_q, p), p)
+    let h = multiply_mod(gap, reduce(load(key.q_inverse), p), p)
+    let signature = store(multiply_add(h, q, by_q), size)
+    // A key whose numbers do not belong together must not leak a factor in a wrong signature.
+    let n = load(key.n)
+    if !is_modulus(n) || store(power(load(signature), key.e, n), size) != block { return .None }
+    .Some(signature)
+}
+
+/// Reads `PRIVATE KEY` (PKCS #8) and `RSA PRIVATE KEY` (PKCS #1).
+priv fn parse_pem(pem: str) -> Option<PrivateKey> {
+    let begin = pem.find("-----BEGIN ") catch { NotFound { .. } => return .None }
+    let rest: view str = pem[begin + 11..]
+    let plain = rest.starts_with("PRIVATE KEY-----")
+    if !plain && !rest.starts_with("RSA PRIVATE KEY-----") { return .None }
+    let body: view str = rest[(if plain { 16u64 } else { 20u64 })..]
+    let end = body.find("-----END ") catch { NotFound { .. } => return .None }
+    let packed = std.bytes.Bytes.with_capacity(end)
+    let source: [u8] = body
+    for b in source[..end] {
+        if b > ' ' { packed.push_byte(b) }
+    }
+    try {
+        let der = std.enc.base64_decode_vec(packed, .Standard)?
+        let file = tls.DerReader.new(der)
+        let outer = file.enter(file.expect(der, 0x30)?)?
+        outer.expect(der, 0x02)?
+        let fields = outer
+        if plain {
+            outer.expect(der, 0x30)?
+            let inner = outer.over(outer.expect(der, 0x04)?.body)?
+            fields = inner.enter(inner.expect(der, 0x30)?)?
+            fields.expect(der, 0x02)?
+        }
+        let n = number(der, mut fields)?
+        let e = number(der, mut fields)?
+        number(der, mut fields)?
+        let p = number(der, mut fields)?
+        let q = number(der, mut fields)?
+        let dp = number(der, mut fields)?
+        let dq = number(der, mut fields)?
+        Option.Some(PrivateKey { n, e, p, q, dp, dq, q_inverse: number(der, mut fields)? })
+    } catch {
+        std.Malformed { .. } => .None,
+        tls.BadDer { .. } => .None,
+    }
+}
+
+priv fn number(der: [u8], mut fields: tls.DerReader) -> Vec<u8> fails { tls.BadDer } {
+    let span = tls.der_int(der, fields.expect(der, 0x02)?)?
+    let from = span.off.to_u64()
+    let to = from + span.len.to_u64()
+    while from < to && der[from] == 0 { from += 1 }
+    let out: Vec<u8> = []
+    for b in der[from..to] { out.push(b) }
+    out
+}
+
+/// Montgomery arithmetic needs an odd modulus, and the top limb must be used.
+priv fn is_modulus(m: Vec<u64>) -> bool { m.len() > 0 && m.len() <= 64 && m[0] & 1 == 1 && m[m.len() - 1] != 0 }
+
+priv fn load(bytes: Vec<u8>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let end = bytes.len()
+    while end > 0 {
+        let from = if end > 8 { end - 8 } else { 0 }
+        let limb: u64 = 0
+        for b in bytes.view_of()[from..end] { limb = limb << 8 | b.to_u64() }
+        out.push(limb)
+        end = from
+    }
+    out
+}
+
+/// The lowest `size` bytes.
+priv fn store(x: Vec<u64>, size: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..size {
+        let at = size - 1 - i
+        let limb = x.get_cloned(at / 8) ?? 0
+        out.push((limb >> (at % 8 * 8)).to_u8())
+    }
+    out
+}
+
+priv fn zeros(count: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(count)
+    for _i in 0..count { out.push(0) }
+    out
+}
+
+/// Whether `x`, with `carry` above its top limb, is `m` or more. Both have as many limbs.
+priv fn reaches(x: Vec<u64>, carry: bool, m: Vec<u64>) -> bool {
+    if carry { return true }
+    for i in 0..m.len() {
+        let at = m.len() - 1 - i
+        if x[at] != m[at] { return x[at] > m[at] }
+    }
+    true
+}
+
+priv fn subtract(mut x: Vec<u64>, m: Vec<u64>) -> bool {
+    let borrow = false
+    for i in 0..m.len() {
+        let (low, out) = std.u64.borrowing_sub(x[i], m[i], borrow)
+        x[i] = low
+        borrow = out
+    }
+    borrow
+}
+
+/// `x mod m`, a bit at a time.
+priv fn reduce(x: Vec<u64>, m: Vec<u64>) -> Vec<u64> {
+    let rest = zeros(m.len())
+    for step in 0..x.len() * 64 {
+        let at = x.len() * 64 - 1 - step
+        let bit = x[at / 64] >> (at % 64) & 1
+        for i in 0..rest.len() {
+            let top = rest[i] >> 63
+            rest[i] = rest[i] << 1 | bit
+            bit = top
+        }
+        if reaches(rest, bit == 1, m) { subtract(mut rest, m) }
+    }
+    rest
+}
+
+/// `a - b mod m` for both below `m`.
+priv fn subtract_mod(a: Vec<u64>, b: Vec<u64>, m: Vec<u64>) -> Vec<u64> {
+    let out = a.clone()
+    if subtract(mut out, b) {
+        let carry = false
+        for i in 0..m.len() {
+            let (low, over) = std.u64.carrying_add(out[i], m[i], carry)
+            out[i] = low
+            carry = over
+        }
+    }
+    out
+}
+
+/// `kept + a * b + carry`, which always fits.
+@overflow(wrap)
+priv fn multiply_step(kept: u64, a: u64, b: u64, carry: u64) -> std.u64.Wide {
+    let product = a.mul_wide(b)
+    let (first, over) = std.u64.carrying_add(product.lo, kept, false)
+    let (lo, again) = std.u64.carrying_add(first, carry, false)
+    let hi = product.hi + (if over { 1 } else { 0 }) + (if again { 1 } else { 0 })
+    std.u64.Wide { hi, lo }
+}
+
+/// `-1 / m mod 2^64` by Newton's iteration.
+@overflow(wrap)
+priv fn negative_inverse(m: u64) -> u64 {
+    let x = m
+    for _i in 0..5 { x = x * (2 - m * x) }
+    0 - x
+}
+
+/// `a * b / 2^(64 * limbs) mod m`.
+priv fn montgomery(a: Vec<u64>, b: Vec<u64>, m: Vec<u64>, inverse: u64) -> Vec<u64> {
+    let size = m.len()
+    let sum = zeros(size + 1)
+    let above: u64 = 0
+    for i in 0..size {
+        let carry: u64 = 0
+        for j in 0..size {
+            let wide = multiply_step(sum[j], a[i], b[j], carry)
+            sum[j] = wide.lo
+            carry = wide.hi
+        }
+        let (top, over) = std.u64.carrying_add(sum[size], carry, false)
+        sum[size] = top
+        above = if over { 1 } else { 0 }
+        let factor = sum[0].wrapping_mul(inverse)
+        carry = multiply_step(sum[0], factor, m[0], 0).hi
+        for j in 1..size {
+            let wide = multiply_step(sum[j], factor, m[j], carry)
+            sum[j - 1] = wide.lo
+            carry = wide.hi
+        }
+        let (last, more) = std.u64.carrying_add(sum[size], carry, false)
+        sum[size - 1] = last
+        sum[size] = above + (if more { 1 } else { 0 })
+    }
+    let carry = sum[size] != 0
+    sum.truncate(size)
+    if reaches(sum, carry, m) { subtract(mut sum, m) }
+    sum
+}
+
+/// `2^(128 * limbs) mod m`, which takes a number into Montgomery form.
+priv fn entry_factor(m: Vec<u64>) -> Vec<u64> {
+    let x = zeros(m.len() * 2 + 1)
+    x[m.len() * 2] = 1
+    reduce(x, m)
+}
+
+/// `a * b mod m` for both below `m`.
+priv fn multiply_mod(a: Vec<u64>, b: Vec<u64>, m: Vec<u64>) -> Vec<u64> {
+    let inverse = negative_inverse(m[0])
+    montgomery(montgomery(a, entry_factor(m), m, inverse), b, m, inverse)
+}
+
+/// `base ^ exponent mod m`.
+priv fn power(base: Vec<u64>, exponent: Vec<u8>, m: Vec<u64>) -> Vec<u64> {
+    let inverse = negative_inverse(m[0])
+    let factor = entry_factor(m)
+    let one = zeros(m.len())
+    one[0] = 1
+    let x = montgomery(reduce(base, m), factor, m, inverse)
+    let result = montgomery(one, factor, m, inverse)
+    for byte in exponent {
+        for i in 0..8 {
+            result = montgomery(result, result, m, inverse)
+            if byte >> (7 - i.to_u8()) & 1 == 1 { result = montgomery(result, x, m, inverse) }
+        }
+    }
+    montgomery(result, one, m, inverse)
+}
+
+/// `a * b + c`.
+priv fn multiply_add(a: Vec<u64>, b: Vec<u64>, c: Vec<u64>) -> Vec<u64> {
+    let out = zeros(a.len() + b.len() + 1)
+    for i in 0..c.len() { if i < out.len() { out[i] = c[i] } }
+    for i in 0..a.len() {
+        let carry: u64 = 0
+        for j in 0..b.len() {
+            let wide = multiply_step(out[i + j], a[i], b[j], carry)
+            out[i + j] = wide.lo
+            carry = wide.hi
+        }
+        let at = i + b.len()
+        while carry != 0 && at < out.len() {
+            let (sum, over) = std.u64.carrying_add(out[at], carry, false)
+            out[at] = sum
+            carry = if over { 1 } else { 0 }
+            at += 1
+        }
+    }
+    out
+}

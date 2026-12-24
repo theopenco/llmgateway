@@ -2,6 +2,10 @@
 /// computes with them, exactly as the TypeScript catalogue and database rows carry them.
 namespace gateway.types
 
+/// The API a mapping is spoken to with. Each but `OpenAi` has a module of its own.
+@derive(Copy, Eq, Show)
+pub enum Wire { OpenAi, Responses, Anthropic, Google, Converse }
+
 /// One provider that serves a model.
 pub struct Mapping {
     pub provider_id: str,
@@ -15,38 +19,43 @@ pub struct Mapping {
     pub context_size: Option<u64> = .None,
     pub max_output: Option<u64> = .None,
     pub streaming: bool = true,
-    pub vision: bool = false,
     pub tools: bool = false,
     pub json_output: bool = false,
     pub json_output_schema: bool = false,
     pub deactivated_at_ms: Option<i64> = .None,
     /// Whether the model thinks before it answers, and may send what it thought.
     pub reasoning: bool = false,
-    /// Sampling parameters TypeScript drops or rewrites. A request with one of them is deferred.
-    pub deferred_parameters: Vec<str> = [],
-    /// Above this TypeScript lowers the temperature. Such a request is deferred.
+    /// How its answers are read. For the other APIs only `heals_json` matters.
+    pub answers: Option<Traits> = .None,
+    /// The highest temperature it is sent.
     pub max_temperature: Option<f64> = .None,
-    /// `None` when requests with tools are deferred, because the model takes none or TypeScript
-    /// rewrites them.
-    pub tool_use: Option<ToolUse> = .None,
     /// Where this deployment runs, as logged in `inferenceLocation`: `"global"`, `"eu"`, …
     pub inference_location: Option<str> = .None,
     /// Whether every property the catalogue sets on this mapping is one the Blood path implements.
     /// Requests for any other mapping are deferred to the TypeScript gateway.
     pub native: bool = false,
-}
-
-/// How function tools travel to a mapping, found by the export script by calling the TypeScript.
-pub struct ToolUse {
-    /// The modes of `tool_choice` sent as asked. TypeScript turns the others into `auto`; they are
-    /// deferred.
-    pub choices: Vec<str> = [],
-    /// Whether `parallel_tool_calls` is sent. If not, it is dropped without a trace.
-    pub sends_parallel_tool_calls: bool = false,
-    /// Whether a tool's answer given as text parts is sent as such. If not, it is deferred.
-    pub takes_result_parts: bool = false,
-    /// The `reasoning_content` added to every earlier turn that called tools.
-    pub replayed_reasoning: Option<str> = .None,
+    /// What routing knows about it. `None` for a model that does more than text.
+    pub routing: Option<gateway.scores.Facts> = .None,
+    pub wire: Wire = .OpenAi,
+    /// Whether a stream arrives in Amazon's binary frames instead of server-sent events.
+    pub framed: bool = false,
+    /// Set for the wire that is used, and only for a native mapping.
+    pub anthropic: Option<gateway.anthropic.Traits> = .None,
+    pub google: Option<gateway.google.Traits> = .None,
+    pub responses: Option<gateway.responses.Traits> = .None,
+    pub converse: Option<gateway.converse.Traits> = .None,
+    /// How it is reached. `None` when the export could not explain what TypeScript does.
+    pub endpoint: Option<gateway.endpoint.Plan> = .None,
+    pub openai: Option<gateway.chat_request.Traits> = .None,
+    /// Sampling parameters TypeScript drops before any API sees them, reported as
+    /// `strippedParameters` and logged as not set.
+    pub dropped_parameters: Vec<str> = [],
+    /// Whether the model accepts a conversation that ends with an answer to continue.
+    pub takes_prefill: bool = true,
+    /// What else it can do, for the refusals of what it cannot.
+    pub extras: gateway.refuse.Extras = gateway.refuse.Extras {},
+    /// Every price of this mapping, for [[gateway.costs]].
+    pub prices: Option<gateway.costs.Prices> = .None,
 }
 
 /// One catalogue model.
@@ -59,26 +68,12 @@ pub struct Model {
     pub native: bool = false,
 }
 
-/// One upstream provider and where its platform credential comes from.
+/// One upstream provider and where its credentials come from.
 pub struct Provider {
     pub id: str,
     pub name: str,
-    pub api_key_env: str,
-    pub base_url_env: Option<str> = .None,
-    pub default_base_url: Option<str> = .None,
     pub forwards_safety_identifier: bool = false,
-    /// `None` for a provider whose path through the TypeScript gateway is not ported.
-    pub native: Option<NativeProvider> = .None,
-}
-
-/// What a ported provider does its own way, found by the export script by calling the TypeScript.
-pub struct NativeProvider {
-    /// Path of the chat endpoint below the base URL.
-    pub chat_path: str,
-    /// Whether the request carries `X-Client-Request-Id`. Only then are that id and the provider's
-    /// own `x-request-id` logged.
-    pub sends_client_request_id: bool,
-    pub traits: Traits,
+    pub credentials: Option<gateway.endpoint.Access> = .None,
 }
 
 /// How TypeScript reads a provider's answers. The defaults are OpenAI's.
@@ -86,8 +81,7 @@ pub struct NativeProvider {
 pub struct Traits {
     /// Whether the model reasons. If not, a text sent as reasoning alone is the answer itself.
     pub reasoning: bool = false,
-    /// `service_tier` in an answer names the prices it was served at, and in a stream a null
-    /// reasoning count clears an earlier one. Both hold for `openai` alone.
+    /// `service_tier` in an answer names the prices it was served at.
     pub reads_service_tier: bool = true,
     /// An answer without an `id` is built anew instead of passed on.
     pub rebuilds_without_id: bool = false,
@@ -95,12 +89,45 @@ pub struct Traits {
     pub unwraps_json_fences: bool = false,
     /// A total the provider left out is summed up before it is logged.
     pub sums_total_tokens: bool = true,
-    /// An empty reasoning text is one, not none.
-    pub keeps_empty_reasoning: bool = false,
     /// `end_turn` and other foreign finish reasons are renamed in streams as well.
     pub maps_stream_finish_reasons: bool = false,
-    /// `stop` becomes `tool_calls` for the client when the model called tools.
+    /// `stop` becomes `tool_calls` for the client when the model called tools: in whole answers, and
+    /// in streams.
     pub renames_tool_stops: bool = false,
+    pub renames_streamed_tool_stops: bool = false,
+    /// Foreign finish reasons in whole answers stay as they are.
+    pub keeps_finish_reasons: bool = false,
+    /// Only the first choice of a whole answer is read, and neither its refusal nor its annotations.
+    pub reads_first_choice: bool = false,
+    /// The counts of a whole answer without any `choices` are not read.
+    pub needs_choices: bool = false,
+    /// Citations in a whole answer count as a search but stay as the provider wrote them.
+    pub keeps_annotations: bool = false,
+    /// `content` may be a list of typed parts, text and thinking: in whole answers, and in streams.
+    pub takes_typed_text: bool = false,
+    pub streams_typed_text: bool = false,
+    /// Tokens written to the cache are not read from whole answers.
+    pub ignores_cache_writes: bool = false,
+    /// They are called `cache_creation_input_tokens` instead of `cache_write_tokens`, and last five
+    /// minutes.
+    pub reads_cache_creation: bool = false,
+    /// Streams report what a pool of agents used beside the counts of the answer itself.
+    pub adds_orchestration: bool = false,
+    /// The log holds a stream's tool calls as clients get them, not as the provider wrote them, and a
+    /// null reasoning count in a stream clears an earlier one.
+    pub logs_client_calls: bool = true,
+    /// An event with a `type` belongs to the Responses API.
+    pub knows_typed_events: bool = true,
+    /// A first event that says nothing but how the prompt was filtered is left out.
+    pub drops_filter_event: bool = false,
+    /// `web_search` in an answer lists sources to cite.
+    pub reads_sources: bool = false,
+    /// Tool calls right after a tool's answer are taken out again.
+    pub takes_back_calls: bool = false,
+    /// Thinking comes as `<think>` in the text.
+    pub splits_thinking: bool = false,
+    /// JSON the caller asked for is repaired.
+    pub heals_json: bool = false,
 }
 
 /// A validated `POST /v1/chat/completions` body the Blood path can serve on its own.
@@ -127,6 +154,74 @@ pub struct ChatRequest {
     pub has_tool_results: bool = false,
     /// Whether a tool's answer is a list of text parts.
     pub has_result_parts: bool = false,
+    /// `none`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`, wherever the caller put it.
+    pub reasoning_effort: Option<str> = .None,
+    /// `reasoning.max_tokens`.
+    pub reasoning_max_tokens: Option<f64> = .None,
+    /// `response_format` as JSON, and its `type`.
+    pub response_format_json: Option<str> = .None,
+    pub response_format_type: str = "",
+    /// `stop` as JSON.
+    pub stop_json: Option<str> = .None,
+    pub seed: Option<f64> = .None,
+    pub verbosity: Option<str> = .None,
+    /// `messages_json` without what no provider ever gets, such as an earlier answer that says
+    /// nothing. `None` when all of it is sent.
+    pub history_json: Option<str> = .None,
+    /// Whether what is sent ends with an answer to continue.
+    pub ends_with_assistant: bool = false,
+    /// Whether some message has the role `developer`.
+    pub has_developer_turn: bool = false,
+    /// Whether an earlier turn carries `reasoning` or `reasoning_content`.
+    pub has_reasoning: bool = false,
+    /// Whether an earlier turn carries `reasoning_details`.
+    pub has_reasoning_details: bool = false,
+    /// Whether a text part carries `cache_control` (`explicitCacheUsed`).
+    pub has_cache_markers: bool = false,
+    /// Whether a tool call or a text part carries Google's `extra_content`.
+    pub has_extra_content: bool = false,
+    /// Whether an earlier turn carries `phase`, `content_before_tool_calls` or `message_items`, which
+    /// only the Responses API gets back.
+    pub has_item_markers: bool = false,
+    /// `tools` was an empty list: logged as one, sent as none.
+    pub empty_tools: bool = false,
+    /// `reasoning.context`.
+    pub reasoning_context: Option<str> = .None,
+    /// Anthropic's `effort`.
+    pub effort: Option<str> = .None,
+    pub prompt_cache_key: Option<str> = .None,
+    pub prompt_cache_retention: Option<str> = .None,
+    /// `prompt_cache_key`, else `user`: the session a request belongs to, whose turns stay with one
+    /// provider.
+    pub session_id: Option<str> = .None,
+    /// `safety_identifier`, else `user`, as logged in `params`.
+    pub client_safety_identifier: Option<str> = .None,
+    /// `auto`, `price`, `throughput` or `latency`.
+    pub routing: Option<str> = .None,
+    pub preferred_max_latency: Option<f64> = .None,
+    pub preferred_min_throughput: Option<f64> = .None,
+}
+
+/// What a request body needs besides the request.
+pub struct Outgoing {
+    /// Sent to providers that take one.
+    pub safety_identifier: Option<str> = .None,
+    pub organization_id: str = "",
+    pub project_id: str = "",
+    /// The hash of the caller's `prompt_cache_key`, else of the session id, if the request has one.
+    pub prompt_cache_key: Option<str> = .None,
+    /// `auto`, `passthrough` or `off`: `off` for a project that keeps no data, else its setting.
+    pub cache_mode: str = "auto",
+    /// The model's name for this region and credential, when it is not the mapping's `external_id`.
+    pub model: str = "",
+    /// Signatures Redis has for replayed tool calls that came without one. Only Google asks for them.
+    pub signatures: Vec<gateway.google.Signature> = [],
+    /// The project's `provider_cache_auto_ttl`, `5m` or `1h`: how long automatic cache markers last.
+    pub cache_ttl: str = "5m",
+    /// Thinking an earlier answer of Anthropic's refused to take back, by its signature or payload.
+    pub rejected_thinking: Vec<str> = [],
+    /// Whether all replayed Anthropic thinking stays out, as in the retry after such a refusal.
+    pub without_thinking: bool = false,
 }
 
 /// The function tools of a request.
@@ -143,6 +238,9 @@ pub struct Tools {
     /// Its mode: `auto`, `none`, `required` or `function`.
     pub choice_mode: str = "",
     pub parallel_tool_calls: Option<bool> = .None,
+    /// Whether a tool in `json` carries one of Anthropic's extensions, such as `cache_control`, which
+    /// go to its Messages API alone.
+    pub has_extensions: bool = false,
 }
 
 /// Token counts reported by the provider.
@@ -152,6 +250,11 @@ pub struct Usage {
     pub total_tokens: Option<u64> = .None,
     pub reasoning_tokens: Option<u64> = .None,
     pub cached_tokens: Option<u64> = .None,
+    /// Prompt tokens written to the provider's cache, and those of them kept for an hour.
+    pub cache_write_tokens: Option<u64> = .None,
+    pub cache_write_1h_tokens: Option<u64> = .None,
+    /// Those kept for five minutes, if the provider tells them apart. Logged, but not billed by.
+    pub cache_write_5m_tokens: Option<u64> = .None,
 }
 
 /// The result of `calculateCosts` plus the data storage cost. `None` prints as `null`.
@@ -170,13 +273,18 @@ pub struct Costs {
     pub discount: Option<f64> = .None,
     /// Eight-decimal text, as logged: `"0.00000043"`.
     pub data_storage: str = "0",
+    /// The name of the context-length tier the prompt fell into, such as `"Up to 200K"`.
+    pub pricing_tier: Option<str> = .None,
+    /// `"peak"` or `"off_peak"`, for a mapping priced by the time of day.
+    pub pricing_period: Option<str> = .None,
+    /// Set by [[gateway.costs.waive]]: even costs that never applied are zero then, not null.
+    pub waived: bool = false,
 }
 
 /// The provider discount that applies to a request, resolved from the `discount` table.
 pub struct Discount {
     /// Decimal fraction such as `"0.10"`; `"0"` when none applies.
     pub percent: str = "0",
-    pub excluded_cost_types: Vec<str> = [],
 }
 
 /// Where a request goes and how that choice is reported.
@@ -184,14 +292,11 @@ pub struct Route {
     pub model: Model,
     pub mapping: Mapping,
     pub provider_id: str,
-    /// `provider/model`, shown to the caller and logged as `usedModel`.
+    /// `provider/model`, with `:region` if there is one: shown to the caller and logged as `usedModel`.
     pub label: str,
-    /// `Some` when the caller named the provider, as in `openai/gpt-4o-mini`.
-    pub requested_provider: Option<str> = .None,
-    pub url: str,
-    pub sends_client_request_id: bool = true,
+    /// The region shown and logged: the mapping's, or the only one the provider's keys work in.
+    pub location: Option<str> = .None,
+    /// Whether nobody may learn who the provider really is (`isStealthProvider`).
+    pub stealth: bool = false,
     pub traits: Traits = Traits {},
-    pub credential: str,
-    /// Keyed fingerprint of `credential`.
-    pub credential_hash: str,
 }

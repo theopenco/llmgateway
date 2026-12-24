@@ -74,7 +74,7 @@ pub const ORGANIZATION_COLUMNS: [str; 97] = [
     "default_developer_period_usage_duration_unit", "max_api_key_lifetime_days",
 ]
 
-const PROVIDER_KEY_COLUMNS: [str; 40] = [
+pub const PROVIDER_KEY_COLUMNS: [str; 40] = [
     "id", "created_at", "updated_at", "token_ciphertext", "token_masked", "token_hash", "provider", "name",
     "description", "base_url", "options", "custom_models_only", "forward_cache_control",
     "forward_safety_identifier", "compliance_attestation", "status", "deletion_requested_at", "managed",
@@ -84,7 +84,11 @@ const PROVIDER_KEY_COLUMNS: [str; 40] = [
     "sort_order", "selection_strategy", "organization_id",
 ]
 
-const KEY_SCOPE_COLUMNS: [str; 15] = [
+pub const KEY_CAP_COLUMNS: [str; 8] = [
+    "id", "provider", "rate_limit_mode", "max_rpm", "max_rpd", "max_tpm", "max_tpd", "model_rate_limits",
+]
+
+pub const KEY_SCOPE_COLUMNS: [str; 15] = [
     "id", "provider", "variant", "dedicated_organization_ids", "dedicated_fallback", "region", "base_url",
     "config", "allowed_models", "max_rpm", "max_rpd", "max_tpm", "max_tpd", "rate_limit_mode",
     "model_rate_limits",
@@ -150,6 +154,7 @@ const MANAGED_KEY_SCOPES_SQL: Statement = prepared(select(KEY_SCOPE_COLUMNS, r#"
 const ACTIVE_PROVIDER_KEYS_SQL: Statement = prepared(provider_keys_sql(r#"("provider_key"."organization_id" = $2)"#))
 const PROVIDER_KEYS_SQL: Statement = prepared(provider_keys_sql(r#"("provider_key"."organization_id" = $2) and ("provider_key"."provider" = $3)"#))
 const MANAGED_PROVIDER_KEYS_SQL: Statement = prepared(provider_keys_sql(r#"("provider_key"."managed" = $2) and ("provider_key"."provider" = $3)"#))
+const PROVIDER_KEY_CAPS_SQL: Statement = prepared(select(KEY_CAP_COLUMNS, r#"from "provider_key" where "provider_key"."id" = $1 limit $2"#))
 const MEMBER_IAM_RULES_SQL: Statement = prepared(iam_rules_sql("user_iam_rule", "user_organization_id", r#"from "user_iam_rule" inner join "user_organization" on "user_organization"."id" = "user_iam_rule"."user_organization_id" where (("user_organization"."user_id" = $1) and ("user_organization"."organization_id" = $2) and ("user_iam_rule"."status" = $3))"#))
 const API_KEY_IAM_RULES_SQL: Statement = prepared(r#"select "id", "created_at", "updated_at", "api_key_id", "rule_type", "rule_value", "status" from "api_key_iam_rule" where (("api_key_iam_rule"."api_key_id" = $1) and ("api_key_iam_rule"."status" = $2))"#)
 const TEAM_IAM_RULES_SQL: Statement = prepared(iam_rules_sql("organization_team_iam_rule", "team_id", r#"from "user_organization" inner join "organization_team_iam_rule" on "organization_team_iam_rule"."team_id" = "user_organization"."team_id" where (("user_organization"."user_id" = $1) and ("user_organization"."organization_id" = $2) and ("user_organization"."role" = $3) and ("organization_team_iam_rule"."status" = $4))"#))
@@ -435,6 +440,11 @@ pub fn managed_provider_keys(provider: str) -> Query {
         ["provider_key"],
         "providerKey:managed:$provider",
     )
+}
+
+/// The caps of the stored key that served a request, read when the request is logged.
+pub fn provider_key_caps(id: str) -> Query {
+    hashed(PROVIDER_KEY_CAPS_SQL, [t(id), .Int(1)], ["provider_key"], "providerKey:rateLimits:$id")
 }
 
 pub fn member_iam_rules(user_id: str, organization_id: str) -> Query {

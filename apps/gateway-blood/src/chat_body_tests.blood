@@ -1,0 +1,213 @@
+/// What `golden/request/generate.mjs` recorded from the compiled TypeScript: how it reads a body, and
+/// the bytes it sends for it to every native mapping that speaks chat completions.
+namespace gateway.chat_body_tests
+
+@derive(Copy)
+priv struct Broken {}
+
+priv fn load(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("testdata/request-$name.json")?
+}
+
+priv fn list(node: std.json.DocNode, key: str) -> std.json.DocNode from { node } fails { Broken } {
+    let .Some(found) = node.get(key) else { fail Broken {} }
+    found
+}
+
+priv fn parse(name: str, body: str) -> gateway.types.ChatRequest needs { std.test.Asserts } fails { Broken } {
+    match move gateway.chat_request.parse(body) {
+        .Native(found) => found,
+        _ => {
+            std.test.fail_msg("$name: not native")
+            fail Broken {}
+        },
+    }
+}
+
+priv fn check_text(label: str, got: Option<str>, item: std.json.DocNode, key: str) needs { std.test.Asserts } {
+    gateway.completion_tests.check_same("$label: $key", got ?? "<none>", gateway.completion_tests.optional_text(item, key) ?? "<none>")
+}
+
+test "bodies are read like TypeScript reads them" {
+    provide { std.sys.Host } {
+        let golden = load("readings")?
+        let doc = std.json.Doc.parse(golden)?
+        let cases = list(doc.root(), "readings")?
+        let items = cases.elems()
+        while items.next(cases) is .Some(case) {
+            let name = gateway.completion_tests.text(case, "name")
+            let req = parse(name, gateway.completion_tests.text(case, "body"))?
+            gateway.completion_tests.check_same("$name: messages", req.messages_json, gateway.completion_tests.text(case, "messages"))
+            gateway.completion_tests.check_same("$name: history", gateway.chat_request.history(req), gateway.completion_tests.text(case, "history"))
+            gateway.completion_tests.check_same("$name: prompt", req.prompt_text, gateway.completion_tests.text(case, "prompt"))
+            check_text(name, req.stop_json, case, "stop")
+            check_text(name, req.response_format_json, case, "format")
+            check_text(name, req.reasoning_effort, case, "effort")
+            check_text(name, req.session_id, case, "session")
+            check_text(name, req.client_safety_identifier, case, "safetyIdentifier")
+            gateway.completion_tests.check_same("$name: tools", gateway.chat_request.tools_json(req) ?? "<none>", gateway.completion_tests.optional_text(case, "tools") ?? "<none>")
+            gateway.completion_tests.check_same("$name: choice", gateway.chat_request.tool_choice_json(req) ?? "<none>", gateway.completion_tests.optional_text(case, "choice") ?? "<none>")
+            std.test.assert_eq("$name: tokens", Option.Some(gateway.chat_request.input_tokens_estimate(req).to_f64()), gateway.completion_tests.number(case, "tokens"))
+            std.test.assert_eq("$name: seed", req.seed, gateway.completion_tests.number(case, "seed"))
+            std.test.assert_eq("$name: budget", req.reasoning_max_tokens, gateway.completion_tests.number(case, "budget"))
+            std.test.assert_eq("$name: prefill", req.ends_with_assistant, gateway.completion.is_truthy(case.get("endsWithAssistant")))
+        }
+        assert cases.len() >= 70
+    }
+}
+
+test "bodies only TypeScript handles are handed over" {
+    provide { std.sys.Host } {
+        let golden = load("readings")?
+        let doc = std.json.Doc.parse(golden)?
+        let cases = list(doc.root(), "handedOver")?
+        let items = cases.elems()
+        while items.next(cases) is .Some(case) {
+            let parsed = gateway.chat_request.parse(gateway.completion_tests.text(case, "body"))
+            std.test.assert_eq(gateway.completion_tests.text(case, "name"), parsed is .Defer, true)
+        }
+        assert cases.len() >= 70
+    }
+}
+
+/// A route as the golden data describes it: label, names, the kind of mapping and its digests.
+priv fn read_route(root: std.json.DocNode, row: std.json.DocNode) -> gateway.types.Route fails { Broken, gateway.catalogue.Invalid } {
+    let .Some(at) = row.at(3) else { fail Broken {} }
+    let .Some(kind) = list(root, "kinds")?.at(at.as_u64() ?? 1 << 32) else { fail Broken {} }
+    let traits = gateway.chat_request.parse_traits(list(kind, "traits")?)?
+    traits.model = cell(row, 2)
+    gateway.types.Route {
+        model: gateway.types.Model { id: "", name: "", family: "" }
+        mapping: gateway.types.Mapping {
+            provider_id: ""
+            external_id: cell(row, 1)
+            tools: gateway.completion.is_truthy(kind.get("tools"))
+            json_output: gateway.completion.is_truthy(kind.get("jsonOutput"))
+            json_output_schema: gateway.completion.is_truthy(kind.get("jsonOutputSchema"))
+            takes_prefill: gateway.completion.is_truthy(kind.get("takesPrefill"))
+            dropped_parameters: gateway.catalogue.texts(kind, "droppedParameters")?
+            max_temperature: gateway.catalogue.optional_number(kind, "maxTemperature")?
+            openai: .Some(move traits)
+        }
+        provider_id: ""
+        label: cell(row, 0)
+    }
+}
+
+priv fn cell(row: std.json.DocNode, at: u64) -> str {
+    if row.at(at) is .Some(node) { node.as_str() ?? "" } else { "" }
+}
+
+priv fn read_requests(root: std.json.DocNode) -> Vec<(gateway.types.ChatRequest, gateway.types.Outgoing)> needs { std.test.Asserts } fails { Broken } {
+    let cases = list(root, "requests")?
+    let found: Vec<(gateway.types.ChatRequest, gateway.types.Outgoing)> = []
+    let items = cases.elems()
+    while items.next(cases) is .Some(case) {
+        found.push((
+            parse(gateway.completion_tests.text(case, "name"), gateway.completion_tests.text(case, "body"))?,
+            gateway.types.Outgoing {
+                safety_identifier: .Some("org_probe")
+                prompt_cache_key: gateway.completion_tests.optional_text(case, "cacheKey")
+            },
+        ))
+    }
+    found
+}
+
+test "every route gets the bytes TypeScript sends, or none when TypeScript refuses" {
+    provide { std.sys.Host } {
+        let golden = load("bodies")?
+        let doc = std.json.Doc.parse(golden)?
+        let root = doc.root()
+        let requests = read_requests(root)?
+        let rows = list(root, "routes")?
+        let sent: u64 = 0
+        let out = std.bytes.Bytes.new()
+        let items = rows.elems()
+        while items.next(rows) is .Some(row) {
+            let route = read_route(root, row)?
+            let digests = cell(row, 4)
+            assert digests.len() == requests.len() * 6
+            for i in 0..requests.len() {
+                let want: view str = digests[i * 6..i * 6 + 6]
+                let is_taken = gateway.chat_request.takes(requests[i].0, route)
+                std.test.assert_eq("${route.label} request $i is taken", is_taken, want != "------")
+                if !is_taken { continue }
+                out.clear()
+                gateway.chat_request.push_body(mut out, requests[i].0, route, requests[i].1)
+                let digest = std.crypto.sha256(out)
+                std.test.assert_eq_str("${route.label} request $i", std.enc.hex_str(digest[..3]), want)
+                sent += 1
+            }
+        }
+        assert rows.len() >= 280
+        assert sent >= 14_000
+    }
+}
+
+test "bodies written in a provider's own way match byte for byte" {
+    provide { std.sys.Host } {
+        let golden = load("bodies")?
+        let doc = std.json.Doc.parse(golden)?
+        let root = doc.root()
+        let requests = read_requests(root)?
+        let rows = list(root, "routes")?
+        let golden_samples = load("samples")?
+        let samples_doc = std.json.Doc.parse(golden_samples)?
+        let samples = samples_doc.root()
+        let items = samples.elems()
+        while items.next(samples) is .Some(sample) {
+            let .Some(row_at) = sample.at(0) else { fail Broken {} }
+            let .Some(request_at) = sample.at(1) else { fail Broken {} }
+            let .Some(row) = rows.at(row_at.as_u64() ?? 0) else { fail Broken {} }
+            let i = request_at.as_u64() ?? 0
+            let route = read_route(root, row)?
+            let out = std.bytes.Bytes.new()
+            gateway.chat_request.push_body(mut out, requests[i].0, route, requests[i].1)
+            gateway.completion_tests.check_same("${route.label} request $i", out, cell(sample, 2))
+        }
+        assert samples.len() >= 80
+    }
+}
+
+test "what a mapping does not take is dropped, told and lowered" {
+    let .Native(req) = gateway.chat_request.parse("{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"temperature\":1.8,\"max_tokens\":5,\"presence_penalty\":0,\"top_p\":0.5}") else { fail Broken {} }
+    let mapping = gateway.types.Mapping { provider_id: "p", external_id: "m", dropped_parameters: ["max_tokens", "frequency_penalty", "presence_penalty", "top_p"], max_temperature: .Some(1.5) }
+    let left = gateway.chat_request.sampling(req, mapping)
+    assert left.temperature == .Some(1.5) && left.max_tokens is .None && left.top_p is .None && left.presence_penalty is .None
+    assert gateway.chat_request.stripped_parameters(req, mapping) == ["top_p", "presence_penalty", "max_tokens"]
+    mapping.dropped_parameters = []
+    assert gateway.chat_request.stripped_parameters(req, mapping).is_empty()
+}
+
+test "a project that writes no caches sends no key and no markers" {
+    let body = "{\"model\":\"m\",\"user\":\"u\",\"prompt_cache_retention\":\"24h\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"x\",\"cache_control\":{\"type\":\"ephemeral\"}}]}]}"
+    let .Native(req) = gateway.chat_request.parse(body) else { fail Broken {} }
+    assert req.has_cache_markers
+    let traits = gateway.chat_request.Traits { keeps_cache_markers: true, cache_retentions: ["24h"], cache_key: "conversation" }
+    let route = gateway.types.Route {
+        model: gateway.types.Model { id: "", name: "", family: "" }
+        mapping: gateway.types.Mapping { provider_id: "p", external_id: "vendor/m", openai: .Some(move traits) }
+        provider_id: "p", label: "p/m"
+    }
+    let out = std.bytes.Bytes.new()
+    gateway.chat_request.push_body(mut out, req, route, gateway.types.Outgoing { cache_mode: "off", prompt_cache_key: .Some("k"), model: "renamed" })
+    assert out.to_str()? == "{\"model\":\"renamed\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"x\"}]}],\"stream\":false}"
+}
+
+/// A request with tools and an earlier call, rewritten for a provider with rules of its own.
+pub fn bench_rewritten(mut b: std.perf.Bencher) -> u64 {
+    let body = "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"Weather?\"},{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"1\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":\"{}\"}}]},{\"role\":\"tool\",\"content\":\"Rain\",\"tool_call_id\":\"1\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"f\",\"parameters\":{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\"}}}}}]}"
+    let mapping = gateway.types.Mapping {
+        provider_id: "p", external_id: "m"
+        openai: .Some(gateway.chat_request.Traits { fills_answers: true, tool_schemas: .Strict, cache_key: "conversation" })
+    }
+    let out = std.bytes.Bytes.with_capacity(2048)
+    let total: u64 = 0
+    while b.step() {
+        out.clear()
+        if gateway.chat_request.parse(body) is .Native(req) { gateway.chat_request_tests.push(mut out, req, mapping, .None) }
+        total = total.wrapping_add(out.len())
+    }
+    total
+}

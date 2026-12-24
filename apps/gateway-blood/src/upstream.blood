@@ -7,13 +7,23 @@ pub struct Origin {
     pub host: str,
     pub port: u16,
     pub secure: bool,
-    pub addr: std.sys.SocketAddr,
-    /// When `addr` was last looked up.
+    /// `None` until the first lookup has answered.
+    pub addr: Option<std.sys.SocketAddr> = .None,
+    /// When `addr` was last asked for.
     pub resolved_ns: u64 = 0,
+    /// Requests that cannot connect before there is an address.
+    pub waiting: Vec<Waiting> = [],
     /// `Host` header value: the port is left out when it is the scheme's default.
     pub authority: str,
     /// Slots of open links with nothing in flight, most recently used last.
     pub idle: Vec<u64> = [],
+}
+
+/// A flight, and its generation when it began to wait.
+@derive(Copy)
+pub struct Waiting {
+    pub flight: u64,
+    pub gen: u32,
 }
 
 @derive(Copy, Eq)
@@ -54,12 +64,12 @@ pub struct Link {
     pub chunks: http.ChunkedDecoder = http.ChunkedDecoder.new(),
     /// The server lets the connection be reused after this response.
     pub keep: bool = true,
-    pub reused: bool = false,
-    pub any_byte: bool = false,
     /// Reading is suspended because the client is slower than the provider.
     pub paused: bool = false,
     pub writing: bool = false,
     pub deadline_ns: u64 = 0,
+    /// When the connection has to stand at the latest.
+    pub linked_by_ns: u64 = 0,
     pub idle_since_ns: u64 = 0,
 }
 
@@ -74,7 +84,6 @@ pub fn Link.reset(mut l: Link) {
     l.left = 0
     l.chunks = http.ChunkedDecoder.new()
     l.keep = true
-    l.any_byte = false
     l.paused = false
 }
 
@@ -113,6 +122,13 @@ pub fn Link.scan_head(mut l: Link, head_only: bool) -> HeadScan {
         l.keep = head.minor == 1 && !(l.framing is .UntilClose) && !says_close(rx[head.head_start..head.head_end])
         break HeadScan.Ready(head)
     }
+}
+
+/// The text after the status in the first line of a response head, which ends at `head_start`.
+pub fn reason_phrase(rx: [u8], head_start: u64) -> [u8] from { rx } {
+    let from = std.num.min(std.bytes.find_byte(rx, 0, head_start, ' ') + 5, head_start)
+    let end = http.line_end_of(rx, 0, head_start)
+    if from < end { rx[from..end] } else { rx[..0] }
 }
 
 /// The value of header `name` in a response head block, trimmed. Names compare without case.

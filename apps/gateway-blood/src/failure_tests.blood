@@ -1,0 +1,168 @@
+/// Replays failed requests recorded from the running TypeScript gateway by `golden/failure/answers.mjs`:
+/// what the client got and what the log rows say, byte for byte.
+namespace gateway.failure_tests
+
+fn text(node: std.json.DocNode, key: str) -> str { gateway.completion_tests.text(node, key) }
+
+fn optional(node: std.json.DocNode, key: str) -> Option<str> { gateway.completion_tests.optional_text(node, key) }
+
+fn count(node: std.json.DocNode, key: str) -> u64 {
+    let .Some(found) = node.get(key) else { return 0 }
+    found.as_u64() ?? 0
+}
+
+fn flag(node: std.json.DocNode, key: str) -> bool {
+    let .Some(found) = node.get(key) else { return false }
+    found.as_bool() ?? false
+}
+
+/// The failed attempt as the script behind a case makes it.
+fn failure_of(how: std.json.DocNode) -> gateway.retry.Failed {
+    let cause = cause_of(text(how, "cause"))
+    match text(how, "kind") {
+        "status" => gateway.retry.answered(count(how, "status"), text(how, "statusText"), text(how, "body"), false, ""),
+        "unread" => {
+            let body = gateway.retry.unread_body(flag(how, "timedOut"))
+            gateway.retry.answered(count(how, "status"), text(how, "statusText"), body, false, "")
+        },
+        "redirect" => gateway.retry.redirected(),
+        "unconnected" => gateway.failure.unconnected(cause, gateway.failure.Peer {
+            host: optional(how, "host") ?? "",
+            address: optional(how, "address") ?? "",
+            port: count(how, "port"),
+            connect_timeout_ms: count(how, "connectTimeout"),
+        }),
+        "unopened" => gateway.failure.unopened(cause),
+        "missing" => gateway.retry.missing_body(),
+        "unfinished" => gateway.failure.unfinished(cause, count(how, "status")),
+        _ => opened_with(text(how, "body")),
+    }
+}
+
+/// The error a stream begins with.
+fn opened_with(events: str) -> gateway.retry.Failed {
+    let s = gateway.stream.Stream.new("openai/m", 1)
+    if events.contains("message_start") { s.wire = .Anthropic }
+    if events.contains("response.") { s.wire = .Responses }
+    let sent = std.bytes.Bytes.new()
+    let _ = gateway.stream.feed(mut s, events, mut sent)
+    s.rejection.clone() ?? gateway.retry.missing_body()
+}
+
+fn cause_of(name: str) -> gateway.failure.Cause {
+    match name {
+        "Reset" => .Reset,
+        "Garbled" => .Garbled,
+        "TimedOut" => .TimedOut,
+        "Refused" => .Refused,
+        "Unresolved" => .Unresolved,
+        "Unanswered" => .Unanswered,
+        "Unsecured" => .Unsecured,
+        _ => .Closed,
+    }
+}
+
+fn who_of(item: std.json.DocNode) -> gateway.failure.Who {
+    gateway.failure.Who {
+        provider: text(item, "provider"),
+        requested_model: text(item, "requestedModel"),
+        requested_provider: optional(item, "requestedProvider"),
+        model: text(item, "usedModel"),
+        stealth: flag(item, "stealth"),
+        moved: flag(item, "moved"),
+    }
+}
+
+/// What a content filter's refusal costs with a model that bills nothing for it.
+fn filtered(item: std.json.DocNode, streamed: bool) -> gateway.failure.Filtered {
+    let free: Option<f64> = .Some(0.0)
+    gateway.failure.Filtered {
+        prompt_tokens: 3,
+        costs: gateway.types.Costs {
+            input: free, output: free, cached_input: free, cache_write_input: free, request: free, web_search: free,
+            content_filter: free, total: free, data_storage: if streamed { "0.00000003" } else { "0" },
+        },
+        request_id: text(item, "requestId"),
+        label: text(item, "label"),
+    }
+}
+
+test "failed requests are answered and logged like TypeScript does" {
+    provide { std.sys.Host } {
+        let golden = std.sys.Fs.read_text("testdata/failure-answers.json")?
+        let doc = std.json.Doc.parse(golden)?
+        let .Some(cases) = doc.root().get("cases") else { fail std.NotFound {} }
+        assert cases.len() >= 300
+        let items = cases.elems()
+        while items.next(cases) is .Some(item) {
+            let streamed = flag(item, "stream")
+            let name = "${text(item, "name")} streamed: $streamed"
+            let who = who_of(item)
+            let .Some(how) = item.get("how") else { fail std.NotFound {} }
+            let failed = failure_of(how)
+            let out = std.bytes.Bytes.new()
+            let status: u16 = 200
+            let is_filtered = failed.reason is .ContentFilter && failed.stage is .Status
+            if flag(item, "exhausted") {
+                if streamed { gateway.failure.push_exhausted_streamed(mut out, who) } else { status = gateway.failure.push_exhausted(mut out, who) }
+            } else if is_filtered && streamed {
+                gateway.failure.push_filtered_streamed(mut out, filtered(item, true), who, count(item, "now").to_i64())
+            } else if is_filtered {
+                gateway.failure.push_filtered(mut out, filtered(item, false), who, count(item, "now").to_i64())
+            } else if streamed {
+                gateway.failure.push_streamed(mut out, failed, who)
+            } else {
+                status = gateway.failure.push_answer(mut out, failed, who)
+            }
+            gateway.completion_tests.check_same(name, out, text(item, "client"))
+            std.test.assert_eq("$name: status", status.to_u64(), count(item, "status"))
+            check_row(name, item, failed, streamed, who.stealth)
+        }
+    }
+}
+
+fn check_row(name: str, item: std.json.DocNode, failed: gateway.retry.Failed, streamed: bool, stealth: bool) needs { std.test.Asserts } {
+    let .Some(row) = item.get("row") else { return }
+    std.test.assert_eq("$name: finish reason", failed.reason.name().to_owned(), text(row, "finishReason"))
+    std.test.assert_eq("$name: size", gateway.failure.response_size(failed), count(row, "responseSize"))
+    std.test.assert_eq("$name: type", failed.error_type().to_owned(), text(row, "errorType"))
+    std.test.assert_eq("$name: attempt", failed.status, count(row, "statusCode"))
+    let json = std.bytes.Bytes.new()
+    gateway.failure.push_error_details(mut json, failed, streamed, stealth)
+    gateway.completion_tests.check_same("$name: details", json, text(row, "errorDetails"))
+    if stealth {
+        json.clear()
+        gateway.failure.push_error_details(mut json, failed, streamed, false)
+        gateway.completion_tests.check_same("$name: internal details", json, optional(row, "internalErrorDetails") ?? "null")
+    }
+}
+
+test "streams that break after their first event" {
+    provide { std.sys.Host } {
+        let golden = std.sys.Fs.read_text("testdata/failure-answers.json")?
+        let doc = std.json.Doc.parse(golden)?
+        let .Some(cases) = doc.root().get("late") else { fail std.NotFound {} }
+        assert cases.len() >= 9
+        let items = cases.elems()
+        while items.next(cases) is .Some(item) {
+            let name = text(item, "name")
+            let s = gateway.stream.Stream.new(text(item, "label"), 1)
+            let out = std.bytes.Bytes.new()
+            let _ = gateway.stream.feed(mut s, text(item, "body"), mut out)
+            let cause = cause_of(text(item, "cause"))
+            let stealth = flag(item, "stealth")
+            gateway.failure.push_event(cause, mut s, mut out, stealth)
+            gateway.completion_tests.check_same(name, out, text(item, "client"))
+            let .Some(row) = item.get("row") else { fail std.NotFound {} }
+            let d = gateway.failure.details(cause, s, text(item, "provider"), text(item, "usedModel"), count(item, "timedOutAt").to_i64())
+            let kept = if stealth { d.redacted() } else { d }
+            let json = std.bytes.Bytes.new()
+            json.push_str("{\"statusCode\":${kept.status},\"statusText\":")
+            gateway.js.push_str(mut json, kept.status_text)
+            json.push_str(",\"responseText\":")
+            gateway.js.push_str(mut json, kept.response_text)
+            json.push_byte('}')
+            gateway.completion_tests.check_same("$name: details", json, text(row, "errorDetails"))
+        }
+    }
+}

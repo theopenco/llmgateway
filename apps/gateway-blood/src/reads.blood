@@ -24,7 +24,7 @@ priv const MIRROR_FORMAT: str = "blood1"
 priv struct Reader {
     flight: u64,
     gen: u32,
-    part: u8,
+    part: u16,
 }
 
 priv struct Fetch {
@@ -66,7 +66,7 @@ priv fn shared_by(query: gateway.queries.Query) -> str {
 }
 
 /// Reads `query` for flight `f`. The rows arrive through [[gateway.flight.on_rows]] as `part`.
-pub fn read(mut r: gateway.server.Reactor, move query: gateway.queries.Query, f: u64, part: u8) {
+pub fn read(mut r: gateway.server.Reactor, move query: gateway.queries.Query, f: u64, part: u16) {
     let reader = Reader { flight: f, gen: r.flights[f].gen, part }
     r.flights[f].pending += 1
     let asked = shared_by(query)

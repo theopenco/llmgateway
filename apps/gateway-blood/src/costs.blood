@@ -53,12 +53,64 @@ priv const POW10_F64: [f64; 23] = [
 
 /// A mapping's prices and limits, parsed once when the catalogue loads.
 pub struct Prices {
-    priv input: Num,
-    priv output: Num,
-    priv cached_input: Num,
     priv request: Num,
+    /// Charged when the provider's content filter stopped the request.
+    priv content_filter: Num,
+    /// What the token prices are multiplied by when the provider served the request at that tier.
+    priv flex: Num,
+    priv priority: Num,
     priv max_output: u64 = 0,
     priv context_size: u64 = 0,
+    /// When the peak prices apply; without it only the normal ones exist.
+    priv schedule: Option<Schedule> = .None,
+    /// From the shortest prompt to the longest; never empty.
+    priv bands: Vec<Band>,
+}
+
+/// Token prices of prompts up to a length.
+priv struct Band {
+    name: Option<str> = .None,
+    up_to: Option<u64> = .None,
+    rates: Rates,
+    peak: Option<Rates> = .None,
+}
+
+priv struct Rates {
+    input: Num,
+    output: Num,
+    cached: Num,
+    /// For a cached prompt whose cache the caller asked for with `cache_control`.
+    explicit_cached: Num,
+    /// `None` when tokens written to the cache cost as much as any other.
+    write: Option<Num> = .None,
+    write_1h: Num,
+    /// Whether these prices belong to a period of the day, which the log row then names.
+    timed: bool = false,
+}
+
+/// Peak hours in UTC and the days of the week, from Sunday = 0, that have none.
+priv struct Schedule {
+    hours: Vec<Hours>,
+    off_peak_days: Vec<u64>,
+}
+
+@derive(Copy)
+priv struct Hours {
+    from: u64,
+    until: u64,
+}
+
+/// What decides about the prices of a request besides its token counts.
+@derive(Copy)
+pub struct Terms {
+    /// When the costs are computed, which is after the answer and not when the request came.
+    pub now_ms: i64 = 0,
+    /// The tier the provider says it served, `flex` or `priority`.
+    pub service_tier: Option<view str> = .None,
+    /// Whether a content part of the request carries `cache_control`.
+    pub explicit_cache: bool = false,
+    /// Whether the finish reason is `content_filter`.
+    pub content_filtered: bool = false,
 }
 
 /// What is left of a price after the discount, parsed once per request.
@@ -79,13 +131,14 @@ pub enum Ending {
     /// A stream that was cut or canceled before one, or that ended with `[DONE]` alone (which is
     /// logged as `stop`).
     Unfinished
-    /// A stream whose finish reason reports a failure: `error`, `abort`, `network_error`, `timeout`
-    /// or `upstream_error`.
+    /// A stream with a choice whose finish reason reports a failure: `error`, `abort`, `network_error`,
+    /// `timeout` or `upstream_error`.
     Failed
+    /// A stream that ended with an error of the provider's instead of a finish reason.
+    Broken
 }
 
 /// What [[settle]] needs to know about a finished exchange.
-@derive(Copy)
 pub struct Exchange {
     /// `encodeChatMessages(messages)`.
     pub prompt_tokens_estimate: u64,
@@ -94,11 +147,17 @@ pub struct Exchange {
     /// The text the model answered with.
     pub completion_text: view str,
     /// Names and arguments of the tool calls it made. They count when the provider reports no
-    /// completion tokens and there is no text to estimate them from.
+    /// completion tokens and there is no text to estimate them from. Empty for a stream that broke,
+    /// whose output TypeScript does not guess.
     pub tool_text: view str,
     pub ending: Ending,
     /// Whether the organization's retention level is anything but `none`.
     pub retain: bool,
+    pub terms: Terms = Terms {},
+    /// Whether the provider's reader adds up a total the provider left out (`Traits.sums_total_tokens`).
+    pub sums_total: bool = true,
+    /// Whether the usage of a stream came in an event after the one with the finish reason.
+    pub usage_after_finish: bool = true,
 }
 
 /// What a finished request is billed and logged with.
@@ -111,16 +170,18 @@ pub struct Settled {
 }
 
 /// Prices of `mapping`; `None` when one is missing or is not a plain non-negative decimal of up to
-/// 38 digits and 20 decimal places. Such a mapping must be deferred.
+/// 38 digits and 20 decimal places. Such a mapping must be deferred. Without the export's `prices`
+/// the mapping's own four are all there is.
 pub fn Prices.from_mapping(mapping: gateway.types.Mapping) -> Option<Prices> {
+    if mapping.prices is .Some(known) { return .Some(known.clone()) }
     let .Some(input_text) = mapping.input_price else { return .None }
     let .Some(output_text) = mapping.output_price else { return .None }
     let .Some(input) = parse(input_text) else { return .None }
     let .Some(output) = parse(output_text) else { return .None }
-    let cached_input = input
+    let cached = input
     if mapping.cached_input_price is .Some(text) {
         let .Some(price) = parse(text) else { return .None }
-        cached_input = price
+        cached = price
     }
     let request = Num {}
     if mapping.request_price is .Some(text) {
@@ -128,12 +189,13 @@ pub fn Prices.from_mapping(mapping: gateway.types.Mapping) -> Option<Prices> {
         request = price
     }
     .Some(Prices {
-        input
-        output
-        cached_input
         request
+        content_filter: Num {}
+        flex: Num { lo: 1 }
+        priority: Num { lo: 1 }
         max_output: mapping.max_output ?? 0
         context_size: mapping.context_size ?? 0
+        bands: [Band { rates: Rates { input, output, cached, explicit_cached: cached, write_1h: Num {} } }]
     })
 }
 
@@ -158,13 +220,14 @@ pub fn Multiplier.full() -> Multiplier { Multiplier { left: Num { lo: 1 } } }
 /// `prompt_text`, the message texts joined with newlines, and `completion_text`. `retain` is whether
 /// the organization's retention level is anything but `none`; storage is free without it.
 ///
-/// The excluded cost types of a discount only spare web searches, which this path never bills.
+/// The cost types a discount leaves out only spare web searches, which this path never bills.
 pub fn calculate(
     prices: Prices,
     usage: gateway.types.Usage,
     prompt_text: str,
     completion_text: str,
     discount: Multiplier,
+    terms: Terms,
     retain: bool,
 ) -> gateway.types.Costs {
     let prompt = usage.prompt_tokens
@@ -189,21 +252,33 @@ pub fn calculate(
             data_storage
         }
     }
-    let billed = bill(prices, Num.whole(prompt ?? 0), usage.cached_tokens ?? 0, Num.whole(completion ?? 0), discount.left)
+    let counts = Counts {
+        prompt: prompt ?? 0
+        completion: Num.whole(completion ?? 0)
+        cached: usage.cached_tokens ?? 0
+        written: usage.cache_write_tokens ?? 0
+        written_1h: usage.cache_write_1h_tokens ?? 0
+    }
+    let band = band_of(prices, counts.prompt)
+    let peak = is_peak(prices, terms.now_ms)
+    let rates = rates_at(band, peak)
+    let billed = bill(prices, rates, counts, discount.left, terms)
     gateway.types.Costs {
         input: .Some(billed.input.to_f64())
         output: .Some(billed.output.to_f64())
         cached_input: .Some(billed.cached_input.to_f64())
-        cache_write_input: .Some(0.0)
+        cache_write_input: .Some(billed.cache_write.to_f64())
         request: .Some(billed.request.to_f64())
         web_search: .Some(0.0)
-        content_filter: .Some(0.0)
+        content_filter: .Some(billed.content_filter.to_f64())
         total: .Some(billed.total.to_f64())
-        prompt_tokens: .Some(prompt ?? 0)
+        prompt_tokens: .Some(counts.prompt)
         completion_tokens: .Some(completion ?? 0)
         estimated
         discount: discount.discount
         data_storage
+        pricing_tier: band.name.clone()
+        pricing_period: if !rates.timed { .None } else if peak { .Some("peak") } else { .Some("off_peak") }
     }
 }
 
@@ -212,22 +287,24 @@ pub fn calculate(
 /// `usage` is what the provider reported.
 pub fn settle(prices: Prices, usage: gateway.types.Usage, discount: Multiplier, exchange: Exchange) -> Settled {
     let streamed = exchange.ending != .Whole
-    let failed = exchange.ending == .Failed
+    // A failed choice keeps the counts it came with, even if they are zero.
+    let counted = exchange.ending == .Failed
+    let failed = counted || exchange.ending == .Broken
     let guess = tokens_of_length(gateway.js.utf16_len(exchange.completion_text))
     let logged = usage
-    if exchange.ending == .Finished {
+    if exchange.ending == .Finished && exchange.usage_after_finish {
         // TypeScript estimates once on the finish reason, before the usage event arrives, so a total
         // reported next to a missing count survives.
         logged.prompt_tokens = .Some(usage.prompt_tokens ?? exchange.prompt_tokens_estimate)
         logged.completion_tokens = .Some(usage.completion_tokens ?? guess)
     }
-    if logged.total_tokens.is_none() && logged.prompt_tokens.is_some() && logged.completion_tokens.is_some() {
+    if (streamed || exchange.sums_total) && logged.total_tokens.is_none() && logged.prompt_tokens.is_some() && logged.completion_tokens.is_some() {
         logged.total_tokens = .Some(sum(logged.prompt_tokens, logged.completion_tokens))
     }
     // Without streaming, a total made of reported counts stays a number.
     let total_is_text = streamed || logged.total_tokens.is_none()
-    let estimate_prompt = if failed { logged.prompt_tokens.is_none() } else { (logged.prompt_tokens ?? 0) == 0 }
-    let estimate_completion = if failed { logged.completion_tokens.is_none() } else { (logged.completion_tokens ?? 0) == 0 }
+    let estimate_prompt = if counted { logged.prompt_tokens.is_none() } else { (logged.prompt_tokens ?? 0) == 0 }
+    let estimate_completion = if counted { logged.completion_tokens.is_none() } else { (logged.completion_tokens ?? 0) == 0 }
     if estimate_prompt { logged.prompt_tokens = .Some(exchange.prompt_tokens_estimate) }
     if estimate_completion && guess > 0 { logged.completion_tokens = .Some(guess) }
     if logged.total_tokens.is_none() || (streamed && (estimate_prompt || estimate_completion)) {
@@ -235,14 +312,14 @@ pub fn settle(prices: Prices, usage: gateway.types.Usage, discount: Multiplier, 
     }
     // A failed stream is not billed for output nobody counted.
     let costs: gateway.types.Costs = if failed {
-        calculate(prices, logged, exchange.prompt_text, "", discount, exchange.retain)
+        calculate(prices, logged, exchange.prompt_text, "", discount, exchange.terms, exchange.retain)
     } else if exchange.tool_text.is_empty() {
-        calculate(prices, logged, exchange.prompt_text, exchange.completion_text, discount, exchange.retain)
+        calculate(prices, logged, exchange.prompt_text, exchange.completion_text, discount, exchange.terms, exchange.retain)
     } else {
         let whole: str = ""
         whole.push(exchange.completion_text)
         whole.push(exchange.tool_text)
-        calculate(prices, logged, exchange.prompt_text, whole, discount, exchange.retain)
+        calculate(prices, logged, exchange.prompt_text, whole, discount, exchange.terms, exchange.retain)
     }
     let prompt = logged.prompt_tokens ?? 0
     if (costs.prompt_tokens ?? 0) > prompt {
@@ -270,8 +347,31 @@ pub fn billed_cost(costs: gateway.types.Costs) -> f64 {
     plus(Num.from_f64(costs.total ?? 0.0), parse(costs.data_storage) ?? Num {}).to_f64()
 }
 
+/// The same for a request that ran on the organization's own provider key (`own_key`): it paid the
+/// provider, so it only owes the storage.
+pub fn organization_cost(costs: gateway.types.Costs, own_key: bool) -> f64 {
+    if own_key { (parse(costs.data_storage) ?? Num {}).to_f64() } else { billed_cost(costs) }
+}
+
+/// What a request costs that the provider refused with a `content_filter` error: its fee, if it has
+/// one. `prompt_tokens` is `encodeChatMessages(messages)`, and the row says so, though none is billed.
+pub fn refused(prices: Prices, prompt_tokens: u64, discount: Multiplier, terms: Terms) -> Settled {
+    let counts = gateway.types.Usage { prompt_tokens: .Some(std.num.max(1u64, prompt_tokens)), completion_tokens: .Some(0) }
+    let costs = calculate(prices, counts, "", "", discount, Terms { content_filtered: true, ..terms }, false)
+    let fee = costs.content_filter
+    waive(mut costs)
+    costs.content_filter = fee
+    costs.total = fee
+    Settled { costs, usage: gateway.types.Usage { prompt_tokens: .Some(prompt_tokens) } }
+}
+
+/// Of a request that costs nothing and has no counts: a failed attempt, or a canceled request where
+/// those are not billed.
+pub fn Settled.nothing() -> Settled { Settled { costs: gateway.types.Costs {}, usage: gateway.types.Usage {} } }
+
 /// Makes a failed response free of charge (`zeroInferenceCosts`); storage stays billed.
 pub fn waive(mut costs: gateway.types.Costs) {
+    costs.waived = true
     costs.input = .Some(0.0)
     costs.output = .Some(0.0)
     costs.cached_input = .Some(0.0)
@@ -314,29 +414,206 @@ pub fn max_output_tokens(prices: Prices, requested: Option<f64>, prompt_tokens: 
 
 /// `estimateMaxRequestCostUsd`: the worst case the spend hold reserves, or `None` when the request
 /// is free. `prompt_tokens` is `encodeChatMessages(messages)`.
-pub fn estimate_max_cost(prices: Prices, prompt_tokens: u64, max_output: f64, discount: Multiplier) -> Option<f64> {
+/// `terms` holds the time and the tier the request asks for.
+pub fn estimate_max_cost(
+    prices: Prices,
+    prompt_tokens: u64,
+    max_output: f64,
+    discount: Multiplier,
+    terms: Terms = Terms {},
+) -> Option<f64> {
     if prompt_tokens == 0 && prices.request.is_zero() { return .None }
-    let billed = bill(prices, Num.whole(prompt_tokens), 0, Num.from_f64(max_output), discount.left)
+    let rates = rates_at(band_of(prices, prompt_tokens), is_peak(prices, terms.now_ms))
+    let billed = bill(prices, rates, Counts { prompt: prompt_tokens, completion: Num.from_f64(max_output) }, discount.left, terms)
     let total = billed.total.to_f64()
     if total > 0.0 { .Some(total) } else { .None }
+}
+
+/// The `max_tokens` the spend hold counts with: the larger of what the caller `asked` for and what
+/// the prepared body `sends`, which an Anthropic thinking budget can raise. TypeScript cuts the
+/// second to a whole number.
+pub fn requested_max_tokens(asked: Option<f64>, sends: Option<f64>) -> Option<f64> {
+    let most = asked ?? 0.0
+    if sends is .Some(sent) && sent > 0.0 {
+        let whole = sent.to_u64().to_f64()
+        if whole > most { most = whole }
+    }
+    if most > 0.0 { .Some(most) } else { .None }
+}
+
+/// The most expensive way to serve a request `auto` decided about, which the row of its last attempt
+/// carries as `routingBaselineModel` and `routingBaselineCost`.
+pub struct Baseline {
+    /// `provider/model`, with `:region` if there is one.
+    pub model: str,
+    pub cost: f64,
+}
+
+/// Whether a row with these logged counts has a baseline at all. One whose cost is null has none.
+pub fn has_baseline(usage: gateway.types.Usage) -> bool { sum(usage.prompt_tokens, usage.completion_tokens) > 0 }
+
+/// One step of `computeRoutingBaseline`: replaces `best` if this candidate costs more for the logged
+/// `usage`. Start with the model that was used and its cost as logged.
+pub fn raise_baseline(
+    mut best: Baseline,
+    label: str,
+    prices: Prices,
+    usage: gateway.types.Usage,
+    discount: Multiplier,
+    now_ms: i64,
+) {
+    let counts = usage.clone()
+    // TypeScript leaves out which writes were kept for an hour.
+    counts.cache_write_1h_tokens = .None
+    let costs = calculate(prices, counts, "", "", discount, Terms { now_ms }, false)
+    if costs.total is .Some(total) && total > best.cost { best = Baseline { model: label.clone(), cost: total } }
+}
+
+/// Token counts as they are billed.
+@derive(Copy)
+priv struct Counts {
+    prompt: u64,
+    completion: Num,
+    cached: u64 = 0,
+    written: u64 = 0,
+    written_1h: u64 = 0,
 }
 
 priv struct Bill {
     input: Num,
     output: Num,
     cached_input: Num,
+    cache_write: Num,
     request: Num,
+    content_filter: Num,
     total: Num,
 }
 
 /// Multiplies and adds in the order `calculateCosts` does: rounding makes the order matter.
-priv fn bill(prices: Prices, prompt: Num, cached: u64, completion: Num, left: Num) -> Bill {
-    let uncached = if cached < prompt.lo { Num.whole(prompt.lo - cached) } else { Num {} }
-    let input = times(times(uncached, prices.input), left)
-    let output = times(times(completion, prices.output), left)
-    let cached_input = times(times(Num.whole(cached), prices.cached_input), left)
+priv fn bill(prices: Prices, rates: Rates, n: Counts, left: Num, terms: Terms) -> Bill {
+    // A service tier changes the token prices alone, not the fees.
+    let token_left = if terms.service_tier is .Some(tier) {
+        match tier {
+            "flex" => times(left, prices.flex),
+            "priority" => times(left, prices.priority),
+            _ => left,
+        }
+    } else {
+        left
+    }
+    let written = if rates.write.is_some() { n.written } else { 0 }
+    let uncached = n.prompt.saturating_sub(n.cached).saturating_sub(written)
+    let input = times(times(Num.whole(uncached), rates.input), token_left)
+    let output = times(times(n.completion, rates.output), token_left)
+    let cached_rate = if terms.explicit_cache { rates.explicit_cached } else { rates.cached }
+    let cached_input = times(times(Num.whole(n.cached), cached_rate), token_left)
+    let cache_write = Num {}
+    if rates.write is .Some(rate) {
+        let hour = std.num.min(n.written_1h, n.written)
+        let short = times(Num.whole(n.written - hour), rate)
+        cache_write = times(plus(short, times(Num.whole(hour), rates.write_1h)), token_left)
+    }
     let request = times(prices.request, left)
-    Bill { input, output, cached_input, request, total: plus(plus(plus(input, output), cached_input), request) }
+    let content_filter = if terms.content_filtered { times(prices.content_filter, left) } else { Num {} }
+    let total = plus(plus(plus(plus(plus(input, output), cached_input), cache_write), request), content_filter)
+    Bill { input, output, cached_input, cache_write, request, content_filter, total }
+}
+
+/// The band of a prompt this long.
+priv fn band_of(prices: Prices, prompt: u64) -> view Band from { prices } {
+    let band: u64 = 0
+    while band + 1 < prices.bands.len() {
+        if prices.bands[band].up_to is .Some(most) && prompt <= most { break }
+        band += 1
+    }
+    prices.bands[band]
+}
+
+priv fn rates_at(band: Band, peak: bool) -> view Rates from { band } {
+    if peak && band.peak is .Some(rates) { return rates }
+    band.rates
+}
+
+/// `resolvePricingPeriod(mapping, new Date(now_ms)) === "peak"`.
+priv fn is_peak(prices: Prices, now_ms: i64) -> bool {
+    let .Some(s) = prices.schedule else { return false }
+    let hours = now_ms.to_u64() / 3_600_000
+    // The first of January 1970 was a Thursday.
+    let day = (hours / 24 + 4) % 7
+    if s.off_peak_days.contains(day) { return false }
+    let hour = hours % 24
+    for window in s.hours {
+        if hour >= window.from && hour < window.until { return true }
+    }
+    false
+}
+
+/// Reads what `scripts/export/prices.mjs` wrote about a mapping.
+pub fn parse_prices(node: std.json.DocNode) -> Prices fails { gateway.catalogue.Invalid } {
+    let bands: Vec<Band> = []
+    let list = gateway.catalogue.array(node, "bands")?
+    let items = list.elems()
+    while items.next(list) is .Some(item) {
+        let .Some(rates) = item.get("rates") else { fail gateway.catalogue.Invalid { field: "rates" } }
+        bands.push(Band {
+            name: gateway.catalogue.optional_text(item, "name")?,
+            up_to: gateway.catalogue.optional_count(item, "upTo")?,
+            rates: parse_rates(rates)?,
+            peak: if item.get("peakRates") is .Some(peak) { .Some(parse_rates(peak)?) } else { .None },
+        })
+    }
+    if bands.is_empty() { fail gateway.catalogue.Invalid { field: "bands" } }
+    Prices {
+        request: amount(node, "request")?,
+        content_filter: amount(node, "contentFilter")?,
+        flex: amount(node, "flex")?,
+        priority: amount(node, "priority")?,
+        max_output: gateway.catalogue.optional_count(node, "maxOutput")? ?? 0,
+        context_size: gateway.catalogue.optional_count(node, "contextSize")? ?? 0,
+        schedule: if node.get("schedule") is .Some(found) { .Some(parse_schedule(found)?) } else { .None },
+        bands,
+    }
+}
+
+priv fn parse_rates(node: std.json.DocNode) -> Rates fails { gateway.catalogue.Invalid } {
+    let writes = node.get("write").is_some()
+    Rates {
+        input: amount(node, "input")?,
+        output: amount(node, "output")?,
+        cached: amount(node, "cached")?,
+        explicit_cached: amount(node, "explicitCached")?,
+        write: if writes { .Some(amount(node, "write")?) } else { .None },
+        write_1h: if writes { amount(node, "write1h")? } else { Num {} },
+        timed: gateway.catalogue.flag(node, "timed")?,
+    }
+}
+
+priv fn parse_schedule(node: std.json.DocNode) -> Schedule fails { gateway.catalogue.Invalid } {
+    let hours: Vec<Hours> = []
+    let windows = gateway.catalogue.array(node, "hours")?
+    let items = windows.elems()
+    while items.next(windows) is .Some(item) {
+        let .Some(from) = whole_at(item, 0) else { fail gateway.catalogue.Invalid { field: "hours" } }
+        let .Some(until) = whole_at(item, 1) else { fail gateway.catalogue.Invalid { field: "hours" } }
+        hours.push(Hours { from, until })
+    }
+    let off_peak_days: Vec<u64> = []
+    let days = gateway.catalogue.array(node, "offPeakDays")?
+    let each = days.elems()
+    while each.next(days) is .Some(item) {
+        let .Some(day) = item.as_u64() else { fail gateway.catalogue.Invalid { field: "offPeakDays" } }
+        off_peak_days.push(day)
+    }
+    Schedule { hours, off_peak_days }
+}
+
+priv fn whole_at(node: std.json.DocNode, index: u64) -> Option<u64> {
+    if node.at(index) is .Some(cell) { cell.as_u64() } else { .None }
+}
+
+priv fn amount(node: std.json.DocNode, field: str) -> Num fails { gateway.catalogue.Invalid } {
+    if parse(gateway.catalogue.text(node, field)?) is .Some(found) { return found }
+    fail gateway.catalogue.Invalid { field: field.clone() }
 }
 
 priv fn sum(a: Option<u64>, b: Option<u64>) -> u64 { (a ?? 0).saturating_add(b ?? 0) }

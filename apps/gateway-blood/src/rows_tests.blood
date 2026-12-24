@@ -23,6 +23,7 @@ priv fn key_verdict(rows: std.json.DocNode, now: i64) -> Verdict {
     match gateway.rows.api_key(rows, "test-token") {
         .Plain(key) => {
             if gateway.rows.expired(key, now) is .Some(refusal) { return refused(refusal) }
+            if gateway.budget.key_refusal(key.budget, key.used, now) is .Some(refusal) { return refused(refusal) }
             Verdict { kind: "plain", detail: "${key.id} ${key.project_id} ${key.created_by}" }
         },
         .Refused(refusal) => refused(refusal),
@@ -32,16 +33,22 @@ priv fn key_verdict(rows: std.json.DocNode, now: i64) -> Verdict {
 
 priv fn project_verdict(rows: std.json.DocNode) -> Verdict {
     match gateway.rows.project(rows) {
-        .Plain(p) => Verdict { kind: "plain", detail: "${p.id} ${p.organization_id} ${p.mode}" },
+        .Plain(p) => {
+            // The endpoint decides about a project that has no key of its own and may not use another.
+            if p.mode is .ApiKeys { return Verdict { kind: "defer" } }
+            Verdict { kind: "plain", detail: "${p.id} ${p.organization_id} ${p.mode}" }
+        },
         .Refused(refusal) => refused(refusal),
         .Defer(_) => Verdict { kind: "defer" },
     }
 }
 
-priv fn organization_verdict(rows: std.json.DocNode) -> Verdict {
+priv fn organization_verdict(rows: std.json.DocNode, mode: gateway.rows.Mode) -> Verdict {
     match gateway.rows.organization(rows) {
         .Plain(org) => {
-            if gateway.spend.needs_fresh_credits(org) { return Verdict { kind: "defer" } }
+            if org.blocked is .Some(refusal) { return refused(refusal) }
+            if gateway.spend.credits_refusal(org, mode, false) is .Some(refusal) { return refused(refusal) }
+            if org.access_restriction_json.is_some() { return Verdict { kind: "defer" } }
             Verdict { kind: "plain", detail: "${org.safety_identifier} ${org.retention_level}" }
         },
         .Refused(refusal) => refused(refusal),
@@ -55,10 +62,11 @@ priv fn verdict(case: std.json.DocNode) -> Verdict fails { Broken } {
     match query {
         "api_key" => key_verdict(rows, integer(case, "now")?),
         "project" => project_verdict(rows),
-        "organization" => organization_verdict(rows),
+        "organization" => {
+            let in_credits = (field(case, "column")?.as_str() ?? "").contains("(credits project)")
+            organization_verdict(rows, if in_credits { .Credits } else { .Hybrid })
+        },
         "member_access" => gate(gateway.rows.member_access(rows)),
-        "member_budget" => gate(gateway.rows.member_budget(rows)),
-        "caching_settings" => gate(gateway.rows.caching(rows)),
         "content_filter_setting" => gate(gateway.rows.content_filter(rows, "openai", false)),
         _ => fail Broken { what: "no decoder for $query" },
     }
@@ -66,7 +74,7 @@ priv fn verdict(case: std.json.DocNode) -> Verdict fails { Broken } {
 
 /// Columns that hand a request over, each with the values the audit gave it. Anything else must be
 /// refused with TypeScript's words or leave the request exactly as it was.
-const DEFERRED: str = "api_key.end_customer_wallet_id api_key.provider_compliance_policy api_key.usage_limit api_key.usage_limit api_key.period_usage_limit project.mode project.default_routing_strategy project.default_routing_strategy project.smart_routing_config project.shared_sessions project.usage_limit project.period_usage_limit organization.credits organization.credits organization.plan organization.enterprise_features organization.provider_compliance_policy organization.provider_access_restriction organization.smart_routing_config organization.smart_routing_config organization.kind organization.kind organization.dev_plan organization.chat_plan organization.credits+auto_top_up_enabled organization.credits (credits project)"
+const DEFERRED: str = "api_key.end_customer_wallet_id api_key.provider_compliance_policy project.mode organization.provider_compliance_policy organization.provider_access_restriction organization.kind organization.kind organization.dev_plan organization.chat_plan"
 
 test "every column is refused, deferred, used or proven harmless" {
     provide { std.sys.Host } {
@@ -100,7 +108,7 @@ test "every column is refused, deferred, used or proven harmless" {
             assert used || "$name ${changed.len()}" == "$name 0"
         }
         assert deferred == DEFERRED
-        assert checked == 218
+        assert checked == 210
     }
 }
 
@@ -134,38 +142,22 @@ priv fn gate_of(g: str, rows: str) -> str {
     let root = doc.root()
     let result = match g {
         "access" => gateway.rows.member_access(root),
-        "budget" => gateway.rows.member_budget(root),
-        "iam" => gateway.rows.iam_rules(root),
-        "own" => gateway.rows.own_provider_keys(root),
-        "managed" => gateway.rows.managed_provider_keys(root),
         "airside" => gateway.rows.airside_listings(root),
-        "limits" => gateway.rows.rate_limits(root),
-        "draft" => gateway.rows.provider_draft(root),
-        "multiplier" => gateway.rows.score_multipliers(root),
-        "caching" => gateway.rows.caching(root),
         "filter" => gateway.rows.content_filter(root, "openai", false),
         _ => gateway.rows.content_filter(root, "openai", true),
     }
     gate(result).kind
 }
 
-test "any row of a list this gateway does not evaluate defers" {
-    for list in ["iam", "own", "managed", "airside", "limits", "draft", "multiplier"] {
-        assert gate_of(list, "[]") == "plain"
-        assert gate_of(list, "[[\"x\"]]") == "defer"
-        assert gate_of(list, "null") == "defer"
-    }
+test "a listing of a carrier defers" {
+    assert gate_of("airside", "[]") == "plain"
+    assert gate_of("airside", "[[\"x\"]]") == "defer"
+    assert gate_of("airside", "null") == "defer"
 }
 
-test "members, budgets and settings defer when they bind" {
+test "members and the content filter defer when they bind" {
     assert gate_of("access", "[[\"m\",\"developer\",null]]") == "defer"
     assert gate_of("access", "[[\"m\",\"project_admin\",null]]") == "defer"
-    assert gate_of("budget", "[[\"developer\",null,null,null,null,null,null,null,null,null,null,null]]") == "defer"
-    assert gate_of("budget", "[[\"owner\",null,\"5\",null,null,null,null,null,null,null,null,null]]") == "defer"
-    assert gate_of("budget", "[[\"owner\",null,null,\"5\",1,\"day\",null,null,null,null,null,null]]") == "defer"
-    assert gate_of("caching", "[[true,60,\"auto\",\"5m\"]]") == "defer"
-    assert gate_of("caching", "[[false,60,\"off\",\"5m\"]]") == "defer"
-    assert gate_of("caching", "[[false,60,\"auto\",\"1h\"]]") == "defer"
     assert gate_of("filter", "[[\"{\\\"providerIds\\\":[\\\"openai\\\"]}\"]]") == "defer"
     assert gate_of("filter", "[[\"{\\\"enforceProviderIds\\\":[\\\"openai\\\"]}\"]]") == "defer"
     assert gate_of("exempt", "[[\"{\\\"providerIds\\\":[\\\"openai\\\"]}\"]]") == "plain"
@@ -196,8 +188,6 @@ test "the entries the TypeScript gateway cached decode to a plain request" {
         assert org.credits == 5.0 && org.retention_level == "retain" && org.created_at_ms == 1_798_068_676_001
         assert org.safety_identifier == "org_f722615cb4a341cb9e8d1c616cfed22b"
         assert org.trust_tier_override.is_none() && !org.content_filter_exempt
-        assert gateway.queries.read_entry(mut doc, captured_entry(dump, gateway.queries.caching_settings(project.id))?, 0) == .Hit
-        assert gateway.rows.caching(gateway.queries.rows(doc.root())) is .Pass
     }
 }
 

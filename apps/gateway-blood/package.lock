@@ -72,5 +72,14 @@ Lock {
       deps: ["tls"]
       caps: [.Fs, .Net]
     }
+    LockedDep {
+      name: "uint"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.21"
+      commit: "37743b769c9addf5c6ed0357caede6d6e8979992"
+      hash: "blake3:74afabefc1f25287684c7aceab4776e8756173750c017eba4eb2371118cd8516"
+      path: "pkg/uint"
+    }
   ]
 }

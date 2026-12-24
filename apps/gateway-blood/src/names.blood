@@ -1,0 +1,132 @@
+/// What the `model` of a request names: the port of `parse-model-input.ts` and `resolve-model-info.ts`
+/// (apps/gateway/src/chat/tools) and of the region check in chat.ts.
+namespace gateway.names
+
+/// Why a request goes to the TypeScript gateway.
+@derive(Copy, Eq, Show)
+pub enum Why {
+    /// `dynamic/<name>`.
+    DynamicRoute
+    /// `smart` or `custom`.
+    GatewayModel
+    /// The prefix is not a catalogue provider.
+    CustomProvider
+    /// The region belongs to other providers of the model only.
+    OtherRegion
+    /// The model does more than text.
+    NotText
+}
+
+/// A model of the catalogue and what else the name says.
+pub struct Target {
+    pub model: view gateway.types.Model,
+    /// Set when the caller named the provider.
+    pub provider: Option<view str>,
+    pub location: Option<view str>,
+    /// The alias the caller used, which allow rules may name instead of the model.
+    pub alias: Option<view str>,
+}
+
+/// Every answer but `Defer(CustomProvider)` is right only if the lookup for Airside listings
+/// (`queries.airside_listings`) found none.
+pub enum Named {
+    Model(Target)
+    /// `auto`: the model is chosen by [[gateway.choose.auto_models]].
+    Auto(view gateway.types.Model)
+    Refuse(gateway.auth.Refusal)
+    Defer(Why)
+}
+
+pub fn resolve(catalogue: gateway.catalogue.Catalogue, input: str, now_ms: i64) -> Named from { catalogue, input } {
+    if input.starts_with("dynamic/") { return .Defer(.DynamicRoute) }
+    if input == "smart" || input == "custom" { return .Defer(.GatewayModel) }
+    let slash = input.find("/") catch { NotFound { .. } => return resolve_bare(catalogue, input, now_ms) }
+    let provider: view str = input[..slash]
+    let rest: view str = input[(slash + 1)..]
+    if provider == "custom" || provider.is_empty() {
+        let example: str = if rest.contains("/") { rest.to_owned() } else { "my-provider/model-name" }
+        return refuse(400, "Invalid model \"$input\". Address a custom provider by its configured name, e.g. \"$example\".")
+    }
+    if catalogue.provider(provider).is_none() { return .Defer(.CustomProvider) }
+    let colon = last_colon(rest)
+    let name: view str = rest[..(colon ?? rest.len())]
+    let location: view str = if colon is .Some(at) { rest[(at + 1)..] } else { "" }
+    let .Some(model) = find_model(catalogue, name) else { return refuse(400, "Requested model $name not supported") }
+    let served = false
+    let served_now = false
+    let active = false
+    for mapping in model.providers {
+        let now = !gateway.choose.is_retired(mapping, now_ms)
+        active = active || now
+        if mapping.provider_id == provider {
+            served = true
+            served_now = served_now || now
+        }
+    }
+    if !served { return refuse(400, "Provider $provider does not support model $name") }
+    if model.id == "smart" || model.id == "custom" { return .Defer(.GatewayModel) }
+    if !active { return retired(catalogue, model) }
+    if !served_now {
+        return refuse(410, "Provider $provider no longer serves model ${model.id}: the mapping has been deactivated. Request \"${model.id}\" without a provider prefix to route to an active provider.")
+    }
+    if !location.is_empty() {
+        let own = false
+        let any = false
+        for mapping in model.providers {
+            if (mapping.location ?? "") != location || gateway.choose.is_retired(mapping, now_ms) { continue }
+            any = true
+            own = own || mapping.provider_id == provider
+        }
+        if !any { return refuse(400, "Region '$location' is not available for model ${model.id}") }
+        if !own { return .Defer(.OtherRegion) }
+    }
+    if model.id == "auto" { return .Auto(model) }
+    let target = Target {
+        model,
+        provider: .Some(provider),
+        location: if location.is_empty() { .None } else { .Some(location) },
+        alias: if name != model.id && catalogue.is_alias_of(name, model.id) { .Some(name) } else { .None },
+    }
+    checked(target, now_ms)
+}
+
+priv fn resolve_bare(catalogue: gateway.catalogue.Catalogue, input: str, now_ms: i64) -> Named from { catalogue, input } {
+    let .Some(model) = find_model(catalogue, input) else { return refuse(400, "Requested model $input not supported") }
+    if model.id == "auto" { return .Auto(model) }
+    let active = false
+    for mapping in model.providers { active = active || !gateway.choose.is_retired(mapping, now_ms) }
+    if !active { return retired(catalogue, model) }
+    checked(Target { model, provider: .None, location: .None, alias: if input != model.id { .Some(input) } else { .None } }, now_ms)
+}
+
+/// Routing has to know every active deployment of the model.
+priv fn checked(move target: Target, now_ms: i64) -> Named from { target } {
+    for mapping in target.model.providers { if mapping.routing.is_none() && !gateway.choose.is_retired(mapping, now_ms) { return .Defer(.NotText) } }
+    .Model(target)
+}
+
+/// The model with this id or, for names such as `<model>-latest`, the one the alias stands for now.
+priv fn find_model(catalogue: gateway.catalogue.Catalogue, name: str) -> Option<view gateway.types.Model> from { catalogue } {
+    if catalogue.model(name) is .Some(model) { return .Some(model) }
+    catalogue.virtual_target(name)
+}
+
+priv fn last_colon(text: str) -> Option<u64> {
+    let at = text.len()
+    while at > 0 {
+        at -= 1
+        if text.byte(at) == ':' { return .Some(at) }
+    }
+    .None
+}
+
+priv fn refuse(status: u16, move message: str) -> Named from {} { .Refuse(gateway.auth.Refusal { status, message }) }
+
+priv fn retired(catalogue: gateway.catalogue.Catalogue, model: gateway.types.Model) -> Named from {} {
+    let message = "Model ${model.id} has been deactivated and is no longer available"
+    let latest = "${model.id}-latest"
+    if catalogue.virtual_target(latest).is_some() {
+        message.push(". Use \"$latest\" instead, which always points to the newest version.")
+    }
+    refuse(410, message)
+}

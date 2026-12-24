@@ -287,10 +287,8 @@ const image = {
 };
 /** Requests that must go to TypeScript, whatever it does with them. */
 const refused = [
-	["no tools in the list", ask({ tools: [] })],
 	["null tools", ask({ tools: null })],
 	["choice without tools", { messages: [user], tool_choice: "auto" }],
-	["parallel without tools", { messages: [user], parallel_tool_calls: true }],
 	["null choice", ask({ tool_choice: null })],
 	["unknown choice", ask({ tool_choice: "any" })],
 	["choice web search", ask({ tool_choice: { type: "web_search" } })],
@@ -307,15 +305,6 @@ const refused = [
 	["null parameters", ask({ tools: [fn({ parameters: null })] })],
 	["parameters list", ask({ tools: [fn({ parameters: [] })] })],
 	["null strict", ask({ tools: [fn({ strict: null })] })],
-	[
-		"cache control",
-		ask({ tools: [fn({}, { cache_control: { type: "ephemeral" } })] }),
-	],
-	["defer loading", ask({ tools: [fn({}, { defer_loading: true })] })],
-	["allowed callers", ask({ tools: [fn({}, { allowed_callers: ["a"] })] })],
-	["eager input", ask({ tools: [fn({}, { eager_input_streaming: true })] })],
-	["functions", { messages: [user], functions: [fn().function] }],
-	["function call", ask({ function_call: "auto" })],
 	["parallel text", ask({ parallel_tool_calls: "yes" })],
 	[
 		"unnamed call",
@@ -332,10 +321,7 @@ const refused = [
 			result("b"),
 		),
 	],
-	["no calls in the list", history(calls([], { content: "x" }), user)],
 	["null calls", history(calls(null, { content: "x" }), user)],
-	["empty turn", history({ role: "assistant", content: "" }, user)],
-	["null turn", history({ role: "assistant", content: null }, user)],
 	[
 		"image result",
 		history(calls([call("a")]), result("a", [...text("see"), image])),
@@ -374,31 +360,10 @@ const refused = [
 		),
 	],
 	[
-		"call signature",
-		history(
-			calls([
-				call("a", { extra_content: { google: { thought_signature: "s" } } }),
-			]),
-			result("a"),
-		),
-	],
-	[
 		"calls of a user",
 		history({ role: "user", content: "x", tool_calls: [call("a")] }),
 	],
 	["id of a user", history({ role: "user", content: "x", tool_call_id: "a" })],
-	[
-		"reasoning",
-		history(
-			calls([call("a")], { content: null, reasoning_content: "hm" }),
-			result("a"),
-		),
-	],
-	[
-		"real refusal",
-		history({ role: "assistant", content: null, refusal: "no" }, user),
-	],
-	["ends with calls", history(calls([call("a")]))],
 	[
 		"result cache control",
 		history(
@@ -539,7 +504,6 @@ const completions = [
 		answer({ content: null, tool_calls: one }, "tool_calls", {
 			usage: { prompt_tokens: 60, completion_tokens: 17 },
 		}),
-		(traits) => !traits.sumsTotalTokens,
 	],
 	[
 		"no usage",
@@ -935,14 +899,24 @@ const failures = [
 	["cut off", sse(role, first, args)],
 ];
 
-/** Mapping sets that differ in how tools travel, and one label of each. */
-const pick = (catalogue) => {
+/** How tools travel to a mapping, as scripts/export/openai.mjs found out. */
+const toolUse = ({ wireTraits: traits }) => [
+	traits.choices,
+	traits.sendsParallelToolCalls,
+	traits.joinsResultParts,
+	traits.reasoningFiller,
+];
+
+/** Mapping sets that differ in that, and one label of each. */
+const pick = (catalogue, ported) => {
 	const chosen = new Map();
 	for (const model of catalogue.models) {
 		for (const mapping of model.providers) {
 			if (
 				!mapping.native ||
-				!mapping.toolUse ||
+				!mapping.tools ||
+				mapping.wire !== "openai" ||
+				!ported.some(({ id }) => id === mapping.providerId) ||
 				(mapping.deactivatedAtMs ?? Infinity) < Date.now()
 			) {
 				continue;
@@ -950,7 +924,7 @@ const pick = (catalogue) => {
 			const entry = { label: `${mapping.providerId}/${model.id}`, mapping };
 			for (const key of [
 				`${mapping.providerId} ${mapping.reasoning}`,
-				J([mapping.toolUse, mapping.reasoning]),
+				J([toolUse(mapping), mapping.reasoning]),
 			]) {
 				if (!chosen.has(key)) {
 					chosen.set(key, entry);
@@ -1028,13 +1002,6 @@ export async function record({
 		typeof fields === "string"
 			? `{"model":${J(label)},${fields.slice(1)}`
 			: J({ model: label, ...fields });
-	const modeOf = (choice) => (typeof choice === "object" ? "function" : choice);
-	const takes = ({ toolUse }, fields) =>
-		(fields.tool_choice === undefined ||
-			toolUse.choices.includes(modeOf(fields.tool_choice))) &&
-		(toolUse.takesResultParts ||
-			!J(fields).includes('"text":"one"') ||
-			!J(fields.messages).includes('"tool","tool_call_id":"a","content":['));
 	const strange = [];
 	const ask = async (label, name, fields) => {
 		const body = bodyOf(label, fields);
@@ -1060,7 +1027,7 @@ export async function record({
 	for (const [name, fields] of requests) {
 		await ask(main, name, fields);
 	}
-	const labels = pick(catalogue);
+	const labels = pick(catalogue, ported);
 	const seldom = [
 		"one tool",
 		"no parameters",
@@ -1072,18 +1039,10 @@ export async function record({
 		"result parts",
 		"OpenAI's own answer",
 	];
-	for (const { label, mapping } of labels) {
+	for (const { label } of labels) {
 		for (const [name, fields] of requests) {
 			if (label !== main && seldom.includes(name)) {
-				if (takes(mapping, fields)) {
-					await ask(label, name, fields);
-				} else {
-					out.refused.push({
-						name: `${label} ${name}`,
-						label,
-						body: bodyOf(label, fields),
-					});
-				}
+				await ask(label, name, fields);
 			}
 		}
 	}
@@ -1101,13 +1060,8 @@ export async function record({
 	});
 	const covered = new Set();
 	for (const { label, mapping } of labels) {
-		const provider = ported.find(({ id }) => id === mapping.providerId);
-		const {
-			chatPath: _path,
-			sendsClientRequestId: _id,
-			...traits
-		} = provider.native;
-		const kind = J([traits, mapping.reasoning]);
+		const traits = mapping.answers;
+		const kind = J(traits);
 		const full = !covered.has(kind);
 		covered.add(kind);
 		const some = new Set([
@@ -1163,76 +1117,12 @@ export async function record({
 		}
 	}
 
-	// Every active route sends tools as the catalogue says.
-	let routes = 0;
-	for (const model of catalogue.models) {
-		for (const mapping of model.providers) {
-			if (
-				!mapping.native ||
-				!mapping.toolUse ||
-				(mapping.deactivatedAtMs ?? Infinity) < Date.now()
-			) {
-				continue;
-			}
-			const { choices, sendsParallelToolCalls, replayedReasoning } =
-				mapping.toolUse;
-			const messages = [user, calls([call("a")]), result("a")].map(
-				(message) => {
-					const { role: by, content, tool_call_id, tool_calls } = message;
-					return { role: by, content, tool_call_id, tool_calls };
-				},
-			);
-			const label = `${mapping.providerId}/${model.id}`;
-			const tool_choice =
-				{ function: { type: "function", function: { name: "get_weather" } } }[
-					choices.at(-1)
-				] ?? choices.at(-1);
-			const { status, sent, log } = await run(
-				J({
-					model: label,
-					messages,
-					tools: [fn()],
-					tool_choice,
-					parallel_tool_calls: false,
-					stream: true,
-				}),
-				defaultStream,
-			);
-			const { safeguards: _none, ...body } = JSON.parse(sent[0] ?? "{}");
-			const want = {
-				model: mapping.externalId,
-				messages: messages.map((m) =>
-					m.tool_calls && replayedReasoning !== undefined
-						? { ...m, reasoning_content: replayedReasoning }
-						: m,
-				),
-				stream: true,
-				tools: [fn()],
-				...(sendsParallelToolCalls && { parallel_tool_calls: false }),
-				tool_choice,
-				...(body.safety_identifier && {
-					safety_identifier: body.safety_identifier,
-				}),
-				stream_options: { include_usage: true },
-			};
-			routes++;
-			if (status !== 200 || !log || J(body) !== J(want)) {
-				strange.push([
-					label,
-					"route",
-					status,
-					J(body).slice(-300),
-					J(want).slice(-300),
-				]);
-			}
-		}
-	}
 	writeFileSync(
 		`${process.env.GOLDEN_OUT}/transform-tools.json`,
 		`${J(sample(out)).replaceAll('{"name":', '\n{"name":')}\n`,
 	);
 	console.log(
-		`${out.requests.length} requests, ${out.refused.length} refused, ${out.answers.length} answers, ${labels.length} labels, ${routes} routes`,
+		`${out.requests.length} requests, ${out.refused.length} refused, ${out.answers.length} answers, ${labels.length} labels`,
 	);
 	console.log(
 		out.refused

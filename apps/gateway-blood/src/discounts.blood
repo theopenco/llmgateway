@@ -9,7 +9,6 @@ priv const ORGANIZATION: u64 = 1
 priv const PROVIDER: u64 = 2
 priv const MODEL: u64 = 3
 priv const PERCENT: u64 = 4
-priv const EXCLUDED: u64 = 5
 priv const EXPIRES: u64 = 6
 
 /// Ranks run from 0, a rule for this organization, provider and model, to 6, a rule for everything.
@@ -28,7 +27,8 @@ pub struct Snapshot {
 /// The discount for a request. `rows` are `[id, organization_id, provider, model, discount_percent,
 /// excluded_cost_types, expires_at]` from the `discount` table, newest first; `carrier_rows` are
 /// `[id, provider_id, model_id, discount_percent]` from `provider_routing_settings`, which only
-/// count when no discount rule applies.
+/// count when no discount rule applies. The excluded cost types only spare web searches, which are never
+/// billed here.
 pub fn resolve(
     rows: std.json.DocNode,
     carrier_rows: std.json.DocNode,
@@ -44,7 +44,7 @@ pub fn resolve(
         let rank = rank_of(row, organization_id, provider, model)
         if rank >= best || !applies(row, now_ms) { continue }
         best = rank
-        found = gateway.types.Discount { percent: text_at(row, PERCENT), excluded_cost_types: strings_at(row, EXCLUDED) }
+        found = gateway.types.Discount { percent: text_at(row, PERCENT) }
     }
     if best < NO_RANK { return found }
     carrier_discount(carrier_rows, provider, model)
@@ -125,16 +125,6 @@ priv fn number_at(row: std.json.DocNode, index: u64) -> Option<f64> {
     let .Some(cell) = row.at(index) else { return .None }
     let .Some(bytes) = cell.as_str_bytes() else { return .None }
     (try std.num.parse_f64_bytes(bytes)).ok()
-}
-
-priv fn strings_at(row: std.json.DocNode, index: u64) -> Vec<str> {
-    let out: Vec<str> = []
-    let .Some(list) = row.at(index) else { return out }
-    let items = list.elems()
-    while items.next(list) is .Some(item) {
-        if item.as_str() is .Some(value) { out.push(value) }
-    }
-    out
 }
 
 /// Milliseconds since 1970 of a Postgres `timestamp` in UTC (`2026-12-23 23:31:16.00547`), cut to

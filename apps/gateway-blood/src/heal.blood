@@ -1,0 +1,246 @@
+/// Repairs the JSON of a model that was asked for JSON and wrote something close to it
+/// (`healJsonResponse`): fences, words around it, trailing commas, bare keys, single quotes, a missing end.
+namespace gateway.heal
+
+/// What became of an answer, as logged in `pluginResults.responseHealing`.
+pub struct Healing {
+    pub healed: bool,
+    /// How: `markdown_extraction`, `mixed_content_extraction`, … Empty when nothing was repaired.
+    pub method: str = "",
+}
+
+/// `pluginResults` of the log row.
+pub fn Healing.results_json(h: Healing) -> str {
+    if h.method.is_empty() { return "{\"responseHealing\":{\"healed\":${h.healed}}}" }
+    "{\"responseHealing\":{\"healed\":${h.healed},\"healingMethod\":\"${h.method}\"}}"
+}
+
+/// `text` as the client gets it, repaired if that was needed and possible.
+pub fn heal(text: str) -> (str, Healing) {
+    if is_json(text) { return (text.clone(), Healing { healed: false }) }
+    let working = text.clone()
+    if from_markdown(working) is .Some(inner) {
+        if is_json(inner) { return (inner, healed("markdown_extraction")) }
+        working = inner
+    }
+    if from_prose(working) is .Some(found) && found != working { return (found, healed("mixed_content_extraction")) }
+    let fixed = fix_syntax(working)
+    if fixed != working {
+        if is_json(fixed) { return (fixed, healed("syntax_fix")) }
+        working = fixed
+    }
+    let completed = complete(working)
+    if is_json(completed) { return (completed, healed("truncation_completion")) }
+    let combined = from_markdown(text) ?? text.clone()
+    combined = from_prose(combined) ?? combined
+    combined = complete(fix_syntax(combined))
+    if is_json(combined) { return (combined, healed("combined_strategies")) }
+    (text.clone(), Healing { healed: false })
+}
+
+priv fn healed(method: str) -> Healing { Healing { healed: true, method: method.clone() } }
+
+/// Whether `JSON.parse` takes the text.
+pub fn is_json(text: [u8]) -> bool {
+    let _ = std.json.Doc.parse_bytes(text) catch { std.json.Bad { .. } => return false }
+    true
+}
+
+/// Where `open` stands first, the text up to the next fence without the white space around it:
+/// ``/open\s*([\s\S]*?)\s*```/``. `None` when there is none or it is empty.
+pub fn fenced(text: str, open: str) -> Option<view str> from { text } {
+    let bytes: [u8] = text
+    let at = std.bytes.find(bytes, 0, bytes.len(), open)
+    if at == bytes.len() { return .None }
+    let from = skip_space(bytes, at + open.len())
+    let to = std.bytes.find(bytes, from, bytes.len(), b"```")
+    if to == bytes.len() { return .None }
+    let end = from + gateway.completion.trimmed_end(bytes[from..to]).len()
+    if end == from { return .None }
+    let inner: view str = text[from..end]
+    .Some(inner)
+}
+
+priv fn from_markdown(text: str) -> Option<str> {
+    if fenced(text, "```json") is .Some(inner) { return .Some(inner.to_owned()) }
+    if fenced(text, "```") is .Some(inner) && (inner.starts_with("{") || inner.starts_with("[")) { return .Some(inner.to_owned()) }
+    .None
+}
+
+/// Opening brackets tried before giving up.
+priv const MAX_STARTS: u64 = 50
+
+/// The first balanced object or array in the text that is JSON.
+priv fn from_prose(text: str) -> Option<str> {
+    let bytes: [u8] = text
+    let tried: u64 = 0
+    for at in 0..bytes.len() {
+        if bytes[at] != '{' && bytes[at] != '[' { continue }
+        if balanced_end(bytes, at) is .Some(end) && is_json(bytes[at..end]) { return .Some(std.text.from_utf8_lossy(bytes[at..end])) }
+        tried += 1
+        if tried == MAX_STARTS { break }
+    }
+    .None
+}
+
+/// Walks over a text and keeps track of what is open: strings and brackets.
+priv struct Walk {
+    stack: Vec<u8> = [],
+    in_string: bool = false,
+    escaped: bool = false,
+}
+
+/// Whether `c` is a bracket that counts.
+priv fn Walk.sees_bracket(mut w: Walk, c: u8) -> bool {
+    if w.escaped {
+        w.escaped = false
+        return false
+    }
+    if c == '\\' {
+        w.escaped = true
+        return false
+    }
+    if c == '"' {
+        w.in_string = !w.in_string
+        return false
+    }
+    !w.in_string && (c == '{' || c == '[' || c == '}' || c == ']')
+}
+
+/// The bracket that closes `c`, or 0 when `c` is a closing one.
+priv fn closer(c: u8) -> u8 {
+    if c == '{' { '}' } else if c == '[' { ']' } else { 0 }
+}
+
+priv fn balanced_end(text: [u8], from: u64) -> Option<u64> {
+    let w = Walk {}
+    for at in from..text.len() {
+        let c = text[at]
+        if !w.sees_bracket(c) { continue }
+        if closer(c) != 0 {
+            w.stack.push(closer(c))
+            continue
+        }
+        let last = w.stack.len()
+        if last == 0 || w.stack[last - 1] != c { return .None }
+        w.stack.truncate(last - 1)
+        if last == 1 { return .Some(at + 1) }
+    }
+    .None
+}
+
+priv fn skip_space(text: [u8], from: u64) -> u64 {
+    let at = from
+    while at < text.len() {
+        let width = gateway.completion.space_at(text[at..])
+        if width == 0 { break }
+        at += width
+    }
+    at
+}
+
+priv fn is_word(c: u8) -> bool { (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' }
+
+/// Drops trailing commas and quotes bare keys and single-quoted strings, outside of strings.
+priv fn fix_syntax(text: str) -> str {
+    let bytes: [u8] = text
+    let out = std.bytes.Bytes.with_capacity(bytes.len() + 16)
+    let last: u8 = 0
+    let at: u64 = 0
+    while at < bytes.len() {
+        let c = bytes[at]
+        if c == '"' || c == '\'' {
+            let .Some(end) = string_end(bytes, at) else {
+                out.push_bytes(bytes[at..])
+                break
+            }
+            if c == '"' { out.push_bytes(bytes[at..end]) } else { push_double_quoted(mut out, bytes[(at + 1)..(end - 1)]) }
+            last = '"'
+            at = end
+            continue
+        }
+        if c == ',' {
+            let next = skip_space(bytes, at + 1)
+            if next < bytes.len() && (bytes[next] == '}' || bytes[next] == ']') {
+                at += 1
+                continue
+            }
+        }
+        if is_word(c) && (last == '{' || last == ',') {
+            let end = at
+            while end < bytes.len() && is_word(bytes[end]) { end += 1 }
+            let after = skip_space(bytes, end)
+            let is_key = after < bytes.len() && bytes[after] == ':'
+            if is_key { out.push_byte('"') }
+            out.push_bytes(bytes[at..end])
+            if is_key { out.push_byte('"') }
+            last = bytes[end - 1]
+            at = end
+            continue
+        }
+        let width = gateway.completion.space_at(bytes[at..])
+        if width == 0 { last = c }
+        let to = at + std.num.max(1, width)
+        out.push_bytes(bytes[at..to])
+        at = to
+    }
+    out.into_str_lossy()
+}
+
+/// The offset after the quote that closes the string beginning at `from`.
+priv fn string_end(text: [u8], from: u64) -> Option<u64> {
+    let quote = text[from]
+    let at = from + 1
+    while at < text.len() {
+        if text[at] == '\\' { at += 1 } else if text[at] == quote { return .Some(at + 1) }
+        at += 1
+    }
+    .None
+}
+
+priv fn push_double_quoted(mut out: std.bytes.Bytes, body: [u8]) {
+    out.push_byte('"')
+    let at: u64 = 0
+    while at < body.len() {
+        let c = body[at]
+        // JavaScript's `.` stops at line ends, so a backslash before one stands alone.
+        if c == '\\' && at + 1 < body.len() && !is_line_end(body[(at + 1)..]) {
+            if body[at + 1] != '\'' { out.push_byte('\\') }
+            out.push_byte(body[at + 1])
+            at += 2
+            continue
+        }
+        if c == '"' { out.push_byte('\\') }
+        out.push_byte(c)
+        at += 1
+    }
+    out.push_byte('"')
+}
+
+priv fn is_line_end(text: [u8]) -> bool {
+    text[0] == '\n' || text[0] == '\r' || std.bytes.starts_with(text, b"\xe2\x80\xa8") || std.bytes.starts_with(text, b"\xe2\x80\xa9")
+}
+
+/// Closes the string and the brackets a cut off text left open.
+priv fn complete(text: str) -> str {
+    let body = gateway.completion.trimmed(text)
+    let out = std.bytes.Bytes.with_capacity(body.len() + 8)
+    out.push_bytes(body)
+    let w = Walk {}
+    for c in body {
+        if !w.sees_bracket(c) { continue }
+        let last = w.stack.len()
+        if closer(c) != 0 {
+            w.stack.push(closer(c))
+        } else if last > 0 && w.stack[last - 1] == c {
+            w.stack.truncate(last - 1)
+        }
+    }
+    if w.in_string { out.push_byte('"') }
+    let left = w.stack.len()
+    while left > 0 {
+        left -= 1
+        out.push_byte(w.stack[left])
+    }
+    out.into_str_lossy()
+}

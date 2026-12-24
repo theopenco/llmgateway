@@ -1,0 +1,460 @@
+/// Which providers a key may use for a model: the port of `validateRequestModelAccess`
+/// (apps/gateway/src/lib/iam.ts) and of the staff's `providerAccessRestriction`.
+namespace gateway.iam
+
+/// Positions in the rows of `queries.team_iam_rules`, `member_iam_rules` and `api_key_iam_rules`.
+priv const RULE_ID: u64 = 0
+priv const RULE_TYPE: u64 = 4
+priv const RULE_VALUE: u64 = 5
+
+priv const RESTRICTED: str = " Access is restricted for your organization. Please contact contact@llmgateway.io for details."
+
+pub enum Access {
+    /// Provider ids, each once.
+    Allowed(Vec<str>),
+    /// Why not. The caller gets [[refusal]].
+    Denied(str),
+    /// Something in a rule only TypeScript can read.
+    Defer(str),
+}
+
+/// The three sets of rules. Lower scopes only narrow what the ones before them allow.
+@derive(Copy)
+priv enum Scope { Team, Member, Key }
+
+/// The request a rule is held against.
+pub struct Subject {
+    pub model: view gateway.types.Model,
+    /// The mappings that could serve it, as positions in `model.providers`.
+    pub mappings: view Vec<u64>,
+    pub requested_provider: Option<view str>,
+    /// Every alias of the model, and the one the caller used.
+    pub aliases: Vec<str>,
+    pub requested_alias: Option<view str>,
+    pub client_ip: Option<view str>,
+}
+
+pub fn refusal(reason: str) -> gateway.auth.Refusal {
+    gateway.auth.Refusal { status: 403, message: "Access denied: $reason" }
+}
+
+/// Why the staff's restriction keeps a provider from serving a model.
+pub fn restricted(provider: str, model: str) -> str { "Provider $provider is not available for model $model.$RESTRICTED" }
+
+/// Whether a restriction (the organization's column as JSON) lets it use a mapping.
+pub fn restriction_allows(restriction: std.json.DocNode, provider: str, model: str) -> bool {
+    if provider == "llmgateway" && (model == "auto" || model == "smart") { return true }
+    let hit = lists(restriction, "providers", provider)
+        || lists(restriction, "models", model)
+        || lists(restriction, "mappings", "$provider/$model")
+    if restriction.get("mode") is .Some(mode) && (mode.as_str() ?? "") == "deny" { !hit } else { hit }
+}
+
+/// Checks the staff's restriction and then the rules. `restriction` is `None` when the organization has
+/// none.
+pub fn evaluate(
+    subject: Subject,
+    restriction: Option<std.json.DocNode>,
+    team: std.json.DocNode,
+    member: std.json.DocNode,
+    key: std.json.DocNode,
+) -> Access {
+    let model = subject.model
+    let id: view str = model.id
+    let allowed: Vec<str> = []
+    if restriction is .Some(rule) && subject.requested_provider is .Some(provider) {
+        if !restriction_allows(rule, provider, id) {
+            return .Denied(restricted(provider, id))
+        }
+    }
+    for at in subject.mappings.view_of() {
+        let .Some(mapping) = model.providers.get_view(at) else { continue }
+        if allowed.contains(mapping.provider_id) { continue }
+        if restriction is .Some(rule) && !restriction_allows(rule, mapping.provider_id, id) { continue }
+        allowed.push(mapping.provider_id.clone())
+    }
+    if restriction.is_some() && allowed.is_empty() { return .Denied("Model $id is not available.$RESTRICTED") }
+    let after_team = match move check_scope(subject, team, move allowed, .Team) {
+        .Allowed(list) => list,
+        other => return other,
+    }
+    let after_member = match move check_scope(subject, member, move after_team, .Member) {
+        .Allowed(list) => list,
+        other => return other,
+    }
+    check_scope(subject, key, move after_member, .Key)
+}
+
+priv fn suffix(scope: Scope) -> str {
+    match scope {
+        .Key => " Adapt your LLMGateway API key IAM permissions in the dashboard or contact your LLMGateway API Key issuer.",
+        .Team => " This restriction is inherited from an organization team IAM rule set by your org admin.",
+        .Member => " This restriction is an organization member IAM rule set by your org admin.",
+    }
+}
+
+/// `evaluateIamRuleSet`: allow rules of one kind are alternatives, kinds add up, deny rules always count.
+priv fn check_scope(subject: Subject, rows: std.json.DocNode, move start: Vec<str>, scope: Scope) -> Access {
+    if rows.len() == 0 { return .Allowed(start) }
+    let allowed = start
+    let kinds: [str; 4] = ["allow_providers", "allow_models", "allow_pricing", "allow_ip_cidrs"]
+    for kind in kinds {
+        let ids: Vec<str> = []
+        let passed = false
+        let denial: Option<str> = .None
+        let union: Option<Vec<str>> = .None
+        let items = rows.elems()
+        while items.next(rows) is .Some(row) {
+            if column(row, RULE_TYPE) != kind { continue }
+            let doc = std.json.Doc.new()
+            let .Some(value) = value_of(row, mut doc) else { return .Defer("iam rule value") }
+            if is_noop(kind, value) { continue }
+            ids.push(column(row, RULE_ID))
+            match move check_rule(subject, kind, value, allowed) {
+                .Pass => { passed = true },
+                .Narrow(list) => {
+                    passed = true
+                    let merged = union ?? []
+                    for provider in list { if !merged.contains(provider) { merged.push(provider.clone()) } }
+                    union = .Some(merged)
+                },
+                .Deny(reason) => { if denial.is_none() { denial = .Some(reason) } },
+                .Defer(why) => return .Defer(why),
+            }
+        }
+        if ids.is_empty() { continue }
+        if !passed {
+            let plural: str = if ids.len() > 1 { "s" } else { "" }
+            let list = std.text.join(ids, ", ")
+            return .Denied("${denial ?? ""}${suffix(scope)} (Rule ID$plural: $list)")
+        }
+        if union is .Some(list) { allowed = list.clone() }
+    }
+    let items = rows.elems()
+    while items.next(rows) is .Some(row) {
+        let kind = column(row, RULE_TYPE)
+        if kind.starts_with("allow_") { continue }
+        let doc = std.json.Doc.new()
+        let .Some(value) = value_of(row, mut doc) else { return .Defer("iam rule value") }
+        match move check_rule(subject, kind, value, allowed) {
+            .Pass => {},
+            .Narrow(list) => { allowed = list },
+            .Deny(reason) => return .Denied("$reason${suffix(scope)} (Rule ID: ${column(row, RULE_ID)})"),
+            .Defer(why) => return .Defer(why),
+        }
+    }
+    if allowed.is_empty() {
+        return .Denied("No providers are allowed for model ${subject.model.id} due to IAM rules.${suffix(scope)}")
+    }
+    .Allowed(allowed)
+}
+
+priv fn column(row: std.json.DocNode, at: u64) -> str {
+    if row.at(at) is .Some(cell) { cell.as_str() ?? "" } else { "" }
+}
+
+/// The rule's settings: a JSON object, or text that holds one, which is parsed into `doc`.
+priv fn value_of(row: std.json.DocNode, mut doc: std.json.Doc) -> Option<std.json.DocNode> from { row, doc } {
+    let .Some(cell) = row.at(RULE_VALUE) else { return .None }
+    if cell.is_object() { return .Some(cell) }
+    let .Some(text) = cell.as_str_bytes() else { return .None }
+    std.json.Doc.parse_bytes_into(mut doc, text) catch { std.json.Bad { .. } => return .None }
+    if doc.root().is_object() { .Some(doc.root()) } else { .None }
+}
+
+/// A field that is neither missing nor null.
+priv fn field(value: std.json.DocNode, name: str) -> Option<std.json.DocNode> from { value } {
+    let .Some(found) = value.get(name) else { return .None }
+    if found.is_null() { .None } else { .Some(found) }
+}
+
+priv fn lists(value: std.json.DocNode, name: str, wanted: str) -> bool {
+    let .Some(list) = field(value, name) else { return false }
+    let items = list.elems()
+    while items.next(list) is .Some(item) {
+        if item.as_str_bytes() is .Some(bytes) {
+            let text: [u8] = wanted
+            if std.slice.eq(bytes, text) { return true }
+        }
+    }
+    false
+}
+
+/// An allow rule without its setting restricts nothing, so it must not outvote the others.
+priv fn is_noop(kind: str, value: std.json.DocNode) -> bool {
+    match kind {
+        "allow_models" => field(value, "models").is_none(),
+        "allow_providers" => field(value, "providers").is_none(),
+        "allow_pricing" => (pricing_type(value)).is_empty() && value.get("maxInputPrice").is_none() && value.get("maxOutputPrice").is_none(),
+        "allow_ip_cidrs" => count(value, "ipCidrs") == 0,
+        _ => false,
+    }
+}
+
+priv fn count(value: std.json.DocNode, name: str) -> u64 { if field(value, name) is .Some(list) { list.len() } else { 0 } }
+
+priv fn pricing_type(value: std.json.DocNode) -> str {
+    if field(value, "pricingType") is .Some(kind) { kind.as_str() ?? "" } else { "" }
+}
+
+priv enum Outcome {
+    Pass,
+    Narrow(Vec<str>),
+    Deny(str),
+    Defer(str),
+}
+
+priv fn check_rule(subject: Subject, kind: str, value: std.json.DocNode, allowed: [str]) -> Outcome {
+    let model = subject.model
+    let id: view str = model.id
+    match kind {
+        "allow_models" => {
+            if lists(value, "models", id) { return .Pass }
+            if subject.requested_alias is .Some(alias) && lists(value, "models", alias) { return .Pass }
+            .Deny("Model $id is not in the allowed models list")
+        },
+        "deny_models" => {
+            if names_model(value, id, subject.aliases) { return .Deny("Model $id is in the denied models list") }
+            .Pass
+        },
+        "allow_providers" => {
+            let left = kept(value, allowed, true)
+            if subject.requested_provider is .Some(provider) {
+                if !lists(value, "providers", provider) { return .Deny("Provider $provider is not in the allowed providers list") }
+            } else if left.is_empty() {
+                return .Deny("None of the model's providers are in the allowed providers list")
+            }
+            .Narrow(left)
+        },
+        "deny_providers" => {
+            if field(value, "providers").is_none() { return .Pass }
+            let left = kept(value, allowed, false)
+            if subject.requested_provider is .Some(provider) {
+                if lists(value, "providers", provider) { return .Deny("Provider $provider is in the denied providers list") }
+            } else if left.is_empty() {
+                return .Deny("All of the model's providers are in the denied providers list")
+            }
+            .Narrow(left)
+        },
+        "allow_pricing" => check_pricing(subject, value, allowed),
+        "deny_pricing" => {
+            let denied = pricing_type(value)
+            if denied == "free" && model.free { return .Deny("Free models are not allowed") }
+            if denied == "paid" && !model.free { return .Deny("Paid models are not allowed") }
+            .Pass
+        },
+        "allow_ip_cidrs" | "deny_ip_cidrs" => check_ip(subject, kind == "allow_ip_cidrs", value),
+        _ => .Pass,
+    }
+}
+
+/// Whether the rule names the model or any of its aliases, whichever the caller used.
+priv fn names_model(value: std.json.DocNode, model: str, aliases: [str]) -> bool {
+    if lists(value, "models", model) { return true }
+    for alias in aliases { if lists(value, "models", alias) { return true } }
+    false
+}
+
+/// The providers of `allowed` that the rule's list names, or those it does not.
+priv fn kept(value: std.json.DocNode, allowed: [str], named: bool) -> Vec<str> {
+    let left: Vec<str> = []
+    for provider in allowed { if lists(value, "providers", provider) == named { left.push(provider.clone()) } }
+    left
+}
+
+priv fn has(list: [str], wanted: str) -> bool {
+    for text in list { if text == wanted { return true } }
+    false
+}
+
+priv fn check_pricing(subject: Subject, value: std.json.DocNode, allowed: [str]) -> Outcome {
+    let wanted = pricing_type(value)
+    if wanted == "free" && !subject.model.free { return .Deny("Only free models are allowed") }
+    if wanted == "paid" && subject.model.free { return .Deny("Only paid models are allowed") }
+    for name in ["maxInputPrice", "maxOutputPrice"] {
+        if value.get(name) is .Some(cell) && !cell.is_number() { return .Defer("iam price limit") }
+    }
+    for at in subject.mappings.view_of() {
+        let .Some(mapping) = subject.model.providers.get_view(at) else { continue }
+        if subject.requested_provider is .Some(provider) && mapping.provider_id != provider { continue }
+        if !has(allowed, mapping.provider_id) { continue }
+        if exceeds(mapping.input_price, value.get("maxInputPrice"), "input") is .Some(reason) { return .Deny(reason) }
+        if exceeds(mapping.output_price, value.get("maxOutputPrice"), "output") is .Some(reason) { return .Deny(reason) }
+    }
+    .Pass
+}
+
+priv fn exceeds(price: Option<str>, limit: Option<std.json.DocNode>, side: str) -> Option<str> {
+    let .Some(text) = price else { return .None }
+    let .Some(cell) = limit else { return .None }
+    let .Some(most) = cell.as_f64() else { return .None }
+    if (std.num.parse_f64(text) ?? 0.0) <= most { return .None }
+    let shown = std.bytes.Bytes.new()
+    gateway.js.push_number(mut shown, most)
+    .Some("Model $side price exceeds maximum allowed ($text > ${shown.into_str_lossy()})")
+}
+
+priv fn check_ip(subject: Subject, allows: bool, value: std.json.DocNode) -> Outcome {
+    if count(value, "ipCidrs") == 0 { return .Pass }
+    let .Some(client_ip) = subject.client_ip else {
+        if allows { return .Deny("Client IP could not be determined but an IP allow-list rule is configured") }
+        return .Pass
+    }
+    let .Some(list) = field(value, "ipCidrs") else { return .Pass }
+    let hit = false
+    let items = list.elems()
+    while items.next(list) is .Some(item) {
+        match in_range(client_ip, item.as_str() ?? "") {
+            .Inside => { hit = true },
+            .Outside => {},
+            .Unclear => return .Defer("client address or range"),
+        }
+        if hit { break }
+    }
+    if hit == allows { return .Pass }
+    if allows { .Deny("Client IP $client_ip is not in the allowed CIDR ranges") } else { .Deny("Client IP $client_ip is in the denied CIDR ranges") }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Range { Inside, Outside, Unclear }
+
+/// An address as 16 bit groups; an IPv4 address has two.
+@derive(Copy)
+priv struct Address {
+    groups: [u32; 8] = [0; 8],
+    v4: bool = false,
+}
+
+@derive(Copy)
+priv enum Read {
+    Address(Address)
+    Invalid
+    /// `ipaddr.js` may read it, as octal, hexadecimal or with a zone.
+    Unclear
+}
+
+/// `ipMatchesCidr`, unless the texts are written in a way only `ipaddr.js` reads.
+pub fn in_range(client_ip: str, cidr: str) -> Range {
+    let client = match read_address(client_ip) {
+        .Address(found) => mapped(found),
+        .Invalid => return .Outside,
+        .Unclear => return .Unclear,
+    }
+    let slash = cidr.find("/") catch { NotFound { .. } => return .Outside }
+    let rest: view str = cidr[(slash + 1)..]
+    let end = rest.find("/") ?? rest.len()
+    if slash == 0 { return .Outside }
+    let range = match read_address(cidr[..slash]) {
+        .Address(found) => mapped(found),
+        .Invalid => return .Outside,
+        .Unclear => return .Unclear,
+    }
+    let prefix: u64 = 0
+    let shown: [u8] = rest[..end]
+    for b in shown {
+        if b < '0' || b > '9' { return .Unclear }
+        prefix = prefix * 10 + (b - '0').to_u64()
+        if prefix > 1000 { return .Outside }
+    }
+    let widest: u64 = if client.v4 { 32 } else { 128 }
+    if client.v4 != range.v4 || prefix > widest { return .Outside }
+    for i in 0u64..8 {
+        let bits = prefix.saturating_sub(i * 16)
+        if bits == 0 { break }
+        let drop: u32 = if bits >= 16 { 0 } else { 16 - bits.to_u32() }
+        if client.groups[i] >> drop != range.groups[i] >> drop { return .Outside }
+    }
+    .Inside
+}
+
+/// `::ffff:1.2.3.4` counts as the IPv4 address it wraps.
+priv fn mapped(a: Address) -> Address {
+    if a.v4 || a.groups[5] != 0xffff { return a }
+    for i in 0u64..5 { if a.groups[i] != 0 { return a } }
+    let groups: [u32; 8] = [0; 8]
+    groups[0] = a.groups[6]
+    groups[1] = a.groups[7]
+    Address { groups, v4: true }
+}
+
+priv fn read_address(text: str) -> Read {
+    let bytes: [u8] = text
+    let colons = false
+    for b in bytes {
+        if b == ':' { colons = true }
+        if b == '%' { return .Unclear }
+        let known = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F') || b == 'x' || b == 'X' || b == '.' || b == ':'
+        if !known { return .Invalid }
+    }
+    if bytes.is_empty() { return .Invalid }
+    if colons { return read_v6(text) }
+    let groups: [u32; 8] = [0; 8]
+    let .Some((high, low)) = read_v4(text) else { return .Unclear }
+    if high > 0xffff || low > 0xffff { return .Invalid }
+    groups[0] = high
+    groups[1] = low
+    .Address(Address { groups, v4: true })
+}
+
+/// Four plain decimal numbers as two groups. An octet above 255 gives a group above 0xffff.
+priv fn read_v4(text: str) -> Option<(u32, u32)> {
+    let octets: [u32; 4] = [0; 4]
+    let at: u64 = 0
+    let digits: u64 = 0
+    let bytes: [u8] = text
+    for b in bytes {
+        if b == '.' {
+            if digits == 0 || at == 3 { return .None }
+            at += 1
+            digits = 0
+        } else {
+            if b < '0' || b > '9' || digits == 3 || (digits > 0 && octets[at] == 0) { return .None }
+            octets[at] = octets[at] * 10 + (b - '0').to_u32()
+            digits += 1
+        }
+    }
+    if at != 3 || digits == 0 { return .None }
+    for octet in octets { if octet > 255 { return .Some((0x1_0000, 0)) } }
+    .Some((octets[0] * 256 + octets[1], octets[2] * 256 + octets[3]))
+}
+
+priv fn read_v6(text: str) -> Read {
+    let groups: [u32; 8] = [0; 8]
+    let gap: Option<u64> = .None
+    let used: u64 = 0
+    let rest: view str = text
+    if text.starts_with("::") {
+        gap = .Some(0)
+        rest = text[2..]
+    }
+    while !rest.is_empty() {
+        let end = rest.find(":") ?? rest.len()
+        let part: view str = rest[..end]
+        if part.contains(".") {
+            let .Some((high, low)) = read_v4(part) else { return .Unclear }
+            if end != rest.len() || used > 6 { return .Unclear }
+            if high > 0xffff { return .Invalid }
+            groups[used] = high
+            groups[used + 1] = low
+            used += 2
+            break
+        }
+        if part.is_empty() || part.len() > 4 || used == 8 || part.contains("x") || part.contains("X") { return .Unclear }
+        groups[used] = std.num.parse_u64_radix(part, 16).to_u32() catch { _ => return .Unclear }
+        used += 1
+        if end == rest.len() { break }
+        rest = rest[(end + 1)..]
+        if rest.is_empty() { return .Unclear }
+        if rest.starts_with(":") {
+            if gap.is_some() { return .Unclear }
+            gap = .Some(used)
+            rest = rest[1..]
+        }
+    }
+    let .Some(at) = gap else { return if used == 8 { .Address(Address { groups }) } else { .Unclear } }
+    if used == 8 { return .Unclear }
+    let moved: [u32; 8] = [0; 8]
+    for i in 0..at { moved[i] = groups[i] }
+    for i in at..used { moved[8 - used + i] = groups[i] }
+    .Address(Address { groups: moved })
+}

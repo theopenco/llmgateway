@@ -1,0 +1,922 @@
+/// Amazon Bedrock's Converse API: the body sent. `converse_answer.blood` reads what comes back.
+///
+/// Mirrors the `aws-bedrock` branch of `prepareRequestBody` and what comes before it. The conversation is
+/// laid out in a [[Plan]] first, because cache points depend on what comes after them.
+namespace gateway.converse
+
+/// What the catalogue says about a mapping served this way, written by `scripts/export/converse.mjs`.
+pub struct Traits {
+    /// Whether it is a Claude, which has thinking, a choice of tools and beta features here.
+    pub claude: bool = false,
+    /// UTF-16 length from which a text is worth a cache point. `None` when the model takes none.
+    pub cacheable_length: Option<u64> = .None,
+    /// Whether cache points may last an hour.
+    pub caches_for_an_hour: bool = false,
+    pub efforts: Vec<Effort> = [],
+    /// Whether the caller may set the thinking budget.
+    pub takes_budget: bool = false,
+    /// Whether the model takes a temperature, which has to be 1 when it thinks.
+    pub takes_temperature: bool = true,
+    pub takes_stop: bool = false,
+    /// The modes of `tool_choice` that change the body.
+    pub choices: Vec<str> = [],
+}
+
+/// What a `reasoning_effort` does.
+pub struct Effort {
+    pub name: str,
+    /// The thinking budget. `None` when the effort sets none.
+    pub budget: Option<u64> = .None,
+    /// Whether thinking is switched off in so many words.
+    pub disables: bool = false,
+}
+
+/// Reads the `wireTraits` of a mapping.
+pub fn parse_traits(node: std.json.DocNode) -> Traits fails { gateway.catalogue.Invalid } {
+    let efforts: Vec<Effort> = []
+    let list = gateway.catalogue.array(node, "efforts")?
+    let items = list.elems()
+    while items.next(list) is .Some(item) {
+        efforts.push(Effort {
+            name: gateway.catalogue.text(item, "name")?
+            budget: gateway.catalogue.optional_count(item, "budget")?
+            disables: gateway.catalogue.flag(item, "disables")?
+        })
+    }
+    Traits {
+        claude: gateway.catalogue.flag(node, "claude")?
+        cacheable_length: gateway.catalogue.optional_count(node, "cacheableLength")?
+        caches_for_an_hour: gateway.catalogue.flag(node, "cachesForAnHour")?
+        efforts: move efforts
+        takes_budget: gateway.catalogue.flag(node, "takesBudget")?
+        takes_temperature: gateway.catalogue.flag(node, "takesTemperature")?
+        takes_stop: gateway.catalogue.flag(node, "takesStop")?
+        choices: gateway.catalogue.texts(node, "choices")?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// What is taken
+// ---------------------------------------------------------------------------
+
+/// Whether this module sends `req` to `route` exactly as TypeScript does. If not, TypeScript serves it.
+pub fn takes(req: gateway.types.ChatRequest, route: gateway.types.Route) -> bool {
+    let .Some(traits) = route.mapping.converse else { return false }
+    if req.verbosity is .Some(_) || req.effort is .Some(_) || req.reasoning_context is .Some(_) { return false }
+    if req.reasoning_effort is .Some(effort) && find_effort(traits, effort) is .None { return false }
+    if req.reasoning_max_tokens is .Some(_) && !traits.takes_budget { return false }
+    if req.ends_with_assistant && !route.mapping.takes_prefill { return false }
+    if !takes_format(req, route.mapping) || !takes_tools(req, route.mapping) { return false }
+    let doc = std.json.Doc.parse_with(req.messages_json, gateway.completion.STRICT) catch { std.json.Bad { .. } => return false }
+    let _ = plan_messages(doc.root(), false, traits, gateway.types.Outgoing {}) catch { Foreign { .. } => return false }
+    true
+}
+
+priv fn find_effort(traits: Traits, name: str) -> Option<view Effort> from { traits } {
+    for known in traits.efforts { if known.name == name { return .Some(known) } }
+    .None
+}
+
+priv fn takes_format(req: gateway.types.ChatRequest, mapping: gateway.types.Mapping) -> bool {
+    match req.response_format_type {
+        "" | "text" => true,
+        "json_object" => mapping.json_output,
+        "json_schema" => {
+            let doc = std.json.Doc.parse_with(req.response_format_json ?? "", gateway.completion.STRICT) catch { std.json.Bad { .. } => return false }
+            let .Some(named) = doc.root().get("json_schema") else { return false }
+            let .Some(schema) = named.get("schema") else { return false }
+            mapping.json_output_schema && schema.is_object() && gateway.anthropic.is_plain_schema(schema)
+        },
+        _ => false,
+    }
+}
+
+priv fn takes_tools(req: gateway.types.ChatRequest, mapping: gateway.types.Mapping) -> bool {
+    let .Some(tools) = req.tools else { return true }
+    if !mapping.tools { return false }
+    let json = sent_tools(tools)
+    if json.contains("__proto__") { return false }
+    let doc = std.json.Doc.parse_with(json, gateway.completion.STRICT) catch { std.json.Bad { .. } => return false }
+    let root = doc.root()
+    let items = root.elems()
+    while items.next(root) is .Some(tool) {
+        let .Some(function) = tool.get("function") else { return false }
+        if function.get("parameters") is .Some(parameters) && gateway.schema.bedrock_parameters(parameters) is .None { return false }
+    }
+    true
+}
+
+priv fn sent_tools(tools: gateway.types.Tools) -> view str from { tools } {
+    if tools.completed_json is .Some(json) { json } else { tools.json }
+}
+
+// ---------------------------------------------------------------------------
+// The conversation
+// ---------------------------------------------------------------------------
+
+/// Something in the request TypeScript refuses, or that JavaScript would make something odd of.
+@derive(Copy)
+priv struct Foreign {}
+
+/// Matching calls with their results compares all of a turn with each other.
+priv const MAX_CALLS: u64 = 1000
+
+/// Cache points Bedrock takes in one request.
+priv const MAX_POINTS: u64 = 4
+
+/// A `cache_control` object by its `ttl`.
+@derive(Copy, Eq)
+priv enum Marker { None, Bare, Minutes, Hour }
+
+@derive(Copy, Eq)
+priv enum Role { System, User, Assistant }
+
+@derive(Copy)
+priv struct Message {
+    node: std.json.DocNode,
+    role: Role,
+    /// Whether it answers a tool call.
+    is_result: bool,
+    /// A system message in the middle, sent as the user's.
+    reminds: bool = false,
+}
+
+@derive(Copy, Eq)
+priv enum Kind { Thinking, Text, Call, Result, Point }
+
+/// A content block: a piece of [[Plan.json]].
+priv struct Block {
+    kind: Kind,
+    from: u64,
+    to: u64,
+    /// Of the tool call it is or answers.
+    id: str = "",
+}
+
+priv struct Turn {
+    role: Role,
+    blocks: Vec<Block> = [],
+}
+
+priv struct Plan {
+    json: std.bytes.Bytes,
+    system: Vec<Block> = [],
+    turns: Vec<Turn> = [],
+    /// Cache points set so far.
+    points: u64 = 0,
+}
+
+/// What decides about cache points.
+@derive(Copy)
+priv struct Pass {
+    /// How many there may be.
+    most: u64,
+    /// How many of them long texts may use up: a conversation keeps two for its last turns.
+    limit: u64,
+    /// The caller's own still to come, which automatic ones leave room for.
+    pending: u64 = 0,
+    /// Whether points are set where the caller set none.
+    automatic: bool,
+    /// Whether the caller's own count.
+    marks: bool,
+    hours: bool,
+    /// What an automatic one looks like.
+    marker: Marker,
+    cacheable_length: u64,
+}
+
+priv fn is_text(node: Option<std.json.DocNode>, want: str) -> bool {
+    if node is .Some(value) && value.as_str_bytes() is .Some(text) { std.bytes.eq(text, want) } else { false }
+}
+
+/// The text in a node, empty when it holds none.
+priv fn text_in(node: Option<std.json.DocNode>) -> str {
+    if node is .Some(value) { value.as_str() ?? "" } else { "" }
+}
+
+priv fn text_under(node: std.json.DocNode, key: str) -> str {
+    if node.get(key) is .Some(value) { value.as_str() ?? "" } else { "" }
+}
+
+priv fn marker_on(node: std.json.DocNode) -> Marker {
+    let .Some(marker) = node.get("cache_control") else { return .None }
+    if !gateway.completion.is_truthy(.Some(marker)) { return .None }
+    if is_text(marker.get("ttl"), "1h") { return .Hour }
+    if gateway.completion.present(marker, "ttl") is .Some(_) { .Minutes } else { .Bare }
+}
+
+/// The last marker in a tool's answer.
+priv fn last_marker(message: std.json.DocNode) -> Marker {
+    let found: Marker = .None
+    let .Some(content) = message.get("content") else { return found }
+    let parts = content.elems()
+    while parts.next(content) is .Some(part) {
+        let marker = marker_on(part)
+        if marker != .None { found = marker }
+    }
+    found
+}
+
+priv fn calls_in(node: std.json.DocNode) -> Option<std.json.DocNode> from { node } {
+    if gateway.completion.present(node, "tool_calls") is .Some(calls) && calls.len() > 0 { return gateway.completion.present(node, "tool_calls") }
+    .None
+}
+
+/// Whether the content says nothing (`isBlankContent`).
+priv fn is_silent(node: std.json.DocNode) -> bool {
+    let .Some(content) = node.get("content") else { return true }
+    if !content.is_array() { return gateway.completion.is_blank(text_in(.Some(content))) }
+    let parts = content.elems()
+    while parts.next(content) is .Some(part) { if !gateway.completion.is_blank(text_in(part.get("text"))) { return false } }
+    true
+}
+
+/// `has_marked_tool` tells whether the caller put a cache marker on a tool.
+priv fn plan_messages(root: std.json.DocNode, has_marked_tool: bool, traits: Traits, with: gateway.types.Outgoing) -> Plan fails { Foreign } {
+    let system: Vec<Message> = []
+    let rest: Vec<Message> = []
+    let has_late_system = false
+    let is_marked = has_marked_tool
+    let items = root.elems()
+    while items.next(root) is .Some(node) {
+        // TypeScript hands on what a developer says as the model's own words.
+        let is_model = is_text(node.get("role"), "assistant") || is_text(node.get("role"), "developer")
+        let role: Role = if is_model { .Assistant } else if is_text(node.get("role"), "system") { .System } else { .User }
+        let has_marker = last_marker(node) != .None
+        if role == .Assistant && calls_in(node) is .None && is_silent(node) && node.get("reasoning_details") is .Some(_) {
+            // An answer that brings only reasoning goes, though its marker may still count.
+            if has_marker { fail Foreign {} }
+            continue
+        }
+        is_marked = is_marked || has_marker
+        let is_result = role == .User && text_in(node.get("tool_call_id")).len() > 0
+        if is_text(node.get("role"), "tool") && !is_result { fail Foreign {} }
+        if role == .System && rest.len() == 0 {
+            system.push(Message { node, role, is_result })
+        } else if role == .System {
+            has_late_system = true
+            rest.push(Message { node, role: .User, is_result: false, reminds: true })
+        } else {
+            rest.push(Message { node, role, is_result })
+        }
+    }
+    let talk = if has_late_system { order_reminders(rest)? } else { rest }
+
+    let marks = with.cache_mode != "off"
+    let pass = Pass {
+        most: if traits.cacheable_length is .Some(_) { MAX_POINTS } else { 0 }
+        limit: if talk.len() >= 3 { MAX_POINTS - 2 } else { MAX_POINTS }
+        automatic: with.cache_mode == "auto"
+        marks
+        hours: traits.caches_for_an_hour
+        marker: if with.cache_mode == "auto" && with.cache_ttl == "1h" && traits.caches_for_an_hour && !is_marked { .Hour } else { .Bare }
+        cacheable_length: traits.cacheable_length ?? std.u64.MAX
+    }
+    if marks { count_own(mut pass, talk) }
+    let plan = Plan { json: std.bytes.Bytes.with_capacity(root.raw_bytes().len() + 512) }
+    plan_system(mut plan, system, pass)
+    let results = Turn { role: .User }
+    for message in talk {
+        if message.is_result {
+            plan_result(mut plan, mut results, message, mut pass)
+            continue
+        }
+        flush(mut plan, mut results)?
+        plan_message(mut plan, message, traits, with, mut pass)?
+    }
+    flush(mut plan, mut results)?
+    if pass.automatic { mark_last_turns(mut plan, pass) }
+    plan
+}
+
+/// Moves system messages that interrupt the results of a turn's calls behind all of them
+/// (`orderToolResultReminders`). Only a turn whose results are all there is touched.
+priv fn order_reminders(messages: Vec<Message>) -> Vec<Message> from { messages } fails { Foreign } {
+    let ordered: Vec<Message> = []
+    let index: u64 = 0
+    while index < messages.len() {
+        let message = messages[index]
+        ordered.push(message)
+        index += 1
+        if message.role != .Assistant { continue }
+        let .Some(calls) = calls_in(message.node) else { continue }
+        if calls.len() > MAX_CALLS { fail Foreign {} }
+        // Calls that share an id wait for the same result.
+        let waiting: Vec<str> = []
+        let items = calls.elems()
+        while items.next(calls) is .Some(call) {
+            let id = text_under(call, "id")
+            if !waiting.contains(id) { waiting.push(move id) }
+        }
+        let end = index
+        while end < messages.len() && waiting.len() > 0 {
+            if !messages[end].reminds {
+                if !messages[end].is_result { break }
+                let id = text_under(messages[end].node, "tool_call_id")
+                let before = waiting.len()
+                waiting.retain({ other => other != id })
+                if waiting.len() == before { break }
+            }
+            end += 1
+        }
+        if waiting.len() > 0 { continue }
+        for reminds in [false, true] {
+            for at in index..end {
+                let next = messages[at]
+                if next.reminds == reminds { ordered.push(next) }
+            }
+        }
+        index = end
+    }
+    ordered
+}
+
+/// The caller's own markers on the conversation (`getCallerCacheControls`). One for an hour leaves no
+/// room for automatic ones, which last five minutes.
+priv fn count_own(mut pass: Pass, messages: Vec<Message>) {
+    for message in messages {
+        if message.is_result {
+            count_marker(mut pass, last_marker(message.node))
+            continue
+        }
+        if message.role == .Assistant && calls_in(message.node) is .Some(_) { continue }
+        let .Some(content) = message.node.get("content") else { continue }
+        let parts = content.elems()
+        while parts.next(content) is .Some(part) {
+            if !is_dropped(text_in(part.get("text")), message.reminds) { count_marker(mut pass, marker_on(part)) }
+        }
+    }
+}
+
+priv fn count_marker(mut pass: Pass, marker: Marker) {
+    if marker == .None { return }
+    pass.pending += 1
+    if marker == .Hour && pass.hours { pass.automatic = false }
+}
+
+/// Whether a text is too empty to send. Wrapped as a reminder even a blank one is not.
+priv fn is_dropped(text: [u8], reminds: bool) -> bool { if reminds { text.len() == 0 } else { gateway.completion.is_blank(text) } }
+
+priv fn add(mut plan: Plan, kind: Kind, from: u64) -> Block { Block { kind, from, to: plan.json.len() } }
+
+priv fn text_block(mut plan: Plan, text: [u8], reminds: bool) -> Block {
+    let from = plan.json.len()
+    plan.json.push_str("{\"text\":")
+    if reminds {
+        let whole = std.bytes.Bytes.with_capacity(text.len() + 40)
+        whole.push_str("<system-reminder>\n")
+        whole.push_bytes(text)
+        whole.push_str("\n</system-reminder>")
+        gateway.js.push_bytes(mut plan.json, whole)
+    } else {
+        gateway.js.push_bytes(mut plan.json, text)
+    }
+    plan.json.push_byte('}')
+    add(mut plan, .Text, from)
+}
+
+/// Sets a cache point, unless there are enough.
+priv fn point(mut plan: Plan, pass: Pass, marker: Marker) -> Option<Block> {
+    if plan.points >= pass.most { return .None }
+    plan.points += 1
+    let from = plan.json.len()
+    plan.json.push_str("{\"cachePoint\":{\"type\":\"default\"")
+    match marker {
+        .Hour => if pass.hours { plan.json.push_str(",\"ttl\":\"1h\"") },
+        .Minutes => plan.json.push_str(",\"ttl\":\"5m\""),
+        _ => {},
+    }
+    plan.json.push_str("}}")
+    .Some(add(mut plan, .Point, from))
+}
+
+/// Whether a text of `length` UTF-16 units gets a point of its own accord.
+priv fn is_cached(plan: Plan, pass: Pass, length: u64) -> bool {
+    pass.automatic && length >= pass.cacheable_length && plan.points + pass.pending < pass.most && plan.points < pass.limit
+}
+
+priv fn plan_system(mut plan: Plan, messages: Vec<Message>, pass: Pass) {
+    let has_own = pass.marks && messages.any({ message => has_marked_text(message.node) })
+    for message in messages {
+        let .Some(content) = message.node.get("content") else { continue }
+        if !content.is_array() {
+            let text = text_in(.Some(content))
+            plan_system_text(mut plan, text, .None, has_own, pass)
+            continue
+        }
+        let parts = content.elems()
+        while parts.next(content) is .Some(part) {
+            let text = text_in(part.get("text"))
+            plan_system_text(mut plan, text, if pass.marks { marker_on(part) } else { .None }, has_own, pass)
+        }
+    }
+}
+
+priv fn has_marked_text(message: std.json.DocNode) -> bool {
+    let .Some(content) = message.get("content") else { return false }
+    let parts = content.elems()
+    while parts.next(content) is .Some(part) {
+        if marker_on(part) != .None && !gateway.completion.is_blank(text_in(part.get("text"))) { return true }
+    }
+    false
+}
+
+priv fn plan_system_text(mut plan: Plan, text: [u8], marker: Marker, has_own: bool, pass: Pass) {
+    if gateway.completion.is_blank(text) { return }
+    let block = text_block(mut plan, text, false)
+    plan.system.push(move block)
+    let set = marker != .None || (!has_own && is_cached(plan, pass, gateway.js.utf16_len(text)))
+    if set && point(mut plan, pass, if marker != .None { marker } else { pass.marker }) is .Some(made) { plan.system.push(made.clone()) }
+}
+
+/// Adds a tool's answer to the user's turn that collects them.
+priv fn plan_result(mut plan: Plan, mut results: Turn, message: Message, mut pass: Pass) {
+    let id = text_under(message.node, "tool_call_id")
+    let text = std.bytes.Bytes.new()
+    if message.node.get("content") is .Some(content) {
+        if content.is_array() { push_parts(mut text, content) } else { text.push_str(text_in(.Some(content))) }
+    }
+    if gateway.completion.is_blank(text) {
+        text.clear()
+        text.push_str("No output")
+    }
+    let from = plan.json.len()
+    plan.json.push_str("{\"toolResult\":{\"toolUseId\":")
+    gateway.js.push_str(mut plan.json, id)
+    plan.json.push_str(",\"content\":[{\"text\":")
+    gateway.js.push_bytes(mut plan.json, text)
+    plan.json.push_str("}]}}")
+    results.blocks.push(Block { kind: .Result, from, to: plan.json.len(), id: move id })
+    let marker = if pass.marks { last_marker(message.node) } else { Marker.None }
+    if marker == .None { return }
+    pass.pending -= 1
+    if point(mut plan, pass, marker) is .Some(made) { results.blocks.push(made.clone()) }
+}
+
+/// Text parts as JSON, without the marks for a provider's cache (`getToolResultText`).
+priv fn push_parts(mut out: std.bytes.Bytes, content: std.json.DocNode) {
+    out.push_byte('[')
+    let first_part = true
+    let parts = content.elems()
+    while parts.next(content) is .Some(part) {
+        out.push_str(if first_part { "{" } else { ",{" })
+        first_part = false
+        let first = true
+        let fields = part.fields()
+        while fields.next(part) is .Some(field) {
+            if field.key_eq("cache_control") { continue }
+            gateway.completion.push_key(mut out, field.key(), mut first)
+            gateway.completion.push_value(mut out, field.value)
+        }
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+}
+
+/// Ends the user's turn of tool answers and puts them in the order of the calls
+/// (`orderBedrockToolResults`).
+priv fn flush(mut plan: Plan, mut results: Turn) fails { Foreign } {
+    if results.blocks.len() == 0 { return }
+    let blocks = std.mem.replace(mut results.blocks, [])
+    let called: Vec<str> = []
+    if plan.turns.len() > 0 && plan.turns[plan.turns.len() - 1].role == .Assistant {
+        for block in plan.turns[plan.turns.len() - 1].blocks { if block.kind == .Call { called.push(block.id.clone()) } }
+    }
+    if called.len() > MAX_CALLS || blocks.len() > 2 * MAX_CALLS { fail Foreign {} }
+    let sorted: Vec<Block> = []
+    for id_at in 0..called.len() {
+        if first_place(called, called[id_at]) != id_at { continue }
+        for block in blocks { if block.kind == .Result && block.id == called[id_at] { sorted.push(block.clone()) } }
+    }
+    for block in blocks { if block.kind == .Result && !called.contains(block.id) { sorted.push(block.clone()) } }
+    let is_sorted = true
+    let at: u64 = 0
+    for block in blocks {
+        if block.kind != .Result { continue }
+        if sorted[at].from != block.from { is_sorted = false }
+        at += 1
+    }
+    if is_sorted {
+        plan.turns.push(Turn { role: .User, blocks: move blocks })
+        return
+    }
+    for block in blocks { if block.kind != .Result { sorted.push(block.clone()) } }
+    plan.turns.push(Turn { role: .User, blocks: move sorted })
+}
+
+priv fn first_place(list: Vec<str>, id: str) -> u64 {
+    for at in 0..list.len() { if list[at] == id { return at } }
+    list.len()
+}
+
+priv fn plan_message(mut plan: Plan, message: Message, traits: Traits, with: gateway.types.Outgoing, mut pass: Pass) fails { Foreign } {
+    let turn = Turn { role: message.role }
+    if message.role == .Assistant && traits.claude { plan_thinking(mut plan, mut turn, message.node, with) }
+    let thoughts = turn.blocks.len()
+    let content = message.node.get("content")
+    if message.role == .Assistant && calls_in(message.node) is .Some(calls) {
+        if content is .Some(node) {
+            if node.is_array() {
+                let parts = node.elems()
+                while parts.next(node) is .Some(part) {
+                    let text = text_in(part.get("text"))
+                    if !gateway.completion.is_blank(text) { turn.blocks.push(text_block(mut plan, text, false)) }
+                }
+            } else {
+                let text = text_in(content)
+                if text.len() > 0 { turn.blocks.push(text_block(mut plan, text, false)) }
+            }
+        }
+        let items = calls.elems()
+        while items.next(calls) is .Some(call) { plan_call(mut plan, mut turn, call)? }
+        plan.turns.push(move turn)
+        return
+    }
+    if content is .Some(node) {
+        if node.is_array() {
+            let parts = node.elems()
+            while parts.next(node) is .Some(part) {
+                let text = text_in(part.get("text"))
+                // Unlike an empty message, an empty part is not wrapped.
+                if text == "" { continue }
+                plan_text(mut plan, mut turn, text, message.reminds, if pass.marks { marker_on(part) } else { .None }, mut pass)
+            }
+        } else {
+            plan_text(mut plan, mut turn, text_in(content), message.reminds, .None, mut pass)
+        }
+    }
+    if turn.blocks.len() > thoughts { plan.turns.push(move turn) }
+}
+
+priv fn plan_text(mut plan: Plan, mut turn: Turn, text: [u8], reminds: bool, marker: Marker, mut pass: Pass) {
+    if gateway.completion.is_blank(text) && !reminds { return }
+    turn.blocks.push(text_block(mut plan, text, reminds))
+    let set = marker != .None
+    if set { pass.pending -= 1 } else { set = is_cached(plan, pass, gateway.js.utf16_len(text) + (if reminds { REMINDER_LENGTH } else { 0 })) }
+    if set && point(mut plan, pass, if marker != .None { marker } else { pass.marker }) is .Some(made) { turn.blocks.push(made.clone()) }
+}
+
+/// What `<system-reminder>` around a text adds to its length.
+priv const REMINDER_LENGTH: u64 = 37
+
+priv fn plan_call(mut plan: Plan, mut turn: Turn, call: std.json.DocNode) fails { Foreign } {
+    let .Some(function) = call.get("function") else { fail Foreign {} }
+    let id = text_under(call, "id")
+    let from = plan.json.len()
+    plan.json.push_str("{\"toolUse\":{\"toolUseId\":")
+    gateway.js.push_str(mut plan.json, id)
+    plan.json.push_str(",\"name\":")
+    gateway.js.push_str(mut plan.json, text_in(function.get("name")))
+    plan.json.push_str(",\"input\":")
+    let arguments = text_in(function.get("arguments"))
+    if gateway.completion.is_blank(arguments) {
+        plan.json.push_str("{}")
+    } else {
+        // TypeScript refuses arguments that are no object.
+        let doc = std.json.Doc.parse_bytes_with(arguments, gateway.completion.STRICT) catch { std.json.Bad { .. } => fail Foreign {} }
+        if !doc.root().is_object() { fail Foreign {} }
+        gateway.completion.push_value(mut plan.json, doc.root())
+    }
+    plan.json.push_str("}}")
+    turn.blocks.push(Block { kind: .Call, from, to: plan.json.len(), id: move id })
+}
+
+priv const SIGNER: str = "aws-bedrock:"
+priv const THINKING_FORMAT: str = "anthropic-claude-v1"
+
+/// Adds the thinking an earlier answer opened with, as far as Bedrock signed it.
+priv fn plan_thinking(mut plan: Plan, mut turn: Turn, message: std.json.DocNode, with: gateway.types.Outgoing) {
+    if with.without_thinking { return }
+    let .Some(details) = message.get("reasoning_details") else { return }
+    let position: u64 = 0
+    let items = details.elems()
+    while items.next(details) is .Some(detail) {
+        if !is_text(detail.get("format"), THINKING_FORMAT) { continue }
+        let is_signed = is_text(detail.get("type"), "reasoning.text")
+        if !is_signed && !is_text(detail.get("type"), "reasoning.encrypted") { continue }
+        let .Some(sealed) = detail.get(if is_signed { "signature" } else { "data" }) else { continue }
+        let .Some(opaque) = sealed.as_str() else { continue }
+        if with.rejected_thinking.contains(opaque) { continue }
+        let index = if detail.get("block_index") is .Some(node) { node.as_f64() ?? -1.0 } else { -1.0 }
+        // Thinking that is not where it was is worth nothing, and neither is the rest.
+        if index != position.to_f64() {
+            turn.blocks.clear()
+            return
+        }
+        position += 1
+        if !opaque.starts_with(SIGNER) || opaque.len() == SIGNER.len() { continue }
+        let from = plan.json.len()
+        if is_signed {
+            plan.json.push_str("{\"reasoningContent\":{\"reasoningText\":{\"text\":")
+            gateway.js.push_str(mut plan.json, text_in(detail.get("text")))
+            plan.json.push_str(",\"signature\":")
+            gateway.js.push_str(mut plan.json, opaque[SIGNER.len()..])
+            plan.json.push_str("}}}")
+        } else {
+            plan.json.push_str("{\"reasoningContent\":{\"redactedContent\":")
+            gateway.js.push_str(mut plan.json, opaque[SIGNER.len()..])
+            plan.json.push_str("}}")
+        }
+        turn.blocks.push(add(mut plan, .Thinking, from))
+    }
+}
+
+/// From the second round on, a point after the turn before the last question and one at the end, so that
+/// the next request finds both in the cache.
+priv fn mark_last_turns(mut plan: Plan, pass: Pass) {
+    let count = plan.turns.len()
+    if count < 3 { return }
+    let last_user = count
+    while last_user > 0 {
+        last_user -= 1
+        if plan.turns[last_user].role == .User { break }
+    }
+    if last_user > 0 && plan.turns[last_user].role == .User { mark_turn(mut plan, last_user - 1, pass) }
+    mark_turn(mut plan, count - 1, pass)
+}
+
+priv fn mark_turn(mut plan: Plan, at: u64, pass: Pass) {
+    let size = plan.turns[at].blocks.len()
+    if size == 0 || plan.turns[at].blocks[size - 1].kind == .Point { return }
+    if point(mut plan, pass, pass.marker) is .Some(made) { plan.turns[at].blocks.push(made.clone()) }
+}
+
+// ---------------------------------------------------------------------------
+// The body
+// ---------------------------------------------------------------------------
+
+/// Appends the header lines that depend on the request, each as `\r\nname: value`. Bedrock needs none.
+pub fn push_headers(mut out: std.bytes.Bytes, req: gateway.types.ChatRequest, route: gateway.types.Route, with: gateway.types.Outgoing) {}
+
+/// Appends the request body.
+pub fn push_body(mut out: std.bytes.Bytes, req: gateway.types.ChatRequest, route: gateway.types.Route, with: gateway.types.Outgoing) {
+    let .Some(traits) = route.mapping.converse else { return }
+    // `takes` parsed and planned the same text, so neither fails here.
+    let doc = std.json.Doc.parse_with(req.messages_json, gateway.completion.STRICT) catch { std.json.Bad { .. } => return }
+    let tools_json: view str = if req.tools is .Some(given) { sent_tools(given) } else { "[]" }
+    let tools = std.json.Doc.parse_with(tools_json, gateway.completion.STRICT) catch { std.json.Bad { .. } => return }
+    let plan = plan_messages(doc.root(), has_marked_tool(tools.root()), traits, with) catch { Foreign { .. } => return }
+    let thinking = thinking_for(req, route.mapping, traits)
+    out.push_byte('{')
+    if plan.system.len() > 0 {
+        out.push_str("\"system\":")
+        push_blocks(mut out, plan.json, plan.system)
+        out.push_byte(',')
+    }
+    out.push_str("\"messages\":[")
+    for at in 0..plan.turns.len() {
+        if at > 0 { out.push_byte(',') }
+        out.push_str(if plan.turns[at].role == .Assistant { "{\"role\":\"assistant\",\"content\":" } else { "{\"role\":\"user\",\"content\":" })
+        push_blocks(mut out, plan.json, plan.turns[at].blocks)
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    if tools.root().len() > 0 {
+        push_tools(mut out, tools.root())
+        if thinking.budget is .None && req.tools is .Some(given) { push_choice(mut out, given, traits) }
+        out.push_byte('}')
+    } else {
+        push_called_tools(mut out, doc.root())
+    }
+    push_inference(mut out, req, route.mapping, traits, thinking)
+    let replays_thinking = plan.turns.any({ turn => turn.blocks.any({ block => block.kind == .Thinking }) })
+    push_extra(mut out, req, traits, thinking, tools.root(), replays_thinking)
+    out.push_byte('}')
+}
+
+priv fn push_blocks(mut out: std.bytes.Bytes, json: [u8], blocks: Vec<Block>) {
+    out.push_byte('[')
+    for at in 0..blocks.len() {
+        if at > 0 { out.push_byte(',') }
+        out.push_bytes(json[blocks[at].from..blocks[at].to])
+    }
+    out.push_byte(']')
+}
+
+priv fn has_marked_tool(tools: std.json.DocNode) -> bool {
+    let items = tools.elems()
+    while items.next(tools) is .Some(tool) { if tool.get("cache_control") is .Some(_) { return true } }
+    false
+}
+
+/// `toolConfig` without its closing brace.
+priv fn push_tools(mut out: std.bytes.Bytes, tools: std.json.DocNode) {
+    out.push_str(",\"toolConfig\":{\"tools\":[")
+    let first = true
+    let items = tools.elems()
+    while items.next(tools) is .Some(tool) {
+        let .Some(function) = tool.get("function") else { continue }
+        out.push_str(if first { "{\"toolSpec\":{\"name\":" } else { ",{\"toolSpec\":{\"name\":" })
+        first = false
+        gateway.js.push_str(mut out, text_in(function.get("name")))
+        if function.get("description") is .Some(description) {
+            out.push_str(",\"description\":")
+            gateway.completion.push_value(mut out, description)
+        }
+        out.push_str(",\"inputSchema\":{\"json\":")
+        let parameters: Option<gateway.schema.Value> = if function.get("parameters") is .Some(schema) { gateway.schema.bedrock_parameters(schema) } else { .None }
+        if parameters is .Some(value) { gateway.schema.push(mut out, value) } else { out.push_str("{\"type\":\"object\",\"properties\":{}}") }
+        out.push_str("}}}")
+    }
+    out.push_byte(']')
+}
+
+priv fn push_choice(mut out: std.bytes.Bytes, tools: gateway.types.Tools, traits: Traits) {
+    if !traits.choices.contains(tools.choice_mode) { return }
+    if tools.choice_mode == "required" { out.push_str(",\"toolChoice\":{\"any\":{}}") }
+    if tools.choice_mode != "function" { return }
+    let doc = std.json.Doc.parse_with(tools.choice_json ?? "", gateway.completion.STRICT) catch { std.json.Bad { .. } => return }
+    let .Some(function) = doc.root().get("function") else { return }
+    out.push_str(",\"toolChoice\":{\"tool\":{\"name\":")
+    gateway.js.push_str(mut out, text_in(function.get("name")))
+    out.push_str("}}")
+}
+
+/// Bedrock wants the tools of earlier calls declared, even if the request brings none.
+priv fn push_called_tools(mut out: std.bytes.Bytes, messages: std.json.DocNode) {
+    let names = std.Set.new<str>()
+    let items = messages.elems()
+    while items.next(messages) is .Some(message) {
+        if !is_text(message.get("role"), "assistant") { continue }
+        let .Some(calls) = calls_in(message) else { continue }
+        let each = calls.elems()
+        while each.next(calls) is .Some(call) {
+            let .Some(function) = call.get("function") else { continue }
+            let name = text_under(function, "name")
+            if name != "" { let _ = names.insert(move name) }
+        }
+    }
+    if names.len() == 0 { return }
+    out.push_str(",\"toolConfig\":{\"tools\":[")
+    let first = true
+    for name in names.items_view() {
+        out.push_str(if first { "{\"toolSpec\":{\"name\":" } else { ",{\"toolSpec\":{\"name\":" })
+        first = false
+        gateway.js.push_str(mut out, name)
+        out.push_str(",\"inputSchema\":{\"json\":{\"type\":\"object\",\"properties\":{}}}}}")
+    }
+    out.push_str("]}")
+}
+
+@derive(Copy)
+priv struct Thinking {
+    budget: Option<f64> = .None,
+    disables: bool = false,
+}
+
+priv const LEAST_BUDGET: f64 = 1024.0
+priv const MOST_BUDGET: f64 = 128_000.0
+/// Tokens left for the answer beside the thinking.
+priv const LEAST_ANSWER: f64 = 1000.0
+
+priv fn smaller(a: f64, b: f64) -> f64 { if b < a { b } else { a } }
+priv fn larger(a: f64, b: f64) -> f64 { if b > a { b } else { a } }
+
+/// The budget the caller set beats the one of an effort (`claudeThinkingBudget`).
+priv fn thinking_for(req: gateway.types.ChatRequest, mapping: gateway.types.Mapping, traits: Traits) -> Thinking {
+    let effort: Option<view Effort> = if req.reasoning_effort is .Some(name) { find_effort(traits, name) } else { .None }
+    let from_effort: Option<u64> = if effort is .Some(known) { known.budget } else { .None }
+    let .Some(asked) = req.reasoning_max_tokens else {
+        return Thinking {
+            budget: if from_effort is .Some(n) { .Some(n.to_f64()) } else { .None }
+            disables: if effort is .Some(known) { known.disables } else { false }
+        }
+    }
+    if asked == 0.0 && from_effort is .None { return Thinking {} }
+    let budget = larger(smaller(asked, MOST_BUDGET), LEAST_BUDGET)
+    if mapping.max_output is .Some(most) { budget = larger(smaller(budget, most.to_f64() - LEAST_ANSWER), smaller(budget, LEAST_BUDGET)) }
+    Thinking { budget: .Some(budget) }
+}
+
+/// `maxTokens` as sent, which also sizes the spend hold: what the caller asked for, or all the model can
+/// write, and never less than thinking needs.
+pub fn max_tokens(req: gateway.types.ChatRequest, mapping: gateway.types.Mapping) -> Option<f64> {
+    let .Some(traits) = mapping.converse else { return .None }
+    let most: Option<f64> = if mapping.max_output is .Some(n) { .Some(n.to_f64()) } else { .None }
+    let asked = gateway.chat_request.sampling(req, mapping).max_tokens
+    if asked is .None { asked = most }
+    let .Some(budget) = thinking_for(req, mapping, traits).budget else { return asked }
+    let floor = budget + LEAST_ANSWER
+    if most is .Some(limit) { floor = smaller(floor, limit) }
+    .Some(larger(asked ?? floor, floor))
+}
+
+/// The effort a request really applies (`getAppliedReasoningEffort`), reported beside the one asked for.
+pub fn applied_effort(req: gateway.types.ChatRequest, route: gateway.types.Route) -> Option<str> {
+    let .Some(traits) = route.mapping.converse else { return .None }
+    let thinking = thinking_for(req, route.mapping, traits)
+    if thinking.disables { return .Some("none") }
+    if thinking.budget is .Some(_) { req.reasoning_effort.clone() } else { .None }
+}
+
+priv fn push_inference(mut out: std.bytes.Bytes, req: gateway.types.ChatRequest, mapping: gateway.types.Mapping, traits: Traits, thinking: Thinking) {
+    let sampling = gateway.chat_request.sampling(req, mapping)
+    let top_p = sampling.top_p
+    let temperature = sampling.temperature
+    let heats_late = false
+    if thinking.budget is .Some(_) {
+        if traits.takes_temperature {
+            heats_late = temperature is .None
+            if !heats_late { temperature = .Some(1.0) }
+        }
+        if (top_p ?? 1.0) < 0.95 { top_p = .None }
+    }
+    let json = std.bytes.Bytes.with_capacity(96)
+    let first = true
+    push_number(mut json, "temperature", temperature, mut first)
+    push_number(mut json, "maxTokens", max_tokens(req, mapping), mut first)
+    push_number(mut json, "topP", top_p, mut first)
+    if traits.takes_stop && req.stop_json is .Some(stop) { push_stop(mut json, stop, traits.claude, mut first) }
+    if heats_late { push_number(mut json, "temperature", .Some(1.0), mut first) }
+    if json.len() == 0 { return }
+    out.push_str(",\"inferenceConfig\":{")
+    out.push_bytes(json)
+    out.push_byte('}')
+}
+
+priv fn push_number(mut out: std.bytes.Bytes, name: str, value: Option<f64>, mut first: bool) {
+    let .Some(x) = value else { return }
+    gateway.completion.push_key(mut out, name, mut first)
+    gateway.js.push_number(mut out, x)
+}
+
+/// The stop sequences. Claude refuses blank ones.
+priv fn push_stop(mut out: std.bytes.Bytes, stop: str, skips_blank: bool, mut first: bool) {
+    let doc = std.json.Doc.parse(stop) catch { std.json.Bad { .. } => return }
+    let root = doc.root()
+    let list = std.bytes.Bytes.new()
+    let is_empty = true
+    if root.is_array() {
+        let items = root.elems()
+        while items.next(root) is .Some(item) { push_sequence(mut list, item, skips_blank, mut is_empty) }
+    } else {
+        push_sequence(mut list, root, skips_blank, mut is_empty)
+    }
+    if is_empty && skips_blank { return }
+    gateway.completion.push_key(mut out, "stopSequences", mut first)
+    out.push_byte('[')
+    out.push_bytes(list)
+    out.push_byte(']')
+}
+
+priv fn push_sequence(mut out: std.bytes.Bytes, item: std.json.DocNode, skips_blank: bool, mut is_empty: bool) {
+    let text = item.as_str_bytes() ?? b""
+    if skips_blank && gateway.completion.is_blank(text) { return }
+    if !is_empty { out.push_byte(',') }
+    is_empty = false
+    gateway.js.push_bytes(mut out, text)
+}
+
+/// Whether every tool asks for its arguments as soon as they are written.
+priv fn is_eager(tools: std.json.DocNode) -> bool {
+    let items = tools.elems()
+    while items.next(tools) is .Some(tool) {
+        if !(tool.get("eager_input_streaming") is .Some(flag) && (flag.as_bool() ?? false)) { return false }
+    }
+    tools.len() > 0
+}
+
+priv fn push_beta(mut out: std.bytes.Bytes, name: str, mut first: bool, mut first_beta: bool) {
+    if first_beta {
+        gateway.completion.push_key(mut out, "anthropic_beta", mut first)
+        out.push_byte('[')
+    } else {
+        out.push_byte(',')
+    }
+    first_beta = false
+    gateway.js.push_str(mut out, name)
+}
+
+/// What only Claude understands.
+priv fn push_extra(mut out: std.bytes.Bytes, req: gateway.types.ChatRequest, traits: Traits, thinking: Thinking, tools: std.json.DocNode, replays_thinking: bool) {
+    let has_schema = req.response_format_type == "json_schema"
+    let is_eager = traits.claude && req.stream && is_eager(tools)
+    if !thinking.disables && thinking.budget is .None && !has_schema && !is_eager { return }
+    out.push_str(",\"additionalModelRequestFields\":{")
+    let first = true
+    if thinking.budget is .Some(budget) {
+        gateway.completion.push_key(mut out, "thinking", mut first)
+        out.push_str("{\"type\":\"enabled\",\"budget_tokens\":")
+        gateway.js.push_number(mut out, budget)
+        // Thinking that no longer fits the prompt is to be dropped, not refused.
+        out.push_str(if replays_thinking { ",\"block_binding\":{\"prefix_mismatch_behavior\":\"drop_block\"}}" } else { "}" })
+    } else if thinking.disables {
+        gateway.completion.push_key(mut out, "thinking", mut first)
+        out.push_str("{\"type\":\"disabled\"}")
+    }
+    let first_beta = true
+    if has_schema { push_beta(mut out, "structured-outputs-2025-11-13", mut first, mut first_beta) }
+    if is_eager { push_beta(mut out, "fine-grained-tool-streaming-2025-05-14", mut first, mut first_beta) }
+    if replays_thinking && thinking.budget is .Some(_) { push_beta(mut out, "thinking-binding-controls-2026-08-01", mut first, mut first_beta) }
+    if !first_beta { out.push_byte(']') }
+    if !has_schema {
+        out.push_byte('}')
+        return
+    }
+    let doc = std.json.Doc.parse_with(req.response_format_json ?? "", gateway.completion.STRICT) catch { std.json.Bad { .. } => return }
+    let .Some(named) = doc.root().get("json_schema") else { return }
+    let .Some(schema) = named.get("schema") else { return }
+    out.push_str(",\"output_format\":{\"type\":\"json_schema\",\"schema\":")
+    gateway.anthropic.push_closed_schema(mut out, schema)
+    out.push_str("}},\"additionalModelResponseFieldPaths\":[\"/output_format\"]")
+}

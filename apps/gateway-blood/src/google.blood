@@ -1,0 +1,1392 @@
+/// Google's `generateContent`: the body sent, the answer and the events read back.
+///
+/// Mirrors the Google branches of `prepareRequestBody`, `transformGoogleMessages`,
+/// `parseProviderResponse`, `transformResponseToOpenai` and `transformStreamingToOpenai`. Gemini signs
+/// what it thought, and refuses a tool call that comes back without its signature, so signatures
+/// travel to the client and back, and the gateway keeps those of tool calls for clients that lose them.
+namespace gateway.google
+
+/// What the catalogue says about a mapping served this way, written by `scripts/export/google.mjs`.
+pub struct Traits {
+    /// Whether an answer's schema is sent as standard JSON Schema instead of Google's own language.
+    pub standard_schemas: bool = false,
+    /// `thinkingConfig` as JSON when the caller asks for nothing, and per effort asked for.
+    pub thinking: str,
+    pub efforts: Vec<Effort> = [],
+    /// Whether the caller may set the thinking budget.
+    pub takes_budget: bool = false,
+    /// The modes of `tool_choice` sent as asked. The others become `auto`.
+    pub choices: Vec<str> = [],
+    pub takes_stop: bool = false,
+    pub takes_seed: bool = false,
+}
+
+pub struct Effort {
+    pub name: str,
+    /// `thinkingConfig` as JSON.
+    pub config: str,
+}
+
+/// The signature of a tool call, kept in Redis under `thought_signature:<call id>`.
+pub struct Signature {
+    pub call_id: str,
+    pub value: str,
+}
+
+/// What a stream remembers between events.
+pub struct State {
+    /// Random; the ids of tool calls are made from it. Set it before the first event.
+    pub seed: u64 = 0,
+    /// Signatures to keep, in the order they came. Take them out after every feed.
+    pub signatures: Vec<Signature> = [],
+    /// Tool calls sent so far, which clients tell apart by index.
+    pub calls: u64 = 0,
+    /// Signed parts so far, and the UTF-16 length of the text before the next part.
+    pub signed: u64 = 0,
+    pub offset: u64 = 0,
+}
+
+/// Reads the `wireTraits` of a mapping.
+pub fn parse_traits(node: std.json.DocNode) -> Traits fails { gateway.catalogue.Invalid } {
+    let efforts: Vec<Effort> = []
+    let list = gateway.catalogue.array(node, "efforts")?
+    let items = list.elems()
+    while items.next(list) is .Some(item) {
+        efforts.push(Effort { name: gateway.catalogue.text(item, "name")?, config: gateway.catalogue.text(item, "config")? })
+    }
+    Traits {
+        standard_schemas: gateway.catalogue.flag(node, "standardSchemas")?
+        thinking: gateway.catalogue.text(node, "thinking")?
+        efforts: move efforts
+        takes_budget: gateway.catalogue.flag(node, "takesBudget")?
+        choices: gateway.catalogue.texts(node, "choices")?
+        takes_stop: gateway.catalogue.flag(node, "takesStop")?
+        takes_seed: gateway.catalogue.flag(node, "takesSeed")?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// What is taken
+// ---------------------------------------------------------------------------
+
+/// Whether this module sends `req` to `route` exactly as TypeScript does. If not, TypeScript serves it.
+pub fn takes(req: gateway.types.ChatRequest, route: gateway.types.Route) -> bool {
+    let .Some(traits) = route.mapping.google else { return false }
+    if req.verbosity is .Some(_) || req.effort is .Some(_) || req.reasoning_context is .Some(_) { return false }
+    if req.reasoning_effort is .Some(effort) && effort_config(traits, effort) is .None { return false }
+    if req.reasoning_max_tokens is .Some(_) && !traits.takes_budget { return false }
+    takes_format(req, route.mapping, traits) && takes_tools(req, route.mapping) && takes_history(req)
+}
+
+priv fn effort_config(traits: Traits, effort: str) -> Option<view str> from { traits } {
+    for known in traits.efforts { if known.name == effort { return .Some(known.config) } }
+    .None
+}
+
+priv fn takes_format(req: gateway.types.ChatRequest, mapping: gateway.types.Mapping, traits: Traits) -> bool {
+    let is_schema = req.response_format_type == "json_schema"
+    if !is_schema && req.response_format_type != "json_object" { return true }
+    if !(if is_schema { mapping.json_output_schema } else { mapping.json_output }) { return false }
+    let .Some(json) = req.response_format_json else { return false }
+    if json.contains("__proto__") { return false }
+    let doc = std.json.Doc.parse_with(json, gateway.completion.STRICT) catch { std.json.Bad { .. } => return false }
+    let format = doc.root()
+    let .Some(named) = format.get("json_schema") else { return true }
+    let .Some(schema) = set_under(named, "schema") else { return true }
+    answer_schema(schema, traits) is .Some(_)
+}
+
+/// The value under `key`, if JavaScript takes it for true.
+priv fn set_under(node: std.json.DocNode, key: str) -> Option<std.json.DocNode> from { node } {
+    if gateway.completion.is_truthy(node.get(key)) { node.get(key) } else { .None }
+}
+
+priv fn answer_schema(schema: std.json.DocNode, traits: Traits) -> Option<gateway.schema.Value> {
+    if traits.standard_schemas { gateway.schema.standard_schema(schema) } else { gateway.schema.answer_schema(schema) }
+}
+
+priv fn takes_tools(req: gateway.types.ChatRequest, mapping: gateway.types.Mapping) -> bool {
+    let .Some(tools) = req.tools else { return true }
+    if !mapping.tools { return false }
+    let json = sent_tools(tools)
+    if json.contains("__proto__") { return false }
+    // Only references can make a schema too large to write out.
+    if !json.contains("\"$$ref\"") { return true }
+    let doc = std.json.Doc.parse_with(json, gateway.completion.STRICT) catch { std.json.Bad { .. } => return false }
+    let root = doc.root()
+    let items = root.elems()
+    while items.next(root) is .Some(tool) {
+        let .Some(function) = tool.get("function") else { return false }
+        if function.get("parameters") is .Some(parameters) && gateway.schema.tool_parameters(parameters) is .None { return false }
+    }
+    true
+}
+
+priv fn sent_tools(tools: gateway.types.Tools) -> view str from { tools } {
+    if tools.completed_json is .Some(json) { json } else { tools.json }
+}
+
+/// Whether every earlier turn can be written the way JavaScript writes it.
+priv fn takes_history(req: gateway.types.ChatRequest) -> bool {
+    if !req.has_reasoning_details && req.call_ids.len() == 0 { return true }
+    let doc = std.json.Doc.parse_with(history(req), gateway.completion.STRICT) catch { std.json.Bad { .. } => return false }
+    let root = doc.root()
+    let messages = root.elems()
+    while messages.next(root) is .Some(message) {
+        if text_under(message, "role") != "assistant" { continue }
+        if gateway.completion.present(message, "tool_calls") is .Some(calls) {
+            let items = calls.elems()
+            while items.next(calls) is .Some(call) { if !is_js_arguments(call) { return false } }
+        }
+        if !gateway.completion.is_truthy(message.get("reasoning_details")) { continue }
+        // Payloads of other providers are looked up in Redis, and left out if they were refused before.
+        if has_foreign_details(message) || turn_parts(message) is .None { return false }
+    }
+    true
+}
+
+/// The messages to send.
+priv fn history(req: gateway.types.ChatRequest) -> view str from { req } {
+    if req.history_json is .Some(json) { json } else { req.messages_json }
+}
+
+/// Whether the arguments read the same here as in JavaScript, which knows half surrogate pairs and any
+/// depth.
+priv fn is_js_arguments(call: std.json.DocNode) -> bool {
+    let .Some(function) = call.get("function") else { return true }
+    let node = function.get("arguments")
+    let text: [u8] = if node is .Some(found) { found.as_str_bytes() ?? b"" } else { b"" }
+    let odd = std.bytes.find(text, 0, text.len(), b"\\ud") != text.len() || std.bytes.find(text, 0, text.len(), b"\\uD") != text.len()
+    let opened: u64 = 0
+    for c in text { if c == '{' || c == '[' { opened += 1 } }
+    if !odd && opened < 60 { return true }
+    let _ = std.json.Doc.parse_bytes_with(text, gateway.completion.STRICT) catch { std.json.Bad { .. } => return false }
+    true
+}
+
+priv fn has_foreign_details(message: std.json.DocNode) -> bool {
+    let .Some(details) = message.get("reasoning_details") else { return false }
+    let items = details.elems()
+    while items.next(details) is .Some(detail) {
+        let format = text_under(detail, "format")
+        if format == "openai-responses-v1" || format == "anthropic-claude-v1" { return true }
+    }
+    false
+}
+
+/// The ids of the replayed tool calls that came without their signature, in order. Their signatures
+/// belong into [[gateway.types.Outgoing.signatures]] if Redis has them.
+pub fn unsigned_calls(req: gateway.types.ChatRequest) -> Vec<str> {
+    let ids: Vec<str> = []
+    if req.call_ids.len() == 0 { return ids }
+    let doc = std.json.Doc.parse_with(req.messages_json, gateway.completion.STRICT) catch { std.json.Bad { .. } => return ids }
+    let root = doc.root()
+    let messages = root.elems()
+    while messages.next(root) is .Some(message) {
+        let .Some(calls) = gateway.completion.present(message, "tool_calls") else { continue }
+        if text_under(message, "role") != "assistant" { continue }
+        let items = calls.elems()
+        while items.next(calls) is .Some(call) {
+            let id = text_under(call, "id")
+            if id != "" && own_signature(call) is .None { ids.push(move id) }
+        }
+    }
+    ids
+}
+
+/// The messages as logged for a request sent to Google: with the signatures Redis had, which
+/// TypeScript writes into them.
+pub fn logged_messages(req: gateway.types.ChatRequest, signatures: Vec<Signature>) -> str {
+    if signatures.len() == 0 { return req.messages_json.clone() }
+    let doc = std.json.Doc.parse_with(req.messages_json, gateway.completion.STRICT) catch { std.json.Bad { .. } => return req.messages_json.clone() }
+    let root = doc.root()
+    let out = std.bytes.Bytes.with_capacity(req.messages_json.len() + 1024)
+    out.push_byte('[')
+    let first_message = true
+    let messages = root.elems()
+    while messages.next(root) is .Some(message) {
+        out.push_str(if first_message { "{" } else { ",{" })
+        first_message = false
+        let first = true
+        let fields = message.fields()
+        while fields.next(message) is .Some(field) {
+            gateway.completion.push_key(mut out, field.key(), mut first)
+            if field.key_eq("tool_calls") && field.value.is_array() {
+                push_logged_calls(mut out, field.value, signatures)
+            } else {
+                gateway.completion.push_value(mut out, field.value)
+            }
+        }
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    out.into_str_lossy()
+}
+
+priv fn push_logged_calls(mut out: std.bytes.Bytes, calls: std.json.DocNode, signatures: Vec<Signature>) {
+    out.push_byte('[')
+    let first_call = true
+    let items = calls.elems()
+    while items.next(calls) is .Some(call) {
+        if !first_call { out.push_byte(',') }
+        first_call = false
+        let restored: Option<view str> = if own_signature(call) is .None { kept_signature(signatures, text_under(call, "id")) } else { .None }
+        let .Some(signature) = restored else {
+            gateway.completion.push_value(mut out, call)
+            continue
+        }
+        out.push_byte('{')
+        let first = true
+        let fields = call.fields()
+        while fields.next(call) is .Some(field) {
+            gateway.completion.push_key(mut out, field.key(), mut first)
+            if field.key_eq("extra_content") { push_restored(mut out, signature) } else { gateway.completion.push_value(mut out, field.value) }
+        }
+        if call.get("extra_content") is .None {
+            gateway.completion.push_key(mut out, "extra_content", mut first)
+            push_restored(mut out, signature)
+        }
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+}
+
+priv fn push_restored(mut out: std.bytes.Bytes, signature: str) {
+    out.push_str("{\"google\":{\"thought_signature\":")
+    gateway.js.push_str(mut out, signature)
+    out.push_str("}}")
+}
+
+// ---------------------------------------------------------------------------
+// Request
+// ---------------------------------------------------------------------------
+
+/// Appends the header lines that depend on the request, each as `\r\nname: value`. Google needs none.
+pub fn push_headers(mut out: std.bytes.Bytes, req: gateway.types.ChatRequest, route: gateway.types.Route, with: gateway.types.Outgoing) {}
+
+/// Gemini runs its filters unless told not to.
+priv const SAFETY: str = "\"safetySettings\":[{\"category\":\"HARM_CATEGORY_HARASSMENT\",\"threshold\":\"OFF\"},{\"category\":\"HARM_CATEGORY_HATE_SPEECH\",\"threshold\":\"OFF\"},{\"category\":\"HARM_CATEGORY_SEXUALLY_EXPLICIT\",\"threshold\":\"OFF\"},{\"category\":\"HARM_CATEGORY_DANGEROUS_CONTENT\",\"threshold\":\"OFF\"}]"
+
+/// Sent for a tool call whose signature is lost. Google documents it for that.
+priv const UNSIGNED: str = "skip_thought_signature_validator"
+
+/// Appends the request body.
+pub fn push_body(mut out: std.bytes.Bytes, req: gateway.types.ChatRequest, route: gateway.types.Route, with: gateway.types.Outgoing) {
+    let .Some(traits) = route.mapping.google else { return }
+    out.push_byte('{')
+    if req.tools is .Some(tools) {
+        push_tools(mut out, sent_tools(tools))
+        push_tool_config(mut out, tools, traits)
+    }
+    out.push_str("\"contents\":[")
+    push_contents(mut out, history(req), with.signatures)
+    out.push_str("],")
+    push_generation_config(mut out, req, route.mapping, traits)
+    out.push_byte(',')
+    out.push_str(SAFETY)
+    out.push_byte('}')
+}
+
+priv fn push_tools(mut out: std.bytes.Bytes, json: str) {
+    // `chat_request` wrote it, so it parses.
+    let doc = std.json.Doc.parse_with(json, gateway.completion.STRICT) catch { std.json.Bad { .. } => return }
+    let root = doc.root()
+    out.push_str("\"tools\":[{\"functionDeclarations\":[")
+    let first = true
+    let items = root.elems()
+    while items.next(root) is .Some(tool) {
+        let .Some(function) = tool.get("function") else { continue }
+        out.push_str(if first { "{\"name\":" } else { ",{\"name\":" })
+        first = false
+        push_text(mut out, function.get("name"))
+        if function.get("description") is .Some(description) {
+            out.push_str(",\"description\":")
+            push_text(mut out, .Some(description))
+        }
+        out.push_str(",\"parameters\":")
+        let parameters: Option<gateway.schema.Value> = if function.get("parameters") is .Some(schema) { gateway.schema.tool_parameters(schema) } else { .None }
+        if parameters is .Some(value) { gateway.schema.push(mut out, value) } else { out.push_str("{}") }
+        out.push_byte('}')
+    }
+    out.push_str("]}],")
+}
+
+priv fn push_text(mut out: std.bytes.Bytes, node: Option<std.json.DocNode>) {
+    let text: [u8] = if node is .Some(found) { found.as_str_bytes() ?? b"" } else { b"" }
+    gateway.js.push_bytes(mut out, text)
+}
+
+priv fn push_tool_config(mut out: std.bytes.Bytes, tools: gateway.types.Tools, traits: Traits) {
+    if !traits.choices.contains(tools.choice_mode) { return }
+    match tools.choice_mode {
+        "required" => out.push_str("\"toolConfig\":{\"functionCallingConfig\":{\"mode\":\"ANY\"}},"),
+        "none" => out.push_str("\"toolConfig\":{\"functionCallingConfig\":{\"mode\":\"NONE\"}},"),
+        "function" => {
+            let doc = std.json.Doc.parse_with(tools.choice_json ?? "", gateway.completion.STRICT) catch { std.json.Bad { .. } => return }
+            let .Some(function) = doc.root().get("function") else { return }
+            out.push_str("\"toolConfig\":{\"functionCallingConfig\":{\"mode\":\"ANY\",\"allowedFunctionNames\":[")
+            push_text(mut out, function.get("name"))
+            out.push_str("]}},")
+        },
+        _ => {},
+    }
+}
+
+priv fn push_generation_config(mut out: std.bytes.Bytes, req: gateway.types.ChatRequest, mapping: gateway.types.Mapping, traits: Traits) {
+    out.push_str("\"generationConfig\":{")
+    let first = true
+    let sampling = gateway.chat_request.sampling(req, mapping)
+    push_number(mut out, "temperature", sampling.temperature, mut first)
+    push_number(mut out, "maxOutputTokens", sampling.max_tokens, mut first)
+    push_number(mut out, "topP", sampling.top_p, mut first)
+    if traits.takes_stop && req.stop_json is .Some(stop) {
+        gateway.completion.push_key(mut out, "stopSequences", mut first)
+        let is_list = stop.starts_with("[")
+        if !is_list { out.push_byte('[') }
+        out.push_str(stop)
+        if !is_list { out.push_byte(']') }
+    }
+    if traits.takes_seed { push_number(mut out, "seed", req.seed, mut first) }
+    if req.response_format_type == "json_object" || req.response_format_type == "json_schema" {
+        gateway.completion.push_key(mut out, "responseMimeType", mut first)
+        out.push_str("\"application/json\"")
+        if req.response_format_type == "json_schema" { push_answer_schema(mut out, req.response_format_json ?? "", traits, mut first) }
+    }
+    gateway.completion.push_key(mut out, "thinkingConfig", mut first)
+    push_thinking(mut out, req, traits)
+    out.push_byte('}')
+}
+
+priv fn push_number(mut out: std.bytes.Bytes, name: str, value: Option<f64>, mut first: bool) {
+    let .Some(x) = value else { return }
+    gateway.completion.push_key(mut out, name, mut first)
+    gateway.js.push_number(mut out, x)
+}
+
+priv fn push_answer_schema(mut out: std.bytes.Bytes, format: str, traits: Traits, mut first: bool) {
+    let doc = std.json.Doc.parse_with(format, gateway.completion.STRICT) catch { std.json.Bad { .. } => return }
+    let root = doc.root()
+    let .Some(named) = root.get("json_schema") else { return }
+    let .Some(schema) = set_under(named, "schema") else { return }
+    let .Some(value) = answer_schema(schema, traits) else { return }
+    gateway.completion.push_key(mut out, if traits.standard_schemas { "responseJsonSchema" } else { "responseSchema" }, mut first)
+    gateway.schema.push(mut out, value)
+}
+
+/// Turning thinking off beats a budget, and a budget beats an effort.
+priv fn push_thinking(mut out: std.bytes.Bytes, req: gateway.types.ChatRequest, traits: Traits) {
+    if !(req.reasoning_effort is .Some("none")) && req.reasoning_max_tokens is .Some(budget) {
+        out.push_str("{\"includeThoughts\":true,\"thinkingBudget\":")
+        gateway.js.push_number(mut out, budget)
+        out.push_byte('}')
+        return
+    }
+    if req.reasoning_effort is .Some(effort) && effort_config(traits, effort) is .Some(config) {
+        out.push_str(config)
+        return
+    }
+    out.push_str(traits.thinking)
+}
+
+/// The effort a request really applies (`getAppliedReasoningEffort`), reported beside the one asked for.
+/// `None` prints as null.
+pub fn applied_effort(req: gateway.types.ChatRequest, route: gateway.types.Route) -> Option<str> {
+    let .Some(traits) = route.mapping.google else { return .None }
+    let .Some(asked) = req.reasoning_effort else { return .None }
+    if asked == "none" { return .None }
+    if req.reasoning_max_tokens is .Some(_) { return .Some(asked.clone()) }
+    let .Some(config) = effort_config(traits, asked) else { return .None }
+    let doc = std.json.Doc.parse_with(config, gateway.completion.STRICT) catch { std.json.Bad { .. } => return .None }
+    if doc.root().get("thinkingLevel") is .Some(level) { return level.as_str() }
+    if doc.root().get("thinkingBudget") is .Some(_) { .Some(asked.clone()) } else { .None }
+}
+
+// ---------------------------------------------------------------------------
+// Messages
+// ---------------------------------------------------------------------------
+
+/// The entry of `contents` being written, which stays open because a tool's answer joins the user's
+/// turn before it.
+@derive(Copy, Eq)
+priv enum Turn { None, User, Model }
+
+/// Which function a tool call named. A tool's answer only carries the id of its call, and Google wants
+/// the name.
+priv struct Called {
+    id: str,
+    name: str,
+}
+
+priv fn push_contents(mut out: std.bytes.Bytes, messages_json: str, signatures: Vec<Signature>) {
+    let doc = std.json.Doc.parse_with(messages_json, gateway.completion.STRICT) catch { std.json.Bad { .. } => return }
+    let root = doc.root()
+    let open: Turn = .None
+    let called: Vec<Called> = []
+    let messages = root.elems()
+    while messages.next(root) is .Some(message) {
+        let role = text_under(message, "role")
+        if role == "tool" {
+            if open == .User { out.push_byte(',') } else { open_turn(mut out, mut open, .User) }
+            push_tool_result(mut out, message, called)
+        } else if role == "assistant" {
+            push_model_turn(mut out, message, signatures, mut called, mut open)
+        } else {
+            open_turn(mut out, mut open, .User)
+            push_plain_parts(mut out, message.get("content"))
+        }
+    }
+    if open != .None { out.push_str("]}") }
+}
+
+priv fn open_turn(mut out: std.bytes.Bytes, mut open: Turn, next: Turn) {
+    if open != .None { out.push_str("]},") }
+    out.push_str(if next == .User { "{\"role\":\"user\",\"parts\":[" } else { "{\"role\":\"model\",\"parts\":[" })
+    open = next
+}
+
+priv fn push_tool_result(mut out: std.bytes.Bytes, message: std.json.DocNode, called: Vec<Called>) {
+    let id = text_under(message, "tool_call_id")
+    let name = text_under(message, "name")
+    if id != "" {
+        // An id used twice belongs to the later call.
+        let at = called.len()
+        while at > 0 {
+            at -= 1
+            if called[at].id == id {
+                if called[at].name != "" { name = called[at].name.clone() }
+                break
+            }
+        }
+    }
+    out.push_str("{\"functionResponse\":{\"name\":")
+    gateway.js.push_str(mut out, if name == "" { "unknown_function" } else { name })
+    out.push_str(",\"response\":{")
+    if message.get("content") is .Some(content) {
+        out.push_str("\"result\":")
+        if content.is_array() { push_result_parts(mut out, content) } else { gateway.completion.push_value(mut out, content) }
+    }
+    out.push_str("}}}")
+}
+
+/// Text parts as they came, without the marks for a provider's cache.
+priv fn push_result_parts(mut out: std.bytes.Bytes, content: std.json.DocNode) {
+    out.push_byte('[')
+    let first_part = true
+    let parts = content.elems()
+    while parts.next(content) is .Some(part) {
+        if !first_part { out.push_byte(',') }
+        first_part = false
+        out.push_byte('{')
+        let first = true
+        let fields = part.fields()
+        while fields.next(part) is .Some(field) {
+            if field.key_eq("cache_control") { continue }
+            gateway.completion.push_key(mut out, field.key(), mut first)
+            gateway.completion.push_value(mut out, field.value)
+        }
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+}
+
+/// The text of a message, with the signature its client sent back.
+priv fn push_plain_parts(mut out: std.bytes.Bytes, content: Option<std.json.DocNode>) {
+    let .Some(node) = content else {
+        out.push_str("{\"text\":\"\"}")
+        return
+    }
+    if !node.is_array() {
+        out.push_str("{\"text\":")
+        push_text(mut out, content)
+        out.push_byte('}')
+        return
+    }
+    let first = true
+    let parts = node.elems()
+    while parts.next(node) is .Some(part) {
+        out.push_str(if first { "{\"text\":" } else { ",{\"text\":" })
+        first = false
+        push_text(mut out, part.get("text"))
+        if own_signature(part) is .Some(signature) { push_signature(mut out, signature) }
+        out.push_byte('}')
+    }
+}
+
+priv fn push_signature(mut out: std.bytes.Bytes, signature: [u8]) {
+    out.push_str(",\"thoughtSignature\":")
+    gateway.js.push_bytes(mut out, signature)
+}
+
+/// `extra_content.google.thought_signature`, unless it is empty.
+priv fn own_signature(node: std.json.DocNode) -> Option<str> {
+    let .Some(extra) = node.get("extra_content") else { return .None }
+    let .Some(google) = extra.get("google") else { return .None }
+    let signature = text_under(google, "thought_signature")
+    if signature == "" { .None } else { .Some(move signature) }
+}
+
+priv fn push_model_turn(
+    mut out: std.bytes.Bytes,
+    message: std.json.DocNode,
+    signatures: Vec<Signature>,
+    mut called: Vec<Called>,
+    mut open: Turn,
+) {
+    let calls = gateway.completion.present(message, "tool_calls")
+    let calls_tools = if calls is .Some(list) { list.len() > 0 } else { false }
+    let details = message.get("reasoning_details")
+    let content = gateway.completion.present(message, "content")
+    let is_signed = if details is .Some(list) { has_google_detail(list) } else { false }
+    if content.is_none() && !calls_tools && details.is_some() && !is_signed { return }
+    open_turn(mut out, mut open, .Model)
+    let mark = out.len()
+    let restored: Option<Vec<Part>> = if is_signed { turn_parts(message) } else { .None }
+    if restored is .Some(parts) {
+        for at in 0..parts.len() {
+            if at > 0 { out.push_byte(',') }
+            push_part(mut out, parts[at])
+        }
+    } else if !calls_tools || says_something(content) {
+        push_plain_parts(mut out, content)
+    }
+    let .Some(list) = calls else { return }
+    let first_call = true
+    let items = list.elems()
+    while items.next(list) is .Some(call) {
+        if out.len() > mark { out.push_byte(',') }
+        push_call(mut out, call, signatures, first_call, mut called)
+        first_call = false
+    }
+}
+
+/// Whether a turn that calls tools has text before the calls.
+priv fn says_something(content: Option<std.json.DocNode>) -> bool { if content is .Some(node) { node.len() > 0 } else { false } }
+
+priv fn push_call(mut out: std.bytes.Bytes, call: std.json.DocNode, signatures: Vec<Signature>, is_first: bool, mut called: Vec<Called>) {
+    let id = text_under(call, "id")
+    let .Some(function) = call.get("function") else { return }
+    let name = text_under(function, "name")
+    out.push_str("{\"functionCall\":{\"name\":")
+    gateway.js.push_str(mut out, name)
+    out.push_str(",\"args\":")
+    let arguments = function.get("arguments")
+    let text: [u8] = if arguments is .Some(node) { node.as_str_bytes() ?? b"" } else { b"" }
+    push_arguments(mut out, text)
+    out.push_byte('}')
+    if own_signature(call) is .Some(signature) {
+        push_signature(mut out, signature)
+    } else if kept_signature(signatures, id) is .Some(signature) {
+        push_signature(mut out, signature)
+    } else if is_first {
+        // Gemini refuses a step whose first call is unsigned.
+        push_signature(mut out, UNSIGNED)
+    }
+    out.push_byte('}')
+    called.push(Called { id: move id, name: move name })
+}
+
+priv fn kept_signature(signatures: Vec<Signature>, id: str) -> Option<view str> from { signatures } {
+    if id == "" { return .None }
+    for kept in signatures { if kept.call_id == id && kept.value != "" { return .Some(kept.value) } }
+    .None
+}
+
+/// The arguments as a value. What is not JSON becomes `{}`.
+priv fn push_arguments(mut out: std.bytes.Bytes, text: [u8]) {
+    let doc = std.json.Doc.parse_bytes_with(text, gateway.completion.STRICT) catch {
+        std.json.Bad { .. } => {
+            out.push_str("{}")
+            return
+        },
+    }
+    gateway.completion.push_value(mut out, doc.root())
+}
+
+/// The text under `key`, empty when there is none.
+priv fn text_under(node: std.json.DocNode, key: str) -> str {
+    if node.get(key) is .Some(value) { value.as_str() ?? "" } else { "" }
+}
+
+// ---------------------------------------------------------------------------
+// Signed parts that come back
+// ---------------------------------------------------------------------------
+
+/// A part of a model's turn that is text.
+priv struct Part {
+    text: str,
+    thought: bool = false,
+    signature: Option<str> = .None,
+    /// Which part of the client's content it is, for one with a signature.
+    origin: Option<u64> = .None,
+}
+
+/// What `reasoning_details[].google_part` says about where a signature stood.
+priv struct Place {
+    thought: bool,
+    /// UTF-16 length of the text before it, and of the signed text itself.
+    offset: u64,
+    length: u64,
+    /// What was thought, or the SHA-256 of the text in hex.
+    text: str,
+}
+
+@derive(Copy)
+priv struct Split {}
+
+priv fn push_part(mut out: std.bytes.Bytes, part: Part) {
+    out.push_str("{\"text\":")
+    gateway.js.push_str(mut out, part.text)
+    if part.thought { out.push_str(",\"thought\":true") }
+    if part.signature is .Some(signature) { push_signature(mut out, signature) }
+    out.push_byte('}')
+}
+
+priv fn is_google_detail(detail: std.json.DocNode) -> bool {
+    if !detail.is_object() || text_under(detail, "type") != "reasoning.text" || text_under(detail, "format") != "google-gemini-v1" { return false }
+    if detail.get("signature") is .Some(signature) { signature.is_str() && signature.len() > 0 } else { false }
+}
+
+priv fn has_google_detail(details: std.json.DocNode) -> bool {
+    let items = details.elems()
+    while items.next(details) is .Some(detail) { if is_google_detail(detail) { return true } }
+    false
+}
+
+/// The text parts of a turn with the signatures in its `reasoning_details` put back where Gemini set
+/// them (`restoreGoogleReasoningDetails`). `None` when a signature claims half a character.
+priv fn turn_parts(message: std.json.DocNode) -> Option<Vec<Part>> {
+    let calls_tools = if gateway.completion.present(message, "tool_calls") is .Some(calls) { calls.len() > 0 } else { false }
+    let content = gateway.completion.present(message, "content")
+    let own: Vec<Part> = []
+    if content is .Some(node) && node.is_array() {
+        let parts = node.elems()
+        while parts.next(node) is .Some(part) {
+            let signature = own_signature(part)
+            let origin: Option<u64> = if signature is .Some(_) { .Some(own.len()) } else { .None }
+            own.push(Part { text: text_under(part, "text"), signature: move signature, origin })
+        }
+    } else if !calls_tools || says_something(content) {
+        own.push(Part { text: text_under(message, "content") })
+    }
+    let .Some(details) = message.get("reasoning_details") else { return .Some(move own) }
+    let restored = put_back(move own, details) catch { Split { .. } => return .None }
+    .Some(move restored)
+}
+
+/// A signature the client sent back in its content.
+priv struct Kept {
+    origin: u64,
+    offset: u64,
+    text: str,
+    signature: str,
+}
+
+priv fn put_back(move own: Vec<Part>, details: std.json.DocNode) -> Vec<Part> fails { Split } {
+    let kept: Vec<Kept> = []
+    let offset: u64 = 0
+    for part in own {
+        if part.origin is .Some(origin) && part.signature is .Some(signature) {
+            kept.push(Kept { origin, offset, text: part.text.clone(), signature: signature.clone() })
+        }
+        offset += gateway.js.utf16_len(part.text)
+    }
+    let restored: Vec<Part> = if original_text(own, details) is .Some(text) { [Part { text: move text }] } else { move own }
+    // A later signature belongs behind an earlier one, even at the same offset.
+    let next: u64 = 0
+    let items = details.elems()
+    while items.next(details) is .Some(detail) {
+        if !is_google_detail(detail) { continue }
+        let signature = text_under(detail, "signature")
+        let has_place = detail.get("google_part") is .Some(_)
+        let place = place_of(detail)
+        if has_place && place is .None { continue }
+        if find_kept(kept, signature, place) is .Some(at) {
+            if find_origin(restored, kept[at].origin) is .Some(index) { next = std.num.max(next, index + 1) }
+            let _ = kept.remove(at) catch { std.NotFound { .. } => continue }
+            continue
+        }
+        if place is .Some(where_to) {
+            insert(mut restored, where_to, signature, mut next)?
+        } else {
+            restored.push(Part { text: "", signature: .Some(move signature) })
+        }
+    }
+    restored
+}
+
+/// The text Gemini wrote, if the client got a repaired version of it and sent that back.
+priv fn original_text(own: Vec<Part>, details: std.json.DocNode) -> Option<str> {
+    let whole: str = ""
+    for part in own {
+        if part.signature is .Some(_) { return .None }
+        whole.push(part.text)
+    }
+    let items = details.elems()
+    while items.next(details) is .Some(detail) {
+        if !is_google_detail(detail) { continue }
+        let .Some(answer) = detail.get("google_response") else { continue }
+        if !answer.is_object() { continue }
+        let .Some(original) = answer.get("original_text") else { continue }
+        let .Some(sent) = answer.get("text") else { continue }
+        if original.is_str() && sent.is_str() && text_under(answer, "text") == whole { return original.as_str() }
+    }
+    .None
+}
+
+priv fn place_of(detail: std.json.DocNode) -> Option<Place> {
+    let .Some(raw) = detail.get("google_part") else { return .None }
+    if !raw.is_object() { return .None }
+    let .Some(flag) = raw.get("thought") else { return .None }
+    let .Some(thought) = flag.as_bool() else { return .None }
+    let .Some(offset) = offset_under(raw, "text_offset") else { return .None }
+    if thought { return .Some(Place { thought, offset, length: 0, text: text_under(detail, "text") }) }
+    let .Some(length) = offset_under(raw, "text_length") else { return .None }
+    let .Some(hash) = raw.get("text_hash") else { return .None }
+    let .Some(text) = hash.as_str() else { return .None }
+    .Some(Place { thought, offset, length, text: move text })
+}
+
+priv fn offset_under(node: std.json.DocNode, key: str) -> Option<u64> {
+    let .Some(value) = node.get(key) else { return .None }
+    let .Some(x) = value.as_f64() else { return .None }
+    if x >= 0.0 && x.is_finite() && x.floor() == x { .Some(x.to_u64()) } else { .None }
+}
+
+priv fn find_kept(kept: Vec<Kept>, signature: str, place: Option<Place>) -> Option<u64> {
+    for at in 0..kept.len() {
+        if kept[at].signature != signature { continue }
+        if place is .Some(expected) && (expected.thought || kept[at].offset != expected.offset || !is_signed_text(kept[at].text, expected)) { continue }
+        return .Some(at)
+    }
+    .None
+}
+
+priv fn find_origin(parts: Vec<Part>, origin: u64) -> Option<u64> {
+    for at in 0..parts.len() { if parts[at].origin == .Some(origin) { return .Some(at) } }
+    .None
+}
+
+priv fn is_signed_text(text: str, place: Place) -> bool {
+    if place.thought { return text == place.text }
+    gateway.js.utf16_len(text) == place.length && hash_text(text) == place.text
+}
+
+/// SHA-256 in lowercase hex.
+priv fn hash_text(text: [u8]) -> str {
+    let digest = std.crypto.sha256(text)
+    let out = std.bytes.Bytes.with_capacity(64)
+    for b in digest { out.push_hex(b.to_u64(), 2, .Lower) }
+    out.into_str_lossy()
+}
+
+priv fn insert(mut parts: Vec<Part>, place: Place, signature: str, mut next: u64) fails { Split } {
+    let position: u64 = 0
+    for i in 0..parts.len() {
+        let can_split = !parts[i].thought && parts[i].signature is .None
+        let size: u64 = if parts[i].thought { 0 } else { gateway.js.utf16_len(parts[i].text) }
+        let from = position
+        position += size
+        if i < next || place.offset < from || place.offset > position { continue }
+        let relative = place.offset - from
+        if !can_split && (relative != 0 || place.length != 0) { continue }
+        let stop = std.num.min(size, relative + std.num.min(place.length, size))
+        let covered: str = if parts[i].thought { "" } else { parts[i].text.clone() }
+        let text: str = if place.thought { place.text.clone() } else { slice(covered, relative, stop)? }
+        if !is_signed_text(text, place) { continue }
+        let made = Part { text: move text, thought: place.thought, signature: .Some(signature.clone()) }
+        if !can_split {
+            put(mut parts, i, move made)
+            next = i + 1
+            return
+        }
+        let before = slice(covered, 0, relative)?
+        let after = slice(covered, stop, size)?
+        let at = i
+        let _ = parts.remove(i) catch { std.NotFound { .. } => return }
+        if before != "" {
+            put(mut parts, at, Part { text: move before })
+            at += 1
+        }
+        put(mut parts, at, move made)
+        next = at + 1
+        if after != "" { put(mut parts, at + 1, Part { text: move after }) }
+        return
+    }
+    if place.offset != position { return }
+    let text: str = if place.thought { place.text.clone() } else { "" }
+    if !is_signed_text(text, place) { return }
+    parts.push(Part { text: move text, thought: place.thought, signature: .Some(signature.clone()) })
+    next = parts.len()
+}
+
+priv fn put(mut parts: Vec<Part>, at: u64, move part: Part) {
+    parts.insert(at, move part) catch { std.NotFound { .. } => return }
+}
+
+/// `text.slice(from, to)`, counted in UTF-16 units. Fails inside a surrogate pair.
+priv fn slice(text: [u8], from: u64, to: u64) -> str fails { Split } {
+    let start = byte_offset(text, from)?
+    let stop = byte_offset(text, to)?
+    if stop <= start { "" } else { std.text.from_utf8_lossy(text[start..stop]) }
+}
+
+priv fn byte_offset(text: [u8], units: u64) -> u64 fails { Split } {
+    let used: u64 = 0
+    for i in 0..text.len() {
+        let c = text[i]
+        if c >= 128 && c < 192 { continue }
+        if used == units { return i }
+        if used > units { fail Split {} }
+        used += if c >= 240 { 2 } else { 1 }
+    }
+    if used > units { fail Split {} }
+    text.len()
+}
+
+// ---------------------------------------------------------------------------
+// Reading
+// ---------------------------------------------------------------------------
+
+/// What the parts of a candidate say.
+priv struct Said {
+    content: std.bytes.Bytes,
+    reasoning: std.bytes.Bytes,
+    /// Whether there was a text, even an empty one, of either kind.
+    has_text: bool = false,
+    has_thought: bool = false,
+    /// The signed parts as `reasoning_details` without the brackets.
+    details: std.bytes.Bytes,
+    /// The tool calls as the client gets them, without the brackets, and as a stream logs them.
+    calls: std.bytes.Bytes,
+    logged_calls: std.bytes.Bytes,
+    call_count: u64 = 0,
+    signatures: Vec<Signature> = [],
+    /// Every signature as a JSON string, separated by commas.
+    all_signatures: std.bytes.Bytes,
+    /// What binds this answer to the credential that gave it, as looked up when it is replayed.
+    bound: Vec<str> = [],
+}
+
+/// Where a stream stands; a whole answer starts at zero.
+@derive(Copy)
+priv struct Progress {
+    seed: u64,
+    calls: u64 = 0,
+    signed: u64 = 0,
+    offset: u64 = 0,
+    /// Milliseconds since the epoch, for the ids a stream logs. A whole answer has none.
+    stream_ms: Option<i64> = .None,
+}
+
+priv fn read_parts(parts: Option<std.json.DocNode>, mut p: Progress) -> Said fails { gateway.completion.Fault } {
+    let said = Said {
+        content: std.bytes.Bytes.new()
+        reasoning: std.bytes.Bytes.new()
+        details: std.bytes.Bytes.new()
+        calls: std.bytes.Bytes.new()
+        logged_calls: std.bytes.Bytes.new()
+        all_signatures: std.bytes.Bytes.new()
+    }
+    let .Some(list) = parts else { return said }
+    if !list.is_array() { fail .Unsupported }
+    let bound_calls: Vec<str> = []
+    let items = list.elems()
+    while items.next(list) is .Some(part) {
+        // Pictures and sound are not asked for.
+        if !part.is_object() || !gateway.completion.is_regular(part) || gateway.completion.is_truthy(part.get("inlineData")) { fail .Unsupported }
+        let has_text = has_text_under(part, "text")?
+        let text_node = part.get("text")
+        let text: [u8] = if text_node is .Some(found) { found.as_str_bytes() ?? b"" } else { b"" }
+        let thought = gateway.completion.is_truthy(part.get("thought"))
+        // `thoughtSignature ?? thought_signature`, and an empty one is none.
+        let proper = has_text_under(part, "thoughtSignature")?
+        let sealed_node = part.get(if proper || !has_text_under(part, "thought_signature")? { "thoughtSignature" } else { "thought_signature" })
+        let sealed: [u8] = if sealed_node is .Some(found) { found.as_str_bytes() ?? b"" } else { b"" }
+        let signature: Option<[u8]> = if sealed.len() > 0 { .Some(sealed) } else { .None }
+        if thought { said.reasoning.push_bytes(text) } else { said.content.push_bytes(text) }
+        if has_text { if thought { said.has_thought = true } else { said.has_text = true } }
+        if signature is .Some(value) { push_separated(mut said.all_signatures, value) }
+        if gateway.completion.is_truthy(part.get("functionCall")) && part.get("functionCall") is .Some(call) {
+            read_call(call, signature, proper, mut p, mut said, mut bound_calls)?
+        } else if signature is .Some(value) {
+            push_detail(mut said.details, value, text, thought, mut p)
+            add_bound(mut said.bound, "sig:", value)
+        }
+        if !thought { p.offset += gateway.js.utf16_len(text) }
+    }
+    for id in bound_calls { if !said.bound.contains(id) { said.bound.push(id.clone()) } }
+    said
+}
+
+/// Whether there is a text under `key`. Null counts as nothing.
+priv fn has_text_under(node: std.json.DocNode, key: str) -> bool fails { gateway.completion.Fault } {
+    let .Some(value) = gateway.completion.present(node, key) else { return false }
+    if !value.is_str() { fail .Unsupported }
+    true
+}
+
+priv fn push_separated(mut out: std.bytes.Bytes, text: [u8]) {
+    if out.len() > 0 { out.push_byte(',') }
+    gateway.js.push_bytes(mut out, text)
+}
+
+priv fn add_bound(mut bound: Vec<str>, kind: str, value: [u8]) {
+    let id = kind.clone()
+    id.push(std.text.from_utf8_lossy(value))
+    if !bound.contains(id) { bound.push(move id) }
+}
+
+/// A signed part as clients get it, to send it back (`buildGoogleReasoningDetails`). Its text is only
+/// repeated if it was a thought: the client has the answer already.
+priv fn push_detail(mut out: std.bytes.Bytes, signature: [u8], text: [u8], thought: bool, mut p: Progress) {
+    if out.len() > 0 { out.push_byte(',') }
+    out.push_str("{\"type\":\"reasoning.text\",\"format\":\"google-gemini-v1\",\"signature\":")
+    gateway.js.push_bytes(mut out, signature)
+    out.push_str(",\"index\":")
+    out.push_u64(p.signed)
+    p.signed += 1
+    if thought && text.len() > 0 {
+        out.push_str(",\"text\":")
+        gateway.js.push_bytes(mut out, text)
+    }
+    out.push_str(if thought { ",\"google_part\":{\"thought\":true,\"text_offset\":" } else { ",\"google_part\":{\"thought\":false,\"text_offset\":" })
+    out.push_u64(p.offset)
+    if !thought {
+        out.push_str(",\"text_length\":")
+        out.push_u64(gateway.js.utf16_len(text))
+        out.push_str(",\"text_hash\":")
+        gateway.js.push_str(mut out, hash_text(text))
+    }
+    out.push_str("}}")
+}
+
+/// `proper` tells whether the signature came under its proper name, `thoughtSignature`.
+priv fn read_call(
+    call: std.json.DocNode,
+    signature: Option<[u8]>,
+    proper: bool,
+    mut p: Progress,
+    mut said: Said,
+    mut bound: Vec<str>,
+) fails { gateway.completion.Fault } {
+    if !call.is_object() || !gateway.completion.is_regular(call) { fail .Unsupported }
+    let .Some(name_node) = call.get("name") else { fail .Unsupported }
+    let .Some(name) = name_node.as_str() else { fail .Unsupported }
+    let body = std.bytes.Bytes.with_capacity(128)
+    let args = std.bytes.Bytes.with_capacity(64)
+    if gateway.completion.present(call, "args") is .Some(value) { gateway.completion.push_value(mut args, value) } else { args.push_str("{}") }
+    body.push_str("\"function\":{\"name\":")
+    gateway.js.push_str(mut body, name)
+    body.push_str(",\"arguments\":")
+    gateway.js.push_bytes(mut body, args)
+    body.push_byte('}')
+    let id = call_id(name, mut p.seed)
+    // The client of a whole answer only gets a signature under its proper name.
+    let is_stream = p.stream_ms is .Some(_)
+    let shown: Option<[u8]> = if is_stream || proper { signature } else { .None }
+    if said.call_count > 0 {
+        said.calls.push_byte(',')
+        said.logged_calls.push_byte(',')
+    }
+    push_call_head(mut said.calls, id)
+    if is_stream {
+        said.calls.push_str("\"index\":")
+        said.calls.push_u64(p.calls)
+        said.calls.push_byte(',')
+    }
+    said.calls.push_bytes(body)
+    if shown is .Some(value) {
+        push_extra(mut said.calls, "extra_content", value)
+        if is_stream { push_extra(mut said.calls, "provider_extra", value) }
+        said.signatures.push(Signature { call_id: id.clone(), value: std.text.from_utf8_lossy(value) })
+        add_bound(mut bound, "sig:", value)
+        add_bound(mut bound, "call:", id)
+    }
+    said.calls.push_byte('}')
+    if p.stream_ms is .Some(now_ms) {
+        // TypeScript logs streamed calls under ids of their own.
+        push_call_head(mut said.logged_calls, "${name}_${now_ms}_${said.call_count}")
+        said.logged_calls.push_bytes(body)
+        if proper && signature is .Some(value) { push_extra(mut said.logged_calls, "extra_content", value) }
+        said.logged_calls.push_byte('}')
+    }
+    said.call_count += 1
+    p.calls += 1
+}
+
+priv fn push_call_head(mut out: std.bytes.Bytes, id: str) {
+    out.push_str("{\"id\":")
+    gateway.js.push_str(mut out, id)
+    out.push_str(",\"type\":\"function\",")
+}
+
+priv fn push_extra(mut out: std.bytes.Bytes, name: str, signature: [u8]) {
+    out.push_str(",\"")
+    out.push_str(name)
+    out.push_str("\":{\"google\":{\"thought_signature\":")
+    gateway.js.push_bytes(mut out, signature)
+    out.push_str("}}")
+}
+
+priv const ALPHABET: [u8; 62] = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+/// Google names no ids. This one has to be unlike any other, because the call's signature is kept
+/// under it for every organization: `<function>_<24 random characters>`.
+priv fn call_id(name: str, mut seed: u64) -> str {
+    let id = name.clone()
+    id.push_byte('_')
+    let left: u64 = 24
+    while left > 0 {
+        let word = next_word(mut seed)
+        for _i in 0u64..10 {
+            let v = word & 63
+            word = word >> 6
+            if v < 62 && left > 0 {
+                id.push_byte(ALPHABET[v] & 127)
+                left -= 1
+            }
+        }
+    }
+    id
+}
+
+/// SplitMix64.
+@overflow(wrap)
+priv fn next_word(mut seed: u64) -> u64 {
+    seed = seed + 0x9e37_79b9_7f4a_7c15
+    let z = seed
+    z = (z ^ (z >> 30)) * 0xbf58_476d_1ce4_e5b9
+    z = (z ^ (z >> 27)) * 0x94d0_49bb_1331_11eb
+    z ^ (z >> 31)
+}
+
+/// The token counts of a `usageMetadata`.
+@derive(Copy)
+priv struct Counts {
+    prompt: Option<u64>,
+    /// Text and thoughts.
+    completion: u64,
+    reasoning: Option<u64>,
+    cached: Option<u64>,
+    /// Tokens read from the results of Google's own tools, billed by nobody but counted in the total.
+    tool_use: u64,
+}
+
+/// `estimate` stands in for the text when Google does not count it.
+priv fn read_counts(usage: std.json.DocNode, estimate: u64) -> Counts fails { gateway.completion.Fault } {
+    if !usage.is_object() || !gateway.completion.is_regular(usage) { fail .Unsupported }
+    for name in ["promptTokensDetails", "candidatesTokensDetails", "cacheTokensDetails"] { if has_media_tokens(usage.get(name)) { fail .Unsupported } }
+    let prompt = gateway.completion.count(usage, "promptTokenCount")?
+    let reasoning = gateway.completion.count(usage, "thoughtsTokenCount")?
+    let total = gateway.completion.count(usage, "totalTokenCount")?
+    let tool_use = gateway.completion.count(usage, "toolUsePromptTokenCount")? ?? 0
+    let text = estimate
+    if gateway.completion.count(usage, "candidatesTokenCount")? is .Some(candidates) {
+        text = candidates
+        // Some deployments count the thoughts among the candidates' tokens.
+        if reasoning is .Some(thoughts) && thoughts > 0 && candidates > 0 && prompt is .Some(asked) && total is .Some(all)
+            && asked + candidates + tool_use == all {
+            text = if candidates > thoughts { candidates - thoughts } else { 0 }
+        }
+    }
+    Counts { prompt, completion: text + (reasoning ?? 0), reasoning, cached: gateway.completion.count(usage, "cachedContentTokenCount")?, tool_use }
+}
+
+/// The tier with prices of its own that Google says it served (`resolveServedServiceTier`).
+priv fn tier_in(usage: std.json.DocNode) -> Option<str> {
+    let traffic = text_under(usage, "trafficType")
+    if std.text.eq_ignore_ascii_case(traffic, "on_demand_priority") { return .Some("priority") }
+    if std.text.eq_ignore_ascii_case(traffic, "on_demand_flex") { return .Some("flex") }
+    let tier = text_under(usage, "serviceTier")
+    if std.text.eq_ignore_ascii_case(tier, "priority") { return .Some("priority") }
+    if std.text.eq_ignore_ascii_case(tier, "flex") { .Some("flex") } else { .None }
+}
+
+priv fn has_media_tokens(details: Option<std.json.DocNode>) -> bool {
+    let .Some(list) = details else { return false }
+    let items = list.elems()
+    while items.next(list) is .Some(detail) {
+        let kind = text_under(detail, "modality")
+        if (kind == "AUDIO" || kind == "IMAGE") && gateway.completion.is_truthy(detail.get("tokenCount")) { return true }
+    }
+    false
+}
+
+/// The client's name for a finish reason. A prompt that was blocked always reads as filtered.
+priv fn client_reason(reason: str, calls_tools: bool, blocked: bool) -> str {
+    if blocked { return "content_filter" }
+    // The three providers name their reasons alike.
+    gateway.completion.openai_finish_reason(.Some(reason.clone()), "google-vertex", calls_tools)
+}
+
+/// The one candidate asked for, or nothing said when there is none.
+priv struct Candidate {
+    said: Said,
+    /// `None` when there is no `finishReason`, empty when there is one that says nothing.
+    reason: Option<str> = .None,
+    index: u64 = 0,
+}
+
+priv fn read_candidate(root: std.json.DocNode, mut p: Progress) -> Candidate fails { gateway.completion.Fault } {
+    let .Some(list) = gateway.completion.present(root, "candidates") else { return Candidate { said: read_parts(.None, mut p)? } }
+    if !list.is_array() || list.len() > 1 { fail .Unsupported }
+    let .Some(found) = list.at(0) else { return Candidate { said: read_parts(.None, mut p)? } }
+    if !found.is_object() || !gateway.completion.is_regular(found) { fail .Unsupported }
+    // Only a search has sources, and none was asked for.
+    if gateway.completion.is_truthy(found.get("groundingMetadata")) { fail .Unsupported }
+    let reason: Option<str> = if found.get("finishReason") is .Some(node) { .Some(node.as_str() ?? "") } else { .None }
+    let index = gateway.completion.count(found, "index")? ?? 0
+    let said = if found.get("content") is .Some(content) { read_parts(gateway.completion.present(content, "parts"), mut p)? } else { read_parts(.None, mut p)? }
+    Candidate { said: move said, reason: move reason, index }
+}
+
+/// `promptFeedback.blockReason`, empty when the prompt was let through.
+priv fn block_reason(root: std.json.DocNode) -> str {
+    if gateway.completion.present(root, "promptFeedback") is .Some(feedback) { text_under(feedback, "blockReason") } else { "" }
+}
+
+/// Reads the 2xx answer of a request that did not ask for a stream. The ids of its tool calls are made
+/// from `seed`, which has to be random. Google's own finish reason is what is logged.
+pub fn read(body: [u8], route: gateway.types.Route, now_ms: i64, seed: u64) -> gateway.completion.Reply fails { gateway.completion.Fault } {
+    let doc = std.json.Doc.parse_bytes_with(body, gateway.completion.STRICT) catch { std.json.Bad { .. } => fail .Malformed }
+    let root = doc.root()
+    if !root.is_object() { fail .Malformed }
+    if gateway.completion.is_truthy(root.get("error")) { fail .Error }
+    if !gateway.completion.is_regular(root) { fail .Unsupported }
+    let p = Progress { seed }
+    let candidate = read_candidate(root, mut p)?
+    let said = candidate.said
+    let estimate = gateway.completion.estimate_tokens(gateway.js.utf16_len(said.content))
+    let usage = gateway.types.Usage { completion_tokens: .Some(estimate) }
+    if set_under(root, "usageMetadata") is .Some(node) {
+        let counts = read_counts(node, estimate)?
+        // Zero counts as unknown.
+        let completion = if counts.completion == 0 { estimate } else { counts.completion }
+        let prompt: Option<u64> = if counts.prompt is .Some(0) { .None } else { counts.prompt }
+        usage = gateway.types.Usage {
+            prompt_tokens: prompt
+            completion_tokens: .Some(completion)
+            total_tokens: if counts.prompt is .Some(asked) { .Some(asked + counts.completion + counts.tool_use) } else { .None }
+            reasoning_tokens: counts.reasoning
+            cached_tokens: counts.cached
+        }
+    }
+    let blocked = block_reason(root)
+    let reason: str = if blocked != "" { move blocked } else { candidate.reason ?? "" }
+    let content: Option<str> = if said.content.len() > 0 { .Some(std.text.from_utf8_lossy(said.content)) } else { .None }
+    let reasoning: Option<str> = if said.reasoning.len() > 0 { .Some(std.text.from_utf8_lossy(said.reasoning)) } else { .None }
+    let calls: Option<str> = .None
+    if said.call_count > 0 {
+        let list = std.bytes.Bytes.with_capacity(said.calls.len() + 2)
+        list.push_byte('[')
+        list.push_bytes(said.calls)
+        list.push_byte(']')
+        calls = .Some(list.into_str_lossy())
+    }
+    let json = std.bytes.Bytes.with_capacity(body.len() + 256)
+    json.push_str("{\"id\":\"chatcmpl-")
+    json.push_i64(now_ms)
+    json.push_str("\",\"object\":\"chat.completion\",\"created\":")
+    json.push_i64(now_ms / 1000)
+    json.push_str(",\"model\":")
+    gateway.js.push_str(mut json, route.label)
+    json.push_str(",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":")
+    if content is .Some(text) { gateway.js.push_str(mut json, text) } else { json.push_str("null") }
+    if reasoning is .Some(text) {
+        json.push_str(",\"reasoning\":")
+        gateway.js.push_str(mut json, text)
+    }
+    if calls is .Some(list) {
+        json.push_str(",\"tool_calls\":")
+        json.push_str(list)
+    }
+    if said.details.len() > 0 {
+        json.push_str(",\"reasoning_details\":[")
+        json.push_bytes(said.details)
+        json.push_byte(']')
+    }
+    json.push_str("},\"finish_reason\":")
+    gateway.js.push_str(mut json, client_reason(reason, said.call_count > 0, false))
+    // `gateway.completion.push` fills in the usage.
+    json.push_str("}],\"usage\":{}}")
+    let reply = gateway.completion.Reply.translated(
+        move json,
+        move content,
+        move reasoning,
+        move calls,
+        if reason == "" { .None } else { .Some(move reason) },
+        move usage,
+        gateway.js.utf16_len(body),
+    )
+    reply.bound_reasoning = said.bound.clone()
+    if root.get("usageMetadata") is .Some(node) { reply.served_tier = tier_in(node) }
+    reply
+}
+
+/// The signatures of the tool calls in an answer, to keep in Redis. `tool_calls` is
+/// [[gateway.completion.Reply.tool_calls]].
+pub fn signatures_in(tool_calls: str) -> Vec<Signature> {
+    let found: Vec<Signature> = []
+    let doc = std.json.Doc.parse_with(tool_calls, gateway.completion.STRICT) catch { std.json.Bad { .. } => return found }
+    let root = doc.root()
+    let items = root.elems()
+    while items.next(root) is .Some(call) {
+        if own_signature(call) is .Some(value) {
+            found.push(Signature { call_id: text_under(call, "id"), value: std.text.from_utf8_lossy(value) })
+        }
+    }
+    found
+}
+
+// ---------------------------------------------------------------------------
+// Streams
+// ---------------------------------------------------------------------------
+
+/// Handles one event of a stream: writes what the client gets for it and counts what it brought.
+pub fn on_event(mut s: gateway.stream.Stream, event: std.json.DocNode, mut out: std.bytes.Bytes) fails { gateway.completion.Fault } {
+    if !event.is_object() { fail .Unsupported }
+    if event.get("error") is .Some(error) && (error.is_object() || error.is_array()) { fail .Error }
+    if !gateway.completion.is_regular(event) { fail .Unsupported }
+    let p = Progress { seed: s.google.seed, calls: s.google.calls, signed: s.google.signed, offset: s.google.offset, stream_ms: .Some(s.now_ms) }
+    let candidate = read_candidate(event, mut p)?
+    let said = candidate.said
+    let reason = candidate.reason
+    let blocked = block_reason(event)
+    // The client's count estimates from the text before this event, the logged one from all of it.
+    let before: Option<Counts> = .None
+    let after: Option<Counts> = .None
+    if set_under(event, "usageMetadata") is .Some(node) {
+        let units = gateway.stream.response_size(s)
+        before = .Some(read_counts(node, gateway.completion.estimate_tokens(units))?)
+        after = .Some(read_counts(node, gateway.completion.estimate_tokens(units + gateway.js.utf16_len(said.content)))?)
+    }
+
+    let has_output = said.has_text || said.has_thought || said.call_count > 0 || said.all_signatures.len() > 0
+    let shown: Option<str> = .None
+    if has_output {
+        if reason is .Some(raw) { shown = .Some(client_reason(raw, said.call_count > 0, blocked != "")) }
+    } else if blocked != "" || (reason ?? "") != "" {
+        shown = .Some(client_reason(reason ?? "", false, blocked != ""))
+    }
+    let json = std.bytes.Bytes.with_capacity(512)
+    push_head(mut json, s, event)
+    push_choice(mut json, said, candidate.index, has_output, shown)
+    push_usage(mut json, before)
+    gateway.stream.push_chunk(mut s, json, mut out)
+    // Google's own reason is logged, unless it sent an empty one.
+    if shown is .Some(name) { s.finish_reason = .Some(name.clone()) }
+    if blocked != "" {
+        s.finish_reason = .Some(move blocked)
+    } else if reason is .Some(raw) && raw != "" {
+        s.finish_reason = .Some(move raw)
+    }
+    gateway.stream.add_content(mut s, said.content)
+    gateway.stream.add_reasoning(mut s, said.reasoning)
+    if said.call_count > 0 { log_calls(mut s, said.logged_calls)? }
+    if after is .Some(counts) { count(mut s, counts) }
+    if event.get("usageMetadata") is .Some(node) && tier_in(node) is .Some(tier) { s.served_tier = .Some(move tier) }
+    estimate(mut s)
+    s.google.seed = p.seed
+    s.google.calls = p.calls
+    s.google.signed = p.signed
+    s.google.offset = p.offset
+    for signature in said.signatures { s.google.signatures.push(signature.clone()) }
+    for id in said.bound { s.bound_reasoning.push(id.clone()) }
+}
+
+priv fn push_head(mut json: std.bytes.Bytes, s: gateway.stream.Stream, event: std.json.DocNode) {
+    json.push_str("{\"id\":")
+    if gateway.completion.present(event, "responseId") is .Some(id) {
+        gateway.completion.push_value(mut json, id)
+    } else {
+        json.push_str("\"chatcmpl-")
+        json.push_i64(s.now_ms)
+        json.push_byte('"')
+    }
+    json.push_str(",\"object\":\"chat.completion.chunk\",\"created\":")
+    json.push_i64(s.now_ms / 1000)
+    json.push_str(",\"model\":")
+    gateway.js.push_str(mut json, gateway.stream.label_of(s))
+}
+
+priv fn push_choice(mut json: std.bytes.Bytes, said: Said, index: u64, has_output: bool, reason: Option<str>) {
+    json.push_str(",\"choices\":[{\"index\":")
+    json.push_u64(index)
+    json.push_str(",\"delta\":{\"role\":\"assistant\"")
+    if has_output {
+        if said.details.len() > 0 {
+            json.push_str(",\"reasoning_details\":[")
+            json.push_bytes(said.details)
+            json.push_byte(']')
+        }
+        if said.has_text {
+            json.push_str(",\"content\":")
+            gateway.js.push_bytes(mut json, said.content)
+        }
+        if said.has_thought {
+            json.push_str(",\"reasoning\":")
+            gateway.js.push_bytes(mut json, said.reasoning)
+        }
+        if said.call_count > 0 {
+            json.push_str(",\"tool_calls\":[")
+            json.push_bytes(said.calls)
+            json.push_byte(']')
+        }
+        if said.all_signatures.len() > 0 {
+            json.push_str(",\"provider_extra\":{\"google\":{\"thought_signatures\":[")
+            json.push_bytes(said.all_signatures)
+            json.push_str("]}}")
+        }
+    }
+    json.push_str("},\"finish_reason\":")
+    if reason is .Some(name) { gateway.js.push_str(mut json, name) } else { json.push_str("null") }
+    json.push_str("}]")
+}
+
+/// What was read from a cache only shows at the end of the stream.
+priv fn push_usage(mut json: std.bytes.Bytes, counts: Option<Counts>) {
+    let .Some(c) = counts else {
+        json.push_str(",\"usage\":null}")
+        return
+    }
+    json.push_str(",\"usage\":{\"prompt_tokens\":")
+    json.push_u64(c.prompt ?? 0)
+    json.push_str(",\"completion_tokens\":")
+    json.push_u64(c.completion)
+    json.push_str(",\"total_tokens\":")
+    json.push_u64((c.prompt ?? 0) + c.completion + c.tool_use)
+    if c.reasoning is .Some(thoughts) {
+        json.push_str(",\"reasoning_tokens\":")
+        json.push_u64(thoughts)
+    }
+    json.push_str(",\"prompt_tokens_details\":{\"cached_tokens\":0}}}")
+}
+
+priv fn log_calls(mut s: gateway.stream.Stream, calls: [u8]) fails { gateway.completion.Fault } {
+    let list = std.bytes.Bytes.with_capacity(calls.len() + 2)
+    list.push_byte('[')
+    list.push_bytes(calls)
+    list.push_byte(']')
+    let doc = std.json.Doc.parse_bytes_with(list, gateway.completion.STRICT) catch { std.json.Bad { .. } => fail .Unsupported }
+    gateway.stream.add_calls(mut s, doc.root())?
+}
+
+/// Every event replaces the counts of the one before.
+priv fn count(mut s: gateway.stream.Stream, c: Counts) {
+    if c.prompt is .Some(_) { s.usage.prompt_tokens = c.prompt }
+    s.usage.completion_tokens = .Some(c.completion)
+    s.usage.total_tokens = .Some((c.prompt ?? 0) + c.completion + c.tool_use)
+    if c.reasoning is .Some(_) { s.usage.reasoning_tokens = c.reasoning }
+    if c.cached is .Some(_) { s.usage.cached_tokens = c.cached }
+}
+
+/// Once there is a finish reason, counts that are missing or zero are estimated.
+priv fn estimate(mut s: gateway.stream.Stream) {
+    if s.finish_reason is .None { return }
+    let has_prompt = (s.usage.prompt_tokens ?? 0) > 0
+    let has_completion = (s.usage.completion_tokens ?? 0) > 0
+    if has_prompt && has_completion { return }
+    if !has_prompt { s.usage.prompt_tokens = .Some(s.prompt_estimate) }
+    if !has_completion { s.usage.completion_tokens = .Some(gateway.completion.estimate_tokens(gateway.stream.response_size(s))) }
+    s.usage.total_tokens = .Some((s.usage.prompt_tokens ?? 0) + (s.usage.completion_tokens ?? 0))
+}

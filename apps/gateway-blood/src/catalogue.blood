@@ -11,55 +11,72 @@ pub struct Invalid {
 pub struct Catalogue {
     /// Namespaces the query cache keys shared with the TypeScript services.
     pub schema_cache_version: str,
-    pub app_version: str,
     pub models: Vec<gateway.types.Model>,
     pub providers: Vec<gateway.types.Provider>,
     priv model_index: Map<str, u64>,
     priv provider_index: Map<str, u64>,
-    /// Alias to whether it is virtual, meaning TypeScript routes it to the model it names.
-    priv aliases: Map<str, bool>,
+    priv aliases: Vec<Alias>,
+    pub agents: gateway.source.Agents = gateway.source.Agents {},
+}
+
+/// Another name of a model.
+pub struct Alias {
+    pub name: str,
+    pub model: str,
+    /// Whether requests may use it. TypeScript then routes them to the model it names.
+    pub virtual: bool,
 }
 
 pub fn parse(json: [u8]) -> Catalogue fails { std.json.Bad, Invalid } {
     let doc = std.json.Doc.parse_bytes(json)?
     let root = doc.root()
-    let models: Vec<gateway.types.Model> = []
-    let model_index: Map<str, u64> = Map.new()
     let model_nodes = array(root, "models")?
+    let models: Vec<gateway.types.Model> = Vec.with_capacity(model_nodes.len())
     for i in 0..model_nodes.len() {
         if model_nodes.at(i) is .Some(node) {
-            let model = parse_model(node)?
-            model_index.insert(model.id.clone(), i)
-            models.push(model)
+            models.push(parse_model(node)?)
         }
     }
     let providers: Vec<gateway.types.Provider> = []
-    let provider_index: Map<str, u64> = Map.new()
     let provider_nodes = array(root, "providers")?
     for i in 0..provider_nodes.len() {
         if provider_nodes.at(i) is .Some(node) {
-            let provider = parse_provider(node)?
-            provider_index.insert(provider.id.clone(), i)
-            providers.push(provider)
+            providers.push(parse_provider(node)?)
         }
     }
-    let aliases: Map<str, bool> = Map.new()
+    let aliases: Vec<Alias> = []
     let alias_nodes = array(root, "aliases")?
     for i in 0..alias_nodes.len() {
         if alias_nodes.at(i) is .Some(node) {
-            aliases.insert(text(node, "name")?, flag(node, "virtual")?)
+            aliases.push(Alias { name: text(node, "name")?, model: optional_text(node, "model")? ?? "", virtual: flag(node, "virtual")? })
         }
     }
-    Catalogue {
-        schema_cache_version: text(root, "schemaCacheVersion")?,
-        app_version: text(root, "appVersion")?,
-        models,
-        providers,
-        model_index,
-        provider_index,
-        aliases,
-    }
+    let catalogue = Catalogue.of(models, providers, aliases)
+    catalogue.schema_cache_version = text(root, "schemaCacheVersion")?
+    if root.get("agents") is .Some(node) { catalogue.agents = gateway.source.parse(node)? }
+    catalogue
 }
+
+/// A catalogue of these entries, without the versions.
+pub fn Catalogue.of(move models: Vec<gateway.types.Model>, move providers: Vec<gateway.types.Provider>, move aliases: Vec<Alias>) -> Catalogue {
+    let model_index: Map<str, u64> = Map.new()
+    for i in 0..models.len() { model_index.insert(models[i].id.clone(), i) }
+    let provider_index: Map<str, u64> = Map.new()
+    for i in 0..providers.len() { provider_index.insert(providers[i].id.clone(), i) }
+    Catalogue { schema_cache_version: "", models, providers, model_index, provider_index, aliases }
+}
+
+/// How many deployments are served here.
+pub fn Catalogue.native(c: Catalogue) -> u64 {
+    let n: u64 = 0
+    for model in c.models {
+        for mapping in model.providers { if mapping.native && gateway.costs.Prices.from_mapping(mapping) is .Some(_) { n += 1 } }
+    }
+    n
+}
+
+/// Where the model with this exact id stands in `models`.
+pub fn Catalogue.position(c: Catalogue, id: str) -> Option<u64> { c.model_index.lookup_str(id) }
 
 /// The model with this exact id; aliases do not match.
 pub fn Catalogue.model(c: Catalogue, id: str) -> Option<view gateway.types.Model> {
@@ -72,19 +89,27 @@ pub fn Catalogue.provider(c: Catalogue, id: str) -> Option<view gateway.types.Pr
     c.providers.get_view(i)
 }
 
-/// Whether some model lists `name` as an alias.
-pub fn Catalogue.is_alias(c: Catalogue, name: str) -> bool {
-    c.aliases.get_view_str(name).is_some()
+/// The model a virtual alias stands for.
+pub fn Catalogue.virtual_target(c: Catalogue, name: str) -> Option<view gateway.types.Model> from { c } {
+    for alias in c.aliases { if alias.virtual && alias.name == name { return c.model(alias.model) } }
+    .None
 }
 
-/// Whether `name` is an alias TypeScript routes, such as `jev-latest`.
-pub fn Catalogue.is_virtual_alias(c: Catalogue, name: str) -> bool {
-    c.aliases.get_view_str(name) is .Some(true)
+/// Every alias of a model, virtual or not.
+pub fn Catalogue.aliases_of(c: Catalogue, model: str) -> Vec<str> {
+    let names: Vec<str> = []
+    for alias in c.aliases { if alias.model == model { names.push(alias.name.clone()) } }
+    names
+}
+
+pub fn Catalogue.is_alias_of(c: Catalogue, name: str, model: str) -> bool {
+    for alias in c.aliases { if alias.name == name && alias.model == model { return true } }
+    false
 }
 
 priv fn parse_model(node: std.json.DocNode) -> gateway.types.Model fails { Invalid } {
-    let providers: Vec<gateway.types.Mapping> = []
     let mappings = array(node, "providers")?
+    let providers: Vec<gateway.types.Mapping> = Vec.with_capacity(mappings.len())
     for i in 0..mappings.len() {
         if mappings.at(i) is .Some(mapping) { providers.push(parse_mapping(mapping)?) }
     }
@@ -99,7 +124,22 @@ priv fn parse_model(node: std.json.DocNode) -> gateway.types.Model fails { Inval
 }
 
 priv fn parse_mapping(node: std.json.DocNode) -> gateway.types.Mapping fails { Invalid } {
+    let wire = parse_wire(text(node, "wire")?)?
+    let traits = node.get("wireTraits")
     gateway.types.Mapping {
+        routing: if node.get("routing") is .Some(found) { .Some(gateway.scores.parse_facts(found)?) } else { .None },
+        endpoint: if node.get("endpoint") is .Some(plan) { .Some(gateway.endpoint.parse_plan(plan)?) } else { .None },
+        wire,
+        framed: flag(node, "framed")?,
+        anthropic: if wire is .Anthropic && traits is .Some(found) { .Some(gateway.anthropic.parse_traits(found)?) } else { .None },
+        google: if wire is .Google && traits is .Some(found) { .Some(gateway.google.parse_traits(found)?) } else { .None },
+        responses: if wire is .Responses && traits is .Some(found) { .Some(gateway.responses.parse_traits(found)?) } else { .None },
+        converse: if wire is .Converse && traits is .Some(found) { .Some(gateway.converse.parse_traits(found)?) } else { .None },
+        openai: if wire is .OpenAi && traits is .Some(found) { .Some(gateway.chat_request.parse_traits(found)?) } else { .None },
+        dropped_parameters: texts(node, "droppedParameters")?,
+        takes_prefill: flag(node, "takesPrefill")?,
+        extras: if node.get("abilities") is .Some(found) { gateway.refuse.parse_extras(found)? } else { gateway.refuse.Extras {} },
+        prices: if node.get("prices") is .Some(found) { .Some(gateway.costs.parse_prices(found)?) } else { .None },
         provider_id: text(node, "providerId")?,
         external_id: text(node, "externalId")?,
         location: optional_text(node, "region")?,
@@ -110,26 +150,26 @@ priv fn parse_mapping(node: std.json.DocNode) -> gateway.types.Mapping fails { I
         context_size: optional_count(node, "contextSize")?,
         max_output: optional_count(node, "maxOutput")?,
         streaming: flag(node, "streaming")?,
-        vision: flag(node, "vision")?,
         tools: flag(node, "tools")?,
         json_output: flag(node, "jsonOutput")?,
         json_output_schema: flag(node, "jsonOutputSchema")?,
         reasoning: flag(node, "reasoning")?,
-        deferred_parameters: texts(node, "deferredParameters")?,
+        answers: if node.get("answers") is .Some(found) { .Some(parse_answers(found)?) } else { .None },
         max_temperature: optional_number(node, "maxTemperature")?,
-        tool_use: if node.get("toolUse") is .Some(use_node) { .Some(parse_tool_use(use_node)?) } else { .None },
         deactivated_at_ms: optional_time(node, "deactivatedAtMs")?,
         inference_location: optional_text(node, "inferenceLocation")?,
         native: flag(node, "native")?,
     }
 }
 
-priv fn parse_tool_use(node: std.json.DocNode) -> gateway.types.ToolUse fails { Invalid } {
-    gateway.types.ToolUse {
-        choices: texts(node, "choices")?,
-        sends_parallel_tool_calls: flag(node, "sendsParallelToolCalls")?,
-        takes_result_parts: flag(node, "takesResultParts")?,
-        replayed_reasoning: optional_text(node, "replayedReasoning")?,
+pub fn parse_wire(name: str) -> gateway.types.Wire fails { Invalid } {
+    match name {
+        "openai" => .OpenAi,
+        "responses" => .Responses,
+        "anthropic" => .Anthropic,
+        "google" => .Google,
+        "converse" => .Converse,
+        _ => fail Invalid { field: "wire" },
     }
 }
 
@@ -137,36 +177,47 @@ priv fn parse_provider(node: std.json.DocNode) -> gateway.types.Provider fails {
     gateway.types.Provider {
         id: text(node, "id")?,
         name: text(node, "name")?,
-        api_key_env: text(node, "apiKeyEnv")?,
-        base_url_env: optional_text(node, "baseUrlEnv")?,
-        default_base_url: optional_text(node, "defaultBaseUrl")?,
         forwards_safety_identifier: flag(node, "forwardsSafetyIdentifier")?,
-        native: if node.get("native") is .Some(traits) { .Some(parse_native(traits)?) } else { .None },
+        credentials: if node.get("credentials") is .Some(access) { .Some(gateway.endpoint.parse_access(access)?) } else { .None },
     }
 }
 
-priv fn parse_native(node: std.json.DocNode) -> gateway.types.NativeProvider fails { Invalid } {
-    gateway.types.NativeProvider {
-        chat_path: text(node, "chatPath")?,
-        sends_client_request_id: flag(node, "sendsClientRequestId")?,
-        traits: gateway.types.Traits {
-            reads_service_tier: flag(node, "readsServiceTier")?,
-            rebuilds_without_id: flag(node, "rebuildsWithoutId")?,
-            unwraps_json_fences: flag(node, "unwrapsJsonFences")?,
-            sums_total_tokens: flag(node, "sumsTotalTokens")?,
-            keeps_empty_reasoning: flag(node, "keepsEmptyReasoning")?,
-            maps_stream_finish_reasons: flag(node, "mapsStreamFinishReasons")?,
-            renames_tool_stops: flag(node, "renamesToolStops")?,
-        },
+/// The `answers` of a mapping, written by `scripts/export/answers.mjs`.
+pub fn parse_answers(node: std.json.DocNode) -> gateway.types.Traits fails { Invalid } {
+    gateway.types.Traits {
+        reasoning: flag(node, "reasoning")?,
+        reads_service_tier: flag(node, "readsServiceTier")?,
+        rebuilds_without_id: flag(node, "rebuildsWithoutId")?,
+        unwraps_json_fences: flag(node, "unwrapsJsonFences")?,
+        sums_total_tokens: flag(node, "sumsTotalTokens")?,
+        maps_stream_finish_reasons: flag(node, "mapsStreamFinishReasons")?,
+        renames_tool_stops: flag(node, "renamesToolStops")?,
+        renames_streamed_tool_stops: flag(node, "renamesStreamedToolStops")?,
+        keeps_finish_reasons: flag(node, "keepsFinishReasons")?,
+        reads_first_choice: flag(node, "readsFirstChoice")?,
+        needs_choices: flag(node, "needsChoices")?,
+        keeps_annotations: flag(node, "keepsAnnotations")?,
+        takes_typed_text: flag(node, "takesTypedText")?,
+        streams_typed_text: flag(node, "streamsTypedText")?,
+        ignores_cache_writes: flag(node, "ignoresCacheWrites")?,
+        reads_cache_creation: flag(node, "readsCacheCreation")?,
+        adds_orchestration: flag(node, "addsOrchestration")?,
+        logs_client_calls: flag(node, "logsClientCalls")?,
+        knows_typed_events: flag(node, "knowsTypedEvents")?,
+        drops_filter_event: flag(node, "dropsFilterEvent")?,
+        reads_sources: flag(node, "readsSources")?,
+        takes_back_calls: flag(node, "takesBackCalls")?,
+        splits_thinking: flag(node, "splitsThinking")?,
+        heals_json: flag(node, "healsJson")?,
     }
 }
 
-priv fn array(node: std.json.DocNode, field: str) -> std.json.DocNode from { node } fails { Invalid } {
+pub fn array(node: std.json.DocNode, field: str) -> std.json.DocNode from { node } fails { Invalid } {
     if node.get(field) is .Some(value) && value.is_array() { return value }
     fail Invalid { field: field.clone() }
 }
 
-priv fn texts(node: std.json.DocNode, field: str) -> Vec<str> fails { Invalid } {
+pub fn texts(node: std.json.DocNode, field: str) -> Vec<str> fails { Invalid } {
     let list = array(node, field)?
     let found: Vec<str> = []
     let items = list.elems()
@@ -177,35 +228,35 @@ priv fn texts(node: std.json.DocNode, field: str) -> Vec<str> fails { Invalid } 
     found
 }
 
-priv fn text(node: std.json.DocNode, field: str) -> str fails { Invalid } {
+pub fn text(node: std.json.DocNode, field: str) -> str fails { Invalid } {
     let .Some(value) = optional_text(node, field)? else { fail Invalid { field: field.clone() } }
     value
 }
 
-priv fn flag(node: std.json.DocNode, field: str) -> bool fails { Invalid } {
+pub fn flag(node: std.json.DocNode, field: str) -> bool fails { Invalid } {
     if node.get(field) is .Some(value) && value.as_bool() is .Some(set) { return set }
     fail Invalid { field: field.clone() }
 }
 
-priv fn optional_text(node: std.json.DocNode, field: str) -> Option<str> fails { Invalid } {
+pub fn optional_text(node: std.json.DocNode, field: str) -> Option<str> fails { Invalid } {
     let .Some(value) = node.get(field) else { return .None }
     let .Some(found) = value.as_str() else { fail Invalid { field: field.clone() } }
     .Some(found)
 }
 
-priv fn optional_count(node: std.json.DocNode, field: str) -> Option<u64> fails { Invalid } {
+pub fn optional_count(node: std.json.DocNode, field: str) -> Option<u64> fails { Invalid } {
     let .Some(value) = node.get(field) else { return .None }
     let .Some(found) = value.as_u64() else { fail Invalid { field: field.clone() } }
     .Some(found)
 }
 
-priv fn optional_number(node: std.json.DocNode, field: str) -> Option<f64> fails { Invalid } {
+pub fn optional_number(node: std.json.DocNode, field: str) -> Option<f64> fails { Invalid } {
     let .Some(value) = node.get(field) else { return .None }
     let .Some(found) = value.as_f64() else { fail Invalid { field: field.clone() } }
     .Some(found)
 }
 
-priv fn optional_time(node: std.json.DocNode, field: str) -> Option<i64> fails { Invalid } {
+pub fn optional_time(node: std.json.DocNode, field: str) -> Option<i64> fails { Invalid } {
     let .Some(value) = node.get(field) else { return .None }
     let .Some(found) = value.as_i64() else { fail Invalid { field: field.clone() } }
     .Some(found)

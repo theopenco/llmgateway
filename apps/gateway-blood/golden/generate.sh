@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
 # Records what the compiled TypeScript gateway does and thins it (thin.mjs) into testdata/*.json.
-#   golden/generate.sh [costs|data|route|transform|tools|all]     TESTDATA=<folder> writes elsewhere
+#   golden/generate.sh [costs|data|source|request|endpoint|failure|answer|anthropic|google|converse|responses|refuse|route|transform|tools|all]     TESTDATA=<folder> writes elsewhere
 # Needs `dev/stack.sh up` with the schema and the seed in it, a built apps/gateway and catalogue.json.
 # Redis, provider and gateway are its own (ports 14401-14404); scratch is .context/blood/golden.
 # testdata/captured/ is input that was recorded once from a running gateway and is never rewritten.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 case "${1:-all}" in
-all) parts=(costs data route transform tools) ;;
-costs | data | route | transform | tools) parts=("$1") ;;
+all) parts=(costs data source request endpoint failure answer anthropic google converse responses refuse route transform tools) ;;
+costs | data | source | request | endpoint | failure | answer | anthropic | google | converse | responses | refuse | route | transform | tools) parts=("$1") ;;
 *)
-	echo "usage: generate.sh [costs|data|route|transform|tools|all]" >&2
+	echo "usage: generate.sh [costs|data|source|request|endpoint|failure|answer|anthropic|google|converse|responses|refuse|route|transform|tools|all]" >&2
 	exit 2
 	;;
 esac
@@ -51,7 +51,8 @@ costs() {
 	node "$here/costs/capture-rows.mjs"
 	kill "$provider" "$gateway"
 	wait "$provider" "$gateway" || true
-	for name in costs discounts rows; do node "$here/costs/golden-$name.mjs"; done
+	node "$here/costs/capture-ends.mjs"
+	for name in costs prices discounts rows; do node "$here/costs/golden-$name.mjs"; done
 }
 
 data() {
@@ -59,9 +60,60 @@ data() {
 	for name in queries limits audit; do node "$here/data/$name.mjs"; done
 }
 
+refuse() {
+	# schema.mjs also writes src/request_schema.blood. capture.mjs starts gateways of its own. Their output is
+	# thinned apart, because the raw answers are kept as they are.
+	local full="$scratch/refuse"
+	mkdir -p "$full"
+	for name in schema budgets capture; do GOLDEN_OUT="$full" node "$here/refuse/$name.mjs"; done
+	node "$here/refuse/thin.mjs" "$full" "$TESTDATA"
+}
+
+source() {
+	TESTDATA="$TESTDATA" node "$here/source/generate.mjs"
+}
+
 route() {
-	node "$here/route/generate.mjs"
-	node "$here/route/record.mjs"
+	for name in conversations flows; do node "$here/route/$name.mjs"; done
+}
+
+request() {
+	# Small enough to need no thinning. verify.mjs then sends every ninth body through the whole gateway.
+	TESTDATA="$TESTDATA" node "$here/request/generate.mjs"
+	node "$here/request/verify.mjs" "${VERIFY_STEP:-9}"
+}
+
+endpoint() {
+	# Stubs the database, Redis and Google. GOLDEN_SCALE and GOLDEN_SEED make it try more and others.
+	node "$here/endpoint/generate.mjs"
+}
+
+failure() {
+	# Takes the tenants parity/lib/seed.mjs makes.
+	for name in classify answers; do node "$here/failure/$name.mjs"; done
+}
+
+anthropic() {
+	# scenes.mjs stops when the whole gateway sends another body than bodies.mjs wrote down.
+	node "$here/anthropic/bodies.mjs" "$GOLDEN_OUT"
+	node "$here/anthropic/scenes.mjs" "$GOLDEN_OUT"
+}
+
+google() {
+	GATEWAY_RATE_LIMITS_ENABLED=false node "$here/google/generate.mjs"
+}
+
+converse() {
+	GATEWAY_RATE_LIMITS_ENABLED=false node "$here/converse/generate.mjs"
+}
+
+responses() {
+	GATEWAY_RATE_LIMITS_ENABLED=false node "$here/responses/generate.mjs"
+}
+
+answer() {
+	# Every way of reading times every answer: about five minutes.
+	GATEWAY_RATE_LIMITS_ENABLED=false LOG_LEVEL=fatal node "$here/answer/generate.mjs"
 }
 
 transform() {

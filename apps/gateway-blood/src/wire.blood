@@ -1,0 +1,99 @@
+/// Sends a request to the module of the API its route speaks.
+namespace gateway.wire
+
+/// Whether the route's module sends `req` exactly as TypeScript does.
+pub fn takes(req: gateway.types.ChatRequest, route: gateway.types.Route) -> bool {
+    match route.mapping.wire {
+        .OpenAi => gateway.chat_request.takes(req, route),
+        .Responses => gateway.responses.takes(req, route),
+        .Anthropic => gateway.anthropic.takes(req, route),
+        .Google => gateway.google.takes(req, route),
+        .Converse => gateway.converse.takes(req, route),
+    }
+}
+
+/// Whether the deployment takes Anthropic's `effort`.
+pub fn takes_effort(route: gateway.types.Route) -> bool { route.mapping.extras.effort }
+
+/// Appends the body for the provider.
+pub fn push_body(mut out: std.bytes.Bytes, req: gateway.types.ChatRequest, route: gateway.types.Route, with: gateway.types.Outgoing) {
+    match route.mapping.wire {
+        .OpenAi => gateway.chat_request.push_body(mut out, req, route, with),
+        .Responses => gateway.responses.push_body(mut out, req, route, with),
+        .Anthropic => gateway.anthropic.push_body(mut out, req, route, with),
+        .Google => gateway.google.push_body(mut out, req, route, with),
+        .Converse => gateway.converse.push_body(mut out, req, route, with),
+    }
+}
+
+/// Appends the header lines that depend on the request.
+pub fn push_headers(mut out: std.bytes.Bytes, req: gateway.types.ChatRequest, route: gateway.types.Route, with: gateway.types.Outgoing) {
+    match route.mapping.wire {
+        .OpenAi => {},
+        .Responses => gateway.responses.push_headers(mut out, req, route, with),
+        .Anthropic => gateway.anthropic.push_headers(mut out, req, route, with),
+        .Google => gateway.google.push_headers(mut out, req, route, with),
+        .Converse => gateway.converse.push_headers(mut out, req, route, with),
+    }
+}
+
+/// The caller's sampling parameters as far as the deployment gets them, which is also how they are logged.
+pub fn sampling(req: gateway.types.ChatRequest, route: gateway.types.Route) -> gateway.chat_request.Sampling {
+    let kept = gateway.chat_request.sampling(req, route.mapping)
+    if route.mapping.wire is .Anthropic {
+        let own = gateway.anthropic.sampling(req, route.mapping)
+        kept.temperature = own.temperature
+        kept.top_p = own.top_p
+    }
+    kept
+}
+
+/// The output limit in the body, which can be higher than what the caller asked for. It sizes the spend
+/// hold.
+pub fn sent_max_tokens(req: gateway.types.ChatRequest, route: gateway.types.Route) -> Option<f64> {
+    match route.mapping.wire {
+        .OpenAi => {
+            let (limit, _) = gateway.chat_request.sent_max_tokens(req, route.mapping)
+            limit
+        },
+        .Responses => gateway.responses.sent_max_tokens(req, route),
+        .Anthropic => .Some(gateway.anthropic.max_tokens(req, route.mapping)),
+        .Google => gateway.chat_request.sampling(req, route.mapping).max_tokens,
+        .Converse => gateway.converse.max_tokens(req, route.mapping),
+    }
+}
+
+/// The same when it is called `max_tokens` in the body. Only then TypeScript holds it against what the
+/// deployment can write.
+pub fn named_max_tokens(req: gateway.types.ChatRequest, route: gateway.types.Route) -> Option<f64> {
+    match route.mapping.wire {
+        .OpenAi => {
+            let (limit, named) = gateway.chat_request.sent_max_tokens(req, route.mapping)
+            if named { limit } else { .None }
+        },
+        .Anthropic => .Some(gateway.anthropic.max_tokens(req, route.mapping)),
+        _ => .None,
+    }
+}
+
+/// The effort the body asks for, shown to a client that asked for one itself. `None` prints as null.
+pub fn applied_effort(req: gateway.types.ChatRequest, route: gateway.types.Route) -> Option<str> {
+    match route.mapping.wire {
+        .OpenAi => gateway.chat_request.applied_effort(req, route.mapping),
+        .Responses => gateway.responses.applied_effort(req, route),
+        .Anthropic => gateway.anthropic.applied_effort(req, route.mapping),
+        .Google => gateway.google.applied_effort(req, route),
+        .Converse => gateway.converse.applied_effort(req, route),
+    }
+}
+
+/// Reads a whole 2xx answer. `seed` is random, for ids the provider leaves out.
+pub fn read(body: [u8], route: gateway.types.Route, now_ms: i64, seed: u64) -> gateway.completion.Reply fails { gateway.completion.Fault } {
+    match route.mapping.wire {
+        .OpenAi => gateway.completion.read(body, route.traits)?,
+        .Responses => gateway.responses.read(body, route, now_ms)?,
+        .Anthropic => gateway.anthropic.read(body, route, now_ms)?,
+        .Google => gateway.google.read(body, route, now_ms, seed)?,
+        .Converse => gateway.converse.read(body, route, now_ms)?,
+    }
+}

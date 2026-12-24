@@ -1,0 +1,704 @@
+/// Everything the gateway answers without calling a provider: the words of each refusal, the bytes of the
+/// answer, and what the refusal leaves in the log and in Redis. A request that asked for a stream gets
+/// the same JSON.
+///
+/// Refusals with more to them than their words live beside the check: [[gateway.rows]],
+/// [[gateway.budget]], [[gateway.limits]], [[gateway.spend]], [[gateway.names]], [[gateway.iam]].
+namespace gateway.refuse
+
+priv fn plain(status: u16, message: str) -> gateway.auth.Refusal { gateway.auth.Refusal { status, message: message.clone() } }
+
+/// A refusal that chat.ts never hears of.
+priv fn unseen(status: u16, message: str) -> gateway.auth.Refusal {
+    gateway.auth.Refusal { status, message: message.clone(), early: true }
+}
+
+// ---------------------------------------------------------------------------
+// Before anyone looks at the caller
+// ---------------------------------------------------------------------------
+
+/// The content type is missing or does not contain `application/json`.
+pub fn wrong_content_type() -> gateway.auth.Refusal { unseen(415, "Unsupported Media Type: Content-Type must be application/json") }
+
+pub fn nul_character() -> gateway.auth.Refusal {
+    unseen(400, "The request contains a NUL character (\\u0000), which is not supported. Remove it and try again.")
+}
+
+pub fn nested_too_deeply() -> gateway.auth.Refusal {
+    unseen(400, "The request body is nested too deeply. At most 256 levels of objects and arrays are supported.")
+}
+
+pub fn malformed_json() -> gateway.auth.Refusal { unseen(400, "Malformed JSON in request body") }
+
+/// The body does not fit the schema.
+pub fn invalid_parameters() -> gateway.auth.Refusal {
+    gateway.auth.Refusal { status: 400, message: "Invalid request parameters", code: .Some("invalid_parameters"), early: true }
+}
+
+/// `x-source` is no name.
+pub fn bad_source() -> gateway.auth.Refusal {
+    unseen(400, "Invalid x-source header: only alphanumeric characters, hyphens, dots, and slashes are allowed")
+}
+
+// ---------------------------------------------------------------------------
+// The caller
+// ---------------------------------------------------------------------------
+
+/// Neither header holds a token.
+pub fn no_key() -> gateway.auth.Refusal {
+    plain(401, "Unauthorized: No API key provided. Expected 'Authorization: Bearer your-api-token' header or 'x-api-key: your-api-token' header")
+}
+
+// ---------------------------------------------------------------------------
+// What the model and its provider take
+// ---------------------------------------------------------------------------
+
+/// `routing` was set and a provider was named.
+pub fn routing_with_provider() -> gateway.auth.Refusal {
+    plain(400, "The `routing` strategy is only supported for model-id routing and cannot be combined with a specific provider. Remove the provider prefix from `model` to use a routing strategy, or drop the `routing` field.")
+}
+
+/// What went wrong is nothing the caller can do something about. `app.onError` says no more.
+pub fn unexpected() -> gateway.auth.Refusal { plain(500, "Internal Server Error") }
+
+/// The project uses its own keys only and has none that fits.
+pub fn no_provider_key(provider: str) -> gateway.auth.Refusal {
+    plain(400, "No API key set for provider: $provider. Please add a provider key in your settings or add credits and switch to credits or hybrid mode.")
+}
+
+/// `max_tokens` against the most the chosen deployment writes. `effective` is for the value in the
+/// prepared body, which request preparation may have raised.
+pub fn max_tokens(asked: f64, most: Option<u64>, model: str, effective: bool) -> Option<gateway.auth.Refusal> {
+    let .Some(limit) = most else { return .None }
+    if !(asked > limit.to_f64()) { return .None }
+    let what = if effective { "effective" } else { "requested" }
+    .Some(plain(400, "The $what max_tokens (${gateway.limits.number_text(asked)}) exceeds the maximum output tokens allowed for model $model ($limit)"))
+}
+
+/// The deployment cannot stream.
+pub fn no_streaming(model: str, provider: str) -> gateway.auth.Refusal {
+    plain(400, "Model $model with provider $provider does not support streaming")
+}
+
+/// The deployment does not take Anthropic's `effort`.
+pub fn no_effort(model: str, provider: str) -> gateway.auth.Refusal {
+    plain(400, "Model $model with provider $provider does not support the effort parameter. Try using provider 'anthropic' instead.")
+}
+
+/// What the catalogue says a deployment can do beyond the flags of [[gateway.types.Mapping]].
+pub struct Extras {
+    pub verbosity: bool = false,
+    /// Takes `reasoning.max_tokens`, if only to switch thinking on.
+    pub reasoning_budget: bool = false,
+    /// The `reasoning.mode`s it has.
+    pub reasoning_modes: Vec<str> = [],
+    /// Takes Anthropic's `effort`, see [[no_effort]].
+    pub effort: bool = false,
+}
+
+/// The `abilities` of a mapping, written by `scripts/export/abilities.mjs`.
+pub fn parse_extras(node: std.json.DocNode) -> Extras fails { gateway.catalogue.Invalid } {
+    Extras {
+        verbosity: gateway.catalogue.flag(node, "verbosity")?,
+        reasoning_budget: gateway.catalogue.flag(node, "reasoningBudget")?,
+        reasoning_modes: gateway.catalogue.texts(node, "reasoningModes")?,
+        effort: gateway.catalogue.flag(node, "effort")?,
+    }
+}
+
+/// What a deployment can do, as far as TypeScript checks it before it routes.
+@derive(Copy, Eq, Show)
+pub struct Abilities {
+    /// Goes on with a conversation that ends with an answer.
+    pub prefill: bool = false,
+    pub json_output: bool = false,
+    pub json_schema: bool = false,
+    pub reasoning: bool = false,
+    pub verbosity: bool = false,
+    /// Takes `reasoning.max_tokens`.
+    pub reasoning_budget: bool = false,
+    /// Has `reasoning.mode` `standard` or `pro`.
+    pub standard_mode: bool = false,
+    pub pro_mode: bool = false,
+    pub tools: bool = false,
+}
+
+/// What a request asks for.
+@derive(Copy, Eq, Show)
+pub struct Asked {
+    pub prefill: bool = false,
+    /// `response_format.type` is `json_object`.
+    pub json_output: bool = false,
+    /// `response_format.type` is `json_schema`.
+    pub json_schema: bool = false,
+    pub reasoning_effort: bool = false,
+    pub verbosity: bool = false,
+    pub reasoning_budget: bool = false,
+    /// `reasoning.mode`.
+    pub standard_mode: bool = false,
+    pub pro_mode: bool = false,
+    /// Whether `tools`, even an empty list, or `tool_choice` was sent.
+    pub tools: bool = false,
+}
+
+/// What one deployment can do.
+pub fn Abilities.of(mapping: gateway.types.Mapping) -> Abilities {
+    Abilities {
+        prefill: mapping.takes_prefill,
+        json_output: mapping.json_output,
+        json_schema: mapping.json_output_schema,
+        reasoning: mapping.reasoning,
+        verbosity: mapping.extras.verbosity,
+        reasoning_budget: mapping.extras.reasoning_budget,
+        standard_mode: mapping.extras.reasoning_modes.any({ mode => mode == "standard" }),
+        pro_mode: mapping.extras.reasoning_modes.any({ mode => mode == "pro" }),
+        tools: mapping.tools,
+    }
+}
+
+/// Both abilities together: what one of two deployments can do.
+pub fn Abilities.or(a: Abilities, b: Abilities) -> Abilities {
+    Abilities {
+        prefill: a.prefill || b.prefill,
+        json_output: a.json_output || b.json_output,
+        json_schema: a.json_schema || b.json_schema,
+        reasoning: a.reasoning || b.reasoning,
+        verbosity: a.verbosity || b.verbosity,
+        reasoning_budget: a.reasoning_budget || b.reasoning_budget,
+        standard_mode: a.standard_mode || b.standard_mode,
+        pro_mode: a.pro_mode || b.pro_mode,
+        tools: a.tools || b.tools,
+    }
+}
+
+/// `validateModelCapabilities` for text: refuses what none of the deployments can do. `able` joins those
+/// of the provider the caller named, else all that are active. Each ability is checked for itself, so
+/// two deployments may share the work here and still leave the request without a provider later. For
+/// `auto` only JSON mode is checked.
+pub fn unsupported(asked: Asked, able: Abilities, model: str, provider: Option<str>) -> Option<gateway.auth.Refusal> {
+    let chosen = model != "auto"
+    if chosen && asked.prefill && !able.prefill {
+        if provider is .Some(name) {
+            return .Some(plain(400, "Provider $name does not support a conversation ending on an assistant message for model $model. End the conversation with a user or tool message, or use another provider."))
+        }
+        return .Some(plain(400, "Model $model does not support a conversation ending on an assistant message. End the conversation with a user or tool message."))
+    }
+    if asked.json_output && !able.json_output {
+        return .Some(plain(400, "Model $model does not support JSON output mode"))
+    }
+    if !chosen { return .None }
+    if asked.json_schema && !able.json_schema {
+        return .Some(plain(400, "Model $model does not support JSON schema output mode"))
+    }
+    if asked.reasoning_effort && !able.reasoning {
+        return .Some(plain(400, "Model $model does not support reasoning. Remove the reasoning_effort parameter or use a reasoning-capable model."))
+    }
+    if asked.verbosity && !able.verbosity {
+        return .Some(plain(400, "Model $model does not support the verbosity parameter. Remove the verbosity parameter or use a model that supports it (OpenAI GPT-5 and later)."))
+    }
+    if asked.reasoning_budget && !able.reasoning_budget {
+        return .Some(plain(400, "Model $model does not support reasoning.max_tokens. Remove the reasoning.max_tokens parameter or use a model that supports explicit reasoning token budgets (Anthropic or Google thinking models)."))
+    }
+    if (asked.standard_mode && !able.standard_mode) || (asked.pro_mode && !able.pro_mode) {
+        let mode = if asked.pro_mode { "pro" } else { "standard" }
+        return .Some(plain(400, "Model $model does not support reasoning.mode \"$mode\". Remove the reasoning.mode parameter or use a model whose reasoning_modes on /v1/models include it."))
+    }
+    if asked.tools && !able.tools {
+        return .Some(plain(400, "Model $model does not support tool calls. Remove the tools/tool_choice parameter or use a tool-capable model."))
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// The answer
+// ---------------------------------------------------------------------------
+
+/// `getOpenAIErrorMeta`: the type and code that belong to a status.
+priv fn meaning(status: u16) -> (view str, Option<view str>) {
+    match status {
+        401 => ("invalid_request_error", .Some("invalid_api_key")),
+        402 => ("invalid_request_error", .Some("billing_error")),
+        403 => ("invalid_request_error", .Some("permission_denied")),
+        404 => ("invalid_request_error", .Some("not_found")),
+        408 | 504 => ("timeout_error", .Some("timeout")),
+        413 => ("invalid_request_error", .Some("request_too_large")),
+        415 => ("invalid_request_error", .Some("unsupported_media_type")),
+        429 => ("rate_limit_error", .Some("rate_limit_exceeded")),
+        499 => ("invalid_request_error", .Some("request_cancelled")),
+        529 => ("overloaded", .Some("overloaded")),
+        _ => (if status >= 500 { "api_error" } else { "invalid_request_error" }, .None),
+    }
+}
+
+/// `error.code` of the answer.
+pub fn code_of(refusal: gateway.auth.Refusal) -> Option<str> {
+    if refusal.code is .Some(code) { return .Some(code.clone()) }
+    let (_, code) = meaning(refusal.status)
+    if code is .Some(known) { .Some(known.to_owned()) } else { .None }
+}
+
+priv fn push_text(mut out: std.bytes.Bytes, name: str, value: Option<str>) {
+    out.push_str(name)
+    if value is .Some(text) { gateway.js.push_str(mut out, text) } else { out.push_str("null") }
+}
+
+/// Appends the JSON body.
+priv fn push_body(mut out: std.bytes.Bytes, refusal: gateway.auth.Refusal) {
+    let (kind, _) = meaning(refusal.status)
+    out.push_str("{\"error\":{\"message\":")
+    gateway.js.push_str(mut out, refusal.message)
+    out.push_str(",\"type\":")
+    gateway.js.push_str(mut out, refusal.kind ?? kind.clone())
+    if refusal.has_param { push_text(mut out, ",\"param\":", refusal.param) }
+    push_text(mut out, ",\"code\":", code_of(refusal))
+    out.push_str("}}")
+}
+
+/// Node.js's words for a status.
+priv fn reason(status: u16) -> view str {
+    match status {
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        402 => "Payment Required",
+        403 => "Forbidden",
+        404 => "Not Found",
+        408 => "Request Timeout",
+        409 => "Conflict",
+        410 => "Gone",
+        413 => "Payload Too Large",
+        415 => "Unsupported Media Type",
+        422 => "Unprocessable Entity",
+        429 => "Too Many Requests",
+        500 => "Internal Server Error",
+        501 => "Not Implemented",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        // Also for 499 and 529, which are nobody's standard.
+        _ => "unknown",
+    }
+}
+
+/// What the headers of the answer say about the request.
+priv struct Reply {
+    /// The value of `x-cloud-trace-context`, and the trace in it.
+    pub trace_context: view str,
+    pub trace_id: view str,
+    /// `None` for a refusal that came before chat.ts saw the request and left no row in the log.
+    pub request_id: Option<view str> = .None,
+    /// The headers of the request window, if it let the request in.
+    pub rate: Option<gateway.limits.RateHeaders> = .None,
+}
+
+/// Appends the whole answer but for the lines Node.js ends every head with: `date`, a whole line, and
+/// `connection`, the connection headers and the empty line.
+priv fn push_answer(mut out: std.bytes.Bytes, refusal: gateway.auth.Refusal, about: Reply, date: str, connection: str) {
+    let json = std.bytes.Bytes.with_capacity(256)
+    push_body(mut json, refusal)
+    out.push_str("HTTP/1.1 ${refusal.status} ${reason(refusal.status)}\r\n")
+    push_headers(mut out, refusal, about)
+    // Once the logging middleware has read the answer, Hono names its length itself.
+    out.push_str(if logs_row(refusal) && refusal.logged.is_none() { "content-length: " } else { "Content-Length: " })
+    out.push_u64(json.len())
+    out.push_str("\r\n")
+    out.push_str(date)
+    out.push_str(connection)
+    out.push_bytes(json)
+}
+
+/// Appends the headers from `content-type` to `x-trace-id`, sorted by name as Hono sends them.
+priv fn push_headers(mut out: std.bytes.Bytes, refusal: gateway.auth.Refusal, about: Reply) {
+    let limited = refusal.limited ?? gateway.limits.Limited {}
+    out.push_str("content-type: application/json\r\n")
+    gateway.limits.push_limited_headers(mut out, about.rate, limited)
+    push_line(mut out, "x-cloud-trace-context: ", about.trace_context)
+    gateway.limits.push_x_limited_headers(mut out, about.rate, limited)
+    if about.request_id is .Some(id) { push_line(mut out, "x-request-id: ", id) }
+    push_line(mut out, "x-trace-id: ", about.trace_id)
+}
+
+priv fn push_line(mut out: std.bytes.Bytes, name: str, value: str) {
+    out.push_str(name)
+    out.push_str(value)
+    out.push_str("\r\n")
+}
+
+// ---------------------------------------------------------------------------
+// What it leaves behind
+// ---------------------------------------------------------------------------
+
+/// Whether the refusal may leave a row in the log. It does when the key and its project were found,
+/// whatever state they are in, and [[is_sampled]] agrees. Failures of the gateway itself are logged only
+/// where chat.ts does it.
+priv fn logs_row(refusal: gateway.auth.Refusal) -> bool {
+    refusal.logged.is_some() || (refusal.status >= 400 && refusal.status < 500)
+}
+
+/// Rows a key may leave per minute with status 429.
+const SAMPLE_SIZE: i64 = 10
+
+/// Counts a 429 in the sample of its key, before its row is written. `None` for a refusal that is
+/// always logged.
+priv fn sample_commands(refusal: gateway.auth.Refusal, api_key_id: str) -> Option<Vec<Vec<str>>> {
+    if refusal.status != 429 || refusal.logged.is_some() { return .None }
+    let key = "client_error_log:429:$api_key_id"
+    .Some([["set", key.clone(), "0", "EX", "60", "NX"], ["incr", key]])
+}
+
+/// Whether the reply to the second of [[sample_commands]] still allows a row. An unusable reply does.
+priv fn is_sampled(count: Option<i64>) -> bool { (count ?? 0) <= SAMPLE_SIZE }
+
+/// The values of a refusal's log row that depend on it. `usedProvider` is `llmgateway` and every count
+/// and cost is null or zero, but the two ways to log one differ in the fields they set and their order.
+///
+/// A row chat.ts writes (`logGatewayRejection`) carries the parameters of the request, `requestedModel` and
+/// `requestedProvider` as resolved, an empty `usedModel` and whether a stream was asked for. The other form
+/// (`logGatewayClientError`) knows only the raw body: both model fields hold its `model`, no parameters,
+/// `streamed` false.
+@derive(Eq, Show)
+priv struct Row {
+    pub finish_reason: str,
+    /// `errorCategory`.
+    pub category: str,
+    /// `errorDetails`: status code, status text, response text and cause.
+    pub status: u16,
+    pub status_text: str,
+    pub response_text: str,
+    pub cause: str,
+    /// UTF-16 length of the message, or 0.
+    pub response_size: u64,
+}
+
+/// `blocked` is [[gateway.rows.Organization.blocked]] of the organization in the cache.
+priv fn row(refusal: gateway.auth.Refusal, blocked: Option<gateway.auth.Refusal>) -> Row {
+    if refusal.logged is .Some(own) {
+        return Row {
+            finish_reason: own.finish_reason.clone(),
+            category: if own.finish_reason == "gateway_error" { "gateway" } else { category(refusal.status) },
+            status: refusal.status,
+            status_text: own.status_text.clone(),
+            response_text: own.response_text.clone() ?? refusal.message.clone(),
+            cause: own.cause.clone(),
+            response_size: 0,
+        }
+    }
+    let kind = category(refusal.status)
+    if refusal.limited is .Some(limited) && limited.policy is .Some(.Concurrency) { kind = "concurrency_limit" }
+    if blocked is .Some(block) && block.status == refusal.status && block.message == refusal.message {
+        kind = if block.status == 410 { "account_disabled" } else { "account_review" }
+    }
+    Row {
+        finish_reason: "client_error",
+        category: kind,
+        status: refusal.status,
+        status_text: if refusal.status == 400 { "Bad Request" } else { "Request Rejected" },
+        response_text: refusal.message.clone(),
+        cause: code_of(refusal) ?? "gateway_rejection",
+        response_size: gateway.js.utf16_len(refusal.message),
+    }
+}
+
+/// `getLogErrorCategory` for the gateway's own refusals.
+priv fn category(status: u16) -> str {
+    match status {
+        401 => "authentication",
+        402 => "billing",
+        403 | 410 => "permission",
+        429 => "rate_limit",
+        _ => if status >= 500 { "gateway" } else { "validation" },
+    }
+}
+
+/// What the row of a refusal takes from the body as it was sent, unchecked.
+@derive(Eq, Show)
+pub struct Raw {
+    /// `usedModel` and `requestedModel`.
+    pub model: str = "unknown",
+    pub messages_json: str = "[]",
+    /// `params.safety_identifier`; without it `params` is null.
+    pub safety_identifier: Option<str> = .None,
+}
+
+/// Longest end-user identifier that is logged, in characters.
+const MAX_IDENTIFIER: u64 = 128
+
+/// Reads the body for the row of a refusal. For one that came before the body was read (429 of the
+/// organization's limits, 415), and for a body that is no JSON, use the defaults.
+pub fn raw(body: [u8]) -> Raw {
+    let found = Raw {}
+    let options = std.json.ParseOptions { max_depth: 256, surrogates: .Replace }
+    // Of a body that nests deeper TypeScript keeps the texts at the top.
+    let deep = gateway.validate.is_too_deep(body)
+    if deep { options.max_depth = body.len() }
+    let doc = std.json.Doc.parse_bytes_with(body, options) catch { std.json.Bad { .. } => return found }
+    let root = doc.root()
+    if text_at(root, "model") is .Some(model) { found.model = without_nul(model) }
+    if !deep && root.get("messages") is .Some(messages) && messages.is_array() {
+        let json = std.bytes.Bytes.with_capacity(messages.raw_bytes().len())
+        gateway.js.push_node(mut json, messages)
+        found.messages_json = storable(json)
+    }
+    let identifier = text_at(root, "safety_identifier")
+    if !is_present(root, "safety_identifier") { identifier = text_at(root, "user") }
+    if identifier is .Some(text) && !text.is_empty() && text.char_count() <= MAX_IDENTIFIER {
+        found.safety_identifier = .Some(without_nul(text))
+    }
+    found
+}
+
+priv fn text_at(root: std.json.DocNode, key: str) -> Option<str> {
+    if root.get(key) is .Some(node) { node.as_str() } else { .None }
+}
+
+priv fn is_present(root: std.json.DocNode, key: str) -> bool {
+    if root.get(key) is .Some(node) { !node.is_null() } else { false }
+}
+
+priv fn without_nul(text: str) -> str { if text.contains("\0") { text.replace("\0", "") } else { text.clone() } }
+
+/// `toStorableJson`: JSON without escaped NULs, which Postgres cannot store.
+priv fn storable(json: std.bytes.Bytes) -> str {
+    let bytes = json.view_of()
+    if !gateway.validate.holds_nul(bytes) { return std.bytes.to_str(bytes) ?? "[]" }
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    let at: u64 = 0
+    while at < bytes.len() {
+        if bytes[at] != '\\' || at + 1 >= bytes.len() {
+            out.push_byte(bytes[at])
+            at += 1
+        } else if std.bytes.starts_with(bytes[at..], b"\\u0000") {
+            at += 6
+        } else {
+            out.push_bytes(bytes[at..(at + 2)])
+            at += 2
+        }
+    }
+    out.into_str_lossy()
+}
+
+// ---------------------------------------------------------------------------
+// Step by step
+// ---------------------------------------------------------------------------
+
+/// What is known of a refused request. The same values go to every call of [[Leaving]].
+pub struct Request {
+    /// The fingerprints of its token, those `queries.api_key` takes. Empty without a token.
+    pub hashes: [str],
+    /// Only read for a refusal that counts as a hit of a limit.
+    pub organization_id: Option<view str> = .None,
+    /// The body as it was sent; `None` while nobody has read it: refused by the request window or the
+    /// slots, or for its content type.
+    pub body: Option<[u8]> = .None,
+    /// The caller's, trimmed, or a new one of 40 characters.
+    pub request_id: view str,
+    /// Id of the log row, 20 characters.
+    pub id: view str,
+    /// The value of `x-cloud-trace-context`, and the trace in it.
+    pub trace_context: view str,
+    pub trace_id: view str,
+    /// `normalizeLogSource` of the `x-source` header.
+    pub source: Option<view str> = .None,
+    /// As it came.
+    pub user_agent: Option<view str> = .None,
+    pub custom_headers_json: Option<view str> = .None,
+    pub inference_location: Option<view str> = .None,
+    /// The headers of the request window, if it let the request in.
+    pub rate: Option<gateway.limits.RateHeaders> = .None,
+    /// Required for a refusal that chat.ts logs itself (`logged` is set), unused for others: the request as
+    /// chat.ts understood it. Status, texts, reason, carrier and time are filled in here.
+    pub understood: Option<gateway.log_entry.Rejection> = .None,
+}
+
+/// What to do next about a refused request.
+pub enum Step {
+    /// Look this up and hand the rows to [[Leaving.rows]].
+    Read(gateway.queries.Query),
+    /// Send these commands and hand the integer reply to the last one to [[Leaving.counted]].
+    Count(Vec<Vec<str>>),
+    /// Send these commands; the replies do not matter.
+    Send(Vec<Vec<str>>),
+    /// Nothing is left but [[Leaving.push_answer]].
+    Answer,
+}
+
+@derive(Copy, Eq, Show)
+priv enum Stage {
+    Hit,
+    /// The access log looks the key up again for a 401 or 403.
+    AccessLog,
+    Key,
+    Project,
+    Organization,
+    Sample,
+    Carrier,
+    Row,
+    Answer,
+}
+
+/// The work a refusal leaves, one step at a time, in the order of the TypeScript gateway. Ask [[next]], do
+/// what it says, hand back what came of it, and ask again until it says `Answer`.
+pub struct Leaving {
+    pub refusal: gateway.auth.Refusal,
+    priv stage: Stage = .Hit,
+    priv key: Option<gateway.rows.LoggedKey> = .None,
+    priv project: Option<gateway.rows.LoggedProject> = .None,
+    priv organization: gateway.rows.LoggedOrganization = gateway.rows.LoggedOrganization {},
+    /// Whether everything the row needs of the caller was found.
+    priv known: bool = false,
+    priv carrier: gateway.discounts.Snapshot = gateway.discounts.Snapshot {},
+}
+
+pub fn Leaving.new(move refusal: gateway.auth.Refusal) -> Leaving { Leaving { refusal } }
+
+/// The next step. `log_queue` is the Redis list log rows go to.
+pub fn Leaving.next(mut l: Leaving, about: Request, log_queue: str, now_ms: i64) -> Step {
+    if l.stage is .Hit {
+        l.stage = .AccessLog
+        if l.refusal.hit is .Some(kind) && about.organization_id is .Some(id) {
+            return .Send(gateway.limits.limit_hit_commands(id, kind, now_ms))
+        }
+    }
+    if l.stage is .AccessLog {
+        if (l.refusal.status == 401 || l.refusal.status == 403) && about.hashes.len() > 0 {
+            return .Read(gateway.queries.api_key(about.hashes))
+        }
+        l.stage = .Key
+    }
+    if l.stage is .Key {
+        if l.refusal.logged.is_none() {
+            if logs_row(l.refusal) && about.hashes.len() > 0 { return .Read(gateway.queries.api_key(about.hashes)) }
+            l.stage = .Answer
+        } else {
+            l.stage = if about.understood.is_some() { .Carrier } else { .Answer }
+        }
+    }
+    if l.stage is .Project && l.key is .Some(key) { return .Read(gateway.queries.project(key.project_id)) }
+    if l.stage is .Organization && l.project is .Some(project) {
+        return .Read(gateway.queries.organization(project.organization_id))
+    }
+    if l.stage is .Sample {
+        if l.key is .Some(key) && sample_commands(l.refusal, key.id) is .Some(commands) { return .Count(commands) }
+        l.stage = .Carrier
+    }
+    if l.stage is .Carrier {
+        let model = l.routed_model(about)
+        return .Read(if model.is_empty() { gateway.queries.carrier_margin("llmgateway") } else { gateway.queries.carrier_margins("llmgateway", model) })
+    }
+    if l.stage is .Row {
+        l.stage = .Answer
+        let organization_id = if about.understood is .Some(request) { request.organization_id.to_owned() } else { "" }
+        if l.refusal.logged.is_none() && l.project is .Some(project) { organization_id = project.organization_id.clone() }
+        let row = std.bytes.Bytes.with_capacity(2048)
+        l.push_row(mut row, about, now_ms)
+        // A refusal costs nothing, so only the time of the last request is written.
+        let commands = gateway.spend.record_commands(gateway.limits.Settings {}, organization_id, 0.0, now_ms)
+        commands.push(["lpush", log_queue.clone(), row.into_str_lossy()])
+        return .Send(commands)
+    }
+    .Answer
+}
+
+/// The rows [[next]] asked for.
+pub fn Leaving.rows(mut l: Leaving, about: Request, rows: std.json.DocNode) {
+    match l.stage {
+        .AccessLog => l.stage = .Key,
+        .Key => {
+            l.key = gateway.rows.logged_key(rows)
+            l.stage = if l.key.is_some() { .Project } else { .Answer }
+        },
+        .Project => {
+            l.project = gateway.rows.logged_project(rows)
+            l.stage = if l.project.is_some() { .Organization } else { .Answer }
+        },
+        .Organization => {
+            l.organization = gateway.rows.logged_organization(rows)
+            l.known = true
+            l.stage = .Sample
+        },
+        .Carrier => {
+            l.carrier = gateway.discounts.snapshot(rows, l.routed_model(about))
+            l.stage = .Row
+        },
+        _ => {},
+    }
+}
+
+/// The reply to the commands of `Count`; `None` when it is no integer.
+pub fn Leaving.counted(mut l: Leaving, count: Option<i64>) {
+    if l.stage is .Sample { l.stage = if is_sampled(count) { .Carrier } else { .Answer } }
+}
+
+/// What [[next]] asked for could not be read or counted. Without the caller there is no row; without the
+/// carrier's margin or the count there still is.
+pub fn Leaving.failed(mut l: Leaving) {
+    l.stage = match l.stage {
+        .AccessLog => .Key,
+        .Sample => .Carrier,
+        .Carrier => .Row,
+        _ => .Answer,
+    }
+}
+
+/// The model whose routing settings the row records, as the row names it.
+priv fn Leaving.routed_model(l: Leaving, about: Request) -> str {
+    if l.refusal.logged.is_some() { return "" }
+    let named = if about.body is .Some(body) { raw(body).model } else { "unknown" }
+    let own: view str = "llmgateway/"
+    if !named.starts_with(own) { return named }
+    let rest: view str = named[own.len()..named.len()]
+    rest.to_owned()
+}
+
+priv fn Leaving.push_row(l: Leaving, mut out: std.bytes.Bytes, about: Request, now_ms: i64) {
+    let end = row(l.refusal, l.organization.blocked)
+    if l.refusal.logged.is_some() {
+        if about.understood is .Some(request) {
+            gateway.log_entry.push_rejection(mut out, gateway.log_entry.Rejection {
+                status_code: end.status.to_u64(),
+                status_text: .Some(end.status_text),
+                response_text: end.response_text,
+                cause: end.cause,
+                finish_reason: .Some(end.finish_reason),
+                error_category: .Some(end.category),
+                carrier: l.carrier,
+                enqueued_at_ms: now_ms,
+                ..request
+            })
+        }
+        return
+    }
+    let .Some(key) = l.key else { return }
+    let .Some(project) = l.project else { return }
+    let sent = if about.body is .Some(body) { raw(body) } else { Raw {} }
+    let identifier = sent.safety_identifier ?? ""
+    gateway.log_entry.push_client_error(mut out, gateway.log_entry.Rejection {
+        retain: l.organization.retain && !key.keeps_nothing,
+        id: about.id,
+        request_id: about.request_id,
+        organization_id: project.organization_id,
+        project_id: project.id,
+        api_key_id: key.id,
+        requested_model: sent.model,
+        messages_json: sent.messages_json,
+        project_mode: project.mode,
+        source: about.source,
+        custom_headers_json: about.custom_headers_json,
+        safety_identifier: if sent.safety_identifier.is_some() { .Some(identifier) } else { .None },
+        trace_id: .Some(about.trace_id),
+        user_agent: about.user_agent,
+        status_code: end.status.to_u64(),
+        response_text: end.response_text,
+        cause: end.cause,
+        error_category: .Some(end.category),
+        inference_location: about.inference_location,
+        carrier: l.carrier,
+        enqueued_at_ms: now_ms,
+    })
+}
+
+/// Appends the whole answer; `date` and `connection` as in [[push_answer]].
+pub fn Leaving.push_answer(l: Leaving, mut out: std.bytes.Bytes, about: Request, date: str, connection: str) {
+    let reply = Reply { trace_context: about.trace_context, trace_id: about.trace_id, rate: about.rate }
+    if l.known || !l.refusal.early { reply.request_id = .Some(about.request_id) }
+    push_answer(mut out, l.refusal, reply, date, connection)
+}

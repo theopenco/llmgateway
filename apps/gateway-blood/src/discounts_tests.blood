@@ -9,19 +9,6 @@ priv fn at(node: std.json.DocNode, index: u64) -> std.json.DocNode from { node }
     found
 }
 
-/// The percentage and the excluded cost types, as the golden file lists them.
-priv fn print(discount: gateway.types.Discount) -> str {
-    let out = std.bytes.Bytes.new()
-    out.push_byte('[')
-    gateway.js.push_str(mut out, discount.percent)
-    for kind in discount.excluded_cost_types {
-        out.push_byte(',')
-        gateway.js.push_str(mut out, kind)
-    }
-    out.push_byte(']')
-    out.to_str() ?? ""
-}
-
 test "every golden rule table resolves like TypeScript" {
     provide { std.sys.Host } {
         let doc = std.json.Doc.parse(std.sys.Fs.read_text("testdata/costs-discounts.json")?)?
@@ -38,9 +25,8 @@ test "every golden rule table resolves like TypeScript" {
                 "gpt-4o-mini",
                 now.as_i64() ?? 0,
             )
-            let got = print(discount)
-            let want = std.bytes.to_str(at(item, 3)?.raw_bytes())?
-            if got != want { std.test.assert_eq(std.bytes.to_str(item.raw_bytes())?, got, want) }
+            let want = at(at(item, 3)?, 0)?.as_str() ?? ""
+            if discount.percent != want { std.test.assert_eq(std.bytes.to_str(item.raw_bytes())?, discount.percent, want) }
             checked += 1
         }
         assert checked == 272
@@ -50,8 +36,8 @@ test "every golden rule table resolves like TypeScript" {
 test "the cached fixture rows give openai ten percent" {
     let rows = std.json.Doc.parse("[[\"disc-global-openai\",null,\"openai\",null,\"0.10\",[],null]]")?
     let none = std.json.Doc.parse("[]")?
-    assert print(gateway.discounts.resolve(rows.root(), none.root(), "test-org-id", "openai", "gpt-4o-mini", 0)) == "[\"0.10\"]"
-    assert print(gateway.discounts.resolve(rows.root(), none.root(), "test-org-id", "mistral", "x", 0)) == "[\"0\"]"
+    assert gateway.discounts.resolve(rows.root(), none.root(), "test-org-id", "openai", "gpt-4o-mini", 0).percent == "0.10"
+    assert gateway.discounts.resolve(rows.root(), none.root(), "test-org-id", "mistral", "x", 0).percent == "0"
 }
 
 test "the log snapshot prefers the settings of the model" {

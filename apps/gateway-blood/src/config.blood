@@ -29,9 +29,13 @@ pub struct Config {
     pub max_inflight: u64 = 1000,
     /// The TypeScript gateway that serves whatever this one does not.
     pub fallback: Option<http.Url> = .None,
+    /// A forward proxy every provider is called through, with the whole URL in the request line.
+    pub provider_proxy: Option<http.Url> = .None,
     pub plain_timeout_ms: u64,
     pub streaming_timeout_ms: u64,
     pub keep_alive_seconds: u64 = 620,
+    /// How long clients may take to read the rest of their response after a stop signal.
+    pub shutdown_grace_ms: u64 = 480_000,
     /// PEM text of the file `NODE_EXTRA_CA_CERTS` names, for providers behind a private authority.
     pub extra_authorities: Vec<u8> = [],
     /// Adds `x-gateway-path` to responses, for the parity harness.
@@ -40,8 +44,19 @@ pub struct Config {
     /// The first setting that asks for behaviour only TypeScript has. It then serves every request,
     /// so switching one on never changes behaviour silently.
     pub unported: Option<str> = .None,
-    /// Share of requests whose provider TypeScript scores at random.
+    /// Share of requests whose provider is picked at random, and whether that was set, in which case it
+    /// holds for every routing strategy.
     pub exploration: f64 = 0.0,
+    pub forced_exploration: bool = false,
+    /// The variables providers are configured with.
+    pub environment: gateway.credentials.Environment,
+    /// Whether an organization's key may name its own base URL.
+    pub base_urls: bool = false,
+    /// How often a request changes its provider, and how often it repeats a call with the same key.
+    pub max_retries: u64 = 2,
+    pub same_key_retries: u64,
+    /// How long a connection to a provider may take to open.
+    pub connect_timeout_ms: u64 = 10_000,
     /// Whether traces that start here are marked as sampled.
     pub samples: bool = false,
 }
@@ -89,6 +104,12 @@ priv fn unported() -> Option<str> needs { std.sys.Env } {
     .None
 }
 
+priv fn provider_variables() -> gateway.credentials.Environment needs { std.sys.Env } {
+    let found = gateway.credentials.Environment.new()
+    for (name, value) in std.sys.Env.vars() { found.add(name, value) }
+    found
+}
+
 /// Reads the whole configuration, naming the first setting that makes serving impossible.
 pub fn load() -> Config needs { std.sys.Env, std.sys.Fs } fails { Startup } {
     let node_env = text("NODE_ENV")
@@ -110,6 +131,16 @@ pub fn load() -> Config needs { std.sys.Env, std.sys.Fs } fails { Startup } {
         } else {
             .Some(http.parse_url(raw) catch {
                 _ => fail Startup { message: "GATEWAY_FALLBACK_URL is not an http URL: $raw" },
+            })
+        }
+    }
+    let provider_proxy: Option<http.Url> = {
+        let raw = text("GATEWAY_PROVIDER_PROXY")
+        if raw.is_empty() {
+            .None
+        } else {
+            .Some(http.parse_url(raw) catch {
+                _ => fail Startup { message: "GATEWAY_PROVIDER_PROXY is not an http URL: $raw" },
             })
         }
     }
@@ -140,14 +171,21 @@ pub fn load() -> Config needs { std.sys.Env, std.sys.Fs } fails { Startup } {
         catalogue_path: if text("GATEWAY_CATALOGUE").is_empty() { "catalogue.json" } else { text("GATEWAY_CATALOGUE") },
         max_inflight: number("GATEWAY_MAX_INFLIGHT_REQUESTS", 1000),
         fallback,
+        provider_proxy,
         plain_timeout_ms: number("AI_TIMEOUT_MS", 600_000),
         streaming_timeout_ms: number("AI_STREAMING_TIMEOUT_MS", streaming_default),
         keep_alive_seconds: number("KEEP_ALIVE_TIMEOUT_S", 620),
+        shutdown_grace_ms: number("SHUTDOWN_GRACE_PERIOD_MS", 480_000),
         extra_authorities,
         debug_path: text("GATEWAY_DEBUG_PATH") == "1",
         limits: gateway.limits.settings { name => std.sys.Env.var(name) },
         unported: unported(),
         exploration: gateway.route.exploration_rate(std.sys.Env.var("EXPLORATION_RATE")) ?? 0.0,
+        forced_exploration: !text("EXPLORATION_RATE").is_empty(),
+        environment: provider_variables(),
+        base_urls: gateway.credentials.takes_base_urls(std.sys.Env.var("ALLOW_PROVIDER_BASE_URL_OVERRIDE"), std.sys.Env.var("HOSTED")),
+        same_key_retries: gateway.retry.same_key_limit(std.sys.Env.var("SAME_KEY_MAX_RETRIES")),
+        connect_timeout_ms: number("UPSTREAM_CONNECT_TIMEOUT_MS", 10_000),
         samples: text("OTEL_SAMPLE_RATE") != "0",
     }
 }

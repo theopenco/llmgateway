@@ -370,24 +370,6 @@ const budget = [
 	null,
 	null,
 ];
-for (const changes of [
-	{},
-	{ 0: "admin", 1: 5 },
-	{ 4: 3, 5: "day" },
-	{ 6: "team", 7: 1, 8: "0.01", 9: "0.01", 10: 1, 11: "day" },
-]) {
-	await check("member_budget", "columns", changes, [
-		budget.map((value, index) => changes[index] ?? value),
-	]);
-}
-await check("member_budget", "columns", "missing", []);
-for (const row of [
-	[false, 60, "auto", "5m"],
-	[false, 999, "auto", "5m"],
-]) {
-	await check("caching_settings", "row", row, [row]);
-}
-await check("caching_settings", "row", "missing", []);
 for (const value of [
 	null,
 	"",
