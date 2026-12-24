@@ -42,10 +42,12 @@ export type MarginPayoutResult =
 	| { status: "unknown"; error: unknown };
 
 /** Margin is paid to active organizations that are not under review. */
-export const payableOrganization = and(
-	or(isNull(organization.status), eq(organization.status, "active")),
-	eq(organization.riskFlagged, false),
-);
+export function isPayableOrganization() {
+	return and(
+		or(isNull(organization.status), eq(organization.status, "active")),
+		eq(organization.riskFlagged, false),
+	);
+}
 
 /**
  * Rate limit, authentication and permission errors are raised before Stripe
@@ -92,7 +94,7 @@ export async function reserveMarginPayout(
 			.where(
 				and(
 					eq(organization.id, organizationId),
-					payableOrganization,
+					isPayableOrganization(),
 					sql`${organization.endUserMarginBalance} >= ${amount.toFixed(2)}`,
 				),
 			)

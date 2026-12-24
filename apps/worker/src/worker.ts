@@ -8,10 +8,10 @@ import {
 	checkAndReserveTopUp,
 	completeMarginPayout,
 	flushLimitHits,
+	isPayableOrganization,
 	listActiveDataStreams,
 	loadActiveDataStream,
 	type MarginPayout,
-	payableOrganization,
 	releaseTopUpReservation,
 	reserveMarginPayout,
 	returnMarginPayout,
@@ -3961,7 +3961,7 @@ async function retryMarginPayout(payout: PendingMarginPayout): Promise<void> {
 			and(
 				eq(tables.transaction.id, payout.id),
 				eq(tables.transaction.status, "pending"),
-				payableOrganization,
+				isPayableOrganization(),
 			),
 		);
 	const age = Date.now() - payout.createdAt.getTime();
