@@ -300,7 +300,9 @@ pub fn flush_conn(mut r: Reactor, c: u64) needs { std.sys.Net, std.sys.Poll, std
         },
     }
     let f = r.conns[c].flight
-    if f != NONE && r.flights[f].link != NONE {
+    // A download that is still being counted rests, whatever its client does.
+    let is_resting = f != NONE && r.flights[f].mode is .Video && !r.flights[f].passes
+    if f != NONE && r.flights[f].link != NONE && !is_resting {
         let backlog = r.conns[c].tx.len() - r.conns[c].sent
         let l = r.flights[f].link
         let (high, low) = if r.flights[f].mode is .Video { (PASS_HIGH, PASS_LOW) } else { (TX_HIGH, TX_LOW) }
@@ -670,7 +672,7 @@ pub fn open_link(mut r: Reactor, origin: u64, f: u64, timeout_ms: u64) -> Option
         let l = r.origins[origin].idle[last]
         r.origins[origin].idle.truncate(last)
         if !(r.links[l].phase is .Idle) { continue }
-        if r.now_ns > r.links[l].idle_until_ns {
+        if r.now_ns > r.links[l].idle_until_ns || !is_quiet(mut r, l) {
             drop_link(mut r, l)
             continue
         }
@@ -708,6 +710,17 @@ pub fn open_link(mut r: Reactor, origin: u64, f: u64, timeout_ms: u64) -> Option
         return .None
     }
     .Some(l)
+}
+
+/// Whether nothing waits on idle link `l`. Bytes that did would count as the answer to the next request, and a close
+/// would fail it.
+priv fn is_quiet(mut r: Reactor, l: u64) -> bool needs { std.sys.Net } {
+    let got = if r.links[l].tls == gateway.secure.PLAIN {
+        gateway.net.read(r.links[l].fd, mut r.links[l].rx, 1)
+    } else {
+        gateway.secure.read(r.links[l].tls, mut r.links[l].rx)
+    }
+    got is .Blocked
 }
 
 /// Starts connecting to `origin`. An address without a route fails at once, and then the next one is tried.

@@ -856,13 +856,17 @@ pub fn sweep(mut r: gateway.server.Reactor, f: u64) needs { std.sys.Net, std.sys
     }
     let waited: i64 = 0
     let is_connecting = false
+    let is_counting = false
     if r.flights[f].video.get_view(0) is .Some(d) {
         waited = r.now_ms - d.stepped_ms
         is_connecting = d.step is .Address
+        is_counting = d.step is .Count
     }
     if r.flights[f].pending > 0 && waited > PATIENCE_MS {
         read_failed(mut r, f)
     } else if is_connecting && waited > r.cfg.connect_timeout_ms.to_i64() {
         on_address(mut r, f, false)
+    } else if is_counting && waited > PATIENCE_MS {
+        on_counted(mut r, f, false)
     }
 }

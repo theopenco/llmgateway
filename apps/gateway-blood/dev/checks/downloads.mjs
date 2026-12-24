@@ -289,6 +289,33 @@ for (const gateway of [ts, blood]) {
 	);
 }
 
+answer = "sized";
+{
+	// The count waits for this lock, so the client is gone before it is done.
+	const id = await video();
+	const other = await connectDatabase(url);
+	await other.query("begin");
+	await other.query("select 1 from log where id = $1 for update", [id]);
+	const socket = net.connect(blood.port, "127.0.0.1");
+	socket.on("error", () => {});
+	socket.write(
+		`GET /v1/videos/${id}/content HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer ${token(TENANT)}\r\n\r\n`,
+	);
+	await sleep(500);
+	socket.resetAndDestroy();
+	await sleep(200);
+	await other.query("commit");
+	await other.end();
+	await sleep(300);
+	const next = await download(blood, await video());
+	const count = await downloadsOf(id);
+	verdict(
+		"blood: a client that leaves while its download is counted",
+		next.whole && next.path === "blood" && count === 1,
+		{ next, count },
+	);
+}
+
 answer = "paced";
 for (const [graceMs, isWhole] of [
 	[10_000, true],

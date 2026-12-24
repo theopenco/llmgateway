@@ -10,7 +10,7 @@ it in production yet.
 ## What it serves
 
 - Chats, streamed or not: text, function tools, reasoning with its signed and encrypted parts, JSON
-  output, prompt caching. On 427 of the 459 active text deployments in the catalogue, and on three more
+  output, prompt caching. On 428 of the 460 active text deployments in the catalogue, and on three more
   when they are streamed, over the five APIs their providers speak: Chat Completions, Responses,
   Anthropic Messages, Google generateContent and Bedrock Converse.
 - Chats with the Gemini models that answer with images, on Google AI Studio and Vertex, streamed or not. They take a
@@ -61,7 +61,8 @@ new catalogue field turns a model off here instead of breaking it.
 
 ## Run it
 
-Needs macOS, Blood 0.0.21, and `apps/gateway` built. It compiles for Linux too, but nobody has run it there yet.
+Needs macOS or Linux, Blood 0.0.22, and `apps/gateway` built. The target `gateway-blood` of `infra/split.dockerfile`
+builds an image.
 
 ```sh
 node scripts/export-catalogue.mjs              # writes catalogue.json from packages/models
@@ -131,7 +132,7 @@ A trap ends the whole process, not one request, so nothing indexes into data fro
 - A download its client gives up at once does not count when it is one that goes to TypeScript.
 - While DNS does not answer, a provider is called at the addresses it had last. TypeScript fails the attempt.
 - A query that Postgres has not answered after eight seconds counts as failed: the request goes on with a stale
-  copy or goes to TypeScript.
+  copy or goes to TypeScript. A request waits a minute for a Redis that is connected and does not answer.
 - The stale copies of cached queries (`swr:v2:*`) are kept in a format of their own, so an outage of
   Postgres is bridged by what each gateway saw itself.
 - Log rows and counts wait for Redis however long it is away, as long as they fit into 256 MB, after a stop

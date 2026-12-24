@@ -159,7 +159,8 @@ pub fn Link.scan_head(mut l: Link, head_only: bool, our_own: bool) -> HeadScan {
         let lines = rx[head.head_start..head.head_end]
         l.keep_ms = kept_for(lines)
         l.stays = head.minor == 1 && !(l.framing is .UntilClose) && !says_close(lines, "connection")
-        l.keep = l.stays && l.keep_ms != .Some(0)
+        // After this one the connection speaks another protocol, or a server that nobody asked still owes its answer.
+        l.keep = l.stays && l.keep_ms != .Some(0) && head.status != 101
         break HeadScan.Ready(head)
     }
 }
