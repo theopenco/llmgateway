@@ -48,6 +48,7 @@
  * first, and how often each kind of step ran (<file>-steps.json):
  *   BLOCK_MODEL_SEEDS=7 BLOCK_MODEL_SEQUENCES=200 pnpm exec vitest run apps/api/src/routes/admin-org-block-model.spec.ts
  */
+import { randomInt } from "node:crypto";
 import { writeFileSync } from "node:fs";
 
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
@@ -619,7 +620,8 @@ async function customerDelete(ctx: Ctx, org: OrgKey) {
 		method: "POST",
 		headers: {
 			"Content-Type": "application/json",
-			"X-Forwarded-For": "198.51.100.7",
+			// Sign-ins are limited per address, in Redis, which outlives a run.
+			"X-Forwarded-For": `198.18.${randomInt(256)}.${randomInt(256)}`,
 		},
 		body: JSON.stringify({
 			email: `${userId(ctx, OWNER[org])}@block-model.test`,
