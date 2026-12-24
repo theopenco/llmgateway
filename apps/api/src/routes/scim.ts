@@ -9,23 +9,26 @@ import {
 import {
 	claimRemovalReport,
 	endMemberRemoval,
-	extendMemberRemoval,
 	findMemberRemoval,
-	isInvitedSince,
+	keepMemberRemoval,
 	MemberRemovedError,
 	readAuditedHistory,
 	recordMemberRemoval,
-	saveOtherMailboxes,
+	savePushedAddresses,
 	savePushedIdentity,
+	type Account,
 	type Person,
 } from "@/lib/member-removals.js";
 import { licenseSeatDetail, notifyOrgLimit } from "@/lib/org-limit-alerts.js";
 import { revokeMemberApiKeys } from "@/lib/revoke-member-api-keys.js";
 import { resolveDefaultProjectIds } from "@/lib/sso-default-projects.js";
-import { isEmailOnSsoDomains } from "@/lib/sso-domains.js";
+import { isEmailOnOrganizationDomains } from "@/lib/sso-domains.js";
 import { recomputeUserRole as applyUserRole } from "@/lib/sso-roles.js";
 import { recomputeUserTeam as applyUserTeam } from "@/lib/sso-teams.js";
-import { acceptPendingInvitesForUser } from "@/lib/team-invites.js";
+import {
+	acceptOrganizationInvites,
+	acceptPendingInvitesForUser,
+} from "@/lib/team-invites.js";
 
 import { logAuditEvent } from "@llmgateway/audit";
 import {
@@ -210,7 +213,7 @@ async function rejectRemovedMember(
 // Why adding the person failed, as a response; other errors propagate.
 async function rejectFailedJoin(
 	c: Context<ScimVars>,
-	user: Person & { id: string },
+	user: Account,
 	operation: "create" | "activate",
 	error: unknown,
 ): Promise<Response> {
@@ -232,7 +235,7 @@ async function rejectFailedJoin(
 // directory sent for them.
 async function confirmRemovedMember(
 	organizationId: string,
-	user: Person & { id: string },
+	user: Account,
 ): Promise<void> {
 	await revokeMemberApiKeys(user.id, organizationId);
 	const history = await readAuditedHistory(organizationId, user);
@@ -240,30 +243,22 @@ async function confirmRemovedMember(
 		// An invitation may let them back in at the same time.
 		await lockOrganizationMembership(tx, organizationId);
 		const removal = await findMemberRemoval(organizationId, user, history, tx);
-		if (
-			removal?.source === "team" &&
-			!(await isInvitedSince(
-				organizationId,
-				user.otherEmails ?? [],
-				removal.removedAt,
-				tx,
-			))
-		) {
+		if (removal?.source === "team") {
 			await recordMemberRemoval(tx, organizationId, user.id, "directory", user);
 		}
 	});
-	await extendRemovedMember(organizationId, user);
+	await keepPushed(organizationId, user);
 }
 
 // Lets the removal of someone, if there is one, cover what the directory sends
 // for them now.
-async function extendRemovedMember(
+async function keepPushed(
 	organizationId: string,
-	user: Person & { id: string },
+	user: Account,
 ): Promise<void> {
 	const removal = await findMemberRemoval(organizationId, user);
 	if (removal) {
-		await extendMemberRemoval(organizationId, user, removal);
+		await keepMemberRemoval(organizationId, user, removal);
 	}
 }
 
@@ -636,35 +631,40 @@ interface ScimUserPayload {
 	emails?: { value?: string; primary?: boolean }[];
 }
 
-/** Every address in a SCIM value: a string, `{ value }` or a list of these. */
-function findAddresses(value: unknown): string[] {
-	if (Array.isArray(value)) {
-		return value.flatMap(findAddresses);
-	}
-	if (value && typeof value === "object") {
-		return "value" in value ? findAddresses(value.value) : [];
-	}
+type ScimEmail = string | { value?: string; primary?: boolean | string };
+
+/** The primary one of a SCIM `emails` value, or else its first if wanted. */
+function findMainEmail(value: unknown, orFirst: boolean): string[] {
+	const emails = ([] as (ScimEmail | null | undefined)[]).concat(
+		value as ScimEmail[],
+	);
+	const main =
+		emails.find(
+			(entry) => typeof entry === "object" && parseScimBoolean(entry?.primary),
+		) ?? (orFirst ? emails[0] : undefined);
+	return cleanEmail(typeof main === "object" ? main?.value : main);
+}
+
+function cleanEmail(value: unknown): string[] {
 	return typeof value === "string" && value.includes("@")
 		? [value.trim().toLowerCase()]
 		: [];
 }
 
-/** What a pushed user says about who they are. */
-function resolveIdentity(payload: ScimUserPayload) {
+/** Who a push is about: the directory's id and the main addresses. */
+function resolveIdentity({ externalId, userName, emails }: ScimUserPayload) {
 	return {
-		externalId: payload.externalId,
-		otherEmails: findAddresses([payload.userName, payload.emails]),
+		externalId,
+		pushedEmails: [...cleanEmail(userName), ...findMainEmail(emails, true)],
 	};
 }
 
 /** The same for a PATCH, whose operations name one attribute or hold several. */
 function resolvePatchedIdentity(operations: ScimPatchOp[]) {
 	let externalId: string | undefined;
-	const otherEmails: string[] = [];
+	const pushedEmails: string[] = [];
 	for (const { op, path, value } of operations) {
-		if ((op ?? "").toLowerCase() === "remove") {
-			continue;
-		}
+		const operation = (op ?? "").toLowerCase();
 		const attributes: [string, unknown][] = path
 			? [[path, value]]
 			: Object.entries(value ?? {});
@@ -672,12 +672,21 @@ function resolvePatchedIdentity(operations: ScimPatchOp[]) {
 			const attribute = name.toLowerCase().replace(/^urn:.*:user:/, "");
 			if (attribute === "externalid" && typeof content === "string") {
 				externalId = content;
-			} else if (/^(username|emails(\[.*\])?(\.value)?)$/.test(attribute)) {
-				otherEmails.push(...findAddresses(content));
+			} else if (attribute === "username") {
+				pushedEmails.push(...cleanEmail(content));
+			} else if (attribute === "emails") {
+				pushedEmails.push(...findMainEmail(content, operation === "replace"));
+			} else if (
+				// Entra ID names the primary address by its type.
+				/^emails\[(primary eq "?true"?|type eq "work")\](\.value)?$/.test(
+					attribute,
+				)
+			) {
+				pushedEmails.push(...findMainEmail(content, true));
 			}
 		}
 	}
-	return { externalId, otherEmails };
+	return { externalId, pushedEmails };
 }
 
 function resolveEmail(payload: ScimUserPayload): string | null {
@@ -706,41 +715,6 @@ function resolveName(payload: ScimUserPayload): string | null {
 		Boolean,
 	);
 	return parts.length ? parts.join(" ") : null;
-}
-
-// Whether the email is on one of the org's verified SSO connection domains. A
-// SCIM token belongs to the org's IdP, which can assert any address; only
-// on-domain addresses are the org's to vouch for. The Google auto-join domain
-// doesn't count: it has no ownership proof of its own and is only safe because
-// Google verifies the mailbox at sign-in.
-async function isEmailOnOrganizationDomains(
-	email: string,
-	organizationId: string,
-): Promise<boolean> {
-	const providers = await db.query.ssoProvider.findMany({
-		where: {
-			organizationId: { eq: organizationId },
-			domainVerified: { eq: true },
-		},
-		columns: { domain: true },
-	});
-	return providers.some((p) => isEmailOnSsoDomains(email, p.domain));
-}
-
-// Whether the address is confirmed or vouched for by the organization, as
-// accepting an invitation requires.
-async function isEmailTrusted(
-	user: { id: string; email: string },
-	organizationId: string,
-): Promise<boolean> {
-	const account = await db.query.user.findFirst({
-		where: { id: { eq: user.id } },
-		columns: { emailVerified: true },
-	});
-	return (
-		account?.emailVerified === true ||
-		(await isEmailOnOrganizationDomains(user.email, organizationId))
-	);
 }
 
 scim.post("/Users", async (c) => {
@@ -818,6 +792,7 @@ scim.post("/Users", async (c) => {
 		// sign-in instead.
 	}
 
+	const pushed = { ...user, ...identity };
 	if (active) {
 		if (!isNewUser && (await hasUnconfirmedSignIn(user.id, orgId))) {
 			return await rejectProvisioning(
@@ -829,14 +804,9 @@ scim.post("/Users", async (c) => {
 			);
 		}
 		try {
-			await ensureMembership({ ...user, ...identity }, orgId);
+			await ensureMembership(pushed, orgId);
 		} catch (error) {
-			return await rejectFailedJoin(
-				c,
-				{ ...user, ...identity },
-				"create",
-				error,
-			);
+			return await rejectFailedJoin(c, pushed, "create", error);
 		}
 
 		await logScimAudit(c, {
@@ -850,7 +820,7 @@ scim.post("/Users", async (c) => {
 		// Apply any role mapping in case the user is already referenced by a group.
 		await recomputeUserAccess(c, user.id, orgId);
 	} else {
-		await confirmRemovedMember(orgId, { ...user, ...identity });
+		await confirmRemovedMember(orgId, pushed);
 	}
 
 	// A SCIM-created user may never go through a signup flow, so honor any
@@ -887,7 +857,7 @@ async function grantDefaultProjects(
 // Returns true when the membership was removed, false when it was skipped
 // (last owner) so callers don't record a deactivation that didn't happen.
 async function removeMembership(
-	user: Person & { id: string },
+	user: Account,
 	organizationId: string,
 ): Promise<boolean> {
 	const userId = user.id;
@@ -938,15 +908,15 @@ async function removeMembership(
 // Returns true when a new org membership was created (the member was
 // (re)activated), false when the member was already present.
 async function ensureMembership(
-	user: Person & { id: string },
+	user: Account,
 	organizationId: string,
 ): Promise<boolean> {
 	const { id: userId, externalId } = user;
 	let existing = await getMembership(userId, organizationId);
 	const isNewMember = !existing;
-	if (!existing && (await isEmailTrusted(user, organizationId))) {
+	if (!existing) {
 		// An invited person gets the role and projects of the invitation.
-		await acceptPendingInvitesForUser(user, organizationId);
+		await acceptOrganizationInvites(organizationId, user);
 		existing = await getMembership(userId, organizationId);
 	}
 	if (!existing) {
@@ -956,7 +926,7 @@ async function ensureMembership(
 			userId,
 			async (tx) => {
 				await endMemberRemoval(tx, organizationId, user, history, "directory");
-				await saveOtherMailboxes(tx, organizationId, user);
+				await savePushedAddresses(tx, organizationId, user);
 				return await tx
 					.insert(tables.userOrganization)
 					.values({
@@ -1202,7 +1172,7 @@ scim.patch("/Users/:id", async (c) => {
 		if (requested === false) {
 			await confirmRemovedMember(orgId, pushed);
 		} else {
-			await extendRemovedMember(orgId, pushed);
+			await keepPushed(orgId, pushed);
 		}
 		return scimError(404, "User not found");
 	}

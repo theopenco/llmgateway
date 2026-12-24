@@ -1,7 +1,7 @@
 /* eslint-disable no-console */
 /**
  * Copy earlier member removals from the audit log to
- * `organization_member_removal`. Rows are only written when they are newer than
+ * `organization_member_history`. Rows are only written when they are newer than
  * what is stored, so it is safe to run again.
  *
  * Usage:
@@ -28,7 +28,7 @@ async function main() {
 	console.log(
 		commit
 			? `Copied ${removals} removals of ${organizations} organizations.`
-			: `Dry run: up to ${removals} removals of ${organizations} organizations; pass --commit to write.`,
+			: `Dry run: ${removals} removals of ${organizations} organizations; pass --commit to write.`,
 	);
 }
 

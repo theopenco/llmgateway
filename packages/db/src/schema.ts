@@ -1792,12 +1792,12 @@ export const organizationInvite = snakeCase.table(
 	],
 );
 
-// The last removal of a person from an organization, one row per known mailbox.
-// Auto-join skips non-members listed here. There is no reference to the user, so
-// that the row outlives a deleted account; the mailbox then identifies the
-// person. Rows go when the organization is closed.
-export const organizationMemberRemoval = snakeCase.table(
-	"organization_member_removal",
+// What an organization knows about an account besides its membership: the
+// addresses it had and its last removal, which auto-join respects. There is no
+// reference to the user, so that the row outlives a deleted account. Rows go
+// when the organization is closed.
+export const organizationMemberHistory = snakeCase.table(
+	"organization_member_history",
 	{
 		id: text().primaryKey().notNull().$defaultFn(shortid),
 		createdAt: timestamp().notNull().defaultNow(),
@@ -1808,58 +1808,28 @@ export const organizationMemberRemoval = snakeCase.table(
 		organizationId: text()
 			.notNull()
 			.references(() => organization.id, { onDelete: "cascade" }),
-		// Null when only the mailbox is known.
-		userId: text(),
-		// `getMailboxHashes` of the address, never the address itself.
-		mailboxHash: text().notNull(),
-		// `getExternalIdHashes` of the id the directory (SCIM) has for them.
+		userId: text().notNull(),
+		// `getMailboxHashes` of the account's address, of its earlier ones and of
+		// the main addresses the directory (SCIM) sent for it.
+		mailboxHashes: text().array().notNull(),
+		// The main address the directory sent last.
+		pushedMailboxHash: text(),
+		// `getExternalIdHashes` of the id the directory had for a removed member.
 		externalIdHash: text(),
-		// "directory" removals end when the directory (SCIM) activates the person.
-		source: text({ enum: ["team", "directory"] }).notNull(),
-		removedAt: timestamp().notNull(),
+		// "directory" removals end when the directory activates the person.
+		source: text({ enum: ["team", "directory"] }),
+		removedAt: timestamp(),
 		// Set once an invitation or the directory brought the person back.
 		endedAt: timestamp(),
 		// When the audit log last said that the person was not added.
 		reportedAt: timestamp(),
 	},
 	(table) => [
-		uniqueIndex("organization_member_removal_organization_id_mailbox_uidx").on(
-			table.organizationId,
-			table.mailboxHash,
-		),
-		index("organization_member_removal_organization_id_user_id_idx").on(
+		unique("organization_member_history_organization_id_user_id_unique").on(
 			table.organizationId,
 			table.userId,
 		),
-		index("organization_member_removal_organization_id_external_id_idx").on(
-			table.organizationId,
-			table.externalIdHash,
-		),
-	],
-);
-
-// Mailboxes of an account besides its own address, as `getMailboxHashes`: those
-// it used before its address changed and those a directory (SCIM) sent for it.
-export const userOtherMailbox = snakeCase.table(
-	"user_other_mailbox",
-	{
-		id: text().primaryKey().notNull().$defaultFn(shortid),
-		createdAt: timestamp().notNull().defaultNow(),
-		userId: text()
-			.notNull()
-			.references(() => user.id, { onDelete: "cascade" }),
-		// The directory's organization, for which alone the mailbox counts. Null
-		// for an earlier address of the account.
-		organizationId: text().references(() => organization.id, {
-			onDelete: "cascade",
-		}),
-		mailboxHash: text().notNull(),
-	},
-	(table) => [
-		unique("user_other_mailbox_user_id_organization_id_mailbox_unique")
-			.on(table.userId, table.organizationId, table.mailboxHash)
-			.nullsNotDistinct(),
-		index("user_other_mailbox_organization_id_idx").on(table.organizationId),
+		index("organization_member_history_user_id_idx").on(table.userId),
 	],
 );
 

@@ -2,49 +2,63 @@ import { lockOrganizationMembership } from "@/lib/enterprise-seats.js";
 
 import {
 	and,
+	arrayOverlaps,
 	databaseNow,
 	db,
+	desc,
 	eq,
 	inArray,
 	isNull,
 	MEMBER_REMOVAL_ACTIONS,
 	MEMBER_RETURN_ACTIONS,
+	ne,
 	or,
-	saveMemberRemoval,
+	saveMemberHistory,
 	sql,
 	tables,
 } from "@llmgateway/db";
 import {
 	getExternalIdHashes,
+	getMailboxAliases,
 	getMailboxHashes,
-	normalizeEmailForComparison,
+	getMailboxLookupHashes,
 } from "@llmgateway/shared/email-comparison";
 
 type Transaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
 type Database = typeof db | Transaction;
-type RemovalSource =
-	(typeof tables.organizationMemberRemoval.$inferSelect)["source"];
+type HistoryRow = typeof tables.organizationMemberHistory.$inferSelect;
+type RemovalSource = NonNullable<HistoryRow["source"]>;
 
+/**
+ * Who is about to join. A removal applies to someone with the same account, the
+ * same directory id, or an address of the removed account.
+ */
 export interface Person {
 	/** Unknown for someone who has no account yet. */
 	id?: string;
+	/** The address of the account. */
 	email: string;
-	/** Other addresses of theirs, from the sign-in or the directory's push. */
-	otherEmails?: string[];
+	/** The confirmed address of the login they use now. */
+	loginEmail?: string;
+	/** The main addresses in the directory's push; empty when it names none. */
+	pushedEmails?: string[];
 	/** The id the directory (SCIM) has for them. */
 	externalId?: string;
 }
 
-type Account = Person & { id: string };
+export type Account = Person & { id: string };
 
 interface MemberRemoval {
+	userId: string;
 	source: RemovalSource;
 	removedAt: Date;
-	externalIdHash: string | null;
+	externalIdHash?: string | null;
+	reportedAt?: Date | null;
 }
 
 /** The last removal or return in the audit log; a return has no source. */
 interface AuditedChange {
+	userId: string;
 	source: RemovalSource | null;
 	removedAt: Date;
 }
@@ -66,71 +80,41 @@ export class MemberRemovedError extends Error {
 // Entries can become visible a little after their own time.
 const AUDIT_OVERLAP_MS = 60_000;
 
-function getAddresses({ email, otherEmails = [] }: Person): string[] {
-	return [email, ...otherEmails];
+function getAddresses({ email, loginEmail, pushedEmails = [] }: Person) {
+	return [email, ...(loginEmail ? [loginEmail] : []), ...pushedEmails];
 }
 
-/** Hashes to look a person up with, of any secret. */
-function getLookupHashes(person: Person): string[] {
-	return getAddresses(person).flatMap(getMailboxHashes);
-}
-
-/** Hashes to store for a person, of the current secret. */
-function getStoredHashes(person: Person): string[] {
-	return getAddresses(person).map((email) => getMailboxHashes(email)[0]);
-}
-
-/** Earlier addresses, and with an organization those its directory sent. */
-async function getOtherMailboxes(
-	database: Database,
-	organizationId: string | null,
-	userId: string | undefined,
-): Promise<string[]> {
-	if (!userId) {
-		return [];
-	}
-	const { userOtherMailbox: mailbox } = tables;
-	const rows = await database
-		.select({ mailboxHash: mailbox.mailboxHash })
-		.from(mailbox)
-		.where(
-			and(
-				eq(mailbox.userId, userId),
-				or(
-					isNull(mailbox.organizationId),
-					organizationId
-						? eq(mailbox.organizationId, organizationId)
-						: undefined,
-				),
-			),
-		);
-	return rows.map((row) => row.mailboxHash);
-}
-
-/** The person's rows, by account, directory id or any known mailbox. */
-function removalRowsOf(
-	organizationId: string | null,
-	person: Person,
-	mailboxHashes: string[],
-) {
-	const { organizationMemberRemoval: removal } = tables;
-	return and(
-		organizationId ? eq(removal.organizationId, organizationId) : undefined,
-		or(
-			inArray(removal.mailboxHash, mailboxHashes),
-			person.id ? eq(removal.userId, person.id) : undefined,
-			organizationId && person.externalId
-				? inArray(
-						removal.externalIdHash,
-						getExternalIdHashes(person.externalId),
-					)
-				: undefined,
+/** What to store of a person's addresses, hashed with the current secret. */
+function getStoredAddresses(person: Person) {
+	const pushed = person.pushedEmails?.at(-1);
+	return {
+		mailboxHashes: getAddresses(person).map(
+			(email) => getMailboxHashes(email)[0],
 		),
-	);
+		...(pushed && { pushedMailboxHash: getMailboxHashes(pushed)[0] }),
+	};
 }
 
 /**
- * Records that a person was removed and revokes their pending invitations. Call
+ * Serializes with joins, so that none runs between its check and its insert,
+ * and with closing the organization, which deletes what is stored here. Returns
+ * false when it is closed.
+ */
+async function lockOpenOrganization(
+	tx: Transaction,
+	organizationId: string,
+): Promise<boolean> {
+	await lockOrganizationMembership(tx, organizationId);
+	const [organization] = await tx
+		.select({ status: tables.organization.status })
+		.from(tables.organization)
+		.where(eq(tables.organization.id, organizationId))
+		.for("share");
+	return !!organization && organization.status !== "deleted";
+}
+
+/**
+ * Records that a member was removed and revokes their pending invitations. Call
  * in the transaction that deletes the membership, before the delete. `pushed` is
  * what the directory sent for them now.
  */
@@ -139,25 +123,16 @@ export async function recordMemberRemoval(
 	organizationId: string,
 	userId: string,
 	source: RemovalSource,
-	pushed?: Pick<Person, "otherEmails" | "externalId">,
+	pushed?: Pick<Person, "pushedEmails" | "externalId">,
 ): Promise<void> {
-	// Joins hold the same lock, so none runs between their check and the insert.
-	await lockOrganizationMembership(tx, organizationId);
-	// Closing an organization updates it first and then deletes its removals.
-	const [organization] = await tx
-		.select({ status: tables.organization.status })
-		.from(tables.organization)
-		.where(eq(tables.organization.id, organizationId))
-		.for("share");
-	if (organization?.status === "deleted") {
+	if (!(await lockOpenOrganization(tx, organizationId))) {
 		return;
 	}
-	// Locked, so that an address change is either seen here or sees this removal.
-	const [user] = await tx
-		.select({ email: tables.user.email })
-		.from(tables.user)
-		.where(eq(tables.user.id, userId))
-		.for("share");
+	// An address change at the same time saves its addresses in the same row.
+	const user = await tx.query.user.findFirst({
+		where: { id: { eq: userId } },
+		columns: { email: true },
+	});
 	if (!user) {
 		return;
 	}
@@ -168,31 +143,15 @@ export async function recordMemberRemoval(
 		},
 		columns: { scimExternalId: true },
 	});
-	const person = {
-		id: userId,
-		email: user.email,
-		otherEmails: pushed?.otherEmails,
-		externalId: pushed?.externalId ?? membership?.scimExternalId ?? undefined,
-	};
-	const others = await getOtherMailboxes(tx, organizationId, userId);
-	const mailboxes = new Set([...getLookupHashes(person), ...others]);
-	const removal = {
-		source,
-		...(person.externalId && {
-			externalIdHash: getExternalIdHashes(person.externalId)[0],
-		}),
-		removedAt: databaseNow,
-	};
-	await saveMemberRemoval(tx, [...getStoredHashes(person), ...others], {
+	const externalId = pushed?.externalId ?? membership?.scimExternalId;
+	const mailboxHashes = await saveMemberHistory(tx, {
 		organizationId,
 		userId,
-		...removal,
+		...getStoredAddresses({ ...pushed, email: user.email }),
+		externalIdHash: externalId ? getExternalIdHashes(externalId)[0] : null,
+		source,
+		removedAt: databaseNow,
 	});
-	// A return ended the removals of the person's other accounts as well.
-	await tx
-		.update(tables.organizationMemberRemoval)
-		.set({ ...removal, endedAt: null, reportedAt: null })
-		.where(removalRowsOf(organizationId, person, [...mailboxes]));
 
 	const invites = await tx.query.organizationInvite.findMany({
 		where: {
@@ -202,7 +161,9 @@ export async function recordMemberRemoval(
 		columns: { id: true, email: true },
 	});
 	const own = invites.filter((invite) =>
-		getMailboxHashes(invite.email).some((hash) => mailboxes.has(hash)),
+		getMailboxLookupHashes(invite.email).some((hash) =>
+			mailboxHashes.includes(hash),
+		),
 	);
 	if (own.length > 0) {
 		await tx
@@ -227,43 +188,68 @@ export async function getMemberRemoval(
 	history?: AuditedHistory,
 	database: Database = db,
 ): Promise<MemberRemoval | null> {
-	const mailboxHashes = [
-		...getLookupHashes(person),
-		...(await getOtherMailboxes(database, organizationId, person.id)),
-	];
+	const { organizationMemberHistory: row } = tables;
+	const externalIds =
+		person.externalId === undefined
+			? []
+			: getExternalIdHashes(person.externalId);
 	const rows = await database
-		.select()
-		.from(tables.organizationMemberRemoval)
-		.where(removalRowsOf(organizationId, person, mailboxHashes));
-	let last: { at: Date; removal: MemberRemoval | null } | null = null;
-	for (const { source, removedAt, endedAt, externalIdHash } of rows) {
-		const at = endedAt ?? removedAt;
-		if (!last || at > last.at) {
-			last = {
-				at,
-				removal: endedAt ? null : { source, removedAt, externalIdHash },
-			};
-		}
-	}
-	const audited =
-		(await findAuditedChange(
-			database,
-			organizationId,
-			person,
-			history?.readAt,
-		)) ?? history?.change;
+		.select({
+			userId: row.userId,
+			externalIdHash: row.externalIdHash,
+			source: row.source,
+			removedAt: row.removedAt,
+			endedAt: row.endedAt,
+			reportedAt: row.reportedAt,
+		})
+		.from(row)
+		.where(
+			and(
+				eq(row.organizationId, organizationId),
+				or(
+					person.id ? eq(row.userId, person.id) : undefined,
+					inArray(row.externalIdHash, externalIds),
+					arrayOverlaps(
+						row.mailboxHashes,
+						getAddresses(person).flatMap(getMailboxLookupHashes),
+					),
+				),
+			),
+		);
+	const changedAt = ({ endedAt, removedAt }: (typeof rows)[number]) =>
+		(endedAt ?? removedAt)?.getTime() ?? 0;
+	rows.sort((a, b) => changedAt(b) - changedAt(a));
+	// What the organization knows about the person themselves decides. An address
+	// alone counts only without that, and then every open removal does.
+	const own = rows.find(
+		({ userId, externalIdHash }) =>
+			userId === person.id || externalIds.includes(externalIdHash ?? ""),
+	);
+	const audited = await getAuditedChange(
+		database,
+		organizationId,
+		person,
+		history,
+	);
+	const isAuditedOwn = !!audited && audited.userId === person.id;
+	const stored =
+		own ??
+		(isAuditedOwn
+			? undefined
+			: (rows.find((r) => r.removedAt && !r.endedAt) ??
+				rows.find((r) => r.endedAt)));
 	// A return ends the stored removal when it happens, so an entry of one does
 	// not: it may be written after a newer removal.
-	if (!audited || (last && (!audited.source || audited.removedAt <= last.at))) {
-		return last?.removal ?? null;
+	if (
+		stored &&
+		(!audited?.source || audited.removedAt.getTime() <= changedAt(stored))
+	) {
+		const { endedAt, source, removedAt, ...rest } = stored;
+		return source && removedAt && !endedAt
+			? { ...rest, source, removedAt }
+			: null;
 	}
-	return (
-		audited.source && {
-			source: audited.source,
-			removedAt: audited.removedAt,
-			externalIdHash: last?.removal?.externalIdHash ?? null,
-		}
-	);
+	return audited?.source ? { ...audited, source: audited.source } : null;
 }
 
 /**
@@ -286,33 +272,43 @@ export async function findMemberRemoval(
 	if (!removal) {
 		return null;
 	}
-	return (await isInvitedSince(
-		organizationId,
-		[person.email],
-		removal.removedAt,
-		database,
-	))
+	const invites = await findInvites(organizationId, person, database);
+	return invites.some((invite) => invite.createdAt >= removal.removedAt)
 		? null
 		: removal;
 }
 
-export async function isInvitedSince(
+/**
+ * The organization's open invitations to an address of the person: that of the
+ * account, of the login they use now, or the one the directory has for them.
+ */
+export async function findInvites(
 	organizationId: string,
-	emails: string[],
-	since: Date,
+	person: Person,
 	database: Database = db,
-): Promise<boolean> {
-	const invite = await database.query.organizationInvite.findFirst({
+) {
+	const hashes = getAddresses(person).flatMap(getMailboxHashes);
+	if (person.id && person.pushedEmails?.length === 0) {
+		const history = await database.query.organizationMemberHistory.findFirst({
+			where: {
+				organizationId: { eq: organizationId },
+				userId: { eq: person.id },
+			},
+			columns: { pushedMailboxHash: true },
+		});
+		hashes.push(history?.pushedMailboxHash ?? "");
+	}
+	const invites = await database.query.organizationInvite.findMany({
 		where: {
 			organizationId: { eq: organizationId },
-			email: { in: emails.map((email) => email.trim().toLowerCase()) },
 			status: { eq: "pending" },
-			createdAt: { gte: since },
 			expiresAt: { gt: new Date() },
 		},
-		columns: { id: true },
+		columns: { email: true, createdAt: true },
 	});
-	return !!invite;
+	return invites.filter((invite) =>
+		getMailboxHashes(invite.email).some((hash) => hashes.includes(hash)),
+	);
 }
 
 /**
@@ -338,99 +334,92 @@ export async function endMemberRemoval(
 	) {
 		throw new MemberRemovedError(organizationId);
 	}
-	const others = await getOtherMailboxes(tx, organizationId, person.id);
-	// A removal may so far only be in the audit log.
-	await saveMemberRemoval(tx, [...getStoredHashes(person), ...others], {
+	const { organizationMemberHistory: row } = tables;
+	await saveMemberHistory(tx, {
+		...removal,
 		organizationId,
 		userId: person.id,
-		...removal,
+		...getStoredAddresses(person),
 	});
 	await tx
-		.update(tables.organizationMemberRemoval)
+		.update(row)
 		.set({ endedAt: databaseNow })
 		.where(
-			removalRowsOf(organizationId, person, [
-				...getLookupHashes(person),
-				...others,
-			]),
+			and(eq(row.organizationId, organizationId), eq(row.userId, person.id)),
 		);
+	// The address is this account's now. Another account's removal stays.
+	const taken = getMailboxHashes(person.email);
+	await tx
+		.update(row)
+		.set({
+			mailboxHashes: taken.reduce(
+				(rest, hash) => sql`array_remove(${rest}, ${hash})`,
+				sql`${row.mailboxHashes}`,
+			),
+		})
+		.where(
+			and(
+				eq(row.organizationId, organizationId),
+				ne(row.userId, person.id),
+				arrayOverlaps(row.mailboxHashes, taken),
+			),
+		);
+}
+
+/**
+ * Keeps the removal for the account that came, with what came with it. Without
+ * an account that is the removed one, if the directory's id is the same: an
+ * address alone can be somebody else's by now and adds nothing.
+ */
+export async function keepMemberRemoval(
+	organizationId: string,
+	person: Person,
+	removal: MemberRemoval,
+): Promise<void> {
+	const externalIds =
+		person.externalId === undefined
+			? []
+			: getExternalIdHashes(person.externalId);
+	const isSame =
+		!!person.id || externalIds.includes(removal.externalIdHash ?? "");
+	await db.transaction(async (tx) => {
+		if (!(await lockOpenOrganization(tx, organizationId))) {
+			return;
+		}
+		await saveMemberHistory(tx, {
+			...removal,
+			organizationId,
+			userId: person.id ?? removal.userId,
+			...(isSame ? getStoredAddresses(person) : { mailboxHashes: [] }),
+			externalIdHash: (isSame && externalIds[0]) || removal.externalIdHash,
+		});
+	});
 }
 
 /**
  * Whether the audit log should say that a removed person was not added. True at
  * most once per person and week, since directories repeat their pushes. Also
- * extends the removal to the addresses and the directory id they came with.
+ * keeps what the person came with.
  */
 export async function claimRemovalReport(
 	organizationId: string,
 	person: Person,
 	removal: MemberRemoval,
 ): Promise<boolean> {
-	return await extendMemberRemoval(organizationId, person, removal, true);
-}
-
-/**
- * Extends the removal to the addresses and the directory id the person came
- * with. Returns whether this claimed the report.
- */
-export async function extendMemberRemoval(
-	organizationId: string,
-	person: Person,
-	removal: MemberRemoval,
-	claim = false,
-): Promise<boolean> {
-	const { organizationMemberRemoval: row } = tables;
-	const externalIdHash = person.externalId
-		? getExternalIdHashes(person.externalId)[0]
-		: null;
-	return await db.transaction(async (tx) => {
-		const rowsOfPerson = removalRowsOf(organizationId, person, [
-			...getLookupHashes(person),
-			...(await getOtherMailboxes(tx, organizationId, person.id)),
-		]);
-		const recentlyReported = sql<boolean>`coalesce(${row.reportedAt} >= ${databaseNow} - interval '7 days', false)`;
-		const known = await tx
-			.select({
-				userId: row.userId,
-				mailboxHash: row.mailboxHash,
-				reportedAt: row.reportedAt,
-				recentlyReported,
-			})
-			.from(row)
-			.where(rowsOfPerson)
-			.for("update");
-		const reported = known.find((entry) => entry.recentlyReported);
-		const mailboxes = new Set(known.map(({ mailboxHash }) => mailboxHash));
-		// A removal may so far only be in the audit log. Saving a newer one clears
-		// `reportedAt`.
-		await saveMemberRemoval(
-			tx,
-			getStoredHashes(person).filter(
-				(hash) => !reported || !mailboxes.has(hash),
+	await keepMemberRemoval(organizationId, person, removal);
+	const { organizationMemberHistory: row } = tables;
+	const claimed = await db
+		.update(row)
+		.set({ reportedAt: databaseNow })
+		.where(
+			and(
+				eq(row.organizationId, organizationId),
+				eq(row.userId, person.id ?? removal.userId),
+				sql`coalesce(${row.reportedAt} < ${databaseNow} - interval '7 days', true)`,
 			),
-			{
-				organizationId,
-				userId: known[0]?.userId ?? person.id,
-				reportedAt: reported?.reportedAt,
-				...removal,
-			},
-		);
-		if (externalIdHash) {
-			await tx
-				.update(row)
-				.set({ externalIdHash })
-				.where(and(rowsOfPerson, isNull(row.externalIdHash)));
-		}
-		if (reported || !claim) {
-			return false;
-		}
-		const claimed = await tx
-			.update(row)
-			.set({ reportedAt: databaseNow })
-			.where(and(rowsOfPerson, sql`NOT ${recentlyReported}`))
-			.returning({ id: row.id });
-		return claimed.length > 0;
-	});
+		)
+		.returning({ id: row.id });
+	return claimed.length > 0;
 }
 
 /**
@@ -456,7 +445,7 @@ export async function savePushedIdentity(
 		if (!member) {
 			return false;
 		}
-		await saveOtherMailboxes(tx, organizationId, person);
+		await savePushedAddresses(tx, organizationId, person);
 		if (
 			person.externalId !== undefined &&
 			person.externalId !== member.externalId
@@ -470,73 +459,66 @@ export async function savePushedIdentity(
 	});
 }
 
-/** Keeps the addresses a directory sent for an account besides its own. */
-export async function saveOtherMailboxes(
+/** Keeps the main addresses a directory sent for an account. */
+export async function savePushedAddresses(
 	tx: Transaction,
 	organizationId: string,
 	person: Account,
 ): Promise<void> {
-	const [own, ...others] = getStoredHashes(person);
-	const mailboxes = new Set(others.filter((hash) => hash !== own));
-	if (mailboxes.size > 0) {
-		await tx
-			.insert(tables.userOtherMailbox)
-			.values(
-				[...mailboxes].sort().map((mailboxHash) => ({
-					userId: person.id,
-					organizationId,
-					mailboxHash,
-				})),
-			)
-			.onConflictDoNothing();
+	if (person.pushedEmails?.length) {
+		await saveMemberHistory(tx, {
+			organizationId,
+			userId: person.id,
+			...getStoredAddresses(person),
+		});
 	}
 }
 
 /**
- * Keeps the mailbox an account no longer uses, and extends its removals to the
- * new one. Call in the transaction that changes the address.
+ * Keeps the previous and the new address for each organization that knows the
+ * account. Call in the transaction that changes the address.
  */
 export async function recordEmailChange(
 	tx: Transaction,
 	user: Account,
 	newEmail: string,
 ): Promise<void> {
-	const [previous, ...older] = getMailboxHashes(user.email);
-	const [next] = getMailboxHashes(newEmail);
-	if (previous === next) {
-		return;
-	}
-	await tx
-		.insert(tables.userOtherMailbox)
-		.values({ userId: user.id, mailboxHash: previous })
-		.onConflictDoNothing();
-	const removals = await tx
-		.select()
-		.from(tables.organizationMemberRemoval)
+	const {
+		organization,
+		userOrganization: membership,
+		organizationMemberHistory: row,
+	} = tables;
+	const organizations = await tx
+		.select({ id: organization.id })
+		.from(organization)
 		.where(
 			and(
-				isNull(tables.organizationMemberRemoval.endedAt),
-				removalRowsOf(null, user, [
-					previous,
-					...older,
-					...(await getOtherMailboxes(tx, null, user.id)),
-				]),
+				or(isNull(organization.status), ne(organization.status, "deleted")),
+				or(
+					inArray(
+						organization.id,
+						tx
+							.select({ id: membership.organizationId })
+							.from(membership)
+							.where(eq(membership.userId, user.id)),
+					),
+					inArray(
+						organization.id,
+						tx
+							.select({ id: row.organizationId })
+							.from(row)
+							.where(eq(row.userId, user.id)),
+					),
+				),
 			),
 		);
-	for (const {
-		organizationId,
-		source,
-		removedAt,
-		externalIdHash,
-		reportedAt,
-	} of removals) {
-		await saveMemberRemoval(tx, [next], {
-			organizationId,
+	for (const { id } of organizations) {
+		await saveMemberHistory(tx, {
+			organizationId: id,
 			userId: user.id,
-			source,
-			removedAt,
-			externalIdHash,
-			reportedAt,
+			mailboxHashes: [user.email, newEmail].map(
+				(email) => getMailboxHashes(email)[0],
+			),
 		});
 	}
 }
@@ -547,11 +529,8 @@ export async function deleteMemberRemovals(
 	organizationId: string,
 ): Promise<void> {
 	await database
-		.delete(tables.organizationMemberRemoval)
-		.where(eq(tables.organizationMemberRemoval.organizationId, organizationId));
-	await database
-		.delete(tables.userOtherMailbox)
-		.where(eq(tables.userOtherMailbox.organizationId, organizationId));
+		.delete(tables.organizationMemberHistory)
+		.where(eq(tables.organizationMemberHistory.organizationId, organizationId));
 }
 
 /**
@@ -569,10 +548,31 @@ export async function readAuditedHistory(
 	};
 }
 
+/** The entry that counts, of the account itself if there is one. */
+async function getAuditedChange(
+	database: Database,
+	organizationId: string,
+	person: Person,
+	history?: AuditedHistory,
+): Promise<AuditedChange | null> {
+	const change = await findAuditedChange(
+		database,
+		organizationId,
+		person,
+		history?.readAt,
+	);
+	const earlier = history?.change ?? null;
+	const isEarlierOwn = !!earlier && earlier.userId === person.id;
+	return !change || (isEarlierOwn && change.userId !== person.id)
+		? earlier
+		: change;
+}
+
 /**
  * The person's last removal or return in the audit log, or the last one since a
- * `performance.now()`. Members who left by themselves may join again, so that
- * counts as a return.
+ * `performance.now()`. Entries about an address only count without one about the
+ * account. Members who left by themselves may join again, so that counts as a
+ * return.
  */
 async function findAuditedChange(
 	database: Database,
@@ -580,38 +580,45 @@ async function findAuditedChange(
 	person: Person,
 	since?: number,
 ): Promise<AuditedChange | null> {
-	const mailboxes = getAddresses(person).map(normalizeEmailForComparison);
+	const { auditLog: entry } = tables;
+	const targetId = sql<string>`${entry.metadata}->>'targetUserId'`;
+	const isOwn = sql`(${targetId} = ${person.id ?? null})`;
+	const aliases = getAddresses(person).flatMap((email) => [
+		email.toLowerCase(),
+		...getMailboxAliases(email),
+	]);
 	const elapsedMs = since === undefined ? null : performance.now() - since;
-	const entry = await database.query.auditLog.findFirst({
-		where: {
-			organizationId: { eq: organizationId },
-			action: { in: [...MEMBER_REMOVAL_ACTIONS, ...MEMBER_RETURN_ACTIONS] },
-			RAW: ({ createdAt, metadata }, { sql: raw }) => {
-				const target = raw`regexp_replace(lower(trim(${metadata}->>'targetUserEmail')), '\\+[^@]*@', '@')`;
-				// The same rules as normalizeEmailForComparison.
-				const targetMailbox = raw`CASE WHEN ${target} ~ '@(gmail|googlemail)\\.com$' THEN replace(split_part(${target}, '@', 1), '.', '') || '@gmail.com' ELSE ${target} END`;
-				const recent =
-					elapsedMs === null
-						? raw`true`
-						: raw`${createdAt} >= ${databaseNow} - make_interval(secs => ${(elapsedMs + AUDIT_OVERLAP_MS) / 1000})`;
-				return raw`${recent} AND (${metadata}->>'targetUserId' = ${person.id ?? null} OR ${targetMailbox} IN ${mailboxes})`;
-			},
-		},
-		orderBy: { createdAt: "desc" },
-		columns: { action: true, createdAt: true, metadata: true, userId: true },
-	});
-	if (!entry) {
+	const [found] = await database
+		.select({
+			action: entry.action,
+			removedAt: entry.createdAt,
+			actorId: entry.userId,
+			userId: targetId,
+		})
+		.from(entry)
+		.where(
+			and(
+				eq(entry.organizationId, organizationId),
+				inArray(entry.action, [
+					...MEMBER_REMOVAL_ACTIONS,
+					...MEMBER_RETURN_ACTIONS,
+				]),
+				sql`${targetId} IS NOT NULL`,
+				sql`(${isOwn} OR lower(${entry.metadata}->>'targetUserEmail') IN ${aliases})`,
+				elapsedMs === null
+					? undefined
+					: sql`${entry.createdAt} >= ${databaseNow} - make_interval(secs => ${(elapsedMs + AUDIT_OVERLAP_MS) / 1000})`,
+			),
+		)
+		.orderBy(desc(isOwn), desc(entry.createdAt))
+		.limit(1);
+	if (!found) {
 		return null;
 	}
-	const removedAt = entry.createdAt;
-	const left =
-		entry.action === "team_member.remove" &&
-		entry.metadata?.targetUserId === entry.userId;
-	if (left || MEMBER_RETURN_ACTIONS.some((action) => action === entry.action)) {
-		return { source: null, removedAt };
-	}
-	return {
-		source: entry.action === "team_member.remove" ? "team" : "directory",
-		removedAt,
-	};
+	const { action, removedAt, actorId, userId } = found;
+	const isReturn =
+		MEMBER_RETURN_ACTIONS.some((name) => name === action) ||
+		(action === "team_member.remove" && userId === actorId);
+	const source = action === "team_member.remove" ? "team" : "directory";
+	return { userId, source: isReturn ? null : source, removedAt };
 }

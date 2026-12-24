@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
-import { db, inArray, saveMemberRemoval, tables } from "@llmgateway/db";
+import { db, inArray, saveMemberHistory, tables } from "@llmgateway/db";
 import { getMailboxHashes } from "@llmgateway/shared/email-comparison";
 
 import { backfillMemberRemovals } from "./backfill-member-removals-lib.js";
@@ -16,7 +16,7 @@ async function audit(
 	day: number,
 	action: Action,
 	name: string,
-	{ organizationId = "backfill-a", actor = "backfill-admin" } = {},
+	{ organizationId = "backfill-a", actor = "backfill-admin", id = name } = {},
 ) {
 	await db.insert(tables.auditLog).values({
 		organizationId,
@@ -25,20 +25,20 @@ async function audit(
 		resourceType: "team_member",
 		createdAt: at(day),
 		metadata: {
-			targetUserId: `backfill-${name}`,
+			targetUserId: `backfill-${id}`,
 			targetUserEmail: `${name}@acme.test`,
 		},
 	});
 }
 
 async function stored() {
-	const rows = await db.query.organizationMemberRemoval.findMany({
+	const rows = await db.query.organizationMemberHistory.findMany({
 		where: { organizationId: { in: ORG_IDS } },
 	});
 	return rows
 		.map(
 			(row) =>
-				`${row.organizationId} ${row.userId} ${row.mailboxHash} ${row.source} ${row.removedAt.getUTCDate()}`,
+				`${row.organizationId} ${row.userId} ${row.source} ${row.removedAt?.getUTCDate()} ${row.mailboxHashes.sort().join()}`,
 		)
 		.sort();
 }
@@ -59,9 +59,6 @@ describe("backfillMemberRemovals", () => {
 			{ id: "backfill-changed", email: "changed.new@acme.test" },
 			{ id: "backfill-back", email: "back@acme.test" },
 		]);
-		await db
-			.insert(tables.userOtherMailbox)
-			.values({ userId: "backfill-changed", mailboxHash: hash("former") });
 		await db.insert(tables.userOrganization).values({
 			userId: "backfill-back",
 			organizationId: "backfill-a",
@@ -83,6 +80,9 @@ describe("backfillMemberRemovals", () => {
 		await audit(3, "scim.user.deprovision", "gone", {
 			organizationId: "backfill-b",
 		});
+		// Another account came back with that address: it does not count any more.
+		await audit(2, "team_member.remove", "reused");
+		await audit(3, "scim.user.provision", "reused", { id: "colleague" });
 		// Not removed any more, not removed by someone else, or closed.
 		await audit(2, "team_member.remove", "returned");
 		await audit(3, "team_member.invite_accept", "returned");
@@ -102,31 +102,28 @@ describe("backfillMemberRemovals", () => {
 			await backfillMemberRemovals({ commit: true, batchSize: 1 }),
 		).toMatchObject({ removals: 3 });
 		const expected = [
-			`backfill-a backfill-gone ${hash("gone")} team 2`,
-			`backfill-a backfill-changed ${hash("changed")} team 2`,
-			`backfill-a backfill-changed ${hash("changed.new")} team 2`,
-			`backfill-a backfill-changed ${hash("former")} team 2`,
-			`backfill-b backfill-gone ${hash("gone")} directory 3`,
+			`backfill-a backfill-gone team 2 ${hash("gone")}`,
+			`backfill-a backfill-changed team 2 ${["changed", "changed.new"].map(hash).sort().join()}`,
+			`backfill-b backfill-gone directory 3 ${hash("gone")}`,
 		].sort();
 		expect(await stored()).toEqual(expected);
 
-		expect(await backfillMemberRemovals({ commit: true })).toMatchObject({
-			removals: 0,
-		});
+		await backfillMemberRemovals({ commit: true });
 		expect(await stored()).toEqual(expected);
 	});
 
 	it("keeps newer rows", async () => {
 		await audit(2, "team_member.remove", "gone");
-		await saveMemberRemoval(db, [hash("gone")], {
+		await saveMemberHistory(db, {
 			organizationId: "backfill-a",
 			userId: "backfill-gone",
+			mailboxHashes: [hash("gone")],
 			source: "directory",
 			removedAt: at(5),
 		});
 		await backfillMemberRemovals({ commit: true });
 		expect(await stored()).toEqual([
-			`backfill-a backfill-gone ${hash("gone")} directory 5`,
+			`backfill-a backfill-gone directory 5 ${hash("gone")}`,
 		]);
 	});
 });

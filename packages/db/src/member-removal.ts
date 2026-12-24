@@ -1,10 +1,8 @@
-import { sql, type SQL } from "drizzle-orm";
+import { sql, type SQL, type SQLWrapper } from "drizzle-orm";
 
-import { organizationMemberRemoval } from "./schema.js";
+import { organizationMemberHistory as row } from "./schema.js";
 
 import type { db } from "./db.js";
-
-type Removal = typeof organizationMemberRemoval.$inferInsert;
 
 /**
  * The database's time, like the defaults of the invitations and audit entries
@@ -27,44 +25,35 @@ export const MEMBER_RETURN_ACTIONS = [
 ] as const;
 
 /**
- * Stores a removal for each of a person's mailboxes, unless that mailbox
- * already has a newer removal or return. Returns the number of stored rows.
+ * Adds to what an organization knows about an account: hashes of its addresses
+ * and, with `removedAt`, a removal. A stored removal or return that is newer
+ * stays. Returns all hashes of the account.
  */
-export async function saveMemberRemoval(
+export async function saveMemberHistory(
 	database: Pick<typeof db, "insert">,
-	mailboxHashes: readonly string[],
-	removal: Pick<
-		Removal,
-		"organizationId" | "userId" | "source" | "externalIdHash" | "reportedAt"
-	> & { removedAt: Date | SQL },
-): Promise<number> {
-	if (mailboxHashes.length === 0) {
-		return 0;
-	}
-	const stored = await database
-		.insert(organizationMemberRemoval)
-		.values(
-			[...new Set(mailboxHashes)]
-				.sort()
-				.map((mailboxHash) => ({ ...removal, mailboxHash })),
-		)
+	entry: Omit<
+		typeof row.$inferInsert,
+		"id" | "createdAt" | "updatedAt" | "endedAt" | "removedAt"
+	> & { removedAt?: Date | SQL },
+): Promise<string[]> {
+	const ifNewer = (next: SQL, stored: SQLWrapper) =>
+		sql`CASE WHEN excluded.removed_at > coalesce(${row.endedAt}, ${row.removedAt}, '-infinity') THEN ${next} ELSE ${stored} END`;
+	const [saved] = await database
+		.insert(row)
+		.values(entry)
 		.onConflictDoUpdate({
-			target: [
-				organizationMemberRemoval.organizationId,
-				organizationMemberRemoval.mailboxHash,
-			],
+			target: [row.organizationId, row.userId],
 			set: {
-				userId: sql`excluded.user_id`,
-				source: sql`excluded.source`,
-				// Kept when this removal of the same account does not know it.
-				externalIdHash: sql`coalesce(excluded.external_id_hash, CASE WHEN ${organizationMemberRemoval.userId} = excluded.user_id THEN ${organizationMemberRemoval.externalIdHash} END)`,
-				removedAt: sql`excluded.removed_at`,
-				endedAt: null,
-				reportedAt: null,
+				mailboxHashes: sql`ARRAY(SELECT DISTINCT unnest(${row.mailboxHashes} || excluded.mailbox_hashes))`,
+				pushedMailboxHash: sql`coalesce(excluded.pushed_mailbox_hash, ${row.pushedMailboxHash})`,
+				externalIdHash: sql`coalesce(excluded.external_id_hash, ${row.externalIdHash})`,
+				source: ifNewer(sql`excluded.source`, row.source),
+				removedAt: ifNewer(sql`excluded.removed_at`, row.removedAt),
+				endedAt: ifNewer(sql`null`, row.endedAt),
+				reportedAt: ifNewer(sql`excluded.reported_at`, row.reportedAt),
 				updatedAt: new Date(),
 			},
-			setWhere: sql`coalesce(${organizationMemberRemoval.endedAt}, ${organizationMemberRemoval.removedAt}) < excluded.removed_at`,
 		})
-		.returning({ id: organizationMemberRemoval.id });
-	return stored.length;
+		.returning({ mailboxHashes: row.mailboxHashes });
+	return saved.mailboxHashes;
 }

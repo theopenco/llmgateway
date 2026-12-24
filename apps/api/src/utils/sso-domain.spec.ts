@@ -217,7 +217,7 @@ describe("autoJoinByEmailDomain", () => {
 		await autoJoinByEmailDomain({
 			userId: USER_ID,
 			email: EMAIL,
-			googleEmail: EMAIL,
+			loginEmail: EMAIL,
 		});
 
 	beforeEach(async () => {

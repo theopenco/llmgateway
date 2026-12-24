@@ -6,9 +6,11 @@ import { deleteMemberRemovals } from "@/lib/member-removals.js";
 import { getStripe } from "@/routes/payments.js";
 
 import {
+	and,
 	db,
 	eq,
 	invalidateOrganizationsCache,
+	isNull,
 	sql,
 	tables,
 } from "@llmgateway/db";
@@ -184,6 +186,15 @@ export async function deleteUserUnlessLegalHold(
 			return false;
 		}
 		await tx.delete(tables.user).where(eq(tables.user.id, userId));
+		// Only a removal outlives the account.
+		await tx
+			.delete(tables.organizationMemberHistory)
+			.where(
+				and(
+					eq(tables.organizationMemberHistory.userId, userId),
+					isNull(tables.organizationMemberHistory.removedAt),
+				),
+			);
 		return true;
 	});
 }

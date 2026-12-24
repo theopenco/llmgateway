@@ -5,13 +5,15 @@ import {
 } from "@/lib/enterprise-seats.js";
 import {
 	endMemberRemoval,
+	findInvites,
 	getMemberRemoval,
 	MemberRemovedError,
 	readAuditedHistory,
-	type Person,
+	type Account,
 } from "@/lib/member-removals.js";
 import { licenseSeatDetail, notifyOrgLimit } from "@/lib/org-limit-alerts.js";
 import { resolveSeatLimit } from "@/lib/seat-limit.js";
+import { isEmailOnOrganizationDomains } from "@/lib/sso-domains.js";
 import { recomputeUserTeam } from "@/lib/sso-teams.js";
 
 import { logAuditEvent } from "@llmgateway/audit";
@@ -27,6 +29,33 @@ import { hasOrganizationEnterpriseFeature } from "@llmgateway/shared/enterprise-
 import { isProjectScopedRole } from "@llmgateway/shared/organization-roles";
 
 /**
+ * Accepts the organization's invites to a confirmed address of the person: that
+ * of their account, of the login they use now, or one their directory has for
+ * them on the organization's verified domains.
+ */
+export async function acceptOrganizationInvites(
+	organizationId: string,
+	person: Account,
+): Promise<void> {
+	const account = await db.query.user.findFirst({
+		where: { id: { eq: person.id } },
+		columns: { emailVerified: true },
+	});
+	const confirmed = [
+		person.loginEmail,
+		...(account?.emailVerified ? [person.email.toLowerCase()] : []),
+	];
+	for (const { email } of await findInvites(organizationId, person)) {
+		if (
+			confirmed.includes(email) ||
+			(await isEmailOnOrganizationDomains(email, organizationId))
+		) {
+			await acceptPendingInvitesForUser(person, { organizationId, email });
+		}
+	}
+}
+
+/**
  * Accept every pending, non-expired organization invite matching the user's
  * email: create the org membership (and project grants for developer invites)
  * and mark the invite accepted.
@@ -40,13 +69,13 @@ import { isProjectScopedRole } from "@llmgateway/shared/organization-roles";
  * Errors are logged per invite instead of propagating — invite acceptance must
  * never break sign-in or provisioning.
  *
- * With an `organizationId`, only that organization's invite is accepted.
+ * With a `target`, only that organization's invites to that address are.
  */
 export async function acceptPendingInvitesForUser(
-	user: Person & { id: string },
-	organizationId?: string,
+	user: Account,
+	target?: { organizationId: string; email: string },
 ): Promise<void> {
-	const email = user.email.trim().toLowerCase();
+	const email = target?.email ?? user.email.trim().toLowerCase();
 	if (!email) {
 		return;
 	}
@@ -55,7 +84,7 @@ export async function acceptPendingInvitesForUser(
 		where: {
 			email: { eq: email },
 			status: { eq: "pending" },
-			...(organizationId ? { organizationId: { eq: organizationId } } : {}),
+			...(target ? { organizationId: { eq: target.organizationId } } : {}),
 		},
 		with: {
 			organization: true,

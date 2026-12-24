@@ -14,6 +14,7 @@ import { isAutoJoinDomainTrusted } from "@/lib/sso-auto-join-domain.js";
 import { resolveDefaultProjectIds } from "@/lib/sso-default-projects.js";
 import { isPublicSuffix } from "@/lib/sso-domains.js";
 import { recomputeUserTeam } from "@/lib/sso-teams.js";
+import { acceptOrganizationInvites } from "@/lib/team-invites.js";
 
 import { logAuditEvent } from "@llmgateway/audit";
 import { db, tables } from "@llmgateway/db";
@@ -82,7 +83,7 @@ interface AutoJoinParams {
 
 interface GoogleJoinParams extends AutoJoinParams {
 	/** The address of the Google login that signed in. */
-	googleEmail: string;
+	loginEmail: string;
 }
 
 interface JoinableOrganization {
@@ -101,26 +102,28 @@ async function joinOrganizationAsDeveloper(
 		userId,
 		email,
 		name,
-		googleEmail,
+		loginEmail,
 	}: AutoJoinParams & Partial<GoogleJoinParams>,
 	auditMetadata: Record<string, string>,
 ): Promise<string | null> {
-	const existingMembership = await db.query.userOrganization.findFirst({
-		where: {
-			userId: { eq: userId },
-			organizationId: { eq: organization.id },
-		},
-	});
-
-	if (existingMembership) {
+	const findMembership = async () =>
+		await db.query.userOrganization.findFirst({
+			where: {
+				userId: { eq: userId },
+				organizationId: { eq: organization.id },
+			},
+		});
+	if (await findMembership()) {
 		return null;
 	}
 
-	const person = {
-		id: userId,
-		email,
-		otherEmails: googleEmail ? [googleEmail] : [],
-	};
+	const person = { id: userId, email, loginEmail };
+	if (loginEmail && loginEmail !== email.toLowerCase()) {
+		await acceptOrganizationInvites(organization.id, person);
+		if (await findMembership()) {
+			return organization.id;
+		}
+	}
 	const history = await readAuditedHistory(organization.id, person);
 	const removal = await findMemberRemoval(organization.id, person, history);
 	if (removal) {
@@ -233,7 +236,7 @@ export async function autoJoinByEmailDomain(
 	if (
 		!domain ||
 		CONSUMER_EMAIL_DOMAINS.has(domain) ||
-		extractEmailDomain(params.googleEmail) !== domain
+		extractEmailDomain(params.loginEmail) !== domain
 	) {
 		return null;
 	}

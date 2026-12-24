@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, test, vi } from "vitest";
 import {
 	getExternalIdHashes,
 	getMailboxHashes,
+	getMailboxLookupHashes,
 	normalizeEmailForComparison,
 } from "./email-comparison.js";
 
@@ -25,11 +26,18 @@ describe("normalizeEmailForComparison", () => {
 });
 
 describe("getMailboxHashes", () => {
-	it("is the same for aliases of one mailbox and does not hold the address", () => {
-		const [hash] = getMailboxHashes("Jane+news@acme.test");
-		expect(getMailboxHashes("jane@acme.test")[0]).toBe(hash);
-		expect(getMailboxHashes("john@acme.test")[0]).not.toBe(hash);
+	it("finds a tagged address by the address itself, not the other way round", () => {
+		const [hash] = getMailboxHashes("Jane@acme.test");
+		const [tagged] = getMailboxHashes("Jane+News@acme.test");
 		expect(hash).toMatch(/^[0-9a-f]{64}$/);
+		expect(getMailboxLookupHashes("jane+news@acme.test")).toEqual([
+			tagged,
+			hash,
+		]);
+		expect(getMailboxLookupHashes("jane@acme.test")).toEqual([hash]);
+		expect(getMailboxLookupHashes("j.ane+a@googlemail.com")).toContain(
+			getMailboxHashes("ja.ne@gmail.com")[0],
+		);
 	});
 
 	it("still finds a hash made with a previous secret", () => {

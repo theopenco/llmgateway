@@ -10,20 +10,20 @@ import {
 	MEMBER_RETURN_ACTIONS,
 	ne,
 	or,
-	saveMemberRemoval,
+	saveMemberHistory,
 	tables,
 } from "@llmgateway/db";
 import { getMailboxHashes } from "@llmgateway/shared/email-comparison";
 
 interface AuditedRemoval {
-	userId: string | null;
+	/** Null when another account has returned with that address since. */
 	mailboxHash: string | null;
 	source: "team" | "directory";
 	removedAt: Date;
 }
 
 /** Removals of an organization that nothing in the audit log ended. */
-async function openRemovals(organizationId: string): Promise<AuditedRemoval[]> {
+async function openRemovals(organizationId: string) {
 	const { auditLog } = tables;
 	const entries = await db
 		.select({
@@ -44,28 +44,29 @@ async function openRemovals(organizationId: string): Promise<AuditedRemoval[]> {
 		)
 		.orderBy(asc(auditLog.createdAt), asc(auditLog.id));
 
-	let open: AuditedRemoval[] = [];
+	const open = new Map<string, AuditedRemoval>();
 	for (const { action, actorId, createdAt, metadata } of entries) {
-		const userId = metadata?.targetUserId ?? null;
-		const email = metadata?.targetUserEmail;
-		const mailboxHash = email ? getMailboxHashes(email)[0] : null;
-		if (!userId && !mailboxHash) {
+		const userId = metadata?.targetUserId;
+		if (!userId) {
 			continue;
 		}
-		open = open.filter(
-			(removal) =>
-				(!userId || removal.userId !== userId) &&
-				(!mailboxHash || removal.mailboxHash !== mailboxHash),
-		);
+		const email = metadata?.targetUserEmail;
+		const mailboxHash = email ? getMailboxHashes(email)[0] : null;
+		open.delete(userId);
 		// Members who left by themselves may join again.
 		const left = action === "team_member.remove" && userId === actorId;
 		if (!left && MEMBER_REMOVAL_ACTIONS.some((removal) => removal === action)) {
-			open.push({
-				userId,
+			open.set(userId, {
 				mailboxHash,
 				source: action === "team_member.remove" ? "team" : "directory",
 				removedAt: createdAt,
 			});
+			continue;
+		}
+		for (const removal of open.values()) {
+			if (removal.mailboxHash === mailboxHash) {
+				removal.mailboxHash = null;
+			}
 		}
 	}
 	return open;
@@ -73,7 +74,7 @@ async function openRemovals(organizationId: string): Promise<AuditedRemoval[]> {
 
 async function backfillOrganization(organizationId: string, commit: boolean) {
 	const removals = await openRemovals(organizationId);
-	if (removals.length === 0) {
+	if (removals.size === 0) {
 		return 0;
 	}
 	const members = await db
@@ -81,62 +82,45 @@ async function backfillOrganization(organizationId: string, commit: boolean) {
 		.from(tables.userOrganization)
 		.innerJoin(tables.user, eq(tables.user.id, tables.userOrganization.userId))
 		.where(eq(tables.userOrganization.organizationId, organizationId));
-	const memberIds = new Set(members.map((member) => member.id));
-	const memberMailboxes = new Set(
-		members.map((member) => getMailboxHashes(member.email)[0]),
+	const memberMailboxes = members.map(
+		({ email }) => getMailboxHashes(email)[0],
 	);
 
-	let saved = 0;
-	for (const { userId, mailboxHash, source, removedAt } of removals) {
-		if (
-			(userId && memberIds.has(userId)) ||
-			(mailboxHash && memberMailboxes.has(mailboxHash))
-		) {
+	let copied = 0;
+	for (const [userId, { mailboxHash, source, removedAt }] of removals) {
+		if (members.some((member) => member.id === userId)) {
 			continue;
 		}
-		const mailboxes = mailboxHash ? [mailboxHash] : [];
-		if (userId) {
-			const user = await db.query.user.findFirst({
-				where: { id: { eq: userId } },
-				columns: { email: true },
-			});
-			const others = await db.query.userOtherMailbox.findMany({
-				where: {
-					userId: { eq: userId },
-					OR: [
-						{ organizationId: { isNull: true } },
-						{ organizationId: { eq: organizationId } },
-					],
-				},
-				columns: { mailboxHash: true },
-			});
-			mailboxes.push(
-				...(user ? [getMailboxHashes(user.email)[0]] : []),
-				...others.map((row) => row.mailboxHash),
-			);
-		}
-		if (mailboxes.length === 0) {
+		const user = await db.query.user.findFirst({
+			where: { id: { eq: userId } },
+			columns: { email: true },
+		});
+		const mailboxHashes = [
+			...(user ? [getMailboxHashes(user.email)[0]] : []),
+			...(mailboxHash && !memberMailboxes.includes(mailboxHash)
+				? [mailboxHash]
+				: []),
+		];
+		if (mailboxHashes.length === 0) {
 			continue;
 		}
-		const stored = commit
-			? await saveMemberRemoval(db, mailboxes, {
-					organizationId,
-					userId,
-					source,
-					removedAt,
-				})
-			: 0;
-		if (!commit || stored > 0) {
-			saved++;
+		if (commit) {
+			await saveMemberHistory(db, {
+				organizationId,
+				userId,
+				mailboxHashes,
+				source,
+				removedAt,
+			});
 		}
+		copied++;
 	}
-	return saved;
+	return copied;
 }
 
 /**
- * Copies the removals in the audit log to `organization_member_removal`, one
- * organization at a time. Newer rows are kept, so it can run again. Counts what
- * it copied; a dry run counts all candidates.
+ * Copies the removals in the audit log to `organization_member_history`, one
+ * organization at a time. Newer rows are kept, so it can run again.
  */
 export async function backfillMemberRemovals(options: {
 	commit: boolean;

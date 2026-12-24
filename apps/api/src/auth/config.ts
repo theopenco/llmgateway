@@ -33,7 +33,10 @@ import { getGoogleSignInEmail } from "@/lib/google-sign-in.js";
 import { parseReferralCookie } from "@/lib/referral-cookie.js";
 import { findVerifiedSsoProviderIdForDomain } from "@/lib/sso-domain-verification.js";
 import { isSsoAssertedEmailTrusted } from "@/lib/sso-domains.js";
-import { acceptPendingInvitesForUser } from "@/lib/team-invites.js";
+import {
+	acceptOrganizationInvites,
+	acceptPendingInvitesForUser,
+} from "@/lib/team-invites.js";
 import { isAdminAllowlistedEmail } from "@/middleware/admin.js";
 import { posthog } from "@/posthog.js";
 import {
@@ -1011,6 +1014,29 @@ export const apiAuth: ReturnType<typeof instrumentBetterAuth> =
 					// registration stamps `domainVerified: true` (see routes/sso.ts)
 					// instead of using the plugin's DNS-TXT verification flow.
 					domainVerification: { enabled: true },
+					// The connection can know a login by a lasting id and assert another
+					// address than the account's. An invitation to it counts, too.
+					provisionUserOnEveryLogin: true,
+					provisionUser: async ({ user, userInfo, provider }) => {
+						const connection = await db.query.ssoProvider.findFirst({
+							where: { providerId: { eq: provider.providerId } },
+						});
+						const asserted: unknown = userInfo.email;
+						const loginEmail =
+							typeof asserted === "string" ? asserted.toLowerCase() : null;
+						if (
+							connection?.organizationId &&
+							loginEmail &&
+							loginEmail !== user.email &&
+							isSsoAssertedEmailTrusted(connection, loginEmail)
+						) {
+							await acceptOrganizationInvites(connection.organizationId, {
+								id: user.id,
+								email: user.email,
+								loginEmail,
+							});
+						}
+					},
 				}),
 				// Registered last so its hooks run after the app's own.
 				signInProtection({
@@ -1818,13 +1844,13 @@ The LLM Gateway Team`.trim();
 						ctx.params?.id === "google"
 					) {
 						try {
-							const googleEmail = await getGoogleSignInEmail(userId);
-							if (googleEmail) {
+							const loginEmail = await getGoogleSignInEmail(userId);
+							if (loginEmail) {
 								autoJoinedOrgId = await autoJoinByEmailDomain({
 									userId,
 									email: dbUser.email,
 									name: dbUser.name,
-									googleEmail,
+									loginEmail,
 								});
 							}
 						} catch (error) {

@@ -31,11 +31,33 @@ function getKeyedHashes(value: string): string[] {
 }
 
 /**
- * Keyed hashes that identify a mailbox without storing its address, one per
- * secret of the keyring. Store the first (current) one, look up with all.
+ * The addresses that a mail to `email` can belong to: itself and, for
+ * `jane+tag@`, `jane@`. Someone removed as `jane@` is also held as `jane+tag@`,
+ * not the other way round.
+ */
+export function getMailboxAliases(email: string): string[] {
+	const mailbox = normalizeEmailForComparison(email);
+	const at = mailbox.lastIndexOf("@");
+	const tag = email
+		.trim()
+		.toLowerCase()
+		.match(/\+.*(?=@)/)?.[0];
+	return tag
+		? [`${mailbox.slice(0, at)}${tag}${mailbox.slice(at)}`, mailbox]
+		: [mailbox];
+}
+
+/**
+ * Keyed hashes that identify an address without storing it, one per secret of
+ * the keyring. Store the first (current) one.
  */
 export function getMailboxHashes(email: string): string[] {
-	return getKeyedHashes(`mailbox:${normalizeEmailForComparison(email)}`);
+	return getKeyedHashes(`mailbox:${getMailboxAliases(email)[0]}`);
+}
+
+/** Hashes to look a person up with, see `getMailboxAliases`. */
+export function getMailboxLookupHashes(email: string): string[] {
+	return getMailboxAliases(email).flatMap(getMailboxHashes);
 }
 
 /** The same for the `externalId` a directory (SCIM) gives a person. */
