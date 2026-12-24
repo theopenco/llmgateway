@@ -14,6 +14,7 @@ import { getClientSafetyIdentifierParams } from "@/lib/safety-identifier.js";
 
 import { shortid } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
+import { NUL_CHARACTER_MESSAGE } from "@llmgateway/shared";
 import { getClientIpFromNodeHeaders } from "@llmgateway/shared/client-ip";
 
 import {
@@ -317,6 +318,11 @@ export function attachRealtimeServer(server: Server): RealtimeServer {
 					"realtime_disabled",
 					"Realtime sessions are temporarily unavailable.",
 				);
+				return;
+			}
+
+			if (url.href.includes("%00")) {
+				await reject(400, "invalid_request", NUL_CHARACTER_MESSAGE);
 				return;
 			}
 

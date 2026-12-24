@@ -301,6 +301,11 @@ export default async function FlaggedPayloadsPage({
 												</TableCell>
 												<TableCell className="text-xs">
 													{item.classifier}
+													{item.decidedByFallback && (
+														<div className="text-muted-foreground">
+															fallback
+														</div>
+													)}
 												</TableCell>
 												<TableCell className="whitespace-nowrap text-xs">
 													{formatDate(item.expiresAt)}

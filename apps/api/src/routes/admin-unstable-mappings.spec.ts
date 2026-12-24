@@ -494,19 +494,107 @@ describe("admin unstable mappings", () => {
 
 		const body = await getErrors();
 		expect(body.errors).toEqual([
-			expect.objectContaining({ responseText: encrypted("<id>"), count: 2 }),
+			expect.objectContaining({ count: 2 }),
 			expect.objectContaining({
 				responseText:
 					"request <uuid>: model gpt-4o-2024-08-06 got <n> tokens, InvalidParameterValue trace <id> span <id>",
 				count: 1,
 			}),
 		]);
+		expect(JSON.parse(body.errors[0].responseText ?? "")).toEqual(
+			JSON.parse(encrypted("<id>")),
+		);
 
 		const exact = await getErrors("&groupSimilar=false");
 		expect(exact.errors).toHaveLength(3);
 		expect(exact.errors.map((e) => e.responseText)).toContain(
 			encrypted("097d957eae04d288016acf8432ed4881"),
 		);
+	});
+
+	test("drilldown groups JSON errors that differ only by key order", async () => {
+		const error = {
+			code: "credit_balance_exhausted",
+			message: "You have no credits remaining.",
+			param: null,
+			type: "insufficient_quota",
+		};
+		const variants = [
+			JSON.stringify({ error }, null, 2),
+			JSON.stringify({
+				error: {
+					message: error.message,
+					type: error.type,
+					param: error.param,
+					code: error.code,
+				},
+			}),
+		];
+		// Neither is valid jsonb: cut off JSON, and an escape jsonb rejects.
+		const invalid = ['{"error":{"message":"cut', '{"error":"nul \\u0000"}'];
+		for (const responseText of [variants[0], ...variants, ...invalid]) {
+			await seedLog({
+				hasError: true,
+				statusCode: 429,
+				classification: "upstream_error",
+				responseText,
+			});
+		}
+
+		async function getErrors(extra = "") {
+			const res = await app.request(
+				`/admin/unstable-mappings/errors?model=openai/gpt-4o-mini&provider=openai${extra}`,
+				{ headers: { Cookie: cookie } },
+			);
+			expect(res.status).toBe(200);
+			return (await res.json()) as {
+				errors: { responseText: string; count: number }[];
+			};
+		}
+
+		const { errors } = await getErrors();
+		expect(errors.map((e) => e.count)).toEqual([3, 1, 1]);
+		expect(JSON.parse(errors[0].responseText)).toEqual({ error });
+		expect(errors.map((e) => e.responseText)).toEqual(
+			expect.arrayContaining(invalid),
+		);
+
+		const exact = await getErrors("&groupSimilar=false");
+		expect(exact.errors).toHaveLength(4);
+		expect(exact.errors.map((e) => e.responseText)).toEqual(
+			expect.arrayContaining([...variants, ...invalid]),
+		);
+
+		// The error types view groups the same way across mappings.
+		const usedModel = "openai/gpt-4o";
+		await seedLog({
+			hasError: true,
+			statusCode: 429,
+			classification: "upstream_error",
+			usedModel,
+			responseText: variants[1],
+		});
+		await db.insert(tables.projectHourlyModelStats).values(
+			["openai/gpt-4o-mini", usedModel].map((model) => ({
+				projectId: "um-project",
+				hourTimestamp: new Date(),
+				usedModel: model,
+				usedProvider: "openai",
+				requestCount: 5,
+				errorCount: 1,
+				upstreamErrorCount: 1,
+			})),
+		);
+		const res = await app.request(
+			"/admin/airside/incidents/error-types?providerId=openai",
+			{ headers: { Cookie: cookie } },
+		);
+		expect(res.status).toBe(200);
+		const types = (await res.json()) as {
+			errors: { count: number; models: { count: number }[] }[];
+		};
+		expect(types.errors.map((e) => e.count)).toEqual([4, 1, 1]);
+		expect(types.errors[0].models.map((m) => m.count)).toEqual([3, 1]);
 	});
 
 	test("drilldown groups error pages that differ only by timestamps", async () => {

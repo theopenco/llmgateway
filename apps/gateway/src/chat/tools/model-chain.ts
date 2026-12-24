@@ -1,12 +1,14 @@
 import { internalRequest } from "@/lib/internal-request.js";
 import { streamSSE } from "@/lib/pending-work.js";
-import { hasInvalidProviderCredentialError } from "@/lib/provider-auth-errors.js";
-import { hasExhaustedProviderAccountError } from "@/lib/provider-funding-errors.js";
 import { requestLogContext } from "@/lib/request-log-context.js";
 import { getGatewayTimeoutMs, isTimeoutError } from "@/lib/timeout-config.js";
 
 import { shortid } from "@llmgateway/db";
 import { isContentFilterErrorText } from "@llmgateway/shared";
+import {
+	hasExhaustedProviderAccountError,
+	hasInvalidProviderCredentialError,
+} from "@llmgateway/shared/provider-errors";
 
 import { isUpstreamTermination } from "./normalize-streaming-error.js";
 import { chatHopHeaders } from "./web-search-loop.js";

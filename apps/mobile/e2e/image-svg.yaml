@@ -5,31 +5,29 @@ appId: io.llmgateway.lounge
 - runFlow:
     file: helpers/navigate.yaml
     env:
-      DESTINATION: "Images"
-- runFlow: helpers/close-chat-options.yaml
-- tapOn: "Model: Auto"
+      DESTINATION: "Image Studio"
+- runFlow:
+    file: helpers/choose-model.yaml
+    env:
+      PICKER: "Image model: .*"
+      SEARCH: "2.6 flare"
+      NAME: "GPT Image 2.6 Flare"
+- runFlow:
+    file: helpers/show-option.yaml
+    env:
+      OPTION: "Format: .*"
+- tapOn: "Format: .*"
+- tapOn: "SVG.*"
 - tapOn:
-    id: "field-search-models"
-- inputText: "flare"
-- tapOn: "Done typing"
-- tapOn: "Choose .*Flare.*"
-- tapOn: "Format: Image"
-- tapOn: "SVG"
-- assertVisible: "SVG returns one vector image and does not use reference images."
-- tapOn:
-    id: "field-image-prompt"
+    id: "field-describe-your-picture"
 - inputText: "A two-color cactus sticker"
-- tapOn: "Done typing"
-- scrollUntilVisible:
-    element: "Generate image"
-    direction: DOWN
-    centerElement: true
-- tapOn: "Generate image"
-- scrollUntilVisible:
-    element: "Generated image 1.1, SVG"
-    direction: DOWN
-    centerElement: true
-    timeout: 20000
-- assertVisible: "Generated image 1.1, SVG"
-- assertNotVisible: "Edit image 1.1"
-- assertVisible: "Save image 1.1"
+- tapOn: "Create picture"
+- extendedWaitUntil:
+    visible: "Open picture 1.1"
+    timeout: 30000
+- assertVisible: "Use these words again"
+- assertNotVisible: "Edit this picture"
+- tapOn: "Open picture 1.1"
+- tapOn: "Picture options"
+- assertVisible: "Save to Files"
+- assertVisible: "Report"

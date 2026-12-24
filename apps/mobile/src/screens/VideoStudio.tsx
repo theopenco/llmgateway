@@ -1,55 +1,107 @@
 import { useMutation } from "@tanstack/react-query";
-import { useState } from "react";
-import { Alert, Image, Switch, Text, View } from "react-native";
+import { useRef, useState } from "react";
+import { Alert, View } from "react-native";
 
 import { api, client, queryClient } from "@/api/client";
+import { startVideos } from "@/api/start-videos";
 import { createVideo } from "@/api/videos";
-import { Choice } from "@/components/Choice";
-import { ModelPicker } from "@/components/ModelPicker";
+import { Composer } from "@/components/Composer";
+import { ShotLibrary } from "@/components/studio/ShotLibrary";
 import {
-	colors,
-	Button,
+	ModelChips,
+	PromptHeading,
+	ResultHeading,
+	ResultPlaceholder,
+	Studio,
+	StudioIntro,
+	UnsavedNotice,
+} from "@/components/studio/Studio";
+import { HistorySheet, RecentHistory } from "@/components/studio/StudioHistory";
+import {
+	Chip,
+	ChoiceChip,
 	ErrorNotice,
-	Field,
-	Loading,
-	Screen,
+	IconButton,
 	styles,
 } from "@/components/ui";
 import { VideoResult } from "@/components/VideoResult";
-import { pickFile } from "@/lib/files";
-
+import { useAttachments } from "@/hooks/use-attachments";
+import { useGeneration } from "@/hooks/use-generation";
+import { useHeaderActions } from "@/hooks/use-header-actions";
+import { useStudioModels } from "@/hooks/use-studio-models";
 import {
-	getNormalizedVideoRequestSelection,
-	getSupportedVideoRequestOptions,
-	getSelectedVideoMappings,
-	supportsVideoFrameInput,
-	supportsVideoEndFrameInput,
-	supportsVideoReferenceInput,
-	supportsVideoReferenceVideoInput,
-	supportsVideoReferenceAudioInput,
-	isKling45Preview,
-	animeShots,
-	buildAnimePrompt,
-	type AnimeShot,
-	getVideoResolution,
+	maxVideoLinks,
+	noVideoInputs,
+	useVideoRequest,
+} from "@/hooks/use-video-request";
+import { modelName } from "@/lib/models";
+import { useSafety } from "@/lib/safety";
+
+import { videoStudioSuggestions } from "@llmgateway/shared/lounge-suggestions";
+import {
+	getVideoOrientationLabel,
+	getVideoResolutionLabel,
 } from "@llmgateway/shared/video-generation-config";
 
-import type { VideoGeneration, VideoHistoryItem } from "@/api/videos";
-import type {
-	VideoDuration,
-	VideoInputImage,
-	VideoInputMode,
-	VideoSize,
-} from "@llmgateway/shared/video-generation-config";
+import type { Attachment } from "@/api/chat-messages";
+import type { VideoGeneration } from "@/api/videos";
+import type { MenuAction } from "@/components/ui";
+import type { VideoInputs } from "@/hooks/use-video-request";
+import type { VideoDuration } from "@llmgateway/shared/video-generation-config";
+import type { ComponentRef } from "react";
+import type { ScrollView, TextInput } from "react-native";
 
-function referenceUrls(value: string) {
-	const urls = value.split(/\s+/).filter(Boolean);
-	if (urls.length > 3 || urls.some((url) => !/^https:\/\/[^\s]+$/.test(url))) {
-		throw new Error(
-			"Use up to three HTTPS reference URLs, separated by new lines.",
-		);
-	}
-	return urls;
+const historyPath = "/playground/video-history";
+
+function askForLink(title: string, onLink: (url: string) => void) {
+	Alert.prompt(
+		title,
+		"Paste a link that starts with https://",
+		(value) => {
+			const url = value.trim();
+			if (/^https:\/\/\S+$/i.test(url)) {
+				onLink(url);
+			} else if (url) {
+				Alert.alert(
+					"That link does not work",
+					"Use one that starts with https://",
+				);
+			}
+		},
+		"plain-text",
+		undefined,
+		"url",
+	);
+}
+
+/** Everything attached to the video, as tiles for the composer. */
+function inputTiles(inputs: VideoInputs) {
+	return [
+		...(inputs.start
+			? [{ ...inputs.start, id: "start", caption: "First" }]
+			: []),
+		...(inputs.end ? [{ ...inputs.end, id: "end", caption: "Last" }] : []),
+		...inputs.pictures.map((picture, index) => ({
+			...picture,
+			caption: `Reference ${index + 1}`,
+		})),
+		...[...inputs.videos, ...inputs.audios].map((url) => ({
+			id: url,
+			name: url.replace(/^https:\/\//i, ""),
+			mediaType: inputs.audios.includes(url) ? "audio/link" : "video/link",
+			url,
+		})),
+	];
+}
+
+function withoutInput(inputs: VideoInputs, id: string): VideoInputs {
+	return {
+		start: id === "start" ? undefined : inputs.start,
+		end: id === "end" ? undefined : inputs.end,
+		pictures: inputs.pictures.filter((picture) => picture.id !== id),
+		videos: inputs.videos.filter((url) => url !== id),
+		audios: inputs.audios.filter((url) => url !== id),
+	};
 }
 
 export function VideoStudio({
@@ -59,99 +111,102 @@ export function VideoStudio({
 	organizationId: string;
 	projectId: string;
 }) {
-	const [customPrompt, setCustomPrompt] = useState("");
-	const [shot, setShot] = useState<AnimeShot>();
-	const [models, setModels] = useState([""]);
-	const [size, setSize] = useState<VideoSize>("1280x720");
-	const [duration, setDuration] = useState<VideoDuration>(8);
-	const [audio, setAudio] = useState(true);
-	const [mode, setMode] = useState<VideoInputMode>("none");
-	const [start, setStart] = useState<VideoInputImage | null>(null);
-	const [end, setEnd] = useState<VideoInputImage | null>(null);
-	const [references, setReferences] = useState<VideoInputImage[]>([]);
-	const [videoUrls, setVideoUrls] = useState("");
-	const [audioUrls, setAudioUrls] = useState("");
-	const [generation, setGeneration] = useState<VideoGeneration>();
-	const [unsaved, setUnsaved] = useState(false);
-	const [selected, setSelected] = useState<VideoHistoryItem>();
-	const [search, setSearch] = useState("");
-	const catalog = api.useQuery("get", "/internal/models", {});
-	const history = api.useQuery("get", "/playground/video-history", {
+	const safety = useSafety();
+	const inputRef = useRef<ComponentRef<typeof TextInput>>(null);
+	const scrollRef = useRef<ComponentRef<typeof ScrollView>>(null);
+	const { models, setModels, catalogue, error, retry } =
+		useStudioModels("video");
+	const video = useVideoRequest(models, catalogue);
+	const { abilities, inputs, setInputs } = video;
+	const [selectedId, setSelectedId] = useState<string>();
+	const [browsing, setBrowsing] = useState(false);
+	const history = api.useQuery("get", historyPath, {
 		params: { query: { organizationId } },
 	});
-	const refresh = () =>
-		queryClient.invalidateQueries({
-			queryKey: ["get", "/playground/video-history"],
-		});
-	const framesSupported = models.every(supportsVideoFrameInput);
-	const endFrameSupported = models.every(supportsVideoEndFrameInput);
-	const endFrame = endFrameSupported ? end : null;
-	const referencesSupported = models.every(supportsVideoReferenceInput);
-	const videosSupported = models.every(supportsVideoReferenceVideoInput);
-	const audiosSupported = models.every(supportsVideoReferenceAudioInput);
-	const imageRequired = models.some((selection) => {
-		const id = selection.split(":")[0].split("/").pop();
-		return catalog.data?.models.find((model) => model.id === id)
-			?.imageInputRequired;
-	});
-	const audioModes = models.map((model) => {
-		const mappings = getSelectedVideoMappings(
-			catalog.data?.models ?? [],
-			model,
-		);
-		return {
-			audio: mappings.some((mapping) => mapping.supportsVideoAudio !== false),
-			silent: mappings.some(
-				(mapping) => mapping.supportsVideoWithoutAudio === true,
-			),
-		};
-	});
-	const canDisableAudio = audioModes.every((mode) => mode.silent);
-	const canEnableAudio = audioModes.every((mode) => mode.audio);
-	const includeAudio = canEnableAudio && (!canDisableAudio || audio);
-	const modes: VideoInputMode[] = [
-		...(!imageRequired ? ["none" as const] : []),
-		...(framesSupported ? ["frames" as const] : []),
-		...(referencesSupported ? ["reference" as const] : []),
-	];
-	const inputMode = modes.includes(mode) ? mode : (modes[0] ?? "none");
-	const allowFrameOnly =
-		inputMode === "frames" && models.every(isKling45Preview);
-	const promptOptional = allowFrameOnly && !!(start || endFrame);
-
-	const options = getSupportedVideoRequestOptions(
-		catalog.data?.models ?? [],
-		models,
-		inputMode,
-	);
-	const normalized = getNormalizedVideoRequestSelection(
-		catalog.data?.models ?? [],
-		models,
-		inputMode,
-		size,
-		duration,
-	);
-	const prompt =
-		shot && normalized
-			? buildAnimePrompt(
-					shot,
-					normalized.duration,
-					includeAudio,
-					inputMode === "frames",
-				)
-			: customPrompt;
-	const videoPrompt = prompt.trim();
-	const isDraft =
-		models.every(isKling45Preview) &&
-		normalized &&
-		getVideoResolution(normalized.size) === "480p";
-	const save = useMutation({
-		mutationFn: async (value: VideoGeneration) => {
-			await client.POST("/playground/video-history", { body: value });
-			setUnsaved(false);
-			await refresh();
+	/** History rows by generation, for videos that start after the first. */
+	const rowsRef = useRef(new Map<string, string>());
+	const generation = useGeneration<VideoGeneration>(
+		historyPath,
+		async (value, id) => {
+			const row = rowsRef.current.get(id);
+			if (row) {
+				await client.PATCH("/playground/video-history/{id}", {
+					params: { path: { id: row } },
+					body: { models: value.models },
+				});
+				return;
+			}
+			const { data } = await client.POST(historyPath, { body: value });
+			if (data) {
+				rowsRef.current.set(id, data.item.id);
+			}
 		},
+	);
+
+	const first = useAttachments({
+		room: 1,
+		onAdd: (items) =>
+			setInputs((current) => ({
+				...noVideoInputs,
+				start: items[0] ?? current.start,
+				end: current.end,
+			})),
 	});
+	const last = useAttachments({
+		room: 1,
+		onAdd: (items) =>
+			setInputs((current) => ({
+				...noVideoInputs,
+				start: current.start,
+				end: items[0] ?? current.end,
+			})),
+	});
+	const reference = useAttachments({
+		room: Math.max(0, video.maxPictures - inputs.pictures.length),
+		onAdd: (items) =>
+			setInputs((current) => ({
+				...current,
+				start: undefined,
+				end: undefined,
+				pictures: [...current.pictures, ...items],
+			})),
+	});
+	const nested = (
+		actions: MenuAction[],
+		submenu: string,
+		submenuIcon: MenuAction["submenuIcon"],
+	) => actions.map((action) => ({ ...action, submenu, submenuIcon }));
+	const addLink = (kind: "videos" | "audios") => (url: string) =>
+		setInputs((current) => ({
+			...current,
+			start: undefined,
+			end: undefined,
+			[kind]: [...new Set([...current[kind], url])].slice(0, maxVideoLinks),
+		}));
+	const menu = [
+		...(abilities.frames ? nested(first.actions, "First frame", "image") : []),
+		...(abilities.endFrame && !abilities.pictureRequired
+			? nested(last.actions, "Last frame", "image")
+			: []),
+		...(abilities.pictures
+			? nested(reference.actions, "Reference picture", "photos")
+			: []),
+		abilities.videos && {
+			title: "Reference video link…",
+			icon: "video" as const,
+			section: "links",
+			disabled: inputs.videos.length >= maxVideoLinks,
+			onPress: () => askForLink("Reference video", addLink("videos")),
+		},
+		abilities.audios && {
+			title: "Reference sound link…",
+			icon: "audio" as const,
+			section: "links",
+			disabled: inputs.audios.length >= maxVideoLinks,
+			onPress: () => askForLink("Reference sound", addLink("audios")),
+		},
+	];
+
 	const generate = useMutation({
 		mutationFn: async (draft?: {
 			jobId: string;
@@ -159,8 +214,6 @@ export function VideoStudio({
 			prompt: string;
 		}) => {
 			if (draft) {
-				save.reset();
-				setSelected(undefined);
 				const result = await createVideo(projectId, {
 					model: draft.model,
 					draft_id: draft.jobId,
@@ -168,457 +221,344 @@ export function VideoStudio({
 				if (!result.jobId) {
 					throw new Error(result.error ?? "Could not start the 1080p render.");
 				}
-				const final = {
+				setSelectedId(undefined);
+				const render: VideoGeneration = {
 					organizationId,
-					prompt: "1080p · " + draft.prompt,
-					models: [result],
+					prompt: `1080p · ${draft.prompt}`,
+					models: [{ ...result, modelName: modelName(catalogue, draft.model) }],
 				};
-				setGeneration(final);
-				setUnsaved(true);
-				save.mutate(final);
+				generation.finish(generation.show(render), render);
 				return;
 			}
-			if (!normalized || models.some((model) => !model)) {
-				throw new Error("Choose models with a shared video size and duration.");
+			const problem = video.problem();
+			if (problem) {
+				throw new Error(problem);
 			}
-			if (inputMode === "frames" && !start && !(allowFrameOnly && endFrame)) {
-				throw new Error(
-					allowFrameOnly
-						? "Choose a starting or ending frame."
-						: "Choose a starting frame.",
-				);
-			}
-			if (imageRequired && inputMode !== "frames" && !references.length) {
-				throw new Error("This model requires a reference image.");
-			}
-			if (
-				inputMode === "reference" &&
-				references.length > (videosSupported ? 9 : 3)
-			) {
-				throw new Error(
-					"Remove extra reference images for the selected models.",
-				);
-			}
-			const referenceVideos =
-				inputMode === "reference" && videosSupported
-					? referenceUrls(videoUrls)
-					: [];
-			const referenceAudios =
-				inputMode === "reference" && audiosSupported
-					? referenceUrls(audioUrls)
-					: [];
-			if (
-				inputMode === "reference" &&
-				!references.length &&
-				!referenceVideos.length &&
-				!referenceAudios.length
-			) {
-				throw new Error("Add a reference image, video, or audio clip.");
-			}
-			save.reset();
-			setSelected(undefined);
+			const frame = (item?: Attachment) =>
+				item ? { dataUrl: item.url, mediaType: item.mediaType } : null;
 			const value: VideoGeneration = {
 				organizationId,
-				prompt: videoPrompt || "Video from keyframes",
+				prompt: video.prompt.trim() || "Video from keyframes",
 				models: [],
-				...(inputMode === "frames" && {
-					frameInputs: { start, end: endFrame },
+				...(video.mode === "frames" && {
+					frameInputs: { start: frame(inputs.start), end: frame(inputs.end) },
 				}),
-				...(inputMode === "reference" && { referenceImages: references }),
+				...(inputs.pictures.length > 0 && {
+					referenceImages: inputs.pictures.map((item) => ({
+						dataUrl: item.url,
+						mediaType: item.mediaType,
+					})),
+				}),
 			};
-			setGeneration(value);
-			const results = await Promise.all(
-				models.map((model, index) =>
-					createVideo(projectId, {
-						model,
-						...(videoPrompt && { prompt: videoPrompt }),
-						size: normalized.size,
-						seconds: normalized.duration,
-						audio:
-							audioModes[index].audio &&
-							(!audioModes[index].silent || includeAudio),
-						...(inputMode === "frames" && start && { image: start.dataUrl }),
-						...(inputMode === "frames" &&
-							endFrame && { last_frame: endFrame.dataUrl }),
-						...(inputMode === "reference" && {
-							...(references.length > 0 && {
-								reference_images: references.map((image) => image.dataUrl),
-							}),
-							...(referenceVideos.length > 0 && {
-								reference_videos: referenceVideos,
-							}),
-							...(referenceAudios.length > 0 && {
-								reference_audios: referenceAudios,
-							}),
-						}),
-					}),
-				),
+			setSelectedId(undefined);
+			const id = generation.show(value);
+			scrollRef.current?.scrollTo({ y: 0, animated: true });
+			const named = (results: VideoGeneration["models"]) => ({
+				...value,
+				models: results.map((result) => ({
+					...result,
+					modelName: modelName(catalogue, result.modelId),
+				})),
+			});
+			let filed = false;
+			const started = named(
+				await startVideos(projectId, models.map(video.build), (results) => {
+					if (filed) {
+						generation.finish(id, named(results));
+					}
+				}),
 			);
-			const completed = { ...value, models: results };
-			setGeneration(completed);
-			setUnsaved(true);
-			save.mutate(completed);
-		},
-	});
-	const attach = useMutation({
-		mutationFn: async (target: "start" | "end" | "reference") => {
-			const file = await pickFile([
-				"public.png",
-				"public.jpeg",
-				"org.webmproject.webp",
-			]);
-			if (!file) {
-				return;
-			}
-			const image = {
-				dataUrl: `data:${file.mimeType};base64,${file.base64}`,
-				mediaType: file.mimeType,
-			};
-			if (target === "start") {
-				setStart(image);
-			} else if (target === "end") {
-				setEnd(image);
+			if (started.models.some((result) => result.jobId)) {
+				video.clear();
+				generation.finish(id, started);
+				filed = true;
 			} else {
-				setReferences((current) => [...current, image]);
+				generation.update(id, started);
 			}
 		},
 	});
+	const refresh = () =>
+		queryClient.invalidateQueries({ queryKey: ["get", historyPath] });
 	const remove = api.useMutation("delete", "/playground/video-history/{id}", {
 		onSuccess: () => {
-			setSelected(undefined);
+			setSelectedId(undefined);
 			void refresh();
 		},
 	});
 	const rename = api.useMutation("patch", "/playground/video-history/{id}", {
-		onSuccess: () => {
-			setSelected(undefined);
-			void refresh();
-		},
+		onSuccess: refresh,
 	});
-	const busy = generate.isPending || save.isPending;
-	return (
-		<Screen>
-			<Text style={styles.title}>Video Studio</Text>
-			<Text style={styles.muted}>
-				Create videos and compare up to three models. Jobs continue after you
-				leave.
-			</Text>
-			{models.map((model, index) => (
-				<View key={index} style={{ gap: 8 }}>
-					<ModelPicker
-						value={model}
-						output="video"
-						label={`Video model ${index + 1}`}
-						disabled={busy}
-						onChange={(value) =>
-							setModels((current) =>
-								current.map((item, position) =>
-									position === index ? value : item,
-								),
-							)
-						}
-					/>
-					{index > 0 && (
-						<Button
-							title={`Remove model ${index + 1}`}
-							secondary
-							disabled={busy}
-							onPress={() =>
-								setModels((current) =>
-									current.filter((_, position) => position !== index),
-								)
-							}
-						/>
-					)}
-				</View>
-			))}
-			{models.length < 3 && (
-				<Button
-					title="Compare another video model"
-					secondary
-					disabled={busy}
-					onPress={() => setModels((current) => [...current, ""])}
+
+	const busy = generate.isPending;
+	const items = history.data?.items.filter(
+		(item) =>
+			!item.models.some((model) =>
+				safety.items.includes(`video:${model.jobId}`),
+			),
+	);
+	const selected = items?.find((item) => item.id === selectedId);
+	const shown = selected ?? generation.current;
+	const headerActions = useHeaderActions(
+		<View style={[styles.row, { gap: 0 }]}>
+			<IconButton
+				name="history"
+				accessibilityLabel="Your videos"
+				onPress={() => setBrowsing(true)}
+			/>
+			{!!shown && !busy && (
+				<IconButton
+					name="plus"
+					accessibilityLabel="New video"
+					onPress={() =>
+						generation.startOver(() => {
+							setSelectedId(undefined);
+							inputRef.current?.focus();
+						})
+					}
 				/>
 			)}
-			<Choice
-				label="Video inputs"
-				value={inputMode}
-				options={modes}
-				onChange={setMode}
-				disabled={busy}
-			/>
-			{inputMode === "frames" &&
-				(
-					["start", ...(endFrameSupported ? ["end" as const] : [])] as const
-				).map((target) => {
-					const image = target === "start" ? start : end;
-					return (
-						<View key={target} style={styles.card}>
-							<Button
-								title={`Choose ${target} frame`}
-								secondary
-								disabled={busy || attach.isPending}
-								onPress={() => attach.mutate(target)}
+		</View>,
+		[!!shown, busy, generation.atRisk],
+	);
+	const historyProps = {
+		noun: "video",
+		entries: items?.map((item) => ({
+			id: item.id,
+			title: item.prompt,
+			createdAt: item.createdAt,
+			detail: item.models
+				.map((model) => modelName(catalogue, model.modelId))
+				.join(", "),
+		})),
+		loading: history.isPending,
+		error: history.error ?? remove.error ?? rename.error,
+		onRetry: () => void history.refetch(),
+		onOpen: setSelectedId,
+		onRename: (id: string, prompt: string) =>
+			rename.mutate({ params: { path: { id } }, body: { prompt } }),
+		onDelete: (id: string) => remove.mutate({ params: { path: { id } } }),
+		deleteNote: "A video still being made is not stopped.",
+	};
+	return (
+		<Studio
+			scrollRef={scrollRef}
+			composer={(onHeight) => (
+				<Composer
+					inputRef={inputRef}
+					label="Describe your video"
+					placeholder={
+						video.promptOptional
+							? "Describe the motion (optional)"
+							: "Describe your video"
+					}
+					value={video.prompt}
+					onChangeText={video.setPrompt}
+					editable={!busy}
+					attachments={inputTiles(inputs)}
+					onRemoveAttachment={(id) =>
+						setInputs((current) => withoutInput(current, id))
+					}
+					menuLabel="Add a frame or reference"
+					menu={menu.some(Boolean) ? menu : undefined}
+					menuBusy={first.busy || last.busy || reference.busy || busy}
+					options={
+						<>
+							<ModelChips
+								models={models}
+								max={3}
+								output="video"
+								label="Video model"
+								disabled={busy}
+								onChange={setModels}
 							/>
-							{image && (
+							{video.ready && (
 								<>
-									<Image
-										source={{ uri: image.dataUrl }}
-										accessibilityLabel={`${target} frame`}
-										style={{ height: 120, width: "100%" }}
-										resizeMode="contain"
-									/>
-									<Button
-										title={`Remove ${target} frame`}
-										secondary
+									<ChoiceChip
+										label="Length"
+										icon="timer"
+										value={String(video.duration)}
+										options={video.durations.map(String)}
+										format={(seconds) => `${seconds} seconds`}
 										disabled={busy}
-										onPress={() =>
-											target === "start" ? setStart(null) : setEnd(null)
+										onChange={(seconds) =>
+											video.setDuration(Number(seconds) as VideoDuration)
 										}
 									/>
+									{video.orientations.length > 0 && !video.promptOptional && (
+										<ChoiceChip
+											label="Shape"
+											icon="aspect"
+											value={video.orientation}
+											options={video.orientations}
+											format={getVideoOrientationLabel}
+											disabled={busy}
+											onChange={video.setOrientation}
+										/>
+									)}
+									<ChoiceChip
+										label="Resolution"
+										icon="quality"
+										value={video.resolution}
+										options={video.resolutions}
+										format={(value) =>
+											video.kling
+												? value === "480p"
+													? "480p draft"
+													: "1080p final"
+												: getVideoResolutionLabel(value)
+										}
+										disabled={busy}
+										onChange={video.setResolution}
+									/>
+									<Chip
+										icon="audio"
+										title={
+											video.soundVaries
+												? "Sound varies"
+												: video.sound
+													? "Sound on"
+													: "No sound"
+										}
+										accessibilityLabel="Generate sound"
+										selected={video.sound}
+										disabled={busy || !video.canToggleSound}
+										onPress={() => video.setSound(!video.sound)}
+									/>
+									{abilities.reasoning && (
+										<ChoiceChip
+											label="Prompt reasoning"
+											icon="brain"
+											value={video.reasoning}
+											options={["low", "high"]}
+											format={(value) =>
+												value === "high" ? "Thinks more" : "Thinks less"
+											}
+											disabled={busy}
+											onChange={video.setReasoning}
+										/>
+									)}
 								</>
 							)}
-						</View>
-					);
-				})}
-			{inputMode === "reference" && (
-				<View style={{ gap: 12 }}>
-					{references.map((image, index) => (
-						<View key={index} style={styles.card}>
-							<Image
-								source={{ uri: image.dataUrl }}
-								accessibilityLabel={`Reference ${index + 1}`}
-								style={{ height: 100, width: "100%" }}
-								resizeMode="contain"
-							/>
-							<Button
-								title={`Remove reference ${index + 1}`}
-								secondary
-								disabled={busy}
-								onPress={() =>
-									setReferences((current) =>
-										current.filter((_, position) => position !== index),
-									)
-								}
-							/>
-						</View>
-					))}
-					<Button
-						title="Add reference image"
-						secondary
-						disabled={
-							busy ||
-							attach.isPending ||
-							references.length >= (videosSupported ? 9 : 3)
-						}
-						onPress={() => attach.mutate("reference")}
-					/>
-					{videosSupported && (
-						<Field
-							label="Reference video HTTPS URLs"
-							value={videoUrls}
-							onChangeText={setVideoUrls}
-							multiline
-							editable={!busy}
-						/>
-					)}
-					{audiosSupported && (
-						<Field
-							label="Reference audio HTTPS URLs"
-							value={audioUrls}
-							onChangeText={setAudioUrls}
-							multiline
-							editable={!busy}
-						/>
-					)}
-				</View>
-			)}
-			{normalized && (
-				<>
-					<Choice
-						label="Video size"
-						value={normalized.size}
-						options={options.sizes}
-						onChange={setSize}
-						disabled={busy}
-					/>
-					<Choice
-						label="Video seconds"
-						value={String(normalized.duration)}
-						options={options.durations.map(String)}
-						onChange={(value) => setDuration(Number(value) as VideoDuration)}
-						disabled={busy}
-					/>
-				</>
-			)}
-			{models.every(Boolean) && !normalized && (
-				<Text style={styles.muted}>
-					These models have no shared size and duration for the selected inputs.
-				</Text>
-			)}
-			{normalized && !canEnableAudio && !canDisableAudio ? (
-				<Text style={styles.muted}>Audio varies by model</Text>
-			) : (
-				<View style={styles.row}>
-					<Text style={styles.muted}>Generate audio</Text>
-					<Switch
-						trackColor={{ false: colors.subtle, true: colors.accent }}
-						accessibilityLabel="Generate audio"
-						value={includeAudio}
-						onValueChange={setAudio}
-						disabled={busy || !canEnableAudio || !canDisableAudio}
-					/>
-				</View>
-			)}
-			{normalized && inputMode !== "reference" && (
-				<Choice
-					label="Anime shot"
-					value={shot?.title ?? "Custom"}
-					options={["Custom", ...animeShots.map((scene) => scene.title)]}
-					onChange={(value) =>
-						setShot(animeShots.find((scene) => scene.title === value))
+						</>
 					}
-					disabled={busy}
+					working={busy}
+					sendLabel="Create video"
+					canSend={
+						!busy &&
+						!generation.unsaved &&
+						models.length > 0 &&
+						(!!video.prompt.trim() || video.promptOptional)
+					}
+					onSend={() => generate.mutate(undefined)}
+					onHeight={onHeight}
+					notice={
+						<ErrorNotice
+							error={
+								generate.error ??
+								first.error ??
+								last.error ??
+								reference.error ??
+								error
+							}
+							onRetry={error ? retry : undefined}
+						/>
+					}
 				/>
 			)}
-			{isDraft && (
-				<Text style={styles.muted}>
-					480p draft · Finish at 1080p within 14 days.
-				</Text>
-			)}
-			<Field
-				label={promptOptional ? "Video prompt (optional)" : "Video prompt"}
-				value={prompt}
-				onChangeText={(value) => {
-					setShot(undefined);
-					setCustomPrompt(value);
-				}}
-				multiline
-				editable={!busy}
+		>
+			{headerActions}
+			<UnsavedNotice
+				what="Your video is on its way"
+				saving={generation.saving}
+				error={generation.error}
+				onRetry={generation.retry}
 			/>
-			<Button
-				title={generate.isPending ? "Starting video jobs…" : "Generate video"}
-				disabled={
-					busy || unsaved || (!videoPrompt && !promptOptional) || !normalized
-				}
-				onPress={() => generate.mutate(undefined)}
-			/>
-			<ErrorNotice
-				error={generate.error ?? attach.error ?? catalog.error ?? save.error}
-			/>
-			{unsaved && generation && (
-				<Button
-					title="Retry saving video jobs"
-					disabled={save.isPending}
-					onPress={() => save.mutate(generation)}
-				/>
-			)}
-			{generation && !selected && (
-				<View style={{ gap: 12 }}>
-					<Text style={styles.heading}>{generation.prompt}</Text>
-					{generation.models.map((result, index) => (
-						<VideoResult
-							key={`${result.jobId ?? result.modelId}-${index}`}
-							result={result}
-							projectId={projectId}
-							onFinishDraft={
-								busy || unsaved
-									? undefined
-									: (jobId) =>
-											generate.mutate({
-												jobId,
-												model: result.modelId,
-												prompt: generation.prompt,
-											})
-							}
-						/>
-					))}
-				</View>
-			)}
-			<Text style={styles.heading}>Video history</Text>
-			<Field label="Search videos" value={search} onChangeText={setSearch} />
-			<ErrorNotice error={history.error ?? remove.error ?? rename.error} />
-			{history.isPending && <Loading />}
-			{history.data?.items
-				.filter((item) =>
-					item.prompt.toLowerCase().includes(search.toLowerCase()),
-				)
-				.map((item) => (
-					<View key={item.id} style={styles.card}>
-						<Button
-							title={item.prompt}
-							secondary
-							onPress={() =>
-								setSelected((current) =>
-									current?.id === item.id ? undefined : item,
-								)
-							}
-						/>
-						<Text style={styles.muted}>
-							{new Date(item.createdAt).toLocaleString()} · {item.models.length}{" "}
-							models
-						</Text>
-						{selected?.id === item.id &&
-							item.models.map((result, index) => (
+			{shown ? (
+				<>
+					<PromptHeading prompt={shown.prompt} />
+					{shown.models.length === 0
+						? models.map((model, index) => (
+								<View key={index} style={{ gap: 10 }}>
+									<ResultHeading model={model} detail="Starting" />
+									<ResultPlaceholder
+										label="Starting your video"
+										aspectRatio={16 / 9}
+									/>
+								</View>
+							))
+						: shown.models.map((result, index) => (
 								<VideoResult
 									key={`${result.jobId ?? result.modelId}-${index}`}
 									result={result}
+									prompt={shown.prompt}
+									waiting={!selected}
+									onHidden={() => {
+										const made = generation.current?.models;
+										if (made?.some(({ jobId }) => jobId === result.jobId)) {
+											generation.hide(generation.id);
+										}
+										setSelectedId(undefined);
+									}}
 									projectId={projectId}
 									onFinishDraft={
-										busy || unsaved
+										busy || generation.unsaved
 											? undefined
 											: (jobId) =>
 													generate.mutate({
 														jobId,
 														model: result.modelId,
-														prompt: item.prompt,
+														prompt: shown.prompt,
 													})
 									}
 								/>
 							))}
-						<View style={styles.row}>
-							<Button
-								title="Rename video"
-								secondary
-								onPress={() =>
-									Alert.prompt(
-										"Rename video",
-										undefined,
-										(value) => {
-											if (value.trim()) {
-												rename.mutate({
-													params: { path: { id: item.id } },
-													body: { prompt: value.trim() },
-												});
-											}
-										},
-										"plain-text",
-										item.prompt,
-									)
-								}
-							/>
-							<Button
-								title="Delete video"
-								secondary
-								onPress={() =>
-									Alert.alert(
-										"Delete this video from history?",
-										"This does not cancel generation already in progress.",
-										[
-											{ text: "Cancel", style: "cancel" },
-											{
-												text: "Delete generation",
-												style: "destructive",
-												onPress: () =>
-													remove.mutate({ params: { path: { id: item.id } } }),
-											},
-										],
-									)
-								}
-							/>
-						</View>
+					<View style={styles.wrap}>
+						<Chip
+							icon="retry"
+							title="Use these words again"
+							disabled={busy}
+							onPress={() => {
+								video.setPrompt(shown.prompt.replace(/^1080p · /, ""));
+								inputRef.current?.focus();
+							}}
+						/>
 					</View>
-				))}
-		</Screen>
+				</>
+			) : (
+				<>
+					<StudioIntro
+						title="Roll camera"
+						message="Describe a scene, or bring a picture to life. Videos keep rendering after you leave."
+						ideas={videoStudioSuggestions}
+						disabled={busy}
+						onIdea={(idea) => {
+							video.setPrompt(idea);
+							inputRef.current?.focus();
+						}}
+					/>
+					<ShotLibrary
+						chosen={video.shot?.id}
+						canAddFrame={abilities.frames && video.mode === "none"}
+						disabled={busy}
+						onUse={(shot, frame) => {
+							video.setShot(shot.id);
+							if (frame) {
+								setInputs({ ...noVideoInputs, start: frame });
+							}
+						}}
+					/>
+					<RecentHistory
+						{...historyProps}
+						onShowAll={() => setBrowsing(true)}
+					/>
+				</>
+			)}
+			<HistorySheet
+				{...historyProps}
+				visible={browsing}
+				title="Your videos"
+				onClose={() => setBrowsing(false)}
+			/>
+		</Studio>
 	);
 }

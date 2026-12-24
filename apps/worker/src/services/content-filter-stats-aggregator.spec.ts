@@ -922,6 +922,133 @@ describe("content filter stats aggregator", () => {
 		]);
 	});
 
+	it("counts a fallback verdict under its own role and nothing else", async () => {
+		const withoutFallback = evaluation({
+			classifier: "openai",
+			moderationFailed: true,
+			durationMs: 100,
+			shadows: [
+				{
+					classifier: "internal",
+					violation: true,
+					flagged: true,
+					matchedCategories: ["blocked"],
+					categoryScores: { blocked: 1 },
+					moderationFailed: false,
+					durationMs: 30,
+					classifierDurationMs: 20,
+					classifierRequests: 1,
+					internalScope: "full",
+				},
+			],
+		});
+		const fallback = {
+			mode: "enforce" as const,
+			moderationFailed: false,
+			classifier: "internal" as const,
+			violation: true,
+			action: "blocked" as const,
+			matchedCategories: ["blocked"],
+			matchedGroups: ["csam" as const],
+			categoryScores: { blocked: 1 },
+			internalScope: "full" as const,
+			waitMs: 5,
+		};
+		const rollup = async (
+			evaluations: (GatewayContentFilterEvaluation | null)[],
+		) => {
+			await db.delete(log);
+			await db.insert(log).values(
+				evaluations.flatMap((gatewayContentFilterEvaluation, index) => {
+					const requestId = `cf-req-fallback-${index}`;
+					// A retry copies the evaluation onto each attempt: counted once.
+					return [
+						logRow({ requestId, gatewayContentFilterEvaluation }),
+						logRow({ requestId, gatewayContentFilterEvaluation }),
+					];
+				}),
+			);
+			await calculateContentFilterStatsForHour(HOUR);
+			const latency = await db.select().from(contentFilterHourlyLatencyStats);
+			const histogram = await db.select().from(contentFilterHourlyScoreStats);
+			return {
+				org: await verdictRows("org"),
+				model: await verdictRows("model"),
+				apiKey: await apiKeyStatsRows(),
+				latency: latency.map((row) => [
+					row.classifier,
+					row.checkCount,
+					row.failedCount,
+					row.classifierDurationSumMs,
+				]),
+				histogram: histogram.map((row) => [
+					row.classifier,
+					row.role,
+					row.category,
+					row.scoreBuckets,
+				]),
+			};
+		};
+		const notFallback = (row: { role: string }) => row.role !== "fallback";
+
+		const before = await rollup([
+			withoutFallback,
+			withoutFallback,
+			withoutFallback,
+		]);
+		const after = await rollup([
+			{ ...withoutFallback, fallback },
+			{ ...withoutFallback, fallback: { ...fallback, action: "logged" } },
+			// No shadow had a verdict either: no decision to count.
+			{
+				...withoutFallback,
+				fallback: {
+					mode: "enforce",
+					moderationFailed: true,
+					violation: false,
+					action: "passed",
+					matchedCategories: [],
+					matchedGroups: [],
+					categoryScores: {},
+					waitMs: 2000,
+				},
+			},
+		]);
+
+		expect({
+			...after,
+			org: after.org.filter(notFallback),
+			model: after.model.filter(notFallback),
+			apiKey: after.apiKey.filter(notFallback),
+		}).toEqual(before);
+		const expected = [
+			{
+				usedModel: null,
+				category: "all",
+				classifier: "internal",
+				role: "fallback",
+				sampledCount: 2,
+				violationCount: 2,
+				blockedCount: 1,
+				...NO_DURATION,
+			},
+			{
+				usedModel: null,
+				category: "blocked",
+				classifier: "internal",
+				role: "fallback",
+				sampledCount: 0,
+				violationCount: 2,
+				blockedCount: 0,
+				...NO_DURATION,
+			},
+		];
+		expect(after.org.filter((row) => !notFallback(row))).toEqual(expected);
+		expect(after.model.filter((row) => !notFallback(row))).toEqual(
+			expected.map((row) => ({ ...row, usedModel: "openai/gpt-5.6-sol" })),
+		);
+	});
+
 	it("sums each request's duration once, and once per model it touched", async () => {
 		const retried = evaluation({ classifier: "internal", durationMs: 300 });
 		await db.insert(log).values([

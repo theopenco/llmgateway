@@ -57,6 +57,22 @@ export const CONTENT_FILTER_BLOCK_GROUPS = ["csam", "sexual", "cyber"] as const;
 export type ContentFilterBlockGroup =
 	(typeof CONTENT_FILTER_BLOCK_GROUPS)[number];
 
+/**
+ * What a shadow classifier's verdict does when the deciding classifier returns
+ * none on a request's text.
+ * - `off`: nothing.
+ * - `monitor`: it is recorded as the fallback verdict.
+ * - `enforce`: it also blocks, where a deciding verdict would have.
+ */
+export const CONTENT_FILTER_FALLBACK_MODES = [
+	"off",
+	"monitor",
+	"enforce",
+] as const;
+
+export type ContentFilterFallbackMode =
+	(typeof CONTENT_FILTER_FALLBACK_MODES)[number];
+
 /** OpenAI moderation category that `csamScoreThreshold` also applies to. */
 export const CONTENT_FILTER_CSAM_CATEGORY = "sexual/minors";
 
@@ -201,11 +217,23 @@ export const contentFilterSettingsSchema = z.object({
 	classifier: z.enum(CONTENT_FILTER_CLASSIFIERS).default("openai"),
 	// Classifiers that also score every sampled request, in the background and
 	// in parallel, so flag rates compare per classifier on the same traffic.
-	// Their verdicts are recorded, never enforced. The deciding one is skipped.
+	// Their verdicts are recorded; only `decidingFailureFallback` enforces one.
+	// The deciding one is skipped.
 	shadowClassifiers: z.array(z.enum(CONTENT_FILTER_CLASSIFIERS)).default([]),
+	// Whether the first shadow classifier with a verdict decides when the
+	// deciding classifier returned none on the request's text.
+	decidingFailureFallback: z.enum(CONTENT_FILTER_FALLBACK_MODES).default("off"),
+	// Groups a fallback verdict may block, on top of `blockGroups`. Other
+	// matches are recorded only.
+	decidingFailureFallbackGroups: z
+		.array(z.enum(CONTENT_FILTER_BLOCK_GROUPS))
+		.default(["csam", "cyber"]),
 	internalScope: z.enum(CONTENT_FILTER_INTERNAL_SCOPES).default("full"),
 	// What OpenAI moderation reads of the text; images are always read whole.
 	openaiScope: z.enum(CONTENT_FILTER_INTERNAL_SCOPES).default("latest_turn"),
+	// Whether OpenAI moderation calls, `/v1/moderations` included, start at a
+	// different eligible platform key each time and skip a rate-limited one.
+	spreadModerationKeys: z.boolean().default(false),
 	// Whether a text-only classifier (jev, internal) hands image parts to
 	// OpenAI moderation. Off leaves images unmoderated.
 	moderateImages: z.boolean().default(true),
@@ -333,8 +361,8 @@ export const EU_CONTENT_FILTER_SETTING_ID = "content_filter_eu";
 
 /**
  * EU gateway settings: only the self-hosted classifier in the EU cluster runs.
- * No shadows, no image delegation (images would go to OpenAI) and no flagged
- * payload copies (stored in the US database).
+ * No shadows (so no fallback either), no image delegation (images would go to
+ * OpenAI) and no flagged payload copies (stored in the US database).
  */
 export function toEuContentFilterSettings(
 	settings: ContentFilterSettings,
@@ -343,6 +371,8 @@ export function toEuContentFilterSettings(
 		...settings,
 		classifier: "internal",
 		shadowClassifiers: [],
+		decidingFailureFallback: "off",
+		spreadModerationKeys: false,
 		moderateImages: false,
 		preserveFlaggedPayloads: false,
 		preserveFlaggedPayloadsEnterprise: false,

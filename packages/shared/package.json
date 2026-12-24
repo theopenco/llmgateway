@@ -70,6 +70,11 @@
 			"import": "./dist/video-access.js",
 			"default": "./dist/video-access.js"
 		},
+		"./organization-fallback": {
+			"types": "./dist/organization-fallback.d.ts",
+			"import": "./dist/organization-fallback.js",
+			"default": "./dist/organization-fallback.js"
+		},
 		"./organization-roles": {
 			"types": "./dist/organization-roles.d.ts",
 			"import": "./dist/organization-roles.js",
@@ -259,6 +264,11 @@
 			"import": "./dist/log-retention.js",
 			"default": "./dist/log-retention.js"
 		},
+		"./provider-errors": {
+			"types": "./dist/provider-errors/index.d.ts",
+			"import": "./dist/provider-errors/index.js",
+			"default": "./dist/provider-errors/index.js"
+		},
 		"./routing-telemetry": {
 			"types": "./dist/routing-telemetry.d.ts",
 			"import": "./dist/routing-telemetry.js",
@@ -344,6 +354,21 @@
 			"import": "./dist/escape-reasoning.js",
 			"default": "./dist/escape-reasoning.js"
 		},
+		"./council": {
+			"types": "./dist/council.d.ts",
+			"import": "./dist/council.js",
+			"default": "./dist/council.js"
+		},
+		"./voice-samples": {
+			"types": "./dist/voice-samples.d.ts",
+			"import": "./dist/voice-samples.js",
+			"default": "./dist/voice-samples.js"
+		},
+		"./lounge-suggestions": {
+			"types": "./dist/lounge-suggestions.d.ts",
+			"import": "./dist/lounge-suggestions.js",
+			"default": "./dist/lounge-suggestions.js"
+		},
 		"./lounge-points": {
 			"types": "./dist/lounge-points.d.ts",
 			"import": "./dist/lounge-points.js",
@@ -408,6 +433,16 @@
 			"types": "./dist/posthog-lazy.d.ts",
 			"import": "./dist/posthog-lazy.js",
 			"default": "./dist/posthog-lazy.js"
+		},
+		"./signup-method": {
+			"types": "./dist/signup-method.d.ts",
+			"import": "./dist/signup-method.js",
+			"default": "./dist/signup-method.js"
+		},
+		"./use-signup-method": {
+			"types": "./dist/use-signup-method.d.ts",
+			"import": "./dist/use-signup-method.js",
+			"default": "./dist/use-signup-method.js"
 		}
 	},
 	"module": "./dist/index.js",

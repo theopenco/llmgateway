@@ -5,9 +5,10 @@ appId: io.llmgateway.lounge
     file: helpers/navigate.yaml
     env:
       DESTINATION: "Canvas"
-- tapOn: "Templates"
-- tapOn: "Form"
-- assertVisible: "Contact Us"
+- tapOn: "Use the Form template"
+- extendedWaitUntil:
+    visible: "Contact Us"
+    timeout: 20000
 - tapOn: "(?s)Select.*"
 - tapOn: "(?s)Technical Support.*"
 - assertVisible: "(?s)Technical Support.*"
