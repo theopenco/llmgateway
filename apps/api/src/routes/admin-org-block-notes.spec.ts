@@ -207,13 +207,15 @@ describe("organization block notes", () => {
 				deactivatedUserIds: [],
 			}),
 		]);
-		// The effect on members is as before: every one carries the new reason.
-		for (const id of ["note-member", "note-before"]) {
-			expect(await user(id)).toMatchObject({
-				status: "deactivated",
-				blockReason: "Activity that violates our Terms of Use",
-			});
-		}
+		expect(await user("note-member")).toMatchObject({
+			status: "deactivated",
+			blockReason: "Activity that violates our Terms of Use",
+		});
+		// Deactivated before, for another reason: the block leaves that alone.
+		expect(await user("note-before")).toMatchObject({
+			status: "deactivated",
+			blockReason: "A payment dispute on this account",
+		});
 
 		const notes = await adminRequest("/organizations/note-org/notes", "GET");
 		expect(notes.status).toBe(200);
@@ -231,6 +233,40 @@ describe("organization block notes", () => {
 				},
 			],
 		});
+	});
+
+	it("a second block leaves a member to the block that lists them", async () => {
+		await insertOrg("twice-org");
+		await insertOrg("twice-other-org");
+		await insertMember("twice-member", "twice-org");
+		await insertMember("twice-other-member", "twice-other-org");
+		await db.insert(tables.userOrganization).values({
+			userId: "twice-member",
+			organizationId: "twice-other-org",
+		});
+		const other = { reason: "Activity that violates our Terms of Use" };
+		expect((await block("twice-org")).status).toBe(200);
+		expect((await block("twice-org", other)).status).toBe(200);
+		expect((await block("twice-other-org", other)).status).toBe(200);
+
+		// An unblock restores a listed member whose reason is still the block's.
+		expect(await user("twice-member")).toMatchObject({
+			status: "deactivated",
+			blockReason: "Content that violates our Terms of Use",
+		});
+		const lists = (await blocksOf("twice-org")).map((row) => [
+			row.customerReason,
+			row.deactivatedUserIds,
+		]);
+		expect(lists).toHaveLength(2);
+		expect(lists).toContainEqual([
+			"Content that violates our Terms of Use",
+			["twice-member"],
+		]);
+		expect(lists).toContainEqual([other.reason, []]);
+		expect(await blocksOf("twice-other-org")).toEqual([
+			expect.objectContaining({ deactivatedUserIds: ["twice-other-member"] }),
+		]);
 	});
 
 	it("re-enabling only stamps the record: members and the cascade stay blocked", async () => {

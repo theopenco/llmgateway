@@ -10910,8 +10910,8 @@ async function blockOrganizationById(
 
 		let activeMembers: { id: string }[] = [];
 		if (memberUserIds.length > 0) {
-			// Recorded: the members this block switches off, not those already
-			// deactivated.
+			// The members this block switches off. Those already deactivated keep
+			// their reason, which ties them to the block that lists them.
 			activeMembers = await tx
 				.select({ id: tables.user.id })
 				.from(tables.user)
@@ -10924,10 +10924,17 @@ async function blockOrganizationById(
 				.orderBy(tables.user.id)
 				// Not "update": that would also hold up inserts that reference them.
 				.for("no key update");
-			await tx
-				.update(tables.user)
-				.set({ status: "deactivated", blockReason })
-				.where(inArray(tables.user.id, memberUserIds));
+			if (activeMembers.length > 0) {
+				await tx
+					.update(tables.user)
+					.set({ status: "deactivated", blockReason })
+					.where(
+						inArray(
+							tables.user.id,
+							activeMembers.map((member) => member.id),
+						),
+					);
+			}
 
 			// Sessions are the only other copy of the sign-in addresses.
 			await retainSessionAddresses(tx, memberUserIds);
