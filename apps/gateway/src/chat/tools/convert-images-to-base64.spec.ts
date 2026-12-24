@@ -63,11 +63,12 @@ describe("convertImagesToBase64 limits", () => {
 	const at = (...paths: string[]) =>
 		paths.map((path) => image(`${host}/${path}`));
 
-	/** Sends as many bytes as the path says. */
-	const sized: RequestListener = (request, response) => {
-		response.writeHead(200, { "content-type": "image/png" });
-		response.end(Buffer.alloc(Number(request.url!.split("/")[1])));
-	};
+	const sends =
+		(bytes: number): RequestListener =>
+		(_request, response) => {
+			response.writeHead(200, { "content-type": "image/png" });
+			response.end(Buffer.alloc(bytes));
+		};
 
 	it("downloads a few images at a time and keeps their order", async () => {
 		let active = 0;
@@ -124,8 +125,8 @@ describe("convertImagesToBase64 limits", () => {
 	});
 
 	it("takes the images that fit together", async () => {
-		answer = sized;
-		const paths = Array.from({ length: 8 }, (_, index) => `900/${index}`);
+		answer = sends(900);
+		const paths = Array.from({ length: 8 }, (_, index) => `${index}`);
 		const result = await convertImagesToBase64(at(...paths), 2000);
 		expect(
 			result.filter(({ image_url }) => image_url.url.startsWith("data:")),
@@ -133,8 +134,8 @@ describe("convertImagesToBase64 limits", () => {
 	});
 
 	it("asks for nothing once there is no room", async () => {
-		answer = sized;
-		const paths = Array.from({ length: 30 }, (_, index) => `1000/${index}`);
+		answer = sends(1000);
+		const paths = Array.from({ length: 30 }, (_, index) => `${index}`);
 		await convertImagesToBase64(at(...paths), 1000);
 		expect(requests).toHaveLength(8);
 	});
