@@ -308,9 +308,9 @@ export default async function ContentFilterPage({
 						the strict thresholds, tier 3–4 the lenient ones; an admin pin on
 						the organization overrides the tier. Off for every provider until
 						enabled here. When the deciding classifier returns no verdict on a
-						request&apos;s text, this filter lets the request through with the
-						fallback on Off or Monitor; on Enforce, a shadow classifier&apos;s
-						verdict can still block it, and without one it goes through.
+						request, this filter lets it through with the fallback on Off or
+						Monitor; on Enforce, a shadow classifier&apos;s verdict on the text
+						can still block it, and without one it goes through.
 					</CardDescription>
 				</CardHeader>
 				<CardContent>
