@@ -1,0 +1,358 @@
+import { afterEach, beforeEach, describe, expect, test } from "vitest";
+
+import { app } from "@/index.js";
+import { createTestUser, deleteAll } from "@/testing.js";
+
+import { db, eq, shortLogColumns, tables } from "@llmgateway/db";
+import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
+import { PLATFORM_PROVIDER_ERROR_MESSAGE } from "@llmgateway/shared/provider-errors";
+
+type LogInsert = typeof tables.log.$inferInsert;
+
+// Invented names that stand for the provider's own wording.
+const HOST = "relay-7.internal.example";
+const ACCOUNT = "acct-invented-42";
+const RAW_TEXT = `{"error":{"message":"${ACCOUNT} is out of quota on ${HOST}"}}`;
+const RAW_DETAILS = {
+	statusCode: 503,
+	statusText: `Rejected by ${HOST}`,
+	responseText: RAW_TEXT,
+	cause: `Error: getaddrinfo ENOTFOUND ${HOST} (code: ENOTFOUND)`,
+};
+const NEUTRAL_DETAILS = {
+	statusCode: 503,
+	statusText: "Service Unavailable",
+	responseText: PLATFORM_PROVIDER_ERROR_MESSAGE,
+};
+
+const originalAdminEmails = process.env.ADMIN_FULL_ACCESS_EMAILS;
+
+describe("provider errors on customer log reads", () => {
+	let cookie: string;
+
+	beforeEach(async () => {
+		process.env.ADMIN_FULL_ACCESS_EMAILS = "admin@example.com";
+		cookie = await createTestUser();
+		await db.insert(tables.organization).values({
+			id: "pe-org",
+			name: "Test Organization",
+			billingEmail: "test@example.com",
+		});
+		await db.insert(tables.userOrganization).values({
+			id: "pe-user-org",
+			userId: "test-user-id",
+			organizationId: "pe-org",
+		});
+		await db.insert(tables.project).values({
+			id: "pe-project",
+			name: "Test Project",
+			organizationId: "pe-org",
+		});
+		await db.insert(tables.apiKey).values({
+			id: "pe-api-key",
+			...hashApiKeyForStorage("pe-token"),
+			projectId: "pe-project",
+			description: "Test API Key",
+			createdBy: "test-user-id",
+		});
+	});
+
+	afterEach(async () => {
+		if (originalAdminEmails === undefined) {
+			delete process.env.ADMIN_FULL_ACCESS_EMAILS;
+		} else {
+			process.env.ADMIN_FULL_ACCESS_EMAILS = originalAdminEmails;
+		}
+		await deleteAll();
+	});
+
+	async function seedLog(overrides: Partial<LogInsert> = {}) {
+		await db.insert(tables.log).values({
+			id: "pe-log",
+			requestId: "pe-request",
+			organizationId: "pe-org",
+			projectId: "pe-project",
+			apiKeyId: "pe-api-key",
+			duration: 100,
+			requestedModel: "gpt-4o-mini",
+			requestedProvider: "openai",
+			usedModel: "openai/gpt-4o-mini",
+			usedProvider: "openai",
+			responseSize: 0,
+			finishReason: "upstream_error",
+			unifiedFinishReason: "upstream_error",
+			errorCategory: "upstream",
+			hasError: true,
+			streamed: false,
+			errorDetails: RAW_DETAILS,
+			mode: "credits",
+			usedMode: "credits",
+			...overrides,
+		});
+	}
+
+	async function getText(path: string): Promise<string> {
+		const res = await app.request(path, { headers: { Cookie: cookie } });
+		expect(res.status).toBe(200);
+		return await res.text();
+	}
+
+	/** The row as the list and both single-row lookups return it. */
+	async function readAsCustomer() {
+		const [list, byId, byRequestId] = await Promise.all([
+			getText("/logs?projectId=pe-project"),
+			getText("/logs/pe-log"),
+			getText("/logs/pe-request"),
+		]);
+		return {
+			texts: [list, byId, byRequestId],
+			rows: [
+				JSON.parse(list).logs[0],
+				JSON.parse(byId).log,
+				JSON.parse(byRequestId).log,
+			] as Record<string, unknown>[],
+		};
+	}
+
+	function expectNoRawText(texts: string[]) {
+		for (const text of texts) {
+			expect(text).not.toContain(HOST);
+			expect(text).not.toContain(ACCOUNT);
+		}
+	}
+
+	test.each<[string, Partial<LogInsert>]>([
+		["HTTP error", {}],
+		["error inside a stream", { streamed: true }],
+		[
+			"rejected credential",
+			{ finishReason: "gateway_error", unifiedFinishReason: "gateway_error" },
+		],
+		["row without a unified finish reason", { unifiedFinishReason: null }],
+		["provider finish reason", { finishReason: "error" }],
+		["retried attempt", { retried: true, retriedByLogId: "other" }],
+		[
+			"row that does not say whose key it was",
+			{ usedMode: "unknown" as LogInsert["usedMode"] },
+		],
+	])("platform key: %s is neutral", async (_name, overrides) => {
+		await seedLog(overrides);
+
+		const { texts, rows } = await readAsCustomer();
+		expectNoRawText(texts);
+		for (const row of rows) {
+			expect(row.errorDetails).toEqual(NEUTRAL_DETAILS);
+			expect(row.errorCategory).toBe("upstream");
+			expect(row.hasError).toBe(true);
+		}
+	});
+
+	test("platform key: a network error is neutral", async () => {
+		await seedLog({
+			errorDetails: {
+				statusCode: 0,
+				statusText: "TypeError",
+				responseText: "fetch failed",
+				cause: RAW_DETAILS.cause,
+			},
+		});
+
+		const { texts, rows } = await readAsCustomer();
+		expectNoRawText(texts);
+		for (const row of rows) {
+			expect(row.errorDetails).toEqual({
+				statusCode: 0,
+				statusText: "Upstream Error",
+				responseText: PLATFORM_PROVIDER_ERROR_MESSAGE,
+			});
+		}
+	});
+
+	test("platform key: a failed video job has no provider payloads", async () => {
+		await seedLog({
+			apiOrigin: "videos",
+			errorDetails: { ...RAW_DETAILS, statusCode: 502, statusText: "failed" },
+			rawRequest: { prompt: "a boat" },
+			rawResponse: { status: "failed", error: { message: RAW_TEXT } },
+			upstreamResponse: { status: "failed", error: { message: RAW_TEXT } },
+		});
+
+		const { texts, rows } = await readAsCustomer();
+		expectNoRawText(texts);
+		for (const row of rows) {
+			expect(row.upstreamResponse).toBeNull();
+			expect(row.rawResponse).toBeNull();
+			expect(row.rawRequest).toEqual({ prompt: "a boat" });
+			expect(row.errorDetails).toEqual({
+				statusCode: 502,
+				statusText: "Bad Gateway",
+				responseText: PLATFORM_PROVIDER_ERROR_MESSAGE,
+			});
+		}
+	});
+
+	const payloads = {
+		rawResponse: { error: RAW_TEXT },
+		upstreamResponse: { error: RAW_TEXT },
+	};
+
+	test.each<[string, Partial<LogInsert>]>([
+		["own key", { mode: "api-keys", usedMode: "api-keys" }],
+		[
+			"own key in a stream",
+			{ mode: "hybrid", usedMode: "api-keys", streamed: true },
+		],
+		[
+			"own key rejected",
+			{
+				mode: "api-keys",
+				usedMode: "api-keys",
+				finishReason: "gateway_error",
+				unifiedFinishReason: "gateway_error",
+			},
+		],
+		[
+			"request error on the platform key",
+			{ finishReason: "client_error", unifiedFinishReason: "client_error" },
+		],
+		[
+			"content filter result on the platform key",
+			{ finishReason: "content_filter", unifiedFinishReason: "content_filter" },
+		],
+		["gateway row without a provider", { usedProvider: "llmgateway" }],
+	])("%s stays readable", async (_name, overrides) => {
+		await seedLog({ ...payloads, ...overrides });
+
+		const { rows } = await readAsCustomer();
+		for (const row of rows) {
+			expect(row.errorDetails).toEqual(RAW_DETAILS);
+			expect(row.rawResponse).toEqual(payloads.rawResponse);
+			expect(row.upstreamResponse).toEqual(payloads.upstreamResponse);
+		}
+	});
+
+	test("a successful platform row keeps its payloads", async () => {
+		await seedLog({
+			finishReason: "stop",
+			unifiedFinishReason: "completed",
+			hasError: false,
+			errorDetails: null,
+			rawResponse: { id: "ok" },
+			upstreamResponse: { id: "ok" },
+		});
+
+		const { rows } = await readAsCustomer();
+		for (const row of rows) {
+			expect(row.errorDetails).toBeNull();
+			expect(row.rawResponse).toEqual({ id: "ok" });
+			expect(row.upstreamResponse).toEqual({ id: "ok" });
+		}
+	});
+
+	test.each([
+		[
+			"Empty Response",
+			"Response finished successfully but returned no content or tool calls",
+		],
+		[
+			"Upstream Stream Terminated",
+			"Stream ended before a terminal finish reason or [DONE] event",
+		],
+		[
+			"Malformed Event Stream",
+			"Upstream sent a malformed AWS EventStream frame",
+		],
+		["TimeoutError", "The operation was aborted due to timeout"],
+		[
+			"finish_reason: abort",
+			'The provider answered 200 but ended the response early with finish_reason "abort".',
+		],
+		[
+			"failed",
+			"Video generation timed out after 7200 seconds without reaching a terminal state",
+		],
+		["", "Upstream provider error (503 Service Unavailable)"],
+		["Streaming Error", "Malformed data in provider stream"],
+		[
+			"Streaming Error",
+			JSON.stringify({
+				message: "Streaming buffer exceeded 50MB limit",
+				type: "buffer_overflow",
+				code: "buffer_overflow",
+				details: {
+					bufferSize: 52428801,
+					maxBufferSize: 52428800,
+					provider: "openai",
+					model: "gpt-4o-mini",
+				},
+			}),
+		],
+	])(
+		"platform key: the gateway's own message stays: %s %s",
+		async (statusText, responseText) => {
+			await seedLog({
+				errorDetails: {
+					statusCode: 503,
+					statusText,
+					responseText,
+					cause: RAW_DETAILS.cause,
+				},
+			});
+
+			const { texts, rows } = await readAsCustomer();
+			expectNoRawText(texts);
+			for (const row of rows) {
+				expect(row.errorDetails).toEqual({
+					statusCode: 503,
+					statusText,
+					responseText,
+				});
+			}
+		},
+	);
+
+	test("a gateway message with provider text around it is neutral", async () => {
+		await seedLog({
+			errorDetails: {
+				...RAW_DETAILS,
+				responseText: `Response finished successfully but returned no content or tool calls (${HOST})`,
+			},
+		});
+
+		const { texts, rows } = await readAsCustomer();
+		expectNoRawText(texts);
+		expect(rows[0].errorDetails).toEqual(NEUTRAL_DETAILS);
+	});
+
+	test("admins, error grouping and the worker still read the raw text", async () => {
+		await seedLog(payloads);
+		expectNoRawText((await readAsCustomer()).texts);
+
+		const adminLogs = JSON.parse(
+			await getText("/admin/organizations/pe-org/logs"),
+		);
+		expect(adminLogs.logs[0].errorDetails).toEqual(RAW_DETAILS);
+
+		const mapping = "model=openai/gpt-4o-mini&provider=openai";
+		const grouped = JSON.parse(
+			await getText(
+				`/admin/unstable-mappings/errors?${mapping}&errorMessage=${ACCOUNT}`,
+			),
+		);
+		expect(grouped.sampledErrors).toBe(1);
+		expect(grouped.errors[0].responseText).toContain(HOST);
+
+		// What the worker loads for alerts and log events.
+		const [workerRow] = await db
+			.select({ errorDetails: shortLogColumns.errorDetails })
+			.from(tables.log)
+			.where(eq(tables.log.id, "pe-log"));
+		expect(workerRow.errorDetails).toEqual(RAW_DETAILS);
+
+		const [stored] = await db
+			.select()
+			.from(tables.log)
+			.where(eq(tables.log.id, "pe-log"));
+		expect(stored).toMatchObject({ errorDetails: RAW_DETAILS, ...payloads });
+	});
+});
