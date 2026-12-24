@@ -64,10 +64,22 @@ pub struct Prices {
     priv priority: Num,
     priv max_output: u64 = 0,
     priv context_size: u64 = 0,
+    /// What images cost, for a model that answers with them.
+    priv images: Option<Images> = .None,
     /// When the peak prices apply; without it only the normal ones exist.
     priv schedule: Option<Schedule> = .None,
     /// From the shortest prompt to the longest; never empty.
     priv bands: Vec<Band>,
+}
+
+/// Prices per token of images. A service tier changes them like any other token price.
+@derive(Copy)
+priv struct Images {
+    output: Num,
+    /// What an image counts for when the provider does not say.
+    tokens_each: u64,
+    /// `None` when images sent in cost as much as text.
+    input: Option<Num> = .None,
 }
 
 /// Token prices of prompts up to a length.
@@ -116,6 +128,8 @@ pub struct Terms {
     pub content_filtered: bool = false,
     /// The web searches the answer shows although nobody asked for one.
     pub searches: u64 = 0,
+    /// Images in the answer.
+    pub images: u64 = 0,
 }
 
 /// What is left of a price after the discount, parsed once per request.
@@ -156,6 +170,8 @@ pub struct Exchange {
     /// completion tokens and there is no text to estimate them from. Empty for a stream that broke,
     /// whose output TypeScript does not guess.
     pub tool_text: view str,
+    /// What the images of a stream count for when the provider reports no completion tokens.
+    pub image_tokens: u64 = 0,
     pub ending: Ending,
     /// Whether the organization's retention level is anything but `none`.
     pub retain: bool,
@@ -257,7 +273,7 @@ pub fn calculate(
     }
     let estimated = prompt_estimated || completion_estimated
     let data_storage = storage_cost(prompt, completion, retain)
-    if (prompt ?? 0) == 0 && prices.request.is_zero() {
+    if (prompt ?? 0) == 0 && prices.request.is_zero() && (prices.images is .None || terms.images == 0) {
         return gateway.types.Costs {
             prompt_tokens: prompt
             completion_tokens: completion
@@ -272,6 +288,10 @@ pub fn calculate(
         written: usage.cache_write_tokens ?? 0
         written_1h: usage.cache_write_1h_tokens ?? 0
     }
+    if prices.images is .Some(images) {
+        if images.input is .Some(_) { counts.images_in = usage.image_input_tokens ?? 0 }
+        if terms.images > 0 { counts.images_out = usage.image_output_tokens ?? terms.images * images.tokens_each }
+    }
     let band = band_of(prices, counts.prompt)
     let peak = is_peak(prices, terms.now_ms)
     let rates = rates_at(band, peak)
@@ -285,6 +305,10 @@ pub fn calculate(
         web_search: .Some(billed.web_search.to_f64())
         searches: terms.searches
         content_filter: .Some(billed.content_filter.to_f64())
+        image_input: if counts.images_in > 0 { .Some(billed.image_input.to_f64()) } else { .None }
+        image_output: if counts.images_out > 0 { .Some(billed.image_output.to_f64()) } else { .None }
+        image_input_tokens: if counts.images_in > 0 { .Some(counts.images_in) } else { .None }
+        image_output_tokens: if counts.images_out > 0 { .Some(counts.images_out) } else { .None }
         total: .Some(billed.total.to_f64())
         prompt_tokens: .Some(counts.prompt)
         completion_tokens: .Some(completion ?? 0)
@@ -304,7 +328,7 @@ pub fn settle(prices: Prices, usage: gateway.types.Usage, discount: Multiplier, 
     // A failed choice keeps the counts it came with, even if they are zero.
     let counted = exchange.ending == .Failed
     let failed = counted || exchange.ending == .Broken
-    let guess = tokens_of_length(gateway.js.utf16_len(exchange.completion_text))
+    let guess = tokens_of_length(gateway.js.utf16_len(exchange.completion_text)) + exchange.image_tokens
     let logged = usage
     if exchange.ending == .Finished && exchange.usage_after_finish {
         // TypeScript estimates once on the finish reason, before the usage event arrives, so a total
@@ -395,6 +419,8 @@ pub fn waive(mut costs: gateway.types.Costs) {
     costs.request = .Some(0.0)
     costs.web_search = .Some(0.0)
     costs.content_filter = .Some(0.0)
+    costs.image_input = .Some(0.0)
+    costs.image_output = .Some(0.0)
     costs.total = .Some(0.0)
 }
 
@@ -493,6 +519,9 @@ priv struct Counts {
     cached: u64 = 0,
     written: u64 = 0,
     written_1h: u64 = 0,
+    /// Those of `prompt` and of `completion` that belong to images.
+    images_in: u64 = 0,
+    images_out: u64 = 0,
 }
 
 priv struct Bill {
@@ -503,6 +532,8 @@ priv struct Bill {
     request: Num,
     web_search: Num,
     content_filter: Num,
+    image_input: Num,
+    image_output: Num,
     total: Num,
 }
 
@@ -521,8 +552,21 @@ priv fn bill(prices: Prices, rates: Rates, n: Counts, discount: Multiplier, term
     }
     let written = if rates.write.is_some() { n.written } else { 0 }
     let uncached = n.prompt.saturating_sub(n.cached).saturating_sub(written)
-    let input = times(times(Num.whole(uncached), rates.input), token_left)
-    let output = times(times(n.completion, rates.output), token_left)
+    let input = times(times(Num.whole(uncached.saturating_sub(n.images_in)), rates.input), token_left)
+    let image_input = Num {}
+    let image_output = Num {}
+    let texts = n.completion
+    if prices.images is .Some(images) {
+        if n.images_in > 0 && images.input is .Some(rate) {
+            image_input = times(times(Num.whole(n.images_in), rate), token_left)
+            input = plus(input, image_input)
+        }
+        if n.images_out > 0 {
+            image_output = times(times(Num.whole(n.images_out), images.output), token_left)
+            texts = Num.whole(n.completion.lo.saturating_sub(n.images_out))
+        }
+    }
+    let output = plus(times(times(texts, rates.output), token_left), image_output)
     let cached_rate = if terms.explicit_cache { rates.explicit_cached } else { rates.cached }
     let cached_input = times(times(Num.whole(n.cached), cached_rate), token_left)
     let cache_write = Num {}
@@ -536,7 +580,7 @@ priv fn bill(prices: Prices, rates: Rates, n: Counts, discount: Multiplier, term
     let web_search = if discount.spares_search { searched } else { times(searched, left) }
     let content_filter = if terms.content_filtered { times(prices.content_filter, left) } else { Num {} }
     let total = plus(plus(plus(plus(plus(plus(input, output), cached_input), cache_write), request), web_search), content_filter)
-    Bill { input, output, cached_input, cache_write, request, web_search, content_filter, total }
+    Bill { input, output, cached_input, cache_write, request, web_search, content_filter, image_input, image_output, total }
 }
 
 /// The band of a prompt this long.
@@ -591,9 +635,15 @@ pub fn parse_prices(node: std.json.DocNode) -> Prices fails { gateway.catalogue.
         priority: amount(node, "priority")?,
         max_output: gateway.catalogue.optional_count(node, "maxOutput")? ?? 0,
         context_size: gateway.catalogue.optional_count(node, "contextSize")? ?? 0,
+        images: if node.get("images") is .Some(found) { .Some(parse_images(found)?) } else { .None },
         schedule: if node.get("schedule") is .Some(found) { .Some(parse_schedule(found)?) } else { .None },
         bands,
     }
+}
+
+priv fn parse_images(node: std.json.DocNode) -> Images fails { gateway.catalogue.Invalid } {
+    let .Some(tokens_each) = gateway.catalogue.optional_count(node, "tokensPerImage")? else { fail gateway.catalogue.Invalid { field: "tokensPerImage" } }
+    Images { output: amount(node, "output")?, tokens_each, input: if node.get("input").is_some() { .Some(amount(node, "input")?) } else { .None } }
 }
 
 priv fn parse_rates(node: std.json.DocNode) -> Rates fails { gateway.catalogue.Invalid } {

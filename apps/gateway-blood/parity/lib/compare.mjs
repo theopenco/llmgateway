@@ -199,7 +199,10 @@ function compareResponses(out, a, b) {
 	out.equal("response", "count", left.responses.length, right.responses.length);
 	out.equal("response", "timed out", left.timedOut, right.timedOut);
 	out.equal("response", "socket error", left.error, right.error);
-	out.equal("response", "extra bytes", left.extraBytes, right.extraBytes);
+	// How much of a body without an end had arrived is chance.
+	if (!left.hungUp) {
+		out.equal("response", "extra bytes", left.extraBytes, right.extraBytes);
+	}
 	for (
 		let i = 0;
 		i < Math.min(left.responses.length, right.responses.length);
@@ -752,6 +755,10 @@ export function compare(a, b) {
 	compareResponses(out, a, b);
 	compareUpstream(out, a, b);
 	compareRows(out, a, b);
+	const [changedA, changedB] = [a, b].map(({ changed }) =>
+		JSON.stringify(changed),
+	);
+	out.equal("database", "changed rows", changedA, changedB);
 	const excused = excusedMirrors(a, b);
 	const commands = compareCommands(out, a, b, excused);
 	compareState(out, a, b, excused);

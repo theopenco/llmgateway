@@ -700,18 +700,31 @@ priv fn push_costs(mut out: std.bytes.Bytes, costs: gateway.types.Costs) {
     push_number(mut out, ",\"requestCost\":", costs.request)
     push_number(mut out, ",\"webSearchCost\":", costs.web_search)
     push_number(mut out, ",\"contentFilterCost\":", costs.content_filter)
+    push_count_text(mut out, ",\"imageInputTokens\":", costs.image_input_tokens)
+    push_count_text(mut out, ",\"imageOutputTokens\":", costs.image_output_tokens)
     // Waiving the costs of a failed request zeroes even those that never applied.
-    if costs.waived {
-        out.push_str(",\"imageInputTokens\":null,\"imageOutputTokens\":null,\"imageInputCost\":0,\"imageOutputCost\":0,\"audioInputTokens\":null,\"audioInputCost\":0")
-    } else {
-        out.push_str(NO_MEDIA)
-    }
+    let nothing: Option<f64> = if costs.waived { .Some(0.0) } else { .None }
+    push_number(mut out, ",\"imageInputCost\":", if costs.image_input is .None { nothing } else { costs.image_input })
+    push_number(mut out, ",\"imageOutputCost\":", if costs.image_output is .None { nothing } else { costs.image_output })
+    push_number(mut out, ",\"audioInputTokens\":null,\"audioInputCost\":", nothing)
     push_number(mut out, ",\"cost\":", costs.total)
     out.push_str(if costs.estimated { ",\"estimatedCost\":true" } else { ",\"estimatedCost\":false" })
     if costs.discount is .Some(discount) { push_number(mut out, ",\"discount\":", .Some(discount)) }
     if costs.pricing_tier is .Some(name) { text_field(mut out, ",\"pricingTier\":", name) }
     if costs.pricing_period is .Some(name) { text_field(mut out, ",\"pricingPeriod\":", name) }
     text_field(mut out, ",\"dataStorageCost\":", costs.data_storage)
+}
+
+/// A count the row keeps as text.
+priv fn push_count_text(mut out: std.bytes.Bytes, name: str, count: Option<u64>) {
+    out.push_str(name)
+    let .Some(n) = count else {
+        out.push_str("null")
+        return
+    }
+    out.push_byte('"')
+    out.push_u64(n)
+    out.push_byte('"')
 }
 
 /// What the provider charges for a request it refused, in the order of an error status' row.

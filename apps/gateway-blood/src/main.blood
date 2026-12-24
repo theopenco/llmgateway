@@ -1,5 +1,5 @@
-/// The core path of the LLM Gateway in Blood: chat completions served here, everything else handed
-/// to the TypeScript gateway.
+/// The core path of the LLM Gateway in Blood: chat completions and downloads of videos served here,
+/// everything else handed to the TypeScript gateway.
 namespace gateway
 
 /// Longest a reactor sleeps when nothing happens, and how often it notices a stop request.
@@ -18,7 +18,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
     provide { std.tasks.PoolTasks, std.os.Libc, Limits } {
         raise_file_limit()
         try {
-            serve(gateway.config.load()?)?
+            serve(gateway.config.load()?, gateway.video_source.settings { name => std.sys.Env.var(name) })?
             0
         } catch {
             gateway.config.Startup { message } => {
@@ -62,7 +62,7 @@ priv fn load_catalogue(path: str) -> gateway.catalogue.Catalogue needs { std.sys
     }
 }
 
-priv fn serve(cfg: gateway.config.Config)
+priv fn serve(cfg: gateway.config.Config, video: gateway.video_source.Settings)
     needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks, std.os.Libc }
     fails { gateway.config.Startup }
 {
@@ -100,7 +100,7 @@ priv fn serve(cfg: gateway.config.Config)
         let running = fork {
             std.tasks.parallel_for(cfg.reactors + lanes + NAME_LANES) { i =>
                 if i < cfg.reactors {
-                    react(i, cfg, raw, listening, all_running, queues, boxes, stop, unusable)
+                    react(i, cfg, video, raw, listening, all_running, queues, boxes, stop, unusable)
                     // The lanes end once the last reactor has nothing more to ask.
                     if left.fetch_sub(1, .AcqRel) == 1 {
                         queues.jobs.close()
@@ -163,6 +163,7 @@ priv fn await_stop(
 priv fn react(
     id: u64,
     cfg: gateway.config.Config,
+    video: gateway.video_source.Settings,
     listener: i32,
     listening: std.sync.Atomic<u64>,
     all_running: std.sync.Atomic<u64>,
@@ -193,6 +194,7 @@ priv fn react(
     let r = gateway.server.Reactor {
         id,
         cfg: cfg.clone(),
+        video: video.clone(),
         catalogue,
         routes: table.routes,
         prices: table.prices,
@@ -265,6 +267,7 @@ priv fn turn(
                 match move done {
                     .Rows { fetch, gen, rows, reached } => gateway.reads.on_done(mut r, fetch, gen, rows, reached),
                     .Address { origin, addrs } => gateway.server.on_address(mut r, origin, addrs),
+                    .Counted { flight, gen, done } => gateway.flight.on_counted(mut r, flight, gen, done),
                 }
                 continue
             },
@@ -278,7 +281,7 @@ priv fn turn(
     let batch = std.mem.take(mut r.outbox)
     for job in move batch {
         match move job {
-            .Query(query) => if gateway.reads.may_ask(mut r, query.fetch) {
+            .Query(query) => if query.is_count || gateway.reads.may_ask(mut r, query.fetch) {
                 let _ = queues.jobs.send(move query)
             } else {
                 gateway.reads.on_done(mut r, query.fetch, query.gen, .None, true)

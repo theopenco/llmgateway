@@ -81,7 +81,7 @@ export function casesWith({ model, ...defaults }) {
 			...rest
 		},
 	) {
-		const owner = tenant ?? nextTenant();
+		const owner = tenant ?? defaults.tenant ?? nextTenant();
 		const payload =
 			body === undefined || typeof body === "string" || Buffer.isBuffer(body)
 				? body

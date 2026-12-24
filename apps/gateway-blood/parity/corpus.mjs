@@ -18,6 +18,9 @@
 // after       cleans up what `before` wrote where the flush of Redis does not reach
 // fresh       both gateways are restarted first, so that they remember nothing at all
 // poisons     the gateway remembers this failure in memory, so both are restarted afterwards
+// logsNothing the request calls the provider and leaves no log row
+// inspect     what the request changed in Postgres, to be compared as well
+// settleMs    how long the gateway goes on by itself after the client is gone
 // slow        only with --slow, which starts the gateways with production timeouts
 import "./corpus/openai.mjs";
 import "./corpus/routes.mjs";
@@ -26,5 +29,7 @@ import "./corpus/names.mjs";
 import "./corpus/tenants.mjs";
 import "./corpus/refusals.mjs";
 import "./corpus/retries.mjs";
+import "./corpus/images.mjs";
+import "./corpus/videos.mjs";
 
 export { cases } from "./lib/cases.mjs";

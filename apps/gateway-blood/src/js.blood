@@ -153,6 +153,8 @@ pub fn push_node(mut out: std.bytes.Bytes, node: std.json.DocNode) {
 }
 
 pub fn utf16_len(s: [u8]) -> u64 {
+    // Megabytes of base64 are looked at sixteen at a time.
+    if std.bytes.is_ascii(s) { return s.len() }
     let n: u64 = 0
     for b in s {
         if b < 128 || b >= 192 { n += 1 }

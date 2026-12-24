@@ -65,6 +65,9 @@ pub struct Reply {
     pub served_tier: Option<str> = .None,
     /// Searches the answer shows, which are billed at the mapping's price for one.
     pub web_searches: u64 = 0,
+    /// Images in the answer, and what the log row keeps in place of the text when there are some.
+    pub images: u64 = 0,
+    pub logged_images: Option<str> = .None,
     /// What [[heal]] did, for the log.
     pub healing: Option<gateway.heal.Healing> = .None,
     /// Encrypted reasoning that only the credential used can replay, to be pinned to it.
@@ -1142,13 +1145,14 @@ pub struct Output {
     pub content: view str,
     pub reasoning: view str = "",
     pub calls_tools: bool = false,
+    pub images: u64 = 0,
     /// Estimated if not reported.
     pub completion_tokens: u64 = 0,
     pub reasoning_tokens: u64 = 0,
 }
 
 /// `hasMeaningfulAssistantOutput`.
-pub fn is_meaningful(o: Output) -> bool { o.completion_tokens > 0 || o.reasoning_tokens > 0 || o.calls_tools || !is_blank(o.content) }
+pub fn is_meaningful(o: Output) -> bool { o.completion_tokens > 0 || o.reasoning_tokens > 0 || o.calls_tools || o.images > 0 || !is_blank(o.content) }
 
 /// `isEmptyCompletion`.
 pub fn says_nothing(reason: str, transport: str, o: Output) -> bool {
@@ -1156,7 +1160,7 @@ pub fn says_nothing(reason: str, transport: str, o: Output) -> bool {
     let unified = gateway.log_entry.unified_finish_reason(reason, transport)
     if unified == "content_filter" || unified == "length_limit" { return false }
     // Token counts only prove output when there is a finish reason.
-    if reason == "" { return !o.calls_tools && is_blank(o.content) }
+    if reason == "" { return !o.calls_tools && o.images == 0 && is_blank(o.content) }
     !is_meaningful(o)
 }
 
@@ -1195,6 +1199,7 @@ pub fn judge(r: Reply, transport: str, status: u64) -> Verdict {
     let reported = r.usage.completion_tokens ?? 0
     let output = Output {
         content
+        images: r.images
         reasoning: r.reasoning ?? ""
         calls_tools: r.calls_tools
         completion_tokens: if reported > 0 { reported } else { estimate_tokens(gateway.js.utf16_len(content)) }

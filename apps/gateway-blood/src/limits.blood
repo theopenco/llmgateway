@@ -11,6 +11,8 @@ pub struct Tier {
     pub tier: u64,
     pub rpm_multiplier: f64,
     pub inflight_limit: f64,
+    /// Requests in flight that may answer with images.
+    pub image_inflight_limit: f64,
     pub daily_cap_usd: f64,
     pub monthly_cap_usd: f64,
 }
@@ -27,23 +29,23 @@ pub struct TierRule {
 pub const DEFAULT_TIERS: [TierRule; 5] = [
     TierRule {
         age_days: 0.0, spend_usd: 0.0, min_age_days: 0.0,
-        grants: Tier { tier: 0, rpm_multiplier: 1.0, inflight_limit: 5.0, daily_cap_usd: 25.0, monthly_cap_usd: 250.0 },
+        grants: Tier { tier: 0, rpm_multiplier: 1.0, inflight_limit: 5.0, image_inflight_limit: 1.0, daily_cap_usd: 25.0, monthly_cap_usd: 250.0 },
     },
     TierRule {
         age_days: 7.0, spend_usd: 10.0, min_age_days: 1.0,
-        grants: Tier { tier: 1, rpm_multiplier: 2.0, inflight_limit: 10.0, daily_cap_usd: 100.0, monthly_cap_usd: 1000.0 },
+        grants: Tier { tier: 1, rpm_multiplier: 2.0, inflight_limit: 10.0, image_inflight_limit: 2.0, daily_cap_usd: 100.0, monthly_cap_usd: 1000.0 },
     },
     TierRule {
         age_days: 30.0, spend_usd: 100.0, min_age_days: 3.0,
-        grants: Tier { tier: 2, rpm_multiplier: 4.0, inflight_limit: 50.0, daily_cap_usd: 500.0, monthly_cap_usd: 5000.0 },
+        grants: Tier { tier: 2, rpm_multiplier: 4.0, inflight_limit: 50.0, image_inflight_limit: 5.0, daily_cap_usd: 500.0, monthly_cap_usd: 5000.0 },
     },
     TierRule {
         age_days: 60.0, spend_usd: 1000.0, min_age_days: 7.0,
-        grants: Tier { tier: 3, rpm_multiplier: 10.0, inflight_limit: 1000.0, daily_cap_usd: 5000.0, monthly_cap_usd: 50000.0 },
+        grants: Tier { tier: 3, rpm_multiplier: 10.0, inflight_limit: 1000.0, image_inflight_limit: 20.0, daily_cap_usd: 5000.0, monthly_cap_usd: 50000.0 },
     },
     TierRule {
         age_days: 90.0, spend_usd: 5000.0, min_age_days: 14.0,
-        grants: Tier { tier: 4, rpm_multiplier: 20.0, inflight_limit: 2000.0, daily_cap_usd: 15000.0, monthly_cap_usd: 200000.0 },
+        grants: Tier { tier: 4, rpm_multiplier: 20.0, inflight_limit: 2000.0, image_inflight_limit: 50.0, daily_cap_usd: 15000.0, monthly_cap_usd: 200000.0 },
     },
 ]
 
@@ -64,6 +66,8 @@ pub struct Settings {
     pub inflight_stale_seconds: f64 = 1800.0,
     /// Requests in flight an enterprise organization may have.
     pub enterprise_inflight_limit: f64 = 2000.0,
+    /// The same for requests that may answer with images.
+    pub enterprise_image_inflight_limit: f64 = 500.0,
     /// TTL of the two lifetime spend queries.
     pub spend_cache_seconds: u64 = 900,
     pub tiers: [TierRule; 5] = DEFAULT_TIERS,
@@ -102,6 +106,7 @@ pub fn settings(get: str -> Option<str>) -> Settings {
     s.chat_rpm = env_number(get("GATEWAY_RATE_LIMIT_CHAT_COMPLETIONS_RPM"), s.chat_rpm)
     s.inflight_stale_seconds = env_number(get("GATEWAY_ORG_INFLIGHT_STALE_SECONDS"), s.inflight_stale_seconds)
     s.enterprise_inflight_limit = env_number(get("GATEWAY_ORG_INFLIGHT_LIMIT_ENTERPRISE"), s.enterprise_inflight_limit)
+    s.enterprise_image_inflight_limit = env_number(get("GATEWAY_ORG_IMAGES_INFLIGHT_LIMIT_ENTERPRISE"), s.enterprise_image_inflight_limit)
     s.spend_cache_seconds = std.num.max(1.0f64, env_number(get("GATEWAY_RATE_LIMIT_SPEND_CACHE_SECONDS"), 900.0)).to_u64()
     s.spend_caps = if get("GATEWAY_SPEND_CAPS_ENABLED") is .Some(v) { v == "true" } else { !under_test && !unit_test }
     s.hold_mode = match get("GATEWAY_SPEND_HOLD_MODE") ?? "" {
@@ -120,6 +125,7 @@ pub fn settings(get: str -> Option<str>) -> Settings {
         rule.min_age_days = env_number(get("${name}_MIN_AGE_DAYS"), rule.min_age_days)
         rule.grants.rpm_multiplier = env_number(get("${name}_RPM_MULTIPLIER"), rule.grants.rpm_multiplier)
         rule.grants.inflight_limit = env_number(get("${name}_INFLIGHT_LIMIT"), rule.grants.inflight_limit)
+        rule.grants.image_inflight_limit = env_number(get("${name}_IMAGE_INFLIGHT_LIMIT"), rule.grants.image_inflight_limit)
         rule.grants.daily_cap_usd = env_number(get("${name}_DAILY_CAP_USD"), rule.grants.daily_cap_usd)
         rule.grants.monthly_cap_usd = env_number(get("${name}_MONTHLY_CAP_USD"), rule.grants.monthly_cap_usd)
         s.tiers[i] = rule
@@ -248,21 +254,32 @@ pub fn rpm_admission(s: Settings, organization_id: str, limit: f64, now_ms: i64,
 /// `EXPIRE` takes whole seconds only.
 priv fn whole_ttl(seconds: f64) -> f64 { std.num.max(1.0, seconds.ceil()) }
 
+/// What an organization's requests in flight are counted against. One that may answer with images takes a
+/// slot of both.
+@derive(Copy, Eq, Show)
+pub enum Budget {
+    Requests,
+    Images,
+}
+
+priv fn granted(tier: Tier, budget: Budget) -> f64 { if budget is .Images { tier.image_inflight_limit } else { tier.inflight_limit } }
+
 /// Requests in flight allowed before the tier is looked at. `None` means they are not limited.
-pub fn inflight_base(s: Settings) -> Option<f64> {
-    let base = s.tiers[0].grants.inflight_limit
+pub fn inflight_base(s: Settings, budget: Budget = .Requests) -> Option<f64> {
+    let base = granted(s.tiers[0].grants, budget)
     if !s.enabled || base <= 0.0 { .None } else { .Some(base) }
 }
 
 /// [[inflight_base]] for an enterprise organization, whose limit no tier raises.
-pub fn enterprise_inflight(s: Settings) -> Option<f64> {
-    if !s.enabled || s.enterprise_inflight_limit <= 0.0 { .None } else { .Some(s.enterprise_inflight_limit) }
+pub fn enterprise_inflight(s: Settings, budget: Budget = .Requests) -> Option<f64> {
+    let limit = if budget is .Images { s.enterprise_image_inflight_limit } else { s.enterprise_inflight_limit }
+    if !s.enabled || limit <= 0.0 { .None } else { .Some(limit) }
 }
 
 /// Asks for one of the organization's slots, held until [[release_command]].
-pub fn inflight_admission(s: Settings, organization_id: str, limit: f64, now_ms: i64, id: str) -> Admission {
+pub fn inflight_admission(s: Settings, organization_id: str, limit: f64, now_ms: i64, id: str, budget: Budget = .Requests) -> Admission {
     Admission {
-        key: "rate_limit:org_inflight:$organization_id",
+        key: if budget is .Images { "rate_limit:org_inflight_images:$organization_id" } else { "rate_limit:org_inflight:$organization_id" },
         trim_before: now_ms.to_f64() - s.inflight_stale_seconds * 1000.0,
         limit,
         now_ms,
@@ -281,10 +298,10 @@ pub enum Ceiling {
     Full,
 }
 
-pub fn inflight_ceiling(s: Settings, tier: Tier) -> Ceiling {
-    let base = s.tiers[0].grants.inflight_limit
-    if tier.inflight_limit <= 0.0 { return .Unlimited }
-    if tier.inflight_limit > base { .Raise(tier.inflight_limit) } else { .Full }
+pub fn inflight_ceiling(s: Settings, tier: Tier, budget: Budget = .Requests) -> Ceiling {
+    let most = granted(tier, budget)
+    if most <= 0.0 { return .Unlimited }
+    if most > granted(s.tiers[0].grants, budget) { .Raise(most) } else { .Full }
 }
 
 /// The values behind the rate limit headers of one response.
@@ -470,6 +487,15 @@ pub fn inflight_refusal(limit: f64, now_ms: i64) -> gateway.auth.Refusal {
         limited: .Some(exhausted(.Concurrency, limit, 1.0, now_ms)),
         hit: .Some("concurrency"),
         early: true,
+    }
+}
+
+/// The answer when all slots for images are taken. chat.ts gives it, not a middleware.
+pub fn image_inflight_refusal(limit: f64, now_ms: i64) -> gateway.auth.Refusal {
+    gateway.auth.Refusal {
+        message: "Too many concurrent image generations for this organization (limit: ${number_text(limit)}). Retry shortly, or reduce image request concurrency. Limits rise with your trust tier.",
+        early: false,
+        ..inflight_refusal(limit, now_ms)
     }
 }
 

@@ -220,6 +220,9 @@ pub fn name(r: gateway.server.Reactor, mut c: gateway.chat.Chat) -> bool {
     false
 }
 
+/// Whether the model that was named answers with images.
+pub fn emits_images(r: gateway.server.Reactor, c: gateway.chat.Chat) -> bool { !c.choice.auto && r.catalogue.models[c.choice.model].emits_images }
+
 /// Checks what the model can do at all, before its providers are weighed.
 pub fn refuses_abilities(r: gateway.server.Reactor, mut c: gateway.chat.Chat) -> bool {
     let provider = c.choice.pool.provider.clone()

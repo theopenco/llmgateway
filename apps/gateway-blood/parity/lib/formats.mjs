@@ -28,11 +28,16 @@ const USAGE = {
 	reasoning: 32,
 };
 
-/** `finish` is one of stop, tools, length, filter; without it the tool calls decide. */
+/**
+ * `finish` is one of stop, tools, length, filter; without it the tool calls decide. `images` are
+ * { data, type, isDraft }, which only Google sends, between the first text and the others; `usage.image`
+ * says how many tokens they are.
+ */
 export function turn({
 	text = TEXT,
 	reasoning = [],
 	tools = [],
+	images = [],
 	usage = {},
 	finish,
 } = {}) {
@@ -40,6 +45,7 @@ export function turn({
 		text,
 		reasoning,
 		tools,
+		images,
 		usage: usage && {
 			...USAGE,
 			...(reasoning.length ? {} : { reasoning: 0 }),
@@ -325,13 +331,21 @@ const googleUsage = (usage) =>
 		totalTokenCount: usage.input + usage.output,
 		cachedContentTokenCount: usage.cacheRead || undefined,
 		promptTokensDetails: [{ modality: "TEXT", tokenCount: usage.input }],
+		candidatesTokensDetails: usage.image && [
+			{ modality: "IMAGE", tokenCount: usage.image },
+		],
 		thoughtsTokenCount: usage.reasoning || undefined,
 	};
 
-function googleParts({ text, reasoning, tools }) {
+function googleParts({ text, reasoning, tools, images }) {
 	return [
 		...reasoning.map((part) => ({ text: part, thought: true })),
-		...text.map((part) => ({ text: part })),
+		...text.slice(0, 1).map((part) => ({ text: part })),
+		...images.map(({ data, type = "image/png", isDraft }) => ({
+			inlineData: { mimeType: type, data },
+			...(isDraft && { thought: true }),
+		})),
+		...text.slice(1).map((part) => ({ text: part })),
 		// Only the first of several parallel calls carries the signature.
 		...tools.map(({ name, input }, index) => ({
 			functionCall: { name, args: input },
@@ -354,11 +368,12 @@ const googleAnswer = (model, parts, usage, finish) => ({
 });
 
 function googleBody({ model }, turnOf) {
-	const { text, reasoning, tools, usage, finish } = turnOf;
+	const { text, reasoning, tools, images, usage, finish } = turnOf;
 	const joined = {
 		text: text.length ? [text.join("")] : [],
 		reasoning: reasoning.length ? [reasoning.join("")] : [],
 		tools,
+		images,
 	};
 	return googleAnswer(model, googleParts(joined), usage, finish);
 }

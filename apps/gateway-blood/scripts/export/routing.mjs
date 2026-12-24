@@ -112,9 +112,18 @@ function unitPrice(mapping) {
 const isRealtime = (mapping) =>
 	mapping.realtime === true || mapping.realtimeTranscription === true;
 
+/** Whether a model answers chats, with text or with text and images, and is not reached over an image API. */
+const answersChats = ({ output = ["text"], providers: mappings }) =>
+	output[0] === "text" &&
+	output.slice(1).every((kind) => kind === "image") &&
+	!(
+		output.length > 1 &&
+		mappings.some(({ imageGenerations }) => imageGenerations === true)
+	);
+
 /** Whether requests for the model reach chat completions with text alone. */
 const isRoutable = (model) =>
-	(model.output ?? ["text"]).every((kind) => kind === "text") &&
+	answersChats(model) &&
 	!model.imageInputRequired &&
 	!model.enterpriseOnly &&
 	!model.providers.every(isRealtime) &&

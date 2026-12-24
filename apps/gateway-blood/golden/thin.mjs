@@ -158,7 +158,8 @@ if (has("costs-cases")) {
 	});
 }
 if (has("costs-prices")) {
-	const { quotes, cases, refused, holds, baselines } = load("costs-prices");
+	const { quotes, cases, refused, holds, baselines, images } =
+		load("costs-prices");
 	// Every quote stays in each of its bands and periods, one quote of every kind with everything else.
 	const kind = ({ schedule, bands, ...rest }) =>
 		`${JSON.stringify(schedule)} ${bands.length} ${Object.keys(bands[0].rates)} ${rest.flex} ${rest.priority} ${rest.contentFilter} ${rest.request}`;
@@ -185,9 +186,12 @@ if (has("costs-prices")) {
 			`${kind(quotes[quote])} ${tier}`,
 		]),
 		baselines: baselines.slice(0, 60),
+		images,
 	};
 	save("costs-prices", kept);
-	counts.prices = Object.values(kept).map((items) => items.length);
+	counts.prices = Object.values({ ...kept, images: images.cases }).map(
+		(items) => items.length,
+	);
 }
 if (has("costs-decimal")) {
 	const shape = (text) =>
@@ -232,10 +236,11 @@ if (has("costs-discounts")) {
 	counts.discounts = kept.length;
 }
 if (has("log-ends")) {
-	// Without retention a row only loses its texts, so one of each kind stands for the rest.
+	// Without retention a row only loses its texts, so one of each kind stands for the rest. Arguments that are no
+	// JSON never get here: only TypeScript refuses them.
 	const rows = load("log-ends").filter(
 		({ name }) =>
-			!/^invalid long .|^(timeout|fallback|own key).* none$|^(plain|tier long|explicit cache|mistral length|sensitive|service tier|fallback the other way|limited|unauthorized|gemini safety|hybrid|own key|canceled early long) streamed/.test(
+			!/^invalid long .|^bad arguments|^(timeout|fallback|own key).* none$|^(plain|tier long|explicit cache|mistral length|sensitive|service tier|fallback the other way|limited|unauthorized|gemini safety|hybrid|own key|canceled early long) streamed/.test(
 				name,
 			),
 	);

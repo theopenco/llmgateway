@@ -30,6 +30,7 @@ priv fn output_of(s: Stream) -> gateway.completion.Output {
         content: if gateway.completion.is_blank(said) { "" } else { "text" }
         reasoning: if gateway.completion.is_blank(s.reasoning) { "" } else { "text" }
         calls_tools: s.calls.len() > 0
+        images: s.google.images
         completion_tokens: s.usage.completion_tokens ?? 0
         reasoning_tokens: s.usage.reasoning_tokens ?? 0
     }
@@ -43,11 +44,12 @@ priv fn settle(mut s: Stream) {
     }
     // Without any text the completion count stays as unknown as it was.
     let units = response_size(s)
+    let images = gateway.google.image_tokens(s.google.image_bytes)
     let missing_prompt = (s.usage.prompt_tokens ?? 0) == 0
     let missing_completion = (s.usage.completion_tokens ?? 0) == 0
     if !missing_prompt && !missing_completion { return }
     if missing_prompt { s.usage.prompt_tokens = .Some(s.prompt_estimate) }
-    if missing_completion && units > 0 { s.usage.completion_tokens = .Some(gateway.completion.estimate_tokens(units)) }
+    if missing_completion && units + images > 0 { s.usage.completion_tokens = .Some(gateway.completion.estimate_tokens(units) + images) }
     s.usage.total_tokens = .Some((s.usage.prompt_tokens ?? 0) + (s.usage.completion_tokens ?? 0))
 }
 
@@ -129,9 +131,12 @@ priv fn push_final_usage(s: Stream, costs: gateway.types.Costs, after_done: bool
         out.push_u64(reasoning ?? 0)
     }
     let reported = s.usage.cached_tokens is .Some(_) || (s.usage.cache_write_tokens ?? 0) > 0
+    let counted = s.usage.clone()
+    // The event that answers `[DONE]` says nothing about images.
+    if after_done { counted.image_input_tokens = .None }
     if reported {
         out.push_str(",\"prompt_tokens_details\":")
-        gateway.completion.push_counted_details(mut out, s.usage, true, true)
+        gateway.completion.push_counted_details(mut out, counted, true, true)
     }
     if costs.total is .Some(total) {
         out.push_str(",\"cost\":")
@@ -143,10 +148,10 @@ priv fn push_final_usage(s: Stream, costs: gateway.types.Costs, after_done: bool
     }
     if !reported {
         out.push_str(",\"prompt_tokens_details\":")
-        gateway.completion.push_counted_details(mut out, s.usage, true, false)
+        gateway.completion.push_counted_details(mut out, counted, true, false)
     }
     out.push_str(",\"completion_tokens_details\":")
-    gateway.completion.push_completion_details(mut out, .None, reasoning)
+    gateway.completion.push_completion_details(mut out, .None, reasoning, if after_done { 0 } else { costs.image_output_tokens ?? 0 })
     out.push_byte('}')
 }
 

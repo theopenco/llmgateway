@@ -339,6 +339,8 @@ priv fn pick_rate(rates: Rates, prompt_tokens: Option<u64>) -> Rate {
 @derive(Copy)
 pub struct Config {
     pub price: f64 = 0.6,
+    /// Used instead of `price` for a model that answers with images.
+    pub image_price: f64 = 1.0,
     pub uptime: f64 = 0.5,
     pub throughput: f64 = 0.3,
     /// Counts for streamed requests alone.
@@ -366,9 +368,9 @@ pub fn Config.for_strategy(strategy: str, exploration: f64, forced: bool) -> Opt
     let rate: f64 = if forced { exploration } else { 0.0 }
     match strategy {
         "auto" => .Some(Config { exploration }),
-        "price" => .Some(Config { price: 0.9, uptime: 0.1, throughput: 0.0, latency: 0.0, exploration: rate }),
-        "throughput" => .Some(Config { price: 0.0, uptime: 0.1, throughput: 0.9, latency: 0.0, exploration: rate }),
-        "latency" => .Some(Config { price: 0.0, uptime: 0.1, throughput: 0.0, latency: 0.9, exploration: rate }),
+        "price" => .Some(Config { price: 0.9, image_price: 0.9, uptime: 0.1, throughput: 0.0, latency: 0.0, exploration: rate }),
+        "throughput" => .Some(Config { price: 0.0, image_price: 0.0, uptime: 0.1, throughput: 0.9, latency: 0.0, exploration: rate }),
+        "latency" => .Some(Config { price: 0.0, image_price: 0.0, uptime: 0.1, throughput: 0.0, latency: 0.9, exploration: rate }),
         _ => .None,
     }
 }
@@ -987,7 +989,9 @@ priv fn entries(model: gateway.types.Model, runners: [Runner], metrics: [Metrics
 /// `computeWeightedProviderScores`: ratios against the best candidate, weighed and added up.
 priv fn weigh(mut runners: Vec<Runner>, model: gateway.types.Model, metrics: [Metrics], ask: Ask) {
     let latency_weight: f64 = if ask.streaming { ask.config.latency } else { 0.0 }
-    let total = Num.from_f64(ask.config.price + ask.config.uptime + ask.config.throughput + latency_weight)
+    let price_weight = ask.config.price
+    if model.emits_images { price_weight = ask.config.image_price }
+    let total = Num.from_f64(price_weight + ask.config.uptime + ask.config.throughput + latency_weight)
     let cheapest = runners[0].routing_price
     let cheapest_paid: Option<Num> = .None
     let best_uptime = 0.0 - std.f64.INFINITY
@@ -1012,7 +1016,7 @@ priv fn weigh(mut runners: Vec<Runner>, model: gateway.types.Model, metrics: [Me
         best_latency = least(best_latency, latency)
         seen.push((uptime, throughput, latency))
     }
-    let price_share = Num.from_f64(ask.config.price).over(total)
+    let price_share = Num.from_f64(price_weight).over(total)
     let uptime_share = Num.from_f64(ask.config.uptime).over(total)
     let throughput_share = Num.from_f64(ask.config.throughput).over(total)
     let latency_share = Num.from_f64(latency_weight).over(total)

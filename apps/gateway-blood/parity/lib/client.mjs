@@ -172,7 +172,8 @@ export async function connect({ host, port }) {
 /**
  * Runs a list of steps over one connection and returns the responses.
  * Steps: { write: Buffer }, { sleep: ms }, { expect: n } (wait until n responses arrived),
- * { hangUpAfter: { events | ms } } (destroy the socket mid-response), { end: true } (half close).
+ * { hangUpAfter: { events | ms } } (destroy the socket mid-response), { end: true } (half close),
+ * { stall: ms } (read nothing for that long).
  */
 export async function exchange({ socket, steps, methods, timeoutMs = 20_000 }) {
 	const parser = new ResponseParser(methods);
@@ -212,6 +213,14 @@ export async function exchange({ socket, steps, methods, timeoutMs = 20_000 }) {
 			socket.write(step.write);
 		} else if (step.sleep) {
 			await sleep(step.sleep);
+		} else if (step.stall) {
+			socket.pause();
+			await sleep(step.stall);
+			socket.resume();
+		} else if (step.stall) {
+			socket.pause();
+			await sleep(step.stall);
+			socket.resume();
 		} else if (step.end) {
 			socket.end();
 		} else if (step.expect !== undefined) {

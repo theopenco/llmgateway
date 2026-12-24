@@ -210,6 +210,60 @@ test "every mapping is priced like TypeScript at any size, hour and tier" {
     }
 }
 
+test "answers with images are priced like TypeScript" {
+    provide { std.sys.Host } {
+        let doc = std.json.Doc.parse(std.sys.Fs.read_text(PRICES)?)?
+        let images = named(doc.root(), "images")?
+        let known = quoted(images)?
+        let cases = named(images, "cases")?
+        let checked: u64 = 0
+        let items = cases.elems()
+        while items.next(cases) is .Some(item) {
+            let n = at(item, 2)?
+            let usage = gateway.types.Usage {
+                prompt_tokens: at(n, 0)?.as_u64()
+                completion_tokens: at(n, 1)?.as_u64()
+                cached_tokens: at(n, 2)?.as_u64()
+                image_input_tokens: at(n, 4)?.as_u64()
+                image_output_tokens: at(n, 5)?.as_u64()
+            }
+            let tier = text(at(item, 3)?) ?? ""
+            let terms = Terms {
+                now_ms: at(item, 1)?.as_i64() ?? 0
+                service_tier: if tier.is_empty() { .None } else { .Some(tier) }
+                images: at(n, 3)?.as_u64() ?? 0
+            }
+            let costs = calculate(checked_price(known, at(item, 0)?)?, usage, "", "", multiplier(text(at(item, 4)?) ?? "")?, terms, false)
+            let parts = std.bytes.Bytes.new()
+            parts.push_byte('[')
+            push_count(mut parts, costs.image_input_tokens)
+            push_count(mut parts, costs.image_output_tokens)
+            push_optional(mut parts, costs.image_input)
+            push_optional(mut parts, costs.image_output)
+            parts.truncate(parts.len() - 1)
+            parts.push_byte(']')
+            let got = "${print_priced(costs)}${parts.to_str()?}"
+            let want = "${raw(at(item, 5)?)}${raw(at(item, 6)?)}"
+            if got != want { std.test.assert_eq(raw(item), got, want) }
+            checked += 1
+        }
+        assert checked == 384
+        let holds = named(images, "holds")?
+        let each = holds.elems()
+        while each.next(holds) is .Some(item) {
+            let price = checked_price(known, at(item, 0)?)?
+            let prompt = at(item, 2)?.as_u64() ?? 0
+            let most = max_output_tokens(price, requested_max_tokens(at(item, 3)?.as_f64(), .None), prompt)
+            let cost = estimate_max_cost(price, prompt, most, multiplier(text(at(item, 6)?) ?? "")?, Terms { now_ms: at(item, 1)?.as_i64() ?? 0 })
+            let out = std.bytes.Bytes.new()
+            push_optional(mut out, .Some(most))
+            push_optional(mut out, cost)
+            std.test.assert_eq(raw(item), out.to_str()?, "${raw(at(item, 7)?)},${raw(at(item, 8)?)},")
+        }
+        assert holds.len() == 48
+    }
+}
+
 test "a request the provider's filter refused costs its fee alone" {
     provide { std.sys.Host } {
         let doc = std.json.Doc.parse(std.sys.Fs.read_text(PRICES)?)?

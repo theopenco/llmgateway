@@ -271,7 +271,7 @@ export function rotatingTenant(index) {
 	return `t${String((index % ROTATING_TENANTS) + 1).padStart(2, "0")}`;
 }
 
-function upsert(table, row) {
+export function upsert(table, row) {
 	const columns = Object.keys(row);
 	const quoted = columns.map((column) => `"${column}"`);
 	const values = columns.map((_, index) => `$${index + 1}`);

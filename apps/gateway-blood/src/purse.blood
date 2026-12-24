@@ -32,6 +32,8 @@ pub struct Purse {
     priv known: bool = false,
     /// The provider of the first attempt. Only there a session or the caller's word lifts a cap.
     priv first: str = "",
+    /// What the organization must have spent to get images, while that is being looked up.
+    priv least_spent: Option<f64> = .None,
     /// Why the platform has no key.
     priv problem: Option<gateway.auth.Refusal> = .None,
     /// `provider_cache_control_mode` and `provider_cache_auto_ttl` of the project.
@@ -74,6 +76,13 @@ pub fn take_rows(r: gateway.server.Reactor, mut c: gateway.chat.Chat, kind: u16,
         gateway.chat.FILTER => {
             let exempt = if c.organization is .Some(o) { o.content_filter_exempt } else { false }
             gateway.chat.gate(mut c, gateway.rows.content_filter(rows, gateway.attempt.provider_of(r, c), exempt))
+            if c.organization is .Some(o) && gives_images(r, c) {
+                match gateway.rows.image_gate(rows, o, r.cfg.hosted, r.now_ms) {
+                    .Pass => {},
+                    .Defer(why) => gateway.chat.stop(mut c, why),
+                    .Spent(least) => c.purse.least_spent = .Some(least),
+                }
+            }
         },
         gateway.chat.CACHING => {
             let .Some(row) = rows.at(0) else { return }
@@ -393,10 +402,36 @@ pub fn advance(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) 
         },
         .Filter => {
             note_key(r, mut c)
-            gateway.chat.to(r, mut c, .Caching)
-            gateway.chat.read(mut r, f, gateway.queries.caching_settings(c.project_id), gateway.chat.CACHING)
+            if c.purse.least_spent is .Some(_) {
+                let ttl = r.cfg.limits.spend_cache_seconds
+                gateway.chat.to(r, mut c, .FilterTrust)
+                gateway.chat.read(mut r, f, gateway.queries.credits_spent(c.organization_id, ttl), gateway.chat.SPENT)
+                gateway.chat.read(mut r, f, gateway.queries.credits_refunded(c.organization_id, ttl), gateway.chat.REFUNDED)
+                return
+            }
+            ask_caching(mut r, mut c, f)
         },
-        .Caching => check_request(mut r, mut c, f),
+        .FilterTrust => {
+            if gateway.chat.lifetime_spend(c) < (std.mem.take(mut c.purse.least_spent) ?? 0.0) {
+                gateway.chat.stop(mut c, "images for an organization that spent little")
+                gateway.chat.advance(mut r, mut c, f)
+                return
+            }
+            ask_caching(mut r, mut c, f)
+        },
+        .Caching => {
+            if !gives_images(r, c) {
+                check_request(mut r, mut c, f)
+                return
+            }
+            // TypeScript reads the settings again to see whether it has to screen the images.
+            gateway.chat.to(r, mut c, .FilterAgain)
+            gateway.chat.read(mut r, f, gateway.queries.content_filter_setting(), gateway.chat.FILTER)
+        },
+        .FilterAgain => {
+            c.purse.least_spent = .None
+            check_request(mut r, mut c, f)
+        },
         .Signatures => ask_thinking(mut r, mut c, f),
         .Thinking => ask_replays(mut r, mut c, f),
         .Replays => ask_hold(mut r, mut c, f),
@@ -829,6 +864,14 @@ priv fn check_retention(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat,
         ask_settings(mut r, mut c, f)
     }
 }
+
+priv fn ask_caching(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) {
+    gateway.chat.to(r, mut c, .Caching)
+    gateway.chat.read(mut r, f, gateway.queries.caching_settings(c.project_id), gateway.chat.CACHING)
+}
+
+/// Whether the model that was chosen answers with images.
+priv fn gives_images(r: gateway.server.Reactor, c: gateway.chat.Chat) -> bool { r.catalogue.models[c.choice.model].emits_images }
 
 priv fn ask_settings(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) {
     gateway.chat.to(r, mut c, .Filter)

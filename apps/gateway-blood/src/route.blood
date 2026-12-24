@@ -91,7 +91,7 @@ priv fn route_to(catalogue: gateway.catalogue.Catalogue, model: gateway.types.Mo
     let label = "${mapping.provider_id}/${model.id}"
     if location is .Some(place) { label.push(":$place") }
     gateway.types.Route {
-        model: gateway.types.Model { id: model.id.clone(), name: model.name.clone(), family: model.family.clone(), free: model.free, native: model.native },
+        model: gateway.types.Model { id: model.id.clone(), name: model.name.clone(), family: model.family.clone(), free: model.free, native: model.native, emits_images: model.emits_images },
         provider_id: mapping.provider_id.clone(),
         label,
         location,

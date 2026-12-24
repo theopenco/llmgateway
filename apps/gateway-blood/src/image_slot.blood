@@ -1,0 +1,92 @@
+/// The slot of the organization's image budget, held by a request to a model that answers with images on top
+/// of its ordinary one (`acquireCurrentMediaSlot`). TypeScript takes it once it knows the model, before it
+/// checks what the model can do.
+namespace gateway.image_slot
+
+/// The state of the slot. `held` as in [[gateway.chat.Chat.slot_held]].
+pub struct Slot {
+    pub ask: Option<gateway.limits.Admission> = .None,
+    pub held: bool = false,
+    is_full: bool = false,
+    is_raised: bool = false,
+}
+
+/// Asks for a slot. False when there is nothing to ask: the model writes text alone or nobody counts.
+pub fn begin(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) -> bool needs { std.sys.Random } {
+    if !gateway.choice.emits_images(r, c) || !gateway.chat.is_limited(c) { return false }
+    let limit = if gateway.chat.is_enterprise(c) { gateway.limits.enterprise_inflight(r.cfg.limits, .Images) } else { gateway.limits.inflight_base(r.cfg.limits, .Images) }
+    let .Some(most) = limit else { return false }
+    let id = gateway.ids.uuid(mut r.entropy)
+    let ask = gateway.limits.inflight_admission(r.cfg.limits, c.organization_id, most, r.now_ms, id, .Images)
+    reserve(mut r, mut c, f, ask)
+    true
+}
+
+priv fn reserve(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, move ask: gateway.limits.Admission) {
+    gateway.chat.to(r, mut c, .ImageSlot)
+    gateway.chat.reserve(mut r, mut c, f, gateway.limits.admit_command(ask), gateway.chat.IMAGE_SLOT_REPLY)
+    c.image_slot.ask = .Some(ask)
+    c.image_slot.held = true
+}
+
+/// Notes whether there was a slot.
+pub fn take_reply(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, reply: gateway.limits.Admitted) {
+    if reply.allowed { return }
+    if gateway.chat.ran_twice(r, c) && c.image_slot.ask.clone() is .Some(ask) {
+        gateway.chat.send(mut r, gateway.limits.release_command(ask))
+        reserve(mut r, mut c, f, ask)
+        return
+    }
+    c.image_slot.held = false
+    c.image_slot.is_full = true
+}
+
+/// Past the base limit the trust tier decides. True while something is still asked for; the request goes on
+/// otherwise, or is refused.
+pub fn advance(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) -> bool {
+    if c.step is .ImageTier {
+        gateway.chat.keep_tier(r, mut c)
+        return raise(mut r, mut c, f)
+    }
+    if !c.image_slot.is_full { return false }
+    c.image_slot.is_full = false
+    // For a client that is gone TypeScript asks for no tier any more.
+    if c.image_slot.is_raised || gateway.chat.is_enterprise(c) || r.flights[f].conn == gateway.server.NONE {
+        turn_away(r, mut c)
+        return false
+    }
+    if c.tier_kept { return raise(mut r, mut c, f) }
+    let ttl = r.cfg.limits.spend_cache_seconds
+    gateway.chat.to(r, mut c, .ImageTier)
+    gateway.chat.read(mut r, f, gateway.queries.credits_spent(c.organization_id, ttl), gateway.chat.SPENT)
+    gateway.chat.read(mut r, f, gateway.queries.credits_refunded(c.organization_id, ttl), gateway.chat.REFUNDED)
+    true
+}
+
+priv fn raise(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) -> bool {
+    let .Some(tier) = gateway.chat.kept_tier(c) else { return false }
+    let .Some(ask) = c.image_slot.ask.clone() else { return false }
+    match gateway.limits.inflight_ceiling(r.cfg.limits, tier, .Images) {
+        .Unlimited => c.image_slot.ask = .None,
+        .Full => turn_away(r, mut c),
+        .Raise(limit) => {
+            c.image_slot.is_raised = true
+            reserve(mut r, mut c, f, gateway.limits.Admission { limit, ..ask })
+            return true
+        },
+    }
+    false
+}
+
+priv fn turn_away(r: gateway.server.Reactor, mut c: gateway.chat.Chat) {
+    let limit: f64 = if c.image_slot.ask is .Some(ask) { ask.limit } else { 0.0 }
+    c.image_slot.ask = .None
+    gateway.chat.refuse(mut c, gateway.limits.image_inflight_refusal(limit, r.now_ms))
+}
+
+/// The command that gives the slot back, if one is held. It counts as given back from then on.
+pub fn release(mut c: gateway.chat.Chat) -> Option<Vec<str>> {
+    if !c.image_slot.held { return .None }
+    c.image_slot.held = false
+    if c.image_slot.ask is .Some(ask) { .Some(gateway.limits.release_command(ask)) } else { .None }
+}

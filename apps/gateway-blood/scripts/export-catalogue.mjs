@@ -56,7 +56,7 @@ endpoints.prepareProbe(providers);
 
 /**
  * The catalogue's properties somebody looked at and either ported or found to matter only for requests
- * that are deferred (images, documents, web search, several choices, service tiers). Any other, such
+ * that are deferred (images sent in, documents, web search, several choices, service tiers). Any other, such
  * as one added tomorrow, leaves the mapping to TypeScript until it is in one of these lists.
  */
 const KNOWN_MAPPING = new Set([
@@ -79,7 +79,12 @@ const KNOWN_MAPPING = new Set([
 	...["maxTemperature", "crossRegionProfiles", "encryptedReasoning"],
 	// How answers are read.
 	...["reasoningOutput", "splitTaggedReasoning", "healStreamingJsonOutput"],
+	// Read by prices.mjs for a model that answers with images.
+	...["imageOutputPrice", "imageOutputTokensByResolution"],
 	// Reached by deferred requests alone.
+	...["supportedAspectRatios", "supportedImageResolutions", "svgOutput"],
+	...["supportsImageEdit", "supportsTransparentBackground"],
+	"imageInputTokensByResolution",
 	...["webSearch", "webSearchPrice", "webSearchForcedOnly", "webSearchFormat"],
 	...["webSearchApiFormat", "gatewayWebSearch", "imageInputPrice", "document"],
 	...["requiresBase64Images", "maxInputImages", "maxChatInputImages", "audio"],
@@ -113,8 +118,19 @@ const unknownIn = (value, known) =>
 	Object.keys(value).filter(
 		(key) => value[key] !== undefined && !known.has(key),
 	);
-const writesText = (model) =>
-	isDeepStrictEqual(model.output ?? ["text"], ["text"]);
+const IMAGE_PROVIDERS = new Set(["google-ai-studio", "google-vertex"]);
+
+/** Whether a chat gets text, or text and images out of one stream, and not an answer of an image API. */
+const writesChat = (model, mapping) =>
+	isDeepStrictEqual(model.output ?? ["text"], ["text"]) ||
+	(isDeepStrictEqual(model.output, ["text", "image"]) &&
+		!mapping.imageGenerations &&
+		IMAGE_PROVIDERS.has(mapping.providerId));
+
+/** Whether a chat with the model takes a slot of the organization's image budget (`modelEmitsImages`). */
+const emitsImages = (model) =>
+	model.output?.includes("image") === true ||
+	model.providers.some(({ imageGenerations }) => imageGenerations === true);
 const isActive = ({ deactivatedAt }) =>
 	!deactivatedAt || deactivatedAt > new Date();
 
@@ -234,10 +250,12 @@ async function exportMapping(model, mapping) {
 		wireAt(model, mapping, stream),
 	);
 	const [wire, module] = streamed ?? ["openai"];
-	const describes = module && isActive(mapping) && writesText(model);
+	const describes = module && isActive(mapping) && writesChat(model, mapping);
 	const traits = describes ? await module.describe(model, mapping) : undefined;
 	const found = {
-		prices: writesText(model) ? prices.describe(model, mapping) : undefined,
+		prices: writesChat(model, mapping)
+			? prices.describe(model, mapping)
+			: undefined,
 		endpoint: describes ? endpoints.describe(model, mapping) : undefined,
 		routing: routing.describe(model, mapping),
 		answers: describes ? answers.describe(model, mapping) : undefined,
@@ -295,6 +313,7 @@ async function exportModel(model) {
 		name: model.name,
 		family: model.family,
 		free: model.free === true,
+		emitsImages: emitsImages(model) || undefined,
 		native: mappings.some((mapping) => mapping.native),
 		providers: mappings,
 	};
@@ -337,7 +356,7 @@ const output =
 writeFileSync(output, `${JSON.stringify(catalogue)}\n`);
 
 /**
- * Active text mappings that are served whether streamed or not, and all of them, by `key`. The regions of
+ * Active chat mappings that are served whether streamed or not, and all of them, by `key`. The regions of
  * a provider count as one.
  */
 function count(key) {
@@ -364,7 +383,7 @@ function count(key) {
 }
 
 process.stdout.write(
-	`${catalogue.models.length} models. Active text mappings served, ${count(() => "of all")}: ${count(({ wire }) => wire).join(", ")}\n${count(({ providerId }) => providerId).join(", ")}\n`,
+	`${catalogue.models.length} models. Active chat mappings served, ${count(() => "of all")}: ${count(({ wire }) => wire).join(", ")}\n${count(({ providerId }) => providerId).join(", ")}\n`,
 );
 // The packages open a Redis client on import, which would keep the process alive.
 process.exit(0);

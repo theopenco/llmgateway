@@ -204,6 +204,9 @@ priv struct Holes {
 /// Up to this size an unfinished event is scanned again with every chunk.
 priv const SCAN_ALWAYS: u64 = 65_536
 
+/// A buffer that has grown larger than this is given back once it is empty.
+priv const SPARE_ROOM: u64 = 524_288
+
 /// After this much without a real event the stream counts as begun.
 priv const PEEK_LIMIT: u64 = 262_144
 
@@ -289,7 +292,8 @@ priv fn advance(mut s: Stream, chunk: [u8], at_end: bool, mut out: std.bytes.Byt
             s.held = move held
             return .More
         }
-        out.push_bytes(held)
+        // A picture is not worth copying, a few events are not worth losing a warm buffer.
+        if out.len() == 0 && held.len() > SCAN_ALWAYS { std.mem.swap(mut out, mut held) } else { out.push_bytes(held) }
     }
     let ended = at_end || s.saw_done || s.is_blocked
     if ended || s.fault is .Some(_) { close_texts(mut s) }
@@ -353,7 +357,12 @@ priv fn take(mut s: Stream, chunk: [u8], at_end: bool, mut out: std.bytes.Bytes)
     let pending = std.mem.replace(mut s.pending, std.bytes.Bytes.new())
     let used = scan(mut s, pending, at_end, mut out)
     pending.consume(used)
-    s.pending = move pending
+    if pending.cap() > SPARE_ROOM && pending.len() < SCAN_ALWAYS {
+        // A picture has gone through. Its room is not kept while the model draws the next one.
+        s.pending.push_bytes(pending)
+    } else {
+        s.pending = move pending
+    }
     if used > 0 { s.pending_seen = Units {} }
 }
 
@@ -673,10 +682,16 @@ pub fn push_chunk(mut s: Stream, json: [u8], mut out: std.bytes.Bytes) {
 }
 
 priv fn send_chunk(mut s: Stream, json: [u8], mut out: std.bytes.Bytes) {
-    out.push_str("data: ")
+    open_chunk(mut out)
     out.push_bytes(json)
-    push_id(mut s, mut out)
+    close_chunk(mut s, mut out)
 }
+
+/// The same for a chunk written straight to `out`, between these two. Only for a stream that does not
+/// [[Stream.heals]]. A picture is megabytes long and is copied once this way.
+pub fn open_chunk(mut out: std.bytes.Bytes) { out.push_str("data: ") }
+
+pub fn close_chunk(mut s: Stream, mut out: std.bytes.Bytes) { push_id(mut s, mut out) }
 
 /// `provider/model`, the `model` of every chunk.
 pub fn label_of(s: Stream) -> view str from { s } { s.label }

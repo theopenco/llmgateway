@@ -10,7 +10,8 @@ namespace gateway.google
 pub struct Traits {
     /// Whether an answer's schema is sent as standard JSON Schema instead of Google's own language.
     pub standard_schemas: bool = false,
-    /// `thinkingConfig` as JSON when the caller asks for nothing, and per effort asked for.
+    /// `thinkingConfig` as JSON when the caller asks for nothing, and per effort asked for. Empty for a model
+    /// that does not think.
     pub thinking: str,
     pub efforts: Vec<Effort> = [],
     /// Whether the caller may set the thinking budget.
@@ -44,6 +45,9 @@ pub struct State {
     /// Signed parts so far, and the UTF-16 length of the text before the next part.
     pub signed: u64 = 0,
     pub offset: u64 = 0,
+    /// Images sent so far, and their size in bytes. That is all that is kept of one.
+    pub images: u64 = 0,
+    pub image_bytes: u64 = 0,
 }
 
 /// Reads the `wireTraits` of a mapping.
@@ -352,8 +356,10 @@ priv fn push_generation_config(mut out: std.bytes.Bytes, req: gateway.types.Chat
         out.push_str("\"application/json\"")
         if req.response_format_type == "json_schema" { push_answer_schema(mut out, req.response_format_json ?? "", traits, mut first) }
     }
-    gateway.completion.push_key(mut out, "thinkingConfig", mut first)
-    push_thinking(mut out, req, traits)
+    if !traits.thinking.is_empty() {
+        gateway.completion.push_key(mut out, "thinkingConfig", mut first)
+        push_thinking(mut out, req, traits)
+    }
     out.push_byte('}')
 }
 
@@ -849,6 +855,11 @@ priv struct Said {
     all_signatures: std.bytes.Bytes,
     /// What binds this answer to the credential that gave it, as looked up when it is replayed.
     bound: Vec<str> = [],
+    /// Images for the client. Their text stays in the body: [[push_images]] copies it.
+    images: u64 = 0,
+    /// How many of them are not empty, and what those weigh.
+    filled_images: u64 = 0,
+    image_bytes: u64 = 0,
 }
 
 /// Where a stream stands; a whole answer starts at zero.
@@ -880,8 +891,9 @@ priv fn read_parts(parts: Option<std.json.DocNode>, mut p: Progress) -> Said fai
     let bound_calls: Vec<str> = []
     let items = list.elems()
     while items.next(list) is .Some(part) {
-        // Pictures and sound are not asked for.
-        if !part.is_object() || !gateway.completion.is_ordered(part) || gateway.completion.is_truthy(part.get("inlineData")) { fail .Unsupported }
+        if !part.is_object() || !gateway.completion.is_ordered(part) { fail .Unsupported }
+        let has_file = gateway.completion.is_truthy(part.get("inlineData"))
+        if is_image(part) { count_image(part, mut said)? }
         let has_text = has_text_under(part, "text")?
         let text_node = part.get("text")
         let text: [u8] = if text_node is .Some(found) { found.as_str_bytes() ?? b"" } else { b"" }
@@ -896,7 +908,7 @@ priv fn read_parts(parts: Option<std.json.DocNode>, mut p: Progress) -> Said fai
         if signature is .Some(value) { push_separated(mut said.all_signatures, value) }
         if gateway.completion.is_truthy(part.get("functionCall")) && part.get("functionCall") is .Some(call) {
             read_call(call, signature, proper, mut p, mut said, mut bound_calls)?
-        } else if signature is .Some(value) {
+        } else if signature is .Some(value) && !has_file {
             push_detail(mut said.details, value, text, thought, mut p)
             add_bound(mut said.bound, "sig:", value)
         }
@@ -905,6 +917,93 @@ priv fn read_parts(parts: Option<std.json.DocNode>, mut p: Progress) -> Said fai
     for id in bound_calls { if !said.bound.contains(id) { said.bound.push(id.clone()) } }
     said
 }
+
+/// Whether a part is an image for the client (`isGoogleOutputImagePart`). Vertex also shows the drafts the
+/// model thought about, which nobody gets or pays for.
+priv fn is_image(part: std.json.DocNode) -> bool {
+    gateway.completion.is_truthy(part.get("inlineData")) && !gateway.completion.is_truthy(part.get("thought"))
+}
+
+priv fn count_image(part: std.json.DocNode, mut said: Said) fails { gateway.completion.Fault } {
+    let .Some(file) = part.get("inlineData") else { return }
+    if !file.is_object() || !gateway.completion.is_ordered(file) { fail .Unsupported }
+    for name in ["mimeType", "data"] {
+        if file.get(name) is .Some(value) && !value.is_str() && !value.is_null() { fail .Unsupported }
+    }
+    said.images += 1
+    let .Some(data) = file.get("data") else { return }
+    let units = gateway.js.utf16_len(data.as_str_bytes() ?? b"")
+    if units == 0 { return }
+    said.filled_images += 1
+    // Four characters of base64 are three bytes.
+    said.image_bytes += (units * 3 + 3) / 4
+}
+
+/// Appends the images of the one candidate as clients get them, `,"images":[…]`, straight from the
+/// provider's text.
+priv fn push_images(mut out: std.bytes.Bytes, root: std.json.DocNode) {
+    let .Some(candidates) = root.get("candidates") else { return }
+    let .Some(candidate) = candidates.at(0) else { return }
+    let .Some(content) = candidate.get("content") else { return }
+    let .Some(list) = content.get("parts") else { return }
+    out.push_str(",\"images\":[")
+    let first = true
+    let items = list.elems()
+    while items.next(list) is .Some(part) {
+        if !is_image(part) { continue }
+        let .Some(file) = part.get("inlineData") else { continue }
+        out.push_str(if first { "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:" } else { ",{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:" })
+        first = false
+        push_inside(mut out, file.get("mimeType"))
+        out.push_str(";base64,")
+        push_inside(mut out, file.get("data"))
+        out.push_str("\"}}")
+    }
+    out.push_byte(']')
+}
+
+/// The images of a whole answer as its log row keeps them, one address per line.
+priv fn image_lines(root: std.json.DocNode) -> str {
+    let out: str = ""
+    let .Some(candidates) = root.get("candidates") else { return out }
+    let .Some(candidate) = candidates.at(0) else { return out }
+    let .Some(content) = candidate.get("content") else { return out }
+    let .Some(list) = content.get("parts") else { return out }
+    let items = list.elems()
+    while items.next(list) is .Some(part) {
+        if !is_image(part) { continue }
+        let .Some(file) = part.get("inlineData") else { continue }
+        out.push(if out.is_empty() { "data:" } else { "\ndata:" })
+        out.push(if file.get("mimeType") is .Some(kind) { kind.as_str() ?? "null" } else { "undefined" })
+        out.push(";base64,")
+        out.push(if file.get("data") is .Some(data) { data.as_str() ?? "null" } else { "undefined" })
+    }
+    out
+}
+
+/// Appends a text inside of another one. JavaScript writes one that is missing as `undefined`.
+priv fn push_inside(mut out: std.bytes.Bytes, text: Option<std.json.DocNode>) {
+    let .Some(node) = text else {
+        out.push_str("undefined")
+        return
+    }
+    if node.is_null() {
+        out.push_str("null")
+        return
+    }
+    let raw = node.raw_bytes()
+    if std.bytes.find_byte_opt(raw, '\\') is .None {
+        out.push_bytes(raw[1..(raw.len() - 1)])
+        return
+    }
+    let quoted = std.bytes.Bytes.with_capacity(raw.len())
+    gateway.js.push_bytes(mut quoted, node.as_str_bytes() ?? b"")
+    let written = quoted.view_of()
+    out.push_bytes(written[1..(written.len() - 1)])
+}
+
+/// What images count for in tokens when Google does not say.
+pub fn image_tokens(bytes: u64) -> u64 { if bytes == 0 { 0 } else { 258 + (bytes + 749) / 750 } }
 
 /// Whether there is a text under `key`. Null counts as nothing.
 priv fn has_text_under(node: std.json.DocNode, key: str) -> bool fails { gateway.completion.Fault } {
@@ -1059,13 +1158,16 @@ priv struct Counts {
     cached: Option<u64>,
     /// Tokens read from the results of Google's own tools, billed by nobody but counted in the total.
     tool_use: u64,
+    /// Those of `prompt` and `completion` that are images.
+    images_in: Option<u64>,
+    images_out: Option<u64>,
 }
 
 /// `estimate` stands in for the text when Google does not count it.
 priv fn read_counts(usage: std.json.DocNode, estimate: u64, streamed: bool) -> Counts fails { gateway.completion.Fault } {
     if !streamed {
         if !usage.is_object() { fail .Unsupported }
-        for name in ["promptTokensDetails", "candidatesTokensDetails", "cacheTokensDetails"] { if has_media_tokens(usage.get(name)) { fail .Unsupported } }
+        for name in ["promptTokensDetails", "candidatesTokensDetails", "cacheTokensDetails"] { if media_tokens(usage.get(name), "AUDIO", streamed)? is .Some(_) { fail .Unsupported } }
     }
     let prompt = gateway.completion.count_in(usage, "promptTokenCount", streamed)?
     let reasoning = gateway.completion.count_in(usage, "thoughtsTokenCount", streamed)?
@@ -1080,7 +1182,7 @@ priv fn read_counts(usage: std.json.DocNode, estimate: u64, streamed: bool) -> C
             text = if candidates > thoughts { candidates - thoughts } else { 0 }
         }
     }
-    Counts { prompt, completion: text + (reasoning ?? 0), reasoning, cached: gateway.completion.count_in(usage, "cachedContentTokenCount", streamed)?, tool_use }
+    Counts { prompt, completion: text + (reasoning ?? 0), reasoning, cached: gateway.completion.count_in(usage, "cachedContentTokenCount", streamed)?, tool_use, images_in: media_tokens(usage.get("promptTokensDetails"), "IMAGE", streamed)?, images_out: media_tokens(usage.get("candidatesTokensDetails"), "IMAGE", streamed)? }
 }
 
 /// The tier with prices of its own that Google says it served (`resolveServedServiceTier`).
@@ -1093,14 +1195,15 @@ priv fn tier_in(usage: std.json.DocNode) -> Option<str> {
     if std.text.eq_ignore_ascii_case(tier, "flex") { .Some("flex") } else { .None }
 }
 
-priv fn has_media_tokens(details: Option<std.json.DocNode>) -> bool {
-    let .Some(list) = details else { return false }
+/// The tokens of one kind in a list of `modality` and `tokenCount`, `None` when there are none.
+priv fn media_tokens(details: Option<std.json.DocNode>, kind: str, streamed: bool) -> Option<u64> fails { gateway.completion.Fault } {
+    let .Some(list) = details else { return .None }
+    let total: u64 = 0
     let items = list.elems()
     while items.next(list) is .Some(detail) {
-        let kind = text_under(detail, "modality")
-        if (kind == "AUDIO" || kind == "IMAGE") && gateway.completion.is_truthy(detail.get("tokenCount")) { return true }
+        if text_under(detail, "modality") == kind { total = total.saturating_add(gateway.completion.count_in(detail, "tokenCount", streamed)? ?? 0) }
     }
-    false
+    if total > 0 { .Some(total) } else { .None }
 }
 
 /// The client's name for a finish reason. A prompt that was blocked always reads as filtered.
@@ -1149,10 +1252,14 @@ pub fn read(body: [u8], route: gateway.types.Route, now_ms: i64, seed: u64, is_m
     let p = Progress { seed, is_marked }
     let candidate = read_candidate(root, mut p)?
     let said = candidate.said
+    // TypeScript screens the images of a model that should have none only now.
+    if said.images > 0 && !route.model.emits_images { fail .Unsupported }
+    // Images alone get a text, which stands for them in the log as well.
+    if said.images > 0 && said.content.len() == 0 { said.content.push_str("Image generated") }
     let estimate = gateway.completion.estimate_tokens(units_of(said.content, is_marked))
     let usage = gateway.types.Usage { completion_tokens: .Some(estimate) }
     if set_under(root, "usageMetadata") is .Some(node) {
-        let counts = read_counts(node, estimate, false)?
+        let counts = read_counts(node, if said.images > 0 { 0 } else { estimate }, false)?
         // Zero counts as unknown.
         let completion = if counts.completion == 0 { estimate } else { counts.completion }
         let prompt: Option<u64> = if counts.prompt is .Some(0) { .None } else { counts.prompt }
@@ -1162,6 +1269,8 @@ pub fn read(body: [u8], route: gateway.types.Route, now_ms: i64, seed: u64, is_m
             total_tokens: if counts.prompt is .Some(asked) { .Some(asked + counts.completion + counts.tool_use) } else { .None }
             reasoning_tokens: counts.reasoning
             cached_tokens: counts.cached
+            image_input_tokens: counts.images_in
+            image_output_tokens: counts.images_out
         }
     }
     let blocked = block_reason(root)
@@ -1198,6 +1307,7 @@ pub fn read(body: [u8], route: gateway.types.Route, now_ms: i64, seed: u64, is_m
         json.push_bytes(said.details)
         json.push_byte(']')
     }
+    if said.images > 0 { push_images(mut json, root) }
     json.push_str("},\"finish_reason\":")
     gateway.js.push_str(mut json, client_reason(reason, said.call_count > 0, false))
     // `gateway.completion.push` fills in the usage.
@@ -1212,6 +1322,8 @@ pub fn read(body: [u8], route: gateway.types.Route, now_ms: i64, seed: u64, is_m
         gateway.js.utf16_len(body),
     )
     reply.bound_reasoning = said.bound.clone()
+    reply.images = said.images
+    if said.images > 0 { reply.logged_images = .Some(image_lines(root)) }
     if root.get("usageMetadata") is .Some(node) { reply.served_tier = tier_in(node) }
     reply
 }
@@ -1251,22 +1363,31 @@ pub fn on_event(mut s: gateway.stream.Stream, event: std.json.DocNode, mut out: 
     let after: Option<Counts> = .None
     if set_under(event, "usageMetadata") is .Some(node) {
         let units = gateway.stream.written_units(mut s)
-        before = .Some(read_counts(node, gateway.completion.estimate_tokens(units), true)?)
-        after = .Some(read_counts(node, gateway.completion.estimate_tokens(units + units_of(said.content, is_marked)), true)?)
+        before = .Some(read_counts(node, gateway.completion.estimate_tokens(units) + image_tokens(s.google.image_bytes), true)?)
+        let written = gateway.completion.estimate_tokens(units + units_of(said.content, is_marked))
+        after = .Some(read_counts(node, written + image_tokens(s.google.image_bytes + said.image_bytes), true)?)
     }
 
-    let has_output = said.has_text || said.has_thought || said.call_count > 0 || said.all_signatures.len() > 0
+    let has_output = said.has_text || said.has_thought || said.images > 0 || said.call_count > 0 || said.all_signatures.len() > 0
     let shown: Option<str> = .None
     if has_output {
         if reason is .Some(raw) { shown = .Some(client_reason(raw, said.call_count > 0, blocked != "")) }
     } else if blocked != "" || (reason ?? "") != "" {
         shown = .Some(client_reason(reason ?? "", false, blocked != ""))
     }
-    let json = std.bytes.Bytes.with_capacity(512)
-    push_head(mut json, s, event)
-    push_choice(mut json, said, candidate.index, has_output, shown)
-    push_usage(mut json, before)
-    gateway.stream.push_chunk(mut s, json, mut out)
+    if s.heals {
+        let json = std.bytes.Bytes.with_capacity(512)
+        push_head(mut json, s, event)
+        push_choice(mut json, said, event, candidate.index, has_output, shown)
+        push_usage(mut json, before)
+        gateway.stream.push_chunk(mut s, json, mut out)
+    } else {
+        gateway.stream.open_chunk(mut out)
+        push_head(mut out, s, event)
+        push_choice(mut out, said, event, candidate.index, has_output, shown)
+        push_usage(mut out, before)
+        gateway.stream.close_chunk(mut s, mut out)
+    }
     // Google's own reason is logged, unless it sent an empty one.
     if shown is .Some(name) { s.finish_reason = .Some(name.clone()) }
     if blocked != "" {
@@ -1277,6 +1398,8 @@ pub fn on_event(mut s: gateway.stream.Stream, event: std.json.DocNode, mut out: 
     gateway.stream.add_content(mut s, said.content)
     gateway.stream.add_reasoning(mut s, said.reasoning)
     if said.call_count > 0 { log_calls(mut s, said.logged_calls)? }
+    s.google.images += said.filled_images
+    s.google.image_bytes += said.image_bytes
     if after is .Some(counts) { count(mut s, counts) }
     if event.get("usageMetadata") is .Some(node) && tier_in(node) is .Some(tier) { s.served_tier = .Some(move tier) }
     estimate(mut s)
@@ -1303,7 +1426,7 @@ priv fn push_head(mut json: std.bytes.Bytes, s: gateway.stream.Stream, event: st
     gateway.js.push_str(mut json, gateway.stream.label_of(s))
 }
 
-priv fn push_choice(mut json: std.bytes.Bytes, said: Said, index: u64, has_output: bool, reason: Option<str>) {
+priv fn push_choice(mut json: std.bytes.Bytes, said: Said, event: std.json.DocNode, index: u64, has_output: bool, reason: Option<str>) {
     json.push_str(",\"choices\":[{\"index\":")
     json.push_u64(index)
     json.push_str(",\"delta\":{\"role\":\"assistant\"")
@@ -1321,6 +1444,7 @@ priv fn push_choice(mut json: std.bytes.Bytes, said: Said, index: u64, has_outpu
             json.push_str(",\"reasoning\":")
             gateway.js.push_bytes(mut json, said.reasoning)
         }
+        if said.images > 0 { push_images(mut json, event) }
         if said.call_count > 0 {
             json.push_str(",\"tool_calls\":[")
             json.push_bytes(said.calls)
@@ -1372,6 +1496,8 @@ priv fn count(mut s: gateway.stream.Stream, c: Counts) {
     s.usage.total_tokens = .Some((c.prompt ?? 0) + c.completion + c.tool_use)
     if c.reasoning is .Some(_) { s.usage.reasoning_tokens = c.reasoning }
     if c.cached is .Some(_) { s.usage.cached_tokens = c.cached }
+    if c.images_in is .Some(_) { s.usage.image_input_tokens = c.images_in }
+    if c.images_out is .Some(_) { s.usage.image_output_tokens = c.images_out }
 }
 
 /// Once there is a finish reason, counts that are missing or zero are estimated.
@@ -1381,6 +1507,6 @@ priv fn estimate(mut s: gateway.stream.Stream) {
     let has_completion = (s.usage.completion_tokens ?? 0) > 0
     if has_prompt && has_completion { return }
     if !has_prompt { s.usage.prompt_tokens = .Some(s.prompt_estimate) }
-    if !has_completion { s.usage.completion_tokens = .Some(gateway.completion.estimate_tokens(gateway.stream.response_size(s))) }
+    if !has_completion { s.usage.completion_tokens = .Some(gateway.completion.estimate_tokens(gateway.stream.response_size(s)) + image_tokens(s.google.image_bytes)) }
     s.usage.total_tokens = .Some((s.usage.prompt_tokens ?? 0) + (s.usage.completion_tokens ?? 0))
 }

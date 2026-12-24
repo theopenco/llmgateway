@@ -100,7 +100,8 @@ export const events = (list, newline = "\n") =>
 		.map((line) => `${line}${newline}${newline}`)
 		.join("");
 
-const cut = (record, res) => {
+/** Drops the connection to the gateway. */
+export const cut = (record, res) => {
 	record.cutByScript = true;
 	res.socket.destroy();
 };

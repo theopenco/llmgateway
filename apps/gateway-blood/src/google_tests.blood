@@ -245,7 +245,7 @@ priv fn answer_route(item: std.json.DocNode) -> gateway.types.Route {
     let slash = label.find("/") catch { std.NotFound { .. } => label.len() }
     let provider: str = std.text.from_utf8_lossy(label[..slash])
     gateway.types.Route {
-        model: gateway.types.Model { id: "m", name: "M", family: "google" }
+        model: gateway.types.Model { id: "m", name: "M", family: "google", emits_images: true }
         mapping: gateway.types.Mapping { provider_id: provider.clone(), external_id: "m", wire: .Google, reasoning: true }
         provider_id: move provider
         label: move label
@@ -284,13 +284,22 @@ test "answers are read and rewritten like TypeScript does it" {
             let total = reply.usage.total_tokens ?? (reply.usage.prompt_tokens ?? 0) + (reply.usage.completion_tokens ?? 0)
             std.test.assert_eq("$name: total", Option.Some(total), logged_count(log, "totalTokens"))
             if !failed { std.test.assert_eq("$name: finish", reply.finish_reason ?? "null", logged_text(log, "finishReason")) }
-            std.test.assert_eq("$name: content", reply.content ?? "null", logged_text(log, "content"))
+            check_same("$name: content", reply.logged_images ?? reply.content ?? "null", logged_text(log, "content"))
+            check_images(name, reply.images, reply.usage, log)
             std.test.assert_eq("$name: reasoning", reply.reasoning ?? "null", logged_text(log, "reasoningContent"))
             check_same("$name: tool calls", without_ids(reply.tool_calls ?? "null"), without_ids(json_under(log, "toolResults")))
             check_kept(name, signatures_in(reply.tool_calls ?? "[]"), item)?
             if route.provider_id != "quartz" { check_bound(name, reply.bound_reasoning, item)? }
         }
     }
+}
+
+/// The images found and their tokens, by what the row says they cost.
+priv fn check_images(name: str, images: u64, usage: gateway.types.Usage, log: std.json.DocNode) needs { std.test.Asserts } {
+    let billed = logged_count(log, "imageOutputTokens")
+    std.test.assert_eq("$name: has images", images > 0, billed is .Some(_))
+    if images > 0 && usage.image_output_tokens is .Some(_) { std.test.assert_eq("$name: image tokens", usage.image_output_tokens, billed) }
+    if logged_count(log, "imageInputTokens") is .Some(read) { std.test.assert_eq("$name: image tokens read", usage.image_input_tokens, .Some(read)) }
 }
 
 priv fn up_to(json: [u8], end: str) -> std.bytes.Bytes {
@@ -352,6 +361,7 @@ priv fn check_stream(item: std.json.DocNode, cuts: [u64], prompt: u64) needs { s
         std.test.assert_eq("$name: cached", s.usage.cached_tokens, logged_count(log, "cachedTokens"))
         std.test.assert_eq("$name: reasoning", gateway.stream.reasoning_tokens(s), logged_count(log, "reasoningTokens"))
         std.test.assert_eq("$name: finish", s.finish_reason ?? "null", logged_text(log, "finishReason"))
+        check_images(name, s.google.images, s.usage, log)
     }
     check_same("$name: content", gateway.stream.logged_content(s), logged_text(log, "content"))
     let thoughts = std.text.from_utf8_lossy(s.reasoning)

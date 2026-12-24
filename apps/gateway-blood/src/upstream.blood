@@ -11,6 +11,8 @@ pub struct Origin {
     /// one that was tried last.
     pub addrs: Vec<std.sys.SocketAddr> = [],
     pub is_literal: bool = false,
+    /// Customers may have chosen the host, so it is not called while DNS names an address of an internal network.
+    pub guarded: bool = false,
     pub turn: u64 = 0,
     pub dialed: Option<std.sys.SocketAddr> = .None,
     /// When `addr` was last asked for, whether that is still under way, and whether nobody answered there
@@ -126,9 +128,9 @@ pub enum HeadScan {
 }
 
 /// Finds the response head, skipping interim `1xx` responses, and records its framing.
-/// `head_only` is for `HEAD` requests, whose answers never have a body. With `refuses_continue` nobody has asked
-/// whether to go on, and like undici a provider that says so is not listened to.
-pub fn Link.scan_head(mut l: Link, head_only: bool, refuses_continue: bool) -> HeadScan {
+/// `head_only` is for `HEAD` requests, whose answers never have a body. A request of `our_own` is one TypeScript
+/// makes with undici: that takes no `100 Continue` nobody has asked for, and no more headers than [[MOST_HEADERS]].
+pub fn Link.scan_head(mut l: Link, head_only: bool, our_own: bool) -> HeadScan {
     loop {
         let rx: [u8] = l.rx
         let end = std.bytes.find(rx, 0, rx.len(), b"\r\n\r\n")
@@ -136,7 +138,7 @@ pub fn Link.scan_head(mut l: Link, head_only: bool, refuses_continue: bool) -> H
             break if rx.len() > http.MAX_REPLY_HEAD { HeadScan.Bad } else { HeadScan.More }
         }
         let head: http.ReplyHeadSpan = http.parse_reply_head_span(rx, head_only) catch { http.BadReply { .. } => break HeadScan.Bad }
-        if refuses_continue && head.status == 100 { break HeadScan.Bad }
+        if our_own && (head.status == 100 || header_bytes(rx[head.head_start..head.head_end]) >= MOST_HEADERS) { break HeadScan.Bad }
         if head.status >= 100 && head.status < 200 && head.status != 101 {
             l.rx.consume(head.body_start)
             continue
@@ -157,6 +159,22 @@ pub fn Link.scan_head(mut l: Link, head_only: bool, refuses_continue: bool) -> H
         l.keep = l.stays && l.keep_ms != .Some(0)
         break HeadScan.Ready(head)
     }
+}
+
+/// Bytes of the names and values of all headers undici gives up at.
+priv const MOST_HEADERS: u64 = 16_384
+
+priv fn header_bytes(lines: [u8]) -> u64 {
+    let total: u64 = 0
+    let at: u64 = 0
+    while at < lines.len() {
+        let end = http.line_end_of(lines, at, lines.len())
+        let colon = std.bytes.find_byte(lines, at, end, ':')
+        total += colon - at
+        if colon < end { total += std.bytes.trim_ascii(lines[(colon + 1)..end]).len() }
+        at = end + 2
+    }
+    total
 }
 
 /// The text after the status in the first line of a response head, which ends at `head_start`.

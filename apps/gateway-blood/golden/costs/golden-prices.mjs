@@ -286,11 +286,114 @@ for (let i = 0; i < 120; i++) {
 	]);
 }
 
+/** Answers with images, of the models a chat gets some from. */
+const images = { quotes: [], cases: [], holds: [] };
+for (const model of models) {
+	for (const mapping of expandAllProviderRegions(model.providers)) {
+		if (
+			model.output?.join() !== "text,image" ||
+			!["google-ai-studio", "google-vertex"].includes(mapping.providerId) ||
+			mapping.deactivatedAt?.getTime() <= today
+		) {
+			continue;
+		}
+		const index = images.quotes.push(describe(model, mapping)) - 1;
+		for (let i = 0; i < 24; i++) {
+			const now = time();
+			const prompt = i % 6 === 0 ? pick([0, null]) : count();
+			const completion = i % 5 === 0 ? pick([0, null]) : count();
+			const cached = pick([null, 0, Math.floor(random() * (prompt ?? 0))]);
+			const shown = pick([0, 1, 1, 2, 7]);
+			const read = pick([null, null, 0, Math.floor(random() * (prompt ?? 0))]);
+			const drawn = pick([null, 0, 1120, 1290 * shown, count()]);
+			const tier = pick([null, null, "flex", "priority"]);
+			const discount = pick(DISCOUNTS);
+			const c = await atTime(
+				now,
+				async () =>
+					await calculateCosts(
+						model.id,
+						mapping.providerId,
+						mapping.region ?? null,
+						prompt,
+						completion,
+						cached,
+						undefined, // texts
+						null, // reasoning tokens
+						shown,
+						undefined, // image size
+						0, // images sent in
+						null, // searches
+						"org",
+						undefined, // image quality
+						read,
+						drawn,
+						{
+							servedServiceTier: tier,
+							effectiveDiscount: { discount, source: "global" },
+						},
+					),
+			);
+			images.cases.push([
+				index,
+				now,
+				[prompt, completion, cached, shown, read || null, drawn || null],
+				tier,
+				discount,
+				costsOf(c),
+				[
+					...[c.imageInputTokens, c.imageOutputTokens],
+					...[c.imageInputCost, c.imageOutputCost],
+				],
+			]);
+		}
+		for (const asked of [null, 100, 1e6]) {
+			const now = time();
+			const prompt = count();
+			const most = resolveMaxOutputTokens({
+				requestedMaxTokens: asked ?? undefined,
+				mappingMaxOutput: mapping.maxOutput,
+				contextSize: mapping.contextSize,
+				promptTokens: prompt,
+			});
+			const total = await atTime(
+				now,
+				async () =>
+					await estimateMaxRequestCostUsd({
+						model: model.id,
+						provider: mapping.providerId,
+						region: mapping.region ?? null,
+						organizationId: "org-plain",
+						promptTokens: prompt,
+						maxOutputTokens: most,
+						serviceTier: null,
+					}),
+			);
+			const { discount } = await getEffectiveDiscount(
+				"org-plain",
+				mapping.providerId,
+				model.id,
+			);
+			images.holds.push([
+				index,
+				now,
+				prompt,
+				asked,
+				null,
+				null,
+				discount,
+				most,
+				total,
+			]);
+		}
+	}
+}
+
 const lines = (rows) =>
 	`[\n${rows.map((row) => JSON.stringify(row)).join(",\n")}\n]`;
 writeFileSync(
 	`${GOLDEN_OUT}/costs-prices.json`,
-	`{"quotes":${lines(quotes)},"cases":${lines(cases)},"refused":${lines(refused)},"holds":${lines(holds)},"baselines":${lines(baselines)}}\n`,
+	`{"quotes":${lines(quotes)},"cases":${lines(cases)},"refused":${lines(refused)},"holds":${lines(holds)},"baselines":${lines(baselines)},"images":{"quotes":${lines(images.quotes)},"cases":${lines(images.cases)},"holds":${lines(images.holds)}}}\n`,
 );
 console.log({
 	mappings,
@@ -300,5 +403,6 @@ console.log({
 	refusedWithFee: refused.filter((item) => item[4][7] > 0).length,
 	holds: holds.length,
 	baselines: baselines.length,
+	images: images.cases.length,
 });
 process.exit(0);

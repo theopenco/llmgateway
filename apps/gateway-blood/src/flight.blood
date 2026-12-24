@@ -4,6 +4,8 @@ namespace gateway.flight
 @derive(Copy, Eq)
 pub enum Mode {
     Native,
+    /// The download of a video, see [[gateway.video]].
+    Video,
     Deferred,
     Tunnel,
 }
@@ -37,8 +39,13 @@ pub struct Flight {
     pub is_last: bool = false,
     /// Header lines TypeScript gets besides the caller's own.
     pub ids: str = "",
+    /// What the client sent, once it is gone while its request goes on: a refusal still puts it into the log.
+    pub asked: std.bytes.Bytes = std.bytes.Bytes.new(),
     /// The state of a request served here: one, or none while it is being worked on.
     pub chat: Vec<gateway.chat.Chat> = [],
+    /// The same for a download, until the client has the response head. After that its bytes only pass.
+    pub video: Vec<gateway.video.Download> = [],
+    pub passes: bool = false,
 }
 
 /// Starts serving the request at the front of connection `c`.
@@ -75,6 +82,9 @@ pub fn begin(mut r: gateway.server.Reactor, c: u64, head: http.RequestHead, body
     }
     if is_post && std.bytes.eq(path, "/v1/chat/completions") {
         let .Some(why) = gateway.chat.begin(mut r, f, head, body_at) else { return }
+        r.flights[f].why = why
+    } else if head.method is http.Method.Get && gateway.video.id_in(path) is .Some(_) {
+        let .Some(why) = gateway.video.begin(mut r, f, head) else { return }
         r.flights[f].why = why
     }
     gateway.fallback.start(mut r, f)
@@ -213,7 +223,7 @@ pub fn on_bytes(mut r: gateway.server.Reactor, l: u64) needs { std.sys.Net, std.
         return
     }
     if !r.links[l].answered {
-        match r.links[l].scan_head(r.flights[f].head_only, r.flights[f].mode is .Native) {
+        match r.links[l].scan_head(r.flights[f].head_only, r.flights[f].mode is .Native | .Video) {
             .More => return,
             .Bad => {
                 gateway.server.link_failed(mut r, l, .Garbled)
@@ -222,6 +232,8 @@ pub fn on_bytes(mut r: gateway.server.Reactor, l: u64) needs { std.sys.Net, std.
             .Ready(head) => {
                 if r.flights[f].mode is .Native {
                     if !gateway.chat.on_head(mut r, l, f, head) { return }
+                } else if r.flights[f].mode is .Video {
+                    if !gateway.video.on_head(mut r, l, f, head) { return }
                 } else {
                     if !gateway.fallback.on_head(mut r, l, f, head) { return }
                 }
@@ -234,7 +246,11 @@ pub fn on_bytes(mut r: gateway.server.Reactor, l: u64) needs { std.sys.Net, std.
             return
         }
     }
-    if r.flights[f].mode is .Native { gateway.chat.on_body(mut r, l, f) } else { gateway.fallback.on_body(mut r, l, f) }
+    match r.flights[f].mode {
+        .Native => gateway.chat.on_body(mut r, l, f),
+        .Video => gateway.video.on_body(mut r, l, f),
+        _ => gateway.fallback.on_body(mut r, l, f),
+    }
 }
 
 /// The upstream closed its side.
@@ -243,6 +259,10 @@ pub fn on_end(mut r: gateway.server.Reactor, l: u64) needs { std.sys.Net, std.sy
     let complete = r.links[l].answered && r.links[l].framing is .UntilClose
     if r.flights[f].mode is .Native {
         if complete { gateway.chat.on_close(mut r, l, f) } else { gateway.server.link_failed(mut r, l, .Closed) }
+        return
+    }
+    if r.flights[f].mode is .Video {
+        if complete { gateway.video.on_close(mut r, l, f) } else { gateway.server.link_failed(mut r, l, .Closed) }
         return
     }
     if r.flights[f].mode is .Tunnel || complete {
@@ -258,7 +278,11 @@ pub fn on_end(mut r: gateway.server.Reactor, l: u64) needs { std.sys.Net, std.sy
 
 /// The link of a flight broke before the response was complete.
 pub fn upstream_failed(mut r: gateway.server.Reactor, f: u64, cause: gateway.failure.Cause) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
-    if r.flights[f].mode is .Native { gateway.chat.upstream_failed(mut r, f, cause) } else { gateway.fallback.failed(mut r, f) }
+    match r.flights[f].mode {
+        .Native => gateway.chat.upstream_failed(mut r, f, cause),
+        .Video => gateway.video.upstream_failed(mut r, f, cause),
+        _ => gateway.fallback.failed(mut r, f),
+    }
 }
 
 /// The client hung up.
@@ -271,6 +295,7 @@ pub fn client_gone(mut r: gateway.server.Reactor, f: u64) needs { std.sys.Net, s
     }
     // A request the provider already worked on still has to be logged, so it lives on without a client.
     if r.flights[f].mode is .Native && gateway.chat.client_gone(mut r, f) { return }
+    if r.flights[f].mode is .Video && gateway.video.client_gone(mut r, f) { return }
     abandon(mut r, f)
 }
 
@@ -285,6 +310,8 @@ pub fn abandon(mut r: gateway.server.Reactor, f: u64) needs { std.sys.Net, std.s
 pub fn on_address(mut r: gateway.server.Reactor, f: u64, known: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     if r.flights[f].mode is .Native {
         gateway.chat.on_address(mut r, f, known)
+    } else if r.flights[f].mode is .Video {
+        gateway.video.on_address(mut r, f, known)
     } else if known && r.flights[f].mode is .Tunnel {
         gateway.fallback.open_tunnel(mut r, f)
     } else if known {
@@ -306,16 +333,22 @@ pub fn tunnel_up(mut r: gateway.server.Reactor, f: u64) needs { std.sys.Net, std
 
 /// One Redis reply for a flight that asked for it.
 pub fn on_reply(mut r: gateway.server.Reactor, f: u64, gen: u32, part: u16, tape: redis.RespTape, root: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
-    if r.flights[f].live && r.flights[f].gen == gen { gateway.chat.on_reply(mut r, f, part, tape, root) }
+    if !r.flights[f].live || r.flights[f].gen != gen { return }
+    if r.flights[f].mode is .Video { gateway.video.on_reply(mut r, f, tape, root) } else { gateway.chat.on_reply(mut r, f, part, tape, root) }
 }
 
 pub fn on_rows(mut r: gateway.server.Reactor, f: u64, part: u16, rows: std.json.DocNode) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
-    gateway.chat.on_rows(mut r, f, part, rows)
+    if r.flights[f].mode is .Video { gateway.video.on_rows(mut r, f, part, rows) } else { gateway.chat.on_rows(mut r, f, part, rows) }
+}
+
+/// Postgres has counted the download of a video, or could not.
+pub fn on_counted(mut r: gateway.server.Reactor, f: u64, gen: u32, done: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if r.flights[f].live && r.flights[f].gen == gen { gateway.video.on_counted(mut r, f, done) }
 }
 
 /// Neither Redis nor Postgres could answer.
 pub fn read_failed(mut r: gateway.server.Reactor, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
-    gateway.chat.read_failed(mut r, f)
+    if r.flights[f].mode is .Video { gateway.video.read_failed(mut r, f) } else { gateway.chat.read_failed(mut r, f) }
 }
 
 /// Makes every answer still on its way to flight `f` count as too late, so it can go on without them.
@@ -330,6 +363,7 @@ pub fn forget_answers(mut r: gateway.server.Reactor, f: u64) {
 /// Once a second for every request still running.
 pub fn sweep(mut r: gateway.server.Reactor) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     for f in 0..r.flights.len() {
-        if r.flights[f].live && r.flights[f].mode is .Native { gateway.chat.sweep(mut r, f) }
+        if !r.flights[f].live { continue }
+        if r.flights[f].mode is .Native { gateway.chat.sweep(mut r, f) } else if r.flights[f].mode is .Video { gateway.video.sweep(mut r, f) }
     }
 }

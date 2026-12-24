@@ -1,0 +1,3875 @@
+{
+	"now": 1766500000123,
+	"statements": {
+		"job": {
+			"sql": "select \"id\", \"request_id\", \"log_id\", \"created_at\", \"updated_at\", \"organization_id\", \"project_id\", \"api_key_id\", \"end_user_session_id\", \"end_customer_wallet_id\", \"mode\", \"used_mode\", \"model\", \"requested_provider\", \"used_provider\", \"used_model\", \"provider_margin_percent\", \"provider_discount_percent\", \"provider_config_index\", \"managed_provider_key_id\", \"provider_key_id\", \"upstream_id\", \"prompt\", \"status\", \"progress\", \"error\", \"content_url\", \"storage_provider\", \"storage_bucket\", \"storage_object_path\", \"storage_uri\", \"storage_expires_at\", \"content_type\", \"completed_at\", \"expires_at\", \"last_polled_at\", \"next_poll_at\", \"poll_attempt_count\", \"callback_url\", \"callback_secret\", \"callback_status\", \"callback_event_id\", \"callback_event_type\", \"callback_delivered_at\", \"result_logged_at\", \"cost\", \"video_output_cost\", \"image_input_cost\", \"routing_metadata\", \"upstream_create_response\", \"upstream_status_response\" from \"video_job\" where ((\"video_job\".\"id\" = $1) and (\"video_job\".\"project_id\" = $2)) limit $3",
+			"params": [
+				"v",
+				"p",
+				1
+			]
+		},
+		"key": {
+			"sql": "select \"id\", \"created_at\", \"updated_at\", \"token_ciphertext\", \"token_masked\", \"token_hash\", \"provider\", \"name\", \"description\", \"base_url\", \"options\", \"custom_models_only\", \"forward_cache_control\", \"forward_safety_identifier\", \"compliance_attestation\", \"status\", \"deletion_requested_at\", \"managed\", \"comment\", \"carrier_submitted\", \"config\", \"variant\", \"dedicated_organization_ids\", \"dedicated_fallback\", \"traffic_scope\", \"region\", \"usage_limit\", \"usage\", \"allowed_models\", \"model_sync_excluded\", \"model_sync_enabled\", \"max_rpm\", \"max_rpd\", \"max_tpm\", \"max_tpd\", \"rate_limit_mode\", \"model_rate_limits\", \"sort_order\", \"selection_strategy\", \"organization_id\" from \"provider_key\" where ((\"provider_key\".\"id\" = $1) and (\"provider_key\".\"managed\" = $2)) limit $3",
+			"params": [
+				"k",
+				true,
+				1
+			]
+		},
+		"count": {
+			"sql": "update \"log\" set \"updated_at\" = $1, \"video_download_count\" = \"log\".\"video_download_count\" + 1, \"last_video_downloaded_at\" = $2 where \"log\".\"id\" = $3",
+			"params": [
+				"2025-12-23T14:26:40.123Z",
+				"2025-12-23T14:26:40.123Z",
+				"l"
+			]
+		}
+	},
+	"addresses": [
+		[
+			"0.0.0.0",
+			true
+		],
+		[
+			"0.0.0.1",
+			true
+		],
+		[
+			"0.255.255.254",
+			true
+		],
+		[
+			"0.255.255.255",
+			true
+		],
+		[
+			"1.0.0.0",
+			false
+		],
+		[
+			"9.255.255.255",
+			false
+		],
+		[
+			"10.0.0.0",
+			true
+		],
+		[
+			"10.0.0.1",
+			true
+		],
+		[
+			"10.255.255.254",
+			true
+		],
+		[
+			"10.255.255.255",
+			true
+		],
+		[
+			"11.0.0.0",
+			false
+		],
+		[
+			"100.63.255.255",
+			false
+		],
+		[
+			"100.64.0.0",
+			true
+		],
+		[
+			"100.64.0.1",
+			true
+		],
+		[
+			"100.127.255.254",
+			true
+		],
+		[
+			"100.127.255.255",
+			true
+		],
+		[
+			"100.128.0.0",
+			false
+		],
+		[
+			"126.255.255.255",
+			false
+		],
+		[
+			"127.0.0.0",
+			true
+		],
+		[
+			"127.0.0.1",
+			true
+		],
+		[
+			"127.255.255.254",
+			true
+		],
+		[
+			"127.255.255.255",
+			true
+		],
+		[
+			"128.0.0.0",
+			false
+		],
+		[
+			"169.253.255.255",
+			false
+		],
+		[
+			"169.254.0.0",
+			true
+		],
+		[
+			"169.254.0.1",
+			true
+		],
+		[
+			"169.254.255.254",
+			true
+		],
+		[
+			"169.254.255.255",
+			true
+		],
+		[
+			"169.255.0.0",
+			false
+		],
+		[
+			"172.15.255.255",
+			false
+		],
+		[
+			"172.16.0.0",
+			true
+		],
+		[
+			"172.16.0.1",
+			true
+		],
+		[
+			"172.31.255.254",
+			true
+		],
+		[
+			"172.31.255.255",
+			true
+		],
+		[
+			"172.32.0.0",
+			false
+		],
+		[
+			"191.255.255.255",
+			false
+		],
+		[
+			"192.0.0.0",
+			true
+		],
+		[
+			"192.0.0.1",
+			true
+		],
+		[
+			"192.0.0.254",
+			true
+		],
+		[
+			"192.0.0.255",
+			true
+		],
+		[
+			"192.0.1.0",
+			false
+		],
+		[
+			"192.0.1.255",
+			false
+		],
+		[
+			"192.0.2.0",
+			true
+		],
+		[
+			"192.0.2.1",
+			true
+		],
+		[
+			"192.0.2.254",
+			true
+		],
+		[
+			"192.0.2.255",
+			true
+		],
+		[
+			"192.0.3.0",
+			false
+		],
+		[
+			"192.88.98.255",
+			false
+		],
+		[
+			"192.88.99.0",
+			true
+		],
+		[
+			"192.88.99.1",
+			true
+		],
+		[
+			"192.88.99.254",
+			true
+		],
+		[
+			"192.88.99.255",
+			true
+		],
+		[
+			"192.88.100.0",
+			false
+		],
+		[
+			"192.167.255.255",
+			false
+		],
+		[
+			"192.168.0.0",
+			true
+		],
+		[
+			"192.168.0.1",
+			true
+		],
+		[
+			"192.168.255.254",
+			true
+		],
+		[
+			"192.168.255.255",
+			true
+		],
+		[
+			"192.169.0.0",
+			false
+		],
+		[
+			"198.17.255.255",
+			false
+		],
+		[
+			"198.18.0.0",
+			true
+		],
+		[
+			"198.18.0.1",
+			true
+		],
+		[
+			"198.19.255.254",
+			true
+		],
+		[
+			"198.19.255.255",
+			true
+		],
+		[
+			"198.20.0.0",
+			false
+		],
+		[
+			"198.51.99.255",
+			false
+		],
+		[
+			"198.51.100.0",
+			true
+		],
+		[
+			"198.51.100.1",
+			true
+		],
+		[
+			"198.51.100.254",
+			true
+		],
+		[
+			"198.51.100.255",
+			true
+		],
+		[
+			"198.51.101.0",
+			false
+		],
+		[
+			"203.0.112.255",
+			false
+		],
+		[
+			"203.0.113.0",
+			true
+		],
+		[
+			"203.0.113.1",
+			true
+		],
+		[
+			"203.0.113.254",
+			true
+		],
+		[
+			"203.0.113.255",
+			true
+		],
+		[
+			"203.0.114.0",
+			false
+		],
+		[
+			"223.255.255.255",
+			false
+		],
+		[
+			"224.0.0.0",
+			true
+		],
+		[
+			"224.0.0.1",
+			true
+		],
+		[
+			"239.255.255.254",
+			true
+		],
+		[
+			"239.255.255.255",
+			true
+		],
+		[
+			"240.0.0.0",
+			true
+		],
+		[
+			"239.255.255.255",
+			true
+		],
+		[
+			"240.0.0.0",
+			true
+		],
+		[
+			"240.0.0.1",
+			true
+		],
+		[
+			"255.255.255.254",
+			true
+		],
+		[
+			"255.255.255.255",
+			true
+		],
+		[
+			"188.143.87.226",
+			false
+		],
+		[
+			"31.70.81.125",
+			false
+		],
+		[
+			"248.241.193.35",
+			true
+		],
+		[
+			"186.81.240.89",
+			false
+		],
+		[
+			"232.195.106.127",
+			true
+		],
+		[
+			"77.35.219.111",
+			false
+		],
+		[
+			"128.171.225.77",
+			false
+		],
+		[
+			"254.169.204.3",
+			true
+		],
+		[
+			"138.41.238.50",
+			false
+		],
+		[
+			"129.143.235.207",
+			false
+		],
+		[
+			"114.228.213.97",
+			false
+		],
+		[
+			"189.132.118.87",
+			false
+		],
+		[
+			"121.185.132.84",
+			false
+		],
+		[
+			"80.58.135.116",
+			false
+		],
+		[
+			"123.147.166.27",
+			false
+		],
+		[
+			"212.133.18.212",
+			false
+		],
+		[
+			"130.155.2.190",
+			false
+		],
+		[
+			"113.56.168.215",
+			false
+		],
+		[
+			"201.4.187.45",
+			false
+		],
+		[
+			"0.195.16.161",
+			true
+		],
+		[
+			"151.150.71.182",
+			false
+		],
+		[
+			"8.43.149.17",
+			false
+		],
+		[
+			"95.208.162.7",
+			false
+		],
+		[
+			"55.163.213.144",
+			false
+		],
+		[
+			"47.157.14.220",
+			false
+		],
+		[
+			"112.9.64.220",
+			false
+		],
+		[
+			"237.21.79.3",
+			true
+		],
+		[
+			"195.224.117.135",
+			false
+		],
+		[
+			"5.164.233.91",
+			false
+		],
+		[
+			"123.131.221.141",
+			false
+		],
+		[
+			"8.222.104.209",
+			false
+		],
+		[
+			"39.167.77.255",
+			false
+		],
+		[
+			"20.148.132.157",
+			false
+		],
+		[
+			"110.18.204.87",
+			false
+		],
+		[
+			"41.129.62.92",
+			false
+		],
+		[
+			"108.108.63.100",
+			false
+		],
+		[
+			"48.254.83.15",
+			false
+		],
+		[
+			"232.125.187.112",
+			true
+		],
+		[
+			"0.35.100.144",
+			true
+		],
+		[
+			"53.239.200.126",
+			false
+		],
+		[
+			"165.145.172.188",
+			false
+		],
+		[
+			"71.215.26.130",
+			false
+		],
+		[
+			"234.200.123.12",
+			true
+		],
+		[
+			"10.137.242.79",
+			true
+		],
+		[
+			"204.242.79.162",
+			false
+		],
+		[
+			"163.147.233.194",
+			false
+		],
+		[
+			"123.48.184.226",
+			false
+		],
+		[
+			"113.122.32.121",
+			false
+		],
+		[
+			"50.151.113.22",
+			false
+		],
+		[
+			"101.96.154.211",
+			false
+		],
+		[
+			"231.35.232.35",
+			true
+		],
+		[
+			"124.19.83.93",
+			false
+		],
+		[
+			"143.221.14.100",
+			false
+		],
+		[
+			"129.228.102.15",
+			false
+		],
+		[
+			"144.252.104.33",
+			false
+		],
+		[
+			"190.53.44.249",
+			false
+		],
+		[
+			"37.13.101.35",
+			false
+		],
+		[
+			"158.79.135.208",
+			false
+		],
+		[
+			"15.47.31.85",
+			false
+		],
+		[
+			"112.24.107.107",
+			false
+		],
+		[
+			"18.26.60.82",
+			false
+		],
+		[
+			"10.140.249.47",
+			true
+		],
+		[
+			"66.244.224.120",
+			false
+		],
+		[
+			"30.147.114.92",
+			false
+		],
+		[
+			"255.100.155.116",
+			true
+		],
+		[
+			"65.244.163.129",
+			false
+		],
+		[
+			"117.121.13.190",
+			false
+		],
+		[
+			"80.244.214.170",
+			false
+		],
+		[
+			"86.106.208.204",
+			false
+		],
+		[
+			"30.4.71.254",
+			false
+		],
+		[
+			"84.171.75.99",
+			false
+		],
+		[
+			"210.19.105.114",
+			false
+		],
+		[
+			"254.218.3.82",
+			true
+		],
+		[
+			"74.138.108.126",
+			false
+		],
+		[
+			"139.245.185.150",
+			false
+		],
+		[
+			"49.218.156.162",
+			false
+		],
+		[
+			"176.242.36.203",
+			false
+		],
+		[
+			"90.171.69.132",
+			false
+		],
+		[
+			"122.151.136.63",
+			false
+		],
+		[
+			"179.197.138.199",
+			false
+		],
+		[
+			"226.99.214.75",
+			true
+		],
+		[
+			"210.126.72.226",
+			false
+		],
+		[
+			"69.115.145.131",
+			false
+		],
+		[
+			"53.174.55.239",
+			false
+		],
+		[
+			"204.33.225.32",
+			false
+		],
+		[
+			"110.23.202.251",
+			false
+		],
+		[
+			"201.242.57.35",
+			false
+		],
+		[
+			"3.100.118.145",
+			false
+		],
+		[
+			"25.79.196.157",
+			false
+		],
+		[
+			"93.235.93.65",
+			false
+		],
+		[
+			"15.51.118.217",
+			false
+		],
+		[
+			"119.153.80.196",
+			false
+		],
+		[
+			"152.23.29.27",
+			false
+		],
+		[
+			"201.229.249.94",
+			false
+		],
+		[
+			"92.213.236.216",
+			false
+		],
+		[
+			"88.156.200.68",
+			false
+		],
+		[
+			"217.117.113.75",
+			false
+		],
+		[
+			"245.239.250.247",
+			true
+		],
+		[
+			"76.155.216.134",
+			false
+		],
+		[
+			"133.110.234.105",
+			false
+		],
+		[
+			"89.70.232.162",
+			false
+		],
+		[
+			"95.55.77.34",
+			false
+		],
+		[
+			"156.69.25.246",
+			false
+		],
+		[
+			"213.33.199.29",
+			false
+		],
+		[
+			"140.20.80.168",
+			false
+		],
+		[
+			"10.116.145.105",
+			true
+		],
+		[
+			"0.10.233.161",
+			true
+		],
+		[
+			"222.30.87.14",
+			false
+		],
+		[
+			"83.177.220.194",
+			false
+		],
+		[
+			"6.63.62.164",
+			false
+		],
+		[
+			"184.2.112.140",
+			false
+		],
+		[
+			"5.204.86.85",
+			false
+		],
+		[
+			"200.9.192.16",
+			false
+		],
+		[
+			"57.125.121.169",
+			false
+		],
+		[
+			"132.134.9.74",
+			false
+		],
+		[
+			"173.99.224.63",
+			false
+		],
+		[
+			"161.213.17.45",
+			false
+		],
+		[
+			"34.88.122.118",
+			false
+		],
+		[
+			"167.27.101.21",
+			false
+		],
+		[
+			"0.32.192.165",
+			true
+		],
+		[
+			"33.15.180.21",
+			false
+		],
+		[
+			"51.243.169.126",
+			false
+		],
+		[
+			"240.206.3.103",
+			true
+		],
+		[
+			"14.74.255.36",
+			false
+		],
+		[
+			"148.226.124.133",
+			false
+		],
+		[
+			"71.96.114.93",
+			false
+		],
+		[
+			"82.28.242.222",
+			false
+		],
+		[
+			"179.139.141.1",
+			false
+		],
+		[
+			"210.117.216.26",
+			false
+		],
+		[
+			"23.253.53.137",
+			false
+		],
+		[
+			"157.27.206.159",
+			false
+		],
+		[
+			"93.207.226.238",
+			false
+		],
+		[
+			"225.241.208.171",
+			true
+		],
+		[
+			"167.52.71.164",
+			false
+		],
+		[
+			"155.157.90.117",
+			false
+		],
+		[
+			"149.184.118.79",
+			false
+		],
+		[
+			"100.126.52.162",
+			true
+		],
+		[
+			"121.90.119.242",
+			false
+		],
+		[
+			"63.31.46.163",
+			false
+		],
+		[
+			"26.66.214.237",
+			false
+		],
+		[
+			"94.151.40.122",
+			false
+		],
+		[
+			"52.52.14.211",
+			false
+		],
+		[
+			"243.41.108.47",
+			true
+		],
+		[
+			"31.255.111.246",
+			false
+		],
+		[
+			"173.200.125.108",
+			false
+		],
+		[
+			"16.156.38.2",
+			false
+		],
+		[
+			"35.139.156.45",
+			false
+		],
+		[
+			"243.145.159.244",
+			true
+		],
+		[
+			"199.207.228.32",
+			false
+		],
+		[
+			"39.52.111.133",
+			false
+		],
+		[
+			"118.165.138.76",
+			false
+		],
+		[
+			"101.67.44.41",
+			false
+		],
+		[
+			"20.7.159.145",
+			false
+		],
+		[
+			"18.149.244.121",
+			false
+		],
+		[
+			"247.249.100.117",
+			true
+		],
+		[
+			"18.72.93.121",
+			false
+		],
+		[
+			"146.15.79.78",
+			false
+		],
+		[
+			"152.0.57.131",
+			false
+		],
+		[
+			"184.254.20.70",
+			false
+		],
+		[
+			"108.0.194.208",
+			false
+		],
+		[
+			"217.120.8.53",
+			false
+		],
+		[
+			"222.111.0.208",
+			false
+		],
+		[
+			"179.155.71.80",
+			false
+		],
+		[
+			"41.141.41.26",
+			false
+		],
+		[
+			"182.8.57.140",
+			false
+		],
+		[
+			"126.78.98.43",
+			false
+		],
+		[
+			"166.164.32.108",
+			false
+		],
+		[
+			"135.182.1.121",
+			false
+		],
+		[
+			"219.80.75.58",
+			false
+		],
+		[
+			"197.91.156.185",
+			false
+		],
+		[
+			"143.249.177.169",
+			false
+		],
+		[
+			"198.108.69.224",
+			false
+		],
+		[
+			"22.19.106.73",
+			false
+		],
+		[
+			"143.200.129.6",
+			false
+		],
+		[
+			"147.131.191.78",
+			false
+		],
+		[
+			"108.78.120.215",
+			false
+		],
+		[
+			"170.136.149.40",
+			false
+		],
+		[
+			"234.195.198.41",
+			true
+		],
+		[
+			"70.124.128.213",
+			false
+		],
+		[
+			"254.26.98.62",
+			true
+		],
+		[
+			"252.59.234.41",
+			true
+		],
+		[
+			"75.199.194.40",
+			false
+		],
+		[
+			"251.200.202.7",
+			true
+		],
+		[
+			"117.118.88.239",
+			false
+		],
+		[
+			"170.25.201.246",
+			false
+		],
+		[
+			"3.191.218.92",
+			false
+		],
+		[
+			"9.173.188.167",
+			false
+		],
+		[
+			"80.152.46.78",
+			false
+		],
+		[
+			"38.232.33.11",
+			false
+		],
+		[
+			"186.181.77.242",
+			false
+		],
+		[
+			"229.19.45.128",
+			true
+		],
+		[
+			"227.248.162.15",
+			true
+		],
+		[
+			"0.28.229.208",
+			true
+		],
+		[
+			"149.59.234.114",
+			false
+		],
+		[
+			"28.216.114.186",
+			false
+		],
+		[
+			"100.36.130.61",
+			false
+		],
+		[
+			"0.32.153.95",
+			true
+		],
+		[
+			"200.93.120.207",
+			false
+		],
+		[
+			"244.186.93.75",
+			true
+		],
+		[
+			"78.214.77.165",
+			false
+		],
+		[
+			"166.9.169.125",
+			false
+		],
+		[
+			"27.237.82.168",
+			false
+		],
+		[
+			"158.23.186.164",
+			false
+		],
+		[
+			"7.65.26.93",
+			false
+		],
+		[
+			"67.95.134.64",
+			false
+		],
+		[
+			"94.188.114.246",
+			false
+		],
+		[
+			"248.157.124.93",
+			true
+		],
+		[
+			"209.25.188.66",
+			false
+		],
+		[
+			"166.111.234.57",
+			false
+		],
+		[
+			"107.75.166.59",
+			false
+		],
+		[
+			"227.186.16.209",
+			true
+		],
+		[
+			"225.32.125.165",
+			true
+		],
+		[
+			"162.182.62.181",
+			false
+		],
+		[
+			"63.156.101.195",
+			false
+		],
+		[
+			"49.210.20.26",
+			false
+		],
+		[
+			"149.174.0.146",
+			false
+		],
+		[
+			"20.20.27.100",
+			false
+		],
+		[
+			"50.191.59.234",
+			false
+		],
+		[
+			"146.252.140.243",
+			false
+		],
+		[
+			"69.210.84.128",
+			false
+		],
+		[
+			"176.8.80.29",
+			false
+		],
+		[
+			"172.250.105.233",
+			false
+		],
+		[
+			"101.206.49.19",
+			false
+		],
+		[
+			"127.132.206.207",
+			true
+		],
+		[
+			"1.28.132.175",
+			false
+		],
+		[
+			"252.78.184.218",
+			true
+		],
+		[
+			"171.25.3.226",
+			false
+		],
+		[
+			"177.106.33.104",
+			false
+		],
+		[
+			"14.140.117.2",
+			false
+		],
+		[
+			"227.150.148.236",
+			true
+		],
+		[
+			"242.121.210.252",
+			true
+		],
+		[
+			"101.143.122.79",
+			false
+		],
+		[
+			"247.44.148.251",
+			true
+		],
+		[
+			"192.97.198.185",
+			false
+		],
+		[
+			"88.20.7.112",
+			false
+		],
+		[
+			"117.4.111.207",
+			false
+		],
+		[
+			"147.120.174.162",
+			false
+		],
+		[
+			"156.58.244.92",
+			false
+		],
+		[
+			"193.183.36.15",
+			false
+		],
+		[
+			"216.248.107.28",
+			false
+		],
+		[
+			"17.211.62.203",
+			false
+		],
+		[
+			"60.234.119.4",
+			false
+		],
+		[
+			"245.78.188.104",
+			true
+		],
+		[
+			"41.100.29.61",
+			false
+		],
+		[
+			"127.5.202.183",
+			true
+		],
+		[
+			"34.4.31.244",
+			false
+		],
+		[
+			"146.254.225.240",
+			false
+		],
+		[
+			"32.39.72.99",
+			false
+		],
+		[
+			"201.231.110.147",
+			false
+		],
+		[
+			"79.235.217.225",
+			false
+		],
+		[
+			"148.40.124.57",
+			false
+		],
+		[
+			"143.24.58.198",
+			false
+		],
+		[
+			"151.56.73.23",
+			false
+		],
+		[
+			"73.75.165.63",
+			false
+		],
+		[
+			"187.21.150.66",
+			false
+		],
+		[
+			"105.197.252.68",
+			false
+		],
+		[
+			"131.82.37.115",
+			false
+		],
+		[
+			"207.23.4.15",
+			false
+		],
+		[
+			"88.128.241.98",
+			false
+		],
+		[
+			"236.251.9.105",
+			true
+		],
+		[
+			"148.74.96.145",
+			false
+		],
+		[
+			"39.44.179.5",
+			false
+		],
+		[
+			"90.61.142.220",
+			false
+		],
+		[
+			"251.26.208.50",
+			true
+		],
+		[
+			"160.186.210.172",
+			false
+		],
+		[
+			"32.192.211.206",
+			false
+		],
+		[
+			"19.250.251.14",
+			false
+		],
+		[
+			"174.183.130.251",
+			false
+		],
+		[
+			"199.159.209.200",
+			false
+		],
+		[
+			"146.223.1.146",
+			false
+		],
+		[
+			"34.220.76.15",
+			false
+		],
+		[
+			"34.161.215.228",
+			false
+		],
+		[
+			"135.200.5.66",
+			false
+		],
+		[
+			"230.92.65.163",
+			true
+		],
+		[
+			"96.12.222.21",
+			false
+		],
+		[
+			"130.101.61.185",
+			false
+		],
+		[
+			"211.108.187.65",
+			false
+		],
+		[
+			"6.181.215.172",
+			false
+		],
+		[
+			"2.229.62.92",
+			false
+		],
+		[
+			"24.222.128.4",
+			false
+		],
+		[
+			"134.185.33.150",
+			false
+		],
+		[
+			"154.201.90.242",
+			false
+		],
+		[
+			"203.201.232.128",
+			false
+		],
+		[
+			"251.142.93.68",
+			true
+		],
+		[
+			"54.221.112.172",
+			false
+		],
+		[
+			"138.68.50.112",
+			false
+		],
+		[
+			"138.15.123.129",
+			false
+		],
+		[
+			"1.133.163.231",
+			false
+		],
+		[
+			"233.239.184.107",
+			true
+		],
+		[
+			"51.134.205.232",
+			false
+		],
+		[
+			"160.196.201.189",
+			false
+		],
+		[
+			"159.109.89.223",
+			false
+		],
+		[
+			"80.150.155.55",
+			false
+		],
+		[
+			"182.197.250.253",
+			false
+		],
+		[
+			"64.64.249.187",
+			false
+		],
+		[
+			"80.229.162.224",
+			false
+		],
+		[
+			"205.9.81.174",
+			false
+		],
+		[
+			"178.91.42.126",
+			false
+		],
+		[
+			"212.47.78.214",
+			false
+		],
+		[
+			"199.55.33.14",
+			false
+		],
+		[
+			"::ffff:0:0",
+			true
+		],
+		[
+			"::0:0",
+			true
+		],
+		[
+			"64:ff9b::0:0",
+			true
+		],
+		[
+			"::ffff:0:1",
+			true
+		],
+		[
+			"::0:1",
+			true
+		],
+		[
+			"64:ff9b::0:1",
+			true
+		],
+		[
+			"::ffff:ff:fffe",
+			true
+		],
+		[
+			"::ff:fffe",
+			true
+		],
+		[
+			"64:ff9b::ff:fffe",
+			true
+		],
+		[
+			"::ffff:ff:ffff",
+			true
+		],
+		[
+			"::ff:ffff",
+			true
+		],
+		[
+			"64:ff9b::ff:ffff",
+			true
+		],
+		[
+			"::ffff:100:0",
+			false
+		],
+		[
+			"::100:0",
+			false
+		],
+		[
+			"64:ff9b::100:0",
+			false
+		],
+		[
+			"::ffff:9ff:ffff",
+			false
+		],
+		[
+			"::9ff:ffff",
+			false
+		],
+		[
+			"64:ff9b::9ff:ffff",
+			false
+		],
+		[
+			"::ffff:a00:0",
+			true
+		],
+		[
+			"::a00:0",
+			true
+		],
+		[
+			"64:ff9b::a00:0",
+			true
+		],
+		[
+			"::ffff:a00:1",
+			true
+		],
+		[
+			"::a00:1",
+			true
+		],
+		[
+			"64:ff9b::a00:1",
+			true
+		],
+		[
+			"::ffff:aff:fffe",
+			true
+		],
+		[
+			"::aff:fffe",
+			true
+		],
+		[
+			"64:ff9b::aff:fffe",
+			true
+		],
+		[
+			"::ffff:aff:ffff",
+			true
+		],
+		[
+			"::aff:ffff",
+			true
+		],
+		[
+			"64:ff9b::aff:ffff",
+			true
+		],
+		[
+			"::ffff:b00:0",
+			false
+		],
+		[
+			"::b00:0",
+			false
+		],
+		[
+			"64:ff9b::b00:0",
+			false
+		],
+		[
+			"::ffff:643f:ffff",
+			false
+		],
+		[
+			"::643f:ffff",
+			false
+		],
+		[
+			"64:ff9b::643f:ffff",
+			false
+		],
+		[
+			"::ffff:6440:0",
+			true
+		],
+		[
+			"::6440:0",
+			true
+		],
+		[
+			"64:ff9b::6440:0",
+			true
+		],
+		[
+			"::ffff:6440:1",
+			true
+		],
+		[
+			"::6440:1",
+			true
+		],
+		[
+			"64:ff9b::6440:1",
+			true
+		],
+		[
+			"::ffff:647f:fffe",
+			true
+		],
+		[
+			"::647f:fffe",
+			true
+		],
+		[
+			"64:ff9b::647f:fffe",
+			true
+		],
+		[
+			"::ffff:647f:ffff",
+			true
+		],
+		[
+			"::647f:ffff",
+			true
+		],
+		[
+			"64:ff9b::647f:ffff",
+			true
+		],
+		[
+			"::ffff:6480:0",
+			false
+		],
+		[
+			"::6480:0",
+			false
+		],
+		[
+			"64:ff9b::6480:0",
+			false
+		],
+		[
+			"::ffff:7eff:ffff",
+			false
+		],
+		[
+			"::7eff:ffff",
+			false
+		],
+		[
+			"64:ff9b::7eff:ffff",
+			false
+		],
+		[
+			"::ffff:7f00:0",
+			true
+		],
+		[
+			"::7f00:0",
+			true
+		],
+		[
+			"64:ff9b::7f00:0",
+			true
+		],
+		[
+			"::ffff:7f00:1",
+			true
+		],
+		[
+			"::7f00:1",
+			true
+		],
+		[
+			"64:ff9b::7f00:1",
+			true
+		],
+		[
+			"::ffff:7fff:fffe",
+			true
+		],
+		[
+			"::7fff:fffe",
+			true
+		],
+		[
+			"64:ff9b::7fff:fffe",
+			true
+		],
+		[
+			"::ffff:7fff:ffff",
+			true
+		],
+		[
+			"::7fff:ffff",
+			true
+		],
+		[
+			"64:ff9b::7fff:ffff",
+			true
+		],
+		[
+			"::ffff:8000:0",
+			false
+		],
+		[
+			"::8000:0",
+			false
+		],
+		[
+			"64:ff9b::8000:0",
+			false
+		],
+		[
+			"::ffff:a9fd:ffff",
+			false
+		],
+		[
+			"::a9fd:ffff",
+			false
+		],
+		[
+			"64:ff9b::a9fd:ffff",
+			false
+		],
+		[
+			"::ffff:a9fe:0",
+			true
+		],
+		[
+			"::a9fe:0",
+			true
+		],
+		[
+			"64:ff9b::a9fe:0",
+			true
+		],
+		[
+			"::ffff:a9fe:1",
+			true
+		],
+		[
+			"::a9fe:1",
+			true
+		],
+		[
+			"64:ff9b::a9fe:1",
+			true
+		],
+		[
+			"::ffff:a9fe:fffe",
+			true
+		],
+		[
+			"::a9fe:fffe",
+			true
+		],
+		[
+			"64:ff9b::a9fe:fffe",
+			true
+		],
+		[
+			"::ffff:a9fe:ffff",
+			true
+		],
+		[
+			"::a9fe:ffff",
+			true
+		],
+		[
+			"64:ff9b::a9fe:ffff",
+			true
+		],
+		[
+			"::ffff:a9ff:0",
+			false
+		],
+		[
+			"::a9ff:0",
+			false
+		],
+		[
+			"64:ff9b::a9ff:0",
+			false
+		],
+		[
+			"::ffff:ac0f:ffff",
+			false
+		],
+		[
+			"::ac0f:ffff",
+			false
+		],
+		[
+			"64:ff9b::ac0f:ffff",
+			false
+		],
+		[
+			"::ffff:ac10:0",
+			true
+		],
+		[
+			"::ac10:0",
+			true
+		],
+		[
+			"64:ff9b::ac10:0",
+			true
+		],
+		[
+			"::ffff:ac10:1",
+			true
+		],
+		[
+			"::ac10:1",
+			true
+		],
+		[
+			"64:ff9b::ac10:1",
+			true
+		],
+		[
+			"::ffff:ac1f:fffe",
+			true
+		],
+		[
+			"::ac1f:fffe",
+			true
+		],
+		[
+			"64:ff9b::ac1f:fffe",
+			true
+		],
+		[
+			"::ffff:ac1f:ffff",
+			true
+		],
+		[
+			"::ac1f:ffff",
+			true
+		],
+		[
+			"64:ff9b::ac1f:ffff",
+			true
+		],
+		[
+			"::ffff:ac20:0",
+			false
+		],
+		[
+			"::ac20:0",
+			false
+		],
+		[
+			"64:ff9b::ac20:0",
+			false
+		],
+		[
+			"::ffff:bfff:ffff",
+			false
+		],
+		[
+			"::bfff:ffff",
+			false
+		],
+		[
+			"64:ff9b::bfff:ffff",
+			false
+		],
+		[
+			"::ffff:c000:0",
+			true
+		],
+		[
+			"::c000:0",
+			true
+		],
+		[
+			"64:ff9b::c000:0",
+			true
+		],
+		[
+			"::ffff:c000:1",
+			true
+		],
+		[
+			"::c000:1",
+			true
+		],
+		[
+			"64:ff9b::c000:1",
+			true
+		],
+		[
+			"::ffff:c000:fe",
+			true
+		],
+		[
+			"::c000:fe",
+			true
+		],
+		[
+			"64:ff9b::c000:fe",
+			true
+		],
+		[
+			"::ffff:c000:ff",
+			true
+		],
+		[
+			"::c000:ff",
+			true
+		],
+		[
+			"64:ff9b::c000:ff",
+			true
+		],
+		[
+			"::ffff:c000:100",
+			false
+		],
+		[
+			"::c000:100",
+			false
+		],
+		[
+			"64:ff9b::c000:100",
+			false
+		],
+		[
+			"::ffff:c000:1ff",
+			false
+		],
+		[
+			"::c000:1ff",
+			false
+		],
+		[
+			"64:ff9b::c000:1ff",
+			false
+		],
+		[
+			"::ffff:c000:200",
+			true
+		],
+		[
+			"::c000:200",
+			true
+		],
+		[
+			"64:ff9b::c000:200",
+			true
+		],
+		[
+			"::ffff:c000:201",
+			true
+		],
+		[
+			"::c000:201",
+			true
+		],
+		[
+			"64:ff9b::c000:201",
+			true
+		],
+		[
+			"::ffff:c000:2fe",
+			true
+		],
+		[
+			"::c000:2fe",
+			true
+		],
+		[
+			"64:ff9b::c000:2fe",
+			true
+		],
+		[
+			"::ffff:c000:2ff",
+			true
+		],
+		[
+			"::c000:2ff",
+			true
+		],
+		[
+			"64:ff9b::c000:2ff",
+			true
+		],
+		[
+			"::ffff:c000:300",
+			false
+		],
+		[
+			"::c000:300",
+			false
+		],
+		[
+			"64:ff9b::c000:300",
+			false
+		],
+		[
+			"::ffff:c058:62ff",
+			false
+		],
+		[
+			"::c058:62ff",
+			false
+		],
+		[
+			"64:ff9b::c058:62ff",
+			false
+		],
+		[
+			"::ffff:c058:6300",
+			true
+		],
+		[
+			"::c058:6300",
+			true
+		],
+		[
+			"64:ff9b::c058:6300",
+			true
+		],
+		[
+			"::ffff:c058:6301",
+			true
+		],
+		[
+			"::c058:6301",
+			true
+		],
+		[
+			"64:ff9b::c058:6301",
+			true
+		],
+		[
+			"::ffff:c058:63fe",
+			true
+		],
+		[
+			"::c058:63fe",
+			true
+		],
+		[
+			"64:ff9b::c058:63fe",
+			true
+		],
+		[
+			"::ffff:c058:63ff",
+			true
+		],
+		[
+			"::c058:63ff",
+			true
+		],
+		[
+			"64:ff9b::c058:63ff",
+			true
+		],
+		[
+			"::ffff:c058:6400",
+			false
+		],
+		[
+			"::c058:6400",
+			false
+		],
+		[
+			"64:ff9b::c058:6400",
+			false
+		],
+		[
+			"::ffff:c0a7:ffff",
+			false
+		],
+		[
+			"::c0a7:ffff",
+			false
+		],
+		[
+			"64:ff9b::c0a7:ffff",
+			false
+		],
+		[
+			"::ffff:c0a8:0",
+			true
+		],
+		[
+			"::c0a8:0",
+			true
+		],
+		[
+			"64:ff9b::c0a8:0",
+			true
+		],
+		[
+			"::ffff:c0a8:1",
+			true
+		],
+		[
+			"::c0a8:1",
+			true
+		],
+		[
+			"64:ff9b::c0a8:1",
+			true
+		],
+		[
+			"::ffff:c0a8:fffe",
+			true
+		],
+		[
+			"::c0a8:fffe",
+			true
+		],
+		[
+			"64:ff9b::c0a8:fffe",
+			true
+		],
+		[
+			"::ffff:c0a8:ffff",
+			true
+		],
+		[
+			"::c0a8:ffff",
+			true
+		],
+		[
+			"64:ff9b::c0a8:ffff",
+			true
+		],
+		[
+			"::ffff:c0a9:0",
+			false
+		],
+		[
+			"::c0a9:0",
+			false
+		],
+		[
+			"64:ff9b::c0a9:0",
+			false
+		],
+		[
+			"::ffff:c611:ffff",
+			false
+		],
+		[
+			"::c611:ffff",
+			false
+		],
+		[
+			"64:ff9b::c611:ffff",
+			false
+		],
+		[
+			"::ffff:c612:0",
+			true
+		],
+		[
+			"::c612:0",
+			true
+		],
+		[
+			"64:ff9b::c612:0",
+			true
+		],
+		[
+			"::ffff:c612:1",
+			true
+		],
+		[
+			"::c612:1",
+			true
+		],
+		[
+			"64:ff9b::c612:1",
+			true
+		],
+		[
+			"::ffff:c613:fffe",
+			true
+		],
+		[
+			"::c613:fffe",
+			true
+		],
+		[
+			"64:ff9b::c613:fffe",
+			true
+		],
+		[
+			"::ffff:c613:ffff",
+			true
+		],
+		[
+			"::c613:ffff",
+			true
+		],
+		[
+			"64:ff9b::c613:ffff",
+			true
+		],
+		[
+			"::ffff:c614:0",
+			false
+		],
+		[
+			"::c614:0",
+			false
+		],
+		[
+			"64:ff9b::c614:0",
+			false
+		],
+		[
+			"::ffff:c633:63ff",
+			false
+		],
+		[
+			"::c633:63ff",
+			false
+		],
+		[
+			"64:ff9b::c633:63ff",
+			false
+		],
+		[
+			"::ffff:c633:6400",
+			true
+		],
+		[
+			"::c633:6400",
+			true
+		],
+		[
+			"64:ff9b::c633:6400",
+			true
+		],
+		[
+			"::ffff:c633:6401",
+			true
+		],
+		[
+			"::c633:6401",
+			true
+		],
+		[
+			"64:ff9b::c633:6401",
+			true
+		],
+		[
+			"::ffff:c633:64fe",
+			true
+		],
+		[
+			"::c633:64fe",
+			true
+		],
+		[
+			"64:ff9b::c633:64fe",
+			true
+		],
+		[
+			"::ffff:c633:64ff",
+			true
+		],
+		[
+			"::c633:64ff",
+			true
+		],
+		[
+			"64:ff9b::c633:64ff",
+			true
+		],
+		[
+			"::ffff:c633:6500",
+			false
+		],
+		[
+			"::c633:6500",
+			false
+		],
+		[
+			"64:ff9b::c633:6500",
+			false
+		],
+		[
+			"::ffff:cb00:70ff",
+			false
+		],
+		[
+			"::cb00:70ff",
+			false
+		],
+		[
+			"64:ff9b::cb00:70ff",
+			false
+		],
+		[
+			"::ffff:cb00:7100",
+			true
+		],
+		[
+			"::cb00:7100",
+			true
+		],
+		[
+			"64:ff9b::cb00:7100",
+			true
+		],
+		[
+			"::ffff:cb00:7101",
+			true
+		],
+		[
+			"::cb00:7101",
+			true
+		],
+		[
+			"64:ff9b::cb00:7101",
+			true
+		],
+		[
+			"::ffff:cb00:71fe",
+			true
+		],
+		[
+			"::cb00:71fe",
+			true
+		],
+		[
+			"64:ff9b::cb00:71fe",
+			true
+		],
+		[
+			"::ffff:cb00:71ff",
+			true
+		],
+		[
+			"::cb00:71ff",
+			true
+		],
+		[
+			"64:ff9b::cb00:71ff",
+			true
+		],
+		[
+			"::ffff:cb00:7200",
+			false
+		],
+		[
+			"::cb00:7200",
+			false
+		],
+		[
+			"64:ff9b::cb00:7200",
+			false
+		],
+		[
+			"::ffff:dfff:ffff",
+			false
+		],
+		[
+			"::dfff:ffff",
+			false
+		],
+		[
+			"64:ff9b::dfff:ffff",
+			false
+		],
+		[
+			"::ffff:e000:0",
+			true
+		],
+		[
+			"::e000:0",
+			true
+		],
+		[
+			"64:ff9b::e000:0",
+			true
+		],
+		[
+			"::ffff:e000:1",
+			true
+		],
+		[
+			"::e000:1",
+			true
+		],
+		[
+			"64:ff9b::e000:1",
+			true
+		],
+		[
+			"::ffff:efff:fffe",
+			true
+		],
+		[
+			"::efff:fffe",
+			true
+		],
+		[
+			"64:ff9b::efff:fffe",
+			true
+		],
+		[
+			"::ffff:efff:ffff",
+			true
+		],
+		[
+			"::efff:ffff",
+			true
+		],
+		[
+			"64:ff9b::efff:ffff",
+			true
+		],
+		[
+			"::ffff:f000:0",
+			true
+		],
+		[
+			"::f000:0",
+			true
+		],
+		[
+			"64:ff9b::f000:0",
+			true
+		],
+		[
+			"::ffff:efff:ffff",
+			true
+		],
+		[
+			"::efff:ffff",
+			true
+		],
+		[
+			"64:ff9b::efff:ffff",
+			true
+		],
+		[
+			"::ffff:f000:0",
+			true
+		],
+		[
+			"::f000:0",
+			true
+		],
+		[
+			"64:ff9b::f000:0",
+			true
+		],
+		[
+			"::ffff:f000:1",
+			true
+		],
+		[
+			"::f000:1",
+			true
+		],
+		[
+			"64:ff9b::f000:1",
+			true
+		],
+		[
+			"::ffff:ffff:fffe",
+			true
+		],
+		[
+			"::ffff:fffe",
+			true
+		],
+		[
+			"64:ff9b::ffff:fffe",
+			true
+		],
+		[
+			"::ffff:ffff:ffff",
+			true
+		],
+		[
+			"::ffff:ffff",
+			true
+		],
+		[
+			"64:ff9b::ffff:ffff",
+			true
+		],
+		[
+			"::ffff:bc8f:57e2",
+			false
+		],
+		[
+			"::bc8f:57e2",
+			false
+		],
+		[
+			"64:ff9b::bc8f:57e2",
+			false
+		],
+		[
+			"::ffff:1f46:517d",
+			false
+		],
+		[
+			"::1f46:517d",
+			false
+		],
+		[
+			"64:ff9b::1f46:517d",
+			false
+		],
+		[
+			"::ffff:f8f1:c123",
+			true
+		],
+		[
+			"::f8f1:c123",
+			true
+		],
+		[
+			"64:ff9b::f8f1:c123",
+			true
+		],
+		[
+			"::ffff:ba51:f059",
+			false
+		],
+		[
+			"::ba51:f059",
+			false
+		],
+		[
+			"64:ff9b::ba51:f059",
+			false
+		],
+		[
+			"::ffff:e8c3:6a7f",
+			true
+		],
+		[
+			"::e8c3:6a7f",
+			true
+		],
+		[
+			"64:ff9b::e8c3:6a7f",
+			true
+		],
+		[
+			"::ffff:4d23:db6f",
+			false
+		],
+		[
+			"::4d23:db6f",
+			false
+		],
+		[
+			"64:ff9b::4d23:db6f",
+			false
+		],
+		[
+			"::ffff:80ab:e14d",
+			false
+		],
+		[
+			"::80ab:e14d",
+			false
+		],
+		[
+			"64:ff9b::80ab:e14d",
+			false
+		],
+		[
+			"::ffff:fea9:cc03",
+			true
+		],
+		[
+			"::fea9:cc03",
+			true
+		],
+		[
+			"64:ff9b::fea9:cc03",
+			true
+		],
+		[
+			"::ffff:8a29:ee32",
+			false
+		],
+		[
+			"::8a29:ee32",
+			false
+		],
+		[
+			"64:ff9b::8a29:ee32",
+			false
+		],
+		[
+			"::ffff:818f:ebcf",
+			false
+		],
+		[
+			"::818f:ebcf",
+			false
+		],
+		[
+			"64:ff9b::818f:ebcf",
+			false
+		],
+		[
+			"::ffff:72e4:d561",
+			false
+		],
+		[
+			"::72e4:d561",
+			false
+		],
+		[
+			"64:ff9b::72e4:d561",
+			false
+		],
+		[
+			"::ffff:bd84:7657",
+			false
+		],
+		[
+			"::bd84:7657",
+			false
+		],
+		[
+			"64:ff9b::bd84:7657",
+			false
+		],
+		[
+			"::ffff:79b9:8454",
+			false
+		],
+		[
+			"::79b9:8454",
+			false
+		],
+		[
+			"64:ff9b::79b9:8454",
+			false
+		],
+		[
+			"::ffff:503a:8774",
+			false
+		],
+		[
+			"::503a:8774",
+			false
+		],
+		[
+			"64:ff9b::503a:8774",
+			false
+		],
+		[
+			"::ffff:7b93:a61b",
+			false
+		],
+		[
+			"::7b93:a61b",
+			false
+		],
+		[
+			"64:ff9b::7b93:a61b",
+			false
+		],
+		[
+			"::ffff:d485:12d4",
+			false
+		],
+		[
+			"::d485:12d4",
+			false
+		],
+		[
+			"64:ff9b::d485:12d4",
+			false
+		],
+		[
+			"::ffff:829b:2be",
+			false
+		],
+		[
+			"::829b:2be",
+			false
+		],
+		[
+			"64:ff9b::829b:2be",
+			false
+		],
+		[
+			"::ffff:7138:a8d7",
+			false
+		],
+		[
+			"::7138:a8d7",
+			false
+		],
+		[
+			"64:ff9b::7138:a8d7",
+			false
+		],
+		[
+			"::ffff:c904:bb2d",
+			false
+		],
+		[
+			"::c904:bb2d",
+			false
+		],
+		[
+			"64:ff9b::c904:bb2d",
+			false
+		],
+		[
+			"::ffff:c3:10a1",
+			true
+		],
+		[
+			"::c3:10a1",
+			true
+		],
+		[
+			"64:ff9b::c3:10a1",
+			true
+		],
+		[
+			"::ffff:9796:47b6",
+			false
+		],
+		[
+			"::9796:47b6",
+			false
+		],
+		[
+			"64:ff9b::9796:47b6",
+			false
+		],
+		[
+			"::ffff:82b:9511",
+			false
+		],
+		[
+			"::82b:9511",
+			false
+		],
+		[
+			"64:ff9b::82b:9511",
+			false
+		],
+		[
+			"::ffff:5fd0:a207",
+			false
+		],
+		[
+			"::5fd0:a207",
+			false
+		],
+		[
+			"64:ff9b::5fd0:a207",
+			false
+		],
+		[
+			"::ffff:37a3:d590",
+			false
+		],
+		[
+			"::37a3:d590",
+			false
+		],
+		[
+			"64:ff9b::37a3:d590",
+			false
+		],
+		[
+			"::ffff:2f9d:edc",
+			false
+		],
+		[
+			"::2f9d:edc",
+			false
+		],
+		[
+			"64:ff9b::2f9d:edc",
+			false
+		],
+		[
+			"::ffff:7009:40dc",
+			false
+		],
+		[
+			"::7009:40dc",
+			false
+		],
+		[
+			"64:ff9b::7009:40dc",
+			false
+		],
+		[
+			"::ffff:ed15:4f03",
+			true
+		],
+		[
+			"::ed15:4f03",
+			true
+		],
+		[
+			"64:ff9b::ed15:4f03",
+			true
+		],
+		[
+			"::ffff:c3e0:7587",
+			false
+		],
+		[
+			"::c3e0:7587",
+			false
+		],
+		[
+			"64:ff9b::c3e0:7587",
+			false
+		],
+		[
+			"::ffff:5a4:e95b",
+			false
+		],
+		[
+			"::5a4:e95b",
+			false
+		],
+		[
+			"64:ff9b::5a4:e95b",
+			false
+		],
+		[
+			"::ffff:7b83:dd8d",
+			false
+		],
+		[
+			"::7b83:dd8d",
+			false
+		],
+		[
+			"64:ff9b::7b83:dd8d",
+			false
+		],
+		[
+			"::ffff:8de:68d1",
+			false
+		],
+		[
+			"::8de:68d1",
+			false
+		],
+		[
+			"64:ff9b::8de:68d1",
+			false
+		],
+		[
+			"::ffff:27a7:4dff",
+			false
+		],
+		[
+			"::27a7:4dff",
+			false
+		],
+		[
+			"64:ff9b::27a7:4dff",
+			false
+		],
+		[
+			"::ffff:1494:849d",
+			false
+		],
+		[
+			"::1494:849d",
+			false
+		],
+		[
+			"64:ff9b::1494:849d",
+			false
+		],
+		[
+			"::ffff:6e12:cc57",
+			false
+		],
+		[
+			"::6e12:cc57",
+			false
+		],
+		[
+			"64:ff9b::6e12:cc57",
+			false
+		],
+		[
+			"::ffff:2981:3e5c",
+			false
+		],
+		[
+			"::2981:3e5c",
+			false
+		],
+		[
+			"64:ff9b::2981:3e5c",
+			false
+		],
+		[
+			"::ffff:6c6c:3f64",
+			false
+		],
+		[
+			"::6c6c:3f64",
+			false
+		],
+		[
+			"64:ff9b::6c6c:3f64",
+			false
+		],
+		[
+			"::ffff:30fe:530f",
+			false
+		],
+		[
+			"::30fe:530f",
+			false
+		],
+		[
+			"64:ff9b::30fe:530f",
+			false
+		],
+		[
+			"::ffff:e87d:bb70",
+			true
+		],
+		[
+			"::e87d:bb70",
+			true
+		],
+		[
+			"64:ff9b::e87d:bb70",
+			true
+		],
+		[
+			"::ffff:23:6490",
+			true
+		],
+		[
+			"::23:6490",
+			true
+		],
+		[
+			"64:ff9b::23:6490",
+			true
+		],
+		[
+			"::ffff:35ef:c87e",
+			false
+		],
+		[
+			"::35ef:c87e",
+			false
+		],
+		[
+			"64:ff9b::35ef:c87e",
+			false
+		],
+		[
+			"::",
+			true
+		],
+		[
+			"::1",
+			true
+		],
+		[
+			"::2",
+			true
+		],
+		[
+			"0:0:0:0:0:1:0:1",
+			false
+		],
+		[
+			"64:ff9b:0:1::1",
+			false
+		],
+		[
+			"64:ff9b:1::1",
+			true
+		],
+		[
+			"64:ff9b:2::1",
+			false
+		],
+		[
+			"64:ff9a:1::1",
+			false
+		],
+		[
+			"100::1",
+			true
+		],
+		[
+			"100:0:0:1::1",
+			false
+		],
+		[
+			"101::1",
+			false
+		],
+		[
+			"2001::1",
+			true
+		],
+		[
+			"2001:1ff:ffff::1",
+			true
+		],
+		[
+			"2001:200::1",
+			false
+		],
+		[
+			"2001:db7::1",
+			false
+		],
+		[
+			"2001:db8::1",
+			true
+		],
+		[
+			"2001:db9::1",
+			false
+		],
+		[
+			"2001:4860:4860::8888",
+			false
+		],
+		[
+			"2002::1",
+			true
+		],
+		[
+			"2003::1",
+			false
+		],
+		[
+			"2606:4700::6810:85e5",
+			false
+		],
+		[
+			"3ffe::1",
+			false
+		],
+		[
+			"3fff::1",
+			true
+		],
+		[
+			"3fff:fff::1",
+			true
+		],
+		[
+			"3fff:1000::1",
+			false
+		],
+		[
+			"4000::1",
+			false
+		],
+		[
+			"fbff::1",
+			false
+		],
+		[
+			"fc00::1",
+			true
+		],
+		[
+			"fdff:ffff::1",
+			true
+		],
+		[
+			"fe00::1",
+			false
+		],
+		[
+			"fe7f::1",
+			false
+		],
+		[
+			"fe80::1",
+			true
+		],
+		[
+			"febf::1",
+			true
+		],
+		[
+			"fec0::1",
+			false
+		],
+		[
+			"feff::1",
+			false
+		],
+		[
+			"ff00::1",
+			true
+		],
+		[
+			"ffff::1",
+			true
+		]
+	],
+	"urls": [
+		{
+			"url": "https://cdn.example.com/1.mp4",
+			"safe": true,
+			"secure": true,
+			"host": "cdn.example.com",
+			"path": "/1.mp4"
+		},
+		{
+			"url": "https://cdn.example.com/",
+			"safe": true,
+			"secure": true,
+			"host": "cdn.example.com",
+			"path": "/"
+		},
+		{
+			"url": "https://cdn.example.com",
+			"safe": true,
+			"secure": true,
+			"host": "cdn.example.com",
+			"path": "/"
+		},
+		{
+			"url": "https://CDN.Example.com/A/b.mp4",
+			"safe": true,
+			"secure": true,
+			"host": "cdn.example.com",
+			"path": "/A/b.mp4"
+		},
+		{
+			"url": "https://cdn.example.com:443/1.mp4",
+			"safe": true,
+			"secure": true,
+			"host": "cdn.example.com",
+			"path": "/1.mp4"
+		},
+		{
+			"url": "https://cdn.example.com:8443/1.mp4",
+			"safe": true,
+			"secure": true,
+			"host": "cdn.example.com:8443",
+			"path": "/1.mp4"
+		},
+		{
+			"url": "https://cdn.example.com:0443/1.mp4",
+			"safe": true,
+			"secure": true,
+			"host": "cdn.example.com",
+			"path": "/1.mp4"
+		},
+		{
+			"url": "https://cdn.example.com:99999/1.mp4",
+			"safe": false
+		},
+		{
+			"url": "https://cdn.example.com/1.mp4?sig=a%2Bb/c=&e=1",
+			"safe": true,
+			"secure": true,
+			"host": "cdn.example.com",
+			"path": "/1.mp4?sig=a%2Bb/c=&e=1"
+		},
+		{
+			"url": "https://cdn.example.com/1.mp4#part",
+			"safe": true,
+			"secure": true,
+			"host": "cdn.example.com",
+			"path": "/1.mp4"
+		},
+		{
+			"url": "https://cdn.example.com?x=/a",
+			"safe": true,
+			"secure": true,
+			"host": "cdn.example.com",
+			"path": "/?x=/a"
+		},
+		{
+			"url": "https://cdn.example.com/a/../1.mp4",
+			"safe": true,
+			"secure": true,
+			"host": "cdn.example.com",
+			"path": "/1.mp4"
+		},
+		{
+			"url": "https://cdn.example.com/a/%2e%2e/1.mp4",
+			"safe": true,
+			"secure": true,
+			"host": "cdn.example.com",
+			"path": "/1.mp4"
+		},
+		{
+			"url": "https://cdn.example.com/a b.mp4",
+			"safe": true,
+			"secure": true,
+			"host": "cdn.example.com",
+			"path": "/a%20b.mp4"
+		},
+		{
+			"url": "https://cdn.example.com/{a}.mp4",
+			"safe": true,
+			"secure": true,
+			"host": "cdn.example.com",
+			"path": "/%7Ba%7D.mp4"
+		},
+		{
+			"url": "https://cdn.example.com/é.mp4",
+			"safe": true,
+			"secure": true,
+			"host": "cdn.example.com",
+			"path": "/%C3%A9.mp4"
+		},
+		{
+			"url": "https://cdn.example.com\\@127.0.0.1/1.mp4",
+			"safe": true,
+			"secure": true,
+			"host": "cdn.example.com",
+			"path": "/@127.0.0.1/1.mp4"
+		},
+		{
+			"url": "https://user:secret@cdn.example.com/1.mp4",
+			"safe": true,
+			"secure": true,
+			"host": "cdn.example.com",
+			"path": "/1.mp4"
+		},
+		{
+			"url": "https://cdn.example.com@127.0.0.1/1.mp4",
+			"safe": false,
+			"secure": true,
+			"host": "127.0.0.1",
+			"path": "/1.mp4"
+		},
+		{
+			"url": "https:cdn.example.com/1.mp4",
+			"safe": true,
+			"secure": true,
+			"host": "cdn.example.com",
+			"path": "/1.mp4"
+		},
+		{
+			"url": "https:///cdn.example.com/1.mp4",
+			"safe": true,
+			"secure": true,
+			"host": "cdn.example.com",
+			"path": "/1.mp4"
+		},
+		{
+			"url": " https://cdn.example.com/1.mp4",
+			"safe": true,
+			"secure": true,
+			"host": "cdn.example.com",
+			"path": "/1.mp4"
+		},
+		{
+			"url": "https://cdn.example.com/1.mp4\n",
+			"safe": true,
+			"secure": true,
+			"host": "cdn.example.com",
+			"path": "/1.mp4"
+		},
+		{
+			"url": "http://cdn.example.com/1.mp4",
+			"safe": false,
+			"secure": false,
+			"host": "cdn.example.com",
+			"path": "/1.mp4"
+		},
+		{
+			"url": "HTTPS://cdn.example.com/1.mp4",
+			"safe": true,
+			"secure": true,
+			"host": "cdn.example.com",
+			"path": "/1.mp4"
+		},
+		{
+			"url": "ftp://cdn.example.com/1.mp4",
+			"safe": false,
+			"secure": false,
+			"host": "cdn.example.com",
+			"path": "/1.mp4"
+		},
+		{
+			"url": "file:///etc/passwd",
+			"safe": false,
+			"secure": false,
+			"host": "",
+			"path": "/etc/passwd"
+		},
+		{
+			"url": "cdn.example.com/1.mp4",
+			"safe": false
+		},
+		{
+			"url": "",
+			"safe": false
+		},
+		{
+			"url": "https://münchen.example/1.mp4",
+			"safe": true,
+			"secure": true,
+			"host": "xn--mnchen-3ya.example",
+			"path": "/1.mp4"
+		},
+		{
+			"url": "https://localhost/1.mp4",
+			"safe": false,
+			"secure": true,
+			"host": "localhost",
+			"path": "/1.mp4"
+		},
+		{
+			"url": "https://LOCALHOST/1.mp4",
+			"safe": false,
+			"secure": true,
+			"host": "localhost",
+			"path": "/1.mp4"
+		},
+		{
+			"url": "https://localhost./1.mp4",
+			"safe": true,
+			"secure": true,
+			"host": "localhost.",
+			"path": "/1.mp4"
+		},
+		{
+			"url": "https://a.localhost/1.mp4",
+			"safe": false,
+			"secure": true,
+			"host": "a.localhost",
+			"path": "/1.mp4"
+		},
+		{
+			"url": "https://metadata/1.mp4",
+			"safe": false,
+			"secure": true,
+			"host": "metadata",
+			"path": "/1.mp4"
+		},
+		{
+			"url": "https://metadata.google.internal/1.mp4",
+			"safe": false,
+			"secure": true,
+			"host": "metadata.google.internal",
+			"path": "/1.mp4"
+		},
+		{
+			"url": "https://db.internal/1.mp4",
+			"safe": false,
+			"secure": true,
+			"host": "db.internal",
+			"path": "/1.mp4"
+		},
+		{
+			"url": "https://printer.local/1.mp4",
+			"safe": false,
+			"secure": true,
+			"host": "printer.local",
+			"path": "/1.mp4"
+		},
+		{
+			"url": "https://notlocal/1.mp4",
+			"safe": true,
+			"secure": true,
+			"host": "notlocal",
+			"path": "/1.mp4"
+		},
+		{
+			"url": "https://internal.example.com/1.mp4",
+			"safe": true,
+			"secure": true,
+			"host": "internal.example.com",
+			"path": "/1.mp4"
+		},
+		{
+			"url": "https://93.184.215.14/1.mp4",
+			"safe": true,
+			"secure": true,
+			"host": "93.184.215.14",
+			"path": "/1.mp4"
+		},
+		{
+			"url": "https://93.184.215.014/1.mp4",
+			"safe": true,
+			"secure": true,
+			"host": "93.184.215.12",
+			"path": "/1.mp4"
+		},
+		{
+			"url": "https://93.184.215/1.mp4",
+			"safe": true,
+			"secure": true,
+			"host": "93.184.0.215",
+			"path": "/1.mp4"
+		},
+		{
+			"url": "https://10.0.0.1/1.mp4",
+			"safe": false,
+			"secure": true,
+			"host": "10.0.0.1",
+			"path": "/1.mp4"
+		},
+		{
+			"url": "https://127.0.0.1/1.mp4",
+			"safe": false,
+			"secure": true,
+			"host": "127.0.0.1",
+			"path": "/1.mp4"
+		},
+		{
+			"url": "https://127.1/1.mp4",
+			"safe": false,
+			"secure": true,
+			"host": "127.0.0.1",
+			"path": "/1.mp4"
+		},
+		{
+			"url": "https://2130706433/1.mp4",
+			"safe": false,
+			"secure": true,
+			"host": "127.0.0.1",
+			"path": "/1.mp4"
+		},
+		{
+			"url": "https://0x7f000001/1.mp4",
+			"safe": false,
+			"secure": true,
+			"host": "127.0.0.1",
+			"path": "/1.mp4"
+		},
+		{
+			"url": "https://0x7f.1/1.mp4",
+			"safe": false,
+			"secure": true,
+			"host": "127.0.0.1",
+			"path": "/1.mp4"
+		},
+		{
+			"url": "https://0177.0.0.1/1.mp4",
+			"safe": false,
+			"secure": true,
+			"host": "127.0.0.1",
+			"path": "/1.mp4"
+		},
+		{
+			"url": "https://169.254.169.254/latest/meta-data",
+			"safe": false,
+			"secure": true,
+			"host": "169.254.169.254",
+			"path": "/latest/meta-data"
+		},
+		{
+			"url": "https://[::1]/1.mp4",
+			"safe": false,
+			"secure": true,
+			"host": "[::1]",
+			"path": "/1.mp4"
+		},
+		{
+			"url": "https://[2606:4700::6810:85e5]/1.mp4",
+			"safe": true,
+			"secure": true,
+			"host": "[2606:4700::6810:85e5]",
+			"path": "/1.mp4"
+		},
+		{
+			"url": "https://[::ffff:10.0.0.1]/1.mp4",
+			"safe": false,
+			"secure": true,
+			"host": "[::ffff:a00:1]",
+			"path": "/1.mp4"
+		}
+	],
+	"created": [
+		{
+			"response": null,
+			"draft": false,
+			"sources": null
+		},
+		{
+			"response": {},
+			"draft": false,
+			"sources": null
+		},
+		{
+			"response": [],
+			"draft": false,
+			"sources": null
+		},
+		{
+			"response": "text",
+			"draft": false,
+			"sources": null
+		},
+		{
+			"response": {
+				"id": "video_1"
+			},
+			"draft": false,
+			"sources": null
+		},
+		{
+			"response": {
+				"llmgateway_video_credential_pin": "p"
+			},
+			"draft": true,
+			"sources": null
+		},
+		{
+			"response": {
+				"llmgateway_video_credential_pin": null
+			},
+			"draft": false,
+			"sources": null
+		},
+		{
+			"response": {
+				"llmgateway_video_env_pin": "p"
+			},
+			"draft": true,
+			"sources": null
+		},
+		{
+			"response": {
+				"llmgateway_draft_managed_key": false
+			},
+			"draft": true,
+			"sources": null
+		},
+		{
+			"response": {
+				"llmgateway_video_env_sources": {}
+			},
+			"draft": false,
+			"sources": [
+				"default",
+				"default"
+			]
+		},
+		{
+			"response": {
+				"llmgateway_video_env_sources": []
+			},
+			"draft": false,
+			"sources": null
+		},
+		{
+			"response": {
+				"llmgateway_video_env_sources": null
+			},
+			"draft": false,
+			"sources": null
+		},
+		{
+			"response": {
+				"llmgateway_video_env_sources": "enterprise"
+			},
+			"draft": false,
+			"sources": null
+		},
+		{
+			"response": {
+				"llmgateway_video_env_sources": {
+					"apiKey": "enterprise"
+				}
+			},
+			"draft": false,
+			"sources": [
+				"enterprise",
+				"default"
+			]
+		},
+		{
+			"response": {
+				"llmgateway_video_env_sources": {
+					"baseUrl": "plans",
+					"apiKey": "x"
+				}
+			},
+			"draft": false,
+			"sources": [
+				"default",
+				"plans"
+			]
+		},
+		{
+			"response": {
+				"llmgateway_video_env_sources": {
+					"apiKey": 1
+				},
+				"llmgateway_video_env_variant": "plans"
+			},
+			"draft": false,
+			"sources": [
+				"default",
+				"default"
+			]
+		},
+		{
+			"response": {
+				"llmgateway_video_env_sources": [],
+				"llmgateway_video_env_variant": "plans"
+			},
+			"draft": false,
+			"sources": [
+				"plans",
+				"plans"
+			]
+		},
+		{
+			"response": {
+				"llmgateway_video_env_variant": "default"
+			},
+			"draft": false,
+			"sources": [
+				"default",
+				"default"
+			]
+		},
+		{
+			"response": {
+				"llmgateway_video_env_variant": "enterprise"
+			},
+			"draft": false,
+			"sources": [
+				"enterprise",
+				"enterprise"
+			]
+		},
+		{
+			"response": {
+				"llmgateway_video_env_variant": "plans"
+			},
+			"draft": false,
+			"sources": [
+				"plans",
+				"plans"
+			]
+		},
+		{
+			"response": {
+				"llmgateway_video_env_variant": "other"
+			},
+			"draft": false,
+			"sources": null
+		},
+		{
+			"response": {
+				"llmgateway_video_env_variant": null
+			},
+			"draft": false,
+			"sources": null
+		}
+	],
+	"files": [
+		{
+			"response": null,
+			"file": null
+		},
+		{
+			"response": {},
+			"file": null
+		},
+		{
+			"response": [],
+			"file": null
+		},
+		{
+			"response": {
+				"google_ai_studio_file_name": "files/abc-DEF_1"
+			},
+			"file": "files/abc-DEF_1"
+		},
+		{
+			"response": {
+				"google_ai_studio_file_name": "files/"
+			},
+			"file": null
+		},
+		{
+			"response": {
+				"google_ai_studio_file_name": "files/a/b"
+			},
+			"file": null
+		},
+		{
+			"response": {
+				"google_ai_studio_file_name": "files/a:download"
+			},
+			"file": null
+		},
+		{
+			"response": {
+				"google_ai_studio_file_name": "file/abc"
+			},
+			"file": null
+		},
+		{
+			"response": {
+				"google_ai_studio_file_name": "x/files/abc"
+			},
+			"file": null
+		},
+		{
+			"response": {
+				"google_ai_studio_file_name": 7
+			},
+			"file": null
+		}
+	]
+}

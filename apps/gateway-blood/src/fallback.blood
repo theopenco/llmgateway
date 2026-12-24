@@ -10,6 +10,8 @@ priv const LOST: str = "event: error\ndata: {\"error\":{\"message\":\"Upstream c
 
 /// Sends the untouched request of flight `f` to the TypeScript gateway.
 pub fn start(mut r: gateway.server.Reactor, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    // An address that was asked for before may still come.
+    gateway.flight.forget_answers(mut r, f)
     r.deferred += 1
     r.flights[f].mode = .Deferred
     if r.fallback == gateway.server.NONE {

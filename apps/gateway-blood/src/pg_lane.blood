@@ -10,6 +10,8 @@ pub struct Query {
     pub gen: u32,
     pub sql: str,
     pub params: Vec<gateway.queries.Param>,
+    /// It counts the download of a video. Then `fetch` is the flight, which hears of it with [[Done.Counted]].
+    pub is_count: bool = false,
 }
 
 /// An address to look up again: a provider's, or that of Redis, which has no origin.
@@ -29,6 +31,7 @@ pub enum Done {
     /// The rows of a [[Query]] as the JSON the cache stores, or `None` when there are none. `reached` is
     /// whether Postgres is there and has capacity.
     Rows { fetch: u64, gen: u32, rows: Option<str>, reached: bool },
+    Counted { flight: u64, gen: u32, done: bool },
     /// Where the host of a [[Lookup]] is now. Empty when DNS does not know.
     Address { origin: u64, addrs: Vec<std.sys.SocketAddr> },
 }
@@ -86,14 +89,14 @@ pub fn work(cfg: gateway.config.Config, lane: u64, jobs: std.sync.Channel<Query>
                 },
                 .Err(e) => {
                     std.sys.Stdio.eprintln("gateway: cannot reach Postgres: ${e.message}")
-                    deliver(first.reactor, .Rows { fetch: first.fetch, gen: first.gen, rows: .None, reached: false }, boxes)
+                    deliver(first.reactor, outcome(first, .None, false), boxes)
                     continue
                 },
             }
         }
         while !conn.is_closed() {
             match move jobs.recv_timeout(idle_ns) {
-                .Ok(query) => if !answer(mut conn, query, boxes, true) {
+                .Ok(query) => if (query.is_count && !is_alive(mut conn)) || !answer(mut conn, query, boxes, !query.is_count) {
                     // Postgres hung up while nobody was asking. The question goes to a new connection.
                     held = .Some(query.clone())
                     break
@@ -108,6 +111,9 @@ pub fn work(cfg: gateway.config.Config, lane: u64, jobs: std.sync.Channel<Query>
         conn.close()
     }
 }
+
+/// Whether the connection still works. What changes a row is sent once, so that has to be known before.
+priv fn is_alive(mut conn: pg.Conn) -> bool needs { std.sys.Net, std.sys.Poll } { (try conn.simple_query("select 1")).is_ok() }
 
 /// Looks addresses up until the queue closes.
 pub fn look_up(names: std.sync.Channel<Lookup>, boxes: [Mailbox]) needs { std.sys.Dns } {
@@ -181,8 +187,13 @@ priv fn answer(mut conn: pg.Conn, job: Query, boxes: [Mailbox], may_repeat: bool
             .None
         },
     }
-    deliver(job.reactor, .Rows { fetch: job.fetch, gen: job.gen, rows, reached }, boxes)
+    deliver(job.reactor, outcome(job, rows, reached), boxes)
     true
+}
+
+priv fn outcome(job: Query, move rows: Option<str>, reached: bool) -> Done {
+    if job.is_count { return .Counted { flight: job.fetch, gen: job.gen, done: rows is .Some(_) } }
+    .Rows { fetch: job.fetch, gen: job.gen, rows, reached }
 }
 
 /// Whether an SQLSTATE says that the database, not the query, is the problem (`db-circuit-breaker.ts`).

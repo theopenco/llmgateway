@@ -142,6 +142,7 @@ priv fn parse_model(node: std.json.DocNode) -> gateway.types.Model fails { Inval
         family: text(node, "family")?,
         free: flag(node, "free")?,
         native: flag(node, "native")?,
+        emits_images: gateway.completion.is_truthy(node.get("emitsImages")),
         providers,
     }
 }

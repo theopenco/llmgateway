@@ -1,8 +1,8 @@
 # Gateway core in Blood
 
-`POST /v1/chat/completions` of `apps/gateway`, ported to [Blood](https://github.com/anomalyco/blood). It
-stands in front of the TypeScript gateway, serves ordinary chats itself and passes everything else on
-untouched, so clients cannot tell which one answered.
+`POST /v1/chat/completions` and the download of videos of `apps/gateway`, ported to
+[Blood](https://github.com/anomalyco/blood). It stands in front of the TypeScript gateway, serves ordinary chats and
+downloads itself and passes everything else on untouched, so clients cannot tell which one answered.
 
 This is an experiment to measure. Blood is pre-alpha, its TLS is unaudited, and its authors say not to use
 it in production yet.
@@ -13,6 +13,10 @@ it in production yet.
   output, prompt caching. On 427 of the 459 active text deployments in the catalogue, and on three more
   when they are streamed, over the five APIs their providers speak: Chat Completions, Responses,
   Anthropic Messages, Google generateContent and Bedrock Converse.
+- Chats with the Gemini models that answer with images, on Google AI Studio and Vertex, streamed or not. They take a
+  slot of the organization's image budget as well.
+- `GET /v1/videos/{id}/content`: finished videos that OpenAI, xAI, Meta or Google AI Studio keep, and those a provider
+  gave a URL for. The bytes go from one socket to the other, with ranges, and the download is counted.
 - Every way to name a model: `provider/model`, with a region, the model alone, an alias, `auto`. Routing
   weighs price, uptime, throughput, latency, rate caps, IAM rules, sessions and conversations.
 - Credits, hybrid and API-key projects, with the platform's keys from the environment or the database and
@@ -24,13 +28,17 @@ it in production yet.
 Everything else goes to `GATEWAY_FALLBACK_URL` byte for byte:
 
 - Every other endpoint, and WebSockets.
-- In a chat: images, audio and documents, web search, several choices, the flex and priority tiers, model
+- A download that is not plain: a refusal, a video in a bucket or a draft of one, a member with a budget, a rule about
+  addresses, and all while videos are screened or their hashes stored.
+- In a chat: images, audio and documents sent in, `image_config`, web search, several choices, the flex and priority tiers, model
   chains, managed prompts, price ceilings, plugins, `no_reasoning`, `free_models_only`, `reasoning.mode`.
 - `smart`, dynamic routes, custom providers, free models, models that need an enterprise licence,
   listings of carriers, Perplexity, and Novita, which has no TLS 1.3.
 - Projects with the response cache on. Organizations with a coding or chat plan, guardrails, a content
   filter or another enterprise feature, and all on the enterprise plan where a licence is set, because only
   TypeScript can check that. Sessions of end users.
+- Chats that answer with images while image safety is on or image hashes are stored, and on the hosted service those of
+  organizations that are new or have spent little, whose prompts TypeScript moderates.
 - A key of the organization's with a base URL of its own: TypeScript checks every address it connects to.
 - A chat for a named region whose provider is down or at its limit, once another provider takes over.
 - Requests with an `Origin`, `x-debug` or `x-force-trace`, with a compressed body, without a content type, or
@@ -81,7 +89,8 @@ are kept until they are answered, so a lost connection loses no log row, charge 
 
 `chat` moves a request from step to step, where TypeScript has an `await`. The steps are in the file of what
 they are about: `chat` finds out who is calling, `choice` picks the provider, `purse` finds what pays for it,
-`attempt` calls the provider and tries again, `ending` bills, logs and refuses.
+`attempt` calls the provider and tries again, `ending` bills, logs and refuses. `image_slot` holds the second slot of
+a chat that answers with images. `video` is the same for a download, with `video_source` for where the file is.
 
 The rest is pure and tested on its own:
 
@@ -119,6 +128,7 @@ A trap ends the whole process, not one request, so nothing indexes into data fro
 - An event of a stream that nests deeper than 128 levels ends it as a failure.
 - Paths are compared as they are written. `/v1/%63hat/completions` goes to TypeScript, and does not count
   against `GATEWAY_MAX_INFLIGHT_REQUESTS` here.
+- A download its client gives up at once does not count when it is one that goes to TypeScript.
 - While DNS does not answer, a provider is called at the addresses it had last. TypeScript fails the attempt.
 - A query that Postgres has not answered after eight seconds counts as failed: the request goes on with a stale
   copy or goes to TypeScript.

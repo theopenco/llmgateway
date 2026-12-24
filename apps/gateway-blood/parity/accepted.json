@@ -56,7 +56,7 @@
 		"reason": "The same: Blood had already noted the provider it chose as the one to stay with. TypeScript finds the note and stays with it."
 	},
 	{
-		"case": "upstream/(usage-strings|gzip-json|unknown-field-too-deep)",
+		"case": "upstream/(usage-strings|gzip-json|unknown-field-too-deep)|video/provider/gzip",
 		"area": "upstream",
 		"path": "requests|header\\..*",
 		"served": "deferred",
@@ -84,7 +84,7 @@
 		"reason": "The same for a stream. Its head has been sent, so it still says Blood; the events, the ids and the log row are TypeScript's."
 	},
 	{
-		"case": "disconnect/json-waiting",
+		"case": "disconnect/json-waiting|images/hang-up|video/client/leaves-while-waiting",
 		"area": "mirror",
 		"path": "mirror (commands|entries)",
 		"reason": "Blood's stale copies again. The client is gone before it hears who served it."
@@ -116,7 +116,7 @@
 		"path": "row\\.content",
 		"served": "blood",
 		"a": ".*\\\\ud83d.*",
-		"b": ".*\ufffd.*",
+		"b": ".*�.*",
 		"reason": "Half a character cannot be stored. TypeScript leaves it to the worker to write U+FFFD for it, Blood does so itself."
 	},
 	{
@@ -139,5 +139,11 @@
 		"path": ".*",
 		"b": "\\(absent\\)",
 		"reason": "TypeScript counts a request against the rate limit as soon as its head is there. Blood begins once the body is complete, so a request that never arrives costs nothing. The client gets the same 400."
+	},
+	{
+		"case": "video/client/reads-slowly",
+		"area": "state",
+		"path": "drizzle:cache:.*:video-job:.*",
+		"reason": "What is known of a video is kept for two seconds, about as long as this client takes to read it."
 	}
 ]

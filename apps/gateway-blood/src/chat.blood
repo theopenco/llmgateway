@@ -20,7 +20,7 @@ pub enum Step {
     GateKey, GateProject, GateOrganization, GateSpend, GateRate, GateSlot, GateTier,
     // Who is calling and what they may do.
     Key, Listings, Project, Member, MemberGrant, TeamGrant, Policies, PolicyKeys, PolicySpend, ProjectSpend, ProjectPeriod,
-    Organization, FreshCredits, Scopes, FreshAgain, Pins, Rules,
+    Organization, FreshCredits, Scopes, FreshAgain, Pins, ImageSlot, ImageTier, Rules,
     // Which provider serves it.
     Session, CapRules, CapDrafts, CapWindows, Traffic, Usage, Discounts, Carriers, Adjustments, NamedCap, NamedKeys, NamedRank,
     CapFallbackKeys, CapFallbackScopes, CapFallbackCaps, CapFallbackRank, CapFallbackLeft, NamedHealth, UptimeKeys, UptimeScopes, UptimeCaps,
@@ -28,7 +28,7 @@ pub enum Step {
     Preferred, Demoted, AutoKeys, AutoPairs, AutoScopes, AutoScopesAgain, AutoFind, AutoSession, AutoCaps, AutoDiscount, AutoCarrier, AutoTraffic, AutoRank, AutoFallback, AutoFallbackTerms,
     Pair,
     // What pays for it, and what the provider gets besides the request.
-    CapSpend, SpendCaps, OwnKeys, NoOwnKeys, PlatformKeys, PlatformKeysAgain, Turn, Count, SessionKept, TokenReady, Filter, Caching, Signatures,
+    CapSpend, SpendCaps, OwnKeys, NoOwnKeys, PlatformKeys, PlatformKeysAgain, Turn, Count, SessionKept, TokenReady, Filter, FilterTrust, Caching, FilterAgain, Signatures,
     Thinking, Replays, HoldSpend, HoldDiscounts, HoldCarrier, Hold,
     // How far the caps of the keys that were read are used up.
     KeyWindows,
@@ -108,6 +108,7 @@ pub const REFUSED_PINS_REPLY: u16 = 55
 pub const KEY_WINDOW_REPLY: u16 = 56
 /// Whether Redis took the log row.
 pub const ROW_REPLY: u16 = 57
+pub const IMAGE_SLOT_REPLY: u16 = 58
 
 /// How long a request waits for Redis or Postgres before it goes on without the answer.
 priv const PATIENCE_MS: i64 = 10_000
@@ -200,6 +201,7 @@ pub struct Chat {
     priv gate_tier: Option<gateway.limits.Tier> = .None,
     priv slot_full: bool = false,
     priv slot_raised: bool = false,
+    pub image_slot: gateway.image_slot.Slot = gateway.image_slot.Slot {},
     /// The Redis connection the last command that reserves something went out on.
     pub line: u32 = 0,
     pub hold_field: str = "",
@@ -382,8 +384,11 @@ priv struct Odd {}
 
 /// The body of the request, which stays with its connection until it is answered.
 pub fn body_of(conn: view gateway.server.Conn, c: view Chat) -> [u8] from { conn } {
-    if c.chunked { conn.decoded.view_of() } else { conn.rx.view_of()[c.body_at..(c.body_at + c.body_len)] }
+    if c.chunked { body_in(conn.decoded, c) } else { body_in(conn.rx, c) }
 }
+
+/// The same for the bytes that outlived their connection, see [[gateway.flight.Flight.asked]].
+pub fn body_in(bytes: [u8], c: view Chat) -> [u8] from { bytes } { if c.chunked { bytes } else { bytes[c.body_at..(c.body_at + c.body_len)] } }
 
 /// Starts serving flight `f` here, or says why TypeScript has to.
 pub fn begin(mut r: gateway.server.Reactor, f: u64, head: http.RequestHead, body_at: u64) -> Option<str> needs { std.sys.Random } {
@@ -444,7 +449,7 @@ pub fn begin(mut r: gateway.server.Reactor, f: u64, head: http.RequestHead, body
     c.request_id = gateway.log_entry.indexed((text_of(r.conns[conn].rx, heads.request_id) ?? "").trim())
     c.names_request = c.request_id.is_empty()
     if c.names_request { c.request_id = gateway.ids.short_id(mut r.entropy, 40) }
-    let trace_id = parent_trace(
+    let trace_id = gateway.trace.parent(
         slice(r.conns[conn].rx, heads.cloud_trace),
         slice(r.conns[conn].rx, heads.trace_parent),
     )
@@ -466,33 +471,6 @@ pub fn begin(mut r: gateway.server.Reactor, f: u64, head: http.RequestHead, body
     read(mut r, f, query, KEY)
     .None
 }
-
-/// The caller's trace, so its spans and ours join up. Google's header wins over the W3C one, which is
-/// the order TypeScript's propagators run in reverse: the last one that matches decides.
-priv fn parent_trace(cloud: Option<[u8]>, parent: Option<[u8]>) -> str {
-    if parent is .Some(value) && value.len() >= 55 && value[2] == '-' && value[35] == '-' && value[52] == '-' {
-        // `version-trace-span-flags`. Only a version still to come may say more.
-        let version = value[..2]
-        let is_whole = value.len() == 55 || (value[55] == '-' && !std.bytes.eq(version, b"00"))
-        if is_whole && is_hex(version) && !std.bytes.eq(version, b"ff") && is_id(value[3..35]) && is_id(value[36..52]) && is_hex(value[53..55]) {
-            return std.bytes.to_str(value[3..35]) ?? ""
-        }
-    }
-    if cloud is .Some(value) && value.len() > 33 && value[32] == '/' {
-        // `TRACE/span;o=1`, the span in decimal. Google also takes capital letters.
-        let id = std.text.from_utf8_lossy(value[..32])
-        let end: u64 = 33
-        while end < value.len() && value[end] >= '0' && value[end] <= '9' { end += 1 }
-        let span = std.num.parse_u64(std.bytes.to_str(value[33..end]) ?? "") ?? 0
-        if span > 0 && is_id(std.text.ascii_lower_str(id)) { return id }
-    }
-    ""
-}
-
-priv fn is_hex(text: [u8]) -> bool { text.all({ b => (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') }) }
-
-/// All zeros are no id.
-priv fn is_id(text: [u8]) -> bool { is_hex(text) && text.any({ b => b != '0' }) }
 
 pub fn printable(value: [u8]) -> bool {
     for b in value { if b < 32 || b > 126 { return false } }
@@ -720,6 +698,7 @@ priv fn take_reply(mut r: gateway.server.Reactor, mut c: Chat, f: u64, part: u16
             }
         },
         SLOT_REPLY => take_slot(mut r, mut c, f, tape, root),
+        IMAGE_SLOT_REPLY => if admission_of(tape, root) is .Some(reply) { gateway.image_slot.take_reply(mut r, mut c, f, reply) },
         CAPS_REPLY | HOLD_REPLY | TURN_REPLY | REPLAY_REPLY | SIGNATURES_REPLY | THINKING_REPLY | REFUSED_PINS_REPLY | KEY_WINDOW_REPLY => {
             gateway.purse.take_reply(mut r, mut c, f, part, tape, root)
         },
@@ -865,9 +844,9 @@ pub fn advance(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std.s
     match c.step {
         .GateKey | .GateProject | .GateOrganization | .GateSpend | .GateRate | .GateSlot | .GateTier => gates(mut r, mut c, f),
         .Key | .Listings | .Project | .Member | .MemberGrant | .TeamGrant | .Policies | .PolicyKeys | .PolicySpend | .ProjectSpend
-            | .ProjectPeriod | .Organization | .FreshCredits | .Scopes | .FreshAgain | .Pins | .Rules => identity(mut r, mut c, f),
+            | .ProjectPeriod | .Organization | .FreshCredits | .Scopes | .FreshAgain | .Pins | .ImageSlot | .ImageTier | .Rules => identity(mut r, mut c, f),
         .CapSpend | .SpendCaps | .OwnKeys | .NoOwnKeys | .PlatformKeys | .PlatformKeysAgain | .Turn | .Count | .SessionKept | .TokenReady | .Filter
-            | .Caching | .Signatures | .Thinking | .Replays | .HoldSpend | .HoldDiscounts | .HoldCarrier | .Hold | .RetryOwn | .RetryOwnAgain | .RetryNoOwn
+            | .FilterTrust | .Caching | .FilterAgain | .Signatures | .Thinking | .Replays | .HoldSpend | .HoldDiscounts | .HoldCarrier | .Hold | .RetryOwn | .RetryOwnAgain | .RetryNoOwn
             | .RetryPlatform | .RetryPlatformAgain | .RetryTurn | .KeyWindows => gateway.purse.advance(mut r, mut c, f),
         .Token | .Buying | .Address | .Upstream | .Pause | .RefusedPins | .RetryTokenReady | .RetryCap | .RetryPair | .FailedDiscounts | .FailedFee | .FailedCarrier
             | .FailedLog | .NextCap => gateway.attempt.advance(mut r, mut c, f),
@@ -900,7 +879,7 @@ priv fn gates(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std.sy
             read(mut r, f, gateway.queries.organization(c.organization_id), ORGANIZATION)
         },
         .GateOrganization => {
-            c.gate = c.organization.clone()
+            if r.cfg.limits.enabled { c.gate = c.organization.clone() }
             if !r.cfg.limits.enabled || c.organization is .None {
                 identify(mut r, mut c, f)
                 return
@@ -945,9 +924,7 @@ priv fn gates(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std.sy
             read(mut r, f, gateway.queries.credits_refunded(c.organization_id, ttl), REFUNDED)
         },
         .GateTier => {
-            settle_tier(r, mut c)
-            c.tier_kept = true
-            c.gate_tier = c.tier
+            keep_tier(r, mut c)
             raise_slot(mut r, mut c, f)
         },
         _ => identify(mut r, mut c, f),
@@ -982,15 +959,33 @@ priv fn identify(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std
 
 pub fn settle_tier(r: gateway.server.Reactor, mut c: Chat) { c.tier = tier_of(r, c, c.organization) }
 
+/// Finds out the tier for a slot that is not given at the base limit. The request then has it for good.
+pub fn keep_tier(r: gateway.server.Reactor, mut c: Chat) {
+    settle_hold_tier(r, mut c)
+    c.gate_tier = c.tier
+    c.tier_kept = true
+}
+
+pub fn kept_tier(c: Chat) -> Option<gateway.limits.Tier> { c.gate_tier }
+
+/// Whether the organization's requests are counted, and whether its plan gives it limits no tier raises.
+pub fn is_limited(c: Chat) -> bool { !(c.gate is .None) }
+
+pub fn is_enterprise(c: Chat) -> bool { if c.gate is .Some(o) { o.enterprise } else { false } }
+
 /// The tier a spend hold goes by.
 pub fn settle_hold_tier(r: gateway.server.Reactor, mut c: Chat) { c.tier = if c.tier_kept { c.gate_tier } else { tier_of(r, c, c.gate) } }
 
 priv fn tier_of(r: gateway.server.Reactor, c: Chat, organization: Option<gateway.rows.Organization>) -> Option<gateway.limits.Tier> {
     let .Some(o) = organization else { return .None }
+    .Some(gateway.limits.tier(r.cfg.limits, o.created_at_ms, o.trust_tier_override, lifetime_spend(c), r.now_ms))
+}
+
+/// What the organization has spent so far, less what it got back, in dollars.
+pub fn lifetime_spend(c: Chat) -> f64 {
     let spent = rows_of(c.spent)
     let refunded = rows_of(c.refunded)
-    let spend = gateway.limits.lifetime_spend(spent.root(), refunded.root())
-    .Some(gateway.limits.tier(r.cfg.limits, o.created_at_ms, o.trust_tier_override, spend, r.now_ms))
+    gateway.limits.lifetime_spend(spent.root(), refunded.root())
 }
 
 priv fn identity(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
@@ -1064,7 +1059,8 @@ priv fn identity(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std
             check_organization(mut r, mut c, f)
         },
         .FreshAgain => check_organization(mut r, mut c, f),
-        .Pins => ask_rules(mut r, mut c, f),
+        .Pins => ask_image_slot(mut r, mut c, f),
+        .ImageSlot | .ImageTier => if !gateway.image_slot.advance(mut r, mut c, f) { after_image_slot(mut r, mut c, f) },
         _ => gateway.choice.begin(mut r, mut c, f),
     }
 }
@@ -1166,19 +1162,32 @@ priv fn ask_credentials(mut r: gateway.server.Reactor, mut c: Chat, f: u64) {
 /// Asks which credential produced the reasoning behind the replayed turns. TypeScript serves such a
 /// conversation with that same credential.
 priv fn ask_pins(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
-    if gateway.choice.refuses_abilities(r, mut c) {
+    if !gateway.choice.emits_images(r, c) && gateway.choice.refuses_abilities(r, mut c) {
         advance(mut r, mut c, f)
         return
     }
     let ids = gateway.responses.conversation_ids(c.request.messages_json)
     if ids.is_empty() {
-        ask_rules(mut r, mut c, f)
+        ask_image_slot(mut r, mut c, f)
         return
     }
     let args: Vec<str> = ["mget"]
     for id in ids { args.push(gateway.responses.pin_key(c.organization_id, id)) }
     to(r, mut c, .Pins)
     command(mut r, f, args, PINS_REPLY)
+}
+
+priv fn ask_image_slot(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if !gateway.image_slot.begin(mut r, mut c, f) { after_image_slot(mut r, mut c, f) }
+}
+
+/// The slot comes before a look at what the model can do.
+priv fn after_image_slot(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if c.refusal is .Some(_) || (gateway.choice.emits_images(r, c) && gateway.choice.refuses_abilities(r, mut c)) {
+        advance(mut r, mut c, f)
+        return
+    }
+    ask_rules(mut r, mut c, f)
 }
 
 priv fn ask_rules(mut r: gateway.server.Reactor, mut c: Chat, f: u64) {

@@ -1,0 +1,867 @@
+/// Downloads of finished videos, `GET /v1/videos/{id}/content`, from the caller's key to the last byte.
+///
+/// What TypeScript asks before it calls the provider is a list of steps, taken in its order. Whatever is not
+/// plain, every refusal among it, goes to TypeScript before the provider hears of the request. Once the
+/// provider's answer is on its way to the client nothing is kept of the request, and the bytes pass from one
+/// socket to the other, see [[passed]].
+namespace gateway.video
+
+/// What a download is waiting for.
+@derive(Copy, Eq, Show)
+pub enum Step {
+    // The organization's request rate.
+    GateOrganization, Spend, Rate,
+    // Who is calling, and which video it is about.
+    Key, Project, Organization, FreshCredits, Member, MemberGrant, TeamGrant, Rules, Budget, Policies, Job, Screening,
+    // The provider's key.
+    Source, Environment, ManagedKey, OwnKeys,
+    // The provider's address and its answer, and the log row that counts the download.
+    Address, Upstream, Count,
+    // Giving back what was reserved before TypeScript takes over.
+    HandOver,
+}
+
+/// The middleware's questions and then the handler's, which starts from scratch and asks for the key once by
+/// itself and twice for `getAuthenticatedReadAccess`.
+priv const GATE: [Step; 3] = [.Key, .Project, .GateOrganization]
+priv const HANDLER: [Step; 14] = [
+    .Key, .Key, .Key, .Project, .Organization, .Member, .Rules, .Project, .Member, .Budget, .Organization, .Job, .Screening, .Source,
+]
+
+pub struct Download {
+    step: Step = .Key,
+    stepped_ms: i64 = 0,
+    /// What comes after this step, the next one last.
+    ahead: Vec<Step> = [],
+    /// Set as soon as TypeScript has to take over, with the reason.
+    stop: Option<str> = .None,
+    // The request.
+    id: str,
+    token: str,
+    token_hashes: Vec<str> = [],
+    /// The lines about the range the client wants.
+    range: str,
+    trace_id: str,
+    span_id: str,
+    sampled: bool,
+    // The caller.
+    key: Option<gateway.rows.ApiKey> = .None,
+    project_id: str = "",
+    organization_id: str = "",
+    organization: Option<gateway.rows.Organization> = .None,
+    member_id: str = "",
+    team_id: Option<str> = .None,
+    /// The membership with its budgets, as JSON.
+    membership: str = "[]",
+    spent: str = "[]",
+    refunded: str = "[]",
+    rate: Option<gateway.limits.Admission> = .None,
+    headers: Option<gateway.limits.RateHeaders> = .None,
+    // The provider.
+    job: Option<gateway.video_source.Job> = .None,
+    target: Option<gateway.endpoint.Endpoint> = .None,
+    key_lines: gateway.video_source.KeyLines = gateway.video_source.KeyLines {},
+    /// The host may be a customer's choice, so its addresses are checked.
+    guarded: bool = false,
+    status: u16 = 0,
+    /// The header lines the client gets from the provider.
+    lines: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+/// How long a request waits for Redis or Postgres before TypeScript takes over.
+priv const PATIENCE_MS: i64 = 10_000
+
+/// More hosts than this are not remembered for the URLs providers give out.
+priv const MOST_ORIGINS: u64 = 1_000
+
+/// What TypeScript says when the provider cannot be reached, when it answers with an error, and when Postgres does
+/// not count the download.
+priv const UNREACHED: str = "Failed to fetch video content"
+priv const TURNED_AWAY: str = "Failed to fetch video content from upstream provider"
+priv const UNCOUNTED: str = "Internal Server Error"
+
+/// The provider's headers a client gets, in the order Node.js writes them.
+priv const PASSED_HEADERS: [str; 6] = ["accept-ranges", "content-length", "content-range", "content-type", "etag", "last-modified"]
+
+// Starting
+
+/// The id in the path of a download.
+pub fn id_in(path: [u8]) -> Option<[u8]> from { path } {
+    let before = b"/v1/videos/"
+    let after = b"/content"
+    if !std.bytes.starts_with(path, before) || !std.bytes.ends_with(path, after) || path.len() <= before.len() + after.len() { return .None }
+    .Some(path[before.len()..(path.len() - after.len())])
+}
+
+/// Starts serving flight `f` here, or says why TypeScript has to.
+pub fn begin(mut r: gateway.server.Reactor, f: u64, head: http.RequestHead) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if !r.video.is_ported { return .Some("setting for videos that is not ported") }
+    if !r.redis.is_up() { return .Some("no Redis") }
+    if head.chunked || head.content_length > 0 || head.is_upgrade() { return .Some("download with a body") }
+    let rx = r.conns[r.flights[f].conn].rx.view_of()
+    let id = id_in(http.path_bytes(rx, head)) ?? rx[..0]
+    if !gateway.video_source.is_id(id) { return .Some("id of a video") }
+    let from = head.headers.off.to_u64()
+    let lines = rx[from..(from + head.headers.len.to_u64())]
+    if has_other_wishes(lines) { return .Some("header") }
+    let is_odd = false
+    let authorization = sole(lines, "authorization", mut is_odd)
+    let api_key = sole(lines, "x-api-key", mut is_odd)
+    let range = sole(lines, "range", mut is_odd)
+    let if_range = sole(lines, "if-range", mut is_odd)
+    let parent = gateway.trace.parent(sole(lines, "x-cloud-trace-context", mut is_odd), sole(lines, "traceparent", mut is_odd))
+    if is_odd { return .Some("header") }
+    let .Some(token) = gateway.auth.token_from(authorization, api_key) else { return .Some("refusal") }
+    let trace_id = if parent.is_empty() { gateway.ids.hex_id(mut r.entropy, 16) } else { parent }
+    let d = Download {
+        id: std.text.from_utf8_lossy(id),
+        token,
+        range: range_lines(range, if_range),
+        sampled: gateway.ids.is_sampled(r.cfg.sampled_below, trace_id),
+        trace_id,
+        span_id: gateway.ids.hex_id(mut r.entropy, 8),
+        ahead: plan(r.video.limits.enabled),
+    }
+    for secret in r.cfg.hash_secrets { d.token_hashes.push(gateway.auth.fingerprint(d.token, secret)) }
+    r.flights[f].mode = .Video
+    advance(mut r, mut d, f)
+    leave(mut r, f, [d])
+    .None
+}
+
+/// The steps of a download, the first one last.
+priv fn plan(is_limited: bool) -> Vec<Step> {
+    let steps: Vec<Step> = []
+    for i in 0..HANDLER.len() { steps.push(HANDLER[HANDLER.len() - 1 - i]) }
+    if is_limited { for i in 0..GATE.len() { steps.push(GATE[GATE.len() - 1 - i]) } }
+    steps
+}
+
+/// `videoRangeHeaders`.
+priv fn range_lines(range: Option<[u8]>, if_range: Option<[u8]>) -> str {
+    let lines = ""
+    if range is .Some(wanted) && wanted.len() > 0 {
+        lines.push("\r\nRange: ${std.text.from_utf8_lossy(wanted)}")
+        if if_range is .Some(version) && version.len() > 0 { lines.push("\r\nIf-Range: ${std.text.from_utf8_lossy(version)}") }
+    }
+    lines
+}
+
+/// Whether a header asks for something only TypeScript does.
+priv fn has_other_wishes(lines: [u8]) -> bool {
+    let at: u64 = 0
+    while at < lines.len() {
+        let end = http.line_end_of(lines, at, lines.len())
+        let colon = std.bytes.find_byte(lines, at, end, ':')
+        if colon < end && gateway.chat_request.header_defers(lines[at..colon]) { return true }
+        at = end + 2
+    }
+    false
+}
+
+/// A header's value. `is_odd` is set when it is there twice or not in ASCII: two gateways may read that differently.
+priv fn sole(lines: [u8], name: str, mut is_odd: bool) -> Option<[u8]> from { lines } {
+    let found = gateway.upstream.header(lines, name)
+    if found is .Some(value) && (gateway.upstream.only_header(lines, name) is .None || !gateway.chat.printable(value)) { is_odd = true }
+    found
+}
+
+// Moving on
+
+/// Takes the state of flight `f` out of the reactor, so that both can be worked on. It goes back with [[leave]].
+priv fn enter(mut r: gateway.server.Reactor, f: u64) -> Vec<Download> { std.mem.take(mut r.flights[f].video) }
+
+priv fn leave(mut r: gateway.server.Reactor, f: u64, move held: Vec<Download>) needs { std.sys.Net, std.sys.Poll } {
+    if !r.flights[f].live || !(r.flights[f].mode is .Video) || r.flights[f].passes { return }
+    if std.mem.replace(mut r.flights[f].left, false) && held[0].step is .HandOver {
+        gateway.flight.abandon(mut r, f)
+        return
+    }
+    r.flights[f].video = held
+}
+
+priv fn stop(mut d: Download, why: str) { if d.stop is .None { d.stop = .Some(why.clone()) } }
+
+priv fn to(r: gateway.server.Reactor, mut d: Download, step: Step) {
+    d.step = step
+    d.stepped_ms = r.now_ms
+}
+
+/// Goes to the next step, once everything the last one asked for is there.
+priv fn advance(mut r: gateway.server.Reactor, mut d: Download, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if d.step is .HandOver {
+        gateway.fallback.start(mut r, f)
+        return
+    }
+    let next: Option<Step> = (try d.ahead.pop()).ok()
+    if d.stop is .Some(_) {
+        hand_over(mut r, mut d, f)
+        return
+    }
+    let .Some(step) = next else {
+        call(mut r, mut d, f)
+        return
+    }
+    to(r, mut d, step)
+    let creator: str = if d.key is .Some(key) { key.created_by.clone() } else { "" }
+    match step {
+        .Key => gateway.reads.read(mut r, gateway.queries.api_key(d.token_hashes), f, 0),
+        .Project => gateway.reads.read(mut r, gateway.queries.project(d.project_id), f, 0),
+        .GateOrganization | .Organization => gateway.reads.read(mut r, gateway.queries.organization(d.organization_id), f, 0),
+        .FreshCredits => gateway.reads.read(mut r, gateway.queries.organization_fresh(d.organization_id), f, 0),
+        .Spend => {
+            let ttl = r.video.limits.spend_cache_seconds
+            gateway.reads.read(mut r, gateway.queries.credits_spent(d.organization_id, ttl), f, 0)
+            gateway.reads.read(mut r, gateway.queries.credits_refunded(d.organization_id, ttl), f, 1)
+        },
+        .Rate => ask_rate(mut r, mut d, f),
+        .Member => gateway.reads.read(mut r, gateway.queries.member_access(creator, d.organization_id, d.project_id), f, 0),
+        .MemberGrant => gateway.reads.read(mut r, gateway.queries.member_grant(d.member_id, d.project_id), f, 0),
+        .TeamGrant => gateway.reads.read(mut r, gateway.queries.team_grant(d.team_id ?? "", d.project_id), f, 0),
+        .Rules => {
+            let key_id: str = if d.key is .Some(key) { key.id.clone() } else { "" }
+            gateway.reads.read(mut r, gateway.queries.api_key_iam_rules(key_id), f, 0)
+            gateway.reads.read(mut r, gateway.queries.member_iam_rules(creator, d.organization_id), f, 0)
+            gateway.reads.read(mut r, gateway.queries.team_iam_rules(creator, d.organization_id), f, 0)
+        },
+        .Budget => gateway.reads.read(mut r, gateway.queries.member_budget(creator, d.organization_id), f, 0),
+        .Policies => {
+            weigh_policies(mut d)
+            advance(mut r, mut d, f)
+        },
+        .Job => gateway.reads.read(mut r, gateway.queries.video_job(d.project_id, d.id, r.video.cache_seconds), f, 0),
+        .Screening => gateway.reads.read(mut r, gateway.queries.content_filter_setting(), f, 0),
+        .Source => {
+            find_source(mut d)
+            advance(mut r, mut d, f)
+        },
+        .Environment => {
+            take_environment(r, mut d)
+            advance(mut r, mut d, f)
+        },
+        .ManagedKey => {
+            let id: str = if d.job is .Some(job) && job.source is .Managed(id) { id.clone() } else { "" }
+            gateway.reads.read(mut r, gateway.queries.managed_provider_key(id), f, 0)
+        },
+        .OwnKeys => {
+            let provider: str = if d.job is .Some(job) { job.provider.clone() } else { "" }
+            gateway.reads.read(mut r, gateway.queries.provider_keys(d.organization_id, provider), f, 0)
+        },
+        // Not among the steps that are planned.
+        .Address | .Upstream | .Count | .HandOver => {},
+    }
+}
+
+/// Asks the window of `/v1/videos` for one request.
+priv fn ask_rate(mut r: gateway.server.Reactor, mut d: Download, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let limit: Option<f64> = if d.organization is .Some(o) {
+        let spent = gateway.chat.rows_of(d.spent)
+        let refunded = gateway.chat.rows_of(d.refunded)
+        let spend = gateway.limits.lifetime_spend(spent.root(), refunded.root())
+        gateway.limits.rpm_limit(r.video.limits, gateway.limits.tier(r.video.limits, o.created_at_ms, o.trust_tier_override, spend, r.now_ms))
+    } else {
+        .None
+    }
+    let .Some(most) = limit else {
+        advance(mut r, mut d, f)
+        return
+    }
+    let member = gateway.ids.uuid(mut r.entropy)
+    let wanted = gateway.limits.rpm_admission(r.video.limits, d.organization_id, most, r.now_ms, member)
+    wanted.key = "rate_limit:org_path:${d.organization_id}:videos"
+    gateway.chat.command(mut r, f, gateway.limits.admit_command(wanted), 0)
+    d.rate = .Some(wanted)
+}
+
+/// Members with a budget are TypeScript's.
+priv fn weigh_policies(mut d: Download) {
+    let defaults = if d.organization is .Some(o) { o.developer_budget } else { gateway.budget.Budget {} }
+    let rows = gateway.chat.rows_of(d.membership)
+    match gateway.rows.member_policies(rows.root(), defaults) {
+        .Plain(policies) => if !policies.is_empty() { stop(mut d, "budget of a member") },
+        .Refused(_) => stop(mut d, "refusal"),
+        .Defer(why) => stop(mut d, why),
+    }
+}
+
+/// Takes the rows of one read, and moves on once nothing else is owed.
+pub fn on_rows(mut r: gateway.server.Reactor, f: u64, part: u16, rows: std.json.DocNode) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    r.flights[f].pending -= 1
+    let held = enter(mut r, f)
+    if held.is_empty() { return }
+    take_rows(r, mut held[0], part, rows)
+    if r.flights[f].pending == 0 { advance(mut r, mut held[0], f) }
+    leave(mut r, f, held)
+}
+
+priv fn take_rows(r: gateway.server.Reactor, mut d: Download, part: u16, rows: std.json.DocNode) {
+    match d.step {
+        .Key => match gateway.rows.api_key(rows, d.token) {
+            .Plain(key) => {
+                if gateway.rows.expired(key, r.now_ms) is .Some(_) || gateway.budget.key_refusal(key.budget, key.used, r.now_ms) is .Some(_) { stop(mut d, "refusal") }
+                d.project_id = key.project_id.clone()
+                d.key = .Some(key)
+            },
+            .Refused(_) => stop(mut d, "refusal"),
+            .Defer(why) => stop(mut d, why),
+        },
+        .Project => match gateway.rows.project(rows) {
+            .Plain(project) => d.organization_id = project.organization_id.clone(),
+            .Refused(_) => stop(mut d, "refusal"),
+            .Defer(why) => stop(mut d, why),
+        },
+        .GateOrganization | .Organization | .FreshCredits => take_organization(r, mut d, rows),
+        .Spend => if part == 0 { d.spent = gateway.chat.text_of_rows(rows) } else { d.refunded = gateway.chat.text_of_rows(rows) },
+        .Member => if gateway.rows.scoped_member(rows) is .Some(member) {
+            d.member_id = member.id.clone()
+            d.team_id = member.team_id.clone()
+            if d.team_id is .Some(_) { d.ahead.push(.TeamGrant) }
+            d.ahead.push(.MemberGrant)
+        } else {
+            gate(mut d, gateway.rows.member_access(rows))
+        },
+        .MemberGrant | .TeamGrant => gate(mut d, gateway.rows.grant(rows)),
+        .Rules => if gateway.video_source.has_address_rule(rows) { stop(mut d, "rule about addresses") },
+        .Budget => if rows.len() > 0 {
+            d.membership = gateway.chat.text_of_rows(rows)
+            d.ahead.push(.Policies)
+            d.ahead.push(.Organization)
+        },
+        .Job => match gateway.video_source.job(rows) {
+            .Plain(job) => {
+                if job.organization_id != d.organization_id { stop(mut d, "video of another organization") }
+                d.job = .Some(job)
+            },
+            .Refused(_) => stop(mut d, "refusal"),
+            .Defer(why) => stop(mut d, why),
+        },
+        .Screening => if gateway.video_source.is_screened(rows) { stop(mut d, "videos are screened") },
+        .ManagedKey | .OwnKeys => take_stored(r, mut d, rows),
+        _ => {},
+    }
+}
+
+priv fn gate(mut d: Download, verdict: gateway.rows.Gate) {
+    match verdict {
+        .Pass => {},
+        .Refused(_) => stop(mut d, "refusal"),
+        .Defer(why) => stop(mut d, why),
+    }
+}
+
+priv fn take_organization(r: gateway.server.Reactor, mut d: Download, rows: std.json.DocNode) {
+    match gateway.rows.organization(rows) {
+        .Plain(o) => {
+            let is_open = r.cfg.licence is .Everything && !r.cfg.hosted && o.features_open
+            if o.enterprise && (is_open || r.cfg.licence is .Unread) { stop(mut d, "enterprise licence") }
+            if o.blocked is .Some(_) { stop(mut d, "refusal") }
+            if d.step is .GateOrganization && !o.enterprise && r.video.limits.chat_rpm > 0.0 {
+                d.ahead.push(.Rate)
+                d.ahead.push(.Spend)
+            }
+            if d.step is .Organization && gateway.spend.needs_fresh_credits(o) { d.ahead.push(.FreshCredits) }
+            d.organization = .Some(o)
+        },
+        .Refused(_) => stop(mut d, "refusal"),
+        .Defer(why) => stop(mut d, why),
+    }
+}
+
+/// Takes one Redis reply: whether the window has room, or that a reservation was given back.
+pub fn on_reply(mut r: gateway.server.Reactor, f: u64, tape: redis.RespTape, root: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    r.flights[f].pending -= 1
+    let held = enter(mut r, f)
+    if held.is_empty() { return }
+    if held[0].step is .Rate { take_rate(r, mut held[0], tape, root) }
+    if r.flights[f].pending == 0 { advance(mut r, mut held[0], f) }
+    leave(mut r, f, held)
+}
+
+priv fn take_rate(r: gateway.server.Reactor, mut d: Download, tape: redis.RespTape, root: u64) {
+    let numbers = gateway.chat.integers(tape, root)
+    if numbers.len() < 2 { return }
+    let .Some(reply) = gateway.limits.admitted(numbers[0], numbers[1]) else { return }
+    if !reply.allowed { stop(mut d, "rate limit") }
+    if d.rate is .Some(wanted) { d.headers = gateway.limits.rpm_headers(r.video.limits, wanted.limit, reply, r.now_ms) }
+}
+
+/// Leaves the request to TypeScript, which starts over. It counts the request again, so the window forgets this one.
+priv fn hand_over(mut r: gateway.server.Reactor, mut d: Download, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    to(r, mut d, .HandOver)
+    let l = r.flights[f].link
+    if l != gateway.server.NONE { gateway.server.drop_link(mut r, l) }
+    if r.flights[f].conn == gateway.server.NONE {
+        gateway.flight.abandon(mut r, f)
+        return
+    }
+    r.flights[f].why = d.stop.clone() ?? ""
+    if std.mem.take(mut d.rate) is .Some(wanted) { gateway.chat.command(mut r, f, gateway.limits.release_command(wanted), gateway.chat.QUIET) }
+    if r.flights[f].pending == 0 { gateway.fallback.start(mut r, f) }
+}
+
+// The provider's key
+
+/// Which key the video needs, if any.
+priv fn find_source(mut d: Download) {
+    let .Some(job) = d.job else { return }
+    match job.source {
+        .Url(url) => {
+            d.guarded = true
+            d.target = gateway.video_source.reach(url)
+            if d.target is .None { stop(mut d, "URL of a video") }
+        },
+        .Environment { variants, .. } => {
+            d.ahead.push(.Environment)
+            // Without a note in the job the organization's plan decides, which TypeScript looks up again.
+            if variants is .None { d.ahead.push(.Organization) }
+        },
+        .Managed(_) => d.ahead.push(.ManagedKey),
+        .Own(_) => d.ahead.push(.OwnKeys),
+    }
+}
+
+priv fn take_environment(r: gateway.server.Reactor, mut d: Download) {
+    let .Some(job) = d.job else { return }
+    let .Environment { index, variants } = job.source else { return }
+    let is_enterprise = r.cfg.licence is .Everything && if d.organization is .Some(o) { o.enterprise } else { false }
+    let usual: gateway.credentials.Variant = if is_enterprise { .Enterprise } else { .Default }
+    let (for_key, for_base) = variants ?? (usual, usual)
+    let .Some(provider) = r.catalogue.provider(job.provider) else {
+        stop(mut d, "provider without variables")
+        return
+    }
+    let .Some(known) = provider.credentials else {
+        stop(mut d, "provider without variables")
+        return
+    }
+    let found = try gateway.credentials.from_environment(r.cfg.environment, known, job.provider, .None, for_key, r.cfg.hash_secrets[0], { _, n =>
+        if index < n { .Some(index) } else { .None }
+    })
+    let .Ok(credential) = found else {
+        stop(mut d, "key that is gone")
+        return
+    }
+    let base: Option<str> = if gateway.credentials.entry(known.variables, "baseUrl") is .Some(name) { r.cfg.environment.entry(name, for_base, index) } else { .None }
+    aim(mut d, base, credential.key)
+}
+
+/// Takes the stored key: the platform's that created the video, or one of the organization's.
+priv fn take_stored(r: gateway.server.Reactor, mut d: Download, rows: std.json.DocNode) {
+    let .Some(job) = d.job else { return }
+    let keys = gateway.credentials.parse_rows(rows) ?? []
+    let used: Option<u64> = .None
+    let wanted: Option<str> = match job.source {
+        .Own(id) => id.clone(),
+        .Managed(id) => .Some(id.clone()),
+        _ => .None,
+    }
+    let is_own = d.step is .OwnKeys
+    for i in 0..keys.len() {
+        if is_own && !gateway.credentials.is_usable(keys[i], r.cfg.base_urls) { continue }
+        if used is .None || wanted == .Some(keys[i].id.clone()) { used = .Some(i) }
+    }
+    let .Some(at) = used else {
+        stop(mut d, "key that is gone")
+        return
+    }
+    if keys[at].provider != job.provider {
+        stop(mut d, "key of another provider")
+        return
+    }
+    let .Ok(secret) = (try gateway.credentials.open(keys[at], r.cfg.hash_secrets)) else {
+        stop(mut d, "key that cannot be opened")
+        return
+    }
+    d.guarded = is_own
+    let base = if is_own { keys[at].base_url.clone() } else { gateway.credentials.entry(keys[at].config, "baseUrl") }
+    aim(mut d, base, secret)
+}
+
+/// Works out the URL below the provider's base URL, and the header with its key.
+priv fn aim(mut d: Download, base: Option<str>, key: str) {
+    let .Some(job) = d.job else { return }
+    let url = gateway.video_source.joined(base ?? gateway.video_source.default_base(job.provider), job.path)
+    let lines = gateway.video_source.key_lines(job.provider, key)
+    let target: Option<gateway.endpoint.Endpoint> = if url is .Some(whole) { gateway.video_source.reach(whole) } else { .None }
+    if target is .None || lines is .None { stop(mut d, "address only TypeScript can tell") }
+    d.target = target
+    d.key_lines = lines ?? gateway.video_source.KeyLines {}
+}
+
+// The provider
+
+/// Everything is settled: finds the provider's address.
+priv fn call(mut r: gateway.server.Reactor, mut d: Download, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let origin = origin_of(mut r, mut d)
+    if d.stop is .None && r.now_ns < r.origins[origin].foreign_until_ns { stop(mut d, "provider without TLS 1.3") }
+    if d.stop is .Some(_) {
+        hand_over(mut r, mut d, f)
+        return
+    }
+    to(r, mut d, .Address)
+    if !gateway.server.waits_for_address(mut r, origin, f) { send(mut r, mut d, f, origin) }
+}
+
+/// Where to connect. Stops when that place is out of bounds, or when only TypeScript can tell.
+priv fn origin_of(mut r: gateway.server.Reactor, mut d: Download) -> u64 {
+    let .Some(target) = d.target else {
+        stop(mut d, "no address")
+        return gateway.server.NONE
+    }
+    let guarded = d.guarded && r.video.guards
+    let is_url = if d.job is .Some(job) { job.source is .Url(_) } else { false }
+    if guarded && is_url && !gateway.video_source.may_visit(target) { stop(mut d, "internal address") }
+    if guarded && gateway.config.literal(target.host, target.port) is .Some(addr) && gateway.video_source.is_private(addr.ip()) { stop(mut d, "internal address") }
+    // A proxy connects by itself, to addresses nobody has checked.
+    if guarded && r.proxy != gateway.server.NONE { stop(mut d, "proxy") }
+    if d.stop is .Some(_) { return gateway.server.NONE }
+    if r.proxy != gateway.server.NONE { return r.proxy }
+    if is_url && r.origins.len() >= MOST_ORIGINS && gateway.server.find_origin(r, target.host, target.port, target.secure, guarded) is .None {
+        stop(mut d, "too many hosts")
+        return gateway.server.NONE
+    }
+    gateway.server.origin_at(mut r, target.host, target.port, target.secure, guarded)
+}
+
+/// The address is known, or there is none a request may go to.
+pub fn on_address(mut r: gateway.server.Reactor, f: u64, known: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let held = enter(mut r, f)
+    if held.is_empty() { return }
+    if held[0].step is .Address {
+        if known {
+            let origin = origin_of(mut r, mut held[0])
+            send(mut r, mut held[0], f, origin)
+        } else {
+            stop(mut held[0], "no address")
+            hand_over(mut r, mut held[0], f)
+        }
+    }
+    leave(mut r, f, held)
+}
+
+priv fn send(mut r: gateway.server.Reactor, mut d: Download, f: u64, origin: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    to(r, mut d, .Upstream)
+    let .Some(target) = d.target else { return }
+    let .Some(job) = d.job else { return }
+    let .Some(l) = gateway.server.open_link(mut r, origin, f, r.video.idle_ms) else {
+        refuse(mut r, d, f, 502, UNREACHED)
+        return
+    }
+    let span = gateway.ids.hex_id(mut r.entropy, 8)
+    let flag = if d.sampled { "1" } else { "0" }
+    let place: str = if r.proxy == gateway.server.NONE { "" } else { "${if target.secure { "https" } else { "http" }}://${target.authority}" }
+    let tx = std.mem.replace(mut r.links[l].tx, std.bytes.Bytes.new())
+    tx.push_str("GET $place${target.path} HTTP/1.1\r\nhost: ${target.authority}\r\nconnection: keep-alive")
+    if !(job.source is .Url(_)) { tx.push_str("\r\nx-request-id: ${job.request_id}") }
+    tx.push_str(d.key_lines.before)
+    tx.push_str(d.range)
+    tx.push_str(d.key_lines.after)
+    // What `fetch` in Node.js sends, except that nothing here can undo compression. It asks caches on the way to
+    // stay out of it once there is a condition.
+    tx.push_str("\r\naccept: */*\r\naccept-language: *\r\nsec-fetch-mode: cors\r\nuser-agent: node")
+    if d.range.contains("\r\nIf-Range: ") { tx.push_str("\r\npragma: no-cache\r\ncache-control: no-cache") }
+    tx.push_str("\r\naccept-encoding: identity\r\nx-cloud-trace-context: ${d.trace_id}/${gateway.ids.hex_value(span)};o=$flag\r\ntraceparent: 00-${d.trace_id}-$span-0$flag\r\n\r\n")
+    r.links[l].tx = tx
+    if !gateway.server.send_link(mut r, l) { refuse(mut r, d, f, 502, UNREACHED) }
+}
+
+/// The provider's response head. Answers whether its body is wanted now.
+pub fn on_head(mut r: gateway.server.Reactor, l: u64, f: u64, head: http.ReplyHeadSpan) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let held = enter(mut r, f)
+    if held.is_empty() { return false }
+    take_head(mut r, mut held[0], l, f, head)
+    leave(mut r, f, held)
+    r.flights[f].live && r.flights[f].passes && r.flights[f].link == l
+}
+
+priv fn take_head(mut r: gateway.server.Reactor, mut d: Download, l: u64, f: u64, head: http.ReplyHeadSpan) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let is_url = if d.job is .Some(job) { job.source is .Url(_) } else { false }
+    let is_good = head.status >= 200 && head.status <= 299 && head.status != 204 && head.status != 205
+    if !is_good && head.status != 416 {
+        // `fetch` gives up on these itself: on a redirect it must not follow, and on a proxy's objection.
+        let is_error = head.status == 407 || (is_url && gateway.retry.is_redirect(head.status.to_u64()))
+        refuse(mut r, d, f, 502, if is_error { UNREACHED } else { TURNED_AWAY })
+        return
+    }
+    let lines = r.links[l].rx.view_of()[head.head_start..head.head_end]
+    let is_packed = if gateway.upstream.header(lines, "content-encoding") is .Some(kind) { kind.len() > 0 && !std.bytes.eq(kind, "identity") } else { false }
+    let is_clear = push_lines(mut d.lines, lines, if d.job is .Some(job) { job.content_type } else { "" })
+    if is_packed || !is_clear {
+        stop(mut d, "answer only TypeScript passes on")
+        hand_over(mut r, mut d, f)
+        return
+    }
+    d.status = head.status
+    r.links[l].rx.consume(head.body_start)
+    if is_good && d.job is .Some(job) && job.log_id is .Some(log_id) {
+        // TypeScript counts the download before it answers.
+        gateway.server.rest_link(mut r, l, true)
+        to(r, mut d, .Count)
+        r.outbox.push(.Query(gateway.pg_lane.Query {
+            reactor: r.id,
+            fetch: f,
+            gen: r.flights[f].gen,
+            sql: gateway.queries.COUNT_DOWNLOAD_SQL.clone(),
+            params: gateway.queries.download_params(log_id, r.now_ms),
+            is_count: true,
+        }))
+        return
+    }
+    open(mut r, d, f)
+}
+
+/// Appends the header lines of the provider that the client gets. False when one is there twice.
+priv fn push_lines(mut out: std.bytes.Bytes, lines: [u8], content_type: str) -> bool {
+    for name in PASSED_HEADERS {
+        let value = gateway.upstream.header(lines, name)
+        if value is .Some(_) && gateway.upstream.only_header(lines, name) is .None { return false }
+        let is_type = name == "content-type"
+        let text: [u8] = value ?? if is_type { std.bytes.of_str(content_type) } else { std.bytes.of_str("") }
+        if text.len() == 0 && !is_type { continue }
+        out.push_str(name)
+        out.push_str(": ")
+        out.push_bytes(text)
+        out.push_str("\r\n")
+    }
+    true
+}
+
+/// The download is counted, or Postgres could not do it.
+pub fn on_counted(mut r: gateway.server.Reactor, f: u64, done: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let held = enter(mut r, f)
+    if held.is_empty() { return }
+    if held[0].step is .Count {
+        if !done {
+            refuse(mut r, held[0], f, 500, UNCOUNTED)
+        } else if r.flights[f].link == gateway.server.NONE {
+            refuse(mut r, held[0], f, 502, UNREACHED)
+        } else {
+            open(mut r, held[0], f)
+            let l = r.flights[f].link
+            if r.flights[f].passes && l != gateway.server.NONE {
+                gateway.server.rest_link(mut r, l, false)
+                on_body(mut r, l, f)
+            }
+        }
+    }
+    leave(mut r, f, held)
+}
+
+/// Sends the response head. From here on the bytes only pass.
+priv fn open(mut r: gateway.server.Reactor, d: Download, f: u64) needs { std.sys.Net, std.sys.Poll } {
+    let c = r.flights[f].conn
+    if c == gateway.server.NONE {
+        gateway.flight.abandon(mut r, f)
+        return
+    }
+    let l = r.flights[f].link
+    let is_chunked = r.links[l].framing is .Chunked | .UntilClose
+    r.flights[f].sent = .Body
+    r.flights[f].passes = true
+    let tx = std.mem.replace(mut r.conns[c].tx, std.bytes.Bytes.new())
+    tx.reserve(gateway.server.PASS_BYTES)
+    push_status(mut tx, d.status)
+    tx.push_bytes(d.lines)
+    push_trace(mut tx, d, .None)
+    r.conns[c].tx = tx
+    push_ending(mut r, d, c)
+    if is_chunked { r.conns[c].tx.push_str("Transfer-Encoding: chunked\r\n") }
+    r.conns[c].tx.push_str("\r\n")
+}
+
+priv fn push_status(mut tx: std.bytes.Bytes, status: u16) {
+    let text = gateway.failure.status_text(status.to_u64())
+    tx.push_str("HTTP/1.1 $status ")
+    if text.is_empty() { tx.push_str("unknown") } else { tx.push_str(text) }
+    tx.push_str("\r\n")
+}
+
+priv fn push_trace(mut tx: std.bytes.Bytes, d: Download, headers: Option<gateway.limits.RateHeaders>) {
+    tx.push_str("x-cloud-trace-context: ${d.trace_id}/${gateway.ids.hex_value(d.span_id)};o=${if d.sampled { "1" } else { "0" }}\r\n")
+    gateway.limits.push_x_rate_limit_headers(mut tx, headers)
+    tx.push_str("x-trace-id: ${d.trace_id}\r\n")
+}
+
+/// The headers Node.js adds itself.
+priv fn push_ending(mut r: gateway.server.Reactor, d: Download, c: u64) {
+    let date = r.date.at(r.now_ms)
+    if r.cfg.debug_path { r.conns[c].tx.push_str("x-gateway-path: blood\r\n") }
+    r.conns[c].tx.push_str("Date: $date\r\n")
+    r.conns[c].keep = gateway.server.stays(r, c)
+    if r.conns[c].keep {
+        r.conns[c].tx.push_str("Connection: keep-alive\r\nKeep-Alive: timeout=${r.cfg.keep_alive_seconds}\r\n")
+    } else {
+        r.conns[c].tx.push_str("Connection: close\r\n")
+    }
+}
+
+/// Answers with an error of TypeScript's and ends the flight.
+priv fn refuse(mut r: gateway.server.Reactor, d: Download, f: u64, status: u16, message: str) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let l = r.flights[f].link
+    if l != gateway.server.NONE { gateway.server.drop_link(mut r, l) }
+    let c = r.flights[f].conn
+    if c == gateway.server.NONE {
+        gateway.flight.abandon(mut r, f)
+        return
+    }
+    r.flights[f].sent = .Body
+    let body = "{\"error\":{\"message\":\"$message\",\"type\":\"api_error\",\"param\":null,\"code\":null}}"
+    let tx = std.mem.replace(mut r.conns[c].tx, std.bytes.Bytes.new())
+    push_status(mut tx, status)
+    tx.push_str("cache-control: private, no-store\r\ncontent-type: application/json\r\n")
+    gateway.limits.push_rate_limit_headers(mut tx, d.headers)
+    push_trace(mut tx, d, d.headers)
+    tx.push_str("Content-Length: ${body.len()}\r\n")
+    r.conns[c].tx = tx
+    push_ending(mut r, d, c)
+    r.conns[c].tx.push_str("\r\n$body")
+    gateway.flight.end(mut r, f)
+}
+
+// The bytes
+
+priv const LAST_CHUNK: str = "0\r\n\r\n"
+
+/// Passes on what has arrived of the body. One without a length goes out in chunks.
+pub fn on_body(mut r: gateway.server.Reactor, l: u64, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let c = r.flights[f].conn
+    let state = if r.links[l].framing is .Chunked | .UntilClose {
+        r.scratch.clear()
+        let found = r.links[l].take_body(mut r.scratch)
+        if r.scratch.len() > 0 {
+            r.conns[c].tx.push_hex(r.scratch.len(), 0, .Lower)
+            r.conns[c].tx.push_str("\r\n")
+            r.conns[c].tx.push_bytes(r.scratch)
+            r.conns[c].tx.push_str("\r\n")
+        }
+        if found is .Done { r.conns[c].tx.push_str(LAST_CHUNK) }
+        found
+    } else {
+        r.links[l].take_body(mut r.conns[c].tx)
+    }
+    match state {
+        .More => goes_on(mut r, l, c),
+        .Done => {
+            gateway.server.release_link(mut r, l)
+            gateway.flight.end(mut r, f)
+        },
+        .Bad => {
+            gateway.server.drop_link(mut r, l)
+            cut(mut r, f)
+        },
+    }
+}
+
+/// The connection into whose buffer the next bytes of link `l` can be read as they are: a video whose length is
+/// known passes without a copy in between. `NONE` for every other link.
+pub fn straight(r: gateway.server.Reactor, l: u64) -> u64 {
+    let f = r.links[l].owner
+    if f == gateway.server.NONE || !r.flights[f].passes || r.flights[f].link != l || r.flights[f].gen != r.links[l].owner_gen { return gateway.server.NONE }
+    if r.links[l].framing is .Sized && r.links[l].rx.is_empty() { r.flights[f].conn } else { gateway.server.NONE }
+}
+
+/// `n` bytes of link `l` were read right into the buffer of connection `c`.
+pub fn passed(mut r: gateway.server.Reactor, l: u64, c: u64, n: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let left = r.links[l].left
+    if n < left {
+        r.links[l].left = left - n
+        goes_on(mut r, l, c)
+        return
+    }
+    if n > left {
+        // More than was announced. A connection that does this is not used again.
+        let whole = r.conns[c].tx.len() - (n - left)
+        r.conns[c].tx.truncate(whole)
+        r.links[l].keep = false
+    }
+    let f = r.links[l].owner
+    gateway.server.release_link(mut r, l)
+    gateway.flight.end(mut r, f)
+}
+
+/// Sends what is there and gives the provider time for more.
+priv fn goes_on(mut r: gateway.server.Reactor, l: u64, c: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    r.links[l].deadline_ns = r.now_ns + r.video.idle_ms * 1_000_000
+    gateway.server.flush_conn(mut r, c)
+}
+
+/// The provider closed a response that has no length of its own: that is its end.
+pub fn on_close(mut r: gateway.server.Reactor, l: u64, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    r.links[l].keep = false
+    gateway.server.release_link(mut r, l)
+    let c = r.flights[f].conn
+    r.conns[c].tx.push_str(LAST_CHUNK)
+    gateway.flight.end(mut r, f)
+}
+
+/// Ends a response in the middle, so that the client sees that it is not whole.
+priv fn cut(mut r: gateway.server.Reactor, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let c = r.flights[f].conn
+    gateway.server.flush_conn(mut r, c)
+    if r.conns[c].live && r.conns[c].flight == f { gateway.server.close_conn(mut r, c) }
+}
+
+// Events from outside
+
+/// The link to the provider broke.
+pub fn upstream_failed(mut r: gateway.server.Reactor, f: u64, cause: gateway.failure.Cause) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if r.flights[f].passes {
+        cut(mut r, f)
+        return
+    }
+    let held = enter(mut r, f)
+    if held.is_empty() { return }
+    // While the download is being counted, [[on_counted]] will find out.
+    if held[0].step is .Upstream {
+        if cause is .Unsecured {
+            stop(mut held[0], "provider without TLS 1.3")
+            hand_over(mut r, mut held[0], f)
+        } else {
+            refuse(mut r, held[0], f, 502, UNREACHED)
+        }
+    }
+    leave(mut r, f, held)
+}
+
+/// Redis or Postgres did not answer.
+pub fn read_failed(mut r: gateway.server.Reactor, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    gateway.flight.forget_answers(mut r, f)
+    let held = enter(mut r, f)
+    if held.is_empty() { return }
+    if held[0].step is .HandOver {
+        gateway.fallback.start(mut r, f)
+    } else {
+        stop(mut held[0], "no answer")
+        hand_over(mut r, mut held[0], f)
+    }
+    leave(mut r, f, held)
+}
+
+/// The client hung up. Answers whether the flight goes on without it: TypeScript only notices once it has bytes to
+/// send, so until then the provider is called and the download counts.
+pub fn client_gone(mut r: gateway.server.Reactor, f: u64) -> bool {
+    if r.flights[f].passes { return false }
+    if r.flights[f].video.get_view(0) is .Some(d) { return !(d.step is .HandOver) }
+    r.flights[f].left = true
+    true
+}
+
+/// Once a second: gives up on answers that do not come, and does not blame the provider for a slow client.
+pub fn sweep(mut r: gateway.server.Reactor, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if r.flights[f].passes {
+        let l = r.flights[f].link
+        if l != gateway.server.NONE && r.links[l].paused { r.links[l].deadline_ns = r.now_ns + r.video.idle_ms * 1_000_000 }
+        return
+    }
+    let waited: i64 = 0
+    let is_connecting = false
+    if r.flights[f].video.get_view(0) is .Some(d) {
+        waited = r.now_ms - d.stepped_ms
+        is_connecting = d.step is .Address
+    }
+    if r.flights[f].pending > 0 && waited > PATIENCE_MS {
+        read_failed(mut r, f)
+    } else if is_connecting && waited > r.cfg.connect_timeout_ms.to_i64() {
+        on_address(mut r, f, false)
+    }
+}

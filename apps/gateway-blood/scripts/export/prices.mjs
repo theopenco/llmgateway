@@ -28,11 +28,12 @@ const PRICED = new Set([
 	"serviceTiers",
 	"serviceTierMultipliers",
 	"serviceTierRegions",
+	"imageOutputPrice",
+	"imageInputPrice",
 ]);
 
-/** Billed only for images and audio, which the Blood path defers. */
+/** Billed only for images sent in and audio, which the Blood path defers. */
 const DEFERRED = new Set([
-	"imageInputPrice",
 	"cachedImageInputPrice",
 	"inputAudioPrice",
 	"cachedInputAudioPrice",
@@ -95,6 +96,21 @@ function billedEntry(model, mapping) {
 	);
 }
 
+/**
+ * What images cost of which a chat did not ask for a size: the price of a token, how many an image has
+ * when the provider does not say, and the price of a token of the images the provider says it read.
+ */
+function imagesOf(model, entry) {
+	if (!model.output?.includes("image")) {
+		return undefined;
+	}
+	return {
+		output: entry.imageOutputPrice,
+		tokensPerImage: entry.imageOutputTokensByResolution?.default,
+		input: entry.imageInputPrice,
+	};
+}
+
 /** The rates of one context-length band in one period, as `getPricingForTokenCount` picks them. */
 function ratesOf(entry, tier, period) {
 	const schedule = entry.peakPricing;
@@ -133,7 +149,6 @@ export function describe(model, mapping) {
 	const tiers = entry?.pricingTiers?.length ? entry.pricingTiers : [undefined];
 	if (
 		entry === undefined ||
-		(model.output ?? ["text"]).some((kind) => kind !== "text") ||
 		Object.entries(entry).some(
 			([key, value]) =>
 				value !== undefined &&
@@ -173,8 +188,21 @@ export function describe(model, mapping) {
 	const request = String(entry.requestPrice ?? "0");
 	const contentFilter = String(entry.contentFilterPrice ?? "0");
 	const webSearch = entry.webSearchPrice && String(entry.webSearchPrice);
+	const images = imagesOf(model, entry);
+	if (
+		images &&
+		!(
+			Number(images.output) > 0 &&
+			Number.isSafeInteger(images.tokensPerImage) &&
+			entry.cachedImageInputPrice === undefined
+		)
+	) {
+		return undefined;
+	}
 	const amounts = [
 		request,
+		images?.output ?? "0",
+		images?.input ?? "0",
 		webSearch ?? "0",
 		contentFilter,
 		...Object.values(tierMultipliers),
@@ -195,6 +223,7 @@ export function describe(model, mapping) {
 		webSearch,
 		contentFilter,
 		...tierMultipliers,
+		images,
 		maxOutput: entry.maxOutput,
 		contextSize: entry.contextSize,
 		schedule: peakPricing && {

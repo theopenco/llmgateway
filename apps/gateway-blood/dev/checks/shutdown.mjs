@@ -177,7 +177,7 @@ for (const [name, launch] of Object.entries(gateways)) {
 		let exit;
 		child.on("exit", (code, signal) => (exit = signal ?? code));
 		let ready = false;
-		for (let i = 0; i < 100 && !ready; i++) {
+		for (let i = 0; i < 400 && !ready; i++) {
 			ready = await fetch("http://127.0.0.1:14271/livez").then(
 				(response) => response.ok,
 				() => false,

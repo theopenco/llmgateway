@@ -94,7 +94,9 @@ const run = async (body, answer) => {
 			.map((row) => JSON.parse(row))
 			.find((row) => row.requestId === id && !row.retried);
 		if (log) {
-			return { ...response, sent: seen, log };
+			// The prompt of an image is also sent to a moderation, since the organization is new.
+			const sent = seen.filter(({ url }) => /enerateContent\b/.test(url));
+			return { ...response, sent, log };
 		}
 	}
 	throw new Error(`no log row: ${response.status} ${response.client}`);
@@ -124,13 +126,19 @@ for (let attempt = 0; ; attempt++) {
 	await sleep(500);
 }
 
+const writesImages = ({ output = [] }) => output.join() === "text,image";
 /** One route per kind of mapping there is. */
 const routes = [];
 const kinds = new Set();
 for (const model of models) {
 	for (const mapping of model.providers) {
 		const active = !mapping.deactivatedAt || mapping.deactivatedAt > new Date();
-		if (model.output || !active || !PROVIDERS[mapping.providerId]) {
+		if (
+			(model.output &&
+				(!writesImages(model) || mapping.providerId === "quartz")) ||
+			!active ||
+			!PROVIDERS[mapping.providerId]
+		) {
 			continue;
 		}
 		const traits = await describe(model, mapping);
@@ -179,6 +187,11 @@ for (const [name, body, signatures = {}] of cases.requests) {
 			{ ...body, model: route.label },
 			body.stream ? defaultStream : defaultAnswer,
 		);
+		// Models with images do little else.
+		if (result.status === 400 && writesImages(route.model)) {
+			indexes.push(null);
+			continue;
+		}
 		if (result.status !== 200 || result.sent.length !== 1) {
 			throw new Error(
 				`${name} ${route.label}: ${result.status} ${result.client}`,
@@ -292,6 +305,8 @@ const logFields = (log) =>
 				"requestCost",
 				"webSearchCost",
 			],
+			...["imageInputTokens", "imageOutputTokens"],
+			...["imageInputCost", "imageOutputCost"],
 			...[
 				"contentFilterCost",
 				"cost",
@@ -328,6 +343,18 @@ for (const [label, limit] of LABELS) {
 		answers.push(await record(label, name, false, JSON.stringify(value)));
 	}
 	for (const [name, events] of cases.streams.slice(0, limit)) {
+		streams.push(await record(label, name, true, events));
+	}
+}
+const IMAGE_LABELS = [
+	["google-vertex/gemini-3-pro-image", Infinity],
+	["google-ai-studio/gemini-2.5-flash-image", 6],
+];
+for (const [label, limit] of IMAGE_LABELS) {
+	for (const [name, value] of cases.imageAnswers.slice(0, limit)) {
+		answers.push(await record(label, name, false, JSON.stringify(value)));
+	}
+	for (const [name, events] of cases.imageStreams.slice(0, limit)) {
 		streams.push(await record(label, name, true, events));
 	}
 }

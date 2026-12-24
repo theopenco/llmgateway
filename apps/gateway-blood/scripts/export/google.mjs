@@ -19,6 +19,10 @@ const KNOWN = new Set([
 	...["inputAudioPrice", "cachedInputAudioPrice"],
 	...["contextSize", "maxOutput", "minCacheableTokens", "streaming"],
 	...["reasoning", "reasoningEfforts", "reasoningMaxTokens"],
+	...["imageInputPrice", "imageInputTokensByResolution", "maxInputImages"],
+	...["imageOutputPrice", "imageOutputTokensByResolution"],
+	...["supportedAspectRatios", "supportedImageResolutions", "svgOutput"],
+	...["supportsImageEdit", "supportsTransparentBackground"],
 	...["vision", "audio", "document", "tools", "webSearch"],
 	...["jsonOutput", "jsonOutputSchema"],
 	...["serviceTiers", "serviceTierRegions", "serviceTierMultipliers"],
@@ -148,7 +152,6 @@ export async function requestBody(model, mapping, messages, options = {}) {
 /** `wireTraits` of a mapping, or `undefined` when TypeScript does something the module does not. */
 export async function describe(model, mapping) {
 	if (
-		mapping.reasoning !== true ||
 		Object.keys(mapping).some(
 			(key) => mapping[key] !== undefined && !KNOWN.has(key),
 		)
@@ -159,8 +162,9 @@ export async function describe(model, mapping) {
 		await requestBody(model, mapping, MESSAGES, options);
 	const plain = await send({});
 	const thinking = plain.generationConfig?.thinkingConfig;
+	const thinks = mapping.reasoning === true;
 	const efforts = await Promise.all(
-		EFFORTS.map(async (name) => ({
+		(thinks ? EFFORTS : []).map(async (name) => ({
 			name,
 			config: JSON.stringify(
 				(await send({ reasoning_effort: name })).generationConfig
@@ -218,13 +222,15 @@ export async function describe(model, mapping) {
 			topP: 0.9,
 			...(stopSequences && { stopSequences: ["x"] }),
 			...(seed !== undefined && { seed: 7 }),
-			thinkingConfig: { includeThoughts: true, thinkingBudget: 1000 },
+			...(thinks && {
+				thinkingConfig: { includeThoughts: true, thinkingBudget: 1000 },
+			}),
 		},
 		safetySettings: SAFETY,
 	};
 	// Key order is part of the bytes sent.
 	if (
-		thinking === undefined ||
+		(thinking !== undefined) !== thinks ||
 		JSON.stringify(everything) !== JSON.stringify(expected) ||
 		formatted.responseMimeType !== "application/json"
 	) {
@@ -232,7 +238,7 @@ export async function describe(model, mapping) {
 	}
 	return {
 		standardSchemas: isDeepStrictEqual(formatted.responseJsonSchema, schema),
-		thinking: JSON.stringify(thinking),
+		thinking: JSON.stringify(thinking) ?? "",
 		efforts,
 		takesBudget: mapping.reasoningMaxTokens === true,
 		choices,

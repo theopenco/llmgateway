@@ -34,7 +34,7 @@ pub struct Mapping {
     /// Whether every property the catalogue sets on this mapping is one the Blood path implements.
     /// Requests for any other mapping are deferred to the TypeScript gateway.
     pub native: bool = false,
-    /// What routing knows about it. `None` for a model that does more than text.
+    /// What routing knows about it. `None` for a model that answers with sound or video, or through an image API.
     pub routing: Option<gateway.scores.Facts> = .None,
     pub wire: Wire = .OpenAi,
     /// Whether a stream arrives in Amazon's binary frames instead of server-sent events.
@@ -66,6 +66,8 @@ pub struct Model {
     pub free: bool = false,
     pub providers: Vec<Mapping> = [],
     pub native: bool = false,
+    /// Whether it answers with images, which takes a slot of the organization's image budget too.
+    pub emits_images: bool = false,
 }
 
 /// One upstream provider and where its credentials come from.
@@ -255,6 +257,9 @@ pub struct Usage {
     pub cache_write_1h_tokens: Option<u64> = .None,
     /// Those kept for five minutes, if the provider tells them apart. Logged, but not billed by.
     pub cache_write_5m_tokens: Option<u64> = .None,
+    /// Prompt tokens of images, and tokens of the images answered with, if the provider tells them apart.
+    pub image_input_tokens: Option<u64> = .None,
+    pub image_output_tokens: Option<u64> = .None,
 }
 
 /// The result of `calculateCosts` plus the data storage cost. `None` prints as `null`.
@@ -268,6 +273,11 @@ pub struct Costs {
     /// How many web searches that pays for.
     pub searches: u64 = 0,
     pub content_filter: Option<f64> = .None,
+    /// Parts of `input` and `output`, for a model that answers with images.
+    pub image_input: Option<f64> = .None,
+    pub image_output: Option<f64> = .None,
+    pub image_input_tokens: Option<u64> = .None,
+    pub image_output_tokens: Option<u64> = .None,
     pub total: Option<f64> = .None,
     pub prompt_tokens: Option<u64> = .None,
     pub completion_tokens: Option<u64> = .None,

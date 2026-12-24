@@ -722,6 +722,170 @@ const event = (value) => `data: ${JSON.stringify(value)}\r\n\r\n`;
 const chunk = (parts, over = {}, counts = {}) =>
 	answer(parts, { finishReason: undefined, ...over }, counts);
 
+const PIXEL =
+	"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+const image = (data = PIXEL, extra = {}, mimeType = "image/png") => ({
+	inlineData: { mimeType, data },
+	...extra,
+});
+/** The counts of an answer with an image, as Google tells them apart. */
+const imageUsage = (tokens = 1290, over = {}) => ({
+	candidatesTokenCount: tokens + 5,
+	totalTokenCount: tokens + 17,
+	candidatesTokensDetails: [
+		{ modality: "TEXT", tokenCount: 5 },
+		{ modality: "IMAGE", tokenCount: tokens },
+	],
+	...over,
+});
+const uncounted = { usageMetadata: undefined };
+
+/** `[name, whole answer]` of models that answer with images. */
+export const imageAnswers = [
+	["image", answer([image()], {}, imageUsage())],
+	[
+		"image between texts",
+		answer([{ text: "Here: " }, image(), { text: " 😀" }], {}, imageUsage()),
+	],
+	[
+		"several images",
+		answer([image(), image("AAAA", {}, "image/jpeg"), image("AAA=")]),
+	],
+	[
+		"thought image",
+		answer(
+			[
+				{ text: "hm", thought: true },
+				image("AAAA", { thought: true }),
+				image(),
+			],
+			{},
+			imageUsage(1120, { thoughtsTokenCount: 30, totalTokenCount: 1167 }),
+		),
+	],
+	["thought image alone", answer([image("AAAA", { thought: true })])],
+	[
+		"signed image",
+		answer(
+			[{ text: "a" }, image(PIXEL, { thoughtSignature: "c2ln" })],
+			{},
+			imageUsage(),
+		),
+	],
+	["image without counts", { ...answer([image()]), ...uncounted }],
+	[
+		"text and image without counts",
+		{ ...answer([{ text: "Look at this" }, image()]), ...uncounted },
+	],
+	[
+		"image without candidate counts",
+		answer(
+			[{ text: "Look at this" }, image()],
+			{},
+			{ candidatesTokenCount: undefined, totalTokenCount: 12 },
+		),
+	],
+	["blank text and image", answer([{ text: " " }, image()])],
+	["image without a type", answer([{ inlineData: { data: "AAAA" } }])],
+	[
+		"image of no type",
+		answer([{ inlineData: { mimeType: null, data: "AAAA" } }]),
+	],
+	[
+		"image that is null",
+		answer([{ inlineData: { mimeType: "image/png", data: null } }]),
+	],
+	["image without data", answer([{ inlineData: { mimeType: "image/png" } }])],
+	["empty image", answer([image("")])],
+	["escapes in an image", answer([image('A\\"\n😀A', {}, 'image/"x"')])],
+	["no image", answer([{ text: "I cannot draw that." }])],
+	["image refused", answer([], { finishReason: "IMAGE_SAFETY" }, {})],
+	["image cut short", answer([image()], { finishReason: "MAX_TOKENS" })],
+	[
+		"image counted in the prompt",
+		answer(
+			[image()],
+			{},
+			imageUsage(1290, {
+				promptTokensDetails: [
+					{ modality: "TEXT", tokenCount: 4 },
+					{ modality: "IMAGE", tokenCount: 8 },
+				],
+			}),
+		),
+	],
+	[
+		"cached image tokens",
+		answer(
+			[image()],
+			{},
+			imageUsage(1290, {
+				cachedContentTokenCount: 6,
+				cacheTokensDetails: [{ modality: "IMAGE", tokenCount: 6 }],
+			}),
+		),
+	],
+];
+
+const imageEvents = imageAnswers.map(([name, value]) => [name, event(value)]);
+const drawn = event(chunk([image()], {}, imageUsage()));
+const last = event(answer([{ text: "Done." }], {}, imageUsage()));
+const uncountedEvent = (parts, over) =>
+	event({ ...chunk(parts, over), ...uncounted });
+
+/** `[name, events]` of models that answer with images. */
+export const imageStreams = [
+	["image, then the end", drawn + last],
+	[
+		"text, image, text",
+		event(chunk([{ text: "Here: " }], {}, { candidatesTokenCount: 2 })) +
+			drawn +
+			last,
+	],
+	["an image per event", drawn + drawn + drawn + last],
+	[
+		"images without counts",
+		uncountedEvent([{ text: "Look" }]) +
+			uncountedEvent([image()]) +
+			uncountedEvent([image("AAAA")]) +
+			uncountedEvent([], { finishReason: "STOP" }),
+	],
+	[
+		"image without counts",
+		uncountedEvent([image()]) + uncountedEvent([], { finishReason: "STOP" }),
+	],
+	[
+		"image without candidate counts",
+		event(
+			chunk(
+				[{ text: "Look" }, image()],
+				{},
+				{ candidatesTokenCount: undefined, totalTokenCount: 12 },
+			),
+		) +
+			event(
+				answer(
+					[],
+					{},
+					{ candidatesTokenCount: undefined, totalTokenCount: 12 },
+				),
+			),
+	],
+	["cut after an image", drawn],
+	["cut in an image", drawn + drawn.slice(0, 180)],
+	["cut in the first image", drawn.slice(0, 180)],
+	[
+		"an error after an image",
+		drawn +
+			event({
+				error: { code: 503, message: "overloaded", status: "UNAVAILABLE" },
+			}),
+	],
+	["end marker after an image", `${drawn}${last}data: [DONE]\n\n`],
+	["end marker without a reason", `${drawn}data: [DONE]\n\n`],
+	...imageEvents,
+];
+
 /** `[name, events]` */
 export const streams = [
 	[

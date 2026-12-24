@@ -86,6 +86,8 @@ pub struct Organization {
     /// Trust tier pinned by an admin.
     pub trust_tier_override: Option<i64> = .None,
     pub content_filter_exempt: bool = false,
+    /// An admin decided that the content filter never blocks it.
+    pub content_filter_log_only: bool = false,
 }
 
 const KEY_ID: u64 = index_of(API_KEY_COLUMNS, "id")
@@ -139,6 +141,7 @@ const ORG_BLOCK_REASON: u64 = index_of(ORGANIZATION_COLUMNS, "block_reason")
 const ORG_RISK_FLAGGED: u64 = index_of(ORGANIZATION_COLUMNS, "risk_flagged")
 const ORG_TIER_OVERRIDE: u64 = index_of(ORGANIZATION_COLUMNS, "trust_tier_override")
 const ORG_FILTER_EXEMPT: u64 = index_of(ORGANIZATION_COLUMNS, "content_filter_exempt")
+const ORG_FILTER_LOG_ONLY: u64 = index_of(ORGANIZATION_COLUMNS, "content_filter_log_only")
 const ORG_KIND: u64 = index_of(ORGANIZATION_COLUMNS, "kind")
 const ORG_DEV_PLAN: u64 = index_of(ORGANIZATION_COLUMNS, "dev_plan")
 const ORG_CHAT_PLAN: u64 = index_of(ORGANIZATION_COLUMNS, "chat_plan")
@@ -373,6 +376,7 @@ pub fn organization(rows: std.json.DocNode) -> Read<Organization> {
                     retention_level,
                     trust_tier_override,
                     content_filter_exempt: is_true(row, ORG_FILTER_EXEMPT),
+                    content_filter_log_only: is_true(row, ORG_FILTER_LOG_ONLY),
                 })
             }
         }
@@ -498,6 +502,44 @@ pub fn content_filter(rows: std.json.DocNode, provider: str, exempt: bool) -> Ga
         return .Defer("content filter")
     }
     .Pass
+}
+
+/// Whether the images of an answer can be passed on unseen.
+pub enum ImageGate {
+    Pass,
+    Defer(str),
+    /// Only if the organization has spent at least this much, in dollars.
+    Spent(f64),
+}
+
+/// Reads the same settings for a model that answers with images: such images can be screened and hashed, and
+/// an organization that is young or spent little cannot ask for sexual ones, which is on by default where
+/// `hosted`.
+pub fn image_gate(rows: std.json.DocNode, organization: Organization, hosted: bool, now_ms: i64) -> ImageGate {
+    let stored: Option<str> = if rows.at(0) is .Some(row) { text(row, 0) } else { .None }
+    let json: str = stored ?? "{}"
+    let doc = std.json.Doc.parse(json) catch { std.json.Bad { .. } => return .Defer("content filter settings") }
+    let none = std.json.Doc.parse("{}") catch { std.json.Bad { .. } => return .Defer("content filter settings") }
+    let root = if gateway.filter_settings.is_valid(doc.root()) { doc.root() } else { none.root() }
+    if flag_in(root, "storeImageHashes", false) { return .Defer("image hashes") }
+    if organization.content_filter_exempt { return .Pass }
+    if root.get("imageSafety") is .Some(safety) && flag_in(safety, "enabled", false) { return .Defer("image safety") }
+    if !flag_in(root, "enabled", true) { return .Pass }
+    let days: f64 = 30.0
+    let least: f64 = 100.0
+    let is_on = hosted
+    if root.get("lowTrustSexualImages") is .Some(policy) {
+        is_on = flag_in(policy, "enabled", hosted)
+        if policy.get("maxOrgAgeDays") is .Some(value) { days = value.as_f64() ?? days }
+        if policy.get("minLifetimeSpend") is .Some(value) { least = value.as_f64() ?? least }
+    }
+    if !is_on || organization.enterprise || organization.trust_tier_override is .Some(_) || organization.content_filter_log_only { return .Pass }
+    if (now_ms - organization.created_at_ms).to_f64() < days * 86_400_000.0 { return .Defer("images for a new organization") }
+    .Spent(least)
+}
+
+priv fn flag_in(node: std.json.DocNode, field: str, fallback: bool) -> bool {
+    if node.get(field) is .Some(value) { value.as_bool() ?? fallback } else { fallback }
 }
 
 priv fn lists(settings: std.json.DocNode, field: str, provider: str) -> bool {

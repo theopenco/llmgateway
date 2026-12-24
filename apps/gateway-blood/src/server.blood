@@ -14,6 +14,10 @@ priv const MAX_PIPELINED: u64 = 262_144
 /// Unsent response bytes at which the upstream is paused, and at which it resumes.
 priv const TX_HIGH: u64 = 1_048_576
 priv const TX_LOW: u64 = 131_072
+/// The same for a video, and the buffer it passes through: one that is kept from one block to the next.
+priv const PASS_HIGH: u64 = 131_072
+priv const PASS_LOW: u64 = 65_536
+pub const PASS_BYTES: u64 = 262_144
 priv const SWEEP_NS: u64 = 1_000_000_000
 /// The process, or the whole system, has no descriptor left.
 priv const EMFILE: i32 = 24
@@ -26,6 +30,8 @@ priv const DRAIN_NS: u64 = 2_000_000_000
 priv const DRAIN_BYTES: u64 = 4_096
 /// Once stopping, how long a connection stays open after its last answer. TypeScript looks for unused ones this often.
 priv const UNUSED_NS: u64 = 100_000_000
+/// How long the address of a guarded origin counts as new.
+priv const GUARDED_NS: u64 = 1_000_000_000
 /// How long each step of a spend hold may take before the request goes on without one.
 priv const HOLD_NS: u64 = 250_000_000
 /// How long a request waits to hear whose turn it is among several keys, before it takes them in their order.
@@ -86,6 +92,7 @@ pub struct Timer {
 pub struct Reactor {
     pub id: u64,
     pub cfg: gateway.config.Config,
+    pub video: gateway.video_source.Settings,
     pub catalogue: gateway.catalogue.Catalogue,
     /// The parts of [[gateway.route.Table]].
     pub routes: Vec<gateway.types.Route>,
@@ -218,6 +225,9 @@ pub fn close_conn(mut r: Reactor, c: u64) needs { std.sys.Net, std.sys.Poll, std
     r.conns[c].live = false
     r.conns[c].fd = -1
     r.conns[c].gen = gateway.net.next_gen(r.conns[c].gen)
+    if f != NONE && r.flights[f].mode is .Native && !r.flights[f].is_over {
+        r.flights[f].asked = if r.conns[c].decoded.len() > 0 { std.mem.take(mut r.conns[c].decoded) } else { std.mem.take(mut r.conns[c].rx) }
+    }
     gateway.net.reuse(mut r.conns[c].rx)
     gateway.net.reuse(mut r.conns[c].decoded)
     gateway.net.reuse(mut r.conns[c].tx)
@@ -271,6 +281,11 @@ pub fn flush_conn(mut r: Reactor, c: u64) needs { std.sys.Net, std.sys.Poll, std
             }
         },
         .Blocked => {
+            // A slow client may take a long response without ever having all of what is there.
+            if r.conns[c].sent > TX_HIGH {
+                let sent = std.mem.replace(mut r.conns[c].sent, 0)
+                r.conns[c].tx.consume(sent)
+            }
             // What a client sends after its last request is not read, so it must not wake the loop.
             let deaf = r.conns[c].deaf || r.conns[c].closing
             if !r.conns[c].writing || deaf != r.conns[c].deaf {
@@ -288,12 +303,11 @@ pub fn flush_conn(mut r: Reactor, c: u64) needs { std.sys.Net, std.sys.Poll, std
     if f != NONE && r.flights[f].link != NONE {
         let backlog = r.conns[c].tx.len() - r.conns[c].sent
         let l = r.flights[f].link
-        if backlog > TX_HIGH && !r.links[l].paused {
-            r.links[l].paused = true
-            link_interest(mut r, l)
-        } else if backlog < TX_LOW && r.links[l].paused {
-            r.links[l].paused = false
-            link_interest(mut r, l)
+        let (high, low) = if r.flights[f].mode is .Video { (PASS_HIGH, PASS_LOW) } else { (TX_HIGH, TX_LOW) }
+        if backlog > high && !r.links[l].paused {
+            rest_link(mut r, l, true)
+        } else if backlog < low && r.links[l].paused {
+            rest_link(mut r, l, false)
         }
     }
 }
@@ -323,7 +337,7 @@ pub fn on_client(mut r: Reactor, c: u64, ev: std.sys.PollEvent) needs { std.sys.
         // that is not served here it decides itself. TLS cannot tell it, so there the client is gone.
         .Ended => {
             let f = r.conns[c].flight
-            let is_passed_on = f != NONE && !(r.flights[f].mode is .Native)
+            let is_passed_on = f != NONE && r.flights[f].mode is .Deferred | .Tunnel
             if is_passed_on && !(r.fallback != NONE && r.origins[r.fallback].secure) {
                 r.conns[c].is_half = true
                 r.conns[c].deaf = true
@@ -484,12 +498,17 @@ pub fn finish_response(mut r: Reactor, c: u64) needs { std.sys.Net, std.sys.Poll
 
 // Upstream links
 
-/// The place `host:port`, registered on first use. Unless `host` is a literal its address is looked up
-/// in the background; see [[waits_for_address]].
-pub fn origin_at(mut r: Reactor, host: str, port: u16, secure: bool) -> u64 {
+pub fn find_origin(r: Reactor, host: str, port: u16, secure: bool, guarded: bool) -> Option<u64> {
     for o in 0..r.origins.len() {
-        if r.origins[o].port == port && r.origins[o].secure == secure && r.origins[o].host == host { return o }
+        if r.origins[o].port == port && r.origins[o].secure == secure && r.origins[o].guarded == guarded && r.origins[o].host == host { return .Some(o) }
     }
+    .None
+}
+
+/// The place `host:port`, registered on first use. Unless `host` is a literal its address is looked up
+/// in the background; see [[waits_for_address]]. A `guarded` one shares no connection with one that is not.
+pub fn origin_at(mut r: Reactor, host: str, port: u16, secure: bool, guarded: bool = false) -> u64 {
+    if find_origin(r, host, port, secure, guarded) is .Some(known) { return known }
     let addrs: Vec<std.sys.SocketAddr> = if gateway.config.literal(host, port) is .Some(addr) { [addr] } else { [] }
     if host == "localhost" && gateway.config.literal("::1", port) is .Some(other) { addrs.push(other) }
     let is_asking = addrs.is_empty()
@@ -502,6 +521,7 @@ pub fn origin_at(mut r: Reactor, host: str, port: u16, secure: bool) -> u64 {
         port,
         secure,
         is_literal: !is_asking,
+        guarded,
         addrs,
         resolved_ns: r.now_ns,
         is_asking,
@@ -513,8 +533,10 @@ pub fn origin_at(mut r: Reactor, host: str, port: u16, secure: bool) -> u64 {
 /// Whether flight `f` has to wait until the address of `origin` is known. It is resumed through
 /// [[gateway.flight.on_address]].
 pub fn waits_for_address(mut r: Reactor, origin: u64, f: u64) -> bool {
-    if !r.origins[origin].addrs.is_empty() && !(r.origins[origin].secure && r.wants_trust) { return false }
-    if r.origins[origin].addrs.is_empty() { ask_address(mut r, origin) }
+    // Where a provider named the host, TypeScript asks DNS before every new connection.
+    let is_old = r.origins[origin].guarded && !r.origins[origin].is_literal && r.origins[origin].idle.is_empty() && r.now_ns - r.origins[origin].resolved_ns > GUARDED_NS
+    if !r.origins[origin].addrs.is_empty() && !is_old && !(r.origins[origin].secure && r.wants_trust) { return false }
+    if r.origins[origin].addrs.is_empty() || is_old { ask_address(mut r, origin) }
     r.origins[origin].waiting.push(gateway.upstream.Waiting { flight: f, gen: r.flights[f].gen })
     true
 }
@@ -535,8 +557,9 @@ pub fn on_address(mut r: Reactor, origin: u64, addrs: Vec<std.sys.SocketAddr>) n
         return
     }
     r.origins[origin].is_asking = false
+    let is_internal = r.origins[origin].guarded && addrs.any({ addr => gateway.video_source.is_private(addr.ip()) })
     if !addrs.is_empty() {
-        r.origins[origin].addrs = addrs.clone()
+        r.origins[origin].addrs = if is_internal { [] } else { addrs.clone() }
         for l in r.origins[origin].idle.clone() { if !is_current(r, l) { drop_link(mut r, l) } }
         let links = r.links
         r.origins[origin].idle.retain { l => links[l].phase is .Idle && links[l].origin == origin }
@@ -732,6 +755,12 @@ priv fn dial_next(mut r: Reactor, l: u64) -> bool needs { std.sys.Net, std.sys.P
     r.links[l].gen = gateway.net.next_gen(r.links[l].gen)
     r.links[l].tried += 1
     attach(mut r, l, fd)
+}
+
+/// Stops reading from a link, or goes on with it.
+pub fn rest_link(mut r: Reactor, l: u64, rests: bool) needs { std.sys.Poll } {
+    r.links[l].paused = rests
+    link_interest(mut r, l)
 }
 
 priv fn link_interest(mut r: Reactor, l: u64) needs { std.sys.Poll } {
@@ -937,16 +966,35 @@ pub fn on_link(mut r: Reactor, l: u64, ev: std.sys.PollEvent) needs { std.sys.Ne
     }
     if r.links[l].tls == gateway.secure.PLAIN {
         if !r.links[l].paused {
-            let got = gateway.net.read(r.links[l].fd, mut r.links[l].rx, gateway.net.READ_BYTES)
-            arrived(mut r, l, got)
+            let c = gateway.video.straight(r, l)
+            if c == NONE {
+                let got = gateway.net.read(r.links[l].fd, mut r.links[l].rx, gateway.net.READ_BYTES)
+                arrived(mut r, l, got)
+            } else {
+                pass(mut r, l, c)
+            }
         }
         return
     }
     let gen = r.links[l].gen
     while r.links[l].gen == gen && r.links[l].phase is .Busy && !r.links[l].paused {
-        let got = gateway.secure.read(r.links[l].tls, mut r.links[l].rx)
-        arrived(mut r, l, got)
+        let c = gateway.video.straight(r, l)
+        let got = if c == NONE { gateway.secure.read(r.links[l].tls, mut r.links[l].rx) } else { gateway.secure.read(r.links[l].tls, mut r.conns[c].tx) }
+        if got is .Moved(n) && c != NONE { gateway.video.passed(mut r, l, c, n) } else { arrived(mut r, l, got) }
         if !(got is .Moved(_)) { break }
+    }
+}
+
+/// Reads the next bytes of a video right behind those its client has not taken yet.
+priv fn pass(mut r: Reactor, l: u64, c: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if r.conns[c].tx.len() > PASS_BYTES - PASS_HIGH {
+        let sent = std.mem.replace(mut r.conns[c].sent, 0)
+        r.conns[c].tx.consume(sent)
+    }
+    let room = PASS_BYTES - r.conns[c].tx.len()
+    match gateway.net.read(r.links[l].fd, mut r.conns[c].tx, std.num.min(r.links[l].left, room)) {
+        .Moved(n) => gateway.video.passed(mut r, l, c, n),
+        other => arrived(mut r, l, other),
     }
 }
 

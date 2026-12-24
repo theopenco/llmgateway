@@ -10,10 +10,11 @@ const SETTLE_LIMIT_MS = 5000;
 const LOG_QUEUE = "log_queue_production";
 
 /** Waits until the gateway stopped talking to Redis and, when it called the provider, logged it. */
-async function settle(stores, upstream) {
+async function settle(stores, upstream, { logsNothing, settleMs = 0 }) {
+	await sleep(settleMs);
 	const deadline = Date.now() + SETTLE_LIMIT_MS;
 	while (Date.now() < deadline) {
-		const owesRow = upstream.requests.length > 0;
+		const owesRow = !logsNothing && upstream.requests.length > 0;
 		if (
 			Date.now() - stores.lastAt >= QUIET_MS &&
 			(!owesRow || stores.hasPushedTo(LOG_QUEUE))
@@ -43,7 +44,7 @@ export async function observe({
 	if (testCase.refuseUpstream) {
 		await upstream.refuse();
 	}
-	await testCase.before?.(stores.main, database);
+	await testCase.before?.(stores.main, database, upstream.ports[0]);
 	await sleep(10);
 	const socket = await connect(side);
 	await stores.begin();
@@ -57,7 +58,7 @@ export async function observe({
 		methods: testCase.methods,
 		timeoutMs: testCase.timeoutMs,
 	});
-	await settle(stores, upstream);
+	await settle(stores, upstream, testCase);
 	const endedAt = Date.now();
 	const roundTrips = await stores.roundTrips();
 	const commands = (await stores.takeCommands()).filter(
@@ -79,6 +80,7 @@ export async function observe({
 	if (testCase.refuseUpstream) {
 		await (reopened ?? upstream.start());
 	}
+	const changed = await testCase.inspect?.(database);
 	await testCase.after?.(stores.main, database);
 	const { requests, tokens } = upstream.take();
 	const hadToken = side.hasToken;
@@ -103,6 +105,7 @@ export async function observe({
 		commands,
 		roundTrips,
 		rows,
+		changed,
 		state,
 		earlierClaims,
 		strict: testCase.strict ?? false,

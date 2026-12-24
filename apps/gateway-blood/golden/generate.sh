@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
 # Records what the compiled TypeScript gateway does and thins it (thin.mjs) into testdata/*.json.
-#   golden/generate.sh [costs|data|source|request|endpoint|failure|answer|anthropic|google|converse|responses|refuse|route|transform|tools|all]     TESTDATA=<folder> writes elsewhere
+#   golden/generate.sh [costs|data|source|request|endpoint|failure|answer|anthropic|google|converse|responses|refuse|route|transform|tools|video|all]     TESTDATA=<folder> writes elsewhere
 # Needs `dev/stack.sh up` with the schema and the seed in it, a built apps/gateway and catalogue.json.
 # Redis, provider and gateway are its own (ports 14401-14404); scratch is .context/blood/golden.
 # testdata/captured/ is input that was recorded once from a running gateway and is never rewritten.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 case "${1:-all}" in
-all) parts=(costs data source request endpoint failure answer anthropic google converse responses refuse route transform tools) ;;
-costs | data | source | request | endpoint | failure | answer | anthropic | google | converse | responses | refuse | route | transform | tools) parts=("$1") ;;
+all) parts=(costs data source request endpoint failure answer anthropic google converse responses refuse route transform tools video) ;;
+costs | data | source | request | endpoint | failure | answer | anthropic | google | converse | responses | refuse | route | transform | tools | video) parts=("$1") ;;
 *)
-	echo "usage: generate.sh [costs|data|source|request|endpoint|failure|answer|anthropic|google|converse|responses|refuse|route|transform|tools|all]" >&2
+	echo "usage: generate.sh [costs|data|source|request|endpoint|failure|answer|anthropic|google|converse|responses|refuse|route|transform|tools|video|all]" >&2
 	exit 2
 	;;
 esac
@@ -57,7 +57,7 @@ costs() {
 
 data() {
 	# audit.mjs reads the cache keys queries.mjs wrote.
-	for name in queries limits audit; do node "$here/data/$name.mjs"; done
+	for name in queries limits audit settings; do node "$here/data/$name.mjs"; done
 }
 
 refuse() {
@@ -71,6 +71,10 @@ refuse() {
 
 source() {
 	TESTDATA="$TESTDATA" node "$here/source/generate.mjs"
+}
+
+video() {
+	TESTDATA="$TESTDATA" node "$here/video/generate.mjs"
 }
 
 route() {

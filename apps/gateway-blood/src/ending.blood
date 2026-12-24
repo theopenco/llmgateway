@@ -103,6 +103,7 @@ priv fn price(r: gateway.server.Reactor, mut c: gateway.chat.Chat, tells: bool =
         explicit_cache: !early && c.request.has_cache_markers,
         content_filtered: !tells && if c.attempt.verdict is .Some(verdict) { verdict.unified == "content_filter" } else { false },
         searches: if !streamed && !early && c.attempt.reply is .Some(reply) { reply.web_searches } else { 0 },
+        images: if early { 0 } else if streamed { c.attempt.stream.google.images } else if c.attempt.reply is .Some(reply) { reply.images } else { 0 },
     }
     if streamed && c.attempt.stream.is_blocked {
         c.bill.settled = .Some(gateway.costs.refused(r.prices[route], c.attempt.stream.prompt_estimate, multiplier(c), terms))
@@ -126,6 +127,7 @@ priv fn price(r: gateway.server.Reactor, mut c: gateway.chat.Chat, tells: bool =
         prompt_text: c.request.prompt_text,
         completion_text: content,
         tool_text: called,
+        image_tokens: if streamed && !early { gateway.google.image_tokens(c.attempt.stream.google.image_bytes) } else { 0 },
         ending: if !streamed || early { .Whole } else { gateway.stream.ending(c.attempt.stream) },
         retain: retains(c),
         terms,
@@ -413,7 +415,7 @@ priv fn write_log(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u6
     let routing = routing_of(c)
     let messages = logged_messages(r, c)
     let settled = c.bill.settled.clone() ?? gateway.costs.Settled.nothing()
-    let content: str = if streamed { gateway.stream.logged_content(c.attempt.stream) } else if c.attempt.reply is .Some(reply) { reply.content.clone() ?? "" } else { "" }
+    let content: str = if streamed { gateway.stream.logged_content(c.attempt.stream) } else if c.attempt.reply is .Some(reply) { reply.logged_images.clone() ?? reply.content.clone() ?? "" } else { "" }
     let reasoning: Option<str> = .None
     let calls: Option<str> = .None
     let healing: Option<str> = .None
@@ -750,6 +752,7 @@ pub fn answer_exhausted(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat,
 /// Gives back the in-flight slot and the spend hold. The replies do not matter.
 pub fn release(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat) {
     if c.slot_held && c.slot is .Some(slot) { gateway.chat.send(mut r, gateway.limits.release_command(slot)) }
+    if gateway.image_slot.release(mut c) is .Some(args) { gateway.chat.send(mut r, args) }
     if c.held { gateway.chat.send(mut r, gateway.spend.release_hold_command(c.organization_id, c.hold_field)) }
     c.slot_held = false
     c.held = false
@@ -768,7 +771,15 @@ pub fn begin_refusal(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f:
 /// What is known of the refused request.
 priv fn about_of(r: view gateway.server.Reactor, c: view gateway.chat.Chat, f: u64, trace: view str) -> gateway.refuse.Request from { r, c, trace } {
     let conn = r.flights[f].conn
-    let body: Option<[u8]> = if c.unread || conn == gateway.server.NONE { .None } else { .Some(gateway.chat.body_of(r.conns[conn], c)) }
+    let body: Option<[u8]> = if c.unread {
+        .None
+    } else if conn != gateway.server.NONE {
+        .Some(gateway.chat.body_of(r.conns[conn], c))
+    } else if r.flights[f].asked.len() > 0 {
+        .Some(gateway.chat.body_in(r.flights[f].asked, c))
+    } else {
+        .None
+    }
     let logged = if c.leaving is .Some(leaving) { leaving.refusal.logged is .Some(_) } else { false }
     let understood: Option<gateway.log_entry.Rejection> = .None
     if logged && !c.key_id.is_empty() {
@@ -908,6 +919,7 @@ pub fn hand_over(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64
     }
     if c.rate is .Some(rate) { gateway.chat.command(mut r, f, gateway.limits.release_command(rate), gateway.chat.QUIET) }
     if c.slot_held && c.slot is .Some(slot) { gateway.chat.command(mut r, f, gateway.limits.release_command(slot), gateway.chat.QUIET) }
+    if gateway.image_slot.release(mut c) is .Some(args) { gateway.chat.command(mut r, f, args, gateway.chat.QUIET) }
     if c.held { gateway.chat.command(mut r, f, gateway.spend.release_hold_command(c.organization_id, c.hold_field), gateway.chat.QUIET) }
     gateway.purse.uncount(mut r, mut c)
     gateway.choice.unwrite(mut r, mut c)
