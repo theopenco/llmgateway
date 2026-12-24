@@ -16,7 +16,7 @@ import { clearCache } from "@/test-utils/test-helpers.js";
 import { db, eq, getEffectiveProviders, tables } from "@llmgateway/db";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 
-import { authorizeAccount, availableCredits } from "./account-gate.js";
+import { authorizeAccount } from "./account-gate.js";
 import { attachRealtimeServer } from "./server.js";
 
 import type * as AccountGate from "./account-gate.js";
@@ -26,11 +26,7 @@ import type { AddressInfo } from "node:net";
 
 vi.mock("./account-gate.js", async (importOriginal) => {
 	const actual = await importOriginal<typeof AccountGate>();
-	return {
-		...actual,
-		authorizeAccount: vi.fn(actual.authorizeAccount),
-		availableCredits: vi.fn(actual.availableCredits),
-	};
+	return { ...actual, authorizeAccount: vi.fn(actual.authorizeAccount) };
 });
 vi.mock("@llmgateway/db", async (importOriginal) => {
 	const actual = await importOriginal<typeof Database>();
@@ -85,6 +81,7 @@ describe("an open live session", () => {
 		vi.useRealTimers();
 		vi.unstubAllEnvs();
 		vi.resetAllMocks();
+		vi.restoreAllMocks();
 	});
 
 	/** Starts a session through the gateway, in front of a stub provider. */
@@ -152,7 +149,6 @@ describe("an open live session", () => {
 
 	async function startCheck() {
 		vi.mocked(authorizeAccount).mockClear();
-		vi.mocked(availableCredits).mockClear();
 		// A check that is still running skips a tick.
 		await vi.waitFor(async () => {
 			await vi.advanceTimersByTimeAsync(5000);
@@ -163,10 +159,10 @@ describe("an open live session", () => {
 	/** Runs the next check to its end. */
 	async function check() {
 		await startCheck();
-		for (const step of [authorizeAccount, availableCredits]) {
-			await Promise.allSettled([vi.mocked(step).mock.results[0]?.value]);
-			await setImmediate();
-		}
+		await Promise.allSettled(
+			vi.mocked(authorizeAccount).mock.results.map(({ value }) => value),
+		);
+		await setImmediate();
 	}
 
 	const organization = eq(tables.organization.id, "org-id");
@@ -247,42 +243,43 @@ describe("an open live session", () => {
 		["project access", memberHasEffectiveProjectAccess],
 		["provider policy", getEffectiveProviders],
 		["key rules", findActiveIamRules],
-	])("goes on while its %s cannot be read", async (_, read) => {
+	])("ends only after 30 seconds without its %s", async (_, read) => {
 		await db
 			.update(tables.organization)
 			.set({ providerCompliancePolicy: { enabled: true } })
 			.where(organization);
-		const { expectOpen } = await startSession();
+		const { client, events, expectOpen } = await startSession();
 		const failing = vi.mocked(read as () => Promise<unknown>);
 		failing.mockClear();
 		failing.mockRejectedValue(new Error("db down"));
 		await check();
 		expect(failing).toHaveBeenCalled();
 		await expectOpen();
+
+		const now = Date.now();
+		vi.spyOn(Date, "now").mockReturnValue(now + 31_000);
+		await startCheck();
+		await vi.waitFor(() => expect(client.readyState).toBe(WebSocket.CLOSED));
+		expect(events.at(-2)?.error?.code).toBe("gate_unavailable");
 	});
 
-	test("meets a full rate limit at its next charge, not before", async () => {
+	test("counts every charge against a rate limit, and nothing else", async () => {
 		const target = ["org-id", "openai", "gpt-live-1.2"] as const;
 		const [organizationId, provider, model] = target;
 		await db
 			.insert(tables.rateLimit)
-			.values({ organizationId, provider, model, maxRpm: 1 });
+			.values({ organizationId, provider, model, maxRpm: 2 });
 		const { client, events, expectOpen, providerSends } = await startSession();
 		const charge = async (seconds: number) => {
-			const before = events.length;
 			providerSends({ type: "session.usage.updated", usage: { seconds } });
-			await vi.waitFor(() => expect(events).toHaveLength(before + 1));
+			await vi.waitFor(() =>
+				expect(
+					events.filter(({ type }) => type === "session.usage.updated"),
+				).toHaveLength(seconds),
+			);
 		};
-		await charge(1);
-		await vi.waitFor(async () =>
-			expect(await peekProviderRateLimit(...target)).toMatchObject({
-				rateLimited: true,
-			}),
-		);
-		await check();
-		await expectOpen();
 
-		// This charge comes in while a check without it is running.
+		// Two charges come in while a check is running.
 		let finishCheck: (() => void) | undefined;
 		vi.mocked(memberHasEffectiveProjectAccess).mockImplementationOnce(
 			async () =>
@@ -292,8 +289,18 @@ describe("an open live session", () => {
 		);
 		await startCheck();
 		await vi.waitFor(() => expect(finishCheck).toBeDefined());
+		await charge(1);
 		await charge(2);
 		finishCheck!();
+		await vi.waitFor(async () =>
+			expect(await peekProviderRateLimit(...target)).toMatchObject({
+				rateLimited: true,
+			}),
+		);
+
+		await check();
+		await expectOpen();
+		await charge(3);
 		await vi.waitFor(() => expect(client.readyState).toBe(WebSocket.CLOSED));
 		expect(events.at(-2)?.error?.code).toBe("rate_limit_exceeded");
 	});

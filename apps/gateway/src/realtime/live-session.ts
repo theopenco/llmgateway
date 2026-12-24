@@ -26,6 +26,7 @@ import {
 	type LiveUsage,
 	type LiveUsageIncrement,
 } from "./live-pricing.js";
+import { getRealtimeCreditBalance } from "./preflight.js";
 import { logRealtimeTurnDenial } from "./turn-denial-log.js";
 import { getRealtimeUpstreamModel } from "./upstream-model.js";
 
@@ -47,6 +48,8 @@ const pingIntervalMs = () =>
 	Number(process.env.REALTIME_PING_INTERVAL_MS) || 15_000;
 /** The gates run on their own too: usage reports come at the provider's pace. */
 const GATE_INTERVAL_MS = 5000;
+/** A session ends once its account could not be read for this long. */
+const MAX_UNREAD_ACCOUNT_MS = 30_000;
 
 /**
  * Client events the gateway forwards once the session has started. Anything
@@ -149,8 +152,10 @@ export class LiveProxySession {
 	private bytesIn = 0;
 	private bytesOut = 0;
 	private sessionSpend = new Decimal(0);
-	/** Whether usage was charged since the gates last began to run. */
-	private chargeUnchecked = false;
+	/** Charges the gates have not run for yet. */
+	private uncheckedCharges = 0;
+	/** When the gates last read the account. */
+	private accountReadAt = Date.now();
 
 	private startSent = false;
 	/** Wall-clock time of session.started; null until the session runs. */
@@ -501,7 +506,7 @@ export class LiveProxySession {
 			return;
 		}
 		if (event.type === "session.usage.updated") {
-			this.chargeUnchecked = true;
+			this.uncheckedCharges++;
 			this.runGates();
 		}
 	}
@@ -512,19 +517,26 @@ export class LiveProxySession {
 			return;
 		}
 		this.gateRunning = true;
-		const afterCharge = this.chargeUnchecked;
-		this.chargeUnchecked = false;
+		const afterCharge = this.uncheckedCharges > 0;
+		if (afterCharge) {
+			this.uncheckedCharges--;
+		}
 		void this.enforceLimits(afterCharge)
 			.catch((error: unknown) => {
 				logger.error("Live account gate failed", error as Error);
-				// Between charges, a failed read ends nothing.
+				// Between charges, a failed read is tried again.
 				if (afterCharge) {
 					this.endSession(1011, "internal_error");
 				}
 			})
 			.finally(() => {
 				this.gateRunning = false;
-				if (this.chargeUnchecked) {
+				if (Date.now() - this.accountReadAt > MAX_UNREAD_ACCOUNT_MS) {
+					this.refuse(
+						"gate_unavailable",
+						"Unable to verify account state. Reconnect to start a new session.",
+					);
+				} else if (this.uncheckedCharges > 0) {
 					this.runGates();
 				}
 			});
@@ -624,11 +636,16 @@ export class LiveProxySession {
 			}
 			return;
 		}
+		this.accountReadAt = Date.now();
 		if (this.preflight.usedMode === "credits") {
-			const available = await availableCredits(
-				this.preflight.project.organizationId,
-				authorization.organization,
-			);
+			// Between charges the balance is enough: it follows within seconds, and
+			// what is not settled yet takes a read of the log.
+			const available = afterCharge
+				? await availableCredits(
+						this.preflight.project.organizationId,
+						authorization.organization,
+					)
+				: getRealtimeCreditBalance(authorization.organization);
 			if (available !== null && available.lessThanOrEqualTo(0)) {
 				this.refuse(
 					"insufficient_credits",
