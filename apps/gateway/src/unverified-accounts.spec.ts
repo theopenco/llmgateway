@@ -348,7 +348,11 @@ describe("model requests on keys of an unverified account", () => {
 		}
 	});
 
-	test("an open realtime session is refused its next response", async () => {
+	/** Lets a session complete one response, then checks that it gets no other. */
+	async function expectNextResponseRefused(
+		key: "unverified" | "expired",
+		code: string,
+	) {
 		const received: string[] = [];
 		const upstream = new WebSocketServer({ host: "127.0.0.1", port: 0 });
 		upstream.on("connection", (socket) => {
@@ -411,15 +415,23 @@ describe("model requests on keys of an unverified account", () => {
 				expect(events.map(({ type }) => type)).toContain("response.done"),
 			);
 
+			if (key === "expired") {
+				await db
+					.update(tables.apiKey)
+					.set({ expiresAt: new Date(Date.now() - 60_000) })
+					.where(eq(tables.apiKey.id, "regular-key"));
+			}
 			await setSetting({ unverifiedKeys: "enforce" });
 			respond();
 			await vi.waitFor(() =>
 				expect(events.at(-1)).toMatchObject({
 					type: "error",
-					error: { code: EMAIL_NOT_VERIFIED_CODE },
+					error: { code },
 				}),
 			);
-			expect((await closed)[0]).toBe(1008);
+			if (key === "unverified") {
+				expect((await closed)[0]).toBe(1008);
+			}
 			expect(responses()).toHaveLength(1);
 		} finally {
 			client.terminate();
@@ -427,6 +439,14 @@ describe("model requests on keys of an unverified account", () => {
 			server.closeAllConnections();
 			await new Promise((resolve) => server.close(resolve));
 		}
+	}
+
+	test("an open realtime session is refused its next response", async () => {
+		await expectNextResponseRefused("unverified", EMAIL_NOT_VERIFIED_CODE);
+	}, 20_000);
+
+	test("an open realtime session is told that its key expired", async () => {
+		await expectNextResponseRefused("expired", "api_key_limit");
 	}, 20_000);
 
 	test("MCP registration checks a key sent in the body, and its tokens stay refused", async () => {

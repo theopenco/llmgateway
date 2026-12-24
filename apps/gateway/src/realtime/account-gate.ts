@@ -1,3 +1,5 @@
+import { HTTPException } from "hono/http-exception";
+
 import {
 	assertApiKeyWithinUsageLimits,
 	assertMemberProjectAccess,
@@ -98,13 +100,18 @@ export async function authorizeAccount(
 	try {
 		await assertKeyCreatorVerified(input.gatewayToken, "/v1/realtime");
 	} catch (error) {
-		return {
-			ok: false,
-			code: EMAIL_NOT_VERIFIED_CODE,
-			message:
-				error instanceof Error ? error.message : "Email address not verified.",
-			severity: "close",
-		};
+		// The next check words an expired key.
+		if (!(error instanceof HTTPException && error.status === 401)) {
+			return {
+				ok: false,
+				code: EMAIL_NOT_VERIFIED_CODE,
+				message:
+					error instanceof Error
+						? error.message
+						: "Email address not verified.",
+				severity: "close",
+			};
+		}
 	}
 	try {
 		assertApiKeyWithinUsageLimits(freshKey);
