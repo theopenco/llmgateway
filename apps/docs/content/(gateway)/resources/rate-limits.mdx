@@ -84,6 +84,8 @@ What happens to a request that does not fit depends on the gateway's mode, `GATE
 
 A hold is never charged: it is released as soon as its request finishes or fails, and expires on its own within 90 seconds once the gateway stops renewing it (for example after an instance restarts). A hold is never kept longer than 30 minutes. Setting `max_tokens` close to the output you expect keeps holds small and lets more requests run at once. Requests through your own provider keys (BYOK) and free models are not held. Tier 3 and 4, Enterprise, Dev plan and Chat plan organizations are exempt.
 
+For [end-user wallets](/features/embeddable-payments), only the part of the estimate that the wallet cannot cover next to its other running requests counts, and only against the caps, not your credits. It counts from the start of the request until its usage is billed, for at most 10 minutes after it ends. A wallet that covers its requests is never rejected because of a cap. In `shadow` mode, many requests sent at the same time can pass a cap, like your organization's own.
+
 ### Top-Up Limits
 
 Credit top-ups are also velocity-limited by trust tier: each organization can add at most a tier-scaled gross USD amount to its balance per **rolling 24-hour window**. This applies before any charge is made — a top-up attempt over the allowance is rejected with `429` and no card is charged.

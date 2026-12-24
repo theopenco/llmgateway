@@ -54,6 +54,10 @@ export interface ScopeSpendHold {
 	pending?: Promise<unknown>;
 	/** Epoch ms the hold was created; bounds how long it may be renewed. */
 	createdAt: number;
+	/** The end-user wallet that pays; `key` then holds only what it cannot. */
+	walletId?: string;
+	/** What the wallet still has left for this request, once reserved. */
+	coveredUsd?: number;
 }
 
 const storage = new AsyncLocalStorage<InflightScope>();

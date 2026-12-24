@@ -11,6 +11,7 @@ import {
 	loadActiveDataStream,
 	releaseTopUpReservation,
 	runDataStream,
+	settleWalletSpend,
 } from "@llmgateway/actions";
 import {
 	ackClaimed,
@@ -1334,6 +1335,8 @@ export async function batchProcessLogs(): Promise<number> {
 		endCustomerId: string;
 		balance: string;
 	}> = [];
+	// Settled in Redis after the transaction commits.
+	const walletSettlements: Array<Parameters<typeof settleWalletSpend>> = [];
 
 	try {
 		// Only batches that actually commit count toward processedCount, so a
@@ -1418,11 +1421,10 @@ export async function batchProcessLogs(): Promise<number> {
 			const logIds: string[] = [];
 			// LLM SDK: end-user wallet costs are accumulated separately and
 			// debited from wallet.balance (not organization.credits). Keyed by
-			// walletId; we keep a representative logId per wallet to link the
-			// usage_debit ledger row back to a gateway log.
+			// walletId; the first logId per wallet links the usage_debit
+			// ledger row back to a gateway log.
 			const walletCosts = new Map<string, Decimal>();
-			const walletLogIds = new Map<string, string>();
-			const walletRowIds: string[] = [];
+			const walletLogIds = new Map<string, string[]>();
 			const addOrgCost = (
 				orgId: string,
 				bucket: "chat" | "other",
@@ -1602,10 +1604,10 @@ export async function batchProcessLogs(): Promise<number> {
 							row.end_customer_wallet_id,
 							currentWalletCost.plus(apiKeyCost),
 						);
-						walletRowIds.push(row.id);
-						if (!walletLogIds.has(row.end_customer_wallet_id)) {
-							walletLogIds.set(row.end_customer_wallet_id, row.id);
-						}
+						walletLogIds.set(row.end_customer_wallet_id, [
+							...(walletLogIds.get(row.end_customer_wallet_id) ?? []),
+							row.id,
+						]);
 						logIds.push(row.id);
 						continue;
 					}
@@ -1654,7 +1656,9 @@ export async function batchProcessLogs(): Promise<number> {
 					.set({
 						upstreamCreateResponse: sql`${tables.videoJob.upstreamCreateResponse} - ${VIDEO_WALLET_DEBIT_PENDING_KEY}::text`,
 					})
-					.where(inArray(tables.videoJob.logId, walletRowIds));
+					.where(
+						inArray(tables.videoJob.logId, [...walletLogIds.values()].flat()),
+					);
 			}
 			for (const [walletId, totalCost] of walletCosts.entries()) {
 				if (!totalCost.greaterThan(0)) {
@@ -1684,15 +1688,25 @@ export async function batchProcessLogs(): Promise<number> {
 						shortfall: shortfall.toString(),
 					});
 				}
+				const settlement: Parameters<typeof settleWalletSpend> = [
+					{ walletId, organizationId: lockedWallet.organizationId },
+					walletLogIds.get(walletId) ?? [],
+					shortfall,
+				];
+				walletSettlements.push(settlement);
 				if (!walletCost.greaterThan(0)) {
 					continue;
 				}
 
 				const newBalance = prevBalance.minus(walletCost);
-				await tx
+				[settlement[3]] = await tx
 					.update(tables.wallet)
 					.set({ balance: newBalance.toString() })
-					.where(eq(tables.wallet.id, walletId));
+					.where(eq(tables.wallet.id, walletId))
+					.returning({
+						balance: tables.wallet.balance,
+						updatedAt: tables.wallet.updatedAt,
+					});
 
 				// Emit a single low-balance event on the downward crossing.
 				if (
@@ -1714,7 +1728,7 @@ export async function batchProcessLogs(): Promise<number> {
 					type: "usage_debit",
 					amount: walletCost.negated().toString(),
 					balanceAfter: newBalance.toString(),
-					gatewayLogId: walletLogIds.get(walletId) ?? null,
+					gatewayLogId: walletLogIds.get(walletId)?.[0] ?? null,
 					description: "AI usage",
 				});
 
@@ -2325,6 +2339,9 @@ export async function batchProcessLogs(): Promise<number> {
 
 		const settledOrgIds = Array.from(changedOrgIds);
 		void publishCreditChanges(settledOrgIds);
+		await Promise.all(
+			walletSettlements.map(async (args) => await settleWalletSpend(...args)),
+		);
 		await invalidateOrganizationsCache(settledOrgIds);
 
 		// Auto-deactivate provider keys that hit their spend limit. Goes through

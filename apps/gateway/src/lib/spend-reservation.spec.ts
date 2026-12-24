@@ -45,9 +45,9 @@ const {
 	renewSpendHoldsForTests,
 	resetSpendHoldsForTests,
 	resolveMaxOutputTokens,
-	spendHoldKey,
 	UNKNOWN_MAX_OUTPUT_TOKENS,
 } = await import("./spend-reservation.js");
+const { spendHoldKey } = await import("@llmgateway/shared");
 
 function tier(n: number) {
 	return {

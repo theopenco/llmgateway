@@ -57,6 +57,8 @@ function secondsToNextUtcMonth(now: number): number {
 	return Math.max(1, Math.ceil((next - now) / 1000));
 }
 
+export const EMPTY_WALLET_MESSAGE = "End-user wallet has insufficient credits";
+
 export interface SpendLimitResult {
 	allowed: boolean;
 	period?: "daily" | "monthly";
@@ -141,6 +143,22 @@ export async function checkSpendLimit(
 }
 
 /**
+ * The limits and balance of an organization are not for its end users: they
+ * learn only when to retry.
+ */
+export function endUserLimitError(
+	c: Pick<Context, "header">,
+	retryAfter?: number,
+): HTTPException {
+	if (retryAfter) {
+		c.header("Retry-After", String(retryAfter));
+	}
+	return new HTTPException(429, {
+		message: "This request would exceed a spend limit. Try again later.",
+	});
+}
+
+/**
  * Enforce the org's spend cap for a request that will be billed to org credits,
  * and reject with `429` when a cap is already reached.
  *
@@ -152,15 +170,24 @@ export async function checkSpendLimit(
  * `validateFreeModelUsage`: the global error handler rebuilds the body from the
  * `HTTPException` and would drop headers attached to the exception itself, but
  * headers set on `c` survive onto the error response.
+ *
+ * An end-user wallet only needs a balance: endpoints that estimate a request's
+ * cost check its part of the cap in `assertSpendHold`.
  */
 export async function assertSpendLimit(
 	c: Pick<Context, "header">,
-	org: SpendCapOrg,
+	org: SpendCapOrg & { credits?: string | null; isEndUserWallet?: boolean },
 	modelIsFree: boolean,
 ): Promise<void> {
 	// Free models never consume credits, so they are exempt from spend caps.
 	if (modelIsFree) {
 		return;
+	}
+	if (org.isEndUserWallet) {
+		if (Number(org.credits ?? 0) > 0) {
+			return;
+		}
+		throw new HTTPException(402, { message: EMPTY_WALLET_MESSAGE });
 	}
 
 	const result = await checkSpendLimit(org);

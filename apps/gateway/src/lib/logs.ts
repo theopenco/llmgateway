@@ -1,5 +1,6 @@
 import { Decimal } from "decimal.js";
 
+import { holdUnbilledCost } from "@llmgateway/actions";
 import { publishToQueue, LOG_QUEUE } from "@llmgateway/cache";
 import {
 	stripRetentionSensitiveLogFields,
@@ -19,6 +20,7 @@ import {
 	isEuGatewayMode,
 } from "./eu-mode.js";
 import { recordHopLog, recordUnpublishedHopLog } from "./hop-log.js";
+import { getCurrentInflightScope } from "./inflight-scope.js";
 import { getLogErrorCategory } from "./log-error-category.js";
 import { recordProviderKeyUsage } from "./provider-key-rate-limit.js";
 import { recordProviderTokenUsage } from "./provider-rate-limit.js";
@@ -365,8 +367,8 @@ function toDecimalOrZero(value: number | string | null | undefined): Decimal {
  * would overstate it:
  *
  * - end-user wallet rows debit `wallet.balance` for inference, so only their
- *   data-storage cost counts. The part a wallet cannot cover is known only when
- *   the worker bills the row; the org pays it, but it is not counted here;
+ *   data-storage cost counts here. The part a wallet cannot cover is known only
+ *   when the worker bills the row, which counts it then (`settleWalletSpend`);
  * - BYOK (`usedMode: "api-keys"`) rows pay the provider directly, so again only
  *   data storage hits the org;
  * - cached rows are not charged for inference;
@@ -390,6 +392,38 @@ export function organizationBilledCost(logData: LogInsertData): number {
 	return toDecimalOrZero(logData.billingCost ?? logData.cost)
 		.plus(storage)
 		.toNumber();
+}
+
+/**
+ * Until the worker bills a wallet's row, its cost stays held, if the request
+ * held any (see spend-reservation.ts). Mirrors the worker's wallet debit.
+ */
+async function holdWalletCost(
+	logData: LogInsertData,
+	logId: string,
+): Promise<void> {
+	const hold = getCurrentInflightScope()?.spendHold;
+	const walletId = logData.endCustomerWalletId;
+	if (
+		!walletId ||
+		hold?.walletId !== walletId ||
+		hold.coveredUsd === undefined ||
+		logData.cached
+	) {
+		return;
+	}
+	const cost = toDecimalOrZero(logData.billingCost ?? logData.cost).toNumber();
+	if (cost > 0) {
+		const shortfall = cost - hold.coveredUsd;
+		hold.coveredUsd = Math.max(0, -shortfall);
+		const { organizationId } = logData;
+		await holdUnbilledCost(
+			{ walletId, organizationId },
+			logId,
+			cost,
+			shortfall,
+		);
+	}
 }
 
 /**
@@ -607,14 +641,18 @@ export async function insertLog(
 	// Maintain per-org daily/monthly spend-cap counters. Single DRY chokepoint
 	// for every request path; swallows its own Redis errors so logging is never
 	// blocked.
-	await recordSpend(logData.organizationId, organizationBilledCost(logData));
+	const id = logData.id ?? shortid();
+	await Promise.all([
+		recordSpend(logData.organizationId, organizationBilledCost(logData)),
+		holdWalletCost(logData, id),
+	]);
 	await recordRateLimitUsage(logData);
 
 	// A stable id makes the worker's insert idempotent: a retried or redelivered
 	// message hits ON CONFLICT (id) DO NOTHING instead of billing twice.
 	const queued: QueuedLogData = {
 		...logData,
-		id: logData.id ?? shortid(),
+		id,
 		enqueuedAt: Date.now(),
 	};
 	try {

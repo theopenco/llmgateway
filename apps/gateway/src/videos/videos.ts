@@ -7413,7 +7413,8 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 
 	// Video generation is the priciest endpoint per request, so the credits-billed
 	// path gets the same per-org spend-cap gate as the other paid endpoints.
-	// Wallet-funded end-user sessions bill the wallet, not org credits — exempt.
+	// Exempt with a wallet: it must cover the estimate, so the org pays only what
+	// a video costs beyond that, and the worker counts it.
 	if (selectedProviderContext.usedMode === "credits" && !wallet) {
 		await assertSpendLimit(c, organization, false);
 	}

@@ -11,6 +11,7 @@ import {
 	vi,
 } from "vitest";
 
+import { holdUnbilledCost } from "@llmgateway/actions";
 import { CREDIT_CHANGES_CHANNEL, redisClient } from "@llmgateway/cache";
 import {
 	cdb,
@@ -30,6 +31,10 @@ import {
 	getDevPlanDailyLimit,
 	getDevPlanPremiumWeeklyLimit,
 	LOUNGE_SOURCE,
+	spendDailyKey,
+	spendHoldKey,
+	spendMonthlyKey,
+	walletHoldKey,
 } from "@llmgateway/shared";
 import { BATCH_SOURCE } from "@llmgateway/shared/batch";
 
@@ -335,6 +340,79 @@ describe("Log Processing", () => {
 					balance: 0,
 					credits: 97,
 					ledger: [["usage_debit", -1, 0]],
+				});
+			});
+
+			describe("in the spend counters of the organization", () => {
+				const read = async () => ({
+					day: Number(
+						await redisClient.get(spendDailyKey(testOrg.id, Date.now())),
+					),
+					month: Number(
+						await redisClient.get(spendMonthlyKey(testOrg.id, Date.now())),
+					),
+				});
+				const holds = async (walletId: string) =>
+					[
+						...(await redisClient.hkeys(walletHoldKey(walletId))),
+						...(await redisClient.hkeys(spendHoldKey(testOrg.id))),
+					].filter((field) => field.startsWith("log:"));
+				/** What the gateway leaves for every finished request. */
+				const holdRows = async (walletId: string) => {
+					const rows = await db
+						.select({ id: log.id, cost: log.cost })
+						.from(log)
+						.where(eq(log.endCustomerWalletId, walletId));
+					for (const row of rows) {
+						await holdUnbilledCost(
+							{ walletId, organizationId: testOrg.id },
+							row.id,
+							row.cost ?? 0,
+							1,
+						);
+					}
+				};
+
+				beforeEach(() => vi.stubEnv("GATEWAY_SPEND_CAPS_ENABLED", "true"));
+				afterEach(() => vi.unstubAllEnvs());
+
+				test("a shortfall counts once and ends the holds", async () => {
+					const before = await read();
+					const wallet = await addUsage("1", [3.2, 0.8]);
+					const covered = await addUsage("5", [2]);
+					await holdRows(wallet.id);
+					expect(await holds(wallet.id)).toHaveLength(4);
+
+					await batchProcessLogs();
+					await batchProcessLogs();
+					const after = await read();
+					expect(after.day - before.day).toBeCloseTo(3, 6);
+					expect(after.month - before.month).toBeCloseTo(3, 6);
+					expect(await holds(wallet.id)).toEqual([]);
+					expect(
+						Object.values(await redisClient.hgetall(walletHoldKey(covered.id))),
+					).toEqual([expect.stringMatching(/^3000000[|]/)]);
+				});
+
+				test("a batch that fails and runs again counts it once", async () => {
+					const before = await read();
+					const wallet = await addUsage("1", [4]);
+					await holdRows(wallet.id);
+					const transaction = db.transaction.bind(db);
+					vi.spyOn(db, "transaction").mockImplementationOnce(
+						async (run) =>
+							await transaction(async (tx) => {
+								await run(tx);
+								throw new Error("Rolled back");
+							}),
+					);
+					await expect(batchProcessLogs()).rejects.toThrow("Rolled back");
+					expect(await read()).toEqual(before);
+					expect(await holds(wallet.id)).toHaveLength(2);
+
+					await batchProcessLogs();
+					expect((await read()).day - before.day).toBeCloseTo(3, 6);
+					expect(await holds(wallet.id)).toEqual([]);
 				});
 			});
 
