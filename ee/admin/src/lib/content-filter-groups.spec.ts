@@ -14,17 +14,27 @@ const GROUPS = [
 	...CONTENT_FILTER_ADDITIONAL_BLOCK_GROUPS,
 ];
 
+type HintSettings = Parameters<typeof blockGroupHint>[1];
+
+const hint = (
+	group: (typeof GROUPS)[number],
+	classifier: HintSettings["classifier"],
+	settings: Partial<HintSettings> = {},
+) =>
+	blockGroupHint(group, {
+		classifier,
+		fallback: "off",
+		moderateImages: true,
+		lowTrustImages: false,
+		eu: false,
+		...settings,
+	});
+
 const withHint = (
 	text: string,
-	classifier: "openai" | "jev" | "internal",
-	{
-		fallback = "off",
-		eu = false,
-	}: { fallback?: "off" | "monitor" | "enforce"; eu?: boolean } = {},
-) =>
-	GROUPS.filter((group) =>
-		blockGroupHint(group, classifier, fallback, eu).includes(text),
-	);
+	classifier: HintSettings["classifier"],
+	settings?: Partial<HintSettings>,
+) => GROUPS.filter((group) => hint(group, classifier, settings).includes(text));
 
 describe("block group hints", () => {
 	it("name the groups without effect for the deciding classifier", () => {
@@ -50,19 +60,41 @@ describe("block group hints", () => {
 				additional,
 			);
 		}
-		expect(withHint("no effect", "internal")).toEqual([]);
-		expect(withHint("images only", "internal")).toEqual([
-			"violence",
-			"illicit",
-		]);
 		expect(withHint("no effect", "internal", { eu: true })).toEqual([
 			"violence",
 			"illicit",
 		]);
 	});
 
+	it("follow image moderation while the internal classifier decides", () => {
+		const imageHints = [
+			"Covers images only while the internal classifier decides.",
+			"Has no effect while image moderation is off.",
+			"Covers only images of low-trust organizations while image moderation is off.",
+		];
+		for (const [moderateImages, lowTrustImages, expected] of [
+			[true, false, imageHints[0]],
+			[true, true, imageHints[0]],
+			[false, false, imageHints[1]],
+			[false, true, imageHints[2]],
+		] as const) {
+			const settings = { moderateImages, lowTrustImages };
+			for (const text of imageHints) {
+				expect(withHint(text, "internal", settings)).toEqual(
+					text === expected ? ["violence", "illicit"] : [],
+				);
+				// OpenAI and Jev have both groups' categories for text as well.
+				expect(withHint(text, "openai", settings)).toEqual([]);
+				expect(withHint(text, "jev", settings)).toEqual([]);
+				expect(withHint(text, "internal", { ...settings, eu: true })).toEqual(
+					[],
+				);
+			}
+		}
+	});
+
 	it("describe internal coverage without a rule name", () => {
-		expect(blockGroupHint("evasion", "openai", "off", false)).toBe(
+		expect(hint("evasion", "openai")).toBe(
 			"OpenAI and Jev: not covered. Internal classifier: attempts to get around the filter. Has no effect while OpenAI decides.",
 		);
 		const names = [
@@ -72,9 +104,9 @@ describe("block group hints", () => {
 			),
 		];
 		for (const group of GROUPS) {
-			const hint = blockGroupHint(group, "internal", "off", false);
-			expect(hint).not.toContain(": covered.");
-			expect(names.filter((name) => hint.includes(name))).toEqual([]);
+			const text = hint(group, "internal");
+			expect(text).not.toContain(": covered.");
+			expect(names.filter((name) => text.includes(name))).toEqual([]);
 		}
 	});
 });

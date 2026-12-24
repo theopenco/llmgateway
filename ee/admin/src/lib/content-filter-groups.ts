@@ -35,15 +35,28 @@ const DECIDING_LABELS: Record<
 	internal: "the internal classifier",
 };
 
+interface BlockGroupHintSettings {
+	classifier: ContentFilterSettingsInput["classifier"];
+	fallback: ContentFilterSettingsInput["decidingFailureFallback"];
+	moderateImages: boolean;
+	/** The low-trust image rule, which scores images even without moderation. */
+	lowTrustImages: boolean;
+	eu: boolean;
+}
+
 /**
- * What a block group covers and whether it takes effect with the deciding
- * classifier and its fallback. The EU runs only the internal classifier.
+ * What a block group covers and whether it takes effect with the settings
+ * picked in the form. The EU runs only the internal classifier.
  */
 export function blockGroupHint(
 	group: AnyBlockGroup,
-	classifier: ContentFilterSettingsInput["classifier"],
-	fallback: ContentFilterSettingsInput["decidingFailureFallback"],
-	eu: boolean,
+	{
+		classifier,
+		fallback,
+		moderateImages,
+		lowTrustImages,
+		eu,
+	}: BlockGroupHintSettings,
 ): string {
 	const { categories, internal } = getContentFilterGroupCoverage(group);
 	const parts = [
@@ -66,10 +79,14 @@ export function blockGroupHint(
 	if (classifier !== "internal" && categories.length === 0 && !fallbackBlocks) {
 		parts.push(`Has no effect while ${DECIDING_LABELS[classifier]} decides.`);
 	}
-	// Images go to OpenAI whichever classifier decides on the text.
+	// Images go to OpenAI even while the internal classifier decides.
 	if (classifier === "internal" && !internal) {
 		parts.push(
-			`Covers images only while ${DECIDING_LABELS[classifier]} decides.`,
+			moderateImages
+				? `Covers images only while ${DECIDING_LABELS[classifier]} decides.`
+				: lowTrustImages
+					? "Covers only images of low-trust organizations while image moderation is off."
+					: "Has no effect while image moderation is off.",
 		);
 	}
 	return parts.join(" ");
