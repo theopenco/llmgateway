@@ -1,5 +1,8 @@
+import { once } from "node:events";
+import { get } from "node:http";
 import { crc32 } from "node:zlib";
 
+import { serve } from "@hono/node-server";
 import { getDocumentProxy } from "unpdf";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
@@ -13,6 +16,7 @@ import { db, tables } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 
 import type * as AiModule from "ai";
+import type { AddressInfo } from "node:net";
 import type * as UnpdfModule from "unpdf";
 
 // The memory extraction endpoint calls generateText through the gateway;
@@ -302,6 +306,55 @@ describe("chat-projects", () => {
 		expect(response.status, JSON.stringify(json)).toBe(201);
 		expect(getDocumentProxy).toHaveBeenCalledTimes(1);
 		expect(String(embed.mock.lastCall?.[1]?.body)).toContain("Hello PDF");
+	});
+
+	test("answers another request while it reads a long PDF", async () => {
+		const server = serve({
+			fetch: app.fetch,
+			port: 0,
+			overrideGlobalObjects: false,
+		});
+		try {
+			await once(server, "listening");
+			const { port } = server.address() as AddressInfo;
+			const events: string[] = [];
+			let answered = Promise.resolve();
+			const { getDocumentProxy: openPdf } =
+				await vi.importActual<typeof UnpdfModule>("unpdf");
+			vi.mocked(getDocumentProxy).mockImplementationOnce(async (...args) => {
+				const pdf = await openPdf(...args);
+				const getPage = pdf.getPage.bind(pdf);
+				pdf.getPage = async (pageNumber: number) => {
+					if (pageNumber === 1) {
+						events.push("first page");
+						answered = once(
+							get(`http://127.0.0.1:${port}/chat-projects`),
+							"response",
+						).then(([res]) => {
+							events.push(`answered ${res.statusCode}`);
+							res.resume();
+						});
+					}
+					if (pageNumber === 2000) {
+						events.push("last page");
+					}
+					return await getPage(pageNumber);
+				};
+				return pdf;
+			});
+
+			const { response } = await upload({
+				name: "report.pdf",
+				mimeType: "application/pdf",
+				bytes: buildPdf([["hello"], ...Array.from({ length: 1999 }, () => [])]),
+			});
+			await answered;
+
+			expect(response.status).toBe(201);
+			expect(events).toEqual(["first page", "answered 401", "last page"]);
+		} finally {
+			server.close();
+		}
 	});
 
 	test("lists and deletes a spreadsheet that is already stored", async () => {

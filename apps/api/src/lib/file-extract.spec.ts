@@ -217,6 +217,18 @@ describe("extractFileText PDF limits", () => {
 		});
 	});
 
+	it("closes the document when a later page fails", async () => {
+		const pdf = buildPdf([["one"], ["two"], ["three"]]);
+		const missingPage = Buffer.from(
+			pdf.toString("latin1").replace("4 0 R 5 0 R 6 0 R", "4 0 R 0 0 R 6 0 R"),
+			"latin1",
+		);
+
+		await expect(extractPdf(missingPage)).rejects.toThrow();
+		expect(pdfCalls).toEqual({ open: 1, getPage: 2, destroy: 1 });
+		expect(await extractPdf(pdf)).toBe("one two three");
+	});
+
 	it("keeps parallel extractions apart", async () => {
 		const results = await Promise.allSettled([
 			extractPdf(buildPdf([["one"], ["two"]])),
