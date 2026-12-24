@@ -116,6 +116,7 @@ describe("admin content filter settings", () => {
 			decidingFailureFallbackGroups: ["csam", "cyber"],
 			internalScope: "full",
 			openaiScope: "full",
+			spreadModerationKeys: false,
 			moderateImages: true,
 			moderateEmbeddings: false,
 			blockGroups: null,
@@ -220,6 +221,32 @@ describe("admin content filter settings", () => {
 		expect((await save({})).status).toBe(200);
 		expect(await getContentFilterSettings()).toMatchObject(fallback);
 		expect((await save({ decidingFailureFallback: "on" })).status).toBe(400);
+	});
+
+	test("spreads moderation keys only once saved, and keeps it when a save omits it", async () => {
+		const save = (extra: Record<string, unknown>) =>
+			app.request("/admin/settings/content-filter", {
+				method: "PUT",
+				headers: { Cookie: cookie, "Content-Type": "application/json" },
+				body: JSON.stringify({
+					enabled: false,
+					providerIds: [],
+					sampleRatePercent: 100,
+					enforce: false,
+					enforceEnterprise: false,
+					...extra,
+				}),
+			});
+
+		expect((await (await save({})).json()).spreadModerationKeys).toBe(false);
+		const saved = await save({ spreadModerationKeys: true });
+		expect(saved.status).toBe(200);
+		expect((await saved.json()).spreadModerationKeys).toBe(true);
+		expect((await (await save({})).json()).spreadModerationKeys).toBe(true);
+		expect((await getContentFilterSettings()).spreadModerationKeys).toBe(true);
+		await save({ spreadModerationKeys: false });
+		expect((await getContentFilterSettings()).spreadModerationKeys).toBe(false);
+		expect((await save({ spreadModerationKeys: "on" })).status).toBe(400);
 	});
 
 	test("sets, keeps and clears the child-safety block and image gate bars", async () => {
