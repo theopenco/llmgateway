@@ -47,6 +47,12 @@ export class SharedImageModeration<T> {
 				result: start(controller.signal, remainingMs),
 			};
 			this.calls.set(imageUrl, call);
+			call.result.catch(() => {
+				// Rejected by itself: no credential was found and nothing was sent.
+				if (!controller.signal.aborted) {
+					this.calls.delete(imageUrl);
+				}
+			});
 		}
 		const { result, controller, waiting } = call;
 

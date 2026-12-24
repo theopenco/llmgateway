@@ -169,6 +169,20 @@ describe("shared image moderation", () => {
 		expect(result.errors).toEqual(errors);
 	});
 
+	it("asks for a credential again when none was found and no call went out", async () => {
+		const shared = createOpenAIImageModeration();
+		vi.stubEnv("LLM_OPENAI_API_KEY", "");
+		const first = await check(shared);
+		expect(first.errors).toHaveLength(1);
+		expect(calls).toHaveLength(0);
+
+		vi.stubEnv("LLM_OPENAI_API_KEY", "sk-openai-test");
+		const later = check(shared);
+		await waitForCalls(1);
+		calls[0].answer(verdict());
+		expect(await later).toMatchObject({ flagged: true, errors: [] });
+	});
+
 	it("ends each check on its own budget and keeps the call for the other", async () => {
 		const expire = manualBudgets();
 		const shared = createOpenAIImageModeration();
