@@ -394,8 +394,18 @@ describe("admin content filter providers", () => {
 					actorEmail: "admin@example.com",
 					changes: { sampleRatePercent: { old: 100, new: 25 } },
 					providers: {
-						providerIds: { added: [CARRIER], removed: [GONE] },
-						enforceProviderIds: { added: [], removed: ["openai"] },
+						providerIds: {
+							old: ["openai", GONE],
+							new: ["openai", CARRIER],
+							added: [CARRIER],
+							removed: [GONE],
+						},
+						enforceProviderIds: {
+							old: ["openai"],
+							new: [],
+							added: [],
+							removed: ["openai"],
+						},
 					},
 				},
 			});

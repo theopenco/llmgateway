@@ -170,7 +170,12 @@ function auditMetadata(
 		const added = saved[list].filter((id) => !stored[list].includes(id));
 		const removed = stored[list].filter((id) => !saved[list].includes(id));
 		if (added.length > 0 || removed.length > 0) {
-			metadata.providers[list] = { added, removed };
+			metadata.providers[list] = {
+				old: stored[list],
+				new: saved[list],
+				added,
+				removed,
+			};
 		}
 	}
 	return metadata;

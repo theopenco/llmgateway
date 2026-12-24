@@ -5969,8 +5969,11 @@ export interface ContentFilterSettingsAuditMetadata {
 	actorEmail: string;
 	/** Settings whose value changed, provider lists aside. */
 	changes: Record<string, { old: unknown; new: unknown }>;
-	/** Provider lists that changed. */
-	providers: Record<string, { added: string[]; removed: string[] }>;
+	/** Provider lists that changed: the whole list before and after, and the difference. */
+	providers: Record<
+		string,
+		{ old: string[]; new: string[]; added: string[]; removed: string[] }
+	>;
 }
 
 /**
