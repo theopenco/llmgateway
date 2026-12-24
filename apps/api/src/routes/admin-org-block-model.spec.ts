@@ -18,6 +18,10 @@
  *   deactivated.
  * - released: a member a recorded block deactivated is active again as soon as
  *   no block holds them.
+ * - silent-hold: an unblock that leaves a held member deactivated says so
+ *   first, by refusing until that is confirmed.
+ * - hold-ignored: no unblock succeeds while a review case holds the
+ *   organization.
  * - unpicked: a member no record accounts for (a block from before records)
  *   comes back only when an admin picks them.
  * - manual-member: a member deactivated by hand never comes back, and keeps
@@ -28,10 +32,11 @@
  *   except members deactivated by hand.
  *
  * Operations include a customer deleting its organization, a member
- * deactivated by hand mid-sequence, and concurrent operations: a reviewer's
- * decision interleaved with an admin operation (the decision holds the
- * organization row while the admin operation reads), and two admin
- * operations on organizations sharing a member.
+ * deactivated by hand mid-sequence, also over a block that had deactivated
+ * them, and concurrent operations: a reviewer's decision interleaved with an
+ * admin operation (the decision holds the organization row while the admin
+ * operation reads), two admin operations on organizations sharing a member,
+ * and an unblock while the block of the same organization still cascades.
  *
  * BLOCK_MODEL_SEEDS (comma-separated) and BLOCK_MODEL_SEQUENCES (per seed)
  * override the defaults. BLOCK_MODEL_REPORT=<file.json> collects the first
@@ -86,6 +91,9 @@ const MARKER = "INTERNAL-ONLY-model-5e1d";
 const UNBLOCK_MARKER = "INTERNAL-ONLY-model-unblock-8a0c";
 const DISPUTE = "A payment dispute on this account";
 const REASONS: readonly string[] = ACCOUNT_BLOCK_REASONS;
+// Members deactivated by hand show DISPUTE. A block with the same reason could
+// not be told apart from it, so blocks here use the others.
+const BLOCK_REASONS = REASONS.filter((reason) => reason !== DISPUTE);
 
 type OrgKey = "A" | "B" | "S";
 type UserKey = "O" | "M" | "Q" | "N";
@@ -131,6 +139,8 @@ interface Ctx {
 	picked: Set<UserKey>;
 	log: string[];
 	last?: { org?: OrgKey; status: number; message: string };
+	/** The last step unblocked this organization, on its own. */
+	unblocked?: { org: OrgKey; silentlyHeld: string[] };
 }
 
 interface Violation {
@@ -301,7 +311,7 @@ async function requestBlock(ctx: Ctx, org: OrgKey, reason: string) {
 }
 
 async function block(ctx: Ctx, org: OrgKey) {
-	const status = await requestBlock(ctx, org, pick(ctx, REASONS));
+	const status = await requestBlock(ctx, org, pick(ctx, BLOCK_REASONS));
 	if (status === 200) {
 		ctx.tokens[org].add("own");
 		ctx.auditSaysBlocked.delete(org);
@@ -357,7 +367,7 @@ async function unblock(
 	keep: boolean,
 	picks: UserKey[] = [],
 ) {
-	const { status } = await adminRequest(ctx, org, "/unblock", "POST", {
+	const { status, text } = await adminRequest(ctx, org, "/unblock", "POST", {
 		internalComment: UNBLOCK_MARKER,
 		...(picks.length
 			? { restoreUserIds: picks.map((key) => userId(ctx, key)) }
@@ -365,6 +375,8 @@ async function unblock(
 		...(keep ? { keepHeldMembers: true } : {}),
 	});
 	if (status === 200) {
+		const { heldUserIds } = JSON.parse(text) as { heldUserIds: string[] };
+		ctx.unblocked = { org, silentlyHeld: keep ? [] : heldUserIds };
 		lift(ctx, org);
 		for (const key of picks) {
 			ctx.picked.add(key);
@@ -382,6 +394,7 @@ async function reenable(ctx: Ctx, org: OrgKey, keep: boolean) {
 	});
 	// Re-enabling an active organization changes nothing.
 	if (status === 200 && before) {
+		ctx.unblocked = { org, silentlyHeld: [] };
 		lift(ctx, org);
 	}
 	return status;
@@ -533,25 +546,29 @@ async function reenableBeforeRecords(
 	return `${audited ? "audited" : "no audit entry"}${membersByHand ? ", members by hand" : ""}`;
 }
 
-/** Staff deactivate an active member by hand, for another reason. */
+/**
+ * Staff deactivate a member by hand, for another reason: an active one, or one
+ * a block had already deactivated.
+ */
 async function deactivateByHand(ctx: Ctx) {
 	const users = await db.query.user.findMany({
 		where: { id: { in: USER_KEYS.map((k) => userId(ctx, k)) } },
 		columns: { id: true, status: true },
 	});
-	const active = USER_KEYS.filter(
-		(k) => users.find((u) => u.id === userId(ctx, k))?.status === "active",
-	);
-	if (active.length === 0) {
-		return "by hand: nobody active";
+	const candidates = USER_KEYS.filter((k) => !ctx.manual.has(k));
+	if (candidates.length === 0) {
+		return "by hand: nobody left";
 	}
-	const key = pick(ctx, active);
+	const key = pick(ctx, candidates);
+	const active =
+		users.find((u) => u.id === userId(ctx, key))?.status === "active";
 	await db
 		.update(tables.user)
 		.set({ status: "deactivated", blockReason: DISPUTE })
 		.where(eq(tables.user.id, userId(ctx, key)));
 	ctx.manual.add(key);
-	return `deactivate ${key} by hand`;
+	ctx.unaccounted.delete(key);
+	return `deactivate ${key} by hand${active ? "" : " over a block"}`;
 }
 
 /** The owner deletes the organization through the customer route. */
@@ -643,6 +660,19 @@ async function check(ctx: Ctx): Promise<Violation[]> {
 		!held[ctx.last.org]
 	) {
 		add("refused-without-hold", `${ctx.last.org}: ${ctx.last.message}`);
+	}
+	if (ctx.unblocked) {
+		const { org, silentlyHeld } = ctx.unblocked;
+		if (silentlyHeld.length > 0) {
+			add(
+				"silent-hold",
+				`${org}: ${silentlyHeld.join(", ")} left without asking`,
+			);
+		}
+		if (held[org]) {
+			add("hold-ignored", `${org} unblocked while a case holds it`);
+		}
+		ctx.unblocked = undefined;
 	}
 	for (const key of USER_KEYS) {
 		const u = users.find((row) => row.id === userId(ctx, key))!;
@@ -830,25 +860,52 @@ async function raceDecision(ctx: Ctx) {
 	const [d, a] = await Promise.all([decided, admin]);
 	await holder;
 	ctx.last = undefined;
+	ctx.unblocked = undefined;
 	return `race ${decision} ${x} (${d}) with ${name} ${y}: ${a}`;
 }
 
-/** Two admin operations at once on organizations sharing a member. */
+/**
+ * Two admin operations at once on organizations sharing a member, or an
+ * unblock while the block of the same organization still cascades.
+ */
 async function raceAdmin(ctx: Ctx) {
 	const [x, y] = pick(ctx, [
+		["A", "A"],
 		["A", "B"],
 		["B", "A"],
 		["A", "S"],
 		["S", "A"],
 	] as const);
-	const [n1, r1] = pick(ctx, RACERS);
-	const [n2, r2] = pick(ctx, RACERS);
+	const [n1, r1] = pick(
+		ctx,
+		x === y ? RACERS.filter(([n]) => n === "block") : RACERS,
+	);
+	const [n2, r2] = pick(
+		ctx,
+		x === y ? RACERS.filter(([n]) => n.startsWith("unblock")) : RACERS,
+	);
 	const delay = Math.floor(ctx.rand() * 10);
 	const [s1, s2] = await Promise.all([
 		r1(ctx, x),
 		sleep(delay).then(async () => await r2(ctx, y)),
 	]);
-	// Which cascade came first is up to timing: read it back.
+	// Which came first is up to timing: read it back.
+	if (x === y) {
+		const open = await db.query.organizationBlock.findFirst({
+			where: {
+				organizationId: { eq: orgId(ctx, x) },
+				source: { ne: "admin_disable" },
+				parentBlockId: { isNull: true },
+				unblockedAt: { isNull: true },
+			},
+			columns: { id: true },
+		});
+		if (open) {
+			ctx.tokens[x].add("own");
+		} else {
+			ctx.tokens[x].delete("own");
+		}
+	}
 	for (const child of ORG_KEYS) {
 		for (const parent of ORG_KEYS) {
 			ctx.tokens[child].delete(`cascade:${parent}`);
@@ -858,6 +915,7 @@ async function raceAdmin(ctx: Ctx) {
 		}
 	}
 	ctx.last = undefined;
+	ctx.unblocked = undefined;
 	return `concurrently ${n1} ${x}: ${s1} and ${n2} ${y}: ${s2}`;
 }
 
@@ -906,7 +964,7 @@ const OPS: Op[] = [
 		2,
 		async (ctx) => {
 			const org = pick(ctx, ORG_KEYS);
-			const reason = pick(ctx, REASONS);
+			const reason = pick(ctx, BLOCK_REASONS);
 			const { status } = await adminRequest(
 				ctx,
 				org,
@@ -1041,10 +1099,12 @@ const COVERED: [string, RegExp][] = [
 	["confirmation", /^confirm \w: decided/],
 	["dismissal", /^dismiss \w: decided/],
 	["restore", /^restore \w: decided/],
-	["deactivation by hand", /^deactivate \w by hand/],
+	["deactivation by hand", /^deactivate \w by hand$/],
+	["deactivation by hand over a block", /^deactivate \w by hand over a block/],
 	["owner deletion", /^customer delete \w: 200/],
 	["decision race", /^race \w+ \w \(decided\) with (un|re-en).*: 200/],
 	["admin race", /^concurrently .*: 200 and .*: 200/],
+	["unblock during a block", /^concurrently block A: 200 and unblock.* A: 200/],
 ];
 
 describe("organization blocks, model-based", () => {
