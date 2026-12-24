@@ -1,0 +1,239 @@
+namespace gateway.data_tests
+
+/// The settings a golden case ran under.
+priv fn settings_of(case: std.json.DocNode) -> gateway.limits.Settings fails { Broken } {
+    let env = field(case, "env")?
+    gateway.limits.settings({ name => if env.get(name) is .Some(value) { value.as_str() } else { .None } })
+}
+
+priv fn tier_json(tier: gateway.limits.Tier) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("[${tier.tier}")
+    for value in [tier.rpm_multiplier, tier.inflight_limit, tier.daily_cap_usd, tier.monthly_cap_usd] {
+        out.push_byte(',')
+        gateway.js.push_number(mut out, value)
+    }
+    out.push_byte(']')
+    out.into_str_lossy()
+}
+
+test "settings and trust tiers resolve like TypeScript" {
+    provide { std.sys.Host } {
+        let doc = golden("limits")?
+        let now = integer(doc.root(), "now")?
+        let orgs = field(doc.root(), "orgs")?
+        let cases = field(doc.root(), "settings")?
+        let each = cases.elems()
+        let checked: u64 = 0
+        while each.next(cases) is .Some(case) {
+            let s = settings_of(case)?
+            assert s.enabled == boolean(case, "enabled")?
+            assert s.spend_caps == boolean(case, "caps")?
+            let mode = match s.hold_mode {
+                .Off => "off",
+                .Shadow => "shadow",
+                .Enforce => "enforce",
+            }
+            assert mode == string(case, "mode")?
+            assert s.hold_max_tier == number(case, "maxTier")?
+            assert s.window_seconds == number(case, "window")?
+            assert s.chat_rpm == number(case, "rpm")?
+            assert s.inflight_stale_seconds == number(case, "stale")?
+            assert s.tiers[0].grants.inflight_limit == number(case, "inflight")?
+            let tiers = field(case, "tiers")?
+            for i in 0..orgs.len() {
+                let .Some(org) = orgs.at(i) else { fail Broken { what: "org $i" } }
+                let .Some(want) = tiers.at(i) else { fail Broken { what: "tier $i" } }
+                let tier = gateway.limits.tier(s, integer(org, "createdAt")?, field(org, "pin")?.as_i64(), number(org, "spend")?, now)
+                assert tier_json(tier) == json(want)
+                checked += 1
+            }
+        }
+        assert checked == 1890
+    }
+}
+
+test "spend cache lifetime follows the environment" {
+    assert gateway.limits.settings({ _ => .None }).spend_cache_seconds == 900
+    assert gateway.limits.settings({ name => if name == "GATEWAY_RATE_LIMIT_SPEND_CACHE_SECONDS" { .Some("0") } else { .None } }).spend_cache_seconds == 1
+}
+
+priv fn spend_of(spent: str, refunded: str) -> f64 {
+    let doc = std.json.Doc.parse("{\"a\":$spent,\"b\":$refunded}") catch { std.json.Bad { .. } => return -1.0 }
+    let .Some(a) = doc.root().get("a") else { return -1.0 }
+    let .Some(b) = doc.root().get("b") else { return -1.0 }
+    gateway.limits.lifetime_spend(a, b)
+}
+
+test "lifetime spend is usage less refunds" {
+    assert spend_of("[[\"150.25\"]]", "[[\"50\"]]") == 100.25
+    assert spend_of("[[\"1\"]]", "[[\"50\"]]") == 0.0
+    assert spend_of("[]", "[]") == 0.0
+    assert spend_of("[[null]]", "[[\"NaN\"]]") == 0.0
+}
+
+/// Members carry a random id; the goldens' own is reused so whole commands compare.
+priv fn member_id(member: str) -> str {
+    let at = member.find(":") ?? 0
+    member[(at + 1)..].clone()
+}
+
+priv struct Step {
+    args: str,
+    /// The random part of the member or hold field.
+    id: str,
+    ints: Vec<i64>,
+}
+
+priv fn step(commands: std.json.DocNode, index: u64) -> Step fails { Broken } {
+    let .Some(entry) = commands.at(index) else { fail Broken { what: "command $index" } }
+    let args = field(entry, "args")?
+    let is_admission = if args.at(2) is .Some(keys) { (keys.as_str() ?? "") == "1" } else { false }
+    let id = ""
+    if args.at(if is_admission { 7 } else { 6 }) is .Some(member) {
+        id = if is_admission { member_id(member.as_str() ?? "") } else { member.as_str() ?? "" }
+    }
+    let ints: Vec<i64> = []
+    let reply = field(entry, "reply")?
+    let parts = reply.elems()
+    while parts.next(reply) is .Some(part) {
+        if part.as_i64() is .Some(n) { ints.push(n) }
+    }
+    Step { args: json(args), id, ints }
+}
+
+priv fn admitted(s: Step) -> gateway.limits.Admitted fails { Broken } {
+    let .Some(reply) = gateway.limits.admitted(s.ints[0], s.ints[1]) else { fail Broken { what: "reply" } }
+    reply
+}
+
+priv fn headers_text(h: Option<gateway.limits.RateHeaders>) -> str {
+    let out = std.bytes.Bytes.new()
+    gateway.limits.push_rate_limit_headers(mut out, h)
+    gateway.limits.push_x_rate_limit_headers(mut out, h)
+    out.into_str_lossy()
+}
+
+/// How one request fared in Blood, to compare with the golden response.
+@derive(Copy)
+priv struct Outcome {
+    refused: bool,
+    headers: Option<gateway.limits.RateHeaders>,
+}
+
+/// Runs a golden request through the gates in TypeScript's order, checking every command on the way.
+priv fn drive(case: std.json.DocNode) -> Outcome fails { Broken } {
+    let s = settings_of(case)?
+    let now = integer(case, "now")?
+    let commands = field(case, "commands")?
+    let org = "test-org-id"
+    let tier = gateway.limits.tier(
+        s, integer(case, "createdAt")?, field(case, "pin")?.as_i64(),
+        std.num.parse_f64(string(case, "spent")?) ?? 0.0, now,
+    )
+    let headers: Option<gateway.limits.RateHeaders> = .None
+    let next: u64 = 0
+    let slot: Option<gateway.limits.Admission> = .None
+
+    if gateway.limits.rpm_limit(s, tier) is .Some(limit) {
+        let seen = step(commands, next)?
+        let ask = gateway.limits.rpm_admission(s, org, limit, now, seen.id)
+        assert command_json(gateway.limits.admit_command(ask)) == seen.args
+        next += 1
+        let reply = admitted(seen)?
+        if !reply.allowed { return Outcome { refused: true, headers } }
+        headers = gateway.limits.rpm_headers(s, limit, reply, now)
+    }
+
+    if gateway.limits.inflight_base(s) is .Some(base) {
+        let seen = step(commands, next)?
+        let ask = gateway.limits.inflight_admission(s, org, base, now, seen.id)
+        assert command_json(gateway.limits.admit_command(ask)) == seen.args
+        next += 1
+        let full = false
+        if admitted(seen)?.allowed {
+            slot = .Some(ask)
+        } else {
+            match gateway.limits.inflight_ceiling(s, tier) {
+                .Unlimited => {},
+                .Full => full = true,
+                .Raise(limit) => {
+                    let again = step(commands, next)?
+                    let retry = gateway.limits.inflight_admission(s, org, limit, now, seen.id)
+                    assert command_json(gateway.limits.admit_command(retry)) == again.args
+                    next += 1
+                    if admitted(again)?.allowed { slot = .Some(retry) } else { full = true }
+                },
+            }
+        }
+        if full { return Outcome { refused: true, headers } }
+    }
+
+    let hold: Option<str> = .None
+    let refused = drive_spend(case, s, tier, mut next, mut hold)?
+    if slot is .Some(taken) {
+        assert command_json(gateway.limits.release_command(taken)) == step(commands, next)?.args
+        next += 1
+    }
+    if hold is .Some(id) {
+        assert command_json(gateway.spend.release_hold_command(org, id)) == step(commands, next)?.args
+        next += 1
+    }
+    assert next == commands.len()
+    Outcome { refused, headers }
+}
+
+test "whole requests pass the limits like the TypeScript middleware" {
+    provide { std.sys.Host } {
+        let doc = golden("limits")?
+        let cases = field(doc.root(), "requests")?
+        let each = cases.elems()
+        let checked: u64 = 0
+        while each.next(cases) is .Some(case) {
+            let name = string(case, "name")?
+            let outcome = drive(case)?
+            let status = integer(case, "status")?
+            assert "$name ${outcome.refused}" == "$name ${status != 200}"
+            checked += 1
+            // A refused request is answered by TypeScript, with its own headers.
+            if outcome.refused { continue }
+            let want = std.bytes.Bytes.new()
+            let headers = field(case, "headers")?
+            let lines = headers.elems()
+            while lines.next(headers) is .Some(line) {
+                want.push_str("${(line.at(0) ?? line).as_str() ?? ""}: ${(line.at(1) ?? line).as_str() ?? ""}\r\n")
+            }
+            assert "$name ${headers_text(outcome.headers)}" == "$name ${want.to_str()?}"
+        }
+        assert checked == 41
+    }
+}
+
+test "rate limit headers equal the captured response" {
+    provide { std.sys.Host } {
+        let captured = std.sys.Fs.read_text("testdata/captured/response-head.raw")?
+        let s = gateway.limits.Settings {}
+        let reply = gateway.limits.Admitted { allowed: true, count: 1 }
+        // The response was sent at epoch second 1798065576.
+        let h = gateway.limits.rpm_headers(s, 600.0, reply, 1_798_065_576_180)
+        let first = std.bytes.Bytes.new()
+        gateway.limits.push_rate_limit_headers(mut first, h)
+        let second = std.bytes.Bytes.new()
+        gateway.limits.push_x_rate_limit_headers(mut second, h)
+        assert first.len() > 0 && second.len() > 0
+        assert captured.replace("\r\n", "\n").contains(first.to_str()?.replace("\r\n", "\n"))
+        assert captured.replace("\r\n", "\n").contains(second.to_str()?.replace("\r\n", "\n"))
+    }
+}
+
+test "a reply that is not an admission is refused" {
+    assert gateway.limits.admitted(2, 0).is_none()
+    assert gateway.limits.admitted(0, 5).is_some()
+}
+
+test "numbers and dates print like JavaScript" {
+    assert gateway.limits.number_text(0.5) == "0.5"
+    assert gateway.limits.number_text(25000000.0) == "25000000"
+    assert gateway.limits.utc_date(0) == "1970-01-01"
+    assert gateway.limits.utc_date(-1) == "1969-12-31"
+}

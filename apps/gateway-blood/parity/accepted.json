@@ -1,0 +1,40 @@
+[
+	{
+		"case": ".*",
+		"area": "upstream",
+		"path": "(#\\d+ )?header\\.accept-encoding",
+		"a": "gzip, deflate",
+		"b": "identity",
+		"reason": "Blood cannot decompress a response, so it asks the provider for an uncompressed one. Decided by the lead."
+	},
+	{
+		"case": ".*",
+		"area": "mirror",
+		"path": "mirror (commands|command order|entries)",
+		"served": "blood",
+		"reason": "Blood keeps its own stale copies under swr:v2:*:blood1:* because it stores rows, not decoded objects. That every marker has a 4 hour copy and that the same tables are indexed is still compared (shape). Decided by the lead."
+	},
+	{
+		"case": ".*",
+		"area": "mirror",
+		"path": "mirror (commands|command order|entries)",
+		"served": "deferred",
+		"b": ".*swr:v2:(throttle:)?blood1:.*",
+		"reason": "The same for a request Blood began and then handed to TypeScript: it has already stored copies of its own. Decided by the lead."
+	},
+	{
+		"case": ".*",
+		"area": "mirror",
+		"path": "mirror (commands|command order|entries)",
+		"served": "deferred",
+		"a": ".*swr:v2:(throttle:)?blood1:.*",
+		"reason": "The same in a cross run, where TypeScript starts from the caches Blood left behind. Decided by the lead."
+	},
+	{
+		"case": "startup/env-inventory",
+		"area": "state",
+		"path": "provider-env-inventory",
+		"b": "null|undefined",
+		"reason": "Only the TypeScript gateway publishes which provider keys it holds; the Blood gateway always runs next to one. Decided by the lead."
+	}
+]

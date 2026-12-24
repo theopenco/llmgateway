@@ -1,0 +1,208 @@
+/// Golden cases recorded from the TypeScript gateway by `golden/transform/generate.mjs`.
+namespace gateway.completion_tests
+
+const GOLDEN: str = "testdata/transform-completions.json"
+
+/// `node[key]` as text; a missing key fails the comparison that uses it.
+pub fn text(node: std.json.DocNode, key: str) -> str {
+    let .Some(found) = node.get(key) else { return "<missing $key>" }
+    found.as_str() ?? "<not text $key>"
+}
+
+pub fn number(node: std.json.DocNode, key: str) -> Option<f64> {
+    let .Some(found) = node.get(key) else { return .None }
+    found.as_f64()
+}
+
+/// A logged token count: text, except that a non-streaming row holds the upstream's own total.
+pub fn tokens(node: std.json.DocNode, key: str) -> Option<u64> {
+    let .Some(found) = node.get(key) else { return .None }
+    let .Some(digits) = found.as_str() else { return found.as_u64() }
+    (try std.num.parse_u64(digits)).ok()
+}
+
+/// Text under a key that TypeScript logs as null when there is none.
+pub fn optional_text(node: std.json.DocNode, key: str) -> Option<str> {
+    let .Some(found) = node.get(key) else { return .None }
+    found.as_str()
+}
+
+/// Fails with the bytes around the first difference.
+pub fn check_same(label: str, got: [u8], want: [u8]) needs { std.test.Asserts } {
+    if std.bytes.eq(got, want) { return }
+    let at: u64 = 0
+    while at < got.len() && at < want.len() && got[at] == want[at] { at += 1 }
+    let from = if at > 60 { at - 60 } else { 0 }
+    let near_got = std.text.from_utf8_lossy(got[from..std.num.min(got.len(), at + 60)])
+    let near_want = std.text.from_utf8_lossy(want[from..std.num.min(want.len(), at + 60)])
+    std.test.fail_msg("$label: byte $at\n got: $near_got\nwant: $near_want")
+}
+
+/// The costs TypeScript logged for a case.
+pub fn costs_of(log: std.json.DocNode) -> gateway.types.Costs {
+    gateway.types.Costs {
+        input: number(log, "inputCost")
+        output: number(log, "outputCost")
+        cached_input: number(log, "cachedInputCost")
+        cache_write_input: number(log, "cacheWriteInputCost")
+        request: number(log, "requestCost")
+        web_search: number(log, "webSearchCost")
+        content_filter: number(log, "contentFilterCost")
+        total: number(log, "cost")
+        prompt_tokens: tokens(log, "promptTokens")
+        completion_tokens: tokens(log, "completionTokens")
+        discount: number(log, "discount")
+        data_storage: text(log, "dataStorageCost")
+    }
+}
+
+pub fn meta_of(log: std.json.DocNode, request_id: str) -> gateway.completion.Meta {
+    gateway.completion.Meta {
+        request_id: request_id.clone()
+        log_id: text(log, "id")
+        organization_id: "test-org-id"
+        project_id: "test-project-id"
+        label: "openai/gpt-4o-mini"
+        requested_model: "openai/gpt-4o-mini"
+        requested_provider: .Some("openai")
+        used_model: "gpt-4o-mini"
+        used_provider: "openai"
+        routing: text(log, "routing")
+    }
+}
+
+test "client responses match TypeScript byte for byte" {
+    provide { std.sys.Host } {
+        let golden = std.sys.Fs.read_text(GOLDEN)?
+        let doc = std.json.Doc.parse(golden)?
+        let .Some(cases) = doc.root().get("completions") else { fail std.NotFound {} }
+        assert cases.len() >= 35
+        let items = cases.elems()
+        while items.next(cases) is .Some(item) {
+            let name = text(item, "name")
+            let .Some(log) = item.get("log") else { fail std.NotFound {} }
+            let reply = gateway.completion.read(text(item, "upstream"), gateway.types.Traits {})?
+            let out = std.bytes.Bytes.new()
+            gateway.completion.push(mut out, reply, meta_of(log, text(item, "requestId")), costs_of(log))
+            check_same(name, out, text(item, "client"))
+            std.test.assert_eq("$name: prompt", reply.usage.prompt_tokens, tokens(log, "promptTokens"))
+            std.test.assert_eq("$name: completion", reply.usage.completion_tokens, tokens(log, "completionTokens"))
+            std.test.assert_eq("$name: total", reply.usage.total_tokens, tokens(log, "totalTokens"))
+            std.test.assert_eq("$name: reasoning", reply.usage.reasoning_tokens, tokens(log, "reasoningTokens"))
+            std.test.assert_eq("$name: cached", reply.usage.cached_tokens, tokens(log, "cachedTokens"))
+            std.test.assert_eq("$name: finish", reply.finish_reason, optional_text(log, "finishReason"))
+            check_same("$name: unified", gateway.completion.unified_finish_reason(reply.finish_reason), text(log, "unifiedFinishReason"))
+            check_same("$name: content", reply.content ?? "null", optional_text(log, "content") ?? "null")
+            if number(log, "responseSize") is .Some(size) { std.test.assert_eq("$name: size", reply.body_length.to_f64(), size) }
+        }
+    }
+}
+
+test "answers TypeScript treats specially are handed back" {
+    provide { std.sys.Host } {
+        let golden = std.sys.Fs.read_text(GOLDEN)?
+        let doc = std.json.Doc.parse(golden)?
+        let .Some(cases) = doc.root().get("deferred") else { fail std.NotFound {} }
+        assert cases.len() >= 28
+        let items = cases.elems()
+        while items.next(cases) is .Some(item) {
+            let got = match try gateway.completion.read(text(item, "upstream"), gateway.types.Traits {}) {
+                .Ok(_) => "accepted",
+                .Err(fault) => "$fault",
+            }
+            check_same(text(item, "name"), got, "Fault.${text(item, "reason")}")
+        }
+    }
+}
+
+/// One non-streaming answer: read the upstream body, write the client's.
+pub fn bench_completion(mut b: std.perf.Bencher) -> u64 {
+    let body = "{\"id\":\"chatcmpl-bench0001\",\"created\":1766500000,\"model\":\"gpt-4o-mini-2024-07-18\",\"service_tier\":\"default\",\"object\":\"chat.completion\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"The quick brown fox jumps over the lazy dog\",\"refusal\":null,\"annotations\":[]},\"logprobs\":null,\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":27,\"completion_tokens\":16,\"total_tokens\":43,\"prompt_tokens_details\":{\"cached_tokens\":0,\"audio_tokens\":0},\"completion_tokens_details\":{\"reasoning_tokens\":0,\"audio_tokens\":0}}}"
+    let meta = gateway.completion.Meta {
+        request_id: "a"
+        log_id: "b"
+        organization_id: "c"
+        project_id: "d"
+        label: "openai/gpt-4o-mini"
+        requested_model: "openai/gpt-4o-mini"
+        used_model: "gpt-4o-mini"
+        used_provider: "openai"
+        routing: "[]"
+    }
+    let costs = gateway.types.Costs { input: .Some(0.000003645), output: .Some(0.00000864), total: .Some(0.000012285), data_storage: "0.00000043" }
+    let out = std.bytes.Bytes.with_capacity(4096)
+    let total: u64 = 0
+    while b.step() {
+        out.clear()
+        if (try gateway.completion.read(body, gateway.types.Traits {})) is .Ok(reply) { gateway.completion.push(mut out, reply, meta, costs) }
+        total = total.wrapping_add(out.len())
+    }
+    total
+}
+
+test "a body that is not UTF-8 is malformed" {
+    let body: [u8; 9] = b"{\"a\":\"\xff\"}"
+    assert (try gateway.completion.read(body, gateway.types.Traits {})).err() == .Some(gateway.completion.Fault.Malformed)
+}
+
+test "finish reasons map to the gateway's own names" {
+    assert gateway.completion.unified_finish_reason(.Some("stop")) == "completed"
+    assert gateway.completion.unified_finish_reason(.Some("length")) == "length_limit"
+    assert gateway.completion.unified_finish_reason(.Some("incomplete")) == "length_limit"
+    assert gateway.completion.unified_finish_reason(.Some("model_context_window_exceeded")) == "length_limit"
+    assert gateway.completion.unified_finish_reason(.Some("content_filter")) == "content_filter"
+    assert gateway.completion.unified_finish_reason(.Some("tool_calls")) == "tool_calls"
+    assert gateway.completion.unified_finish_reason(.Some("timeout")) == "upstream_error"
+    assert gateway.completion.unified_finish_reason(.Some("canceled")) == "canceled"
+    assert gateway.completion.unified_finish_reason(.Some("STOP")) == "unknown"
+    assert gateway.completion.unified_finish_reason(.None) == "unknown"
+    assert gateway.completion.is_upstream_failure("abort")
+    assert !gateway.completion.is_upstream_failure("stop")
+}
+
+test "token estimates round like Math.round" {
+    assert gateway.completion.estimate_tokens(0) == 0
+    assert gateway.completion.estimate_tokens(1) == 1
+    assert gateway.completion.estimate_tokens(5) == 1
+    assert gateway.completion.estimate_tokens(6) == 2
+    assert gateway.completion.estimate_tokens(9) == 2
+    assert gateway.completion.estimate_tokens(10) == 3
+}
+
+test "blank text follows JavaScript's trim" {
+    assert gateway.completion.is_blank("")
+    assert gateway.completion.is_blank(" \t\n\u{b}\u{c}\r\u{a0}\u{feff}\u{1680}\u{2000}\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}")
+    assert !gateway.completion.is_blank(" \u{200b}")
+    assert !gateway.completion.is_blank("\u{85}")
+    assert !gateway.completion.is_blank("  x")
+}
+
+test "helpers follow JavaScript's rules for missing and falsy values" {
+    let doc = std.json.Doc.parse("{\"n\":null,\"z\":0,\"e\":\"\",\"f\":false,\"a\":[],\"t\":3,\"x\":1.5,\"s\":\"FLEX\"}")?
+    let root = doc.root()
+    for key in ["n", "z", "e", "f", "missing"] { assert !gateway.completion.is_truthy(root.get(key)) }
+    for key in ["a", "t", "x", "s"] { assert gateway.completion.is_truthy(root.get(key)) }
+    assert gateway.completion.present(root, "n") is .None
+    assert gateway.completion.present(root, "z") is .Some(_)
+    assert gateway.completion.count(root, "t")? == .Some(3)
+    assert gateway.completion.count(root, "n")? == .None
+    assert (try gateway.completion.count(root, "x")).is_err()
+    assert (try gateway.completion.count(root, "s")).is_err()
+    assert gateway.completion.is_regular(root)
+    let tier = std.json.Doc.parse("{\"service_tier\":\"Flex\"}")?
+    assert gateway.completion.is_priced_tier(tier.root())
+    assert !gateway.completion.is_priced_tier(root)
+}
+
+test "costs without a stored or priced part are left out" {
+    let none = gateway.types.Costs {}
+    assert !gateway.completion.has_cost_details(none)
+    let costs = gateway.types.Costs { input: .Some(0.5), content_filter: .Some(0.25), total: .Some(0.75) }
+    assert gateway.completion.has_cost_details(costs)
+    let with_fee = std.bytes.Bytes.new()
+    gateway.completion.push_cost_details(mut with_fee, costs, true)
+    assert with_fee.to_str()?.ends_with("\"audio_input_cost\":null,\"content_filter_cost\":0.25}")
+    let without_fee = std.bytes.Bytes.new()
+    gateway.completion.push_cost_details(mut without_fee, costs, false)
+    assert without_fee.to_str()?.ends_with("\"audio_input_cost\":null}")
+}

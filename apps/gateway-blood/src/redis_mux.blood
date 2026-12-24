@@ -1,0 +1,120 @@
+/// One Redis connection shared by every request of a reactor. Commands queued during a loop turn go
+/// out in one write and replies come back in order, which is what ioredis does with
+/// auto-pipelining in the TypeScript gateway.
+namespace gateway.redis_mux
+
+/// Who a reply belongs to: `owner` is the caller's own reference, `part` tells its replies apart.
+@derive(Copy)
+pub struct Waiter {
+    pub owner: u64,
+    pub gen: u32,
+    pub kind: u8,
+    pub part: u8,
+}
+
+/// Owns the replies to `AUTH` and `SELECT`.
+pub const GREETING: Waiter = Waiter { owner: 0, gen: 0, kind: 255, part: 0 };
+
+pub struct Mux {
+    pub fd: i32 = -1,
+    pub gen: u32 = 0,
+    /// Connected and greeted, so commands can be answered.
+    pub up: bool = false,
+    pub connected: bool = false,
+    /// Greeting replies still due.
+    pub greeting: u64 = 0,
+    pub dialed_ns: u64 = 0,
+    pub tx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    pub sent: u64 = 0,
+    pub blocked: bool = false,
+    pub rx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    pub at: u64 = 0,
+    pub decoder: redis.Decoder = redis.Decoder.new(),
+    pub tape: redis.RespTape = redis.RespTape.new(),
+    priv waiting: std.VecDeque<Waiter> = std.VecDeque.new(),
+    pub commands: u64 = 0,
+}
+
+pub fn Mux.new() -> Mux { Mux {} }
+
+pub fn Mux.is_up(m: Mux) -> bool { m.up }
+
+/// A connection attempt is still open.
+pub fn Mux.is_dialing(m: Mux) -> bool { m.fd >= 0 && !m.up }
+
+/// Replies still owed by the server.
+pub fn Mux.owed(m: Mux) -> u64 { m.waiting.len() }
+
+/// Queues one command. Nothing is written until [[Mux.flush]].
+pub fn Mux.push(mut m: Mux, args: [str], waiter: Waiter) {
+    redis.encode_cmd_strs(mut m.tx, args)
+    m.waiting.push_back(waiter)
+    m.commands += 1
+}
+
+/// Starts a command of `argc` arguments that the caller appends with [[Mux.arg]] and
+/// [[Mux.arg_bytes]], so large values are encoded straight into the socket buffer.
+pub fn Mux.begin(mut m: Mux, argc: u64, waiter: Waiter) {
+    redis.encode_array_header(mut m.tx, argc)
+    m.waiting.push_back(waiter)
+    m.commands += 1
+}
+
+pub fn Mux.arg(mut m: Mux, s: str) { redis.encode_bulk_str(mut m.tx, s) }
+
+pub fn Mux.arg_bytes(mut m: Mux, b: [u8]) { redis.encode_bulk_bytes(mut m.tx, b) }
+
+/// The next reply's owner.
+pub fn Mux.next_waiter(mut m: Mux) -> Option<Waiter> {
+    m.waiting.pop_front()
+}
+
+/// Writes what is queued.
+pub fn Mux.flush(mut m: Mux) -> gateway.net.Io needs { std.sys.Net } {
+    if m.fd < 0 { return .Failed }
+    if !m.connected { return .Blocked }
+    gateway.net.drain(m.fd, mut m.tx, mut m.sent)
+}
+
+/// Forgets the connection and hands back every unanswered owner, so each one can be failed.
+pub fn Mux.reset(mut m: Mux) -> Vec<Waiter> {
+    let lost: Vec<Waiter> = []
+    while m.next_waiter() is .Some(w) { lost.push(w) }
+    m.fd = -1
+    m.up = false
+    m.connected = false
+    m.greeting = 0
+    m.gen = gateway.net.next_gen(m.gen)
+    m.tx.clear()
+    m.sent = 0
+    m.blocked = false
+    m.rx.clear()
+    m.at = 0
+    m.decoder.reset()
+    m.tape.clear()
+    lost
+}
+
+/// Starts connecting without waiting for it, with the greeting queued as the first commands. The
+/// socket turns writable once it is connected.
+pub fn Mux.dial(mut m: Mux, cfg: gateway.config.RedisConfig, now_ns: u64) needs { std.sys.Net, std.sys.Dns } fails { gateway.config.Startup } {
+    let addr = gateway.config.resolve(cfg.host, cfg.port)?
+    m.fd = match move (try std.sys.Net.connect_start(addr)) {
+        .Ok(.Connected { fd }) | .Ok(.InProgress { fd }) => std.os.into_raw(move fd),
+        .Err(e) => fail gateway.config.Startup { message: "cannot reach Redis at ${cfg.host}:${cfg.port}: $e" },
+    }
+    m.dialed_ns = now_ns
+    // Requests may have queued commands during the outage; the greeting still has to come first.
+    let queued = std.mem.replace(mut m.tx, std.bytes.Bytes.new())
+    let owners = std.mem.replace(mut m.waiting, std.VecDeque.new())
+    if cfg.password.len() > 0 {
+        m.push(["AUTH", cfg.password.clone()], GREETING)
+        m.greeting += 1
+    }
+    if cfg.db > 0 {
+        m.push(["SELECT", "${cfg.db}"], GREETING)
+        m.greeting += 1
+    }
+    m.tx.push_bytes(queued)
+    while owners.pop_front() is .Some(owner) { m.waiting.push_back(owner) }
+}

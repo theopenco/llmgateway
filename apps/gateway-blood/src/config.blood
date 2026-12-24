@@ -1,0 +1,153 @@
+/// Settings read from the environment once, at start. Names and defaults are the TypeScript
+/// gateway's, so both run from the same environment.
+namespace gateway.config
+
+/// Why the process cannot start.
+pub struct Startup {
+    pub message: str,
+}
+
+pub struct RedisConfig {
+    pub host: str = "localhost",
+    pub port: u16 = 6379,
+    pub password: str = "",
+    pub db: u32 = 0,
+}
+
+pub struct Config {
+    pub port: u16 = 4001,
+    pub reactors: u64 = 1,
+    pub backlog: i32 = 1024,
+    pub redis: RedisConfig = RedisConfig {},
+    pub database_url: str = "",
+    pub database_connections: u64 = 4,
+    /// Keyring for API key fingerprints, newest first.
+    pub hash_secrets: Vec<str> = [],
+    pub client_ip_header: str = "x-forwarded-for",
+    pub log_queue: str,
+    pub catalogue_path: str,
+    pub max_inflight: u64 = 1000,
+    /// The TypeScript gateway that serves whatever this one does not.
+    pub fallback: Option<http.Url> = .None,
+    pub plain_timeout_ms: u64,
+    pub streaming_timeout_ms: u64,
+    pub keep_alive_seconds: u64 = 620,
+    /// PEM text of the file `NODE_EXTRA_CA_CERTS` names, for providers behind a private authority.
+    pub extra_authorities: Vec<u8> = [],
+    /// Adds `x-gateway-path` to responses, for the parity harness.
+    pub debug_path: bool = false,
+    pub limits: gateway.limits.Settings,
+    /// The first setting that asks for behaviour only TypeScript has. It then serves every request,
+    /// so switching one on never changes behaviour silently.
+    pub unported: Option<str> = .None,
+    /// Share of requests whose provider TypeScript scores at random.
+    pub exploration: f64 = 0.0,
+    /// Whether traces that start here are marked as sampled.
+    pub samples: bool = false,
+}
+
+priv fn text(name: str) -> str needs { std.sys.Env } { (std.sys.Env.var(name) ?? "").trim() }
+
+priv fn number(name: str, fallback: u64) -> u64 needs { std.sys.Env } {
+    let raw = text(name)
+    if raw.is_empty() { return fallback }
+    let n = std.num.parse_u64(raw) ?? 0
+    if n > 0 { n } else { fallback }
+}
+
+priv fn port_number(name: str, fallback: u16) -> u16 needs { std.sys.Env } {
+    let n = number(name, fallback.to_u64())
+    if n < 65_536 { n.to_u16() } else { fallback }
+}
+
+/// `host:port` as an address, asking DNS unless `host` is a literal.
+pub fn resolve(host: str, port: u16) -> std.sys.SocketAddr needs { std.sys.Dns } fails { Startup } {
+    let name = if host == "localhost" { "127.0.0.1" } else { host }
+    if (try std.sys.SocketAddr.parse_ip(name, port)) is .Ok(addr) { return addr }
+    let found: Vec<std.sys.SocketAddr> = try {
+        std.sys.SocketAddr.from_dns(std.sys.Dns.resolve(name)?, port)?
+    } catch {
+        _ => fail Startup { message: "cannot resolve $host" },
+    }
+    for addr in found {
+        if addr.is_v4() { return addr }
+    }
+    if !found.is_empty() { return found[0] }
+    fail Startup { message: "$host has no address" }
+}
+
+priv fn unported() -> Option<str> needs { std.sys.Env } {
+    let filter = text("LLM_CONTENT_FILTER_MODE")
+    if filter == "monitor" || filter == "enabled" || filter == "openai" { return .Some("LLM_CONTENT_FILTER_MODE") }
+    let area = text("GATEWAY_REGION")
+    if !area.is_empty() && area != "us" { return .Some("GATEWAY_REGION") }
+    if text("FORCE_DEBUG_MODE") == "true" { return .Some("FORCE_DEBUG_MODE") }
+    if text("BILL_CANCELLED_REQUESTS") == "false" { return .Some("BILL_CANCELLED_REQUESTS") }
+    if text("UPSTREAM_TLS_POST_QUANTUM_ONLY") == "true" { return .Some("UPSTREAM_TLS_POST_QUANTUM_ONLY") }
+    if text("HOSTED") != "true" && !text("LLMGATEWAY_ENTERPRISE_LICENSE").is_empty() { return .Some("LLMGATEWAY_ENTERPRISE_LICENSE") }
+    if gateway.route.exploration_rate(std.sys.Env.var("EXPLORATION_RATE")) is .None { return .Some("EXPLORATION_RATE") }
+    .None
+}
+
+/// Reads the whole configuration, naming the first setting that makes serving impossible.
+pub fn load() -> Config needs { std.sys.Env, std.sys.Fs } fails { Startup } {
+    let node_env = text("NODE_ENV")
+    let secrets = gateway.auth.hash_secrets(text("GATEWAY_API_KEY_HASH_SECRET"))
+    if secrets.is_empty() {
+        if node_env == "production" {
+            fail Startup { message: "GATEWAY_API_KEY_HASH_SECRET is required in production to hash API keys" }
+        }
+        secrets.push("llmgateway-dev-api-key-hash-secret")
+    }
+    let header = std.text.ascii_lower_str(text("CLIENT_IP_HEADER"))
+    if header.is_empty() && text("HOSTED") == "true" {
+        fail Startup { message: "CLIENT_IP_HEADER is not set. A hosted deployment must name the header the load balancer overwrites with the client address." }
+    }
+    let fallback: Option<http.Url> = {
+        let raw = text("GATEWAY_FALLBACK_URL")
+        if raw.is_empty() {
+            .None
+        } else {
+            .Some(http.parse_url(raw) catch {
+                _ => fail Startup { message: "GATEWAY_FALLBACK_URL is not an http URL: $raw" },
+            })
+        }
+    }
+    let extra_path = text("NODE_EXTRA_CA_CERTS")
+    let extra_authorities: Vec<u8> = if extra_path.is_empty() {
+        []
+    } else {
+        std.sys.Fs.read(extra_path) catch { e => fail Startup { message: "cannot read NODE_EXTRA_CA_CERTS at $extra_path: $e" } }
+    }
+    let gateway_ms = number("GATEWAY_TIMEOUT_MS", 1_500_000)
+    let streaming_default = std.num.min(1_200_000u64, gateway_ms / 5 * 4)
+    let env_name = if node_env.is_empty() { "undefined" } else { node_env }
+    Config {
+        port: port_number("GATEWAY_PORT", port_number("PORT", 4001)),
+        reactors: number("GATEWAY_REACTORS", 1),
+        backlog: std.num.min(number("LISTEN_BACKLOG", 1024), 65_535u64).to_i32(),
+        redis: RedisConfig {
+            host: if text("REDIS_HOST").is_empty() { "localhost" } else { text("REDIS_HOST") },
+            port: port_number("REDIS_PORT", 6379),
+            password: text("REDIS_PASSWORD"),
+            db: number("REDIS_DB", 0).to_u32(),
+        },
+        database_url: text("DATABASE_URL"),
+        database_connections: number("DATABASE_POOL_MAX", 4),
+        hash_secrets: secrets,
+        client_ip_header: if header.is_empty() { "x-forwarded-for" } else { header },
+        log_queue: "log_queue_$env_name",
+        catalogue_path: if text("GATEWAY_CATALOGUE").is_empty() { "catalogue.json" } else { text("GATEWAY_CATALOGUE") },
+        max_inflight: number("GATEWAY_MAX_INFLIGHT_REQUESTS", 1000),
+        fallback,
+        plain_timeout_ms: number("AI_TIMEOUT_MS", 600_000),
+        streaming_timeout_ms: number("AI_STREAMING_TIMEOUT_MS", streaming_default),
+        keep_alive_seconds: number("KEEP_ALIVE_TIMEOUT_S", 620),
+        extra_authorities,
+        debug_path: text("GATEWAY_DEBUG_PATH") == "1",
+        limits: gateway.limits.settings { name => std.sys.Env.var(name) },
+        unported: unported(),
+        exploration: gateway.route.exploration_rate(std.sys.Env.var("EXPLORATION_RATE")) ?? 0.0,
+        samples: text("OTEL_SAMPLE_RATE") != "0",
+    }
+}

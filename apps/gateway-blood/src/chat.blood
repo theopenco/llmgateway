@@ -1,0 +1,1523 @@
+/// A chat completion served here, from the caller's key to the log row.
+///
+/// TypeScript runs this as one async function. Blood has no `await`, so each point where that
+/// function waits is a [[Step]]: [[advance]] acts on what arrived and asks for what comes next. The
+/// questions, their order and which of them go out together are TypeScript's, so both gateways put
+/// the same work on Redis.
+///
+/// Only the plain path is served. As soon as anything calls for a refusal or for behaviour this
+/// gateway lacks, the request goes to the TypeScript gateway untouched, see [[hand_over]]. That is
+/// possible until the client has been sent the first byte.
+namespace gateway.chat
+
+/// What a request is waiting for.
+@derive(Copy, Eq, Show)
+pub enum Step {
+    // The organization's request rate and concurrency.
+    GateKey,
+    GateProject,
+    GateOrganization,
+    GateSpend,
+    GateRate,
+    GateSlot,
+    // Who is calling and what they may do.
+    Key,
+    Listings,
+    Project,
+    Access,
+    Budget,
+    Organization,
+    Credentials,
+    Pins,
+    Rules,
+    RateRules,
+    Draft,
+    // Provider health and the numbers reported for the choice.
+    Health,
+    OwnKeys,
+    Metrics,
+    Discounts,
+    Carrier,
+    Multipliers,
+    ScoreKeys,
+    // Money and credentials.
+    CapSpend,
+    Caps,
+    PlatformKeys,
+    PlatformKeysAgain,
+    RateRulesAgain,
+    DraftAgain,
+    Filter,
+    Caching,
+    HoldSpend,
+    HoldDiscounts,
+    HoldCarrier,
+    Hold,
+    // The provider is working.
+    Upstream,
+    // What it cost, and the log row.
+    BillDiscounts,
+    BillCarrier,
+    LogDiscounts,
+    LogCarrier,
+    Margins,
+    Record,
+    LogRateRules,
+    LogDraft,
+    Log,
+    // Giving back what was reserved before TypeScript takes over.
+    HandOver,
+}
+
+// Which answer a reply or a set of rows is.
+priv const KEY: u8 = 0
+priv const PROJECT: u8 = 1
+priv const ORGANIZATION: u8 = 2
+priv const SPENT: u8 = 3
+priv const REFUNDED: u8 = 4
+priv const LISTINGS: u8 = 5
+priv const ACCESS: u8 = 6
+priv const BUDGET: u8 = 7
+priv const MANAGED_KEYS: u8 = 8
+priv const OWN_KEYS: u8 = 9
+priv const IAM_RULES: u8 = 10
+priv const RATE_RULES: u8 = 11
+priv const DRAFT: u8 = 12
+priv const METRICS: u8 = 13
+priv const DISCOUNTS: u8 = 14
+priv const CARRIER: u8 = 15
+priv const MARGINS: u8 = 16
+priv const MULTIPLIERS: u8 = 17
+priv const FILTER: u8 = 18
+priv const CACHING: u8 = 19
+priv const RATE_REPLY: u8 = 20
+priv const SLOT_REPLY: u8 = 21
+priv const CAPS_REPLY: u8 = 22
+priv const HOLD_REPLY: u8 = 23
+priv const QUIET_REPLY: u8 = 24
+priv const PINS_REPLY: u8 = 25
+
+/// How often TypeScript writes a comment into an open stream.
+priv const PING_MS: i64 = 15_000
+
+/// Replayed tool calls whose credential is looked up at most.
+priv const MAX_PINS: u64 = 64
+
+/// How long a request waits for Redis or Postgres before it goes on without the answer.
+priv const PATIENCE_MS: i64 = 10_000
+
+/// Everything a native request carries between steps.
+pub struct Chat {
+    pub step: Step = .GateKey,
+    pub stepped_ms: i64 = 0,
+    /// Set as soon as TypeScript has to take over, with the reason.
+    pub stop: Option<str> = .None,
+    pub request: gateway.types.ChatRequest = gateway.types.ChatRequest { model: "", messages_json: "", prompt_text: "" },
+    /// Index into the reactor's routes.
+    pub route: u64 = 0,
+    pub token: str = "",
+    pub token_hashes: Vec<str> = [],
+    pub user_agent: Option<str> = .None,
+    pub request_id: str = "",
+    pub trace_id: str = "",
+    pub span_id: str = "",
+    pub sampled: bool = false,
+    pub log_id: str = "",
+    pub client_request_id: str = "",
+    pub key_id: str = "",
+    pub creator_id: str = "",
+    pub project_id: str = "",
+    pub organization_id: str = "",
+    pub mode: gateway.rows.Mode = .Credits,
+    pub key_expires_ms: Option<i64> = .None,
+    pub organization: Option<gateway.rows.Organization> = .None,
+    pub spent: str = "[]",
+    pub refunded: str = "[]",
+    pub tier: Option<gateway.limits.Tier> = .None,
+    pub headers: Option<gateway.limits.RateHeaders> = .None,
+    pub rate_limit: f64 = 0.0,
+    pub rate: Option<gateway.limits.Admission> = .None,
+    pub slot: Option<gateway.limits.Admission> = .None,
+    /// The slot has been asked for and not refused, so it has to be given back. Likewise [[held]].
+    pub slot_held: bool = false,
+    pub slot_raised: bool = false,
+    pub hold_field: str = "",
+    pub held: bool = false,
+    pub discount_rows: str = "[]",
+    pub discount: gateway.types.Discount = gateway.types.Discount {},
+    pub carrier: gateway.discounts.Snapshot = gateway.discounts.Snapshot {},
+    pub metrics: Option<gateway.route.Metrics> = .None,
+    pub score: Option<gateway.route.Score> = .None,
+    /// Milliseconds since the epoch at which the provider was called.
+    pub called_ms: i64 = 0,
+    pub finished_ms: i64 = 0,
+    pub first_token_ms: Option<i64> = .None,
+    pub first_reasoning_ms: Option<i64> = .None,
+    pub upstream_request_id: Option<str> = .None,
+    pub upstream_length: Option<u64> = .None,
+    pub upstream_status: u16 = 0,
+    pub stream: gateway.stream.Stream = gateway.stream.Stream.new("", 0),
+    pub body: std.bytes.Bytes = std.bytes.Bytes.new(),
+    pub reply: Option<gateway.completion.Reply> = .None,
+    pub settled: Option<gateway.costs.Settled> = .None,
+    /// How the stream broke off after the client had seen part of it.
+    pub failure: Option<gateway.failure.Cause> = .None,
+    /// The client left while the provider was working.
+    pub canceled: bool = false,
+    /// Part of the provider's stream has arrived.
+    pub streaming: bool = false,
+    pub pinged_ms: i64 = 0,
+    pub renewed_ms: i64 = 0,
+}
+
+// Starting
+
+/// The headers of a request this path cares about, gathered in one walk.
+priv struct Heads {
+    defers: bool = false,
+    content_type: Option<std.bytes.Span> = .None,
+    content_length: Option<std.bytes.Span> = .None,
+    authorization: Option<std.bytes.Span> = .None,
+    api_key: Option<std.bytes.Span> = .None,
+    user_agent: Option<std.bytes.Span> = .None,
+    request_id: Option<std.bytes.Span> = .None,
+    cloud_trace: Option<std.bytes.Span> = .None,
+    trace_parent: Option<std.bytes.Span> = .None,
+}
+
+priv fn is(name: [u8], want: str) -> bool {
+    name.len() == want.len() && std.bytes.eq_ignore_ascii_case(name, 0, name.len(), want)
+}
+
+priv fn read_heads(rx: [u8], head: http.RequestHead) -> Heads {
+    let h = Heads {}
+    let at = head.headers.off.to_u64()
+    let end = at + head.headers.len.to_u64()
+    while at < end {
+        let stop = http.line_end_of(rx, at, end)
+        let colon = std.bytes.find_byte(rx, at, stop, ':')
+        if colon < stop {
+            let name = rx[at..colon]
+            let from = colon + 1
+            while from < stop && (rx[from] == ' ' || rx[from] == '\t') { from += 1 }
+            let to = stop
+            while to > from && (rx[to - 1] == ' ' || rx[to - 1] == '\t') { to -= 1 }
+            let span = std.bytes.Span { off: from.to_u32(), len: (to - from).to_u32() }
+            if is(name, "content-type") {
+                once(mut h.content_type, span, mut h.defers)
+                h.defers = h.defers || !is_json(rx[from..to])
+            } else if is(name, "content-length") {
+                once(mut h.content_length, span, mut h.defers)
+            } else if is(name, "authorization") {
+                once(mut h.authorization, span, mut h.defers)
+            } else if is(name, "x-api-key") {
+                once(mut h.api_key, span, mut h.defers)
+            } else if is(name, "user-agent") {
+                once(mut h.user_agent, span, mut h.defers)
+                h.defers = h.defers || gateway.chat_request.user_agent_defers(rx[from..to])
+            } else if is(name, "x-request-id") {
+                once(mut h.request_id, span, mut h.defers)
+            } else if is(name, "x-cloud-trace-context") {
+                once(mut h.cloud_trace, span, mut h.defers)
+            } else if is(name, "traceparent") {
+                once(mut h.trace_parent, span, mut h.defers)
+            } else if gateway.chat_request.header_defers(name) {
+                h.defers = true
+            }
+        }
+        at = stop + 2
+    }
+    h
+}
+
+/// Records a header. Node.js joins, drops or refuses a repeated one depending on its name, and two
+/// credentials must never be read differently by two gateways, so TypeScript gets those.
+priv fn once(mut slot: Option<std.bytes.Span>, span: std.bytes.Span, mut defers: bool) {
+    if slot is .Some(_) { defers = true }
+    slot = .Some(span)
+}
+
+/// `application/json`, with or without parameters.
+priv fn is_json(value: [u8]) -> bool {
+    std.bytes.starts_with(value, b"application/json") && (value.len() == 16 || value[16] == ';' || value[16] == ' ')
+}
+
+priv fn slice(rx: [u8], span: Option<std.bytes.Span>) -> Option<[u8]> from { rx } {
+    if span is .Some(s) { .Some(rx[s.off.to_u64()..(s.off.to_u64() + s.len.to_u64())]) } else { .None }
+}
+
+/// Starts serving flight `f` here, or answers `false` when TypeScript has to.
+pub fn begin(mut r: gateway.server.Reactor, f: u64, head: http.RequestHead, body_at: u64) -> bool needs { std.sys.Random } {
+    let c = r.flights[f].conn
+    if head.chunked || !r.redis.is_up() || !r.native { return false }
+    let heads = read_heads(r.conns[c].rx, head)
+    if heads.defers || heads.content_type is .None { return false }
+    let .Some(token) = gateway.auth.token_from(
+        slice(r.conns[c].rx, heads.authorization),
+        slice(r.conns[c].rx, heads.api_key),
+    ) else { return false }
+    let parsed = gateway.chat_request.parse(r.conns[c].rx.view_of()[body_at..(body_at + head.content_length)])
+    let .Native(request) = parsed else { return false }
+    if !(gateway.route.decide(r.catalogue, r.routes, request.model, request.stream, r.now_ms) is .Native(_)) { return false }
+    let .Some(route) = r.routes.position(request.model) else { return false }
+    if r.targets[route].origin == gateway.server.NONE { return false }
+    let family = r.routes.at(route).model.family.clone()
+    if r.routes.at(route).model.free { return false }
+    if !gateway.chat_request.fits(request, r.routes.at(route).mapping, family) { return false }
+    if !gateway.route.takes_sampling(r.routes.at(route), request) { return false }
+    if !gateway.route.takes_tools(r.routes.at(route), request) { return false }
+    if !gateway.route.prompt_allows(gateway.chat_request.input_tokens_estimate(request)) { return false }
+    // Node.js reads other bytes in a header as Latin-1.
+    if !plain_text(slice(r.conns[c].rx, heads.user_agent)) || !plain_text(slice(r.conns[c].rx, heads.request_id)) { return false }
+    let user_agent: Option<str> = if slice(r.conns[c].rx, heads.user_agent) is .Some(ua) {
+        .Some(std.text.from_utf8_lossy(ua))
+    } else {
+        .None
+    }
+    let request_id: str = if slice(r.conns[c].rx, heads.request_id) is .Some(id) { std.text.from_utf8_lossy(id).trim() } else { "" }
+    let (trace_id, parent_sampled): (str, Option<bool>) = parent_trace(
+        slice(r.conns[c].rx, heads.cloud_trace),
+        slice(r.conns[c].rx, heads.trace_parent),
+    )
+    let hashes: Vec<str> = []
+    for secret in r.cfg.hash_secrets { hashes.push(gateway.auth.fingerprint(token, secret)) }
+    if request_id.is_empty() { request_id = gateway.ids.short_id(mut r.entropy, 40) }
+    if trace_id.is_empty() { trace_id = gateway.ids.hex_id(mut r.entropy, 16) }
+    let query = gateway.queries.api_key(hashes)
+    r.flights[f].chat = Chat {
+        request,
+        route,
+        token,
+        token_hashes: hashes,
+        user_agent,
+        request_id,
+        trace_id,
+        span_id: gateway.ids.hex_id(mut r.entropy, 8),
+        sampled: parent_sampled ?? r.cfg.samples,
+        stepped_ms: r.now_ms,
+        pinged_ms: r.now_ms,
+    }
+    read(mut r, f, query, KEY)
+    true
+}
+
+/// The caller's trace, so its spans and ours join up. Google's header wins over the W3C one, which is
+/// the order TypeScript's propagators run in reverse: the last one that matches decides.
+priv fn parent_trace(cloud: Option<[u8]>, parent: Option<[u8]>) -> (str, Option<bool>) {
+    if parent is .Some(value) && value.len() >= 55 && value[2] == '-' && value[35] == '-' && value[52] == '-' {
+        let id = std.bytes.to_str(value[3..35]) ?? ""
+        if is_hex(id) { return (id, .Some(value[54] == '1')) }
+    }
+    if cloud is .Some(value) && value.len() >= 32 {
+        let id = std.bytes.to_str(value[..32]) ?? ""
+        if is_hex(id) {
+            let flag = std.bytes.find(value, 0, value.len(), b";o=")
+            let sampled: Option<bool> = if flag + 3 < value.len() { .Some(value[flag + 3] == '1') } else { .None }
+            return (id, sampled)
+        }
+    }
+    ("", .None)
+}
+
+priv fn is_hex(id: str) -> bool {
+    let any = false
+    for b in std.bytes.of_str(id) {
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false }
+        any = any || b != '0'
+    }
+    any
+}
+
+// Asking
+
+priv fn read(mut r: gateway.server.Reactor, f: u64, move query: gateway.queries.Query, part: u8) {
+    gateway.reads.read(mut r, move query, f, part)
+}
+
+priv fn command(mut r: gateway.server.Reactor, f: u64, args: Vec<str>, part: u8) {
+    let gen = r.flights[f].gen
+    r.redis.push(args, gateway.redis_mux.Waiter { owner: f, gen, kind: gateway.reads.FLIGHT, part })
+    r.flights[f].pending += 1
+}
+
+priv fn stop(mut r: gateway.server.Reactor, f: u64, why: str) {
+    if r.flights[f].chat.stop is .None { r.flights[f].chat.stop = .Some(why.clone()) }
+}
+
+// Answers
+
+/// Takes the rows of one read, and moves on once nothing else is owed.
+pub fn on_rows(mut r: gateway.server.Reactor, f: u64, part: u8, rows: std.json.DocNode) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    r.flights[f].pending -= 1
+    take_rows(mut r, f, part, rows)
+    if r.flights[f].pending == 0 { advance(mut r, f) }
+}
+
+priv fn gate(mut r: gateway.server.Reactor, f: u64, verdict: gateway.rows.Gate) {
+    match verdict {
+        .Pass => {},
+        .Refused(refusal) => stop(mut r, f, refusal.message),
+        .Defer(why) => stop(mut r, f, why),
+    }
+}
+
+priv fn take_rows(mut r: gateway.server.Reactor, f: u64, part: u8, rows: std.json.DocNode) {
+    match part {
+        KEY => match gateway.rows.api_key(rows, r.flights[f].chat.token) {
+            .Plain(key) => {
+                r.flights[f].chat.key_id = key.id.clone()
+                r.flights[f].chat.creator_id = key.created_by.clone()
+                r.flights[f].chat.project_id = key.project_id.clone()
+                r.flights[f].chat.key_expires_ms = key.expires_at_ms
+                if gateway.rows.expired(key, r.now_ms) is .Some(refusal) { stop(mut r, f, refusal.message) }
+            },
+            .Refused(refusal) => stop(mut r, f, refusal.message),
+            .Defer(why) => stop(mut r, f, why),
+        },
+        PROJECT => match gateway.rows.project(rows) {
+            .Plain(project) => {
+                r.flights[f].chat.organization_id = project.organization_id.clone()
+                r.flights[f].chat.mode = project.mode
+            },
+            .Refused(refusal) => stop(mut r, f, refusal.message),
+            .Defer(why) => stop(mut r, f, why),
+        },
+        ORGANIZATION => match gateway.rows.organization(rows) {
+            .Plain(organization) => {
+                if gateway.spend.needs_fresh_credits(organization) { stop(mut r, f, "no credits left") }
+                r.flights[f].chat.organization = .Some(organization)
+            },
+            .Refused(refusal) => stop(mut r, f, refusal.message),
+            .Defer(why) => stop(mut r, f, why),
+        },
+        SPENT => r.flights[f].chat.spent = text_of(rows),
+        REFUNDED => r.flights[f].chat.refunded = text_of(rows),
+        LISTINGS => gate(mut r, f, gateway.rows.airside_listings(rows)),
+        ACCESS => gate(mut r, f, gateway.rows.member_access(rows)),
+        BUDGET => gate(mut r, f, gateway.rows.member_budget(rows)),
+        MANAGED_KEYS => gate(mut r, f, gateway.rows.managed_provider_keys(rows)),
+        OWN_KEYS => gate(mut r, f, gateway.rows.own_provider_keys(rows)),
+        IAM_RULES => gate(mut r, f, gateway.rows.iam_rules(rows)),
+        RATE_RULES => gate(mut r, f, gateway.rows.rate_limits(rows)),
+        DRAFT => gate(mut r, f, gateway.rows.provider_draft(rows)),
+        MULTIPLIERS => gate(mut r, f, gateway.rows.score_multipliers(rows)),
+        CACHING => gate(mut r, f, gateway.rows.caching(rows)),
+        FILTER => {
+            let provider = r.routes.at(r.flights[f].chat.route).provider_id.clone()
+            let exempt = if r.flights[f].chat.organization is .Some(o) { o.content_filter_exempt } else { false }
+            gate(mut r, f, gateway.rows.content_filter(rows, provider, exempt))
+        },
+        METRICS => {
+            let found: Option<gateway.route.Metrics> = gateway.route.metrics(r.routes.at(r.flights[f].chat.route), rows) catch {
+                std.Malformed { .. } => {
+                    stop(mut r, f, "provider metrics shape")
+                    .None
+                },
+            }
+            r.flights[f].chat.metrics = found
+        },
+        DISCOUNTS => r.flights[f].chat.discount_rows = text_of(rows),
+        CARRIER => settle_discount(mut r, f, rows),
+        MARGINS => r.flights[f].chat.carrier = gateway.discounts.snapshot(rows, r.routes.at(r.flights[f].chat.route).model.id),
+        _ => {},
+    }
+}
+
+priv fn text_of(rows: std.json.DocNode) -> str { std.bytes.to_str(rows.raw_bytes()) ?? "[]" }
+
+/// The discount needs both tables, which TypeScript asks for one after the other.
+priv fn settle_discount(mut r: gateway.server.Reactor, f: u64, carrier_rows: std.json.DocNode) {
+    let doc = std.json.Doc.parse(r.flights[f].chat.discount_rows) catch {
+        std.json.Bad { .. } => {
+            stop(mut r, f, "discount row shape")
+            return
+        },
+    }
+    let route = r.routes.at(r.flights[f].chat.route)
+    let found = gateway.discounts.resolve(doc.root(), carrier_rows, r.flights[f].chat.organization_id, route.provider_id, route.model.id, r.now_ms)
+    r.flights[f].chat.discount = found
+}
+
+/// Takes one Redis reply to a command of this request.
+pub fn on_reply(mut r: gateway.server.Reactor, f: u64, part: u8, tape: redis.RespTape, root: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    r.flights[f].pending -= 1
+    match part {
+        RATE_REPLY => {
+            let limit = r.flights[f].chat.rate_limit
+            if admission_of(tape, root) is .Some(reply) {
+                if reply.allowed {
+                    r.flights[f].chat.headers = gateway.limits.rpm_headers(r.cfg.limits, limit, reply, r.now_ms)
+                } else {
+                    r.flights[f].chat.rate = .None
+                    stop(mut r, f, "request rate limit reached")
+                }
+            }
+        },
+        SLOT_REPLY => take_slot(mut r, f, tape, root),
+        CAPS_REPLY => check_caps(mut r, f, tape, root),
+        PINS_REPLY => check_pins(mut r, f, tape, root),
+        HOLD_REPLY => {
+            if gateway.spend.hold(integers(tape, root)) is .Some(hold) {
+                // TypeScript gives back a hold that was admitted without being written as well.
+                if hold.written { r.flights[f].chat.renewed_ms = r.now_ms }
+                if !hold.allowed { stop(mut r, f, "running requests hold the remaining credits") }
+            }
+        },
+        _ => {},
+    }
+    if r.flights[f].pending == 0 { advance(mut r, f) }
+}
+
+/// The children of an array reply that are integers, in order.
+priv fn integers(tape: redis.RespTape, root: u64) -> Vec<i64> {
+    let out: Vec<i64> = []
+    if !(tape.node(root).kind() is .Array) { return out }
+    let child = root + 1
+    for _i in 0..tape.node(root).a() {
+        if tape.node(child).kind() is .Int { out.push(tape.int_of(child)) }
+        child = tape.next_sibling(child)
+    }
+    out
+}
+
+priv fn admission_of(tape: redis.RespTape, root: u64) -> Option<gateway.limits.Admitted> {
+    let numbers = integers(tape, root)
+    if numbers.len() < 2 { return .None }
+    gateway.limits.admitted(numbers[0], numbers[1])
+}
+
+/// Records an in-flight slot. Past the base limit the tier decides, and may allow more.
+priv fn take_slot(mut r: gateway.server.Reactor, f: u64, tape: redis.RespTape, root: u64) {
+    let .Some(reply) = admission_of(tape, root) else { return }
+    if reply.allowed { return }
+    r.flights[f].chat.slot_held = false
+    if r.flights[f].chat.slot_raised {
+        stop(mut r, f, "too many requests in flight")
+        return
+    }
+    let .Some(tier) = r.flights[f].chat.tier else { return }
+    match gateway.limits.inflight_ceiling(r.cfg.limits, tier) {
+        .Unlimited => r.flights[f].chat.slot = .None,
+        .Full => stop(mut r, f, "too many requests in flight"),
+        .Raise(limit) => {
+            r.flights[f].chat.slot_raised = true
+            let again: Option<gateway.limits.Admission> = if r.flights[f].chat.slot is .Some(slot) {
+                .Some(gateway.limits.Admission {
+                    key: slot.key.clone(),
+                    trim_before: slot.trim_before,
+                    limit,
+                    now_ms: slot.now_ms,
+                    member: slot.member.clone(),
+                    ttl_seconds: slot.ttl_seconds,
+                })
+            } else {
+                .None
+            }
+            if again is .Some(slot) {
+                r.flights[f].chat.slot_held = true
+                command(mut r, f, gateway.limits.admit_command(slot), SLOT_REPLY)
+            }
+        },
+    }
+}
+
+priv fn check_caps(mut r: gateway.server.Reactor, f: u64, tape: redis.RespTape, root: u64) {
+    if !(tape.node(root).kind() is .Array) || tape.node(root).a() < 2 { return }
+    let .Some(tier) = r.flights[f].chat.tier else { return }
+    let daily = gateway.reads.reply_bytes(tape, root + 1)
+    let monthly = gateway.reads.reply_bytes(tape, tape.next_sibling(root + 1))
+    if gateway.spend.caps_reached(tier, daily, monthly) { stop(mut r, f, "spend cap reached") }
+}
+
+// Moving on
+
+/// Acts on the answers to the current step and asks for the next one.
+priv fn advance(mut r: gateway.server.Reactor, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let step = r.flights[f].chat.step
+    if step is .HandOver {
+        gateway.fallback.start(mut r, f)
+        return
+    }
+    if r.flights[f].chat.stop is .Some(_) && r.flights[f].chat.called_ms == 0 {
+        hand_over(mut r, f)
+        return
+    }
+    let hybrid = r.flights[f].chat.mode is .Hybrid
+    let organization = r.flights[f].chat.organization_id.clone()
+    let route = r.flights[f].chat.route
+    let provider = r.routes.at(route).provider_id.clone()
+    let model = r.routes.at(route).model.id.clone()
+    let ttl = r.cfg.limits.spend_cache_seconds
+    match step {
+        .GateKey => {
+            to(mut r, f, .GateProject)
+            let id = r.flights[f].chat.project_id.clone()
+            read(mut r, f, gateway.queries.project(id), PROJECT)
+        },
+        .GateProject => {
+            to(mut r, f, .GateOrganization)
+            read(mut r, f, gateway.queries.organization(organization), ORGANIZATION)
+        },
+        .GateOrganization => {
+            if !r.cfg.limits.enabled {
+                identify(mut r, f)
+                return
+            }
+            to(mut r, f, .GateSpend)
+            read(mut r, f, gateway.queries.credits_spent(organization, ttl), SPENT)
+            read(mut r, f, gateway.queries.credits_refunded(organization, ttl), REFUNDED)
+        },
+        .GateSpend => {
+            settle_tier(mut r, f)
+            if r.flights[f].chat.tier is .Some(tier) && gateway.limits.rpm_limit(r.cfg.limits, tier) is .Some(limit) {
+                let id = gateway.ids.uuid(mut r.entropy)
+                let ask = gateway.limits.rpm_admission(r.cfg.limits, organization, limit, r.now_ms, id)
+                to(mut r, f, .GateRate)
+                r.flights[f].chat.rate_limit = limit
+                command(mut r, f, gateway.limits.admit_command(ask), RATE_REPLY)
+                r.flights[f].chat.rate = .Some(ask)
+                return
+            }
+            take_slot_or_go_on(mut r, f, organization)
+        },
+        .GateRate => take_slot_or_go_on(mut r, f, organization),
+        .GateSlot => identify(mut r, f),
+        .Key => {
+            to(mut r, f, .Listings)
+            read(mut r, f, gateway.queries.airside_listings(model), LISTINGS)
+        },
+        .Listings => {
+            to(mut r, f, .Project)
+            let id = r.flights[f].chat.project_id.clone()
+            read(mut r, f, gateway.queries.project(id), PROJECT)
+        },
+        .Project => {
+            to(mut r, f, .Access)
+            let user = r.flights[f].chat.creator_id.clone()
+            let project = r.flights[f].chat.project_id.clone()
+            read(mut r, f, gateway.queries.member_access(user, organization, project), ACCESS)
+        },
+        .Access => {
+            to(mut r, f, .Budget)
+            let user = r.flights[f].chat.creator_id.clone()
+            read(mut r, f, gateway.queries.member_budget(user, organization), BUDGET)
+        },
+        .Budget => {
+            to(mut r, f, .Organization)
+            read(mut r, f, gateway.queries.organization(organization), ORGANIZATION)
+        },
+        .Organization => {
+            to(mut r, f, .Credentials)
+            read(mut r, f, gateway.queries.organization(organization), ORGANIZATION)
+            read(mut r, f, gateway.queries.managed_key_scopes(), MANAGED_KEYS)
+            if hybrid { read(mut r, f, gateway.queries.active_provider_keys(organization), OWN_KEYS) }
+        },
+        .Credentials => {
+            if r.flights[f].chat.request.call_ids.len() > 0 {
+                ask_pins(mut r, f, organization)
+                return
+            }
+            ask_rules(mut r, f, organization)
+        },
+        .Pins => ask_rules(mut r, f, organization),
+        .Rules => {
+            to(mut r, f, .RateRules)
+            read(mut r, f, gateway.queries.rate_limits(organization, provider, model), RATE_RULES)
+        },
+        .RateRules => {
+            to(mut r, f, .Draft)
+            read(mut r, f, gateway.queries.provider_draft(organization, provider, model), DRAFT)
+        },
+        .Draft => {
+            to(mut r, f, .Health)
+            read(mut r, f, gateway.queries.provider_metrics(model, r.now_ms), METRICS)
+        },
+        .Health => {
+            if !gateway.route.uptime_allows(r.flights[f].chat.metrics, gateway.route.NoFallback {}) {
+                stop(mut r, f, "provider uptime is low")
+                hand_over(mut r, f)
+                return
+            }
+            if hybrid {
+                to(mut r, f, .OwnKeys)
+                read(mut r, f, gateway.queries.provider_keys(organization, provider), OWN_KEYS)
+            } else {
+                to(mut r, f, .Metrics)
+                read(mut r, f, gateway.queries.provider_metrics(model, r.now_ms), METRICS)
+            }
+        },
+        .OwnKeys => {
+            to(mut r, f, .Metrics)
+            read(mut r, f, gateway.queries.provider_metrics(model, r.now_ms), METRICS)
+        },
+        .Metrics => ask_discounts(mut r, f, .Discounts),
+        .Discounts => ask_carrier(mut r, f, .Carrier),
+        .Carrier => {
+            to(mut r, f, .Multipliers)
+            read(mut r, f, gateway.queries.score_multipliers(provider, model), MULTIPLIERS)
+            read(mut r, f, gateway.queries.carrier_margins(provider, model), MARGINS)
+        },
+        .Multipliers => {
+            settle_score(mut r, f)
+            if r.flights[f].chat.stop is .Some(_) {
+                hand_over(mut r, f)
+            } else if hybrid {
+                to(mut r, f, .ScoreKeys)
+                read(mut r, f, gateway.queries.provider_keys(organization, provider), OWN_KEYS)
+            } else {
+                ask_cap_spend(mut r, f, organization)
+            }
+        },
+        .ScoreKeys => ask_cap_spend(mut r, f, organization),
+        .CapSpend => {
+            settle_tier(mut r, f)
+            if gateway.spend.caps_command(r.cfg.limits, organization, false, r.now_ms) is .Some(args) {
+                to(mut r, f, .Caps)
+                command(mut r, f, args, CAPS_REPLY)
+            } else {
+                ask_platform_keys(mut r, f, provider)
+            }
+        },
+        .Caps => ask_platform_keys(mut r, f, provider),
+        .PlatformKeys => {
+            to(mut r, f, .PlatformKeysAgain)
+            read(mut r, f, gateway.queries.managed_provider_keys(provider), MANAGED_KEYS)
+        },
+        .PlatformKeysAgain => {
+            to(mut r, f, .RateRulesAgain)
+            read(mut r, f, gateway.queries.rate_limits(organization, provider, model), RATE_RULES)
+        },
+        .RateRulesAgain => {
+            to(mut r, f, .DraftAgain)
+            read(mut r, f, gateway.queries.provider_draft(organization, provider, model), DRAFT)
+        },
+        .DraftAgain => {
+            to(mut r, f, .Filter)
+            read(mut r, f, gateway.queries.content_filter_setting(), FILTER)
+            if hybrid { read(mut r, f, gateway.queries.provider_keys(organization, provider), OWN_KEYS) }
+        },
+        .Filter => {
+            to(mut r, f, .Caching)
+            let id = r.flights[f].chat.project_id.clone()
+            read(mut r, f, gateway.queries.caching_settings(id), CACHING)
+        },
+        .Caching => {
+            if !r.cfg.limits.enabled || r.cfg.limits.hold_mode is .Off {
+                call_provider(mut r, f)
+                return
+            }
+            to(mut r, f, .HoldSpend)
+            read(mut r, f, gateway.queries.credits_spent(organization, ttl), SPENT)
+            read(mut r, f, gateway.queries.credits_refunded(organization, ttl), REFUNDED)
+        },
+        .HoldSpend => {
+            settle_tier(mut r, f)
+            let takes = if r.flights[f].chat.tier is .Some(tier) { gateway.spend.takes_hold(r.cfg.limits, tier) } else { false }
+            if takes && has_price(r, f) { ask_discounts(mut r, f, .HoldDiscounts) } else { call_provider(mut r, f) }
+        },
+        .HoldDiscounts => ask_carrier(mut r, f, .HoldCarrier),
+        .HoldCarrier => ask_hold(mut r, f, organization),
+        .Hold => call_provider(mut r, f),
+        .Upstream => {},
+        .BillDiscounts => ask_carrier(mut r, f, .BillCarrier),
+        .BillCarrier => bill(mut r, f),
+        .LogDiscounts => ask_carrier(mut r, f, .LogCarrier),
+        .LogCarrier => ask_margins(mut r, f),
+        .Margins => record(mut r, f, organization),
+        .Record => {
+            to(mut r, f, .LogRateRules)
+            read(mut r, f, gateway.queries.rate_limits(organization, provider, model), RATE_RULES)
+        },
+        .LogRateRules => {
+            to(mut r, f, .LogDraft)
+            read(mut r, f, gateway.queries.provider_draft(organization, provider, model), DRAFT)
+        },
+        .LogDraft => write_log(mut r, f),
+        .Log => finish(mut r, f),
+        .HandOver => {},
+    }
+}
+
+priv fn to(mut r: gateway.server.Reactor, f: u64, step: Step) {
+    r.flights[f].chat.step = step
+    r.flights[f].chat.stepped_ms = r.now_ms
+}
+
+/// Reads the caller's key again: the route handler starts from scratch after the middlewares.
+priv fn identify(mut r: gateway.server.Reactor, f: u64) {
+    to(mut r, f, .Key)
+    let query = gateway.queries.api_key(r.flights[f].chat.token_hashes)
+    read(mut r, f, query, KEY)
+}
+
+priv fn settle_tier(mut r: gateway.server.Reactor, f: u64) {
+    let spend = 0.0
+    if (try std.json.Doc.parse(r.flights[f].chat.spent)) is .Ok(spent) && (try std.json.Doc.parse(r.flights[f].chat.refunded)) is .Ok(refunded) {
+        spend = gateway.limits.lifetime_spend(spent.root(), refunded.root())
+    }
+    let tier: Option<gateway.limits.Tier> = if r.flights[f].chat.organization is .Some(o) {
+        .Some(gateway.limits.tier(r.cfg.limits, o.created_at_ms, o.trust_tier_override, spend, r.now_ms))
+    } else {
+        .None
+    }
+    r.flights[f].chat.tier = tier
+}
+
+priv fn take_slot_or_go_on(mut r: gateway.server.Reactor, f: u64, organization: str) needs { std.sys.Random } {
+    if gateway.limits.inflight_base(r.cfg.limits) is .Some(limit) {
+        let id = gateway.ids.uuid(mut r.entropy)
+        let ask = gateway.limits.inflight_admission(r.cfg.limits, organization, limit, r.now_ms, id)
+        to(mut r, f, .GateSlot)
+        command(mut r, f, gateway.limits.admit_command(ask), SLOT_REPLY)
+        r.flights[f].chat.slot = .Some(ask)
+        r.flights[f].chat.slot_held = true
+    } else {
+        identify(mut r, f)
+    }
+}
+
+/// Asks which credential produced the reasoning behind the replayed tool calls. TypeScript serves such
+/// a turn with that same credential.
+priv fn ask_pins(mut r: gateway.server.Reactor, f: u64, organization: str) {
+    let args: Vec<str> = ["mget"]
+    let looked: u64 = 0
+    for id in r.flights[f].chat.request.call_ids {
+        if looked == MAX_PINS { break }
+        looked += 1
+        let digest = std.crypto.Sha256.new()
+        digest.update("call:$id")
+        let hex = std.enc.hex_32(digest.finish())
+        let key = "reasoning_credential:$organization:${hex[..32]}"
+        if !args.contains(key) { args.push(key) }
+    }
+    to(mut r, f, .Pins)
+    command(mut r, f, args, PINS_REPLY)
+}
+
+/// A turn bound to a credential is TypeScript's; a payload an account refused binds nothing.
+priv fn check_pins(mut r: gateway.server.Reactor, f: u64, tape: redis.RespTape, root: u64) {
+    if !(tape.node(root).kind() is .Array) { return }
+    let child = root + 1
+    for _i in 0..tape.node(root).a() {
+        if gateway.reads.reply_bytes(tape, child) is .Some(pin) && std.bytes.find(pin, 0, pin.len(), b"\"rejected\":true") >= pin.len() {
+            stop(mut r, f, "reasoning bound to a credential")
+        }
+        child = tape.next_sibling(child)
+    }
+}
+
+priv fn ask_rules(mut r: gateway.server.Reactor, f: u64, organization: str) {
+    to(mut r, f, .Rules)
+    let key = r.flights[f].chat.key_id.clone()
+    let user = r.flights[f].chat.creator_id.clone()
+    read(mut r, f, gateway.queries.api_key_iam_rules(key), IAM_RULES)
+    read(mut r, f, gateway.queries.member_iam_rules(user, organization), IAM_RULES)
+    read(mut r, f, gateway.queries.team_iam_rules(user, organization), IAM_RULES)
+}
+
+priv fn ask_discounts(mut r: gateway.server.Reactor, f: u64, step: Step) {
+    let route = r.routes.at(r.flights[f].chat.route)
+    let query = gateway.queries.discounts(r.flights[f].chat.organization_id, route.provider_id, route.model.id)
+    to(mut r, f, step)
+    read(mut r, f, query, DISCOUNTS)
+}
+
+priv fn ask_carrier(mut r: gateway.server.Reactor, f: u64, step: Step) {
+    let route = r.routes.at(r.flights[f].chat.route)
+    let query = gateway.queries.carrier_discounts(r.flights[f].chat.organization_id, route.provider_id, route.model.id)
+    to(mut r, f, step)
+    read(mut r, f, query, CARRIER)
+}
+
+priv fn ask_margins(mut r: gateway.server.Reactor, f: u64) {
+    let route = r.routes.at(r.flights[f].chat.route)
+    let query = gateway.queries.carrier_margins(route.provider_id, route.model.id)
+    to(mut r, f, .Margins)
+    read(mut r, f, query, MARGINS)
+}
+
+priv fn ask_cap_spend(mut r: gateway.server.Reactor, f: u64, organization: str) {
+    let ttl = r.cfg.limits.spend_cache_seconds
+    to(mut r, f, .CapSpend)
+    read(mut r, f, gateway.queries.credits_spent(organization, ttl), SPENT)
+    read(mut r, f, gateway.queries.credits_refunded(organization, ttl), REFUNDED)
+}
+
+priv fn ask_platform_keys(mut r: gateway.server.Reactor, f: u64, provider: str) {
+    to(mut r, f, .PlatformKeys)
+    read(mut r, f, gateway.queries.managed_provider_keys(provider), MANAGED_KEYS)
+}
+
+priv fn settle_score(mut r: gateway.server.Reactor, f: u64) needs { std.sys.Random } {
+    let draw = (gateway.ids.word(mut r.entropy) >> 11).to_f64() / 9_007_199_254_740_992.0
+    let request = gateway.route.Scoring { streaming: r.flights[f].chat.request.stream, explores: draw < r.cfg.exploration }
+    let score: Option<gateway.route.Score> = try {
+        .Some(gateway.route.score(r.routes.at(r.flights[f].chat.route), r.flights[f].chat.discount, r.flights[f].chat.metrics, request)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+    if score is .None { stop(mut r, f, "price that cannot be scored") }
+    r.flights[f].chat.score = score
+}
+
+/// An empty prompt costs nothing unless every request does.
+priv fn has_price(r: gateway.server.Reactor, f: u64) -> bool {
+    let per_request = r.routes.at(r.flights[f].chat.route).mapping.request_price ?? "0"
+    r.flights[f].chat.request.prompt_tokens_estimate > 0 || (std.num.parse_f64(per_request) ?? 0.0) > 0.0
+}
+
+/// Reserves the most this request can cost, so requests running at once cannot overspend together.
+priv fn ask_hold(mut r: gateway.server.Reactor, f: u64, organization: str) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let route = r.flights[f].chat.route
+    let .Some(discount) = gateway.costs.Multiplier.from_discount(r.flights[f].chat.discount) else {
+        stop(mut r, f, "discount that cannot be priced")
+        hand_over(mut r, f)
+        return
+    }
+    let prompt = gateway.chat_request.input_tokens_estimate(r.flights[f].chat.request)
+    let asked = gateway.chat_request.upstream_max_tokens(r.flights[f].chat.request, r.routes.at(route).model.family)
+    let most = gateway.costs.max_output_tokens(r.prices[route], asked, prompt)
+    let credits = if r.flights[f].chat.organization is .Some(o) { gateway.spend.available_credits(o) } else { 0.0 }
+    if r.flights[f].chat.tier is .Some(tier) && gateway.costs.estimate_max_cost(r.prices[route], prompt, most, discount) is .Some(cost) {
+        let field = gateway.ids.uuid(mut r.entropy)
+        let args = gateway.spend.reserve_command(r.cfg.limits, tier, organization, field, cost, credits, r.now_ms)
+        r.flights[f].chat.hold_field = field
+        r.flights[f].chat.held = true
+        to(mut r, f, .Hold)
+        command(mut r, f, args, HOLD_REPLY)
+    } else {
+        call_provider(mut r, f)
+    }
+}
+
+// The provider
+
+priv fn call_provider(mut r: gateway.server.Reactor, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    to(mut r, f, .Upstream)
+    let route = r.flights[f].chat.route
+    let streaming = r.flights[f].chat.request.stream
+    r.flights[f].chat.log_id = gateway.ids.short_id(mut r.entropy, 20)
+    let client_id: str = "lgr_"
+    gateway.ids.push_short_id(mut r.entropy, mut client_id, 20)
+    let child_span = gateway.ids.hex_id(mut r.entropy, 8)
+    let timeout = if streaming { r.cfg.streaming_timeout_ms } else { r.cfg.plain_timeout_ms }
+    let .Some(l) = gateway.server.open_link(mut r, r.targets[route].origin, f, timeout) else {
+        stop(mut r, f, "cannot connect to the provider")
+        hand_over(mut r, f)
+        return
+    }
+    let safety: Option<str> = if r.targets[route].sends_safety_identifier && r.flights[f].chat.organization is .Some(o) {
+        .Some(o.safety_identifier.clone())
+    } else {
+        .None
+    }
+    r.scratch.clear()
+    gateway.chat_request.push_upstream_body(
+        mut r.scratch, r.flights[f].chat.request, r.routes.at(route).mapping, safety, r.routes.at(route).model.family,
+    )
+    let sampled = r.flights[f].chat.sampled
+    let origin = r.targets[route].origin
+    let tx = std.mem.replace(mut r.links[l].tx, std.bytes.Bytes.new())
+    tx.push_str("POST ")
+    tx.push_str(r.targets[route].path)
+    tx.push_str(" HTTP/1.1\r\nhost: ")
+    tx.push_str(r.origins[origin].authority)
+    tx.push_str("\r\nconnection: keep-alive\r\nx-request-id: ")
+    tx.push_str(r.flights[f].chat.request_id)
+    if r.routes.at(route).sends_client_request_id {
+        tx.push_str("\r\nX-Client-Request-Id: ")
+        tx.push_str(client_id)
+    }
+    tx.push_str("\r\nAuthorization: Bearer ")
+    tx.push_str(r.routes.at(route).credential)
+    // What `fetch` in Node.js sends, except that nothing here can undo compression.
+    tx.push_str("\r\nContent-Type: application/json\r\naccept: */*\r\naccept-language: *\r\nsec-fetch-mode: cors\r\nuser-agent: node\r\naccept-encoding: identity\r\nx-cloud-trace-context: ")
+    tx.push_str(r.flights[f].chat.trace_id)
+    tx.push_byte('/')
+    tx.push_u64(gateway.ids.hex_value(child_span))
+    tx.push_str(if sampled { ";o=1\r\ntraceparent: 00-" } else { ";o=0\r\ntraceparent: 00-" })
+    tx.push_str(r.flights[f].chat.trace_id)
+    tx.push_byte('-')
+    tx.push_str(child_span)
+    tx.push_str(if sampled { "-01\r\ncontent-length: " } else { "-00\r\ncontent-length: " })
+    tx.push_u64(r.scratch.len())
+    tx.push_str("\r\n\r\n")
+    tx.push_bytes(r.scratch)
+    r.links[l].tx = tx
+    r.flights[f].chat.client_request_id = client_id
+    r.flights[f].chat.called_ms = r.now_ms
+    if streaming {
+        let label = r.routes.at(route).label.clone()
+        r.flights[f].chat.stream = gateway.stream.Stream.new(move label, r.flights[f].chat.request.prompt_tokens_estimate)
+        r.flights[f].chat.stream.traits = r.routes.at(route).traits
+    }
+    if !gateway.server.send_link(mut r, l) { gateway.server.link_failed(mut r, l, .Reset) }
+}
+
+/// The provider's response head. Anything but a plain success goes to TypeScript, which owns the
+/// retry and fallback rules; the failed attempt cost nothing.
+pub fn on_head(mut r: gateway.server.Reactor, l: u64, f: u64, head: http.ReplyHeadSpan) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let lines = r.links[l].rx.view_of()[head.head_start..head.head_end]
+    let encoded = if gateway.upstream.header(lines, "content-encoding") is .Some(kind) { !std.bytes.eq(kind, "identity") } else { false }
+    let id: Option<str> = .None
+    if gateway.upstream.header(lines, "x-request-id") is .Some(value) && value.len() > 0 && value.len() <= MAX_REQUEST_ID && printable(value) {
+        id = (try std.bytes.to_str(value)).ok()
+    }
+    let length: Option<u64> = .None
+    if gateway.upstream.header(lines, "content-length") is .Some(value) { length = (try std.num.parse_u64(std.bytes.to_str(value) ?? "")).ok() }
+    r.flights[f].chat.upstream_request_id = if r.routes.at(r.flights[f].chat.route).sends_client_request_id { move id } else { .None }
+    r.flights[f].chat.upstream_length = length
+    r.flights[f].chat.upstream_status = head.status
+    r.links[l].rx.consume(head.body_start)
+    if head.status < 200 || head.status > 299 || encoded {
+        gateway.server.drop_link(mut r, l)
+        give_up(mut r, f, "provider answered ${head.status}")
+        return false
+    }
+    true
+}
+
+priv const MAX_REQUEST_ID: u64 = 255
+
+priv fn printable(value: [u8]) -> bool {
+    for b in value { if b < 32 || b > 126 { return false } }
+    true
+}
+
+priv fn plain_text(value: Option<[u8]>) -> bool {
+    if value is .Some(text) { printable(text) } else { true }
+}
+
+/// The provider's body as it arrives.
+pub fn on_body(mut r: gateway.server.Reactor, l: u64, f: u64) needs { std.sys.Net, std.sys.Poll } {
+    if !(r.flights[f].chat.step is .Upstream) {
+        // The stream said it was done before its connection did; the rest is framing.
+        r.body.clear()
+        if r.links[l].take_body(mut r.body) is .More { return }
+        gateway.server.release_link(mut r, l)
+        return
+    }
+    if r.flights[f].chat.request.stream {
+        r.body.clear()
+        let state = r.links[l].take_body(mut r.body)
+        if state is .Bad {
+            gateway.server.link_failed(mut r, l, .Garbled)
+            return
+        }
+        on_events(mut r, f, state is .Done)
+        if state is .Done && r.flights[f].link == l { gateway.server.release_link(mut r, l) }
+        return
+    }
+    match r.links[l].take_body(mut r.flights[f].chat.body) {
+        .More => {},
+        .Bad => gateway.server.link_failed(mut r, l, .Garbled),
+        .Done => {
+            gateway.server.release_link(mut r, l)
+            on_complete(mut r, f)
+        },
+    }
+}
+
+/// The provider closed a response that has no length of its own: that is its end.
+pub fn on_close(mut r: gateway.server.Reactor, l: u64, f: u64) needs { std.sys.Net, std.sys.Poll } {
+    r.links[l].keep = false
+    gateway.server.release_link(mut r, l)
+    if !(r.flights[f].chat.step is .Upstream) { return }
+    if r.flights[f].chat.request.stream {
+        r.body.clear()
+        on_events(mut r, f, true)
+    } else {
+        on_complete(mut r, f)
+    }
+}
+
+/// Turns the provider's events in `r.body` into the client's.
+priv fn on_events(mut r: gateway.server.Reactor, f: u64, last: bool) needs { std.sys.Net, std.sys.Poll } {
+    r.flights[f].chat.stream.now_ms = r.now_ms
+    r.flights[f].chat.streaming = r.flights[f].chat.streaming || r.body.len() > 0
+    r.scratch.clear()
+    let progress = gateway.stream.feed(mut r.flights[f].chat.stream, r.body, mut r.scratch)
+    if last && (progress is .More || progress is .FirstToken) {
+        progress = gateway.stream.end(mut r.flights[f].chat.stream, mut r.scratch)
+    }
+    if r.flights[f].chat.stream.first_token && r.flights[f].chat.first_token_ms is .None {
+        r.flights[f].chat.first_token_ms = .Some(r.now_ms - r.flights[f].chat.called_ms)
+    }
+    if r.flights[f].chat.stream.reasoning.len() > 0 && r.flights[f].chat.first_reasoning_ms is .None {
+        r.flights[f].chat.first_reasoning_ms = .Some(r.now_ms - r.flights[f].chat.called_ms)
+    }
+    match progress {
+        .More | .FirstToken => {
+            if r.scratch.len() > 0 { send_events(mut r, f) }
+        },
+        .Done => {
+            r.flights[f].chat.finished_ms = r.now_ms
+            if r.scratch.len() > 0 { send_events(mut r, f) }
+            if r.flights[f].live { ask_discounts(mut r, f, .BillDiscounts) }
+        },
+        .Defer => {
+            if r.flights[f].answered {
+                break_off(mut r, f, .Content)
+            } else {
+                give_up(mut r, f, "stream only TypeScript handles")
+            }
+        },
+        .Failed => {
+            // Events that came before the fault still belong to the client.
+            if r.scratch.len() > 0 { send_events(mut r, f) }
+            if r.flights[f].live { break_off(mut r, f, .Content) }
+        },
+    }
+}
+
+/// Ends a stream the client has already seen part of with TypeScript's error event.
+priv fn break_off(mut r: gateway.server.Reactor, f: u64, cause: gateway.failure.Cause) needs { std.sys.Net, std.sys.Poll } {
+    r.flights[f].chat.failure = .Some(cause)
+    r.flights[f].chat.finished_ms = r.now_ms
+    r.scratch.clear()
+    gateway.failure.push_event(cause, mut r.flights[f].chat.stream, mut r.scratch)
+    send_events(mut r, f)
+    if r.flights[f].live { ask_discounts(mut r, f, .LogDiscounts) }
+}
+
+/// Queues `r.scratch` for the client as one HTTP chunk, after the response head if it is the first.
+priv fn send_events(mut r: gateway.server.Reactor, f: u64) needs { std.sys.Net, std.sys.Poll } {
+    let c = r.flights[f].conn
+    if c == gateway.server.NONE { return }
+    if !r.flights[f].answered {
+        r.flights[f].answered = true
+        push_head(mut r, f, c, .None)
+    }
+    r.conns[c].tx.push_hex(r.scratch.len(), 0, .Lower)
+    r.conns[c].tx.push_str("\r\n")
+    r.conns[c].tx.push_bytes(r.scratch)
+    r.conns[c].tx.push_str("\r\n")
+    gateway.server.flush_conn(mut r, c)
+}
+
+/// The response head: headers in the order Node.js writes them, sorted by name. `length` is `None`
+/// for a stream.
+priv fn push_head(mut r: gateway.server.Reactor, f: u64, c: u64, length: Option<u64>) {
+    let date = r.date.at(r.now_ms)
+    let tx = std.mem.replace(mut r.conns[c].tx, std.bytes.Bytes.new())
+    let keep = r.conns[c].keep && !r.stopping
+    tx.push_str("HTTP/1.1 200 OK\r\n")
+    if length is .Some(_) {
+        tx.push_str("content-type: application/json\r\n")
+    } else {
+        tx.push_str("cache-control: no-cache\r\nconnection: ")
+        tx.push_str(if keep { "keep-alive" } else { "close" })
+        tx.push_str("\r\ncontent-type: text/event-stream\r\n")
+    }
+    gateway.limits.push_rate_limit_headers(mut tx, r.flights[f].chat.headers)
+    if length is .None { tx.push_str("transfer-encoding: chunked\r\n") }
+    tx.push_str("x-cloud-trace-context: ")
+    tx.push_str(r.flights[f].chat.trace_id)
+    tx.push_byte('/')
+    tx.push_u64(gateway.ids.hex_value(r.flights[f].chat.span_id))
+    tx.push_str(if r.flights[f].chat.sampled { ";o=1\r\n" } else { ";o=0\r\n" })
+    if r.cfg.debug_path { tx.push_str("x-gateway-path: blood\r\n") }
+    gateway.limits.push_x_rate_limit_headers(mut tx, r.flights[f].chat.headers)
+    tx.push_str("x-request-id: ")
+    tx.push_str(r.flights[f].chat.request_id)
+    tx.push_str("\r\nx-trace-id: ")
+    tx.push_str(r.flights[f].chat.trace_id)
+    tx.push_str("\r\n")
+    if length is .Some(n) {
+        tx.push_str("Content-Length: ")
+        tx.push_u64(n)
+        tx.push_str("\r\n")
+    }
+    tx.push_str("Date: ")
+    tx.push_str(date)
+    tx.push_str("\r\n")
+    if length is .Some(_) {
+        if keep {
+            tx.push_str("Connection: keep-alive\r\nKeep-Alive: timeout=")
+            tx.push_u64(r.cfg.keep_alive_seconds)
+            tx.push_str("\r\n")
+        } else {
+            tx.push_str("Connection: close\r\n")
+        }
+    }
+    tx.push_str("\r\n")
+    r.conns[c].keep = keep
+    r.conns[c].tx = tx
+}
+
+/// A whole non-streaming response has arrived.
+priv fn on_complete(mut r: gateway.server.Reactor, f: u64) needs { std.sys.Net, std.sys.Poll } {
+    r.flights[f].chat.finished_ms = r.now_ms
+    let traits = r.routes.at(r.flights[f].chat.route).traits
+    let read_back = try gateway.completion.read(r.flights[f].chat.body, traits)
+    match move read_back {
+        .Ok(reply) => {
+            r.flights[f].chat.reply = .Some(move reply)
+            ask_discounts(mut r, f, .BillDiscounts)
+        },
+        .Err(fault) => give_up(mut r, f, "response only TypeScript handles: $fault"),
+    }
+}
+
+// Money
+
+/// Prices the request, and tells a streaming client what it cost.
+priv fn bill(mut r: gateway.server.Reactor, f: u64) needs { std.sys.Net, std.sys.Poll } {
+    price(mut r, f)
+    if !r.flights[f].chat.request.stream {
+        ask_margins(mut r, f)
+        return
+    }
+    let meta = meta_of(r, f)
+    r.scratch.clear()
+    if r.flights[f].chat.settled is .Some(settled) {
+        gateway.stream.finish(mut r.flights[f].chat.stream, meta, settled.costs, r.now_ms, mut r.scratch)
+    }
+    send_events(mut r, f)
+    if !r.flights[f].live { return }
+    // TypeScript prices a stream that ended with `[DONE]` a second time for the log row.
+    if r.flights[f].chat.stream.is_done() { ask_discounts(mut r, f, .LogDiscounts) } else { ask_margins(mut r, f) }
+}
+
+priv fn price(mut r: gateway.server.Reactor, f: u64) {
+    let route = r.flights[f].chat.route
+    let discount = gateway.costs.Multiplier.from_discount(r.flights[f].chat.discount) ?? gateway.costs.Multiplier.full()
+    let retain = retains(r, f)
+    let streamed = r.flights[f].chat.request.stream
+    let content: str = if streamed {
+        gateway.stream.logged_content(r.flights[f].chat.stream)
+    } else if r.flights[f].chat.reply is .Some(reply) && reply.content is .Some(text) {
+        text.clone()
+    } else {
+        ""
+    }
+    let usage: gateway.types.Usage = if left_early(r, f) {
+        gateway.types.Usage { prompt_tokens: .Some(r.flights[f].chat.request.prompt_tokens_estimate), completion_tokens: .Some(0) }
+    } else if streamed {
+        r.flights[f].chat.stream.usage
+    } else if r.flights[f].chat.reply is .Some(reply) {
+        reply.usage
+    } else {
+        gateway.types.Usage {}
+    }
+    let ending: gateway.costs.Ending = if !streamed || left_early(r, f) {
+        .Whole
+    } else {
+        gateway.stream.ending(r.flights[f].chat.stream)
+    }
+    let tool_text: str = if streamed { gateway.stream.tool_text(r.flights[f].chat.stream) } else { "" }
+    let settled = gateway.costs.settle(r.prices[route], usage, discount, gateway.costs.Exchange {
+        prompt_tokens_estimate: r.flights[f].chat.request.prompt_tokens_estimate,
+        prompt_text: r.flights[f].chat.request.prompt_text,
+        completion_text: content,
+        tool_text,
+        ending,
+        retain,
+    })
+    // An estimate of the reasoning is logged, but never billed.
+    if streamed {
+        settled.usage.reasoning_tokens = gateway.stream.reasoning_tokens(r.flights[f].chat.stream)
+    } else if r.flights[f].chat.reply is .Some(reply) {
+        settled.usage.reasoning_tokens = reply.reasoning_tokens
+    }
+    if r.flights[f].chat.failure is .Some(_) { gateway.costs.waive(mut settled.costs) }
+    r.flights[f].chat.settled = .Some(settled)
+}
+
+priv fn retains(r: gateway.server.Reactor, f: u64) -> bool {
+    if r.flights[f].chat.organization is .Some(o) { o.retention_level == "retain" } else { false }
+}
+
+priv fn attempts_of(r: gateway.server.Reactor, f: u64) -> Vec<gateway.route.Attempt> {
+    if r.flights[f].chat.canceled { return [] }
+    let failed = r.flights[f].chat.failure is .Some(_)
+    [gateway.route.Attempt {
+        status: r.flights[f].chat.upstream_status,
+        log_id: r.flights[f].chat.log_id.clone(),
+        error_type: if failed { "upstream_error" } else { "none" },
+        succeeded: !failed,
+    }]
+}
+
+/// The client left before the provider had answered, which TypeScript bills and logs differently.
+priv fn left_early(r: gateway.server.Reactor, f: u64) -> bool {
+    r.flights[f].chat.canceled && !r.flights[f].chat.streaming
+}
+
+/// TypeScript notes the attempts once it knows how one went: at the head of a JSON answer, at the
+/// first bytes of a stream.
+priv fn notes_attempts(r: gateway.server.Reactor, f: u64) -> bool {
+    !left_early(r, f) || (!r.flights[f].chat.request.stream && r.flights[f].chat.upstream_status > 0)
+}
+
+priv fn meta_of(r: gateway.server.Reactor, f: u64) -> gateway.completion.Meta {
+    let route = r.routes.at(r.flights[f].chat.route)
+    let routing = std.bytes.Bytes.with_capacity(320)
+    gateway.route.push_attempts(mut routing, route, attempts_of(r, f))
+    gateway.completion.Meta {
+        request_id: r.flights[f].chat.request_id.clone(),
+        log_id: r.flights[f].chat.log_id.clone(),
+        organization_id: r.flights[f].chat.organization_id.clone(),
+        project_id: r.flights[f].chat.project_id.clone(),
+        label: route.label.clone(),
+        requested_model: r.flights[f].chat.request.model.clone(),
+        requested_provider: route.requested_provider.clone(),
+        used_model: route.model.id.clone(),
+        used_provider: route.provider_id.clone(),
+        routing: routing.into_str_lossy(),
+    }
+}
+
+/// Adds the cost to the organization's daily and monthly counters.
+priv fn record(mut r: gateway.server.Reactor, f: u64, organization: str) {
+    if r.flights[f].chat.request.stream || r.flights[f].chat.settled is .None { price(mut r, f) }
+    let cost = if r.flights[f].chat.settled is .Some(s) { gateway.costs.billed_cost(s.costs) } else { 0.0 }
+    to(mut r, f, .Record)
+    let commands = gateway.spend.record_commands(r.cfg.limits, organization, cost, r.now_ms)
+    for args in commands { command(mut r, f, args, QUIET_REPLY) }
+}
+
+priv fn write_log(mut r: gateway.server.Reactor, f: u64) {
+    let routing = std.bytes.Bytes.with_capacity(640)
+    let route = r.routes.at(r.flights[f].chat.route)
+    if r.flights[f].chat.score is .Some(score) {
+        gateway.route.push_routing_metadata(mut routing, route, score, attempts_of(r, f), gateway.route.NoFallback {}, notes_attempts(r, f))
+    }
+    let routing_json = routing.into_str_lossy()
+    let streamed = r.flights[f].chat.request.stream
+    let content: str = if streamed {
+        gateway.stream.logged_content(r.flights[f].chat.stream)
+    } else if r.flights[f].chat.reply is .Some(reply) && reply.content is .Some(text) {
+        text.clone()
+    } else {
+        ""
+    }
+    let reasoning: Option<str> = if streamed {
+        let thought = r.flights[f].chat.stream.reasoning.view_of()
+        if thought.len() > 0 { .Some(std.text.from_utf8_lossy(thought)) } else { .None }
+    } else if r.flights[f].chat.reply is .Some(reply) {
+        reply.reasoning.clone()
+    } else {
+        .None
+    }
+    let tool_results: Option<str> = if streamed {
+        gateway.stream.tool_calls(r.flights[f].chat.stream)
+    } else if r.flights[f].chat.reply is .Some(reply) {
+        reply.tool_calls.clone()
+    } else {
+        .None
+    }
+    let finish: Option<str> = if streamed {
+        r.flights[f].chat.stream.finish_reason.clone()
+    } else if r.flights[f].chat.reply is .Some(reply) {
+        reply.finish_reason.clone()
+    } else {
+        .None
+    }
+    let size: u64 = if streamed {
+        gateway.stream.response_size(r.flights[f].chat.stream)
+    } else if r.flights[f].chat.upstream_length is .Some(n) {
+        n
+    } else if r.flights[f].chat.reply is .Some(reply) {
+        reply.body_length
+    } else {
+        0
+    }
+    let mode = if r.flights[f].chat.mode is .Hybrid { "hybrid" } else { "credits" }
+    let retain = retains(r, f)
+    let row = std.bytes.Bytes.with_capacity(3_072 + r.flights[f].chat.request.messages_json.len() + content.len())
+    let settled = r.flights[f].chat.settled.clone() ?? gateway.costs.Settled { costs: gateway.types.Costs {}, usage: gateway.types.Usage {} }
+    let requested = route.requested_provider.clone()
+    let broken: Option<gateway.failure.Details> = if r.flights[f].chat.failure is .Some(cause) {
+        .Some(gateway.failure.details(cause, r.flights[f].chat.stream, route.provider_id, route.model.id, r.flights[f].chat.finished_ms))
+    } else {
+        .None
+    }
+    let entry = gateway.log_entry.Entry {
+        streamed,
+        canceled: r.flights[f].chat.canceled,
+        retain,
+        id: r.flights[f].chat.log_id,
+        request_id: r.flights[f].chat.request_id,
+        upstream_client_request_id: if route.sends_client_request_id { .Some(r.flights[f].chat.client_request_id) } else { .None },
+        upstream_request_id: opt(r.flights[f].chat.upstream_request_id),
+        organization_id: r.flights[f].chat.organization_id,
+        project_id: r.flights[f].chat.project_id,
+        api_key_id: r.flights[f].chat.key_id,
+        used_model: route.label,
+        used_model_mapping: route.mapping.external_id,
+        used_provider: route.provider_id,
+        requested_model: r.flights[f].chat.request.model,
+        requested_provider: opt(requested),
+        messages_json: r.flights[f].chat.request.messages_json,
+        tools_json: gateway.chat_request.tools_json(r.flights[f].chat.request),
+        tool_choice_json: gateway.chat_request.tool_choice_json(r.flights[f].chat.request),
+        tool_results_json: opt(tool_results),
+        temperature: r.flights[f].chat.request.temperature,
+        max_tokens: r.flights[f].chat.request.max_tokens,
+        top_p: r.flights[f].chat.request.top_p,
+        frequency_penalty: r.flights[f].chat.request.frequency_penalty,
+        presence_penalty: r.flights[f].chat.request.presence_penalty,
+        project_mode: mode,
+        routing_json,
+        trace_id: .Some(r.flights[f].chat.trace_id),
+        user_agent: opt(r.flights[f].chat.user_agent),
+        duration_ms: r.flights[f].chat.finished_ms - r.flights[f].chat.called_ms,
+        time_to_first_token_ms: r.flights[f].chat.first_token_ms,
+        time_to_first_reasoning_token_ms: r.flights[f].chat.first_reasoning_ms,
+        response_size: size,
+        content,
+        reasoning: opt(reasoning),
+        finish_reason: opt(finish),
+        settled,
+        failure: failure_of(broken),
+        inference_location: opt(route.mapping.inference_location),
+        carrier: r.flights[f].chat.carrier,
+        enqueued_at_ms: r.now_ms,
+    }
+    if left_early(r, f) { gateway.log_entry.push_canceled(mut row, entry) } else { gateway.log_entry.push(mut row, entry) }
+    to(mut r, f, .Log)
+    let gen = r.flights[f].gen
+    r.redis.begin(3, gateway.redis_mux.Waiter { owner: f, gen, kind: gateway.reads.FLIGHT, part: QUIET_REPLY })
+    r.redis.arg("lpush")
+    r.redis.arg(r.cfg.log_queue)
+    r.redis.arg_bytes(row)
+    r.flights[f].pending += 1
+}
+
+priv fn failure_of(broken: Option<gateway.failure.Details>) -> Option<gateway.log_entry.Failure> from { broken } {
+    if broken is .Some(b) {
+        .Some(gateway.log_entry.Failure { status_code: b.status, status_text: b.status_text, response_text: b.response_text })
+    } else {
+        .None
+    }
+}
+
+priv fn opt(value: Option<str>) -> Option<view str> from { value } {
+    if value is .Some(text) { .Some(text) } else { .None }
+}
+
+// Ending
+
+/// The log row is stored: answers a non-streaming client, or ends the stream.
+priv fn finish(mut r: gateway.server.Reactor, f: u64) needs { std.sys.Net, std.sys.Poll } {
+    let c = r.flights[f].conn
+    let l = r.flights[f].link
+    if l != gateway.server.NONE { gateway.server.drain_link(mut r, l) }
+    if c != gateway.server.NONE {
+        if r.flights[f].chat.request.stream {
+            if r.flights[f].answered { r.conns[c].tx.push_str("0\r\n\r\n") }
+        } else {
+            let meta = meta_of(r, f)
+            r.scratch.clear()
+            if r.flights[f].chat.reply is .Some(reply) && r.flights[f].chat.settled is .Some(settled) {
+                gateway.completion.push(mut r.scratch, reply, meta, settled.costs)
+            }
+            r.flights[f].answered = true
+            let length = r.scratch.len()
+            push_head(mut r, f, c, .Some(length))
+            r.conns[c].tx.push_bytes(r.scratch)
+        }
+    }
+    release(mut r, f)
+    gateway.flight.end(mut r, f)
+}
+
+/// Gives back the in-flight slot and the spend hold. The replies do not matter.
+priv fn release(mut r: gateway.server.Reactor, f: u64) {
+    if r.flights[f].chat.slot_held && r.flights[f].chat.slot is .Some(slot) {
+        r.redis.push(gateway.limits.release_command(slot), gateway.reads.quiet())
+    }
+    if r.flights[f].chat.held {
+        r.redis.push(gateway.spend.release_hold_command(r.flights[f].chat.organization_id, r.flights[f].chat.hold_field), gateway.reads.quiet())
+    }
+    r.flights[f].chat.slot_held = false
+    r.flights[f].chat.held = false
+}
+
+/// Lets TypeScript serve this request from the start. What was reserved for it here is given back
+/// first, so it is not counted twice.
+priv fn hand_over(mut r: gateway.server.Reactor, f: u64) needs { std.sys.Net, std.sys.Poll } {
+    to(mut r, f, .HandOver)
+    let l = r.flights[f].link
+    if l != gateway.server.NONE { gateway.server.drop_link(mut r, l) }
+    if r.flights[f].chat.rate is .Some(rate) { command(mut r, f, gateway.limits.release_command(rate), QUIET_REPLY) }
+    if r.flights[f].chat.slot_held && r.flights[f].chat.slot is .Some(slot) { command(mut r, f, gateway.limits.release_command(slot), QUIET_REPLY) }
+    if r.flights[f].chat.held {
+        command(mut r, f, gateway.spend.release_hold_command(r.flights[f].chat.organization_id, r.flights[f].chat.hold_field), QUIET_REPLY)
+    }
+    r.flights[f].chat.rate = .None
+    r.flights[f].chat.slot_held = false
+    r.flights[f].chat.held = false
+    if r.flights[f].pending == 0 { gateway.fallback.start(mut r, f) }
+}
+
+/// The provider failed in a way only TypeScript's retry and fallback rules can repair.
+priv fn give_up(mut r: gateway.server.Reactor, f: u64, why: str) needs { std.sys.Net, std.sys.Poll } {
+    stop(mut r, f, why)
+    hand_over(mut r, f)
+}
+
+/// Redis or Postgres did not answer. Before the provider was called TypeScript takes over. After that
+/// the provider has been paid, so the request is finished with the figures read before the call, and
+/// logged as long as Redis is there.
+pub fn read_failed(mut r: gateway.server.Reactor, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    gateway.flight.forget_answers(mut r, f)
+    if r.flights[f].chat.step is .HandOver {
+        gateway.fallback.start(mut r, f)
+    } else if r.flights[f].chat.called_ms == 0 {
+        if !r.redis.is_up() {
+            r.flights[f].chat.rate = .None
+            r.flights[f].chat.slot_held = false
+            r.flights[f].chat.held = false
+        }
+        give_up(mut r, f, "a read failed")
+    } else if r.redis.is_up() {
+        advance(mut r, f)
+    } else {
+        if r.flights[f].chat.settled is .None { price(mut r, f) }
+        finish(mut r, f)
+    }
+}
+
+/// The link to the provider broke.
+pub fn upstream_failed(mut r: gateway.server.Reactor, f: u64, cause: gateway.failure.Cause) needs { std.sys.Net, std.sys.Poll } {
+    if !(r.flights[f].chat.step is .Upstream) { return }
+    if r.flights[f].answered { break_off(mut r, f, cause) } else { give_up(mut r, f, "provider connection failed") }
+}
+
+/// The client hung up, so what was reserved for it is free again. Answers whether the flight goes on
+/// without it: once the provider was called the request is billed and logged, and marked canceled if
+/// the provider was still working.
+pub fn client_gone(mut r: gateway.server.Reactor, f: u64) -> bool needs { std.sys.Net, std.sys.Poll } {
+    release(mut r, f)
+    let step = r.flights[f].chat.step
+    if step is .HandOver || r.flights[f].chat.called_ms == 0 { return false }
+    if !(step is .Upstream) { return true }
+    let l = r.flights[f].link
+    if l != gateway.server.NONE { gateway.server.drop_link(mut r, l) }
+    r.flights[f].chat.canceled = true
+    r.flights[f].chat.finished_ms = r.now_ms
+    ask_discounts(mut r, f, .LogDiscounts)
+    true
+}
+
+/// Keeps long streams alive: TypeScript comments into the stream every 15 seconds and renews the
+/// spend hold three times per lease.
+pub fn sweep(mut r: gateway.server.Reactor, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if !(r.flights[f].chat.step is .Upstream) && r.flights[f].pending > 0 && r.now_ms - r.flights[f].chat.stepped_ms > PATIENCE_MS {
+        read_failed(mut r, f)
+        return
+    }
+    let renewed = r.flights[f].chat.renewed_ms
+    if r.flights[f].chat.held && renewed > 0 && r.now_ms - renewed > gateway.spend.lease_ms(r.cfg.limits) / 3 {
+        r.flights[f].chat.renewed_ms = r.now_ms
+        r.redis.push(gateway.spend.renew_hold_command(r.cfg.limits, r.flights[f].chat.organization_id, r.flights[f].chat.hold_field), gateway.reads.quiet())
+    }
+    if r.flights[f].chat.step is .Upstream && r.flights[f].chat.request.stream && r.now_ms - r.flights[f].chat.pinged_ms >= PING_MS {
+        r.flights[f].chat.pinged_ms = r.now_ms
+        r.scratch.clear()
+        r.scratch.push_str(gateway.stream.KEEPALIVE)
+        send_events(mut r, f)
+    }
+}

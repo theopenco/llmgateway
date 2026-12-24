@@ -1,0 +1,197 @@
+/// Values shared by the request path. Prices and money stay decimal text until `gateway.costs`
+/// computes with them, exactly as the TypeScript catalogue and database rows carry them.
+namespace gateway.types
+
+/// One provider that serves a model.
+pub struct Mapping {
+    pub provider_id: str,
+    pub external_id: str,
+    /// The catalogue's `region`, which is a reserved word in Blood.
+    pub location: Option<str> = .None,
+    pub input_price: Option<str> = .None,
+    pub output_price: Option<str> = .None,
+    pub cached_input_price: Option<str> = .None,
+    pub request_price: Option<str> = .None,
+    pub context_size: Option<u64> = .None,
+    pub max_output: Option<u64> = .None,
+    pub streaming: bool = true,
+    pub vision: bool = false,
+    pub tools: bool = false,
+    pub json_output: bool = false,
+    pub json_output_schema: bool = false,
+    pub deactivated_at_ms: Option<i64> = .None,
+    /// Whether the model thinks before it answers, and may send what it thought.
+    pub reasoning: bool = false,
+    /// Sampling parameters TypeScript drops or rewrites. A request with one of them is deferred.
+    pub deferred_parameters: Vec<str> = [],
+    /// Above this TypeScript lowers the temperature. Such a request is deferred.
+    pub max_temperature: Option<f64> = .None,
+    /// `None` when requests with tools are deferred, because the model takes none or TypeScript
+    /// rewrites them.
+    pub tool_use: Option<ToolUse> = .None,
+    /// Where this deployment runs, as logged in `inferenceLocation`: `"global"`, `"eu"`, …
+    pub inference_location: Option<str> = .None,
+    /// Whether every property the catalogue sets on this mapping is one the Blood path implements.
+    /// Requests for any other mapping are deferred to the TypeScript gateway.
+    pub native: bool = false,
+}
+
+/// How function tools travel to a mapping, found by the export script by calling the TypeScript.
+pub struct ToolUse {
+    /// The modes of `tool_choice` sent as asked. TypeScript turns the others into `auto`; they are
+    /// deferred.
+    pub choices: Vec<str> = [],
+    /// Whether `parallel_tool_calls` is sent. If not, it is dropped without a trace.
+    pub sends_parallel_tool_calls: bool = false,
+    /// Whether a tool's answer given as text parts is sent as such. If not, it is deferred.
+    pub takes_result_parts: bool = false,
+    /// The `reasoning_content` added to every earlier turn that called tools.
+    pub replayed_reasoning: Option<str> = .None,
+}
+
+/// One catalogue model.
+pub struct Model {
+    pub id: str,
+    pub name: str,
+    pub family: str,
+    pub free: bool = false,
+    pub providers: Vec<Mapping> = [],
+    pub native: bool = false,
+}
+
+/// One upstream provider and where its platform credential comes from.
+pub struct Provider {
+    pub id: str,
+    pub name: str,
+    pub api_key_env: str,
+    pub base_url_env: Option<str> = .None,
+    pub default_base_url: Option<str> = .None,
+    pub forwards_safety_identifier: bool = false,
+    /// `None` for a provider whose path through the TypeScript gateway is not ported.
+    pub native: Option<NativeProvider> = .None,
+}
+
+/// What a ported provider does its own way, found by the export script by calling the TypeScript.
+pub struct NativeProvider {
+    /// Path of the chat endpoint below the base URL.
+    pub chat_path: str,
+    /// Whether the request carries `X-Client-Request-Id`. Only then are that id and the provider's
+    /// own `x-request-id` logged.
+    pub sends_client_request_id: bool,
+    pub traits: Traits,
+}
+
+/// How TypeScript reads a provider's answers. The defaults are OpenAI's.
+@derive(Copy)
+pub struct Traits {
+    /// Whether the model reasons. If not, a text sent as reasoning alone is the answer itself.
+    pub reasoning: bool = false,
+    /// `service_tier` in an answer names the prices it was served at, and in a stream a null
+    /// reasoning count clears an earlier one. Both hold for `openai` alone.
+    pub reads_service_tier: bool = true,
+    /// An answer without an `id` is built anew instead of passed on.
+    pub rebuilds_without_id: bool = false,
+    /// A text that is one fenced JSON block loses its fence.
+    pub unwraps_json_fences: bool = false,
+    /// A total the provider left out is summed up before it is logged.
+    pub sums_total_tokens: bool = true,
+    /// An empty reasoning text is one, not none.
+    pub keeps_empty_reasoning: bool = false,
+    /// `end_turn` and other foreign finish reasons are renamed in streams as well.
+    pub maps_stream_finish_reasons: bool = false,
+    /// `stop` becomes `tool_calls` for the client when the model called tools.
+    pub renames_tool_stops: bool = false,
+}
+
+/// A validated `POST /v1/chat/completions` body the Blood path can serve on its own.
+pub struct ChatRequest {
+    /// `model` exactly as the caller sent it.
+    pub model: str,
+    pub stream: bool = false,
+    /// `JSON.stringify(messages)` after validation.
+    pub messages_json: str,
+    /// `messages.map(messageContentToString).join("\n")`.
+    pub prompt_text: str,
+    /// `encodeChatMessages(messages)`.
+    pub prompt_tokens_estimate: u64 = 0,
+    pub temperature: Option<f64> = .None,
+    pub top_p: Option<f64> = .None,
+    pub max_tokens: Option<f64> = .None,
+    pub frequency_penalty: Option<f64> = .None,
+    pub presence_penalty: Option<f64> = .None,
+    pub tools: Option<Tools> = .None,
+    /// Where in `messages_json` the assistant messages with tool calls end, before their brace.
+    pub call_ends: Vec<u64> = [],
+    /// Ids of the calls replayed in `messages`, those of the newest message first.
+    pub call_ids: Vec<str> = [],
+    pub has_tool_results: bool = false,
+    /// Whether a tool's answer is a list of text parts.
+    pub has_result_parts: bool = false,
+}
+
+/// The function tools of a request.
+pub struct Tools {
+    /// `JSON.stringify(tools)` after validation, as logged.
+    pub json: str,
+    /// The same with a `type` and `properties` in every parameter schema, if one had to be added.
+    pub completed_json: Option<str> = .None,
+    /// `Math.round(JSON.stringify(tools).length / 4)`, which counts for routing and the spend hold but
+    /// not for billing.
+    pub tokens_estimate: u64 = 0,
+    /// `tool_choice` as JSON.
+    pub choice_json: Option<str> = .None,
+    /// Its mode: `auto`, `none`, `required` or `function`.
+    pub choice_mode: str = "",
+    pub parallel_tool_calls: Option<bool> = .None,
+}
+
+/// Token counts reported by the provider.
+pub struct Usage {
+    pub prompt_tokens: Option<u64> = .None,
+    pub completion_tokens: Option<u64> = .None,
+    pub total_tokens: Option<u64> = .None,
+    pub reasoning_tokens: Option<u64> = .None,
+    pub cached_tokens: Option<u64> = .None,
+}
+
+/// The result of `calculateCosts` plus the data storage cost. `None` prints as `null`.
+pub struct Costs {
+    pub input: Option<f64> = .None,
+    pub output: Option<f64> = .None,
+    pub cached_input: Option<f64> = .None,
+    pub cache_write_input: Option<f64> = .None,
+    pub request: Option<f64> = .None,
+    pub web_search: Option<f64> = .None,
+    pub content_filter: Option<f64> = .None,
+    pub total: Option<f64> = .None,
+    pub prompt_tokens: Option<u64> = .None,
+    pub completion_tokens: Option<u64> = .None,
+    pub estimated: bool = false,
+    pub discount: Option<f64> = .None,
+    /// Eight-decimal text, as logged: `"0.00000043"`.
+    pub data_storage: str = "0",
+}
+
+/// The provider discount that applies to a request, resolved from the `discount` table.
+pub struct Discount {
+    /// Decimal fraction such as `"0.10"`; `"0"` when none applies.
+    pub percent: str = "0",
+    pub excluded_cost_types: Vec<str> = [],
+}
+
+/// Where a request goes and how that choice is reported.
+pub struct Route {
+    pub model: Model,
+    pub mapping: Mapping,
+    pub provider_id: str,
+    /// `provider/model`, shown to the caller and logged as `usedModel`.
+    pub label: str,
+    /// `Some` when the caller named the provider, as in `openai/gpt-4o-mini`.
+    pub requested_provider: Option<str> = .None,
+    pub url: str,
+    pub sends_client_request_id: bool = true,
+    pub traits: Traits = Traits {},
+    pub credential: str,
+    /// Keyed fingerprint of `credential`.
+    pub credential_hash: str,
+}

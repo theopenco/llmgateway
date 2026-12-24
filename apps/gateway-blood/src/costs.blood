@@ -1,0 +1,547 @@
+/// What a request costs: the port of `calculateCosts` (packages/actions/src/costs.ts),
+/// `calculateDataStorageCost` (apps/gateway/src/lib/logs.ts) and `estimateMaxRequestCostUsd`
+/// (apps/gateway/src/lib/spend-reservation.ts) for plain chat mappings.
+///
+/// TypeScript computes with decimal.js at its defaults: operands are exact, and every product or sum
+/// is rounded half up to 20 significant digits. [[Num]] does the same on integers, so each result
+/// converts to the same double.
+namespace gateway.costs
+
+/// `(hi · 2^64 + lo) / 10^scale`, never negative.
+@derive(Copy)
+priv struct Num {
+    hi: u64 = 0,
+    lo: u64 = 0,
+    scale: i64 = 0,
+}
+
+/// A 256-bit integer, least significant limb first.
+@derive(Copy)
+priv struct Wide {
+    a: u64 = 0,
+    b: u64 = 0,
+    c: u64 = 0,
+    d: u64 = 0,
+}
+
+/// `10^20 = 5 · 2^64 + LIMIT_LO`: the first integer with more than 20 digits.
+priv const LIMIT_HI: u64 = 5
+priv const LIMIT_LO: u64 = 7_766_279_631_452_241_920
+
+/// Decimal text is accepted up to this many digits and decimal places, which keeps every
+/// intermediate below 256 bits.
+priv const MAX_DIGITS: u64 = 38
+priv const MAX_PLACES: i64 = 20
+
+/// The largest integer below which every `u64` is an exact `f64`.
+priv const MAX_SAFE: u64 = 9_007_199_254_740_992
+
+/// Output budget assumed when neither the request nor the catalogue sets one.
+priv const UNKNOWN_MAX_OUTPUT_TOKENS: f64 = 32768.0
+
+priv const POW10: [u64; 20] = [
+    1, 10, 100, 1_000, 10_000, 100_000, 1_000_000, 10_000_000, 100_000_000, 1_000_000_000,
+    10_000_000_000, 100_000_000_000, 1_000_000_000_000, 10_000_000_000_000, 100_000_000_000_000,
+    1_000_000_000_000_000, 10_000_000_000_000_000, 100_000_000_000_000_000,
+    1_000_000_000_000_000_000, 10_000_000_000_000_000_000,
+]
+
+priv const POW10_F64: [f64; 23] = [
+    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16,
+    1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
+]
+
+/// A mapping's prices and limits, parsed once when the catalogue loads.
+pub struct Prices {
+    priv input: Num,
+    priv output: Num,
+    priv cached_input: Num,
+    priv request: Num,
+    priv max_output: u64 = 0,
+    priv context_size: u64 = 0,
+}
+
+/// What is left of a price after the discount, parsed once per request.
+@derive(Copy)
+pub struct Multiplier {
+    priv left: Num,
+    /// `Number(discount)`, or `None` for zero, which TypeScript leaves out of the row.
+    priv discount: Option<f64> = .None,
+}
+
+/// How the upstream's answer arrived, which decides when missing counts are estimated.
+@derive(Copy, Eq)
+pub enum Ending {
+    /// One JSON body.
+    Whole
+    /// A stream that delivered a finish reason, even if the caller left after it.
+    Finished
+    /// A stream that was cut or canceled before one, or that ended with `[DONE]` alone (which is
+    /// logged as `stop`).
+    Unfinished
+    /// A stream whose finish reason reports a failure: `error`, `abort`, `network_error`, `timeout`
+    /// or `upstream_error`.
+    Failed
+}
+
+/// What [[settle]] needs to know about a finished exchange.
+@derive(Copy)
+pub struct Exchange {
+    /// `encodeChatMessages(messages)`.
+    pub prompt_tokens_estimate: u64,
+    /// The message texts joined with newlines.
+    pub prompt_text: view str,
+    /// The text the model answered with.
+    pub completion_text: view str,
+    /// Names and arguments of the tool calls it made. They count when the provider reports no
+    /// completion tokens and there is no text to estimate them from.
+    pub tool_text: view str,
+    pub ending: Ending,
+    /// Whether the organization's retention level is anything but `none`.
+    pub retain: bool,
+}
+
+/// What a finished request is billed and logged with.
+pub struct Settled {
+    pub costs: gateway.types.Costs,
+    /// The token counts of the log row.
+    pub usage: gateway.types.Usage,
+    /// Whether the log row prints `totalTokens` as a string.
+    pub total_is_text: bool = false,
+}
+
+/// Prices of `mapping`; `None` when one is missing or is not a plain non-negative decimal of up to
+/// 38 digits and 20 decimal places. Such a mapping must be deferred.
+pub fn Prices.from_mapping(mapping: gateway.types.Mapping) -> Option<Prices> {
+    let .Some(input_text) = mapping.input_price else { return .None }
+    let .Some(output_text) = mapping.output_price else { return .None }
+    let .Some(input) = parse(input_text) else { return .None }
+    let .Some(output) = parse(output_text) else { return .None }
+    let cached_input = input
+    if mapping.cached_input_price is .Some(text) {
+        let .Some(price) = parse(text) else { return .None }
+        cached_input = price
+    }
+    let request = Num {}
+    if mapping.request_price is .Some(text) {
+        let .Some(price) = parse(text) else { return .None }
+        request = price
+    }
+    .Some(Prices {
+        input
+        output
+        cached_input
+        request
+        max_output: mapping.max_output ?? 0
+        context_size: mapping.context_size ?? 0
+    })
+}
+
+/// The price multiplier of `discount`; `None` when its percentage is not a decimal between 0 and 1
+/// of up to 20 decimal places. Such a request must be deferred.
+pub fn Multiplier.from_discount(discount: gateway.types.Discount) -> Option<Multiplier> {
+    let .Some(percent) = parse(discount.percent) else { return .None }
+    if percent.is_zero() { return .Some(Multiplier { left: Num { lo: 1 } }) }
+    // `percent` has at most 20 decimal places, so one minus it is exact in 128 bits.
+    let one = scale_up(Wide { a: 1 }, percent.scale)
+    if one.c != 0 || one.d != 0 { return .None }
+    if percent.hi > one.b || (percent.hi == one.b && percent.lo > one.a) { return .None }
+    let borrow: u64 = if percent.lo > one.a { 1 } else { 0 }
+    let left = round(Wide { a: one.a.wrapping_sub(percent.lo), b: one.b - percent.hi - borrow }, percent.scale)
+    .Some(Multiplier { left, discount: .Some(percent.to_f64()) })
+}
+
+/// The multiplier of a request without a discount.
+pub fn Multiplier.full() -> Multiplier { Multiplier { left: Num { lo: 1 } } }
+
+/// Port of `calculateCosts`. Counts the provider left out (or reported as zero) are estimated from
+/// `prompt_text`, the message texts joined with newlines, and `completion_text`. `retain` is whether
+/// the organization's retention level is anything but `none`; storage is free without it.
+///
+/// The excluded cost types of a discount only spare web searches, which this path never bills.
+pub fn calculate(
+    prices: Prices,
+    usage: gateway.types.Usage,
+    prompt_text: str,
+    completion_text: str,
+    discount: Multiplier,
+    retain: bool,
+) -> gateway.types.Costs {
+    let prompt = usage.prompt_tokens
+    let completion = usage.completion_tokens
+    let prompt_estimated = (prompt ?? 0) == 0 && !prompt_text.is_empty()
+    if prompt_estimated { prompt = .Some(tokens_of_length(json_length(prompt_text))) }
+    let completion_estimated = (completion ?? 0) == 0 && !completion_text.is_empty()
+    if completion_estimated { completion = .Some(tokens_of_length(gateway.js.utf16_len(completion_text))) }
+    if usage.completion_tokens.is_none() && usage.reasoning_tokens is .Some(reasoning) {
+        completion = .Some((completion ?? 0).saturating_add(reasoning))
+    }
+    if completion_estimated && prices.max_output > 0 && (completion ?? 0) > prices.max_output {
+        completion = .Some(prices.max_output)
+    }
+    let estimated = prompt_estimated || completion_estimated
+    let data_storage = storage_cost(prompt, completion, retain)
+    if (prompt ?? 0) == 0 && prices.request.is_zero() {
+        return gateway.types.Costs {
+            prompt_tokens: prompt
+            completion_tokens: completion
+            estimated
+            data_storage
+        }
+    }
+    let billed = bill(prices, Num.whole(prompt ?? 0), usage.cached_tokens ?? 0, Num.whole(completion ?? 0), discount.left)
+    gateway.types.Costs {
+        input: .Some(billed.input.to_f64())
+        output: .Some(billed.output.to_f64())
+        cached_input: .Some(billed.cached_input.to_f64())
+        cache_write_input: .Some(0.0)
+        request: .Some(billed.request.to_f64())
+        web_search: .Some(0.0)
+        content_filter: .Some(0.0)
+        total: .Some(billed.total.to_f64())
+        prompt_tokens: .Some(prompt ?? 0)
+        completion_tokens: .Some(completion ?? 0)
+        estimated
+        discount: discount.discount
+        data_storage
+    }
+}
+
+/// Everything chat.ts does between the end of the upstream response and the log row: estimates the
+/// counts the provider did not report, bills them with [[calculate]] and settles the counts to log.
+/// `usage` is what the provider reported.
+pub fn settle(prices: Prices, usage: gateway.types.Usage, discount: Multiplier, exchange: Exchange) -> Settled {
+    let streamed = exchange.ending != .Whole
+    let failed = exchange.ending == .Failed
+    let guess = tokens_of_length(gateway.js.utf16_len(exchange.completion_text))
+    let logged = usage
+    if exchange.ending == .Finished {
+        // TypeScript estimates once on the finish reason, before the usage event arrives, so a total
+        // reported next to a missing count survives.
+        logged.prompt_tokens = .Some(usage.prompt_tokens ?? exchange.prompt_tokens_estimate)
+        logged.completion_tokens = .Some(usage.completion_tokens ?? guess)
+    }
+    if logged.total_tokens.is_none() && logged.prompt_tokens.is_some() && logged.completion_tokens.is_some() {
+        logged.total_tokens = .Some(sum(logged.prompt_tokens, logged.completion_tokens))
+    }
+    // Without streaming, a total made of reported counts stays a number.
+    let total_is_text = streamed || logged.total_tokens.is_none()
+    let estimate_prompt = if failed { logged.prompt_tokens.is_none() } else { (logged.prompt_tokens ?? 0) == 0 }
+    let estimate_completion = if failed { logged.completion_tokens.is_none() } else { (logged.completion_tokens ?? 0) == 0 }
+    if estimate_prompt { logged.prompt_tokens = .Some(exchange.prompt_tokens_estimate) }
+    if estimate_completion && guess > 0 { logged.completion_tokens = .Some(guess) }
+    if logged.total_tokens.is_none() || (streamed && (estimate_prompt || estimate_completion)) {
+        logged.total_tokens = .Some(sum(logged.prompt_tokens, logged.completion_tokens))
+    }
+    // A failed stream is not billed for output nobody counted.
+    let costs: gateway.types.Costs = if failed {
+        calculate(prices, logged, exchange.prompt_text, "", discount, exchange.retain)
+    } else if exchange.tool_text.is_empty() {
+        calculate(prices, logged, exchange.prompt_text, exchange.completion_text, discount, exchange.retain)
+    } else {
+        let whole: str = ""
+        whole.push(exchange.completion_text)
+        whole.push(exchange.tool_text)
+        calculate(prices, logged, exchange.prompt_text, whole, discount, exchange.retain)
+    }
+    let prompt = logged.prompt_tokens ?? 0
+    if (costs.prompt_tokens ?? 0) > prompt {
+        let added = (costs.prompt_tokens ?? 0) - prompt
+        logged.prompt_tokens = costs.prompt_tokens
+        let before: Option<u64> = if streamed { logged.total_tokens } else { .Some(sum(.Some(prompt), logged.completion_tokens)) }
+        logged.total_tokens = .Some(sum(before, .Some(added)))
+        total_is_text = true
+    }
+    let completion = logged.completion_tokens ?? 0
+    if streamed && (costs.completion_tokens ?? 0) > completion {
+        logged.total_tokens = .Some(sum(logged.total_tokens, .Some((costs.completion_tokens ?? 0) - completion)))
+        logged.completion_tokens = costs.completion_tokens
+    }
+    // Reasoning tokens alone are billed as output but not logged, or charged for storage, as such.
+    if !streamed && costs.completion_tokens != logged.completion_tokens {
+        costs.data_storage = storage_cost(logged.prompt_tokens, logged.completion_tokens, exchange.retain)
+    }
+    Settled { costs, usage: logged, total_is_text }
+}
+
+/// What a request adds to the organization's spend counters: its cost plus storing it
+/// (`organizationBilledCost`).
+pub fn billed_cost(costs: gateway.types.Costs) -> f64 {
+    plus(Num.from_f64(costs.total ?? 0.0), parse(costs.data_storage) ?? Num {}).to_f64()
+}
+
+/// Makes a failed response free of charge (`zeroInferenceCosts`); storage stays billed.
+pub fn waive(mut costs: gateway.types.Costs) {
+    costs.input = .Some(0.0)
+    costs.output = .Some(0.0)
+    costs.cached_input = .Some(0.0)
+    costs.cache_write_input = .Some(0.0)
+    costs.request = .Some(0.0)
+    costs.web_search = .Some(0.0)
+    costs.content_filter = .Some(0.0)
+    costs.total = .Some(0.0)
+}
+
+/// `calculateDataStorageCost`: a cent per million tokens as plain decimal text, such as
+/// `"0.00000043"`.
+pub fn storage_cost(prompt_tokens: Option<u64>, completion_tokens: Option<u64>, retain: bool) -> str {
+    let tokens = if retain { sum(prompt_tokens, completion_tokens) } else { 0 }
+    let unit = POW10[8]
+    let out: str = ""
+    out.push_u64(tokens / unit)
+    let rest = tokens % unit
+    if rest == 0 { return out }
+    out.push(".")
+    let place = unit / 10
+    while rest > 0 {
+        out.push_u64(rest / place)
+        rest = rest % place
+        if rest > 0 { place = place / 10 }
+    }
+    out
+}
+
+/// `resolveMaxOutputTokens`: the most tokens a request may produce. `requested` is the caller's
+/// `max_tokens`, which may be fractional.
+pub fn max_output_tokens(prices: Prices, requested: Option<f64>, prompt_tokens: u64) -> f64 {
+    let most = UNKNOWN_MAX_OUTPUT_TOKENS
+    if prices.max_output > 0 { most = prices.max_output.to_f64() }
+    if requested is .Some(asked) && asked > 0.0 && (prices.max_output == 0 || asked < most) { most = asked }
+    if prices.context_size == 0 { return most }
+    let left: f64 = if prices.context_size > prompt_tokens { (prices.context_size - prompt_tokens).to_f64() } else { 1.0 }
+    if left < most { left } else { most }
+}
+
+/// `estimateMaxRequestCostUsd`: the worst case the spend hold reserves, or `None` when the request
+/// is free. `prompt_tokens` is `encodeChatMessages(messages)`.
+pub fn estimate_max_cost(prices: Prices, prompt_tokens: u64, max_output: f64, discount: Multiplier) -> Option<f64> {
+    if prompt_tokens == 0 && prices.request.is_zero() { return .None }
+    let billed = bill(prices, Num.whole(prompt_tokens), 0, Num.from_f64(max_output), discount.left)
+    let total = billed.total.to_f64()
+    if total > 0.0 { .Some(total) } else { .None }
+}
+
+priv struct Bill {
+    input: Num,
+    output: Num,
+    cached_input: Num,
+    request: Num,
+    total: Num,
+}
+
+/// Multiplies and adds in the order `calculateCosts` does: rounding makes the order matter.
+priv fn bill(prices: Prices, prompt: Num, cached: u64, completion: Num, left: Num) -> Bill {
+    let uncached = if cached < prompt.lo { Num.whole(prompt.lo - cached) } else { Num {} }
+    let input = times(times(uncached, prices.input), left)
+    let output = times(times(completion, prices.output), left)
+    let cached_input = times(times(Num.whole(cached), prices.cached_input), left)
+    let request = times(prices.request, left)
+    Bill { input, output, cached_input, request, total: plus(plus(plus(input, output), cached_input), request) }
+}
+
+priv fn sum(a: Option<u64>, b: Option<u64>) -> u64 { (a ?? 0).saturating_add(b ?? 0) }
+
+/// `estimateTokensFromTextLength`: a quarter of the UTF-16 length, rounded half up, at least one.
+priv fn tokens_of_length(units: u64) -> u64 {
+    if units == 0 { return 0 }
+    let tokens = (units + 2) / 4
+    if tokens == 0 { 1 } else { tokens }
+}
+
+/// `JSON.stringify(s).length`.
+priv fn json_length(s: str) -> u64 {
+    let bytes: [u8] = s
+    let n = gateway.js.utf16_len(bytes) + 2
+    for c in bytes {
+        if c == '"' || c == '\\' || (c >= 8 && c <= 13 && c != 11) {
+            n += 1
+        } else if c < 32 {
+            n += 5
+        }
+    }
+    n
+}
+
+/// Reads `digits[.digits][e±digits]`; `None` for a sign, anything else, or a value past the limits.
+priv fn parse(text: str) -> Option<Num> {
+    let bytes: [u8] = text
+    let wide = Wide {}
+    let digits: u64 = 0
+    let seen: u64 = 0
+    let places: i64 = 0
+    let exponent: i64 = 0
+    let point = false
+    let at: u64 = 0
+    while at < bytes.len() {
+        let c = bytes[at]
+        if c >= '0' && c <= '9' {
+            seen += 1
+            if digits > 0 || c != '0' { digits += 1 }
+            if digits > MAX_DIGITS { return .None }
+            wide = times_small(wide, 10, (c - '0').to_u64())
+            if point { places += 1 }
+        } else if c == '.' && !point {
+            point = true
+        } else if (c == 'e' || c == 'E') && seen > 0 {
+            let from = at + 1
+            if from < bytes.len() && bytes[from] == '+' { from += 1 }
+            exponent = std.num.parse_i64_bytes(bytes[from..]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+            break
+        } else {
+            return .None
+        }
+        at += 1
+    }
+    if seen == 0 { return .None }
+    if wide.a == 0 && wide.b == 0 { return .Some(Num {}) }
+    if exponent > 100 || exponent < -100 { return .None }
+    let scale = places - exponent
+    while true {
+        let (tenth, digit) = tenth_of(wide)
+        if digit != 0 { break }
+        wide = tenth
+        scale -= 1
+    }
+    if scale > MAX_PLACES || scale < 0 - MAX_PLACES { return .None }
+    if scale < 0 {
+        wide = scale_up(wide, 0 - scale)
+        scale = 0
+        if wide.c != 0 || wide.d != 0 { return .None }
+    }
+    .Some(Num { hi: wide.b, lo: wide.a, scale })
+}
+
+priv fn Num.whole(n: u64) -> Num { Num { lo: n } }
+
+/// `new Decimal(x)` for a token count. A fraction finer than 20 decimal places counts as nothing.
+priv fn Num.from_f64(x: f64) -> Num {
+    let whole = x.to_u64()
+    if whole <= MAX_SAFE && whole.to_f64() == x { return Num { lo: whole } }
+    let text = std.bytes.Bytes.with_capacity(32)
+    gateway.js.push_number(mut text, x)
+    parse(text.to_str() ?? "0") ?? Num {}
+}
+
+priv fn Num.is_zero(n: Num) -> bool { n.lo == 0 && n.hi == 0 }
+
+/// `Decimal.toNumber()`: the nearest double.
+priv fn Num.to_f64(n: Num) -> f64 {
+    if n.hi == 0 && n.lo <= MAX_SAFE && n.scale >= 0 && n.scale <= 22 {
+        // Both operands are exact doubles, so the one division rounds correctly.
+        return n.lo.to_f64() / POW10_F64[n.scale.to_u64()]
+    }
+    let wide = Wide { a: n.lo, b: n.hi }
+    let reversed: [u8; 40] = [0; 40]
+    let count: u64 = 0
+    while wide.a != 0 || wide.b != 0 {
+        let (tenth, digit) = tenth_of(wide)
+        reversed[count] = '0' + digit.to_u8()
+        count += 1
+        wide = tenth
+    }
+    let text = std.bytes.Bytes.with_capacity(48)
+    while count > 0 {
+        count -= 1
+        text.push_byte(reversed[count])
+    }
+    text.push_byte('e')
+    text.push_i64(0 - n.scale)
+    std.num.parse_f64_bytes(text.view_of()) ?? 0.0
+}
+
+/// `a.times(b)`.
+priv fn times(a: Num, b: Num) -> Num {
+    let scale = a.scale + b.scale
+    if a.hi == 0 && b.hi == 0 {
+        let product = a.lo.mul_wide(b.lo)
+        if product.hi == 0 { return if product.lo == 0 { Num {} } else { Num { lo: product.lo, scale } } }
+    }
+    let low = a.lo.mul_wide(b.lo)
+    let left = a.lo.mul_wide(b.hi)
+    let right = a.hi.mul_wide(b.lo)
+    let high = a.hi.mul_wide(b.hi)
+    let (b1, c1) = low.hi.add_carry(left.lo, 0)
+    let (b2, c2) = b1.add_carry(right.lo, 0)
+    let (c3, d1) = left.hi.add_carry(right.hi, c1)
+    let (c4, d2) = c3.add_carry(high.lo, c2)
+    round(Wide { a: low.lo, b: b2, c: c4, d: high.hi + d1 + d2 }, scale)
+}
+
+/// `a.plus(b)`.
+priv fn plus(a: Num, b: Num) -> Num {
+    if a.is_zero() { return b }
+    if b.is_zero() { return a }
+    let (coarse, fine) = if a.scale <= b.scale { (a, b) } else { (b, a) }
+    let gap = fine.scale - coarse.scale
+    if coarse.hi == 0 && fine.hi == 0 && gap < 20 {
+        let raised = coarse.lo.mul_wide(POW10[gap.to_u64()])
+        let (total, carry) = raised.lo.add_carry(fine.lo, 0)
+        if raised.hi == 0 && carry == 0 { return Num { lo: total, scale: fine.scale } }
+    }
+    let raised = scale_up(Wide { a: coarse.lo, b: coarse.hi }, gap)
+    let (w0, c0) = raised.a.add_carry(fine.lo, 0)
+    let (w1, c1) = raised.b.add_carry(fine.hi, c0)
+    let (w2, c2) = raised.c.add_carry(0, c1)
+    round(Wide { a: w0, b: w1, c: w2, d: raised.d + c2 }, fine.scale)
+}
+
+/// Rounds half up to 20 significant digits, decimal.js's default precision and rounding mode.
+priv fn round(move w: Wide, scale: i64) -> Num {
+    let rest = w
+    let places = scale
+    let dropped: u64 = 0
+    while rest.d != 0 || rest.c != 0 || rest.b > LIMIT_HI || (rest.b == LIMIT_HI && rest.a >= LIMIT_LO) {
+        let (tenth, digit) = tenth_of(rest)
+        rest = tenth
+        dropped = digit
+        places -= 1
+    }
+    if dropped >= 5 {
+        let (lo, carry) = rest.a.add_carry(1, 0)
+        rest.a = lo
+        rest.b += carry
+    }
+    if rest.a == 0 && rest.b == 0 { Num {} } else { Num { hi: rest.b, lo: rest.a, scale: places } }
+}
+
+/// `w · 10^places`.
+priv fn scale_up(w: Wide, places: i64) -> Wide {
+    let out = w
+    let left = places.to_u64()
+    while left > 0 {
+        let step: u64 = if left < 19 { left } else { 19 }
+        out = times_small(out, POW10[step], 0)
+        left -= step
+    }
+    out
+}
+
+/// `w · m + add`, which the limits on parsed text keep below 256 bits.
+priv fn times_small(w: Wide, m: u64, add: u64) -> Wide {
+    let (a, c0) = limb(w.a, m, add)
+    let (b, c1) = limb(w.b, m, c0)
+    let (c, c2) = limb(w.c, m, c1)
+    let (d, _c3) = limb(w.d, m, c2)
+    Wide { a, b, c, d }
+}
+
+/// The low and high halves of `x · m + add`.
+priv fn limb(x: u64, m: u64, add: u64) -> (u64, u64) {
+    let product = x.mul_wide(m)
+    let (lo, carry) = product.lo.add_carry(add, 0)
+    (lo, product.hi + carry)
+}
+
+/// `w / 10` and `w % 10`.
+priv fn tenth_of(w: Wide) -> (Wide, u64) {
+    let (d, r3) = (w.d / 10, w.d % 10)
+    let (c, r2) = down(r3, w.c)
+    let (b, r1) = down(r2, w.b)
+    let (a, r0) = down(r1, w.a)
+    (Wide { a, b, c, d }, r0)
+}
+
+priv fn down(rem: u64, x: u64) -> (u64, u64) {
+    if rem == 0 { return (x / 10, x % 10) }
+    std.u64.div_rem_wide(std.u64.Wide { hi: rem, lo: x }, 10) ?? (0, 0)
+}

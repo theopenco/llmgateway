@@ -1,0 +1,255 @@
+/// Cached database reads: Redis first, Postgres on a miss, the stale mirror when Postgres is down.
+/// It shares cache entries, invalidation stamps and table indexes with the TypeScript services
+/// (`RedisCache` and `swrWrap`), so either gateway warms the other.
+namespace gateway.reads
+
+/// Reply owners, see [[gateway.redis_mux.Waiter.kind]].
+pub const FLIGHT: u8 = 0
+pub const ENTRY: u8 = 1
+pub const MIRROR_CLAIM: u8 = 2
+pub const MIRROR_READ: u8 = 3
+pub const IGNORE: u8 = 4
+
+/// The stale mirror of an entry is refreshed at most this often per process, and once per
+/// [[MIRROR_THROTTLE_SECONDS]] across processes, as `swrWrap` does.
+priv const MIRROR_SKIP_NS: u64 = 5_000_000_000
+priv const MIRROR_THROTTLE_SECONDS: str = "30"
+priv const MIRROR_TTL_SECONDS: str = "14400"
+priv const MIRROR_INDEX_TTL_SECONDS: str = "14460"
+/// Mirrors written here hold raw rows, so they live beside the TypeScript ones, not over them.
+priv const MIRROR_FORMAT: str = "blood1"
+
+/// A request waiting for rows.
+@derive(Copy)
+priv struct Reader {
+    flight: u64,
+    gen: u32,
+    part: u8,
+}
+
+priv struct Fetch {
+    live: bool = false,
+    gen: u32 = 0,
+    query: Option<gateway.queries.Query> = .None,
+    readers: Vec<Reader> = [],
+}
+
+pub struct Reads {
+    priv fetches: Vec<Fetch> = [],
+    priv free: Vec<u64> = [],
+    /// Reads in progress, see [[shared_by]].
+    priv open: Map<str, u64> = Map.new<str, u64>(),
+    priv mirrored: Map<str, u64> = Map.new<str, u64>(),
+    /// Mirror writes waiting to learn whether this process won the refresh.
+    priv claims: std.VecDeque<Claim> = std.VecDeque.new<Claim>(),
+}
+
+priv struct Claim {
+    key: str,
+    tables: Vec<str>,
+    rows: str,
+}
+
+pub fn Reads.new() -> Reads { Reads {} }
+
+/// For commands whose reply nobody needs.
+pub fn quiet() -> gateway.redis_mux.Waiter { gateway.redis_mux.Waiter { owner: 0, gen: 0, kind: IGNORE, part: 0 } }
+
+/// Requests that ask the same thing at the same time share one lookup. What counts as the same is
+/// TypeScript's choice: some statements that are equal for every organization are asked per
+/// organization there, so they are here.
+priv fn shared_by(query: gateway.queries.Query) -> str {
+    let id = query.coalesce.clone()
+    id.push(" ")
+    id.push(query.key)
+    id
+}
+
+/// Reads `query` for flight `f`. The rows arrive through [[gateway.flight.on_rows]] as `part`.
+pub fn read(mut r: gateway.server.Reactor, move query: gateway.queries.Query, f: u64, part: u8) {
+    let reader = Reader { flight: f, gen: r.flights[f].gen, part }
+    r.flights[f].pending += 1
+    let asked = shared_by(query)
+    if r.reads.open.lookup(asked) is .Some(shared) {
+        r.reads.fetches[shared].readers.push(reader)
+        return
+    }
+    let i = if r.reads.free.is_empty() {
+        r.reads.fetches.push(Fetch {})
+        r.reads.fetches.len() - 1
+    } else {
+        let last = r.reads.free.len() - 1
+        let slot = r.reads.free[last]
+        r.reads.free.truncate(last)
+        slot
+    }
+    let gen = r.reads.fetches[i].gen
+    r.redis.push(gateway.queries.read_command(query, r.catalogue.schema_cache_version), gateway.redis_mux.Waiter { owner: i, gen, kind: ENTRY, part: 0 })
+    r.reads.open.insert(asked, i)
+    r.reads.fetches[i].live = true
+    r.reads.fetches[i].readers.push(reader)
+    r.reads.fetches[i].query = .Some(query)
+}
+
+/// Routes one Redis reply to whoever asked for it.
+pub fn on_reply(mut r: gateway.server.Reactor, w: gateway.redis_mux.Waiter, tape: redis.RespTape, root: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random }
+{
+    if w.kind == FLIGHT {
+        gateway.flight.on_reply(mut r, w.owner, w.gen, w.part, tape, root)
+    } else if w.kind == ENTRY {
+        on_entry(mut r, w, tape, root)
+    } else if w.kind == MIRROR_CLAIM {
+        on_claim(mut r, tape, root)
+    } else if w.kind == MIRROR_READ {
+        on_mirror(mut r, w, tape, root)
+    }
+}
+
+/// The text of a string reply, or `None` for nil and errors.
+pub fn reply_bytes(tape: redis.RespTape, node: u64) -> Option<[u8]> from { tape } {
+    match tape.node(node).kind() {
+        .Bulk | .SimpleString => .Some(tape.bytes_of(node)),
+        _ => .None,
+    }
+}
+
+priv fn on_entry(mut r: gateway.server.Reactor, w: gateway.redis_mux.Waiter, tape: redis.RespTape, root: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random }
+{
+    let i = w.owner
+    if !r.reads.fetches[i].live || r.reads.fetches[i].gen != w.gen { return }
+    let .Some(query) = r.reads.fetches[i].query.clone() else { return }
+    let entry: Option<[u8]> = .None
+    let newest: i64 = 0
+    if tape.node(root).kind() is .Array {
+        let child = root + 1
+        let n = tape.node(root).a()
+        for k in 0..n {
+            if reply_bytes(tape, child) is .Some(value) {
+                if k == 0 { entry = .Some(value) } else { newest = std.num.max(newest, gateway.queries.write_time(value)) }
+            }
+            child = tape.next_sibling(child)
+        }
+    } else {
+        entry = reply_bytes(tape, root)
+    }
+    if entry is .Some(text) {
+        let doc = std.json.Doc.new()
+        match gateway.queries.read_entry(mut doc, text, newest) {
+            .Hit => {
+                settle(mut r, i, gateway.queries.rows(doc.root()))
+                return
+            },
+            .Stale => r.redis.push(["del", gateway.queries.cache_key(query, r.catalogue.schema_cache_version)], quiet()),
+            .Miss => {},
+        }
+    }
+    r.outbox.push(.Query(gateway.pg_lane.Query { reactor: r.id, fetch: i, gen: w.gen, sql: query.sql.clone(), params: query.params.clone() }))
+}
+
+/// Takes the rows of fetch `i` from Postgres: stores them for every service and hands them out. When
+/// Postgres failed, falls back to the last mirrored rows.
+pub fn on_done(mut r: gateway.server.Reactor, i: u64, gen: u32, found: Option<str>) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if i >= r.reads.fetches.len() || !r.reads.fetches[i].live || r.reads.fetches[i].gen != gen { return }
+    let .Some(query) = r.reads.fetches[i].query.clone() else { return }
+    if found is .Some(rows) && (try std.json.Doc.parse(rows)) is .Ok(doc) {
+        for command in gateway.queries.write_commands(query, r.catalogue.schema_cache_version, rows, r.now_ms) {
+            r.redis.push(command, quiet())
+        }
+        settle(mut r, i, doc.root())
+    } else {
+        r.redis.push(["GET", mirror_key(r.catalogue.schema_cache_version, query.key)], gateway.redis_mux.Waiter { owner: i, gen, kind: MIRROR_READ, part: 0 })
+    }
+}
+
+priv fn on_mirror(mut r: gateway.server.Reactor, w: gateway.redis_mux.Waiter, tape: redis.RespTape, root: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random }
+{
+    let i = w.owner
+    if !r.reads.fetches[i].live || r.reads.fetches[i].gen != w.gen { return }
+    if reply_bytes(tape, root) is .Some(rows) && (try std.json.Doc.parse_bytes(rows)) is .Ok(doc) {
+        let readers = close_fetch(mut r, i)
+        hand_out(mut r, readers, doc.root())
+    } else {
+        fail_readers(mut r, i)
+    }
+}
+
+/// Completes fetch `i` with `rows`, the array of row arrays.
+priv fn settle(mut r: gateway.server.Reactor, i: u64, rows: std.json.DocNode) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if r.reads.fetches[i].query.clone() is .Some(query) { mirror(mut r, query, rows) }
+    let readers = close_fetch(mut r, i)
+    hand_out(mut r, readers, rows)
+}
+
+priv fn hand_out(mut r: gateway.server.Reactor, readers: Vec<Reader>, rows: std.json.DocNode) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    for reader in readers {
+        if r.flights[reader.flight].live && r.flights[reader.flight].gen == reader.gen {
+            gateway.flight.on_rows(mut r, reader.flight, reader.part, rows)
+        }
+    }
+}
+
+priv fn close_fetch(mut r: gateway.server.Reactor, i: u64) -> Vec<Reader> {
+    let readers = std.mem.take(mut r.reads.fetches[i].readers)
+    if r.reads.fetches[i].query is .Some(query) { let _ = r.reads.open.remove(shared_by(query)) }
+    r.reads.fetches[i].query = .None
+    r.reads.fetches[i].live = false
+    r.reads.fetches[i].gen = gateway.net.next_gen(r.reads.fetches[i].gen)
+    r.reads.free.push(i)
+    readers
+}
+
+priv fn fail_readers(mut r: gateway.server.Reactor, i: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let readers = close_fetch(mut r, i)
+    for reader in readers {
+        if r.flights[reader.flight].live && r.flights[reader.flight].gen == reader.gen {
+            gateway.flight.read_failed(mut r, reader.flight)
+        }
+    }
+}
+
+/// Fails everything that was waiting on a Redis connection that is gone.
+pub fn fail_all(mut r: gateway.server.Reactor, lost: Vec<gateway.redis_mux.Waiter>) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    r.reads.claims = std.VecDeque.new<Claim>()
+    for w in lost {
+        if w.kind == FLIGHT {
+            if w.owner < r.flights.len() && r.flights[w.owner].live && r.flights[w.owner].gen == w.gen {
+                gateway.flight.read_failed(mut r, w.owner)
+            }
+        } else if w.kind == ENTRY || w.kind == MIRROR_READ {
+            if r.reads.fetches[w.owner].live && r.reads.fetches[w.owner].gen == w.gen { fail_readers(mut r, w.owner) }
+        }
+    }
+}
+
+// Stale mirror
+
+priv fn mirror_key(version: str, key: str) -> str { "swr:v2:$MIRROR_FORMAT:$version:$key" }
+
+priv fn throttle_key(version: str, key: str) -> str { "swr:v2:throttle:$MIRROR_FORMAT:$version:$key" }
+
+/// Keeps a last-known-good copy of the rows for when Postgres is down.
+priv fn mirror(mut r: gateway.server.Reactor, query: gateway.queries.Query, rows: std.json.DocNode) {
+    if r.reads.mirrored.lookup(query.key) is .Some(last) && r.now_ns - last < MIRROR_SKIP_NS { return }
+    r.reads.mirrored.insert(query.key.clone(), r.now_ns)
+    if r.reads.mirrored.len() > 100_000 { r.reads.mirrored = Map.new<str, u64>() }
+    r.redis.push(
+        ["SET", throttle_key(r.catalogue.schema_cache_version, query.key), "1", "EX", MIRROR_THROTTLE_SECONDS, "NX"],
+        gateway.redis_mux.Waiter { owner: 0, gen: 0, kind: MIRROR_CLAIM, part: 0 },
+    )
+    r.reads.claims.push_back(Claim { key: query.key.clone(), tables: query.copy_tables.clone(), rows: std.bytes.to_str(rows.raw_bytes()) ?? "[]" })
+}
+
+priv fn on_claim(mut r: gateway.server.Reactor, tape: redis.RespTape, root: u64) {
+    let .Some(claim) = r.reads.claims.pop_front() else { return }
+    let won = if reply_bytes(tape, root) is .Some(text) { std.bytes.eq(text, "OK") } else { false }
+    if !won { return }
+    let key = mirror_key(r.catalogue.schema_cache_version, claim.key)
+    r.redis.push(["SET", key.clone(), claim.rows.clone(), "EX", MIRROR_TTL_SECONDS], quiet())
+    for table in claim.tables {
+        r.redis.push(["SADD", "swr:v2:tables:$table", key.clone()], quiet())
+        r.redis.push(["EXPIRE", "swr:v2:tables:$table", MIRROR_INDEX_TTL_SECONDS], quiet())
+    }
+}

@@ -1,0 +1,538 @@
+/// Where a request goes and how that choice is reported: `parseModelInput`, `resolveModelInfo`, the
+/// `provider/model` branch of chat.ts and the part of `getCheapestFromAvailableProviders` it uses.
+///
+/// [[Routes.build]] resolves every native route once, so [[decide]] only looks one up.
+namespace gateway.route
+
+/// Prompts from this size on are scored with the project's own cache usage
+/// (`thresholds.cachePromptTokens`), which the Blood path does not read.
+const CACHE_PROMPT_TOKENS: u64 = 5000
+
+/// Below this uptime percentage TypeScript looks for another provider
+/// (`retry.lowUptimeFallbackThreshold`).
+const LOW_UPTIME: f64 = 90.0
+
+/// `DEFAULT_ROUTING_THRESHOLDS.explorationRate`.
+const EXPLORATION_RATE: f64 = 0.01
+
+/// `DEFAULT_ROUTING_THRESHOLDS.uptimePenalty`.
+const UPTIME_PENALTY: f64 = 95.0
+
+/// Columns of one `providerMetrics:history` row: three keys, then a request count and ten weighted
+/// sums for all traffic, flex traffic and priority traffic.
+const TOTAL_AT: u64 = 3
+const FLEX_AT: u64 = 14
+const PRIORITY_AT: u64 = 25
+
+/// Offsets inside one of those three groups.
+const REQUESTS: u64 = 0
+const LOGS: u64 = 1
+const CLIENT_ERRORS: u64 = 2
+const GATEWAY_ERRORS: u64 = 3
+const UPSTREAM_ERRORS: u64 = 4
+const OUTPUT_TOKENS: u64 = 5
+const DURATION: u64 = 6
+const FIRST_TOKEN_TIME: u64 = 7
+const FIRST_REASONING_TIME: u64 = 8
+const FIRST_TOKEN_COUNT: u64 = 9
+const FIRST_REASONING_COUNT: u64 = 10
+
+/// Why a request goes to the TypeScript gateway.
+@derive(Copy, Eq, Show)
+pub enum Why {
+    /// `dynamic/<name>`.
+    DynamicRoute
+    /// `auto`, `smart` or `custom`.
+    GatewayModel
+    /// The prefix is not a catalogue provider.
+    CustomProvider
+    /// `provider/model:region`.
+    Location
+    /// The name is an alias of a catalogue model.
+    Alias
+    /// No provider was named, so TypeScript scores every candidate.
+    BareModel
+    /// The mapping uses something the Blood path does not implement.
+    NotNative
+    /// The provider has no single plain key in the environment.
+    Credential
+}
+
+/// The error TypeScript answers with.
+pub struct Refusal {
+    pub status: u16,
+    pub message: str,
+    /// `error.type`.
+    pub kind: str = "invalid_request_error",
+    /// `error.code`.
+    pub code: Option<str> = .None,
+}
+
+pub enum Decision {
+    Native(view gateway.types.Route)
+    /// Right only if the Airside listing lookup for the model name found no rows.
+    Refuse(Refusal)
+    Defer(Why)
+}
+
+/// Every native route whose provider has a usable credential.
+pub struct Routes {
+    priv routes: Vec<gateway.types.Route>,
+    priv by_label: Map<str, u64>,
+}
+
+/// Recent performance of the routed mapping, from its credit-funded traffic.
+@derive(Copy)
+pub struct Metrics {
+    pub uptime: f64,
+    pub latency: Option<f64> = .None,
+    pub throughput: Option<f64> = .None,
+}
+
+/// What the score depends on besides the route.
+@derive(Copy)
+pub struct Scoring {
+    pub streaming: bool = false,
+    /// One random draw fell below [[exploration_rate]]. It cannot change the provider of a direct
+    /// route, only the fields that are reported.
+    pub explores: bool = false,
+}
+
+/// The numbers reported for the one candidate of a direct route.
+pub struct Score {
+    pub score: f64,
+    pub price: f64,
+    pub discount: f64,
+    pub metrics: Option<Metrics> = .None,
+    /// Whether `cacheSupported` is reported; price-only scoring leaves it out.
+    pub shows_cache: bool = false,
+}
+
+/// One request sent upstream.
+pub struct Attempt {
+    pub status: u16,
+    pub log_id: str,
+    pub error_type: str = "none",
+    pub succeeded: bool = true,
+}
+
+/// The `x-no-fallback` header.
+@derive(Copy)
+pub struct NoFallback {
+    /// Its value is `true`.
+    pub requested: bool = false,
+    pub header_set: bool = false,
+}
+
+/// Resolves the native routes of `catalogue`. `env` reads one environment variable; `hash_secret` is
+/// the first entry of `GATEWAY_API_KEY_HASH_SECRET`. Call it once at startup.
+pub fn Routes.build(catalogue: gateway.catalogue.Catalogue, env: str -> Option<str>, hash_secret: str) -> Routes {
+    let routes: Vec<gateway.types.Route> = []
+    let by_label: Map<str, u64> = Map.new()
+    // EU mode checks every upstream host for residency.
+    if (env("GATEWAY_REGION") ?? "") == "eu" { return Routes { routes, by_label } }
+    for provider in catalogue.providers {
+        let .Some(key) = single_key(provider, env) else { continue }
+        let .Some(base) = base_url(provider, env) else { continue }
+        let .Some(native) = provider.native else { continue }
+        let url = "$base${native.chat_path}"
+        let credential_hash = gateway.auth.fingerprint(key, hash_secret)
+        for model in catalogue.models {
+            let .Some(at) = sole_mapping(model, provider.id) else { continue }
+            let mapping = model.providers[at]
+            if !model.native || !mapping.native { continue }
+            let label = "${provider.id}/${model.id}"
+            by_label.insert(label.clone(), routes.len())
+            routes.push(gateway.types.Route {
+                model: model.clone(),
+                mapping: mapping.clone(),
+                provider_id: provider.id.clone(),
+                label,
+                requested_provider: .Some(provider.id.clone()),
+                url: url.clone(),
+                sends_client_request_id: native.sends_client_request_id,
+                traits: gateway.types.Traits { reasoning: mapping.reasoning, ..native.traits },
+                credential: key.clone(),
+                credential_hash: credential_hash.clone(),
+            })
+        }
+    }
+    Routes { routes, by_label }
+}
+
+/// How many `provider/model` names the Blood path serves with this environment.
+pub fn Routes.len(r: Routes) -> u64 { r.routes.len() }
+
+/// The position of the route for `label`, stable for the life of `r`.
+pub fn Routes.position(r: Routes, label: str) -> Option<u64> { r.by_label.lookup_str(label) }
+
+/// The route at `at`, which comes from [[Routes.position]].
+pub fn Routes.at(r: Routes, at: u64) -> view gateway.types.Route from { r } { r.routes[at] }
+
+/// Decides who serves a request for `model`, the string the caller sent.
+pub fn decide(
+    catalogue: gateway.catalogue.Catalogue,
+    routes: Routes,
+    model: str,
+    streaming: bool,
+    now_ms: i64,
+) -> Decision from { routes } {
+    if routes.by_label.get_view_str(model) is .Some(at) && routes.routes.get_view(at) is .Some(route) {
+        if is_active(route.mapping, now_ms) {
+            if streaming && !route.mapping.streaming { return .Defer(.NotNative) }
+            return .Native(route)
+        }
+    }
+    explain(catalogue, model, now_ms)
+}
+
+/// Whether every sampling parameter of the request reaches this provider as asked. If not, defer:
+/// TypeScript drops or lowers some and says so in the routing metadata.
+pub fn takes_sampling(route: gateway.types.Route, req: gateway.types.ChatRequest) -> bool {
+    if route.mapping.max_temperature is .Some(most) && (req.temperature ?? 0.0) > most { return false }
+    if route.mapping.deferred_parameters.is_empty() { return true }
+    let asked: [(str, bool); 5] = [
+        ("temperature", req.temperature.is_some()), ("max_tokens", req.max_tokens.is_some()), ("top_p", req.top_p.is_some()),
+        ("frequency_penalty", req.frequency_penalty.is_some()), ("presence_penalty", req.presence_penalty.is_some()),
+    ]
+    for (name, set) in asked { if set && route.mapping.deferred_parameters.contains(name) { return false } }
+    true
+}
+
+/// Whether the request's tools, and earlier calls of them, reach this provider as TypeScript sends
+/// them. If not, defer.
+pub fn takes_tools(route: gateway.types.Route, req: gateway.types.ChatRequest) -> bool {
+    if req.tools is .None && req.call_ends.is_empty() && !req.has_tool_results { return true }
+    let .Some(tool_use) = route.mapping.tool_use else { return false }
+    if req.has_result_parts && !tool_use.takes_result_parts { return false }
+    if req.tools is .Some(tools) && tools.choice_json is .Some(_) { return tool_use.choices.contains(tools.choice_mode) }
+    true
+}
+
+/// What TypeScript does with a name no usable route serves.
+priv fn explain(catalogue: gateway.catalogue.Catalogue, input: str, now_ms: i64) -> Decision from {} {
+    if input.starts_with("dynamic/") { return .Defer(.DynamicRoute) }
+    if input == "auto" || input == "smart" || input == "custom" { return .Defer(.GatewayModel) }
+    let slash = input.find("/") catch { NotFound { .. } => return explain_bare(catalogue, input, now_ms) }
+    let provider: view str = input[..slash]
+    let name: view str = input[(slash + 1)..]
+    if provider == "custom" || catalogue.provider(provider).is_none() { return .Defer(.CustomProvider) }
+    if name.contains(":") { return .Defer(.Location) }
+    let .Some(model) = catalogue.model(name) else {
+        if catalogue.is_alias(name) { return .Defer(.Alias) }
+        return refuse(400, "Requested model $name not supported")
+    }
+    let served = false
+    let served_now = false
+    let active = false
+    for mapping in model.providers {
+        let mapping_active = is_active(mapping, now_ms)
+        active = active || mapping_active
+        if mapping.provider_id == provider {
+            served = true
+            served_now = served_now || mapping_active
+        }
+    }
+    if !served { return refuse(400, "Provider $provider does not support model $name") }
+    if !active { return refuse_deactivated(catalogue, name) }
+    if !served_now {
+        return refuse(410, "Provider $provider no longer serves model $name: the mapping has been deactivated. Request \"$name\" without a provider prefix to route to an active provider.")
+    }
+    let .Some(at) = sole_mapping(model, provider) else { return .Defer(.NotNative) }
+    .Defer(if model.providers[at].native { .Credential } else { .NotNative })
+}
+
+priv fn explain_bare(catalogue: gateway.catalogue.Catalogue, name: str, now_ms: i64) -> Decision from {} {
+    let .Some(model) = catalogue.model(name) else {
+        if catalogue.is_alias(name) { return .Defer(.Alias) }
+        return refuse(400, "Requested model $name not supported")
+    }
+    for mapping in model.providers {
+        if is_active(mapping, now_ms) { return .Defer(.BareModel) }
+    }
+    refuse_deactivated(catalogue, name)
+}
+
+priv fn refuse(status: u16, move message: str) -> Decision from {} {
+    .Refuse(Refusal { status, message })
+}
+
+priv fn refuse_deactivated(catalogue: gateway.catalogue.Catalogue, name: str) -> Decision from {} {
+    let message = "Model $name has been deactivated and is no longer available"
+    let latest = "$name-latest"
+    if catalogue.is_virtual_alias(latest) {
+        message.push(". Use \"$latest\" instead, which always points to the newest version.")
+    }
+    refuse(410, message)
+}
+
+priv fn is_active(mapping: gateway.types.Mapping, now_ms: i64) -> bool {
+    if mapping.deactivated_at_ms is .Some(at) { now_ms <= at } else { true }
+}
+
+/// The index of the only mapping `provider` has for `model`.
+priv fn sole_mapping(model: gateway.types.Model, provider: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..model.providers.len() {
+        if model.providers[i].provider_id == provider {
+            if found.is_some() { return .None }
+            found = .Some(i)
+        }
+    }
+    found
+}
+
+/// The provider's key when the environment holds exactly one that every organization uses.
+priv fn single_key(provider: gateway.types.Provider, env: str -> Option<str>) -> Option<str> {
+    if provider.api_key_env.is_empty() || has_variant(provider.api_key_env, env) { return .None }
+    let .Some(value) = env(provider.api_key_env) else { return .None }
+    if value.contains(",") { return .None }
+    plain(value)
+}
+
+/// `getProviderEnvValue(provider, "baseUrl", 0)`, the first entry of the list or the default, without
+/// trailing slashes.
+priv fn base_url(provider: gateway.types.Provider, env: str -> Option<str>) -> Option<str> {
+    if provider.base_url_env is .Some(name) {
+        if has_variant(name, env) { return .None }
+        for entry in (env(name) ?? "").split(",") {
+            if !entry.trim().is_empty() { return without_slashes(entry.trim()) }
+        }
+    }
+    without_slashes(provider.default_base_url ?? "")
+}
+
+priv fn without_slashes(url: str) -> Option<str> {
+    let end = url.len()
+    while end > 0 && url.byte(end - 1) == '/' { end -= 1 }
+    plain(url[..end])
+}
+
+/// Whether enterprise or plan organizations have an override of their own.
+priv fn has_variant(name: str, env: str -> Option<str>) -> bool {
+    !(env("${name}__ENTERPRISE") ?? "").is_empty() || !(env("${name}__PLANS") ?? "").is_empty()
+}
+
+/// `value` trimmed, unless it is empty or has bytes no header or URL carries unescaped.
+priv fn plain(value: str) -> Option<str> {
+    let trimmed = value.trim()
+    if trimmed.is_empty() { return .None }
+    let bytes: [u8] = trimmed
+    for b in bytes {
+        if b <= ' ' || b > '~' { return .None }
+    }
+    .Some(trimmed)
+}
+
+/// The probability of random exploration given the `EXPLORATION_RATE` variable. `None` means
+/// TypeScript fails every request on the value, so nothing should be served natively.
+pub fn exploration_rate(variable: Option<str>) -> Option<f64> {
+    let .Some(text) = variable else { return .Some(EXPLORATION_RATE) }
+    if text.trim().is_empty() { return .Some(EXPLORATION_RATE) }
+    let rate = std.num.parse_f64(text.trim()) catch { std.Malformed { .. } => return .None }
+    if rate >= 0.0 && rate <= 1.0 { .Some(rate) } else { .None }
+}
+
+/// The metrics of `route` among the rows of the `providerMetrics:history` cache entry: the `data`
+/// array, one array of columns per provider. `None` without usable traffic at the standard tier.
+pub fn metrics(route: gateway.types.Route, rows: std.json.DocNode) -> Option<Metrics> fails { std.Malformed } {
+    if !rows.is_array() { fail std.Malformed { at: 0 } }
+    let found: Option<Metrics> = .None
+    let items = rows.elems()
+    while items.next(rows) is .Some(row) {
+        if is_text(row, 0, route.model.id) && is_text(row, 1, route.provider_id) {
+            if row_metrics(row)? is .Some(m) { found = .Some(m) }
+        }
+    }
+    found
+}
+
+priv fn is_text(row: std.json.DocNode, column: u64, want: str) -> bool {
+    if row.at(column) is .Some(cell) && cell.as_str_bytes() is .Some(bytes) {
+        let wanted: [u8] = want
+        return std.slice.eq(bytes, wanted)
+    }
+    false
+}
+
+priv fn row_metrics(row: std.json.DocNode) -> Option<Metrics> fails { std.Malformed } {
+    let logs = standard(row, LOGS)?
+    if standard(row, REQUESTS)? <= 0.0 || logs <= 0.0 { return .None }
+    let counted = logs - least(standard(row, CLIENT_ERRORS)?, logs)
+    if counted == 0.0 { return .None }
+    let errors = least(standard(row, GATEWAY_ERRORS)? + standard(row, UPSTREAM_ERRORS)?, counted)
+    let time = standard(row, FIRST_TOKEN_TIME)?
+    let samples = standard(row, FIRST_TOKEN_COUNT)?
+    let reasoning_samples = standard(row, FIRST_REASONING_COUNT)?
+    if reasoning_samples > 0.0 {
+        time = standard(row, FIRST_REASONING_TIME)?
+        samples = reasoning_samples
+    }
+    let duration = standard(row, DURATION)?
+    let tokens = standard(row, OUTPUT_TOKENS)?
+    .Some(Metrics {
+        uptime: 100.0 - errors / counted * 100.0,
+        latency: if time > 0.0 && samples > 0.0 { .Some(time / samples) } else { .None },
+        throughput: if duration > 0.0 { .Some(tokens / duration * 1000.0) } else { .None },
+    })
+}
+
+/// A sum over the traffic that is neither flex nor priority.
+priv fn standard(row: std.json.DocNode, offset: u64) -> f64 fails { std.Malformed } {
+    let rest = most(cell(row, TOTAL_AT + offset)? - cell(row, FLEX_AT + offset)?, 0.0)
+    most(rest - cell(row, PRIORITY_AT + offset)?, 0.0)
+}
+
+/// `Number(column)`; Postgres sends `bigint` as text.
+priv fn cell(row: std.json.DocNode, column: u64) -> f64 fails { std.Malformed } {
+    let .Some(node) = row.at(column) else { fail std.Malformed { at: column } }
+    if node.as_f64() is .Some(n) { return n }
+    let .Some(digits) = node.as_str_bytes() else { fail std.Malformed { at: column } }
+    std.num.parse_f64_bytes(digits)?
+}
+
+priv fn least(a: f64, b: f64) -> f64 { if b < a { b } else { a } }
+
+priv fn most(a: f64, b: f64) -> f64 { if b > a { b } else { a } }
+
+/// Whether the provider is healthy enough to serve a direct route. When false the request must be
+/// deferred, because TypeScript looks for another provider.
+pub fn uptime_allows(metrics: Option<Metrics>, no_fallback: NoFallback) -> bool {
+    if no_fallback.requested { return true }
+    if metrics is .Some(m) { m.uptime >= LOW_UPTIME } else { true }
+}
+
+/// Whether a prompt is small enough to be scored without the project's cache usage. When false the
+/// request must be deferred. The same holds for any request with a session id.
+pub fn prompt_allows(prompt_tokens: u64) -> bool { prompt_tokens < CACHE_PROMPT_TOKENS }
+
+/// Scores the single candidate of a direct route.
+pub fn score(
+    route: gateway.types.Route,
+    discount: gateway.types.Discount,
+    metrics: Option<Metrics>,
+    request: Scoring,
+) -> Score fails { std.Malformed, std.Overflow } {
+    let cut = decimal.Decimal.parse(discount.percent)?
+    if !cut.is_positive() || cut > decimal.Decimal.ONE { cut = decimal.Decimal.ZERO }
+    let input = decimal.Decimal.parse(route.mapping.input_price ?? "0")?
+    let output = decimal.Decimal.parse(route.mapping.output_price ?? "0")?
+    let half = decimal.Decimal.parse("0.5")?
+    let list_price = input.checked_add(output)?.checked_mul(half)?
+    let price = list_price.checked_mul(decimal.Decimal.ONE.checked_sub(cut)?)?
+    Score {
+        score: if request.explores { 0.0 } else { penalties(metrics, request.streaming)? },
+        price: std.num.parse_f64(price.to_str())?,
+        discount: std.num.parse_f64(cut.to_str())?,
+        metrics,
+        shows_cache: request.explores || metrics.is_some(),
+    }
+}
+
+/// The weighted score of a lone candidate. It always matches the best candidate, itself, so only a
+/// zero metric or a low uptime adds to it.
+priv fn penalties(metrics: Option<Metrics>, streaming: bool) -> f64 fails { std.Malformed, std.Overflow } {
+    let .Some(m) = metrics else { return 0.0 }
+    let weights: f64 = 0.6 + 0.5 + 0.3
+    if streaming { weights += 0.075 }
+    let sum: f64 = 0.0
+    if m.uptime <= 0.0 { sum += 0.5 / weights }
+    if m.throughput is .Some(t) && t <= 0.0 { sum += 0.3 / weights * 10.0 }
+    if m.uptime < UPTIME_PENALTY {
+        let deficit = (UPTIME_PENALTY - m.uptime) / UPTIME_PENALTY * 5.0
+        sum += deficit * deficit
+    }
+    let text: str = ""
+    text.push_f64_shortest_compact(sum)
+    let rounded = decimal.Decimal.parse(text)?.round_dp_with(3, .HalfAwayFromZero)?
+    std.num.parse_f64(rounded.to_str())?
+}
+
+/// Appends the log row's `routingMetadata` object. Without `answered` it says nothing about attempts,
+/// because the caller left before one was decided.
+pub fn push_routing_metadata(
+    mut out: std.bytes.Bytes,
+    route: gateway.types.Route,
+    score: Score,
+    attempts: [Attempt],
+    no_fallback: NoFallback,
+    answered: bool = true,
+) {
+    out.push_str("{\"availableProviders\":[")
+    gateway.js.push_str(mut out, route.provider_id)
+    out.push_str("],\"selectedProvider\":")
+    gateway.js.push_str(mut out, route.provider_id)
+    out.push_str(",\"selectionReason\":\"direct-provider-specified\",\"providerScores\":[{\"providerId\":")
+    gateway.js.push_str(mut out, route.provider_id)
+    push_field(mut out, "score", score.score)
+    if score.metrics is .Some(m) {
+        push_field(mut out, "uptime", m.uptime)
+        if m.latency is .Some(latency) { push_field(mut out, "latency", latency) }
+        if m.throughput is .Some(throughput) { push_field(mut out, "throughput", throughput) }
+    }
+    push_field(mut out, "price", score.price)
+    push_field(mut out, "priority", 1.0)
+    if score.shows_cache {
+        out.push_str(",\"cacheSupported\":")
+        out.push_str(if route.mapping.cached_input_price.is_some() { "true" } else { "false" })
+    }
+    push_field(mut out, "discount", score.discount)
+    push_failure(mut out, attempts)
+    out.push_str("}]")
+    if no_fallback.requested { out.push_str(",\"noFallback\":true") }
+    if no_fallback.header_set { out.push_str(",\"xNoFallbackHeaderSet\":true") }
+    out.push_str(",\"usedApiKeyHash\":")
+    gateway.js.push_str(mut out, route.credential_hash)
+    out.push_str(",\"usedCredentialSource\":\"platform\"")
+    if answered {
+        out.push_str(",\"routing\":")
+        push_attempts(mut out, route, attempts)
+    }
+    out.push_byte('}')
+}
+
+/// Appends the `routing` array of the response metadata, one object per attempt.
+pub fn push_attempts(mut out: std.bytes.Bytes, route: gateway.types.Route, attempts: [Attempt]) {
+    out.push_byte('[')
+    let first = true
+    for attempt in attempts {
+        if !first { out.push_byte(',') }
+        first = false
+        out.push_str("{\"provider\":")
+        gateway.js.push_str(mut out, route.provider_id)
+        out.push_str(",\"model\":")
+        gateway.js.push_str(mut out, route.model.id)
+        out.push_str(",\"status_code\":")
+        out.push_u64(attempt.status.to_u64())
+        out.push_str(",\"error_type\":")
+        gateway.js.push_str(mut out, attempt.error_type)
+        out.push_str(",\"succeeded\":")
+        out.push_str(if attempt.succeeded { "true" } else { "false" })
+        out.push_str(",\"apiKeyHash\":")
+        gateway.js.push_str(mut out, route.credential_hash)
+        out.push_str(",\"credentialSource\":\"platform\",\"logId\":")
+        gateway.js.push_str(mut out, attempt.log_id)
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+}
+
+/// Flags the provider's score with its last failed attempt, even when a retry then succeeded.
+priv fn push_failure(mut out: std.bytes.Bytes, attempts: [Attempt]) {
+    let last: Option<u64> = .None
+    for i in 0..attempts.len() {
+        if !attempts[i].succeeded { last = .Some(i) }
+    }
+    let .Some(at) = last else { return }
+    out.push_str(",\"failed\":true,\"status_code\":")
+    out.push_u64(attempts[at].status.to_u64())
+    out.push_str(",\"error_type\":")
+    gateway.js.push_str(mut out, attempts[at].error_type)
+}
+
+priv fn push_field(mut out: std.bytes.Bytes, name: str, value: f64) {
+    out.push_str(",\"")
+    out.push_str(name)
+    out.push_str("\":")
+    gateway.js.push_number(mut out, value)
+}

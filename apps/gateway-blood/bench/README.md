@@ -1,0 +1,116 @@
+# Gateway benchmark
+
+Compares two builds of the gateway's core path, `POST /v1/chat/completions`: the TypeScript gateway
+(`ts`) and the Blood port (`blood`). Both get the same environment, Postgres, Redis, mock provider,
+tenants and payloads, one process each, and must do the same work for a run to count.
+
+## Run it
+
+Needs macOS, Node 24, Go, Xcode's clang, `wrk`, `psql`, and the isolated stack
+(`apps/gateway-blood/dev/stack.sh up`). Build `apps/gateway/dist` and `apps/gateway-blood/bin/gateway` first.
+
+```sh
+node apps/gateway-blood/bench/run.mjs --a ts --b blood              # the real thing, on a quiet machine
+node apps/gateway-blood/bench/run.mjs --a ts --b ts                 # A/A: how large is the noise?
+node apps/gateway-blood/bench/run.mjs --a ts --b blood --quick      # short smoke run
+node apps/gateway-blood/bench/run.mjs --only json,cpu --conns 1,64  # part of it
+```
+
+The script seeds the tenants, compiles its tools, starts and stops the provider and both gateways, and
+writes `results.json` and `results.md` to `.context/blood/bench/results/<time>-<a>-vs-<b>/`, with a copy
+of the latest in `results/`. It exits with 1 if any run was invalid or the two sides answered differently.
+
+| Flag                          | Default (`--quick`)       | Meaning                                                                                                       |
+| ----------------------------- | ------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| `--a`, `--b`                  | `ts`, `blood`             | Starts `dev/<name>-gateway.sh`                                                                                |
+| `--only`                      | all                       | `json,stream,paced,cpu,memory,cold,overhead,size,redis`                                                       |
+| `--rounds`                    | 5 (3)                     | Rounds, alternating A B and B A                                                                               |
+| `--duration`                  | 10 (2)                    | Seconds per run; keep it at 20 or less, see "Cache state"                                                     |
+| `--conns`, `--streams`        | `1,16,64,256`, `500,1000` | Connections, held streams                                                                                     |
+| `--rate`                      | 200 (100)                 | Requests/s for the CPU scenario; both sides must sustain it                                                   |
+| `--warmup`                    | 20000 (1500)              | JSON requests per gateway before measuring                                                                    |
+| `--reps`                      | 10 (3)                    | Cold starts                                                                                                   |
+| `--tenants`                   | 2000 (500)                | Organizations to seed and use                                                                                 |
+| `--env`, `--env-a`, `--env-b` |                           | Extra `KEY=VALUE,...` for both sides or one                                                                   |
+| `--wait-quiet`                | 0                         | Wait up to this many seconds for a quiet machine before each run                                              |
+| `--json-tool`                 | `loadgen`                 | `wrk` runs the closed loop with wrk instead; use up to 64 connections, at 256 against `ts` it reported errors |
+| `--keys`                      | seeded keys               | File with one API key per line                                                                                |
+| `--port-base`                 | 26100                     | First of the 21 ports used                                                                                    |
+| `--refresh-size`              |                           | Rebuild the TypeScript deploy directory                                                                       |
+
+## What the numbers mean
+
+- **json**: closed loop. Each connection sends its next request when the last one is answered, so
+  latency at 16 connections and up is mostly queueing: read requests/s there, and latency at 1.
+- **stream**: 100 tokens sent by the provider in one write, 32 connections. Time to first token and
+  total time.
+- **paced**: 500 or 1,000 streams held open, one token every 20 ms. The provider stamps every token
+  with its send time. `added_ttft` is the client's time to first token minus the provider's own;
+  `added_gap` is how much a gap between two tokens grew or shrank on the way; `token_delay` is one
+  token's trip from provider to client. A stream lasts 2.2 s, so this also starts about 230 or 450 new
+  streams a second. If a gateway cannot start them that fast, `added_ttft` is queueing. Memory here is that of a
+  process that has already run the other scenarios.
+- **cpu**: user and system time of the gateway process per request at a fixed rate, from
+  `proc_pid_rusage`. Instructions per request are next to it and suffer least from a busy machine.
+- **memory**: fresh process, idle, then at 64 connections, then after load. Resident size counts
+  shared pages and leaves out compressed ones; the physical footprint is what macOS charges the process.
+- **cold start**: from spawn to the first 200 on `GET /livez`, and to the first finished completion.
+  (Not `GET /`: the Blood port proxies that to TypeScript.) Redis is warm. One extra start per side fills the file cache and is not counted.
+- **overhead**: median latency at 1 connection minus the same request sent straight to the provider.
+- **size**: for TypeScript, what `infra/split.dockerfile` ships (`pnpm deploy --prod --legacy`), plus
+  how much of it the process really loads, and the Node binary. For Blood, the binary and `catalogue.json`.
+- **redis**: commands each gateway sends (from `MONITOR`, by connection) and read events on the
+  server, which approximate round trips. Commands that differ between the sides are listed.
+
+"What was busy" gives the CPU cores the gateway and Redis used in each scenario. Redis runs commands on
+one thread, so from 0.85 cores up it is the limit: throughput there is a floor for the gateway, not its
+ceiling, and CPU per request is the fairer comparison. On a busy machine Redis gets less than a core, so
+it can be the limit at a lower number.
+
+Every table shows the median, minimum and maximum over the rounds, and B / A paired per round. The
+verdict is "better" or "worse" only when all rounds agree; with 5 rounds that still happens by chance
+about once in 16 metrics, so look at the size of the difference and at an A/A run too.
+
+## What makes a run invalid
+
+Any answer that is not a 200 with the expected text and token sequence; a number of rows in
+`log_queue_production`, or of requests at the provider, that is not the number sent; a log row that is
+not completed with the right token count; more than 5% of the requests of the fixed-rate scenario
+starting late; a gateway that dies (it is restarted and warmed up again for the next run). Invalid runs
+stay in the results with the reason and are left out of the medians. A failure during the first warm-up
+stops the benchmark. Nothing else may use the isolated Redis meanwhile: a script that deletes the log
+queue makes runs invalid.
+
+A run is marked busy when other programs used more than 1.5 cores or the load average was above the
+core count before it.
+
+## Same conditions
+
+- **Rate limits stay on** (600 requests a minute and 5 at a time per organization). Load rotates over
+  the tenants and the windows are cleared before each run, so the ceiling is
+  `tenants * 600 / duration`: 30,000/s at 16 connections, 120,000/s at 256.
+- **Cache state.** Cached queries live 60 s. Before each run every tenant is used once through the
+  gateway under test and the lifetime of all entries is extended, so no run has cache misses.
+  Otherwise the slower gateway would see more misses per request. The normal lifetime is restored at the end.
+  TypeScript also refreshes fallback copies (`swr:v2:*`) on a 30 s timer; low rates use only 100
+  tenants to keep that share small. "Same work under load" shows what is left.
+- **Tracing.** `OTEL_SAMPLE_RATE=0` for both, because the Blood port exports no traces. The
+  OpenTelemetry instrumentation is still loaded in TypeScript, as in production.
+- **`GATEWAY_MAX_INFLIGHT_REQUESTS=5000`** for both, because the default of 1,000 would shed requests
+  right at 1,000 held streams.
+- **No fallback.** `GATEWAY_FALLBACK_URL` points at a closed port: a request the Blood port hands to
+  TypeScript fails the run instead of being counted for Blood.
+- **Tenants** are pay-as-you-go with credits and retention `retain`, so log rows carry the messages.
+
+## Limits
+
+- One machine, localhost, no TLS, a mock provider that answers at once, and one short prompt. Real
+  provider latency hides most of the gateway's overhead; large prompts and tool calls are not covered.
+- Client, provider, Redis and Postgres share the CPU with the gateway. The report states how much
+  faster the provider alone is; below 3x it says so.
+- Only warm-path requests that the port implements are measured.
+- macOS moves processes between fast and slow cores. `performance_core_share` in `results.json`
+  shows how much of a run was on fast ones.
+- wrk drops the requests in flight at the deadline, so rows cannot be counted exactly; oha has no
+  per-request tenant key; neither times tokens. So `tools/` has its own client, and the report compares
+  it with wrk on the same gateway.

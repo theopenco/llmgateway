@@ -1,0 +1,633 @@
+// Compares one run on gateway A with the same run on gateway B.
+import { diffJson } from "./json-tokens.mjs";
+import { Normaliser } from "./normalise.mjs";
+import { isBackgroundKey } from "./state.mjs";
+
+const TTL_SLACK_SECONDS = 3;
+const CLOCK_SLACK_MS = 50;
+const MIRROR_SKIP_MS = 5000;
+const MIRROR_TTL_SECONDS = 14_400;
+const THROTTLE = "swr:v2:throttle:";
+const MIRROR = "swr:v2:";
+const INDEX = "swr:v2:tables:";
+const DEBUG_HEADER = "x-gateway-path";
+
+const clip = (text, length = 400) =>
+	text === undefined
+		? "(absent)"
+		: text.length > length
+			? `${text.slice(0, length)}… (${text.length} chars)`
+			: text;
+
+/** Bytes as text, or as a hex dump when they are not valid UTF-8, so nothing is folded together. */
+function decode(bytes) {
+	const text = bytes.toString("utf8");
+	return Buffer.from(text, "utf8").equals(bytes)
+		? text
+		: `hex:${bytes.toString("hex")}`;
+}
+
+/** Longest common subsequence diff: [" "|"-"|"+", item] in order. */
+export function diffLists(a, b) {
+	let head = 0;
+	while (head < a.length && head < b.length && a[head] === b[head]) {
+		head++;
+	}
+	let tail = 0;
+	while (
+		tail < a.length - head &&
+		tail < b.length - head &&
+		a[a.length - 1 - tail] === b[b.length - 1 - tail]
+	) {
+		tail++;
+	}
+	const left = a.slice(head, a.length - tail);
+	const right = b.slice(head, b.length - tail);
+	const table = Array.from(
+		{ length: left.length + 1 },
+		() => new Uint32Array(right.length + 1),
+	);
+	for (let i = left.length - 1; i >= 0; i--) {
+		for (let j = right.length - 1; j >= 0; j--) {
+			table[i][j] =
+				left[i] === right[j]
+					? table[i + 1][j + 1] + 1
+					: Math.max(table[i + 1][j], table[i][j + 1]);
+		}
+	}
+	const script = a.slice(0, head).map((item) => [" ", item]);
+	let i = 0;
+	let j = 0;
+	while (i < left.length || j < right.length) {
+		if (i < left.length && j < right.length && left[i] === right[j]) {
+			script.push([" ", left[i]]);
+			i++;
+			j++;
+		} else if (
+			j >= right.length ||
+			(i < left.length && table[i + 1][j] >= table[i][j + 1])
+		) {
+			script.push(["-", left[i++]]);
+		} else {
+			script.push(["+", right[j++]]);
+		}
+	}
+	return [...script, ...a.slice(a.length - tail).map((item) => [" ", item])];
+}
+
+/** The changed lines of a list diff with a little context, ready to print. */
+export function renderDiff(a, b, context = 2) {
+	const script = diffLists(a, b);
+	const removed = script.filter(([mark]) => mark === "-");
+	const added = script.filter(([mark]) => mark === "+");
+	// A long line is cut around the place where it departs from its counterpart.
+	const focus = ([mark, item]) => {
+		const [own, others] = mark === "-" ? [removed, added] : [added, removed];
+		const other =
+			others[own.findIndex(([, candidate]) => candidate === item)]?.[1] ?? "";
+		let at = 0;
+		while (at < item.length && item[at] === other[at]) {
+			at++;
+		}
+		const from = item.length > 300 && at > 150 ? at - 80 : 0;
+		return (from ? "…" : "") + clip(item.slice(from), 300);
+	};
+	const lines = [];
+	let skipped = false;
+	script.forEach((entry, index) => {
+		const near = script
+			.slice(Math.max(0, index - context), index + context + 1)
+			.some(([other]) => other !== " ");
+		if (!near) {
+			skipped = true;
+			return;
+		}
+		if (skipped && lines.length > 0) {
+			lines.push("  …");
+		}
+		skipped = false;
+		const [mark, item] = entry;
+		lines.push(`${mark} ${mark === " " ? clip(item, 160) : focus(entry)}`);
+	});
+	return lines.join("\n");
+}
+
+class Differences {
+	constructor() {
+		this.list = [];
+	}
+
+	add(area, path, a, b, detail) {
+		this.list.push({ area, path, a: clip(a), b: clip(b), detail });
+	}
+
+	equal(area, path, a, b) {
+		if (a !== b) {
+			this.add(area, path, String(a), String(b));
+		}
+	}
+
+	/** Text that is JSON, an event stream or neither, compared byte for byte. */
+	text(area, path, a, b) {
+		if (a === b) {
+			return;
+		}
+		if (a.includes("\n") || b.includes("\n")) {
+			const split = (text) =>
+				text.split(/(?<=\n)/).map((l) => JSON.stringify(l));
+			this.add(area, path, a, b, renderDiff(split(a), split(b)));
+			return;
+		}
+		const fields = diffJson(a, b);
+		if (!fields?.length) {
+			let at = 0;
+			while (a[at] === b[at]) {
+				at++;
+			}
+			const from = Math.max(0, at - 40);
+			this.add(
+				area,
+				path,
+				a.slice(from),
+				b.slice(from),
+				`first difference at character ${at}`,
+			);
+			return;
+		}
+		for (const field of fields) {
+			this.add(area, `${path}.${field.path}`, field.a, field.b);
+		}
+	}
+
+	headers(area, path, a, b) {
+		const names = (list) => list.map(([name]) => name);
+		for (const name of new Set([...names(a), ...names(b)])) {
+			const pick = (list) =>
+				list
+					.filter(([key]) => key === name)
+					.map(([, value]) => value)
+					.join(" | ") || undefined;
+			const [left, right] = [pick(a), pick(b)];
+			if (
+				left !== right ||
+				names(a).includes(name) !== names(b).includes(name)
+			) {
+				this.add(area, `${path}.${name}`, left, right);
+			}
+		}
+		if ([...names(a)].sort().join() === [...names(b)].sort().join()) {
+			this.equal(
+				area,
+				`${path} order`,
+				names(a).join(", "),
+				names(b).join(", "),
+			);
+		}
+	}
+}
+
+function compareResponses(out, a, b) {
+	const [left, right] = [a.exchange, b.exchange];
+	out.equal("response", "count", left.responses.length, right.responses.length);
+	out.equal("response", "timed out", left.timedOut, right.timedOut);
+	out.equal("response", "socket error", left.error, right.error);
+	out.equal("response", "extra bytes", left.extraBytes, right.extraBytes);
+	for (
+		let i = 0;
+		i < Math.min(left.responses.length, right.responses.length);
+		i++
+	) {
+		const [x, y] = [left.responses[i], right.responses[i]];
+		const at = left.responses.length > 1 ? `#${i} ` : "";
+		out.equal("response", `${at}status`, x.statusLine, y.statusLine);
+		out.equal("response", `${at}framing`, x.framing, y.framing);
+		out.equal("response", `${at}complete`, x.complete, y.complete);
+		const visible = (side, response) =>
+			response.headers
+				.filter(([name]) => name.toLowerCase() !== DEBUG_HEADER)
+				.map((header) => side.normaliser.header(header));
+		out.headers("response", `${at}header`, visible(a, x), visible(b, y));
+		// A client that hangs up sees however much had arrived, so only the common part is fixed.
+		let [bodyA, bodyB] = [decode(x.body), decode(y.body)];
+		if (left.hungUp) {
+			const events = Math.min(
+				bodyA.split("\n\n").length,
+				bodyB.split("\n\n").length,
+			);
+			const cut = (text) =>
+				text
+					.split("\n\n")
+					.slice(0, events - 1)
+					.join("\n\n");
+			[bodyA, bodyB] = [cut(bodyA), cut(bodyB)];
+		}
+		out.text(
+			"response",
+			`${at}body`,
+			a.normaliser.text(bodyA),
+			b.normaliser.text(bodyB),
+		);
+	}
+}
+
+function compareUpstream(out, a, b) {
+	out.equal("upstream", "requests", a.upstream.length, b.upstream.length);
+	for (let i = 0; i < Math.min(a.upstream.length, b.upstream.length); i++) {
+		const [x, y] = [a.upstream[i], b.upstream[i]];
+		const at = a.upstream.length > 1 ? `#${i} ` : "";
+		out.equal(
+			"upstream",
+			`${at}request line`,
+			`${x.method} ${x.url} HTTP/${x.httpVersion}`,
+			`${y.method} ${y.url} HTTP/${y.httpVersion}`,
+		);
+		out.headers(
+			"upstream",
+			`${at}header`,
+			x.headers.map((header) => a.normaliser.header(header)),
+			y.headers.map((header) => b.normaliser.header(header)),
+		);
+		out.text(
+			"upstream",
+			`${at}body`,
+			a.normaliser.text(decode(x.body)),
+			b.normaliser.text(decode(y.body)),
+		);
+		out.equal(
+			"upstream",
+			`${at}gateway hung up`,
+			x.gatewayHungUp,
+			y.gatewayHungUp,
+		);
+	}
+}
+
+function compareRows(out, a, b) {
+	out.equal("log", "rows", a.rows.length, b.rows.length);
+	for (let i = 0; i < Math.min(a.rows.length, b.rows.length); i++) {
+		const at = a.rows.length > 1 ? `#${i}` : "row";
+		out.text(
+			"log",
+			at,
+			a.normaliser.row(a.rows[i]),
+			b.normaliser.row(b.rows[i]),
+		);
+	}
+}
+
+/** The mirror claims a side made in this run, by key: SET <throttle key> 1 EX 30 NX. */
+function claimsOf(side) {
+	const claims = new Map();
+	for (const { args, at, pid } of side.commands) {
+		if (args[0].toLowerCase() === "set" && args[1].startsWith(THROTTLE)) {
+			claims.set(args[1], [...(claims.get(args[1]) ?? []), { at, pid }]);
+		}
+	}
+	return claims;
+}
+
+/**
+ * A process writes the stale mirror of a cached query only when it has not checked that key during
+ * the last 5 seconds (SWR_MIRROR_LOCAL_SKIP_MS in packages/cache/src/swr.ts). Those 5 seconds are in
+ * process memory, so two gateways that served different requests before legitimately differ. A
+ * missing mirror write is excused only when that very side claimed that very key recently enough.
+ */
+function excusedMirrors(a, b) {
+	const [left, right] = [claimsOf(a), claimsOf(b)];
+	const excused = new Set();
+	const earlier = (side, key) =>
+		[...side.earlierClaims]
+			.filter(([owner]) => owner.endsWith(` ${key}`))
+			.map(([owner, at]) => ({ at, pid: Number(owner.split(" ")[0]) }));
+	for (const key of new Set([...left.keys(), ...right.keys()])) {
+		const [mine, other] = [left.get(key) ?? [], right.get(key) ?? []];
+		if (mine.length === other.length) {
+			continue;
+		}
+		const fewer = mine.length < other.length ? a : b;
+		const more = fewer === a ? b : a;
+		const claimed = (side, own) => [...earlier(side, key), ...own];
+		const skipped = claimed(fewer, fewer === a ? mine : other).some(
+			({ at }) => at > fewer.startedAt - MIRROR_SKIP_MS,
+		);
+		// The side that claimed more must have waited 5 seconds between its claims.
+		const claims = claimed(more, more === a ? mine : other);
+		const waited = claims.every(({ at, pid }) =>
+			claims.every(
+				(previous) =>
+					previous.pid !== pid ||
+					previous.at >= at ||
+					at - previous.at >= MIRROR_SKIP_MS - CLOCK_SLACK_MS,
+			),
+		);
+		if (skipped && waited) {
+			excused.add(key.slice(THROTTLE.length));
+		}
+	}
+	// Caches filled by such a pair of runs differ in the same mirrors.
+	if (a.filled && b.filled) {
+		excusedMirrors(a.filled, b.filled).forEach((key) => excused.add(key));
+	}
+	return excused;
+}
+
+function withoutMirrors(commands, excused) {
+	const kept = [];
+	for (let i = 0; i < commands.length; i++) {
+		const [name, key, member] = commands[i].args;
+		const command = name.toLowerCase();
+		if (command === "set") {
+			const suffix = key.startsWith(THROTTLE)
+				? key.slice(THROTTLE.length)
+				: key.slice(MIRROR.length);
+			if (key.startsWith(MIRROR) && excused.has(suffix)) {
+				continue;
+			}
+		}
+		if (
+			command === "sadd" &&
+			key.startsWith(INDEX) &&
+			excused.has(member.slice(MIRROR.length))
+		) {
+			const next = commands[i + 1]?.args;
+			if (next?.[0].toLowerCase() === "expire" && next[1] === key) {
+				i++;
+			}
+			continue;
+		}
+		kept.push(commands[i]);
+	}
+	return kept;
+}
+
+const render = (side, command) =>
+	`${command.lua ? "  lua " : ""}${command.args
+		.map((arg, index) =>
+			// The row itself is compared field by field in the "log" area.
+			command.args[0].toLowerCase() === "lpush" && index === 2
+				? "<log-row>"
+				: command.store === "storage"
+					? side.normaliser.stored(arg)
+					: side.normaliser.text(arg),
+		)
+		.map((arg) => (/^[^\s"]+$/.test(arg) ? arg : JSON.stringify(arg)))
+		.join(" ")}`;
+
+/** Cache traffic: looking up, filling and indexing cached queries. */
+const isCache = (line) => /^\s*\S+ "?(?:drizzle|swr):/.test(line);
+
+/**
+ * TypeScript starts several lookups at once, so in a cold run the order in which their fills reach
+ * Redis depends on which Postgres answer lands first. Lines may only swap when they are cache
+ * traffic for different keys: everything else keeps its order, and so does each key's own history.
+ */
+function onlyConcurrentCacheMoved(a, b) {
+	const sorted = (lines) => [...lines].sort().join("\n");
+	// Without a fill nothing waited for Postgres, and lookups leave in program order.
+	const fills = a.some((line) =>
+		/^(?:setex "?drizzle:cache:|set "?swr:)/i.test(line),
+	);
+	if (!fills || sorted(a) !== sorted(b)) {
+		return false;
+	}
+	const effects = (lines) => lines.filter((line) => !isCache(line)).join("\n");
+	if (effects(a) !== effects(b)) {
+		return false;
+	}
+	const histories = (lines) => {
+		const byKey = new Map();
+		for (const line of lines.filter(isCache)) {
+			const key = line.trim().split(" ")[1];
+			byKey.set(key, `${byKey.get(key) ?? ""}${line.split(" ")[0]}\n`);
+		}
+		return JSON.stringify([...byKey].sort());
+	};
+	return histories(a) === histories(b);
+}
+
+function compareCommands(out, a, b, excused) {
+	const isMirror = ({ args }) => args[1]?.startsWith(MIRROR) ?? false;
+	// Mirror bookkeeping is detached from the request in TypeScript, so it is a list of its own.
+	const lists = [
+		[
+			"redis",
+			"main",
+			(command) => command.store === "main" && !isMirror(command),
+		],
+		["redis", "storage", (command) => command.store === "storage"],
+		[
+			"mirror",
+			"mirror",
+			(command) => command.store === "main" && isMirror(command),
+		],
+	];
+	const outcomes = lists.map(([area, name, belongs]) => {
+		const lines = (side) =>
+			withoutMirrors(side.commands, excused)
+				.filter(belongs)
+				.map((command) => render(side, command));
+		const [left, right] = [lines(a), lines(b)];
+		if (left.join("\n") === right.join("\n")) {
+			return "same";
+		}
+		if (onlyConcurrentCacheMoved(left, right)) {
+			return "reordered";
+		}
+		const script = diffLists(left, right);
+		const marked = (wanted) =>
+			script.filter(([mark]) => mark === wanted).map(([, line]) => line);
+		const [gone, added] = [marked("-"), marked("+")];
+		const sameSet =
+			[...gone].sort().join("\n") === [...added].sort().join("\n");
+		out.add(
+			area,
+			`${name} ${sameSet ? "command order" : "commands"}`,
+			gone.join("\n") || undefined,
+			added.join("\n") || undefined,
+			renderDiff(left, right),
+		);
+		return "different";
+	});
+	return ["different", "reordered", "same"].find((outcome) =>
+		outcomes.includes(outcome),
+	);
+}
+
+/** Entries a case put there itself (`before`) carry the time it did; only their number counts. */
+function withoutPrepared(type, value) {
+	if (type === "zset") {
+		const own = [];
+		let prepared = 0;
+		for (let i = 0; i < value.length; i += 2) {
+			if (/:parity-\d+$/.test(value[i])) {
+				prepared++;
+			} else {
+				own.push(value[i], value[i + 1]);
+			}
+		}
+		return prepared ? [`${prepared} prepared entries`, ...own] : own;
+	}
+	return type === "hash"
+		? value.map(([field, held]) => [
+				field,
+				field === "parity-hold" ? "prepared" : held,
+			])
+		: value;
+}
+
+/**
+ * What has to hold for stale mirrors whatever their format: a throttle marker always comes with a
+ * copy that lives 4 hours, and with nothing skipped both sides index copies under the same tables.
+ */
+function compareMirrorShape(out, a, b) {
+	const orphans = ({ state }) =>
+		[...state.keys()]
+			.filter((key) => key.startsWith(THROTTLE))
+			.map((key) => MIRROR + key.slice(THROTTLE.length))
+			.filter((copy) => !(state.get(copy)?.ttl > MIRROR_TTL_SECONDS - 300))
+			.join("\n");
+	for (const [side, name] of [
+		[a, "A"],
+		[b, "B"],
+	]) {
+		if (orphans(side)) {
+			out.add(
+				"mirror",
+				`shape: marker without a copy on ${name}`,
+				orphans(side),
+				undefined,
+			);
+		}
+	}
+	if (a.strict && !a.filled) {
+		const tables = ({ state }) =>
+			[...state.keys()]
+				.filter((key) => key.startsWith(INDEX))
+				.sort()
+				.join("\n");
+		out.equal("mirror", "shape: indexed tables", tables(a), tables(b));
+	}
+}
+
+function compareState(out, a, b, excused) {
+	const view = (side) => {
+		const entries = new Map();
+		for (const [key, entry] of side.state) {
+			if (isBackgroundKey(key) || key.startsWith("log_queue_")) {
+				continue;
+			}
+			const suffix = key.startsWith(THROTTLE)
+				? key.slice(THROTTLE.length)
+				: key.slice(MIRROR.length);
+			if (key.startsWith(MIRROR) && excused.has(suffix)) {
+				continue;
+			}
+			let { value } = entry;
+			let partial = false;
+			if (key.startsWith(INDEX)) {
+				const members = value.filter(
+					(m) => !excused.has(m.slice(MIRROR.length)),
+				);
+				partial = members.length !== value.length;
+				value = members;
+				if (members.length === 0) {
+					continue;
+				}
+			}
+			value = withoutPrepared(entry.type, value);
+			const text = typeof value === "string" ? value : JSON.stringify(value);
+			entries.set(side.normaliser.text(key), {
+				type: entry.type,
+				value: key.startsWith("storage ")
+					? side.normaliser.stored(text)
+					: side.normaliser.text(text),
+				ttl: partial ? undefined : entry.ttl,
+			});
+		}
+		return entries;
+	};
+	const [left, right] = [view(a), view(b)];
+	// A key written early in a long run has less life left than one written late in it.
+	const slack = [a, b, a.filled, b.filled].reduce(
+		(sum, run) => sum + (run ? (run.endedAt - run.startedAt) / 1000 : 0),
+		TTL_SLACK_SECONDS,
+	);
+	compareMirrorShape(out, a, b);
+	const mirrors = (entries) =>
+		[...entries]
+			.filter(([key]) => key.startsWith(MIRROR))
+			.map(([key, { type, value }]) => `${key} ${type} ${value}`)
+			.sort();
+	const [mirrorsA, mirrorsB] = [mirrors(left), mirrors(right)];
+	if (mirrorsA.join("\n") !== mirrorsB.join("\n")) {
+		out.add(
+			"mirror",
+			"mirror entries",
+			mirrorsA.filter((entry) => !mirrorsB.includes(entry)).join("\n") ||
+				undefined,
+			mirrorsB.filter((entry) => !mirrorsA.includes(entry)).join("\n") ||
+				undefined,
+			renderDiff(mirrorsA, mirrorsB, 0),
+		);
+	}
+	for (const key of new Set([...left.keys(), ...right.keys()])) {
+		const [x, y] = [left.get(key), right.get(key)];
+		if (key.startsWith(MIRROR) && (!x || !y || x.value !== y.value)) {
+			continue;
+		}
+		if (!x || !y) {
+			out.add(
+				"state",
+				key,
+				x && `${x.type} ${x.value}`,
+				y && `${y.type} ${y.value}`,
+			);
+			continue;
+		}
+		out.equal("state", `${key} type`, x.type, y.type);
+		out.text("state", key, x.value, y.value);
+		if (
+			x.ttl !== undefined &&
+			y.ttl !== undefined &&
+			(x.ttl < 0 !== y.ttl < 0 || Math.abs(x.ttl - y.ttl) > slack)
+		) {
+			out.add("state", `${key} ttl`, `${x.ttl}s`, `${y.ttl}s`);
+		}
+	}
+	for (const [side, name] of [
+		[a, "A"],
+		[b, "B"],
+	]) {
+		for (const [key, entry] of side.state) {
+			if (
+				/^(?:spend_hold:|rate_limit:org_inflight)/.test(key) &&
+				!side.expectHeld
+			) {
+				out.add(
+					"state",
+					`${key} not released by ${name}`,
+					JSON.stringify(entry.value),
+					undefined,
+				);
+			}
+		}
+	}
+}
+
+/** Returns every difference between two observations of the same case. */
+export function compare(a, b) {
+	a.normaliser = new Normaliser(a);
+	b.normaliser = new Normaliser(b);
+	const out = new Differences();
+	compareResponses(out, a, b);
+	compareUpstream(out, a, b);
+	compareRows(out, a, b);
+	const excused = excusedMirrors(a, b);
+	const commands = compareCommands(out, a, b, excused);
+	compareState(out, a, b, excused);
+	return {
+		differences: out.list,
+		commandOrder: commands,
+		excusedMirrors: excused.size,
+	};
+}

@@ -1,0 +1,210 @@
+/// The core path of the LLM Gateway in Blood: chat completions served here, everything else handed
+/// to the TypeScript gateway.
+namespace gateway
+
+/// Longest a reactor sleeps when nothing happens, and how often it notices a stop request.
+priv const TURN_NS: u64 = 250_000_000
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    provide { std.tasks.PoolTasks } {
+        try {
+            serve(gateway.config.load()?)?
+            0
+        } catch {
+            gateway.config.Startup { message } => {
+                std.sys.Stdio.eprintln("gateway: $message")
+                1
+            },
+        }
+    }
+}
+
+priv fn load_catalogue(path: str) -> gateway.catalogue.Catalogue needs { std.sys.Fs } fails { gateway.config.Startup } {
+    let bytes: Vec<u8> = std.sys.Fs.read(path) catch {
+        e => fail gateway.config.Startup { message: "cannot read the catalogue at $path: $e. Run scripts/export-catalogue.mjs" },
+    }
+    gateway.catalogue.parse(bytes) catch {
+        gateway.catalogue.Invalid { field } => fail gateway.config.Startup { message: "the catalogue at $path has no usable `$field`" },
+        std.json.Bad { at, .. } => fail gateway.config.Startup { message: "the catalogue at $path is not JSON at byte $at" },
+    }
+}
+
+priv fn serve(cfg: gateway.config.Config)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Env, std.sys.Signals, std.tasks.Tasks }
+    fails { gateway.config.Startup }
+{
+    let catalogue = load_catalogue(cfg.catalogue_path)?
+    let routes = gateway.route.Routes.build(catalogue, { name => std.sys.Env.var(name) }, cfg.hash_secrets[0])
+    let listener = std.sys.Net.listen(
+        std.sys.SocketAddr.unspecified(cfg.port),
+        std.sys.ListenOptions { backlog: cfg.backlog },
+    ) catch {
+        e => fail gateway.config.Startup { message: "cannot listen on port ${cfg.port}: $e" },
+    }
+    let prepared = try std.sys.Net.set_nonblocking(listener, true)
+    let raw = std.os.into_raw(move listener)
+    if prepared is .Err(e) {
+        gateway.net.close(raw)
+        fail gateway.config.Startup { message: "cannot listen on port ${cfg.port}: $e" }
+    }
+    let jobs: std.sync.Channel<gateway.pg_lane.Job> = std.sync.Channel.unbounded<gateway.pg_lane.Job>()
+    let boxes: Vec<gateway.pg_lane.Mailbox> = Vec.new_linear<gateway.pg_lane.Mailbox>()
+    for _i in 0..cfg.reactors { boxes.push_linear(gateway.pg_lane.Mailbox.new()) }
+    let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    let left: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(cfg.reactors)
+    let listening: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(cfg.reactors)
+    let lanes = std.num.max(cfg.database_connections, 1u64)
+    std.sys.Stdio.eprintln("gateway: Blood gateway on port ${cfg.port}, ${cfg.reactors} reactor(s), ${routes.len()} native routes")
+    if cfg.unported is .Some(name) { std.sys.Stdio.eprintln("gateway: $name asks for behaviour that is not ported, so TypeScript serves every request") }
+    let watching = try std.sys.Signals.open([.Int, .Term])
+    let signals: Option<std.sys.SignalWatcher> = match move watching {
+        .Ok(w) => .Some(move w),
+        .Err(_) => .None,
+    }
+    scope {
+        let running = fork {
+            std.tasks.parallel_for(cfg.reactors + lanes) { i =>
+                if i < cfg.reactors {
+                    react(i, cfg, catalogue, routes, raw, listening, jobs, boxes, stop)
+                    // The lanes end once the last reactor has nothing more to ask.
+                    if left.fetch_sub(1, .AcqRel) == 1 { jobs.close() }
+                } else {
+                    gateway.pg_lane.work(cfg.database_url, jobs, boxes)
+                }
+            }
+        }
+        await_stop(signals, left, stop, boxes)
+        running.join_ok()
+    }
+    if move signals is .Some(w) { std.sys.Signals.close(move w) ?? () }
+    Vec.drain_with<gateway.pg_lane.Mailbox>(move boxes) { move m => m.close() }
+    jobs.release()
+}
+
+/// Waits for a termination signal and passes it on, or returns when every reactor has ended.
+priv fn await_stop(
+    signals: Option<std.sys.SignalWatcher>,
+    left: std.sync.Atomic<u64>,
+    stop: std.sync.Atomic<bool>,
+    boxes: [gateway.pg_lane.Mailbox],
+)
+    needs { std.sys.Signals, std.sys.Clock }
+{
+    while left.load(.Acquire) > 0 {
+        if signals is .Some(w) {
+            if (try std.sys.Signals.wait(w, .Some(TURN_NS))) is .Ok(.Some(_)) {
+                stop.store(true, .Release)
+                for i in 0..boxes.len() { boxes[i].ring() }
+            }
+        } else {
+            std.sys.Clock.sleep(std.time.millis(250))
+        }
+    }
+}
+
+/// Runs one event loop until the process is asked to stop and its requests are finished.
+priv fn react(
+    id: u64,
+    cfg: gateway.config.Config,
+    catalogue: gateway.catalogue.Catalogue,
+    routes: gateway.route.Routes,
+    listener: i32,
+    listening: std.sync.Atomic<u64>,
+    jobs: std.sync.Channel<gateway.pg_lane.Job>,
+    boxes: [gateway.pg_lane.Mailbox],
+    stop: std.sync.Atomic<bool>,
+)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio }
+{
+    let opened = try std.sys.Poll.open()
+    let .Ok(poll) = opened else {
+        std.sys.Stdio.eprintln("gateway: cannot open an event queue")
+        stop.store(true, .Release)
+        return
+    }
+    let r = gateway.server.Reactor { id, cfg: cfg.clone(), catalogue: catalogue.clone(), routes: routes.clone(), poll, listener }
+    r.native = cfg.unported is .None
+    r.tick()
+    r.swept_ns = r.now_ns
+    if (try std.sys.Poller.waker(mut r.poll, gateway.net.token(gateway.net.WAKE, 0, 0))) is .Ok(w) {
+        boxes[id].listen(move w)
+    }
+    if cfg.fallback is .Some(url) {
+        if (try gateway.server.add_origin(mut r, url)) is .Err(e) { std.sys.Stdio.eprintln("gateway: ${e.message}") }
+    }
+    gateway.server.add_targets(mut r)
+    gateway.server.dial_redis(mut r)
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(1024)
+    // Clients wait in the backlog until Redis answers or fails, so the first ones are served here.
+    while r.redis.is_dialing() && !r.stopping { turn(mut r, mut events, listening, jobs, boxes[id], stop) }
+    if !r.stopping {
+        let _ = gateway.net.watch(mut r.poll, listener, gateway.net.token(gateway.net.LISTENER, 0, 0), gateway.net.reads(), false)
+    }
+    while !(r.stopping && r.active == 0) {
+        turn(mut r, mut events, listening, jobs, boxes[id], stop)
+    }
+    std.sys.Poll.close(mut r.poll) ?? ()
+}
+
+priv fn turn(
+    mut r: gateway.server.Reactor,
+    mut events: Vec<std.sys.PollEvent>,
+    listening: std.sync.Atomic<u64>,
+    jobs: std.sync.Channel<gateway.pg_lane.Job>,
+    mailbox: gateway.pg_lane.Mailbox,
+    stop: std.sync.Atomic<bool>,
+)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    events.clear()
+    let wait: u64 = if r.revisit.is_empty() { TURN_NS } else { 0 }
+    // A signal can cut the wait short. The turn then goes on without events.
+    let _ = std.sys.Poll.wait(mut r.poll, mut events, .Some(wait)) catch { std.sys.IoError { .. } => 0 }
+    r.tick()
+    let lost: Option<str> = .None
+    for i in 0..events.len() {
+        let ev = events[i]
+        let kind = gateway.net.kind_of(ev.token.raw)
+        let slot = gateway.net.slot_of(ev.token.raw)
+        let gen = gateway.net.gen_of(ev.token.raw)
+        if kind == gateway.net.CLIENT {
+            if slot < r.conns.len() && r.conns[slot].live && r.conns[slot].gen == gen { gateway.server.on_client(mut r, slot, ev) }
+        } else if kind == gateway.net.REDIS {
+            if r.redis.fd >= 0 && r.redis.gen == gen {
+                (gateway.server.on_redis(mut r, ev)) catch { gateway.config.Startup { message } => lost = .Some(message) }
+            }
+        } else if kind == gateway.net.LINK {
+            if slot < r.links.len() && r.links[slot].gen == gen && !(r.links[slot].phase is .Free) { gateway.server.on_link(mut r, slot, ev) }
+        } else if kind == gateway.net.LISTENER {
+            if !r.stopping { gateway.server.accept_all(mut r) }
+        }
+    }
+    loop {
+        match mailbox.done.try_recv() {
+            .Ok(done) => {
+                match move done {
+                    .Rows { fetch, gen, rows } => gateway.reads.on_done(mut r, fetch, gen, rows),
+                    .Address { origin, addr } => r.origins[origin].addr = addr,
+                }
+                continue
+            },
+            .Err(_) => break,
+        }
+    }
+    let again = std.mem.take(mut r.revisit)
+    for c in again { gateway.server.next_request(mut r, c) }
+    if r.redis.connected {
+        (gateway.server.flush_redis(mut r)) catch { gateway.config.Startup { message } => lost = .Some(message) }
+    }
+    if lost is .Some(why) { gateway.server.lose_redis(mut r, why) }
+    let batch = std.mem.take(mut r.outbox)
+    for job in move batch { let _ = jobs.send(move job) }
+    if stop.load(.Acquire) && !r.stopping {
+        r.stopping = true
+        gateway.net.unwatch(mut r.poll, r.listener)
+        // The last reactor to stop accepting closes the socket, so new clients are refused at once and
+        // try elsewhere instead of waiting for this process to end.
+        if listening.fetch_sub(1, .AcqRel) == 1 { gateway.net.close(r.listener) }
+    }
+    gateway.server.sweep(mut r)
+}

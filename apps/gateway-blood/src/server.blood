@@ -1,0 +1,791 @@
+/// The event loop. One reactor owns its client connections, its Redis connection and its upstream
+/// links on one thread, like the Node.js process it replaces, so request state needs no locks.
+/// More reactors can share the listening socket; nothing else is shared between them.
+namespace gateway.server
+
+/// No slot.
+pub const NONE: u64 = 0xffff_ffff
+
+/// Request heads past this are refused, matching Node.js.
+priv const MAX_HEAD: u64 = 16_384
+priv const MAX_HEADERS: u64 = 1_000
+/// Client bytes that may wait behind a request in progress before reading pauses.
+priv const MAX_PIPELINED: u64 = 262_144
+/// Unsent response bytes at which the upstream is paused, and at which it resumes.
+priv const TX_HIGH: u64 = 1_048_576
+priv const TX_LOW: u64 = 131_072
+priv const SWEEP_NS: u64 = 1_000_000_000
+priv const REDIS_DIAL_NS: u64 = 5_000_000_000
+/// What the end of a drained response may take before its connection is not worth keeping.
+priv const DRAIN_NS: u64 = 2_000_000_000
+priv const DRAIN_BYTES: u64 = 4_096
+/// How long a provider's address is used before it is looked up again.
+priv const ADDRESS_NS: u64 = 30_000_000_000
+/// Longest a closed keep-alive link is kept around for reuse.
+priv const LINK_IDLE_NS: u64 = 55_000_000_000
+
+pub struct Conn {
+    pub fd: i32 = -1,
+    pub gen: u32 = 0,
+    pub live: bool = false,
+    pub rx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    pub scan: u64 = 0,
+    pub tx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    pub sent: u64 = 0,
+    /// The flight being answered, or `NONE`.
+    pub flight: u64 = NONE,
+    /// Bytes at the front of `rx` that are the request being answered.
+    pub claimed: u64 = 0,
+    /// Progress through a chunked request body that has not fully arrived.
+    pub body: http.ChunkedDecoder = http.ChunkedDecoder.new(),
+    pub body_at: u64 = 0,
+    pub continued: bool = false,
+    pub keep: bool = true,
+    /// Close once `tx` is out.
+    pub closing: bool = false,
+    pub writing: bool = false,
+    pub deaf: bool = false,
+    pub seen_ns: u64 = 0,
+}
+
+/// Where a route's requests are sent.
+pub struct Target {
+    /// `NONE` when the provider cannot be reached or priced, so TypeScript serves the route.
+    pub origin: u64,
+    pub path: str,
+    pub sends_safety_identifier: bool,
+}
+
+pub struct Reactor {
+    pub id: u64,
+    pub cfg: gateway.config.Config,
+    pub catalogue: gateway.catalogue.Catalogue,
+    /// Every `provider/model` served here, and beside each its parsed prices and its address.
+    pub routes: gateway.route.Routes,
+    pub prices: Vec<gateway.costs.Prices> = [],
+    pub targets: Vec<Target> = [],
+    /// Off, TypeScript serves every request.
+    pub native: bool = true,
+    pub poll: std.sys.Poller,
+    pub listener: i32,
+    pub conns: Vec<Conn> = [],
+    pub free_conns: Vec<u64> = [],
+    pub flights: Vec<gateway.flight.Flight> = [],
+    pub free_flights: Vec<u64> = [],
+    pub active: u64 = 0,
+    pub links: Vec<gateway.upstream.Link> = [],
+    pub free_links: Vec<u64> = [],
+    /// Handle to the certificate authorities, read when the first `https` origin is added.
+    pub trust: u64 = gateway.secure.PLAIN,
+    pub origins: Vec<gateway.upstream.Origin> = [],
+    pub redis: gateway.redis_mux.Mux = gateway.redis_mux.Mux.new(),
+    /// Redis is unreachable, and that has been said.
+    pub outage: bool = false,
+    pub reads: gateway.reads.Reads = gateway.reads.Reads.new(),
+    /// Work for the Postgres lane, handed over at the end of the turn.
+    pub outbox: Vec<gateway.pg_lane.Job> = [],
+    /// Connections whose next request may already be buffered.
+    pub revisit: Vec<u64> = [],
+    pub now_ns: u64 = 0,
+    pub now_ms: i64 = 0,
+    pub entropy: gateway.ids.Entropy = gateway.ids.Entropy.new(),
+    pub scratch: std.bytes.Bytes = std.bytes.Bytes.new(),
+    pub body: std.bytes.Bytes = std.bytes.Bytes.new(),
+    pub date: gateway.ids.HttpDate = gateway.ids.HttpDate.new(),
+    pub swept_ns: u64 = 0,
+    pub stopping: bool = false,
+    pub served: u64 = 0,
+    pub deferred: u64 = 0,
+}
+
+/// Reads the clocks once per turn; every deadline and timestamp of the turn uses this reading.
+pub fn Reactor.tick(mut r: Reactor) needs { std.sys.Clock } {
+    r.now_ns = std.sys.Clock.now()
+    r.now_ms = std.sys.Clock.wall().ns / 1_000_000
+}
+
+// Client connections
+
+/// Accepts everything waiting on the listener.
+pub fn accept_all(mut r: Reactor) needs { std.sys.Net, std.sys.Poll } {
+    loop {
+        let l = std.os.from_raw(r.listener)
+        let next = try std.sys.Net.accept_nonblocking(l)
+        let _ = std.os.into_raw(move l)
+        match move next {
+            .Err(_) => break,
+            .Ok(fd) => {
+                adopt(mut r, std.os.into_raw(move fd))
+                continue
+            },
+        }
+    }
+}
+
+priv fn adopt(mut r: Reactor, fd: i32) needs { std.sys.Net, std.sys.Poll } {
+    let c = if r.free_conns.is_empty() {
+        r.conns.push(Conn {})
+        r.conns.len() - 1
+    } else {
+        let last = r.free_conns.len() - 1
+        let slot = r.free_conns[last]
+        r.free_conns.truncate(last)
+        slot
+    }
+    let gen = r.conns[c].gen
+    r.conns[c].fd = fd
+    r.conns[c].live = true
+    r.conns[c].seen_ns = r.now_ns
+    let token = gateway.net.token(gateway.net.CLIENT, gen, c)
+    if !gateway.net.watch(mut r.poll, fd, token, gateway.net.reads(), false) { close_conn(mut r, c) }
+}
+
+/// Closes a client connection and cancels what it was waiting for.
+pub fn close_conn(mut r: Reactor, c: u64) needs { std.sys.Net, std.sys.Poll } {
+    if !r.conns[c].live { return }
+    let fd = r.conns[c].fd
+    gateway.net.unwatch(mut r.poll, fd)
+    gateway.net.close(fd)
+    let f = r.conns[c].flight
+    r.conns[c].live = false
+    r.conns[c].fd = -1
+    r.conns[c].gen = gateway.net.next_gen(r.conns[c].gen)
+    r.conns[c].rx.clear()
+    r.conns[c].tx.clear()
+    r.conns[c].sent = 0
+    r.conns[c].scan = 0
+    r.conns[c].flight = NONE
+    r.conns[c].claimed = 0
+    r.conns[c].body_at = 0
+    r.conns[c].continued = false
+    r.conns[c].keep = true
+    r.conns[c].closing = false
+    r.conns[c].writing = false
+    r.conns[c].deaf = false
+    r.free_conns.push(c)
+    if f != NONE { gateway.flight.client_gone(mut r, f) }
+}
+
+priv fn set_interest(mut r: Reactor, c: u64) needs { std.sys.Poll } {
+    let interest = if r.conns[c].deaf {
+        if r.conns[c].writing { gateway.net.writes() } else { std.sys.Interest.empty() }
+    } else if r.conns[c].writing {
+        gateway.net.both()
+    } else {
+        gateway.net.reads()
+    }
+    let token = gateway.net.token(gateway.net.CLIENT, r.conns[c].gen, c)
+    let _ = gateway.net.watch(mut r.poll, r.conns[c].fd, token, interest, true)
+}
+
+/// Sends what is queued for the client. Pauses its upstream while the client is too slow, and
+/// closes the connection when that was the plan.
+pub fn flush_conn(mut r: Reactor, c: u64) needs { std.sys.Net, std.sys.Poll } {
+    if !r.conns[c].live { return }
+    match gateway.net.drain(r.conns[c].fd, mut r.conns[c].tx, mut r.conns[c].sent) {
+        .Moved(_) => {
+            if r.conns[c].writing {
+                r.conns[c].writing = false
+                set_interest(mut r, c)
+            }
+            if r.conns[c].closing {
+                close_conn(mut r, c)
+                return
+            }
+        },
+        .Blocked => {
+            if !r.conns[c].writing {
+                r.conns[c].writing = true
+                set_interest(mut r, c)
+            }
+        },
+        _ => {
+            close_conn(mut r, c)
+            return
+        },
+    }
+    let f = r.conns[c].flight
+    if f != NONE && r.flights[f].link != NONE {
+        let backlog = r.conns[c].tx.len() - r.conns[c].sent
+        let l = r.flights[f].link
+        if backlog > TX_HIGH && !r.links[l].paused {
+            r.links[l].paused = true
+            link_interest(mut r, l)
+        } else if backlog < TX_LOW && r.links[l].paused {
+            r.links[l].paused = false
+            link_interest(mut r, l)
+        }
+    }
+}
+
+/// Handles readiness on a client connection.
+pub fn on_client(mut r: Reactor, c: u64, ev: std.sys.PollEvent) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if ev.writable { flush_conn(mut r, c) }
+    if !r.conns[c].live || r.conns[c].closing || !(ev.readable || ev.hangup || ev.error) { return }
+    if r.conns[c].deaf {
+        if ev.hangup || ev.error { close_conn(mut r, c) }
+        return
+    }
+    match gateway.net.read(r.conns[c].fd, mut r.conns[c].rx, gateway.net.READ_BYTES) {
+        .Moved(_) => {
+            r.conns[c].seen_ns = r.now_ns
+            let f = r.conns[c].flight
+            if f == NONE {
+                next_request(mut r, c)
+            } else if r.flights[f].mode is .Tunnel {
+                gateway.flight.tunnel_up(mut r, f)
+            } else if r.conns[c].rx.len() - r.conns[c].claimed > MAX_PIPELINED {
+                r.conns[c].deaf = true
+                set_interest(mut r, c)
+            }
+        },
+        .Blocked => {},
+        // Node.js treats a client that stops sending as gone and aborts its request.
+        .Ended => {
+            if r.conns[c].flight == NONE && r.conns[c].rx.len() > 0 {
+                r.conns[c].deaf = true
+                refuse(mut r, c, 400)
+            } else if r.conns[c].flight == NONE && r.conns[c].sent < r.conns[c].tx.len() {
+                r.conns[c].closing = true
+                r.conns[c].deaf = true
+                set_interest(mut r, c)
+            } else {
+                close_conn(mut r, c)
+            }
+        },
+        .Failed => close_conn(mut r, c),
+    }
+}
+
+/// Starts the next request once all of it has arrived.
+pub fn next_request(mut r: Reactor, c: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if !r.conns[c].live || r.conns[c].flight != NONE || r.conns[c].closing || r.conns[c].rx.len() == 0 { return }
+    let limits = http.ConnLimits { max_head: MAX_HEAD, max_headers: MAX_HEADERS }
+    match http.next_head(r.conns[c].rx, mut r.conns[c].scan, limits) {
+        .More => {},
+        .Refused { status, .. } => refuse(mut r, c, status),
+        .Whole { head, end } => {
+            if head.expect_continue && !r.conns[c].continued {
+                r.conns[c].continued = true
+                r.conns[c].tx.push_str("HTTP/1.1 100 Continue\r\n\r\n")
+                flush_conn(mut r, c)
+                if !r.conns[c].live { return }
+            }
+            let total: Option<u64> = if head.chunked {
+                chunked_end(mut r, c, end)
+            } else if r.conns[c].rx.len() - end >= head.content_length {
+                .Some(end + head.content_length)
+            } else {
+                .None
+            }
+            if total is .Some(claimed) {
+                r.conns[c].claimed = claimed
+                r.conns[c].keep = head.keep_alive && !r.stopping
+                gateway.flight.begin(mut r, c, head, end)
+            }
+        },
+    }
+}
+
+/// Where a chunked request body ends, or `None` while it is still arriving.
+priv fn chunked_end(mut r: Reactor, c: u64, start: u64) -> Option<u64> needs { std.sys.Net, std.sys.Poll } {
+    if r.conns[c].body_at == 0 {
+        r.conns[c].body_at = start
+        r.conns[c].body = http.ChunkedDecoder.new()
+    }
+    r.scratch.clear()
+    let at = r.conns[c].body_at
+    let used: u64 = r.conns[c].body.feed(r.conns[c].rx.view_of()[at..], mut r.scratch) catch {
+        http.BadReply { .. } => {
+            refuse(mut r, c, 400)
+            return .None
+        },
+    }
+    r.conns[c].body_at = at + used
+    if r.conns[c].body.is_done() { .Some(at + used) } else { .None }
+}
+
+/// Answers a request that cannot be parsed the way Node.js does, and hangs up.
+priv fn refuse(mut r: Reactor, c: u64, status: u16) needs { std.sys.Net, std.sys.Poll } {
+    let line = if status == 431 { "431 Request Header Fields Too Large" } else { "400 Bad Request" }
+    r.conns[c].tx.push_str("HTTP/1.1 $line\r\nConnection: close\r\n\r\n")
+    r.conns[c].closing = true
+    flush_conn(mut r, c)
+}
+
+/// Ends the current response: the request's bytes are dropped and the connection moves on to the
+/// next one, or closes.
+pub fn finish_response(mut r: Reactor, c: u64) needs { std.sys.Net, std.sys.Poll } {
+    if !r.conns[c].live { return }
+    let claimed = r.conns[c].claimed
+    r.conns[c].rx.consume(claimed)
+    r.conns[c].claimed = 0
+    r.conns[c].scan = 0
+    r.conns[c].body_at = 0
+    r.conns[c].continued = false
+    r.conns[c].flight = NONE
+    if r.conns[c].deaf {
+        r.conns[c].deaf = false
+        set_interest(mut r, c)
+    }
+    if !r.conns[c].keep || r.stopping { r.conns[c].closing = true }
+    flush_conn(mut r, c)
+    if r.conns[c].live && r.conns[c].rx.len() > 0 { r.revisit.push(c) }
+}
+
+// Upstream links
+
+/// Registers a place links can connect to and returns its index.
+pub fn add_origin(mut r: Reactor, url: http.Url) -> u64 needs { std.sys.Dns, std.sys.TlsRoots } fails { gateway.config.Startup } {
+    let secure = url.scheme is http.Scheme.Https
+    let addr = gateway.config.resolve(url.host, url.port)?
+    if secure && r.trust == gateway.secure.PLAIN { r.trust = gateway.secure.authorities(r.cfg.extra_authorities)? }
+    let standard = url.port == http.default_port(url.scheme)
+    r.origins.push(gateway.upstream.Origin {
+        host: url.host.clone(),
+        port: url.port,
+        secure,
+        addr,
+        resolved_ns: r.now_ns,
+        authority: if standard { url.host.clone() } else { "${url.host}:${url.port}" },
+    })
+    r.origins.len() - 1
+}
+
+/// Finds the address and prices of every native route. TypeScript keeps serving the ones for which
+/// that fails; they hold their place because routes, targets and prices share positions.
+pub fn add_targets(mut r: Reactor) needs { std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio } {
+    let nothing = gateway.types.Mapping { provider_id: "", external_id: "", input_price: .Some("0"), output_price: .Some("0") }
+    let .Some(unpriced) = gateway.costs.Prices.from_mapping(nothing) else { return }
+    let failed: Vec<str> = []
+    for i in 0..r.routes.len() {
+        let route = r.routes.at(i)
+        let sends = if r.catalogue.provider(route.provider_id) is .Some(p) { p.forwards_safety_identifier } else { false }
+        let target = Target { origin: NONE, path: "", sends_safety_identifier: sends }
+        let prices = gateway.costs.Prices.from_mapping(route.mapping)
+        if prices is .Some(_) && !failed.contains(route.provider_id) && (try http.parse_url(route.url)) is .Ok(url) {
+            for o in 1..std.num.max(1u64, r.origins.len()) {
+                if r.origins[o].host == url.host && r.origins[o].port == url.port { target.origin = o }
+            }
+            if target.origin == NONE {
+                match (try add_origin(mut r, url)) {
+                    .Ok(o) => target.origin = o,
+                    .Err(e) => {
+                        std.sys.Stdio.eprintln("gateway: ${e.message}, so TypeScript serves ${route.provider_id}")
+                        failed.push(route.provider_id.clone())
+                    },
+                }
+            }
+            target.path = url.target.clone()
+        }
+        r.prices.push(prices ?? unpriced)
+        r.targets.push(target)
+    }
+}
+
+/// Takes an idle link to `origin` or dials a new one, for flight `f`. The caller fills `tx` and
+/// calls [[send_link]].
+pub fn open_link(mut r: Reactor, origin: u64, f: u64, timeout_ms: u64) -> Option<u64> needs { std.sys.Net, std.sys.Poll } {
+    let deadline = r.now_ns + timeout_ms * 1_000_000
+    while r.origins[origin].idle.len() > 0 {
+        let last = r.origins[origin].idle.len() - 1
+        let l = r.origins[origin].idle[last]
+        r.origins[origin].idle.truncate(last)
+        if !(r.links[l].phase is .Idle) { continue }
+        r.links[l].reset()
+        r.links[l].phase = .Busy
+        r.links[l].reused = true
+        r.links[l].owner = f
+        r.links[l].owner_gen = r.flights[f].gen
+        r.links[l].deadline_ns = deadline
+        r.flights[f].link = l
+        return .Some(l)
+    }
+    let started = try std.sys.Net.connect_start(r.origins[origin].addr)
+    let (fd, linked): (i32, bool) = match move started {
+        .Ok(.Connected { fd }) => (std.os.into_raw(move fd), true),
+        .Ok(.InProgress { fd }) => (std.os.into_raw(move fd), false),
+        .Err(_) => return .None,
+    }
+    let up = linked && !r.origins[origin].secure
+    let l = if r.free_links.is_empty() {
+        r.links.push(gateway.upstream.Link {})
+        r.links.len() - 1
+    } else {
+        let last = r.free_links.len() - 1
+        let slot = r.free_links[last]
+        r.free_links.truncate(last)
+        slot
+    }
+    r.links[l].reset()
+    r.links[l].fd = fd
+    r.links[l].origin = origin
+    r.links[l].phase = if up { .Busy } else { .Connecting }
+    r.links[l].reused = false
+    r.links[l].owner = f
+    r.links[l].owner_gen = r.flights[f].gen
+    r.links[l].deadline_ns = deadline
+    r.links[l].writing = !up
+    r.flights[f].link = l
+    let token = gateway.net.token(gateway.net.LINK, r.links[l].gen, l)
+    let interest = if up { gateway.net.reads() } else { gateway.net.both() }
+    if !gateway.net.watch(mut r.poll, fd, token, interest, false) {
+        drop_link(mut r, l)
+        return .None
+    }
+    .Some(l)
+}
+
+priv fn link_interest(mut r: Reactor, l: u64) needs { std.sys.Poll } {
+    let interest = if r.links[l].paused {
+        if r.links[l].writing { gateway.net.writes() } else { std.sys.Interest.empty() }
+    } else if r.links[l].writing {
+        gateway.net.both()
+    } else {
+        gateway.net.reads()
+    }
+    let token = gateway.net.token(gateway.net.LINK, r.links[l].gen, l)
+    let _ = gateway.net.watch(mut r.poll, r.links[l].fd, token, interest, true)
+}
+
+/// Writes a link's queued request bytes. Returns `false` when the link has failed.
+pub fn send_link(mut r: Reactor, l: u64) -> bool needs { std.sys.Net, std.sys.Poll } {
+    if r.links[l].phase is .Connecting || r.links[l].phase is .Securing { return true }
+    let wrote = if r.links[l].tls == gateway.secure.PLAIN {
+        gateway.net.drain(r.links[l].fd, mut r.links[l].tx, mut r.links[l].sent)
+    } else {
+        gateway.secure.drain(r.links[l].tls, mut r.links[l].tx)
+    }
+    match wrote {
+        .Moved(_) => {
+            if r.links[l].writing {
+                r.links[l].writing = false
+                link_interest(mut r, l)
+            }
+            true
+        },
+        .Blocked => {
+            if !r.links[l].writing {
+                r.links[l].writing = true
+                link_interest(mut r, l)
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+/// Closes a link and frees its slot. Its flight, if any, is not told.
+pub fn drop_link(mut r: Reactor, l: u64) needs { std.sys.Net, std.sys.Poll } {
+    if r.links[l].phase is .Free { return }
+    let fd = r.links[l].fd
+    gateway.net.unwatch(mut r.poll, fd)
+    if r.links[l].tls == gateway.secure.PLAIN { gateway.net.close(fd) } else { gateway.secure.close(r.links[l].tls) }
+    let f = r.links[l].owner
+    if f != NONE && f < r.flights.len() && r.flights[f].gen == r.links[l].owner_gen && r.flights[f].link == l {
+        r.flights[f].link = NONE
+    }
+    r.links[l].reset()
+    r.links[l].fd = -1
+    r.links[l].tls = gateway.secure.PLAIN
+    r.links[l].gen = gateway.net.next_gen(r.links[l].gen)
+    r.links[l].phase = .Free
+    r.links[l].owner = NONE
+    r.links[l].writing = false
+    r.free_links.push(l)
+}
+
+/// Gives a link back after a complete response, for reuse when the server allows it.
+pub fn release_link(mut r: Reactor, l: u64) needs { std.sys.Net, std.sys.Poll } {
+    if !r.links[l].keep || r.links[l].rx.len() > 0 || r.links[l].tx.len() > 0 || r.links[l].writing || r.stopping {
+        drop_link(mut r, l)
+        return
+    }
+    let f = r.links[l].owner
+    if f != NONE && r.flights[f].gen == r.links[l].owner_gen { r.flights[f].link = NONE }
+    r.links[l].owner = NONE
+    r.links[l].phase = .Idle
+    r.links[l].idle_since_ns = r.now_ns
+    if r.links[l].paused {
+        r.links[l].paused = false
+        link_interest(mut r, l)
+    }
+    let origin = r.links[l].origin
+    r.origins[origin].idle.push(l)
+}
+
+/// Moves a link's TLS handshake on, and sends the request once it is done.
+priv fn shake(mut r: Reactor, l: u64) needs { std.sys.Net, std.sys.Poll } {
+    let state = gateway.secure.advance(r.links[l].tls)
+    if state is .Open {
+        r.links[l].phase = .Busy
+        r.links[l].writing = true
+        if !send_link(mut r, l) { link_failed(mut r, l, .Closed) }
+    } else if state is .Failed {
+        r.links[l].tls = gateway.secure.PLAIN
+        r.links[l].fd = -1
+        link_failed(mut r, l, .Closed)
+    } else if r.links[l].writing != (state is .Sending) {
+        r.links[l].writing = state is .Sending
+        link_interest(mut r, l)
+    }
+}
+
+/// Lets go of a link whose stream said it was done before its response ended, usually because the
+/// last chunk is still on its way. It can be reused once that has arrived, which saves a handshake.
+pub fn drain_link(mut r: Reactor, l: u64) needs { std.sys.Net, std.sys.Poll } {
+    if !(r.links[l].phase is .Busy) || !r.links[l].answered || !r.links[l].keep || r.stopping {
+        drop_link(mut r, l)
+        return
+    }
+    let f = r.links[l].owner
+    if f != NONE && r.flights[f].gen == r.links[l].owner_gen { r.flights[f].link = NONE }
+    r.links[l].owner = NONE
+    r.links[l].deadline_ns = r.now_ns + DRAIN_NS
+}
+
+/// Reads the rest of a drained response.
+priv fn drained(mut r: Reactor, l: u64, got: gateway.net.Io) needs { std.sys.Net, std.sys.Poll } {
+    r.scratch.clear()
+    if got is .Moved(_) && r.links[l].answered {
+        let state = r.links[l].take_body(mut r.scratch)
+        if state is .More && r.scratch.len() < DRAIN_BYTES { return }
+        if state is .Done {
+            release_link(mut r, l)
+            return
+        }
+    }
+    if !(got is .Blocked) { drop_link(mut r, l) }
+}
+
+/// Handles readiness on an upstream link.
+pub fn on_link(mut r: Reactor, l: u64, ev: std.sys.PollEvent) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } {
+    if r.links[l].phase is .Connecting {
+        if !(ev.writable || ev.hangup || ev.error) { return }
+        if !gateway.net.connected(r.links[l].fd) {
+            link_failed(mut r, l, .Closed)
+            return
+        }
+        r.links[l].writing = true
+        let origin = r.links[l].origin
+        if r.origins[origin].secure {
+            r.links[l].phase = .Securing
+            let seed = r.entropy.seed()
+            if gateway.secure.start(r.trust, r.origins[origin].host, r.links[l].fd, seed, std.sys.Clock.wall()) is .Some(session) {
+                r.links[l].tls = session
+            } else {
+                r.links[l].fd = -1
+                link_failed(mut r, l, .Closed)
+                return
+            }
+        } else {
+            r.links[l].phase = .Busy
+        }
+    }
+    if r.links[l].phase is .Securing {
+        shake(mut r, l)
+        return
+    }
+    if ev.writable && r.links[l].writing && !send_link(mut r, l) {
+        link_failed(mut r, l, .Closed)
+        return
+    }
+    if !(ev.readable || ev.hangup || ev.error) { return }
+    if r.links[l].phase is .Idle {
+        // Bytes or a close while idle both mean the server is done with this connection. TLS has
+        // messages of its own, such as session tickets, which do not.
+        if r.links[l].tls != gateway.secure.PLAIN && gateway.secure.read(r.links[l].tls, mut r.links[l].rx) is .Blocked { return }
+        let origin = r.links[l].origin
+        r.origins[origin].idle.retain { x => x != l }
+        drop_link(mut r, l)
+        return
+    }
+    if r.links[l].tls == gateway.secure.PLAIN {
+        if !r.links[l].paused {
+            let got = gateway.net.read(r.links[l].fd, mut r.links[l].rx, gateway.net.READ_BYTES)
+            arrived(mut r, l, got)
+        }
+        return
+    }
+    let gen = r.links[l].gen
+    while r.links[l].gen == gen && r.links[l].phase is .Busy && !r.links[l].paused {
+        let got = gateway.secure.read(r.links[l].tls, mut r.links[l].rx)
+        arrived(mut r, l, got)
+        if !(got is .Moved(_)) { break }
+    }
+}
+
+priv fn arrived(mut r: Reactor, l: u64, got: gateway.net.Io) needs { std.sys.Net, std.sys.Poll } {
+    // A link its flight has let go of has nobody to deliver to.
+    let f = r.links[l].owner
+    if f == NONE {
+        drained(mut r, l, got)
+        return
+    }
+    if r.flights[f].gen != r.links[l].owner_gen || r.flights[f].link != l {
+        drop_link(mut r, l)
+        return
+    }
+    match got {
+        .Moved(_) => {
+            r.links[l].any_byte = true
+            gateway.flight.on_bytes(mut r, l)
+        },
+        .Blocked => {},
+        .Ended => gateway.flight.on_end(mut r, l),
+        .Failed => link_failed(mut r, l, .Reset),
+    }
+}
+
+/// Drops a broken link and tells its flight.
+pub fn link_failed(mut r: Reactor, l: u64, cause: gateway.failure.Cause) needs { std.sys.Net, std.sys.Poll } {
+    let f = r.links[l].owner
+    let gen = r.links[l].owner_gen
+    drop_link(mut r, l)
+    if f != NONE && f < r.flights.len() && r.flights[f].gen == gen && r.flights[f].live {
+        gateway.flight.upstream_failed(mut r, f, cause)
+    }
+}
+
+// Redis
+
+/// Reads replies and hands each one to the request that asked.
+pub fn on_redis(mut r: Reactor, ev: std.sys.PollEvent) needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { gateway.config.Startup } {
+    if !r.redis.connected {
+        if !(ev.writable || ev.hangup || ev.error) { return }
+        if !gateway.net.connected(r.redis.fd) { fail gateway.config.Startup { message: "cannot reach Redis at ${r.cfg.redis.host}:${r.cfg.redis.port}" } }
+        r.redis.connected = true
+        r.redis.up = r.redis.greeting == 0
+        r.redis.blocked = true
+        flush_redis(mut r)?
+        if r.redis.tx.len() == 0 { redis_interest(mut r, false) }
+    }
+    if ev.writable && r.redis.blocked { flush_redis(mut r)? }
+    if !(ev.readable || ev.hangup || ev.error) { return }
+    match gateway.net.read(r.redis.fd, mut r.redis.rx, 262_144) {
+        .Moved(_) => {},
+        .Blocked => return,
+        _ => fail gateway.config.Startup { message: "lost the Redis connection" },
+    }
+    let rx = std.mem.replace(mut r.redis.rx, std.bytes.Bytes.new())
+    let tape = std.mem.replace(mut r.redis.tape, redis.RespTape.new())
+    let at: u64 = 0
+    let broken = false
+    let refused: str = "a reply that cannot be decoded"
+    loop {
+        // A reply that is cut off here is continued on the same tape by the next read.
+        match try r.redis.decoder.decode_tape(rx, mut at, mut tape) {
+            .Err(_) => {
+                broken = true
+                break
+            },
+            .Ok(.NeedMore) => break,
+            .Ok(.Complete(root)) => {
+                if r.redis.next_waiter() is .Some(w) {
+                    if w.kind == gateway.redis_mux.GREETING.kind {
+                        if tape.node(root).kind() is .SimpleError {
+                            refused = std.bytes.to_str(tape.bytes_of(root)) ?? "unreadable error"
+                            broken = true
+                            break
+                        }
+                        r.redis.greeting -= 1
+                        r.redis.up = r.redis.greeting == 0
+                    } else {
+                        gateway.reads.on_reply(mut r, w, tape, root)
+                    }
+                }
+                tape.clear()
+                if at >= rx.len() { break }
+                continue
+            },
+        }
+    }
+    rx.consume(at)
+    r.redis.rx = rx
+    r.redis.tape = tape
+    if broken { fail gateway.config.Startup { message: "Redis answered with $refused" } }
+}
+
+/// Sends the commands queued during this turn.
+pub fn flush_redis(mut r: Reactor) needs { std.sys.Net, std.sys.Poll } fails { gateway.config.Startup } {
+    if r.redis.tx.len() == 0 { return }
+    let blocked = match r.redis.flush() {
+        .Moved(_) => false,
+        .Blocked => true,
+        _ => fail gateway.config.Startup { message: "lost the Redis connection" },
+    }
+    if blocked != r.redis.blocked { redis_interest(mut r, blocked) }
+}
+
+priv fn redis_interest(mut r: Reactor, blocked: bool) needs { std.sys.Poll } {
+    r.redis.blocked = blocked
+    let interest = if blocked { gateway.net.both() } else { gateway.net.reads() }
+    let token = gateway.net.token(gateway.net.REDIS, r.redis.gen, 0)
+    let _ = gateway.net.watch(mut r.poll, r.redis.fd, token, interest, true)
+}
+
+/// Starts connecting to Redis. [[sweep]] tries again every second while it fails.
+pub fn dial_redis(mut r: Reactor) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.Stdio } {
+    if (try r.redis.dial(r.cfg.redis, r.now_ns)) is .Err(e) {
+        lose_redis(mut r, e.message)
+        return
+    }
+    let token = gateway.net.token(gateway.net.REDIS, r.redis.gen, 0)
+    let _ = gateway.net.watch(mut r.poll, r.redis.fd, token, gateway.net.both(), false)
+}
+
+/// Drops the Redis connection. Requests that were waiting for a reply cannot continue here, so they
+/// go to the TypeScript gateway, which has its own connection and its own policy for outages.
+pub fn lose_redis(mut r: Reactor, why: str) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio } {
+    if !r.outage { std.sys.Stdio.eprintln("gateway: $why. TypeScript serves every request until Redis is back") }
+    r.outage = true
+    if r.redis.fd >= 0 {
+        gateway.net.unwatch(mut r.poll, r.redis.fd)
+        gateway.net.close(r.redis.fd)
+    }
+    let lost = r.redis.reset()
+    gateway.reads.fail_all(mut r, lost)
+}
+
+// Housekeeping
+
+/// Once a second: reconnects Redis if needed, ends exchanges past their deadline, drops links idle too long and closes
+/// keep-alive connections nobody used.
+pub fn sweep(mut r: Reactor) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.Stdio } {
+    if r.now_ns - r.swept_ns < SWEEP_NS { return }
+    r.swept_ns = r.now_ns
+    if r.redis.is_dialing() && r.now_ns - r.redis.dialed_ns > REDIS_DIAL_NS { lose_redis(mut r, "Redis does not answer") }
+    if r.redis.fd < 0 { dial_redis(mut r) }
+    if r.outage && r.redis.is_up() {
+        r.outage = false
+        std.sys.Stdio.eprintln("gateway: Redis is back")
+    }
+    for l in 0..r.links.len() {
+        match r.links[l].phase {
+            .Idle => {
+                if r.now_ns - r.links[l].idle_since_ns > LINK_IDLE_NS {
+                    let origin = r.links[l].origin
+                    r.origins[origin].idle.retain { x => x != l }
+                    drop_link(mut r, l)
+                }
+            },
+            .Busy | .Connecting | .Securing => {
+                if r.now_ns > r.links[l].deadline_ns { link_failed(mut r, l, .TimedOut) }
+            },
+            .Free => {},
+        }
+    }
+    for o in 0..r.origins.len() {
+        if r.now_ns - r.origins[o].resolved_ns > ADDRESS_NS {
+            r.origins[o].resolved_ns = r.now_ns
+            r.outbox.push(.Lookup(gateway.pg_lane.Lookup { reactor: r.id, origin: o, host: r.origins[o].host.clone(), port: r.origins[o].port }))
+        }
+    }
+    let quiet = r.cfg.keep_alive_seconds * 1_000_000_000
+    for c in 0..r.conns.len() {
+        if r.conns[c].live && r.conns[c].flight == NONE && (r.stopping || r.now_ns - r.conns[c].seen_ns > quiet) {
+            if r.conns[c].tx.len() == 0 { close_conn(mut r, c) }
+        }
+    }
+    gateway.flight.sweep(mut r)
+}

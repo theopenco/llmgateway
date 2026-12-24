@@ -1,0 +1,1277 @@
+/// Streaming completions: upstream server-sent events in, the client's events out.
+///
+/// Mirrors the read loop of `chat.ts`, `nextSseDataEvent` and `transformOpenaiStreaming` for an
+/// OpenAI-shaped upstream. The caller feeds raw bytes as they arrive, prices the request when
+/// [[feed]] or [[end]] answers `Done`, and then calls [[finish]].
+namespace gateway.stream
+
+/// What the caller has to do after a chunk.
+@derive(Copy, Eq, Show)
+pub enum Progress {
+    /// Send what was appended and read on.
+    More,
+    /// The same, and this chunk brought the first text: stamp the time to first token.
+    FirstToken,
+    /// The upstream is finished. `usage` is final: compute the costs, then call [[finish]].
+    /// [[Stream.first_token]] tells whether text was ever seen, also when it came in this chunk.
+    Done,
+    /// Only TypeScript handles this and the client has nothing yet: hand the request over. Nothing
+    /// was appended.
+    Defer,
+    /// The same after the client already got events, or the stream broke. Send what was appended, then
+    /// what [[push_failure]] appends.
+    Failed,
+}
+
+/// One upstream stream. Reuse nothing: a stream serves one request.
+pub struct Stream {
+    /// Milliseconds since the epoch, for events that carry no `id` or `created` of their own. Set it
+    /// before [[feed]].
+    pub now_ms: i64 = 0,
+    /// How the provider's events are read. Set it before the first [[feed]].
+    pub traits: gateway.types.Traits = gateway.types.Traits {},
+    /// All text so far, unescaped.
+    pub content: std.bytes.Bytes,
+    /// All refusal text so far.
+    pub refusal: std.bytes.Bytes,
+    /// All reasoning so far, unescaped.
+    pub reasoning: std.bytes.Bytes,
+    /// As logged; `stop` when the upstream sent `[DONE]` without one.
+    pub finish_reason: Option<str> = .None,
+    /// Final once [[feed]] or [[end]] answered `Done`, estimates included.
+    pub usage: gateway.types.Usage = gateway.types.Usage {},
+    pub first_token: bool = false,
+    /// Why the stream was deferred or failed.
+    pub fault: Option<gateway.completion.Fault> = .None,
+    /// `provider/model`, written over the upstream's model name.
+    priv label: str,
+    priv prompt_estimate: u64,
+    priv next_id: u64 = 0,
+    /// Upstream bytes that do not form a whole event yet, with `\n` line ends.
+    priv pending: std.bytes.Bytes,
+    priv started: bool = false,
+    priv after_cr: bool = false,
+    priv malformed: bool = false,
+    priv saw_done: bool = false,
+    /// The stream has given its last answer: `Done`, `Defer` or `Failed`. Later bytes are ignored.
+    priv over: bool = false,
+    priv template: Template,
+    /// Whether an event brought tool calls, even ones too bare to keep.
+    priv saw_calls: bool = false,
+    priv calls: Vec<ToolCall> = [],
+    /// Whether the upstream sent `[DONE]` without a finish reason.
+    priv assumed_reason: bool = false,
+}
+
+/// A tool call, put together from its pieces.
+priv struct ToolCall {
+    /// Empty when the provider sent none.
+    id: std.bytes.Bytes,
+    index: Index,
+    name: std.bytes.Bytes,
+    arguments: std.bytes.Bytes,
+    state: Arguments,
+    /// The logged JSON on both sides of the arguments' value.
+    head: std.bytes.Bytes,
+    tail: std.bytes.Bytes,
+}
+
+/// JavaScript tells a missing `index` from null when it looks for the call a piece belongs to.
+@derive(Copy, Eq)
+priv enum Index { Absent, Null, At(f64) }
+
+@derive(Copy, Eq)
+priv enum Arguments {
+    /// The call has a `function` without `arguments`.
+    Absent,
+    Null,
+    Text,
+    /// The call has no `function` to hold any.
+    Homeless,
+}
+
+/// How the last plain text event was written. An event with the same bytes around its text is
+/// written by copying, without parsing it.
+///
+/// Sound because both holes are whole JSON string bodies in the parsed event, so replacing one with
+/// another valid body changes that string and nothing else.
+priv struct Template {
+    ready: bool = false,
+    /// Whether the event ends with OpenAI's `obfuscation` padding, a second hole.
+    padded: bool = false,
+    head_in: std.bytes.Bytes,
+    middle_in: std.bytes.Bytes,
+    tail_in: std.bytes.Bytes,
+    head_out: std.bytes.Bytes,
+    middle_out: std.bytes.Bytes,
+    tail_out: std.bytes.Bytes,
+}
+
+/// Where the holes ended up in the output of a parsed event.
+@derive(Copy)
+priv struct Holes {
+    text_from: u64 = 0,
+    text_to: u64 = 0,
+    padding_from: u64 = 0,
+    padding_to: u64 = 0,
+}
+
+/// TypeScript gives up on an event this large.
+priv const MAX_PENDING: u64 = 52_428_800
+
+/// Up to this size an unfinished event is scanned again with every chunk.
+priv const SCAN_ALWAYS: u64 = 65_536
+
+/// The line TypeScript writes every 15 seconds while a stream is open.
+pub const KEEPALIVE: str = ": ping\n"
+
+/// A stream whose events are relabelled `label`. `prompt_tokens_estimate` stands in when the
+/// upstream reports no prompt tokens.
+pub fn Stream.new(move label: str, prompt_tokens_estimate: u64) -> Stream {
+    Stream {
+        content: std.bytes.Bytes.with_capacity(1024)
+        refusal: std.bytes.Bytes.new()
+        reasoning: std.bytes.Bytes.new()
+        label: move label
+        prompt_estimate: prompt_tokens_estimate
+        pending: std.bytes.Bytes.new()
+        template: Template {
+            head_in: std.bytes.Bytes.new()
+            middle_in: std.bytes.Bytes.new()
+            tail_in: std.bytes.Bytes.new()
+            head_out: std.bytes.Bytes.new()
+            middle_out: std.bytes.Bytes.new()
+            tail_out: std.bytes.Bytes.new()
+        }
+    }
+}
+
+/// Whether the upstream ended its stream with `[DONE]`.
+pub fn Stream.is_done(s: Stream) -> bool { s.saw_done }
+
+// ---------------------------------------------------------------------------
+// Feeding
+// ---------------------------------------------------------------------------
+
+/// Takes the next upstream bytes, split anywhere, and appends the client's events for them.
+pub fn feed(mut s: Stream, chunk: [u8], mut out: std.bytes.Bytes) -> Progress {
+    advance(mut s, chunk, false, mut out)
+}
+
+/// The upstream closed the connection. Answers `Done` when a finish reason was seen, although
+/// `[DONE]` never came.
+pub fn end(mut s: Stream, mut out: std.bytes.Bytes) -> Progress {
+    advance(mut s, b"", true, mut out)
+}
+
+priv fn advance(mut s: Stream, chunk: [u8], at_end: bool, mut out: std.bytes.Bytes) -> Progress {
+    if s.over { return .More }
+    let sent_before = s.next_id > 0
+    let had_text = s.first_token
+    let mark = out.len()
+    take(mut s, chunk, at_end, mut out)
+    if (at_end || s.saw_done) && s.fault is .None { s.fault = verdict(s) }
+    if s.fault is .Some(_) {
+        s.over = true
+        if sent_before { return .Failed }
+        out.truncate(mark)
+        s.next_id = 0
+        return .Defer
+    }
+    if s.saw_done || at_end {
+        s.over = true
+        settle(mut s)
+        return .Done
+    }
+    if s.first_token && !had_text { .FirstToken } else { .More }
+}
+
+/// Splits off whole events. Bytes that need more stay in `pending`.
+priv fn take(mut s: Stream, chunk: [u8], at_end: bool, mut out: std.bytes.Bytes) {
+    let plain = s.started && !s.after_cr && s.pending.len() == 0 && std.bytes.find_byte_opt(chunk, '\r') is .None
+    if plain && !at_end {
+        let used = scan(mut s, chunk, false, mut out)
+        s.pending.push_bytes(chunk[used..])
+        return
+    }
+    normalize(mut s, chunk)
+    if !s.started && !start(mut s, at_end) { return }
+    if s.pending.len() > MAX_PENDING {
+        s.fault = .Some(.Unsupported)
+        return
+    }
+    if s.pending.len() > SCAN_ALWAYS && !at_end && !may_complete(chunk) { return }
+    let pending = std.mem.replace(mut s.pending, std.bytes.Bytes.new())
+    let used = scan(mut s, pending, at_end, mut out)
+    pending.consume(used)
+    s.pending = move pending
+}
+
+/// Whether a chunk can finish the event before it: only a line end or a closing bracket does.
+priv fn may_complete(chunk: [u8]) -> bool {
+    if std.bytes.find_any2(chunk, '\n', '\r') is .Some(_) { return true }
+    let seen = std.bytes.trim_ascii_end(chunk)
+    if seen.len() == 0 { return false }
+    let last = seen[seen.len() - 1]
+    last == '}' || last == ']'
+}
+
+/// Appends `chunk` to `pending` with `\r\n` and a lone `\r` as `\n`.
+priv fn normalize(mut s: Stream, chunk: [u8]) {
+    let from: u64 = 0
+    if s.after_cr && chunk.len() > 0 {
+        s.after_cr = false
+        if chunk[0] == '\n' { from = 1 }
+    }
+    while from < chunk.len() {
+        let cr = std.bytes.find_byte(chunk, from, chunk.len(), '\r')
+        s.pending.push_bytes(chunk[from..cr])
+        if cr == chunk.len() { return }
+        s.pending.push_byte('\n')
+        from = cr + 1
+        if from == chunk.len() {
+            s.after_cr = true
+        } else if chunk[from] == '\n' {
+            from += 1
+        }
+    }
+}
+
+/// Drops a byte order mark. False while the first bytes could still become one.
+priv fn start(mut s: Stream, at_end: bool) -> bool {
+    let mark: [u8; 3] = b"\xef\xbb\xbf"
+    let seen = s.pending.len()
+    if seen < 3 && !at_end && std.bytes.starts_with(mark, s.pending) { return false }
+    s.started = true
+    if std.bytes.starts_with(s.pending, mark) { s.pending.consume(3) }
+    true
+}
+
+/// Handles every whole event in `data` and returns how many bytes it is done with.
+priv fn scan(mut s: Stream, data: [u8], at_end: bool, mut out: std.bytes.Bytes) -> u64 {
+    let at: u64 = 0
+    let size = data.len()
+    while at < size && !s.saw_done && s.fault is .None {
+        let line_end = std.bytes.find_byte(data, at, size, '\n')
+        if !std.bytes.starts_with(data[at..], b"data:") {
+            if line_end == size { break }
+            at = line_end + 1
+            continue
+        }
+        // JavaScript also trims spaces outside ASCII. A line padded with those fails as malformed.
+        let value = std.bytes.trim_ascii(data[(at + 5)..line_end])
+        if value.len() == 0 {
+            if line_end == size { break }
+            at = line_end + 1
+            continue
+        }
+        if looks_whole(value) && event(mut s, value, mut out) {
+            at = line_end
+            continue
+        }
+        if s.fault is .Some(_) || line_end == size { break }
+        let blank = find_blank_line(data, line_end)
+        if blank == line_end {
+            settle_text(mut s, value)
+            at = line_end
+            continue
+        }
+        if !joined_event(mut s, data[at..blank], blank == size, mut out) { break }
+        at = blank
+    }
+    at
+}
+
+/// Whether text starts and ends like a JSON object or array.
+priv fn looks_whole(value: [u8]) -> bool {
+    let first = value[0]
+    let last = value[value.len() - 1]
+    (first == '{' && last == '}') || (first == '[' && last == ']')
+}
+
+/// Offset of the next empty line at or after `from`, or the end of `data`.
+priv fn find_blank_line(data: [u8], from: u64) -> u64 {
+    std.bytes.find(data, from, data.len(), b"\n\n")
+}
+
+/// An event over several lines: raw JSON with line breaks, or `data:` fields to join.
+/// False when it needs more bytes.
+priv fn joined_event(mut s: Stream, frame: [u8], open: bool, mut out: std.bytes.Bytes) -> bool {
+    let fields = std.bytes.Bytes.new()
+    let raw = true
+    let from: u64 = 0
+    while from < frame.len() {
+        let line_end = std.bytes.find_byte(frame, from, frame.len(), '\n')
+        let line = frame[from..line_end]
+        if std.bytes.starts_with(line, b"data:") {
+            if from > 0 {
+                raw = false
+                fields.push_byte('\n')
+            }
+            fields.push_bytes(std.bytes.trim_ascii_start(line[5..]))
+        } else if line.len() > 0 && line[0] == ':' {
+            raw = false
+        }
+        from = line_end + 1
+    }
+    let whole = std.bytes.trim_ascii(frame[5..])
+    if raw && whole.len() > 0 && looks_whole(whole) && event(mut s, whole, mut out) { return true }
+    if s.fault is .Some(_) { return true }
+    let joined = std.bytes.trim_ascii(fields)
+    if joined.len() > 0 && looks_whole(joined) && event(mut s, joined, mut out) { return true }
+    if s.fault is .Some(_) { return true }
+    if open { return false }
+    settle_text(mut s, joined)
+    true
+}
+
+/// A whole event that is not JSON: the end marker, or damage TypeScript reports once the stream ends.
+priv fn settle_text(mut s: Stream, value: [u8]) {
+    if std.bytes.eq(value, b"[DONE]") { s.saw_done = true } else { s.malformed = true }
+}
+
+/// Handles one JSON payload. False when it is not JSON.
+priv fn event(mut s: Stream, value: [u8], mut out: std.bytes.Bytes) -> bool {
+    if s.template.ready && copy_event(mut s, value, mut out) { return true }
+    let doc = std.json.Doc.parse_bytes_with(value, gateway.completion.STRICT) catch {
+        std.json.Bad { .. } => return is_foreign_text(mut s, value)
+    }
+    let mark = out.len()
+    let holes = Holes {}
+    let plain = parsed_event(mut s, doc.root(), mut out, mut holes) catch {
+        fault => {
+            out.truncate(mark)
+            s.fault = .Some(fault)
+            if fault is .UpstreamFailure { s.finish_reason = failed_reason(doc.root()) }
+            false
+        }
+    }
+    s.template.ready = plain && learn(mut s.template, value, doc.root(), out.view_of()[mark..], mark, holes)
+    true
+}
+
+/// Whether a payload is JSON to JavaScript alone: it keeps half a surrogate pair and replaces broken
+/// UTF-8, and Blood text holds neither. Such a stream stops here.
+priv fn is_foreign_text(mut s: Stream, value: [u8]) -> bool {
+    let text = std.text.from_utf8_lossy(value)
+    let _ = std.json.Doc.parse(text) catch { std.json.Bad { .. } => return false }
+    s.fault = .Some(.Unsupported)
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Copied events
+// ---------------------------------------------------------------------------
+
+/// Remembers the bytes around the text of the event just written. False when they do not pin the
+/// text down beyond doubt.
+priv fn learn(mut t: Template, value: [u8], root: std.json.DocNode, written: [u8], mark: u64, holes: Holes) -> bool {
+    // Exactly one `content"` and no escape outside the holes: that key is `delta.content`.
+    let key: [u8; 8] = b"content\""
+    let found = std.bytes.find(value, 0, value.len(), key)
+    if found == value.len() || std.bytes.find(value, found + 8, value.len(), key) != value.len() { return false }
+    let text_from = found + 10
+    if found == 0 || text_from > value.len() || value[found - 1] != '"' || value[found + 8] != ':' || value[found + 9] != '"' { return false }
+    let .Some(text_to) = string_end(value, text_from) else { return false }
+    if std.bytes.find_byte_opt(value[..text_from], '\\') is .Some(_) { return false }
+    let middle_to = value.len()
+    let padding_to = value.len()
+    let padding: [u8; 15] = b"\"obfuscation\":\""
+    if root.get("obfuscation") is .Some(node) && node.is_str() {
+        let start = std.bytes.find(value, text_to, value.len(), padding)
+        if start == value.len() || std.bytes.find(value, 0, value.len(), padding) != start { return false }
+        middle_to = start + 15
+        if std.bytes.find(value, middle_to, value.len(), b"obfuscation\"") != value.len() { return false }
+        let .Some(stop) = string_end(value, middle_to) else { return false }
+        padding_to = stop
+    }
+    if std.bytes.find_byte_opt(value[text_to..middle_to], '\\') is .Some(_) { return false }
+    if std.bytes.find_byte_opt(value[padding_to..], '\\') is .Some(_) { return false }
+    t.padded = middle_to < value.len()
+    set(mut t.head_in, value[..text_from])
+    set(mut t.middle_in, value[text_to..middle_to])
+    set(mut t.tail_in, value[padding_to..])
+    // The id line that ends every event is written afresh.
+    let id_from = std.bytes.rfind(written, b"\nid: ") ?? written.len()
+    set(mut t.head_out, written[..(holes.text_from - mark)])
+    if t.padded {
+        set(mut t.middle_out, written[(holes.text_to - mark)..(holes.padding_from - mark)])
+        set(mut t.tail_out, written[(holes.padding_to - mark)..id_from])
+    } else {
+        set(mut t.middle_out, written[(holes.text_to - mark)..id_from])
+        t.tail_out.clear()
+    }
+    true
+}
+
+priv fn set(mut b: std.bytes.Bytes, value: [u8]) {
+    b.clear()
+    b.push_bytes(value)
+}
+
+/// Offset of the quote that closes the JSON string body starting at `from`.
+priv fn string_end(value: [u8], from: u64) -> Option<u64> {
+    let at = std.json.find_escape(value, from)
+    while at < value.len() {
+        if value[at] == '"' { return .Some(at) }
+        if value[at] != '\\' || at + 1 >= value.len() { return .None }
+        at = std.json.find_escape(value, at + 2)
+    }
+    .None
+}
+
+/// Writes an event by copying around its text. False, with nothing written, when it does not match.
+priv fn copy_event(mut s: Stream, value: [u8], mut out: std.bytes.Bytes) -> bool {
+    if !std.bytes.starts_with(value, s.template.head_in) { return false }
+    let from = s.template.head_in.len()
+    let escaped = false
+    let to = std.json.find_escape(value, from)
+    // Escapes that JSON.stringify writes the same way stay as they are.
+    while to < value.len() && value[to] != '"' {
+        if value[to] != '\\' || to + 1 >= value.len() || !is_kept_escape(value[to + 1]) { return false }
+        escaped = true
+        to = std.json.find_escape(value, to + 2)
+    }
+    if to >= value.len() { return false }
+    let text = value[from..to]
+    let rest = value[to..]
+    let padding: [u8] = b""
+    if s.template.padded {
+        if !std.bytes.starts_with(rest, s.template.middle_in) { return false }
+        let start = s.template.middle_in.len()
+        let stop = std.json.find_escape(rest, start)
+        if !std.bytes.eq(rest[stop..], s.template.tail_in) { return false }
+        padding = rest[start..stop]
+        if !std.bytes.is_valid_utf8(padding) { return false }
+    } else if !std.bytes.eq(rest, s.template.middle_in) {
+        return false
+    }
+    if !std.bytes.is_valid_utf8(text) { return false }
+    out.push_bytes(s.template.head_out)
+    out.push_bytes(text)
+    out.push_bytes(s.template.middle_out)
+    if s.template.padded {
+        out.push_bytes(padding)
+        out.push_bytes(s.template.tail_out)
+    }
+    push_id(mut s, mut out)
+    if escaped { push_unescaped(mut s.content, text) } else { s.content.push_bytes(text) }
+    if text.len() > 0 { s.first_token = true }
+    true
+}
+
+priv fn is_kept_escape(c: u8) -> bool {
+    c == 'n' || c == '"' || c == '\\' || c == 't' || c == 'r' || c == 'b' || c == 'f'
+}
+
+priv fn push_unescaped(mut out: std.bytes.Bytes, text: [u8]) {
+    let from: u64 = 0
+    while from < text.len() {
+        let at = std.bytes.find_byte(text, from, text.len(), '\\')
+        out.push_bytes(text[from..at])
+        if at + 1 >= text.len() { return }
+        let c = text[at + 1]
+        let plain: u8 = match c {
+            'n' => 10,
+            't' => 9,
+            'r' => 13,
+            'b' => 8,
+            'f' => 12,
+            _ => c,
+        }
+        out.push_byte(plain)
+        from = at + 2
+    }
+}
+
+/// Ends an event with the next id, as Hono's `writeSSE` does.
+priv fn push_id(mut s: Stream, mut out: std.bytes.Bytes) {
+    out.push_str("\nid: ")
+    out.push_u64(s.next_id)
+    out.push_str("\n\n")
+    s.next_id += 1
+}
+
+// ---------------------------------------------------------------------------
+// Parsed events
+// ---------------------------------------------------------------------------
+
+/// Checks, writes and accounts for one event. Answers whether it was plain text that a [[Template]]
+/// may stand for.
+priv fn parsed_event(mut s: Stream, root: std.json.DocNode, mut out: std.bytes.Bytes, mut holes: Holes) -> bool fails { gateway.completion.Fault } {
+    if !root.is_object() { fail .Unsupported }
+    if root.get("error") is .Some(error) && (error.is_object() || error.is_array()) { fail .Error }
+    // A typed event or a `response` belongs to the Responses API.
+    if !gateway.completion.is_regular(root) || gateway.completion.is_truthy(root.get("type"))
+        || gateway.completion.is_truthy(root.get("response")) || gateway.completion.is_truthy(root.get("web_search")) {
+        fail .Unsupported
+    }
+    if s.traits.reads_service_tier && gateway.completion.is_priced_tier(root) { fail .ServiceTier }
+    let usage: Option<std.json.DocNode> = .None
+    let counts = gateway.types.Usage {}
+    if root.get("usage") is .Some(node) && gateway.completion.is_truthy(.Some(node)) {
+        counts = gateway.completion.read_usage(node)?
+        usage = .Some(node)
+    }
+    let forwards_usage = if usage is .Some(node) { has_core_counts(node) } else { false }
+    let choices = list_choices(root, forwards_usage)?
+    let plain = usage is .None && s.usage.prompt_tokens is .None && s.usage.completion_tokens is .None && s.finish_reason is .None
+    if choices is .Some(list) {
+        plain = plain && list.len() == 1
+        let items = list.elems()
+        while items.next(list) is .Some(choice) {
+            plain = check_choice(choice)? && plain
+            // TypeScript would rename `stop` for each of several choices on its own.
+            if s.traits.renames_tool_stops && list.len() > 1 && has_calls(choice) { fail .Unsupported }
+        }
+        // TypeScript looks for calls in the first choice alone. Only one is ever asked for.
+        if list.at(0) is .Some(choice) && has_calls(choice) && choice.get("delta") is .Some(delta) && delta.get("tool_calls") is .Some(calls) {
+            collect_calls(mut s, calls)?
+        }
+    } else {
+        plain = false
+    }
+    push_event(mut s, root, choices, forwards_usage, mut out, mut holes)
+    if choices is .Some(list) { collect(mut s, list) }
+    if usage is .Some(node) { count_usage(mut s, node, counts, forwards_usage) }
+    if (usage is .None || counts.total_tokens is .None) && s.usage.prompt_tokens is .Some(prompt) && s.usage.completion_tokens is .Some(completion) {
+        s.usage.total_tokens = .Some(prompt + completion)
+    }
+    if s.finish_reason is .Some(_) { estimate(mut s) }
+    plain
+}
+
+/// The choices, or `None` when a usage event left them out and the client gets an empty list.
+priv fn list_choices(root: std.json.DocNode, forwards_usage: bool) -> Option<std.json.DocNode> from { root } fails { gateway.completion.Fault } {
+    let listed = if root.get("choices") is .Some(node) { node.is_array() } else { false }
+    let .Some(node) = root.get("choices") else {
+        if !forwards_usage || has_flat_choice(root) { fail .Unsupported }
+        return .None
+    }
+    if listed && node.len() > 0 { return .Some(node) }
+    if (!listed && !forwards_usage) || has_flat_choice(root) { fail .Unsupported }
+    if listed { .Some(node) } else { .None }
+}
+
+priv fn has_flat_choice(root: std.json.DocNode) -> bool {
+    gateway.completion.is_truthy(root.get("finish_reason")) || gateway.completion.is_truthy(root.get("delta"))
+        || gateway.completion.is_truthy(root.get("content")) || gateway.completion.is_truthy(root.get("tool_calls"))
+}
+
+/// Whether a usage object has both counts a client needs; without them it is sent as null.
+priv fn has_core_counts(usage: std.json.DocNode) -> bool {
+    let prompt = gateway.completion.present(usage, "prompt_tokens")
+    let completion = gateway.completion.present(usage, "completion_tokens")
+    prompt is .Some(_) && completion is .Some(_)
+}
+
+/// Refuses a choice only TypeScript handles. Answers whether it is nothing but text.
+priv fn check_choice(choice: std.json.DocNode) -> bool fails { gateway.completion.Fault } {
+    if !choice.is_object() || !gateway.completion.is_regular(choice) { fail .Unsupported }
+    let unfinished = true
+    if gateway.completion.present(choice, "finish_reason") is .Some(node) {
+        let .Some(reason) = node.as_str() else { fail .Unsupported }
+        if gateway.completion.is_upstream_failure(reason) { fail .UpstreamFailure }
+        unfinished = false
+    }
+    let .Some(delta) = gateway.completion.present(choice, "delta") else { return false }
+    if !delta.is_object() || !gateway.completion.is_regular(delta) { fail .Unsupported }
+    let calls_tools = false
+    if gateway.completion.present(delta, "tool_calls") is .Some(calls) {
+        if !calls.is_array() { fail .Unsupported }
+        let items = calls.elems()
+        while items.next(calls) is .Some(call) { check_call(call)? }
+        calls_tools = calls.len() > 0
+    }
+    if gateway.completion.present(delta, "annotations") is .Some(list) && list.len() > 0 { fail .Unsupported }
+    // Typed chunks, which only thinking Mistral models stream.
+    if delta.get("content") is .Some(node) && node.is_array() { fail .Unsupported }
+    for name in ["reasoning", "reasoning_content"] {
+        if delta.get(name) is .Some(node) && gateway.completion.is_truthy(.Some(node)) && !node.is_str() { fail .Unsupported }
+    }
+    for name in ["reasoning_details", "anthropic_text_block_start", "anthropic_citation", "anthropic_native_blocks"] {
+        if gateway.completion.is_truthy(delta.get(name)) { fail .Unsupported }
+    }
+    let refused = if delta.get("refusal") is .Some(node) { node.is_str() && node.len() > 0 } else { false }
+    let has_text = if delta.get("content") is .Some(node) { node.is_str() } else { false }
+    unfinished && has_text && !refused && !calls_tools && thought_in(delta) is .None
+}
+
+/// Refuses a piece of a tool call that JavaScript would make something odd of.
+priv fn check_call(call: std.json.DocNode) fails { gateway.completion.Fault } {
+    if !call.is_object() || !gateway.completion.is_regular(call) || !is_text_or_none(call, "id") { fail .Unsupported }
+    if gateway.completion.present(call, "index") is .Some(index) && !index.is_number() { fail .Unsupported }
+    if gateway.completion.present(call, "function") is .Some(function) {
+        if !function.is_object() || !gateway.completion.is_regular(function) { fail .Unsupported }
+        if !is_text_or_none(function, "name") || !is_text_or_none(function, "arguments") { fail .Unsupported }
+    }
+}
+
+priv fn is_text_or_none(node: std.json.DocNode, key: str) -> bool {
+    if gateway.completion.present(node, key) is .Some(value) { value.is_str() } else { true }
+}
+
+priv fn has_calls(choice: std.json.DocNode) -> bool {
+    let .Some(delta) = gateway.completion.present(choice, "delta") else { return false }
+    let .Some(calls) = gateway.completion.present(delta, "tool_calls") else { return false }
+    calls.len() > 0
+}
+
+/// The reasoning in a delta, under whichever name: `reasoning || ...` of
+/// `reasoning ?? reasoning_content`, so an empty first one hides the second.
+priv fn thought_in(delta: std.json.DocNode) -> Option<std.json.DocNode> from { delta } {
+    let found = gateway.completion.present(delta, "reasoning")
+    if found is .None { found = gateway.completion.present(delta, "reasoning_content") }
+    if found is .Some(node) && node.is_str() && node.len() > 0 { return .Some(node) }
+    .None
+}
+
+/// Whether the client gets a delta's reasoning as its content: the model does not reason, so the
+/// text is the answer.
+priv fn answers_in_reasoning(traits: gateway.types.Traits, delta: std.json.DocNode) -> bool {
+    !traits.reasoning && thought_in(delta) is .Some(_) && !gateway.completion.is_truthy(delta.get("content"))
+}
+
+/// The client's name for a finish reason OpenAI does not have.
+priv fn renamed(reason: str) -> Option<view str> from {} {
+    match reason {
+        "end_turn" => .Some("stop"),
+        "tool_use" => .Some("tool_calls"),
+        "model_length" => .Some("length"),
+        "sensitive" => .Some("content_filter"),
+        _ => .None,
+    }
+}
+
+/// The first finish reason that means the upstream gave up.
+priv fn failed_reason(root: std.json.DocNode) -> Option<str> {
+    let .Some(choices) = root.get("choices") else { return .None }
+    let items = choices.elems()
+    while items.next(choices) is .Some(choice) {
+        let .Some(node) = choice.get("finish_reason") else { continue }
+        let .Some(reason) = node.as_str() else { continue }
+        if gateway.completion.is_upstream_failure(reason) { return .Some(move reason) }
+    }
+    .None
+}
+
+/// `{ ...event, id, created, model, object, choices, usage }`: known keys keep their place, missing
+/// ones follow in this order.
+priv fn push_event(mut s: Stream, root: std.json.DocNode, choices: Option<std.json.DocNode>, forwards_usage: bool, mut out: std.bytes.Bytes, mut holes: Holes) {
+    out.push_str("data: {")
+    let first = true
+    let fields = root.fields()
+    while fields.next(root) is .Some(field) {
+        gateway.completion.push_key(mut out, field.key(), mut first)
+        if field.key_eq("choices") {
+            push_choices(mut out, s.traits, s.traits.renames_tool_stops && s.saw_calls, choices, mut holes)
+        } else if field.key_eq("model") {
+            gateway.js.push_str(mut out, s.label)
+        } else if field.key_eq("object") {
+            out.push_str("\"chat.completion.chunk\"")
+        } else if field.key_eq("id") && field.value.is_null() {
+            push_generated_id(mut out, s.now_ms)
+        } else if field.key_eq("created") && field.value.is_null() {
+            out.push_i64(s.now_ms / 1000)
+        } else if field.key_eq("usage") && gateway.completion.is_truthy(.Some(field.value)) {
+            if forwards_usage { push_usage(mut out, field.value) } else { out.push_str("null") }
+        } else if field.key_eq("obfuscation") {
+            push_hole(mut out, field.value, mut holes.padding_from, mut holes.padding_to)
+        } else {
+            gateway.completion.push_value(mut out, field.value)
+        }
+    }
+    if root.get("id") is .None {
+        gateway.completion.push_key(mut out, "id", mut first)
+        push_generated_id(mut out, s.now_ms)
+    }
+    if root.get("created") is .None {
+        gateway.completion.push_key(mut out, "created", mut first)
+        out.push_i64(s.now_ms / 1000)
+    }
+    if root.get("model") is .None {
+        gateway.completion.push_key(mut out, "model", mut first)
+        gateway.js.push_str(mut out, s.label)
+    }
+    if root.get("object") is .None {
+        gateway.completion.push_key(mut out, "object", mut first)
+        out.push_str("\"chat.completion.chunk\"")
+    }
+    if root.get("choices") is .None {
+        gateway.completion.push_key(mut out, "choices", mut first)
+        out.push_str("[]")
+    }
+    out.push_byte('}')
+    push_id(mut s, mut out)
+}
+
+priv fn push_generated_id(mut out: std.bytes.Bytes, now_ms: i64) {
+    out.push_str("\"chatcmpl-")
+    out.push_i64(now_ms)
+    out.push_byte('"')
+}
+
+/// Appends a value and notes where its string body starts and ends in `out`.
+priv fn push_hole(mut out: std.bytes.Bytes, value: std.json.DocNode, mut from: u64, mut to: u64) {
+    from = out.len() + 1
+    gateway.completion.push_value(mut out, value)
+    to = out.len() - 1
+}
+
+/// `renames_stop` turns the finish reason `stop` into `tool_calls`.
+priv fn push_choices(mut out: std.bytes.Bytes, traits: gateway.types.Traits, renames_stop: bool, choices: Option<std.json.DocNode>, mut holes: Holes) {
+    out.push_byte('[')
+    if choices is .Some(list) {
+        let items = list.elems()
+        let first_choice = true
+        while items.next(list) is .Some(choice) {
+            if !first_choice { out.push_byte(',') }
+            // TypeScript renames the first choice's finish reason alone.
+            let other_reason: Option<view str> = if first_choice && traits.maps_stream_finish_reasons
+                && choice.get("finish_reason") is .Some(node) && node.as_str() is .Some(reason) {
+                if renames_stop && reason == "stop" { .Some("tool_calls") } else { renamed(reason) }
+            } else {
+                .None
+            }
+            first_choice = false
+            out.push_byte('{')
+            let first = true
+            let fields = choice.fields()
+            while fields.next(choice) is .Some(field) {
+                gateway.completion.push_key(mut out, field.key(), mut first)
+                if field.key_eq("delta") && field.value.is_object() {
+                    push_delta(mut out, traits, field.value, mut holes)
+                } else if field.key_eq("finish_reason") && other_reason is .Some(reason) {
+                    gateway.js.push_str(mut out, reason)
+                } else {
+                    gateway.completion.push_value(mut out, field.value)
+                }
+            }
+            out.push_byte('}')
+        }
+    }
+    out.push_byte(']')
+}
+
+/// `{ ...call }`. With `completes` also a missing `type` and `function`, which clients always get.
+/// Notes where the value of `arguments` stands, or would, and what it is.
+priv fn push_call(mut out: std.bytes.Bytes, call: std.json.DocNode, completes: bool, mut from: u64, mut to: u64) -> Arguments {
+    let state: Arguments = .Homeless
+    out.push_byte('{')
+    let first = true
+    let fields = call.fields()
+    while fields.next(call) is .Some(field) {
+        gateway.completion.push_key(mut out, field.key(), mut first)
+        if field.key_eq("function") && (completes || field.value.is_object()) {
+            state = push_function(mut out, .Some(field.value), mut from, mut to)
+        } else if field.key_eq("type") && completes && field.value.is_null() {
+            out.push_str("\"function\"")
+        } else {
+            gateway.completion.push_value(mut out, field.value)
+        }
+    }
+    if completes && call.get("type") is .None {
+        gateway.completion.push_key(mut out, "type", mut first)
+        out.push_str("\"function\"")
+    }
+    if completes && call.get("function") is .None {
+        gateway.completion.push_key(mut out, "function", mut first)
+        state = push_function(mut out, .None, mut from, mut to)
+    }
+    out.push_byte('}')
+    state
+}
+
+priv fn push_function(mut out: std.bytes.Bytes, function: Option<std.json.DocNode>, mut from: u64, mut to: u64) -> Arguments {
+    let state: Arguments = .Absent
+    out.push_byte('{')
+    if function is .Some(node) && node.is_object() {
+        let first = true
+        let fields = node.fields()
+        while fields.next(node) is .Some(field) {
+            gateway.completion.push_key(mut out, field.key(), mut first)
+            if field.key_eq("arguments") {
+                from = out.len()
+                state = if field.value.is_null() { .Null } else { .Text }
+            }
+            gateway.completion.push_value(mut out, field.value)
+            if field.key_eq("arguments") { to = out.len() }
+        }
+    }
+    if state == .Absent {
+        from = out.len()
+        to = from
+    }
+    out.push_byte('}')
+    state
+}
+
+/// The delta with a role and its reasoning under `reasoning`, and without an empty `tool_calls`.
+priv fn push_delta(mut out: std.bytes.Bytes, traits: gateway.types.Traits, delta: std.json.DocNode, mut holes: Holes) {
+    let thought = thought_in(delta)
+    let answers = answers_in_reasoning(traits, delta)
+    out.push_byte('{')
+    let first = true
+    let fields = delta.fields()
+    while fields.next(delta) is .Some(field) {
+        if field.key_eq("tool_calls") && field.value.is_array() && field.value.len() == 0 { continue }
+        if thought is .Some(_) && (field.key_eq("reasoning_content") || field.key_eq("reasoning_details")) { continue }
+        gateway.completion.push_key(mut out, field.key(), mut first)
+        if field.key_eq("tool_calls") && field.value.is_array() {
+            push_calls(mut out, field.value)
+        } else if field.key_eq("role") && field.value.is_null() {
+            out.push_str("\"assistant\"")
+        } else if thought is .Some(text) && field.key_eq(if answers { "content" } else { "reasoning" }) && (answers || traits.reasoning) {
+            gateway.completion.push_value(mut out, text)
+        } else if field.key_eq("content") {
+            push_hole(mut out, field.value, mut holes.text_from, mut holes.text_to)
+        } else {
+            gateway.completion.push_value(mut out, field.value)
+        }
+    }
+    if delta.get("role") is .None {
+        gateway.completion.push_key(mut out, "role", mut first)
+        out.push_str("\"assistant\"")
+    }
+    if thought is .Some(text) {
+        let name = if answers { "content" } else { "reasoning" }
+        if (answers || traits.reasoning) && delta.get(name) is .None {
+            gateway.completion.push_key(mut out, name, mut first)
+            gateway.completion.push_value(mut out, text)
+        }
+    }
+    out.push_byte('}')
+}
+
+priv fn push_calls(mut out: std.bytes.Bytes, calls: std.json.DocNode) {
+    let from: u64 = 0
+    let to: u64 = 0
+    let first = true
+    let items = calls.elems()
+    out.push_byte('[')
+    while items.next(calls) is .Some(call) {
+        if !first { out.push_byte(',') }
+        first = false
+        let _ = push_call(mut out, call, true, mut from, mut to)
+    }
+    out.push_byte(']')
+}
+
+/// The usage as clients get it before the costs are known (`normalizeUsage`).
+priv fn push_usage(mut out: std.bytes.Bytes, usage: std.json.DocNode) {
+    let prompt = count_of(usage, "prompt_tokens")
+    let completion = count_of(usage, "completion_tokens")
+    out.push_str("{\"prompt_tokens\":")
+    out.push_u64(prompt)
+    out.push_str(",\"completion_tokens\":")
+    out.push_u64(completion)
+    out.push_str(",\"total_tokens\":")
+    out.push_u64(if gateway.completion.present(usage, "total_tokens") is .Some(_) { count_of(usage, "total_tokens") } else { prompt + completion })
+    match reported_reasoning(usage) {
+        .Absent => {},
+        .Null => out.push_str(",\"reasoning_tokens\":null"),
+        .Tokens(n) => {
+            out.push_str(",\"reasoning_tokens\":")
+            out.push_u64(n)
+        },
+    }
+    out.push_str(",\"prompt_tokens_details\":{")
+    let first = true
+    if gateway.completion.present(usage, "prompt_tokens_details") is .Some(details) {
+        let fields = details.fields()
+        while fields.next(details) is .Some(field) {
+            gateway.completion.push_key(mut out, field.key(), mut first)
+            if field.key_eq("cached_tokens") && field.value.is_null() { out.push_byte('0') } else { gateway.completion.push_value(mut out, field.value) }
+        }
+        if details.get("cached_tokens") is .None {
+            gateway.completion.push_key(mut out, "cached_tokens", mut first)
+            out.push_byte('0')
+        }
+    } else {
+        out.push_str("\"cached_tokens\":0")
+    }
+    out.push_str("}}")
+}
+
+@derive(Copy)
+priv enum Reasoning { Absent, Null, Tokens(u64) }
+
+/// `usage.reasoning_tokens`, else the nested one. JavaScript tells an explicit null from absence.
+priv fn reported_reasoning(usage: std.json.DocNode) -> Reasoning {
+    let own = reasoning_in(usage)
+    if !(own is .Absent) { return own }
+    if gateway.completion.present(usage, "completion_tokens_details") is .Some(details) { return reasoning_in(details) }
+    .Absent
+}
+
+priv fn reasoning_in(node: std.json.DocNode) -> Reasoning {
+    let .Some(value) = node.get("reasoning_tokens") else { return .Absent }
+    if value.is_null() { .Null } else { .Tokens(count_of(node, "reasoning_tokens")) }
+}
+
+/// A count `read_usage` has already checked.
+priv fn count_of(usage: std.json.DocNode, key: str) -> u64 {
+    if (try gateway.completion.count(usage, key)) is .Ok(.Some(n)) { n } else { 0 }
+}
+
+// ---------------------------------------------------------------------------
+// Accounting
+// ---------------------------------------------------------------------------
+
+priv fn collect(mut s: Stream, choices: std.json.DocNode) {
+    let items = choices.elems()
+    while items.next(choices) is .Some(choice) {
+        if choice.get("finish_reason") is .Some(reason) && reason.len() > 0 { s.finish_reason = reason.as_str() }
+        let .Some(delta) = gateway.completion.present(choice, "delta") else { continue }
+        if delta.get("content") is .Some(node) && node.as_str_bytes() is .Some(text) && text.len() > 0 {
+            s.content.push_bytes(text)
+            s.first_token = true
+        }
+        if thought_in(delta) is .Some(thought) && thought.as_str_bytes() is .Some(text) {
+            if answers_in_reasoning(s.traits, delta) {
+                s.content.push_bytes(text)
+                s.first_token = true
+            }
+            // TypeScript drops `reasoning_content` once it is the answer, but not `reasoning`.
+            if s.traits.reasoning || gateway.completion.present(delta, "reasoning") is .Some(_) { s.reasoning.push_bytes(text) }
+        }
+        if delta.get("refusal") is .Some(node) && node.as_str_bytes() is .Some(text) && text.len() > 0 {
+            s.refusal.push_bytes(text)
+            s.first_token = true
+        }
+    }
+}
+
+/// Merges pieces of tool calls into the ones so far, by `id`, else by `index`, else into the last.
+priv fn collect_calls(mut s: Stream, pieces: std.json.DocNode) fails { gateway.completion.Fault } {
+    s.saw_calls = true
+    let items = pieces.elems()
+    while items.next(pieces) is .Some(piece) {
+        let id = text_under(piece, "id")
+        let index: Index = if piece.get("index") is .Some(node) {
+            if node.as_f64() is .Some(n) { .At(n) } else { .Null }
+        } else {
+            .Absent
+        }
+        let function = gateway.completion.present(piece, "function")
+        let name: str = if function is .Some(node) { text_under(node, "name") } else { "" }
+        let arguments: str = if function is .Some(node) { text_under(node, "arguments") } else { "" }
+        if find_call(s.calls, id, index, name) is .Some(at) {
+            if arguments.len() > 0 { extend_call(mut s.calls[at], arguments)? }
+        } else if id.len() > 0 || name.len() > 0 {
+            s.calls.push(new_call(piece, id, index, name, arguments, s.traits.reads_service_tier))
+        }
+    }
+}
+
+/// The text under `key`, empty when there is none.
+priv fn text_under(node: std.json.DocNode, key: str) -> str {
+    if node.get(key) is .Some(value) { value.as_str() ?? "" } else { "" }
+}
+
+priv fn find_call(calls: Vec<ToolCall>, id: [u8], index: Index, name: [u8]) -> Option<u64> {
+    if id.len() > 0 {
+        for at in 0..calls.len() { if std.bytes.eq(calls[at].id, id) { return .Some(at) } }
+        return .None
+    }
+    // A provider may use an index again, so the latest call wins.
+    let at = calls.len()
+    while at > 0 {
+        at -= 1
+        if index == .Absent && name.len() > 0 { return .None }
+        if index == .Absent || calls[at].index == index { return .Some(at) }
+    }
+    .None
+}
+
+priv fn extend_call(mut call: ToolCall, arguments: [u8]) fails { gateway.completion.Fault } {
+    // TypeScript trips over a call without a `function` here and ends the stream.
+    if call.state == .Homeless { fail .Unsupported }
+    if call.state == .Absent {
+        call.head.push_str(if std.bytes.ends_with(call.head, b"{") { "\"arguments\":" } else { ",\"arguments\":" })
+    }
+    call.state = .Text
+    call.arguments.push_bytes(arguments)
+}
+
+/// A call as TypeScript keeps it: as clients get it for OpenAI, as the provider wrote it for others.
+priv fn new_call(piece: std.json.DocNode, id: [u8], index: Index, name: [u8], arguments: [u8], completes: bool) -> ToolCall {
+    let json = std.bytes.Bytes.with_capacity(128)
+    let from: u64 = 0
+    let to: u64 = 0
+    let state = push_call(mut json, piece, completes, mut from, mut to)
+    if state == .Homeless {
+        from = json.len()
+        to = from
+    }
+    ToolCall {
+        id: copy_of(id)
+        index
+        name: copy_of(name)
+        arguments: copy_of(arguments)
+        state
+        head: copy_of(json.view_of()[..from])
+        tail: copy_of(json.view_of()[to..])
+    }
+}
+
+priv fn copy_of(value: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(value.len())
+    out.push_bytes(value)
+    out
+}
+
+/// A count replaces the last one, except that OpenAI's null reasoning count clears it.
+priv fn count_usage(mut s: Stream, node: std.json.DocNode, counts: gateway.types.Usage, forwards_usage: bool) {
+    if forwards_usage && s.traits.reads_service_tier && reported_reasoning(node) is .Null { s.usage.reasoning_tokens = .None }
+    if counts.prompt_tokens is .Some(_) { s.usage.prompt_tokens = counts.prompt_tokens }
+    if counts.completion_tokens is .Some(_) { s.usage.completion_tokens = counts.completion_tokens }
+    if counts.total_tokens is .Some(_) { s.usage.total_tokens = counts.total_tokens }
+    if counts.reasoning_tokens is .Some(_) { s.usage.reasoning_tokens = counts.reasoning_tokens }
+    if counts.cached_tokens is .Some(_) { s.usage.cached_tokens = counts.cached_tokens }
+}
+
+/// Fills in counts the upstream did not report, or reported as zero.
+priv fn estimate(mut s: Stream) {
+    let missing_prompt = (s.usage.prompt_tokens ?? 0) == 0
+    let missing_completion = (s.usage.completion_tokens ?? 0) == 0
+    if !missing_prompt && !missing_completion { return }
+    if missing_prompt { s.usage.prompt_tokens = .Some(s.prompt_estimate) }
+    if missing_completion { s.usage.completion_tokens = .Some(gateway.completion.estimate_tokens(response_size(s))) }
+    s.usage.total_tokens = .Some((s.usage.prompt_tokens ?? 0) + (s.usage.completion_tokens ?? 0))
+}
+
+/// Why the stream cannot end well now, if so.
+priv fn verdict(s: Stream) -> Option<gateway.completion.Fault> {
+    if s.malformed { return .Some(.Malformed) }
+    if !s.saw_done && s.finish_reason is .None { return .Some(.Truncated) }
+    if is_empty(s) { return .Some(.Empty) }
+    .None
+}
+
+/// Whether the model said nothing (`isEmptyCompletion`).
+priv fn is_empty(s: Stream) -> bool {
+    if !gateway.completion.is_blank(s.content) || !gateway.completion.is_blank(s.refusal) || !gateway.completion.is_blank(s.reasoning) {
+        return false
+    }
+    if s.calls.len() > 0 { return false }
+    // Token counts only prove output when the stream also gave a finish reason.
+    if s.finish_reason is .None { return true }
+    let unified = unified_finish_reason(s)
+    if unified == "length_limit" || unified == "content_filter" { return false }
+    (s.usage.completion_tokens ?? 0) == 0 && (s.usage.reasoning_tokens ?? 0) == 0
+}
+
+/// Final token counts and finish reason, once nothing can follow.
+priv fn settle(mut s: Stream) {
+    if s.finish_reason is .Some(_) {
+        estimate(mut s)
+        return
+    }
+    s.finish_reason = .Some(if s.calls.len() > 0 { "tool_calls" } else { "stop" })
+    s.assumed_reason = true
+    // Estimated only now, no text leaves the count unknown instead of zero.
+    let uncounted = s.usage.completion_tokens is .None && response_size(s) == 0
+    estimate(mut s)
+    if uncounted { s.usage.completion_tokens = .None }
+}
+
+// ---------------------------------------------------------------------------
+// The end of the stream
+// ---------------------------------------------------------------------------
+
+/// After `Done`: appends the event with usage, costs and metadata, and the final `[DONE]`.
+pub fn finish(mut s: Stream, meta: gateway.completion.Meta, costs: gateway.types.Costs, now_ms: i64, mut out: std.bytes.Bytes) {
+    push_final_head(s, now_ms, mut out)
+    out.push_str(",\"usage\":")
+    push_final_usage(s, costs, mut out)
+    push_final_metadata(meta, costs, mut out)
+    push_id(mut s, mut out)
+    if !s.saw_done {
+        // Without `[DONE]` from the upstream TypeScript repeats the metadata in an event of its own.
+        push_final_head(s, now_ms, mut out)
+        push_final_metadata(meta, costs, mut out)
+        push_id(mut s, mut out)
+    }
+    push_done(mut s, mut out)
+}
+
+priv fn push_final_head(s: Stream, now_ms: i64, mut out: std.bytes.Bytes) {
+    out.push_str("data: {\"id\":")
+    push_generated_id(mut out, now_ms)
+    out.push_str(",\"object\":\"chat.completion.chunk\",\"created\":")
+    out.push_i64(now_ms / 1000)
+    out.push_str(",\"model\":")
+    gateway.js.push_str(mut out, s.label)
+    out.push_str(",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":null}]")
+}
+
+priv fn push_final_metadata(meta: gateway.completion.Meta, costs: gateway.types.Costs, mut out: std.bytes.Bytes) {
+    out.push_str(",\"metadata\":")
+    gateway.completion.push_metadata(mut out, meta, costs.discount, false)
+    out.push_byte('}')
+}
+
+priv fn push_final_usage(s: Stream, costs: gateway.types.Costs, mut out: std.bytes.Bytes) {
+    let billed = costs.prompt_tokens ?? s.usage.prompt_tokens ?? 0
+    let prompt = if s.saw_done { billed } else { std.num.max(1, billed) }
+    // A stream without `[DONE]` reports the upstream's count, not the billed one.
+    let completion = if s.saw_done { costs.completion_tokens ?? s.usage.completion_tokens ?? 0 } else { s.usage.completion_tokens ?? 0 }
+    out.push_str("{\"prompt_tokens\":")
+    out.push_u64(std.num.max(1, prompt))
+    out.push_str(",\"completion_tokens\":")
+    out.push_u64(completion)
+    out.push_str(",\"total_tokens\":")
+    out.push_u64(std.num.max(1, prompt + completion))
+    let reasoning = reasoning_tokens(s)
+    if (reasoning ?? 0) > 0 {
+        out.push_str(",\"reasoning_tokens\":")
+        out.push_u64(reasoning ?? 0)
+    }
+    if s.usage.cached_tokens is .Some(_) { push_final_prompt_details(s, mut out) }
+    if costs.total is .Some(total) {
+        out.push_str(",\"cost\":")
+        gateway.js.push_number(mut out, total)
+    }
+    if gateway.completion.has_cost_details(costs) {
+        out.push_str(",\"cost_details\":")
+        gateway.completion.push_cost_details(mut out, costs, !s.saw_done)
+    }
+    if s.usage.cached_tokens is .None { push_final_prompt_details(s, mut out) }
+    out.push_str(",\"completion_tokens_details\":")
+    gateway.completion.push_completion_details(mut out, .None, reasoning)
+    out.push_byte('}')
+}
+
+priv fn push_final_prompt_details(s: Stream, mut out: std.bytes.Bytes) {
+    out.push_str(",\"prompt_tokens_details\":")
+    gateway.completion.push_prompt_details(mut out, .None, s.usage.cached_tokens)
+}
+
+priv fn push_done(mut s: Stream, mut out: std.bytes.Bytes) {
+    out.push_str("event: done\ndata: [DONE]")
+    push_id(mut s, mut out)
+}
+
+/// After `Failed`: appends the error event and the final `[DONE]`, worded like TypeScript for a
+/// stream that was empty, damaged, cut off or given up by the upstream. Other faults get the wording
+/// for a damaged stream.
+pub fn push_failure(mut s: Stream, mut out: std.bytes.Bytes) {
+    let fault = s.fault ?? .Malformed
+    let message = failure_message(s)
+    out.push_str("event: error\ndata: {\"error\":{\"message\":")
+    gateway.js.push_str(mut out, message)
+    out.push_str(",\"type\":\"upstream_error\",\"code\":")
+    out.push_str(if fault is .Truncated { "\"stream_truncated\"" } else { "\"upstream_error\"" })
+    out.push_str(",\"param\":null,\"responseText\":")
+    gateway.js.push_str(mut out, if fault is .Truncated { truncated_text(s) } else { message })
+    out.push_str("}}")
+    push_id(mut s, mut out)
+    push_done(mut s, mut out)
+}
+
+/// The sentence for a failed stream, for the client and for the log row.
+pub fn failure_message(s: Stream) -> str {
+    let reason = s.finish_reason ?? ""
+    match s.fault ?? .Malformed {
+        .Empty => "Response finished successfully but returned no content or tool calls",
+        .UpstreamFailure => "Upstream provider terminated the stream with finish_reason \"$reason\"",
+        .Truncated => "Upstream stream terminated unexpectedly before completion",
+        _ => "Malformed data in provider stream",
+    }
+}
+
+/// What a stream that just stopped leaves behind.
+pub fn truncated_text(s: Stream) -> str {
+    if gateway.completion.is_blank(s.pending) { "Stream ended before a terminal finish reason or [DONE] event" } else { leftover(s) }
+}
+
+/// Appends an error event with `json` as its data and the final `[DONE]`, for an ending the stream
+/// itself knows nothing about.
+pub fn push_error(mut s: Stream, json: [u8], mut out: std.bytes.Bytes) {
+    out.push_str("event: error\ndata: ")
+    out.push_bytes(json)
+    push_id(mut s, mut out)
+    push_done(mut s, mut out)
+}
+
+/// The start of an event that never finished, or nothing.
+pub fn leftover(s: Stream) -> str {
+    std.text.from_utf8_lossy(s.pending.view_of()[..prefix_len(s.pending, 5000)])
+}
+
+/// Bytes of the first `units` UTF-16 units.
+priv fn prefix_len(text: [u8], units: u64) -> u64 {
+    let used: u64 = 0
+    for i in 0..text.len() {
+        let c = text[i]
+        if c >= 128 && c < 192 { continue }
+        if used >= units { return i }
+        used += if c >= 240 { 2 } else { 1 }
+    }
+    text.len()
+}
+
+// ---------------------------------------------------------------------------
+// For the log row
+// ---------------------------------------------------------------------------
+
+/// The text to log and to price: content, then any refusal.
+pub fn logged_content(s: Stream) -> str {
+    let text = std.text.from_utf8_lossy(s.content)
+    if s.refusal.len() == 0 { return move text }
+    if text != "" { text.push("\n\n") }
+    text.push(std.text.from_utf8_lossy(s.refusal))
+    text
+}
+
+/// How the stream ended, for [[gateway.costs.settle]].
+pub fn ending(s: Stream) -> gateway.costs.Ending {
+    if s.finish_reason is .Some(_) && !s.assumed_reason { .Finished } else { .Unfinished }
+}
+
+/// The tool calls as JSON, or `None` when the stream had none.
+pub fn tool_calls(s: Stream) -> Option<str> {
+    if !s.saw_calls { return .None }
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_byte('[')
+    for at in 0..s.calls.len() {
+        if at > 0 { out.push_byte(',') }
+        out.push_bytes(s.calls[at].head)
+        match s.calls[at].state {
+            .Text => gateway.js.push_bytes(mut out, s.calls[at].arguments),
+            .Null => out.push_str("null"),
+            .Absent | .Homeless => {},
+        }
+        out.push_bytes(s.calls[at].tail)
+    }
+    out.push_byte(']')
+    .Some(out.into_str_lossy())
+}
+
+/// Names and arguments of the tool calls, to estimate their tokens from.
+pub fn tool_text(s: Stream) -> str {
+    let out = std.bytes.Bytes.new()
+    for at in 0..s.calls.len() {
+        out.push_bytes(s.calls[at].name)
+        out.push_bytes(s.calls[at].arguments)
+    }
+    out.into_str_lossy()
+}
+
+/// UTF-16 length of [[logged_content]]: the logged response size.
+pub fn response_size(s: Stream) -> u64 {
+    let gap: u64 = if s.content.len() > 0 && s.refusal.len() > 0 { 2 } else { 0 }
+    gateway.js.utf16_len(s.content) + gap + gateway.js.utf16_len(s.refusal)
+}
+
+/// Reasoning tokens as shown and logged: the reported count, else an estimate.
+pub fn reasoning_tokens(s: Stream) -> Option<u64> {
+    gateway.completion.shown_reasoning_tokens(s.usage.reasoning_tokens, gateway.js.utf16_len(s.reasoning))
+}
+
+/// The gateway's own name for the finish reason, as logged.
+pub fn unified_finish_reason(s: Stream) -> str {
+    let slash = s.label.find("/") catch { std.NotFound { .. } => s.label.len() }
+    gateway.log_entry.unified_finish_reason(s.finish_reason ?? "", s.label[..slash]).clone()
+}

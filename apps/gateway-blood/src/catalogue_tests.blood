@@ -1,0 +1,105 @@
+namespace gateway.catalogue_tests
+
+const SAMPLE: str = r#"{"schemaCacheVersion":"v1","appVersion":"v2",
+"providers":[
+{"id":"acme","name":"Acme","apiKeyEnv":"ACME_KEY","baseUrlEnv":"ACME_URL","defaultBaseUrl":"https://acme","forwardsSafetyIdentifier":true,"native":{"chatPath":"/v2/chat/completions","sendsClientRequestId":false,"readsServiceTier":false,"rebuildsWithoutId":true,"unwrapsJsonFences":false,"sumsTotalTokens":true,"keepsEmptyReasoning":false,"mapsStreamFinishReasons":true,"renamesToolStops":false}},
+{"id":"bare","name":"Bare","apiKeyEnv":"","forwardsSafetyIdentifier":false}],
+"aliases":[{"name":"one-latest","virtual":true},{"name":"uno","virtual":false}],
+"models":[
+{"id":"one","name":"One","family":"f","free":false,"native":true,"providers":[
+{"providerId":"acme","externalId":"x/one","inputPrice":"0.15e-6","outputPrice":"0.6e-6","contextSize":128000,"maxOutput":16384,"streaming":true,"vision":true,"tools":false,"jsonOutput":true,"jsonOutputSchema":false,"reasoning":true,"deferredParameters":["top_p"],"maxTemperature":1.5,"deactivatedAtMs":1799884800000,"inferenceLocation":"global","native":true},
+{"providerId":"bare","externalId":"one","region":"eu","streaming":false,"vision":false,"tools":false,"jsonOutput":false,"jsonOutputSchema":false,"reasoning":false,"deferredParameters":[],"native":false}]},
+{"id":"two","name":"Two","family":"f","free":true,"native":false,"providers":[]}]}"#
+
+priv fn invalid_field(json: str) -> str {
+    try {
+        let _ = gateway.catalogue.parse(json)?
+        "parsed"
+    } catch {
+        gateway.catalogue.Invalid { field } => field,
+        std.json.Bad { .. } => "bad json",
+    }
+}
+
+test "parse reads every field" {
+    let c = gateway.catalogue.parse(SAMPLE)?
+    assert c.schema_cache_version == "v1"
+    assert c.app_version == "v2"
+    assert c.models.len() == 2
+    assert c.providers.len() == 2
+    let .Some(one) = c.model("one") else { fail std.NotFound {} }
+    assert one.name == "One"
+    assert one.family == "f"
+    assert one.native && !one.free
+    let first = one.providers[0]
+    assert first.provider_id == "acme"
+    assert first.external_id == "x/one"
+    assert first.location.is_none()
+    assert (first.input_price ?? "") == "0.15e-6"
+    assert (first.output_price ?? "") == "0.6e-6"
+    assert first.cached_input_price.is_none()
+    assert first.request_price.is_none()
+    assert (first.context_size ?? 0) == 128000
+    assert (first.max_output ?? 0) == 16384
+    assert first.streaming && first.vision && first.json_output && first.native
+    assert !first.tools && !first.json_output_schema
+    assert first.reasoning && first.deferred_parameters == ["top_p"] && (first.max_temperature ?? 0.0) == 1.5
+    assert !one.providers[1].reasoning && one.providers[1].deferred_parameters.is_empty() && one.providers[1].max_temperature.is_none()
+    assert (first.deactivated_at_ms ?? 0) == 1799884800000
+    assert (first.inference_location ?? "") == "global"
+    assert (one.providers[1].location ?? "") == "eu"
+    assert !one.providers[1].streaming
+}
+
+test "lookups match exact ids only" {
+    let c = gateway.catalogue.parse(SAMPLE)?
+    assert c.model("two").is_some()
+    assert c.model("one-latest").is_none()
+    assert c.model("").is_none()
+    let .Some(acme) = c.provider("acme") else { fail std.NotFound {} }
+    assert acme.api_key_env == "ACME_KEY"
+    assert (acme.base_url_env ?? "") == "ACME_URL"
+    assert (acme.default_base_url ?? "") == "https://acme"
+    assert acme.forwards_safety_identifier
+    let .Some(native) = acme.native else { fail std.NotFound {} }
+    assert native.chat_path == "/v2/chat/completions" && !native.sends_client_request_id
+    assert !native.traits.reads_service_tier && native.traits.rebuilds_without_id && !native.traits.unwraps_json_fences
+    assert native.traits.sums_total_tokens && !native.traits.keeps_empty_reasoning && native.traits.maps_stream_finish_reasons
+    let .Some(bare) = c.provider("bare") else { fail std.NotFound {} }
+    assert bare.base_url_env.is_none() && bare.default_base_url.is_none() && bare.native.is_none()
+    assert c.provider("Acme").is_none()
+}
+
+test "aliases know whether they are virtual" {
+    let c = gateway.catalogue.parse(SAMPLE)?
+    assert c.is_alias("one-latest") && c.is_virtual_alias("one-latest")
+    assert c.is_alias("uno") && !c.is_virtual_alias("uno")
+    assert !c.is_alias("one") && !c.is_virtual_alias("one")
+}
+
+test "a broken export names the field" {
+    assert invalid_field("{") == "bad json"
+    assert invalid_field("{}") == "models"
+    assert invalid_field(SAMPLE.replace("\"free\":true,", "")) == "free"
+    assert invalid_field(SAMPLE.replace("\"contextSize\":128000", "\"contextSize\":\"x\"")) == "contextSize"
+    assert invalid_field(SAMPLE.replace("\"appVersion\":\"v2\"", "\"appVersion\":2")) == "appVersion"
+}
+
+test "a catalogue can be shared between threads" {
+    let shared = std.sync.Shared.new(gateway.catalogue.parse(SAMPLE)?)
+    let other = shared.share()
+    assert other.with { c => c.models.len() } == 2
+    std.sync.Shared.release(move other)
+    std.sync.Shared.release(move shared)
+}
+
+test "a real export loads" {
+    provide { std.sys.Host } {
+        let json = std.sys.Fs.read("testdata/route-catalogue.json")?
+        let c = gateway.catalogue.parse(json)?
+        assert c.schema_cache_version == "ca35d9358e278234"
+        let .Some(mini) = c.model("gpt-4o-mini") else { fail std.NotFound {} }
+        assert mini.native
+        assert mini.providers[0].native && !mini.providers[1].native
+    }
+}

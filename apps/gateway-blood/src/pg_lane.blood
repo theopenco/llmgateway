@@ -1,0 +1,165 @@
+/// Threads for the work that blocks: Postgres queries, each lane on a connection of its own, and DNS.
+/// Reactors only come here when a cached read misses or an address is due for renewal, and carry on
+/// with other requests until the answer arrives.
+namespace gateway.pg_lane
+
+/// One statement to run.
+pub struct Query {
+    pub reactor: u64,
+    pub fetch: u64,
+    pub gen: u32,
+    pub sql: str,
+    pub params: Vec<gateway.queries.Param>,
+}
+
+/// One provider's address to look up again.
+pub struct Lookup {
+    pub reactor: u64,
+    pub origin: u64,
+    pub host: str,
+    pub port: u16,
+}
+
+pub enum Job {
+    Query(Query),
+    Lookup(Lookup),
+}
+
+pub enum Done {
+    /// The rows of a [[Query]] as the JSON the cache stores, or `None` when Postgres failed.
+    Rows { fetch: u64, gen: u32, rows: Option<str> },
+    /// Where the host of a [[Lookup]] is now.
+    Address { origin: u64, addr: std.sys.SocketAddr },
+}
+
+/// Where a reactor receives finished jobs. `wake` interrupts its poll. Its parts are linear, so it
+/// must be closed; marking it `linear` as well would keep it from being shared between threads.
+pub struct Mailbox {
+    pub done: std.sync.Channel<Done>,
+    pub wake: std.sync.Mutex<Option<std.sys.Waker>>,
+}
+
+pub fn Mailbox.new() -> Mailbox {
+    Mailbox { done: std.sync.Channel.unbounded<Done>(), wake: std.sync.Mutex.new<Option<std.sys.Waker>>(.None) }
+}
+
+pub fn Mailbox.close(move m: Mailbox) {
+    let Mailbox { done, wake } = move m
+    done.release()
+    if std.sync.Mutex.into_inner(move wake) is .Some(w) { w.release() }
+}
+
+/// Says how to wake the reactor that owns `m`.
+pub fn Mailbox.listen(m: Mailbox, move w: std.sys.Waker) {
+    let next: Option<std.sys.Waker> = .Some(move w)
+    m.wake.with { mut slot => std.mem.swap(mut slot, mut next) }
+    if move next is .Some(old) { old.release() }
+}
+
+/// Wakes the reactor that owns `m`.
+pub fn Mailbox.ring(m: Mailbox) {
+    m.wake.with { mut slot => if slot is .Some(w) { w.wake() } }
+}
+
+/// Runs jobs until the queue closes, connecting on first use and again after a failure.
+pub fn work(url: str, jobs: std.sync.Channel<Job>, boxes: [Mailbox])
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio }
+{
+    loop {
+        let conn: pg.Conn = loop {
+            // Connect only when there is something to run, so a gateway with a warm cache does not
+            // need Postgres to start.
+            let next: Job = jobs.recv() catch { std.sync.ChannelClosed {} => return }
+            let first: Query = match move next {
+                .Query(query) => query,
+                .Lookup(lookup) => {
+                    find(lookup, boxes)
+                    continue
+                },
+            }
+            let opened = try open(url)
+            match move opened {
+                .Ok(live) => {
+                    let ready = live
+                    answer(mut ready, first, boxes)
+                    break ready
+                },
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("gateway: cannot reach Postgres: ${e.message}")
+                    deliver(first.reactor, .Rows { fetch: first.fetch, gen: first.gen, rows: .None }, boxes)
+                    continue
+                },
+            }
+        }
+        while !conn.is_closed() {
+            let job: Job = jobs.recv() catch {
+                std.sync.ChannelClosed {} => {
+                    conn.close()
+                    return
+                },
+            }
+            match move job {
+                .Query(query) => answer(mut conn, query, boxes),
+                .Lookup(lookup) => find(lookup, boxes),
+            }
+        }
+        conn.close()
+    }
+}
+
+priv fn open(url: str) -> pg.Conn
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { gateway.config.Startup }
+{
+    try {
+        let config = pg.Config.from_url(url)?
+        config.application_name = "gateway/blood"
+        pg.connect(config)?
+    } catch {
+        e => fail gateway.config.Startup { message: "$e" },
+    }
+}
+
+priv fn find(lookup: Lookup, boxes: [Mailbox]) needs { std.sys.Dns } {
+    // On failure the address in use stays.
+    if (try gateway.config.resolve(lookup.host, lookup.port)) is .Ok(addr) {
+        deliver(lookup.reactor, .Address { origin: lookup.origin, addr }, boxes)
+    }
+}
+
+priv fn answer(mut conn: pg.Conn, job: Query, boxes: [Mailbox]) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    let params: Vec<pg.Param> = []
+    for p in job.params {
+        params.push(match p {
+            .Text(s) => pg.Param.text(s),
+            .Int(n) => pg.Param.text("$n"),
+            .Bool(b) => pg.Param.text(if b { "true" } else { "false" }),
+        })
+    }
+    let rows: Option<str> = try {
+        let result = conn.query("${job.sql} /*application='gateway'*/", params, std.hash.xxh64(job.sql, 0), .Auto)?
+        let oids: Vec<u32> = Vec.with_capacity(result.fields.len())
+        for field in result.fields { oids.push(field.type_oid) }
+        .Some(gateway.queries.rows_json(oids, result.rows)?)
+    } catch {
+        gateway.queries.Unsupported { type_oid } => {
+            std.sys.Stdio.eprintln("gateway: query returned a column of unknown type $type_oid: ${job.sql}")
+            .None
+        },
+        pg.Error.Server(e) => {
+            std.sys.Stdio.eprintln("gateway: query failed: ${e.message}")
+            .None
+        },
+        _ => {
+            std.sys.Stdio.eprintln("gateway: lost the Postgres connection")
+            .None
+        },
+    }
+    deliver(job.reactor, .Rows { fetch: job.fetch, gen: job.gen, rows }, boxes)
+}
+
+priv fn deliver(reactor: u64, move done: Done, boxes: [Mailbox]) {
+    if reactor < boxes.len() {
+        let _ = boxes[reactor].done.send(move done)
+        boxes[reactor].ring()
+    }
+}

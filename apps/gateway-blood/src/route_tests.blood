@@ -1,0 +1,302 @@
+/// Checks gateway.route against testdata/route-*.json, which the compiled TypeScript produced.
+namespace gateway.route_tests
+
+const SECRET: str = "llmgateway-dev-api-key-hash-secret"
+
+/// Counts the cases of one file and names the first that differs.
+priv struct Tally {
+    seen: u64 = 0
+    wrong: u64 = 0
+    first: str = ""
+}
+
+priv fn Tally.check(mut t: Tally, ok: bool, what: str) {
+    if ok { return }
+    if t.wrong == 0 { t.first = what.clone() }
+    t.wrong += 1
+}
+
+@derive(Copy)
+priv struct Broken {}
+
+priv fn load_catalogue(path: str) -> gateway.catalogue.Catalogue needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, gateway.catalogue.Invalid } {
+    gateway.catalogue.parse(std.sys.Fs.read(path)?)?
+}
+
+priv fn text(node: std.json.DocNode, field: str) -> str fails { Broken } {
+    if node.get(field) is .Some(value) && value.as_str() is .Some(found) { return found }
+    fail Broken {}
+}
+
+priv fn number(node: std.json.DocNode, field: str) -> u64 fails { Broken } {
+    if node.get(field) is .Some(value) && value.as_u64() is .Some(found) { return found }
+    fail Broken {}
+}
+
+priv fn flag(node: std.json.DocNode, field: str) -> bool fails { Broken } {
+    if node.get(field) is .Some(value) && value.as_bool() is .Some(found) { return found }
+    fail Broken {}
+}
+
+/// Reads a variable from a JSON object of variables.
+priv fn variable(env: std.json.DocNode, name: str) -> Option<str> {
+    if env.get(name) is .Some(value) { value.as_str() } else { .None }
+}
+
+priv fn bench_routes(catalogue: gateway.catalogue.Catalogue, key: str) -> gateway.route.Routes {
+    gateway.route.Routes.build(catalogue, { name => bench_env(name, key) }, SECRET)
+}
+
+priv fn bench_env(name: str, key: str) -> Option<str> {
+    if name.starts_with("LLM_") && name.ends_with("_API_KEY") { return .Some(key.clone()) }
+    if name == "LLM_OPENAI_BASE_URL" { return .Some("http://127.0.0.1:14999") }
+    .None
+}
+
+/// The key every golden file was generated with.
+priv fn bench_key() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, Broken } {
+    let json = std.sys.Fs.read("testdata/route-credentials.json")?
+    let doc = std.json.Doc.parse_bytes(json)?
+    let .Some(first) = doc.root().at(0) else { fail Broken {} }
+    text(first, "token")?
+}
+
+priv fn matches_native(route: gateway.types.Route, want: std.json.DocNode, key: str) -> bool fails { Broken } {
+    route.label == text(want, "label")?
+        && route.url == text(want, "url")?
+        && route.model.id == text(want, "modelId")?
+        && route.provider_id == text(want, "provider")?
+        && route.mapping.provider_id == route.provider_id
+        && (route.requested_provider ?? "") == route.provider_id
+        && route.mapping.external_id == text(want, "externalId")?
+        && route.credential == key
+        && route.credential_hash == text(want, "hash")?
+}
+
+priv fn matches_error(refusal: gateway.route.Refusal, want: std.json.DocNode) -> bool fails { Broken } {
+    refusal.status.to_u64() == number(want, "status")?
+        && refusal.message == text(want, "message")?
+        && refusal.kind == text(want, "type")?
+        && refusal.code.is_none()
+        && want.get("code") is .Some(code)
+        && code.is_null()
+}
+
+/// A decision is right when it routes exactly as TypeScript does, answers its exact error, or defers.
+/// Deferring a native mapping or skipping an expected reason is wrong too.
+priv fn check_decisions(json: [u8], catalogue: gateway.catalogue.Catalogue, key: str) -> Tally fails { Broken, std.json.Bad } {
+    let cases = std.json.Doc.parse_bytes(json)?
+    let routes = bench_routes(catalogue, key)
+    let tally = Tally {}
+    let list = cases.root()
+    let items = list.elems()
+    while items.next(list) is .Some(case) {
+        tally.seen += 1
+        let model = text(case, "model")?
+        let now_ms = number(case, "nowMs")?.to_i64()
+        let ok = match gateway.route.decide(catalogue, routes, model, tally.seen % 2 == 0, now_ms) {
+            .Native(route) => {
+                if case.get("native") is .Some(want) { matches_native(route, want, key)? } else { false }
+            },
+            .Refuse(refusal) => {
+                if case.get("error") is .Some(want) { matches_error(refusal, want)? } else { false }
+            },
+            .Defer(why) => {
+                case.get("native").is_none() && (case.get("why").is_none() || "$why".ends_with(text(case, "why")?))
+            },
+        }
+        tally.check(ok, model)
+    }
+    tally
+}
+
+priv fn attempts_of(case: std.json.DocNode) -> Vec<gateway.route.Attempt> fails { Broken } {
+    let .Some(list) = case.get("attempts") else { fail Broken {} }
+    let attempts: Vec<gateway.route.Attempt> = []
+    let items = list.elems()
+    while items.next(list) is .Some(item) {
+        attempts.push(gateway.route.Attempt {
+            status: number(item, "status")?.to_u16(),
+            log_id: text(item, "logId")?,
+            error_type: text(item, "errorType")?,
+            succeeded: flag(item, "succeeded")?,
+        })
+    }
+    attempts
+}
+
+priv fn check_scores(json: [u8], catalogue: gateway.catalogue.Catalogue, key: str) -> Tally fails { Broken, std.json.Bad, std.Malformed, std.Overflow } {
+    let cases = std.json.Doc.parse_bytes(json)?
+    let routes = bench_routes(catalogue, key)
+    let tally = Tally {}
+    let list = cases.root()
+    let items = list.elems()
+    let out = std.bytes.Bytes.new()
+    while items.next(list) is .Some(case) {
+        tally.seen += 1
+        let .Native(route) = gateway.route.decide(catalogue, routes, text(case, "label")?, false, 0) else { fail Broken {} }
+        let .Some(rows) = case.get("rows") else { fail Broken {} }
+        let .Some(header) = case.get("noFallback") else { fail Broken {} }
+        let no_fallback = gateway.route.NoFallback {
+            requested: flag(header, "requested")?,
+            header_set: flag(header, "headerSet")?,
+        }
+        let metrics = gateway.route.metrics(route, rows)?
+        let discount = gateway.types.Discount { percent: text(case, "percent")? }
+        let request = gateway.route.Scoring { streaming: flag(case, "stream")?, explores: flag(case, "explores")? }
+        let score = gateway.route.score(route, discount, metrics, request)?
+        let attempts = attempts_of(case)?
+        out.clear()
+        gateway.route.push_routing_metadata(mut out, route, score, attempts, no_fallback)
+        let metadata = out.to_str()?
+        tally.check(metadata == text(case, "metadata")?, metadata)
+        out.clear()
+        gateway.route.push_attempts(mut out, route, attempts)
+        let routing = out.to_str()?
+        tally.check(routing == text(case, "routing")?, routing)
+        tally.check(gateway.route.uptime_allows(metrics, no_fallback) == flag(case, "uptimeAllows")?, "uptime_allows")
+        tally.check(gateway.route.prompt_allows(number(case, "promptTokens")?) == flag(case, "promptAllows")?, "prompt_allows")
+    }
+    tally
+}
+
+test "decisions match TypeScript for every native mapping and error" {
+    provide { std.sys.Host } {
+        let catalogue = load_catalogue("testdata/route-catalogue.json")?
+        let tally = check_decisions(std.sys.Fs.read("testdata/route-decisions.json")?, catalogue, bench_key()?)?
+        assert tally.first == ""
+        assert tally.wrong == 0
+        assert tally.seen == 417
+    }
+}
+
+test "routing metadata matches TypeScript byte for byte" {
+    provide { std.sys.Host } {
+        let catalogue = load_catalogue("testdata/route-catalogue.json")?
+        let tally = check_scores(std.sys.Fs.read("testdata/route-scores.json")?, catalogue, bench_key()?)?
+        assert tally.first == ""
+        assert tally.wrong == 0
+        assert tally.seen == 78
+    }
+}
+
+test "routing metadata matches the log rows a running TypeScript gateway wrote" {
+    provide { std.sys.Host } {
+        let catalogue = load_catalogue("testdata/route-catalogue.json")?
+        let tally = check_scores(std.sys.Fs.read("testdata/route-recorded.json")?, catalogue, bench_key()?)?
+        assert tally.first == ""
+        assert tally.wrong == 0
+        assert tally.seen == 13
+    }
+}
+
+test "credentials come from the environment like getProviderEnv" {
+    provide { std.sys.Host } {
+        let catalogue = load_catalogue("testdata/route-catalogue.json")?
+        let json = std.sys.Fs.read("testdata/route-credentials.json")?
+        let cases = std.json.Doc.parse_bytes(json)?
+        let list = cases.root()
+        let items = list.elems()
+        let served: u64 = 0
+        let deferred: u64 = 0
+        while items.next(list) is .Some(case) {
+            let .Some(env) = case.get("env") else { fail Broken {} }
+            let routes = gateway.route.Routes.build(catalogue, { name => variable(env, name) }, SECRET)
+            match gateway.route.decide(catalogue, routes, "openai/gpt-4o-mini", false, 0) {
+                .Native(route) => {
+                    served += 1
+                    assert routes.len() == 10
+                    assert route.credential == text(case, "token")?
+                    assert route.credential_hash == text(case, "hash")?
+                    assert route.url == text(case, "url")?
+                },
+                .Defer(why) => {
+                    deferred += 1
+                    assert why == .Credential
+                    assert routes.len() == 0
+                    assert case.get("token").is_none()
+                },
+                .Refuse(_) => fail Broken {},
+            }
+        }
+        assert served == 8
+        assert deferred == 10
+    }
+}
+
+test "a parameter TypeScript drops or lowers keeps a request off the route" {
+    let route = gateway.types.Route {
+        model: gateway.types.Model { id: "m", name: "M", family: "f" }
+        mapping: gateway.types.Mapping { provider_id: "p", external_id: "m", deferred_parameters: ["top_p"], max_temperature: .Some(1.0) }
+        provider_id: "p"
+        label: "p/m"
+        url: "https://p/v1/chat/completions"
+        credential: "k"
+        credential_hash: "h"
+    }
+    let plain = gateway.types.ChatRequest { model: "p/m", messages_json: "[]", prompt_text: "", temperature: .Some(1.0), max_tokens: .Some(5.0) }
+    assert gateway.route.takes_sampling(route, plain)
+    assert !gateway.route.takes_sampling(route, gateway.types.ChatRequest { top_p: .Some(1.0), ..plain.clone() })
+    assert !gateway.route.takes_sampling(route, gateway.types.ChatRequest { temperature: .Some(1.1), ..plain.clone() })
+    route.mapping.deferred_parameters = []
+    route.mapping.max_temperature = .None
+    assert gateway.route.takes_sampling(route, gateway.types.ChatRequest { temperature: .Some(2.0), top_p: .Some(1.0), ..plain })
+}
+
+@budget(max_heap_allocs: 0)
+priv fn is_native(catalogue: gateway.catalogue.Catalogue, routes: gateway.route.Routes, model: str) -> bool {
+    gateway.route.decide(catalogue, routes, model, true, 0) is .Native(_)
+}
+
+test "a native decision allocates nothing" {
+    provide { std.sys.Host } {
+        let catalogue = load_catalogue("testdata/route-catalogue.json")?
+        let routes = bench_routes(catalogue, "key")
+        assert is_native(catalogue, routes, "openai/gpt-4.1-mini")
+    }
+}
+
+test "routes build from the process environment and can be shared between threads" {
+    provide { std.sys.Host } {
+        let catalogue = load_catalogue("testdata/route-catalogue.json")?
+        let routes = gateway.route.Routes.build(catalogue, { name => std.sys.Env.var("${name}_UNSET_IN_TESTS") }, SECRET)
+        let shared = std.sync.Shared.new(move routes)
+        assert shared.with { r => r.len() } == 0
+        std.sync.Shared.release(move shared)
+    }
+}
+
+test "the bench key logs as the captured fingerprint" {
+    provide { std.sys.Host } {
+        let catalogue = load_catalogue("testdata/route-catalogue.json")?
+        let routes = bench_routes(catalogue, bench_key()?)
+        let .Native(route) = gateway.route.decide(catalogue, routes, "openai/gpt-4o-mini", true, 0) else { fail Broken {} }
+        assert route.credential_hash == "af4013afc150c70bed280136f9c93a3b9df517712c05631744ef7fbc2bd566ec"
+    }
+}
+
+test "the exploration rate reads like Number()" {
+    assert (gateway.route.exploration_rate(.None) ?? -1.0) == 0.01
+    assert (gateway.route.exploration_rate(.Some("  ")) ?? -1.0) == 0.01
+    assert (gateway.route.exploration_rate(.Some("0")) ?? -1.0) == 0.0
+    assert (gateway.route.exploration_rate(.Some(" 0.5 ")) ?? -1.0) == 0.5
+    assert (gateway.route.exploration_rate(.Some("1")) ?? -1.0) == 1.0
+    assert gateway.route.exploration_rate(.Some("1.01")).is_none()
+    assert gateway.route.exploration_rate(.Some("-0.1")).is_none()
+    assert gateway.route.exploration_rate(.Some("often")).is_none()
+    assert gateway.route.exploration_rate(.Some("NaN")).is_none()
+}
+
+test "rows of another shape are refused, not ignored" {
+    provide { std.sys.Host } {
+        let catalogue = load_catalogue("testdata/route-catalogue.json")?
+        let routes = bench_routes(catalogue, "key")
+        let .Native(route) = gateway.route.decide(catalogue, routes, "openai/gpt-4o-mini", false, 0) else { fail Broken {} }
+        let short = std.json.Doc.parse("[[\"gpt-4o-mini\",\"openai\",null,\"1\"]]")?
+        assert (try gateway.route.metrics(route, short.root())).is_err()
+        let object = std.json.Doc.parse("{}")?
+        assert (try gateway.route.metrics(route, object.root())).is_err()
+        let empty = std.json.Doc.parse("[]")?
+        assert gateway.route.metrics(route, empty.root())?.is_none()
+    }
+}

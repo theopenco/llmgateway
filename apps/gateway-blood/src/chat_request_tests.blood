@@ -1,0 +1,153 @@
+/// Golden cases recorded from the TypeScript gateway by `golden/transform/generate.mjs`.
+namespace gateway.chat_request_tests
+
+const GOLDEN: str = "testdata/transform-requests.json"
+
+priv fn kind(parsed: gateway.chat_request.Parsed) -> str {
+    match parsed {
+        .Native(_) => "native",
+        .InvalidJson => "invalid json",
+        .Defer => "defer",
+    }
+}
+
+priv fn request(body: str) -> gateway.types.ChatRequest fails { std.NotFound } {
+    match move gateway.chat_request.parse(body) {
+        .Native(found) => found,
+        _ => fail std.NotFound {},
+    }
+}
+
+/// The organization's identifier, read back from what TypeScript sent.
+priv fn identifier(upstream: str) -> Option<str> fails { std.json.Bad } {
+    let doc = std.json.Doc.parse(upstream)?
+    gateway.completion_tests.optional_text(doc.root(), "safety_identifier")
+}
+
+test "upstream bodies match TypeScript byte for byte" {
+    provide { std.sys.Host } {
+        let golden = std.sys.Fs.read_text(GOLDEN)?
+        let doc = std.json.Doc.parse(golden)?
+        let .Some(cases) = doc.root().get("requests") else { fail std.NotFound {} }
+        assert cases.len() >= 40
+        let mapping = gateway.types.Mapping { provider_id: "openai", external_id: "gpt-4o-mini" }
+        let items = cases.elems()
+        while items.next(cases) is .Some(item) {
+            let name = gateway.completion_tests.text(item, "name")
+            let req = request(gateway.completion_tests.text(item, "body"))?
+            let upstream = gateway.completion_tests.text(item, "upstream")
+            let out = std.bytes.Bytes.new()
+            gateway.chat_request.push_upstream_body(mut out, req, mapping, identifier(upstream)?, "openai")
+            gateway.completion_tests.check_same(name, out, upstream)
+            gateway.completion_tests.check_same("$name: model", req.model, "openai/gpt-4o-mini")
+            gateway.completion_tests.check_same("$name: messages", req.messages_json, gateway.completion_tests.text(item, "messages"))
+            gateway.completion_tests.check_same("$name: prompt", req.prompt_text, gateway.completion_tests.text(item, "promptText"))
+            std.test.assert_eq("$name: tokens", Option.Some(req.prompt_tokens_estimate.to_f64()), gateway.completion_tests.number(item, "promptTokensEstimate"))
+            let .Some(logged) = item.get("logged") else { fail std.NotFound {} }
+            std.test.assert_eq("$name: temperature", req.temperature, gateway.completion_tests.number(logged, "temperature"))
+            std.test.assert_eq("$name: max_tokens", req.max_tokens, gateway.completion_tests.number(logged, "maxTokens"))
+            std.test.assert_eq("$name: top_p", req.top_p, gateway.completion_tests.number(logged, "topP"))
+            std.test.assert_eq("$name: frequency", req.frequency_penalty, gateway.completion_tests.number(logged, "frequencyPenalty"))
+            std.test.assert_eq("$name: presence", req.presence_penalty, gateway.completion_tests.number(logged, "presencePenalty"))
+        }
+    }
+}
+
+test "bodies with anything else in them are deferred" {
+    provide { std.sys.Host } {
+        let golden = std.sys.Fs.read_text(GOLDEN)?
+        let doc = std.json.Doc.parse(golden)?
+        let .Some(cases) = doc.root().get("refused") else { fail std.NotFound {} }
+        assert cases.len() >= 43
+        let items = cases.elems()
+        while items.next(cases) is .Some(item) {
+            let got = kind(gateway.chat_request.parse(gateway.completion_tests.text(item, "body")))
+            gateway.completion_tests.check_same(gateway.completion_tests.text(item, "name"), got, "defer")
+        }
+        assert kind(gateway.chat_request.parse(b"{\"model\":\"\xff\"}")) == "defer"
+    }
+}
+
+test "invalid JSON is what JSON.parse throws on" {
+    provide { std.sys.Host } {
+        let golden = std.sys.Fs.read_text(GOLDEN)?
+        let doc = std.json.Doc.parse(golden)?
+        let .Some(cases) = doc.root().get("jsonTexts") else { fail std.NotFound {} }
+        assert cases.len() >= 31
+        let items = cases.elems()
+        while items.next(cases) is .Some(item) {
+            let text = gateway.completion_tests.text(item, "text")
+            let want = if gateway.completion.is_truthy(item.get("valid")) { "defer" } else { "invalid json" }
+            gateway.completion_tests.check_same(text, kind(gateway.chat_request.parse(text)), want)
+        }
+    }
+}
+
+test "coding agents are recognised like in TypeScript" {
+    provide { std.sys.Host } {
+        let golden = std.sys.Fs.read_text(GOLDEN)?
+        let doc = std.json.Doc.parse(golden)?
+        let .Some(cases) = doc.root().get("userAgents") else { fail std.NotFound {} }
+        assert cases.len() >= 100
+        let items = cases.elems()
+        while items.next(cases) is .Some(item) {
+            let value = gateway.completion_tests.text(item, "value")
+            let known = gateway.completion.is_truthy(item.get("agent"))
+            std.test.assert_eq(value, gateway.chat_request.user_agent_defers(value), known)
+        }
+    }
+}
+
+test "headers that change behaviour defer" {
+    for name in ["x-session-id", "Session_Id", "HTTP-Referer", "X-Title", "x-no-fallback", "X-LLMGateway-Anything", "x-llmgateway-data-region", "Content-Encoding", "x-gateway-web-search-loop", "origin"] {
+        assert gateway.chat_request.header_defers(name)
+    }
+    for name in ["authorization", "content-type", "user-agent", "x-request-id", "x-api-key", "traceparent", "referer", "accept", "x-session", "x-llmgateway", ""] {
+        assert !gateway.chat_request.header_defers(name)
+    }
+}
+
+test "a generic provider gets no identifier and small limits stay" {
+    let req = request("{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"max_tokens\":5,\"stream\":true}")?
+    let out = std.bytes.Bytes.new()
+    gateway.chat_request.push_upstream_body(mut out, req, gateway.types.Mapping { provider_id: "p", external_id: "vendor/m" }, .None, "llama")
+    assert out.to_str()? == "{\"model\":\"vendor/m\",\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"stream\":true,\"stream_options\":{\"include_usage\":true},\"max_tokens\":5}"
+    assert gateway.chat_request.upstream_max_tokens(req, "openai") == .Some(16.0)
+    assert gateway.chat_request.upstream_max_tokens(req, "llama") == .Some(5.0)
+}
+
+/// One request: read the body, write the upstream one.
+pub fn bench_request(mut b: std.perf.Bencher) -> u64 {
+    let body = "{\"model\":\"openai/gpt-4o-mini\",\"messages\":[{\"role\":\"system\",\"content\":\"You are concise.\"},{\"role\":\"user\",\"content\":\"Say hello in one sentence.\"}],\"stream\":true}"
+    let out = std.bytes.Bytes.with_capacity(1024)
+    let total: u64 = 0
+    let mapping = gateway.types.Mapping { provider_id: "openai", external_id: "gpt-4o-mini" }
+    while b.step() {
+        out.clear()
+        if gateway.chat_request.parse(body) is .Native(req) {
+            gateway.chat_request.push_upstream_body(mut out, req, mapping, .None, "openai")
+        }
+        total = total.wrapping_add(out.len())
+    }
+    total
+}
+
+/// The User-Agent check for a client that is no coding agent, which has to try every pattern.
+pub fn bench_user_agent(mut b: std.perf.Bencher) -> u64 {
+    let total: u64 = 0
+    while b.step() {
+        let known = gateway.chat_request.user_agent_defers("OpenAI/JS 6.1.0 (Macintosh; Intel Mac OS X 10_15_7)")
+        total = total.wrapping_add(if known.black_box() { 1 } else { 2 })
+    }
+    total
+}
+
+test "a request for more tokens than the model writes does not fit" {
+    let req = request("{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"max_tokens\":101}")?
+    let mapping = gateway.types.Mapping { provider_id: "p", external_id: "m", max_output: .Some(100) }
+    assert !gateway.chat_request.fits(req, mapping, "openai")
+    mapping.max_output = .Some(101)
+    assert gateway.chat_request.fits(req, mapping, "openai")
+    mapping.max_output = .None
+    assert gateway.chat_request.fits(req, mapping, "openai")
+}

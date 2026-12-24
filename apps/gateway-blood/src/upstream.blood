@@ -1,0 +1,193 @@
+/// Keep-alive HTTP/1.1 connections to providers and to the TypeScript gateway. A link carries one
+/// exchange at a time; this file only knows bytes and framing, the owner decides what they mean.
+namespace gateway.upstream
+
+/// Where a link connects.
+pub struct Origin {
+    pub host: str,
+    pub port: u16,
+    pub secure: bool,
+    pub addr: std.sys.SocketAddr,
+    /// When `addr` was last looked up.
+    pub resolved_ns: u64 = 0,
+    /// `Host` header value: the port is left out when it is the scheme's default.
+    pub authority: str,
+    /// Slots of open links with nothing in flight, most recently used last.
+    pub idle: Vec<u64> = [],
+}
+
+@derive(Copy, Eq)
+pub enum Phase {
+    Free,
+    Connecting,
+    Securing,
+    Busy,
+    Idle,
+}
+
+/// How a response body ends.
+@derive(Copy, Eq)
+pub enum Framing {
+    Empty,
+    Sized,
+    Chunked,
+    UntilClose,
+}
+
+pub struct Link {
+    pub fd: i32 = -1,
+    /// The TLS session, which then owns `fd`, or `gateway.secure.PLAIN`.
+    pub tls: u64 = 0,
+    pub gen: u32 = 0,
+    pub phase: Phase = .Free,
+    pub origin: u64 = 0,
+    pub owner: u64 = 0,
+    pub owner_gen: u32 = 0,
+    pub tx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    pub sent: u64 = 0,
+    pub rx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// The response head has been read, so `rx` holds body bytes.
+    pub answered: bool = false,
+    pub status: u16 = 0,
+    pub framing: Framing = .Empty,
+    pub left: u64 = 0,
+    pub chunks: http.ChunkedDecoder = http.ChunkedDecoder.new(),
+    /// The server lets the connection be reused after this response.
+    pub keep: bool = true,
+    pub reused: bool = false,
+    pub any_byte: bool = false,
+    /// Reading is suspended because the client is slower than the provider.
+    pub paused: bool = false,
+    pub writing: bool = false,
+    pub deadline_ns: u64 = 0,
+    pub idle_since_ns: u64 = 0,
+}
+
+/// Readies a link's buffers and counters for a new exchange, keeping its storage.
+pub fn Link.reset(mut l: Link) {
+    l.tx.clear()
+    l.sent = 0
+    l.rx.clear()
+    l.answered = false
+    l.status = 0
+    l.framing = .Empty
+    l.left = 0
+    l.chunks = http.ChunkedDecoder.new()
+    l.keep = true
+    l.any_byte = false
+    l.paused = false
+}
+
+/// The result of looking for a response head in `rx`.
+@derive(Copy)
+pub enum HeadScan {
+    More,
+    Ready(http.ReplyHeadSpan),
+    Bad,
+}
+
+/// Finds the response head, skipping interim `1xx` responses, and records its framing.
+/// `head_only` is for `HEAD` requests, whose answers never have a body.
+pub fn Link.scan_head(mut l: Link, head_only: bool) -> HeadScan {
+    loop {
+        let rx: [u8] = l.rx
+        let end = std.bytes.find(rx, 0, rx.len(), b"\r\n\r\n")
+        if end >= rx.len() {
+            break if rx.len() > http.MAX_REPLY_HEAD { HeadScan.Bad } else { HeadScan.More }
+        }
+        let head: http.ReplyHeadSpan = http.parse_reply_head_span(rx, head_only) catch { http.BadReply { .. } => break HeadScan.Bad }
+        if head.status >= 100 && head.status < 200 && head.status != 101 {
+            l.rx.consume(head.body_start)
+            continue
+        }
+        l.status = head.status
+        let left: u64 = 0
+        l.framing = match head.framing {
+            .Empty => Framing.Empty,
+            .Chunked => Framing.Chunked,
+            .Sized { len } => { left = len; if len == 0 { Framing.Empty } else { Framing.Sized } },
+            .UntilClose => Framing.UntilClose,
+        }
+        l.left = left
+        l.answered = true
+        l.keep = head.minor == 1 && !(l.framing is .UntilClose) && !says_close(rx[head.head_start..head.head_end])
+        break HeadScan.Ready(head)
+    }
+}
+
+/// The value of header `name` in a response head block, trimmed. Names compare without case.
+pub fn header(lines: [u8], name: str) -> Option<[u8]> from { lines } {
+    let at: u64 = 0
+    let n = lines.len()
+    while at < n {
+        let end = http.line_end_of(lines, at, n)
+        let colon = std.bytes.find_byte(lines, at, end, ':')
+        if colon < end && colon - at == name.len() && std.bytes.eq_ignore_ascii_case(lines, at, colon, name) {
+            let from = colon + 1
+            while from < end && (lines[from] == ' ' || lines[from] == '\t') { from += 1 }
+            let to = end
+            while to > from && (lines[to - 1] == ' ' || lines[to - 1] == '\t') { to -= 1 }
+            return .Some(lines[from..to])
+        }
+        at = end + 2
+    }
+    .None
+}
+
+priv fn says_close(lines: [u8]) -> bool {
+    if header(lines, "connection") is .Some(value) {
+        std.bytes.eq_ignore_ascii_case(value, 0, value.len(), "close")
+    } else {
+        false
+    }
+}
+
+/// What [[Link.take_body]] found.
+@derive(Copy, Eq)
+pub enum Body {
+    /// More bytes are due.
+    More,
+    /// The response is complete.
+    Done,
+    /// The framing is broken.
+    Bad,
+}
+
+/// Moves the body bytes received so far into `out`, decoded.
+pub fn Link.take_body(mut l: Link, mut out: std.bytes.Bytes) -> Body {
+    match l.framing {
+        .Empty => .Done,
+        .UntilClose => {
+            out.push_bytes(l.rx)
+            l.rx.clear()
+            .More
+        },
+        .Sized => {
+            let n = std.num.min(l.left, l.rx.len())
+            out.push_bytes(l.rx.view_of()[..n])
+            l.rx.consume(n)
+            l.left -= n
+            if l.left == 0 { .Done } else { .More }
+        },
+        .Chunked => {
+            let used: u64 = l.chunks.feed(l.rx, mut out) catch { http.BadReply { .. } => return .Bad }
+            l.rx.consume(used)
+            if l.chunks.is_done() { .Done } else { .More }
+        },
+    }
+}
+
+/// Moves the body bytes received so far into `out` exactly as they arrived, following the framing
+/// only to know where the response ends. `scratch` receives the decoded copy and is discarded.
+pub fn Link.take_raw(mut l: Link, mut out: std.bytes.Bytes, mut scratch: std.bytes.Bytes) -> Body {
+    match l.framing {
+        .Chunked => {
+            scratch.clear()
+            let used: u64 = l.chunks.feed(l.rx, mut scratch) catch { http.BadReply { .. } => return .Bad }
+            out.push_bytes(l.rx.view_of()[..used])
+            l.rx.consume(used)
+            if l.chunks.is_done() { .Done } else { .More }
+        },
+        _ => l.take_body(mut out),
+    }
+}

@@ -1,0 +1,336 @@
+/// The row a finished request leaves on the log queue: what `insertLogEntry` (chat.ts),
+/// `createLogEntry` and `insertLog` (apps/gateway/src/lib/logs.ts) build and `JSON.stringify` prints
+/// for a request on the platform's credential.
+///
+/// Requests the upstream refused with an error status leave rows of another shape and are not
+/// covered: TypeScript serves those.
+namespace gateway.log_entry
+
+/// Why a request failed although the upstream answered 200.
+@derive(Copy)
+pub struct Failure {
+    pub status_code: u64,
+    pub status_text: view str,
+    pub response_text: view str,
+}
+
+/// One row. Text is borrowed; `None` prints as `null` unless a field says otherwise.
+pub struct Entry {
+    pub streamed: bool,
+    /// The caller went away before the stream ended. Implies the finish reason `canceled`.
+    pub canceled: bool = false,
+    /// Whether the organization keeps payloads (`retentionLevel` is `retain`).
+    pub retain: bool,
+    pub id: view str,
+    pub request_id: view str,
+    /// `None` for a provider that takes no id of ours; its own is not logged either.
+    pub upstream_client_request_id: Option<view str> = .None,
+    pub upstream_request_id: Option<view str> = .None,
+    pub organization_id: view str,
+    pub project_id: view str,
+    pub api_key_id: view str,
+    /// `provider/model`.
+    pub used_model: view str,
+    /// The upstream's name for the model.
+    pub used_model_mapping: view str,
+    pub used_provider: view str,
+    /// `model` as the caller sent it.
+    pub requested_model: view str,
+    /// Left out of the row when `None`: the caller named no provider.
+    pub requested_provider: Option<view str> = .None,
+    /// `JSON.stringify(messages)`.
+    pub messages_json: view str,
+    /// The request's `tools` and `tool_choice`, and the calls the model made, as JSON.
+    pub tools_json: Option<view str> = .None,
+    pub tool_choice_json: Option<view str> = .None,
+    pub tool_results_json: Option<view str> = .None,
+    pub temperature: Option<f64> = .None,
+    pub max_tokens: Option<f64> = .None,
+    pub top_p: Option<f64> = .None,
+    pub frequency_penalty: Option<f64> = .None,
+    pub presence_penalty: Option<f64> = .None,
+    /// `project.mode`.
+    pub project_mode: view str,
+    /// `routingMetadata` as JSON.
+    pub routing_json: view str,
+    pub trace_id: Option<view str> = .None,
+    pub user_agent: Option<view str> = .None,
+    pub duration_ms: i64,
+    pub time_to_first_token_ms: Option<i64> = .None,
+    pub time_to_first_reasoning_token_ms: Option<i64> = .None,
+    /// UTF-16 length of the content when streamed. Otherwise the upstream's `Content-Length`, or the
+    /// UTF-16 length of its body when it sent no such header.
+    pub response_size: u64,
+    pub content: view str,
+    /// What the model thought. A stream logs none as null, a whole answer an empty one as it is.
+    pub reasoning: Option<view str> = .None,
+    /// Ignored for a canceled or failed request.
+    pub finish_reason: Option<view str>,
+    /// Counts and costs from [[gateway.costs.settle]], waived for a failed request.
+    pub settled: view gateway.costs.Settled,
+    pub failure: Option<Failure> = .None,
+    /// Where the deployment runs, from the catalogue.
+    pub inference_location: Option<view str> = .None,
+    pub carrier: gateway.discounts.Snapshot = gateway.discounts.Snapshot {},
+    pub enqueued_at_ms: i64,
+}
+
+/// Appends the row to `out`.
+pub fn push(mut out: std.bytes.Bytes, e: Entry) {
+    let failed = e.failure.is_some()
+    push_request(mut out, e, !e.retain)
+    out.push_str(",\"timeToFirstToken\":")
+    if e.time_to_first_token_ms is .Some(ms) { out.push_i64(ms) } else { out.push_str("null") }
+    out.push_str(",\"timeToFirstReasoningToken\":")
+    if e.time_to_first_reasoning_token_ms is .Some(ms) { out.push_i64(ms) } else { out.push_str("null") }
+    out.push_str(",\"responseSize\":")
+    out.push_u64(e.response_size)
+    out.push_str(",\"content\":")
+    if e.retain && (e.streamed || !e.content.is_empty()) {
+        gateway.js.push_str(mut out, e.content)
+    } else {
+        out.push_str("null")
+    }
+    let reason: Option<view str> = if failed {
+        .Some("upstream_error")
+    } else if e.canceled {
+        .Some("canceled")
+    } else {
+        e.finish_reason
+    }
+    push_text(mut out, ",\"reasoningContent\":", if e.retain { e.reasoning } else { .None })
+    push_text(mut out, ",\"finishReason\":", reason)
+    text_field(mut out, ",\"unifiedFinishReason\":", unified_finish_reason(reason ?? "", e.used_provider))
+    push_outcome(mut out, e, failed)
+    push_costs(mut out, e.settled.costs, failed)
+    push_origin(mut out, e)
+    out.push_str(if failed { ",\"errorCategory\":\"upstream\"" } else { ",\"errorCategory\":null" })
+    push_end(mut out, e)
+}
+
+/// Appends the row of a request whose caller left before the provider answered. Only the prompt is
+/// billed, and TypeScript writes this row with fewer fields and in an order of its own.
+pub fn push_canceled(mut out: std.bytes.Bytes, e: Entry) {
+    let costs = e.settled.costs
+    push_request(mut out, e, true)
+    out.push_str(",\"timeToFirstToken\":null,\"timeToFirstReasoningToken\":null,\"responseSize\":0,\"content\":null")
+    out.push_str(",\"reasoningContent\":null,\"finishReason\":\"canceled\"")
+    push_count(mut out, ",\"promptTokens\":", costs.prompt_tokens)
+    out.push_str(",\"completionTokens\":\"0\"")
+    push_count(mut out, ",\"totalTokens\":", costs.prompt_tokens)
+    out.push_str(",\"reasoningTokens\":null,\"cachedTokens\":null,\"hasError\":false")
+    out.push_str(if e.streamed { ",\"streamed\":true" } else { ",\"streamed\":false" })
+    out.push_str(",\"canceled\":true,\"errorDetails\":null")
+    push_number(mut out, ",\"inputCost\":", costs.input)
+    push_number(mut out, ",\"outputCost\":", costs.output)
+    push_number(mut out, ",\"cachedInputCost\":", costs.cached_input)
+    push_number(mut out, ",\"requestCost\":", costs.request)
+    push_number(mut out, ",\"webSearchCost\":", costs.web_search)
+    out.push_str(NO_MEDIA)
+    push_number(mut out, ",\"cost\":", costs.total)
+    out.push_str(if costs.estimated { ",\"estimatedCost\":true" } else { ",\"estimatedCost\":false" })
+    push_number(mut out, ",\"discount\":", costs.discount)
+    out.push_str(",\"pricingTier\":null,\"pricingPeriod\":null")
+    text_field(mut out, ",\"dataStorageCost\":", costs.data_storage)
+    push_origin(mut out, e)
+    out.push_str(",\"unifiedFinishReason\":\"canceled\",\"errorCategory\":null")
+    push_end(mut out, e)
+}
+
+priv const NO_MEDIA: str = ",\"imageInputTokens\":null,\"imageOutputTokens\":null,\"imageInputCost\":null,\"imageOutputCost\":null,\"audioInputTokens\":null,\"audioInputCost\":null"
+
+priv fn push_origin(mut out: std.bytes.Bytes, e: Entry) {
+    out.push_str(",\"cached\":false")
+    push_tooling(mut out, ",\"toolResults\":", if e.retain { e.tool_results_json } else { .None }, true)
+    out.push_str(",\"sessionId\":null,\"promptId\":null,\"promptVersion\":null")
+    out.push_str(",\"promptLabel\":null,\"gatewayContentFilterEvaluation\":null")
+    if !e.retain { out.push_str(",\"responsesApiData\":null") }
+    push_text(mut out, ",\"gatewayRegion\":null,\"inferenceLocation\":", e.inference_location)
+}
+
+priv fn push_end(mut out: std.bytes.Bytes, e: Entry) {
+    push_number(mut out, ",\"providerMarginPercent\":", e.carrier.margin_percent)
+    push_number(mut out, ",\"providerDiscountPercent\":", e.carrier.discount_percent)
+    out.push_str(",\"enqueuedAt\":")
+    out.push_i64(e.enqueued_at_ms)
+    out.push_byte('}')
+}
+
+/// The first half of a row: who asked for what, up to how long it took. `names_tools` writes the tool
+/// fields as `null` where TypeScript does not leave them out.
+priv fn push_request(mut out: std.bytes.Bytes, e: Entry, names_tools: bool) {
+    push_text(mut out, "{\"requestedServiceTier\":null,\"usedServiceTier\":null,\"upstreamClientRequestId\":", e.upstream_client_request_id)
+    push_text(mut out, ",\"upstreamRequestId\":", e.upstream_request_id)
+    text_field(mut out, ",\"requestId\":", e.request_id)
+    text_field(mut out, ",\"organizationId\":", e.organization_id)
+    text_field(mut out, ",\"projectId\":", e.project_id)
+    text_field(mut out, ",\"apiKeyId\":", e.api_key_id)
+    out.push_str(",\"endUserSessionId\":null,\"endCustomerWalletId\":null,\"usedMode\":\"credits\",\"providerKeyId\":null")
+    text_field(mut out, ",\"usedModel\":", e.used_model)
+    text_field(mut out, ",\"usedModelMapping\":", e.used_model_mapping)
+    text_field(mut out, ",\"usedProvider\":", e.used_provider)
+    text_field(mut out, ",\"requestedModel\":", e.requested_model)
+    if e.requested_provider is .Some(provider) { text_field(mut out, ",\"requestedProvider\":", provider) }
+    out.push_str(",\"messages\":")
+    if e.retain { out.push_str(e.messages_json) } else { out.push_str("null") }
+    push_number(mut out, ",\"temperature\":", e.temperature)
+    push_number(mut out, ",\"maxTokens\":", e.max_tokens)
+    push_number(mut out, ",\"topP\":", e.top_p)
+    push_number(mut out, ",\"frequencyPenalty\":", e.frequency_penalty)
+    push_number(mut out, ",\"presencePenalty\":", e.presence_penalty)
+    out.push_str(",\"reasoningEffort\":null,\"reasoningMaxTokens\":null,\"effort\":null,\"responseFormat\":null")
+    push_tooling(mut out, ",\"tools\":", if e.retain { e.tools_json } else { .None }, names_tools)
+    push_tooling(mut out, ",\"toolChoice\":", if e.retain { e.tool_choice_json } else { .None }, names_tools)
+    text_field(mut out, ",\"mode\":", e.project_mode)
+    out.push_str(",\"apiOrigin\":\"chat-completions\",\"source\":null,\"customHeaders\":null,\"params\":null,\"routingMetadata\":")
+    out.push_str(e.routing_json)
+    push_text(mut out, ",\"traceId\":", e.trace_id)
+    push_text(mut out, ",\"userAgent\":", e.user_agent)
+    out.push_str(",\"rawRequest\":null,\"rawResponse\":null,\"upstreamRequest\":null,\"upstreamResponse\":null")
+    out.push_str(",\"plugins\":null,\"pluginResults\":null,\"gatewayContentFilterResponse\":null")
+    text_field(mut out, ",\"id\":", e.id)
+    out.push_str(",\"duration\":")
+    out.push_i64(e.duration_ms)
+}
+
+/// The token counts and how the request ended. The two paths of chat.ts list the latter in a
+/// different order.
+priv fn push_outcome(mut out: std.bytes.Bytes, e: Entry, failed: bool) {
+    let usage = e.settled.usage
+    push_count(mut out, ",\"promptTokens\":", usage.prompt_tokens)
+    push_count(mut out, ",\"completionTokens\":", usage.completion_tokens)
+    if e.settled.total_is_text {
+        push_count(mut out, ",\"totalTokens\":", usage.total_tokens)
+    } else {
+        out.push_str(",\"totalTokens\":")
+        if usage.total_tokens is .Some(total) { out.push_u64(total) } else { out.push_str("null") }
+    }
+    push_count(mut out, ",\"reasoningTokens\":", usage.reasoning_tokens)
+    push_count(mut out, ",\"cachedTokens\":", usage.cached_tokens)
+    out.push_str(",\"cacheWriteTokens\":null,\"cacheWrite5mTokens\":null,\"cacheWrite1hTokens\":null")
+    out.push_str(if failed { ",\"hasError\":true" } else { ",\"hasError\":false" })
+    if e.streamed {
+        push_failure(mut out, e.failure)
+        out.push_str(if e.canceled { ",\"streamed\":true,\"canceled\":true" } else { ",\"streamed\":true,\"canceled\":false" })
+    } else {
+        out.push_str(",\"streamed\":false,\"canceled\":false")
+        push_failure(mut out, e.failure)
+    }
+}
+
+priv fn push_failure(mut out: std.bytes.Bytes, failure: Option<Failure>) {
+    out.push_str(",\"errorDetails\":")
+    let .Some(known) = failure else {
+        out.push_str("null")
+        return
+    }
+    out.push_str("{\"statusCode\":")
+    out.push_u64(known.status_code)
+    text_field(mut out, ",\"statusText\":", known.status_text)
+    text_field(mut out, ",\"responseText\":", known.response_text)
+    out.push_byte('}')
+}
+
+priv fn push_costs(mut out: std.bytes.Bytes, costs: gateway.types.Costs, failed: bool) {
+    push_number(mut out, ",\"inputCost\":", costs.input)
+    push_number(mut out, ",\"outputCost\":", costs.output)
+    push_number(mut out, ",\"cachedInputCost\":", costs.cached_input)
+    push_number(mut out, ",\"cacheWriteInputCost\":", costs.cache_write_input)
+    push_number(mut out, ",\"requestCost\":", costs.request)
+    push_number(mut out, ",\"webSearchCost\":", costs.web_search)
+    push_number(mut out, ",\"contentFilterCost\":", costs.content_filter)
+    // Waiving the costs of a failed request zeroes even those that never applied.
+    if failed {
+        out.push_str(",\"imageInputTokens\":null,\"imageOutputTokens\":null,\"imageInputCost\":0,\"imageOutputCost\":0,\"audioInputTokens\":null,\"audioInputCost\":0")
+    } else {
+        out.push_str(NO_MEDIA)
+    }
+    push_number(mut out, ",\"cost\":", costs.total)
+    out.push_str(if costs.estimated { ",\"estimatedCost\":true" } else { ",\"estimatedCost\":false" })
+    if costs.discount is .Some(discount) { push_number(mut out, ",\"discount\":", .Some(discount)) }
+    text_field(mut out, ",\"dataStorageCost\":", costs.data_storage)
+}
+
+/// Appends a tool field, which a row without tools leaves out unless it `names` them as null.
+priv fn push_tooling(mut out: std.bytes.Bytes, key: str, json: Option<view str>, names: bool) {
+    if json is .None && !names { return }
+    out.push_str(key)
+    out.push_str(json ?? "null")
+}
+
+priv fn text_field(mut out: std.bytes.Bytes, key: str, value: str) {
+    out.push_str(key)
+    gateway.js.push_str(mut out, value)
+}
+
+priv fn push_text(mut out: std.bytes.Bytes, key: str, value: Option<view str>) {
+    out.push_str(key)
+    if value is .Some(text) { gateway.js.push_str(mut out, text) } else { out.push_str("null") }
+}
+
+priv fn push_number(mut out: std.bytes.Bytes, key: str, value: Option<f64>) {
+    out.push_str(key)
+    if value is .Some(x) { gateway.js.push_number(mut out, x) } else { out.push_str("null") }
+}
+
+/// A count as the string a decimal column takes.
+priv fn push_count(mut out: std.bytes.Bytes, key: str, value: Option<u64>) {
+    out.push_str(key)
+    let .Some(n) = value else {
+        out.push_str("null")
+        return
+    }
+    out.push_byte('"')
+    out.push_u64(n)
+    out.push_byte('"')
+}
+
+/// `getUnifiedFinishReason`: what a provider's finish reason means. An empty reason is `unknown`.
+pub fn unified_finish_reason(reason: str, provider: str) -> view str {
+    match reason {
+        "" => return "unknown",
+        "canceled" => return "canceled",
+        "abort" | "error" | "network_error" | "timeout" | "upstream_error" => return "upstream_error",
+        "gateway_error" => return "gateway_error",
+        "client_error" => return "client_error",
+        "llmgateway_content_filter" | "refusal" => return "content_filter",
+        "model_context_window_exceeded" | "schema_enforcement_failed" => return "length_limit",
+        _ => {},
+    }
+    match provider {
+        "anthropic" | "vertex-anthropic" | "azure-anthropic" => match reason {
+            "stop" | "stop_sequence" | "end_turn" => "completed",
+            "max_tokens" | "length" => "length_limit",
+            "tool_use" | "tool_calls" => "tool_calls",
+            "content_filter" => "content_filter",
+            _ => "unknown",
+        },
+        "aws-bedrock" => match reason {
+            "end_turn" | "stop_sequence" => "completed",
+            "max_tokens" => "length_limit",
+            "tool_use" => "tool_calls",
+            _ => openai_finish_reason(reason),
+        },
+        "google-ai-studio" | "google-vertex" | "quartz" => match reason {
+            "STOP" | "stop" => "completed",
+            "MAX_TOKENS" | "length" => "length_limit",
+            "MALFORMED_FUNCTION_CALL" | "UNEXPECTED_TOOL_CALL" | "tool_calls" => "tool_calls",
+            "SAFETY" | "PROHIBITED_CONTENT" | "RECITATION" | "BLOCKLIST" | "SPII" | "LANGUAGE" => "content_filter",
+            "IMAGE_SAFETY" | "IMAGE_PROHIBITED_CONTENT" | "IMAGE_RECITATION" | "content_filter" => "content_filter",
+            _ => "unknown",
+        },
+        "mistral" => if reason == "model_length" { "length_limit" } else { openai_finish_reason(reason) },
+        "zai" | "novita" => if reason == "sensitive" { "content_filter" } else { openai_finish_reason(reason) },
+        _ => openai_finish_reason(reason),
+    }
+}
+
+priv fn openai_finish_reason(reason: str) -> view str {
+    match reason {
+        "stop" => "completed",
+        "length" | "incomplete" => "length_limit",
+        "content_filter" => "content_filter",
+        "tool_calls" => "tool_calls",
+        _ => "unknown",
+    }
+}

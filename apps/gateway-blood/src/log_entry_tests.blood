@@ -1,0 +1,276 @@
+namespace gateway.log_entry_tests
+
+/// Written by golden/costs/golden-rows.mjs from rows the TypeScript gateway pushed.
+const GOLDEN: str = "testdata/costs-rows.json"
+
+priv struct Broken {
+    what: str,
+}
+
+priv fn field(node: std.json.DocNode, key: str) -> std.json.DocNode from { node } fails { Broken } {
+    let .Some(found) = node.get(key) else { fail Broken { what: "missing $key" } }
+    found
+}
+
+priv fn at(node: std.json.DocNode, index: u64) -> std.json.DocNode from { node } fails { Broken } {
+    let .Some(found) = node.at(index) else { fail Broken { what: "missing element $index" } }
+    found
+}
+
+priv fn text(node: std.json.DocNode, key: str) -> str fails { Broken } { field(node, key)?.as_str() ?? "" }
+
+priv fn flag(node: std.json.DocNode, key: str) -> bool fails { Broken } { field(node, key)?.as_bool() ?? false }
+
+priv fn count(node: std.json.DocNode, key: str) -> i64 fails { Broken } { field(node, key)?.as_i64() ?? 0 }
+
+/// The JSON row Blood writes for one golden case. Ids and times come from the row TypeScript wrote.
+priv fn write(golden: std.json.DocNode, row: std.json.DocNode) -> str fails { Broken } {
+    let quote = field(golden, "quote")?
+    let mapping = gateway.types.Mapping {
+        provider_id: "openai"
+        external_id: "x"
+        input_price: at(quote, 0)?.as_str()
+        output_price: at(quote, 1)?.as_str()
+        cached_input_price: at(quote, 2)?.as_str()
+        request_price: at(quote, 3)?.as_str()
+        max_output: at(quote, 4)?.as_u64()
+        context_size: at(quote, 5)?.as_u64()
+    }
+    let .Some(prices) = gateway.costs.Prices.from_mapping(mapping) else { fail Broken { what: "price" } }
+    let .Some(discount) = gateway.costs.Multiplier.from_discount(gateway.types.Discount { percent: "0.10" }) else {
+        fail Broken { what: "discount" }
+    }
+    let reported = field(golden, "usage")?
+    let usage = gateway.types.Usage {
+        prompt_tokens: at(reported, 0)?.as_u64()
+        completion_tokens: at(reported, 1)?.as_u64()
+        total_tokens: at(reported, 2)?.as_u64()
+        reasoning_tokens: at(reported, 3)?.as_u64()
+        cached_tokens: at(reported, 4)?.as_u64()
+    }
+    let streamed = flag(golden, "streamed")?
+    let retain = flag(golden, "retain")?
+    let prompt_text = text(golden, "promptText")?
+    let content = text(golden, "content")?
+    let settled = gateway.costs.settle(prices, usage, discount, gateway.costs.Exchange {
+        prompt_tokens_estimate: field(golden, "promptEstimate")?.as_u64() ?? 0
+        prompt_text: prompt_text
+        completion_text: content
+        tool_text: ""
+        ending: match text(golden, "ending")? {
+            "finished" => .Finished,
+            "unfinished" => .Unfinished,
+            "failed" => .Failed,
+            _ => .Whole,
+        }
+        retain
+    })
+    let details = field(golden, "failure")?
+    let status_text: str = ""
+    let response_text: str = ""
+    let status: u64 = 0
+    if !details.is_null() {
+        gateway.costs.waive(mut settled.costs)
+        status_text = text(details, "statusText")?
+        response_text = text(details, "responseText")?
+        status = field(details, "statusCode")?.as_u64() ?? 0
+    }
+    let failure: Option<gateway.log_entry.Failure> = if details.is_null() {
+        .None
+    } else {
+        .Some(gateway.log_entry.Failure { status_code: status, status_text: status_text, response_text: response_text })
+    }
+    let params = field(golden, "params")?
+    let id = text(row, "id")?
+    let request_id = text(row, "requestId")?
+    let client_request_id = text(row, "upstreamClientRequestId")?
+    let organization_id = text(row, "organizationId")?
+    let project_id = text(row, "projectId")?
+    let api_key_id = text(row, "apiKeyId")?
+    let used_model = text(row, "usedModel")?
+    let used_model_mapping = text(row, "usedModelMapping")?
+    let requested_model = text(golden, "requestedModel")?
+    let messages = text(golden, "messages")?
+    let routing = text(golden, "routing")?
+    let trace_id = text(row, "traceId")?
+    let user_agent = text(row, "userAgent")?
+    let finish = text(golden, "finish")?
+    let size = if streamed { gateway.js.utf16_len(content) } else { count(row, "responseSize")?.to_u64() }
+    let entry = gateway.log_entry.Entry {
+        streamed
+        canceled: flag(golden, "canceled")?
+        retain
+        id: id
+        request_id: request_id
+        upstream_client_request_id: .Some(client_request_id)
+        organization_id: organization_id
+        project_id: project_id
+        api_key_id: api_key_id
+        used_model: used_model
+        used_model_mapping: used_model_mapping
+        used_provider: "openai"
+        requested_model: requested_model
+        requested_provider: if field(golden, "requestedProvider")?.is_null() { .None } else { .Some("openai") }
+        messages_json: messages
+        temperature: at(params, 0)?.as_f64()
+        max_tokens: at(params, 1)?.as_f64()
+        top_p: at(params, 2)?.as_f64()
+        frequency_penalty: at(params, 3)?.as_f64()
+        presence_penalty: at(params, 4)?.as_f64()
+        project_mode: "hybrid"
+        routing_json: routing
+        trace_id: .Some(trace_id)
+        user_agent: .Some(user_agent)
+        duration_ms: count(row, "duration")?
+        time_to_first_token_ms: field(row, "timeToFirstToken")?.as_i64()
+        response_size: size
+        content: content
+        finish_reason: if field(golden, "finish")?.is_null() { .None } else { .Some(finish) }
+        settled: settled
+        failure
+        inference_location: .Some("global")
+        enqueued_at_ms: count(row, "enqueuedAt")?
+    }
+    let out = std.bytes.Bytes.new()
+    gateway.log_entry.push(mut out, entry)
+    out.to_str() ?? ""
+}
+
+/// The end of a row, where counts and costs are, to keep a failure readable.
+priv fn tail(row: str) -> str {
+    let from = (try row.find("\"responseSize\"")).ok() ?? 0
+    row[from..]
+}
+
+test "every captured row is reproduced byte for byte" {
+    provide { std.sys.Host } {
+        let doc = std.json.Doc.parse(std.sys.Fs.read_text(GOLDEN)?)?
+        let rows = field(doc.root(), "rows")?
+        let checked: u64 = 0
+        let items = rows.elems()
+        while items.next(rows) is .Some(golden) {
+            let want = text(golden, "row")?
+            let row = std.json.Doc.parse(want)?
+            let got = write(golden, row.root())?
+            if got != want { std.test.assert_eq("${text(golden, "name")?}: ${tail(got)}", tail(got), tail(want)) }
+            checked += 1
+        }
+        assert checked == 78
+    }
+}
+
+test "finish reasons unify like TypeScript for every provider" {
+    provide { std.sys.Host } {
+        let doc = std.json.Doc.parse(std.sys.Fs.read_text(GOLDEN)?)?
+        let reasons = field(doc.root(), "reasons")?
+        let checked: u64 = 0
+        let items = reasons.elems()
+        while items.next(reasons) is .Some(item) {
+            let provider = at(item, 0)?.as_str() ?? ""
+            let reason = at(item, 1)?.as_str() ?? ""
+            let got = gateway.log_entry.unified_finish_reason(reason, provider)
+            let want = at(item, 2)?.as_str() ?? ""
+            if got != want { std.test.assert_eq("$provider $reason", got.to_owned(), want) }
+            checked += 1
+        }
+        assert checked == 457
+    }
+}
+
+priv fn settled() -> gateway.costs.Settled {
+    gateway.costs.Settled {
+        costs: gateway.types.Costs {
+            input: .Some(0.000003645)
+            output: .Some(0.00000864)
+            cached_input: .Some(0.0)
+            cache_write_input: .Some(0.0)
+            request: .Some(0.0)
+            web_search: .Some(0.0)
+            content_filter: .Some(0.0)
+            total: .Some(0.000012285)
+            prompt_tokens: .Some(27)
+            completion_tokens: .Some(16)
+            discount: .Some(0.1)
+            data_storage: "0.00000043"
+        }
+        usage: gateway.types.Usage {
+            prompt_tokens: .Some(27)
+            completion_tokens: .Some(16)
+            total_tokens: .Some(43)
+            reasoning_tokens: .Some(0)
+            cached_tokens: .Some(0)
+        }
+        total_is_text: true
+    }
+}
+
+priv fn sample(settled: gateway.costs.Settled) -> gateway.log_entry.Entry {
+    gateway.log_entry.Entry {
+        streamed: true
+        retain: true
+        id: "LLajA3cpSv4uP90sX2W8"
+        request_id: "GcPrlnqF7TEDmHe93PXuS3GaX0A775S4mBCKA6Uj"
+        upstream_client_request_id: .Some("lgr_aa4Pcdinb6Z24CZyXeuw")
+        organization_id: "test-org-id"
+        project_id: "test-project-id"
+        api_key_id: "test-api-key-id"
+        used_model: "openai/gpt-4o-mini"
+        used_model_mapping: "gpt-4o-mini"
+        used_provider: "openai"
+        requested_model: "openai/gpt-4o-mini"
+        requested_provider: .Some("openai")
+        messages_json: "[{\"role\":\"user\",\"content\":\"Say hello in one sentence.\"}]"
+        project_mode: "hybrid"
+        routing_json: "{\"availableProviders\":[\"openai\"],\"selectedProvider\":\"openai\"}"
+        trace_id: .Some("308a2a59dd8456645f89cf65bf5a727a")
+        user_agent: .Some("curl/8.7.1")
+        duration_ms: 7
+        time_to_first_token_ms: .Some(3)
+        response_size: 87
+        content: "The quick brown fox jumps over the lazy dog while the gateway counts every single token"
+        finish_reason: .Some("stop")
+        settled: settled
+        inference_location: .Some("global")
+        enqueued_at_ms: 1798065577276
+    }
+}
+
+test "optional fields print as null and carrier settings as numbers" {
+    let done = settled()
+    let entry = sample(done)
+    entry.trace_id = .None
+    entry.user_agent = .None
+    entry.upstream_request_id = .Some("req_1")
+    entry.inference_location = .None
+    entry.carrier = gateway.discounts.Snapshot { margin_percent: .Some(0.25), discount_percent: .Some(0.05) }
+    let out = std.bytes.Bytes.new()
+    gateway.log_entry.push(mut out, entry)
+    let row = out.to_str()?
+    assert row.contains("\"upstreamRequestId\":\"req_1\"")
+    assert row.contains("\"traceId\":null,\"userAgent\":null")
+    assert row.ends_with("\"inferenceLocation\":null,\"errorCategory\":null,\"providerMarginPercent\":0.25,\"providerDiscountPercent\":0.05,\"enqueuedAt\":1798065577276}")
+}
+
+test "only printing fractions allocates" {
+    let done = settled()
+    let entry = sample(done)
+    let out = std.bytes.Bytes.with_capacity(8192)
+    let before = std.perf.heap_allocs()
+    gateway.log_entry.push(mut out, entry)
+    // `gateway.js.push_number` takes one scratch buffer for each of the four non-zero numbers.
+    assert std.perf.heap_allocs() - before <= 4
+}
+
+/// One row into a reused buffer.
+pub fn bench_push(mut b: std.perf.Bencher) -> u64 {
+    let done = settled()
+    let entry = sample(done)
+    let out = std.bytes.Bytes.with_capacity(8192)
+    let seen: u64 = 0
+    while b.step() {
+        out.clear()
+        gateway.log_entry.push(mut out, entry)
+        seen = seen.wrapping_add(out.len())
+    }
+    seen
+}

@@ -1,0 +1,99 @@
+namespace gateway.data_tests
+
+priv fn payer(credits: f64) -> gateway.rows.Organization {
+    gateway.rows.Organization {
+        id: "test-org-id",
+        created_at_ms: 0,
+        credits,
+        safety_identifier: "org_x",
+        retention_level: "none",
+    }
+}
+
+/// The spend cap check and the hold of a golden request: whether one of them refuses it. `held` becomes
+/// the hold's field.
+priv fn drive_spend(
+    case: std.json.DocNode,
+    s: gateway.limits.Settings,
+    tier: gateway.limits.Tier,
+    mut next: u64,
+    mut held: Option<str>,
+) -> bool fails { Broken } {
+    let org = "test-org-id"
+    let now = integer(case, "now")?
+    let commands = field(case, "commands")?
+    let available = gateway.spend.available_credits(payer(std.num.parse_f64(string(case, "credits")?) ?? 0.0))
+    if gateway.spend.caps_command(s, org, boolean(case, "free")?, now) is .Some(command) {
+        let caps = field(case, "caps")?
+        assert command_json(command) == json(field(caps, "args")?)
+        let reply = field(caps, "reply")?
+        let .Some(daily) = reply.at(0) else { fail Broken { what: "daily" } }
+        let .Some(monthly) = reply.at(1) else { fail Broken { what: "monthly" } }
+        if gateway.spend.caps_reached(tier, daily.as_str_bytes(), monthly.as_str_bytes()) { return true }
+    }
+    if field(case, "caps")?.is_null() { assert !s.spend_caps || boolean(case, "free")? }
+    let .Some(estimate) = field(case, "estimate")?.as_f64() else { return false }
+    if !gateway.spend.takes_hold(s, tier) { return false }
+    let seen = step(commands, next)?
+    assert command_json(gateway.spend.reserve_command(s, tier, org, seen.id, estimate, available, now)) == seen.args
+    next += 1
+    held = .Some(seen.id.clone())
+    let .Some(hold) = gateway.spend.hold(seen.ints) else { fail Broken { what: "hold reply" } }
+    !hold.allowed
+}
+
+test "finished requests are recorded like recordSpend" {
+    provide { std.sys.Host } {
+        let doc = golden("limits")?
+        let cases = field(doc.root(), "records")?
+        let each = cases.elems()
+        while each.next(cases) is .Some(case) {
+            let cost = field(case, "cost")?.as_f64() ?? std.f64.NAN
+            let commands = gateway.spend.record_commands(settings_of(case)?, "test-org-id", cost, integer(case, "now")?)
+            assert commands_json(commands) == json(field(case, "commands")?)
+        }
+    }
+}
+
+test "spend counters are keyed by UTC day and month" {
+    provide { std.sys.Host } {
+        let doc = golden("limits")?
+        let cases = field(doc.root(), "dates")?
+        let each = cases.elems()
+        while each.next(cases) is .Some(case) {
+            let ms = integer(case, "ms")?
+            assert gateway.spend.daily_key("o", ms) == string(case, "daily")?
+            assert gateway.spend.monthly_key("o", ms) == string(case, "monthly")?
+        }
+    }
+}
+
+test "credits read like parseFloat and an empty balance is read again" {
+    provide { std.sys.Host } {
+        let doc = golden("limits")?
+        let cases = field(doc.root(), "credits")?
+        let each = cases.elems()
+        while each.next(cases) is .Some(case) {
+            let org = payer(std.num.parse_f64(string(case, "value")?) ?? std.f64.NAN)
+            assert gateway.spend.available_credits(org) == number(case, "available")?
+            assert gateway.spend.needs_fresh_credits(org) == (number(case, "available")? <= 0.0)
+        }
+    }
+}
+
+test "the renewal script and its arguments equal TypeScript's" {
+    provide { std.sys.Host } {
+        let doc = golden("limits")?
+        let .Some(script) = field(doc.root(), "renew")?.at(0) else { fail Broken { what: "renew" } }
+        let s = gateway.limits.Settings {}
+        let command = gateway.spend.renew_hold_command(s, "o", "f")
+        assert command[1] == (script.as_str() ?? "")
+        assert command[2] == "1" && command[3] == gateway.spend.hold_key("o") && command[4] == "f" && command[5] == "90000"
+        assert gateway.spend.lease_ms(s) == 90_000
+    }
+}
+
+test "an invalid hold reply is no hold" {
+    assert gateway.spend.hold([1, 0, 0]).is_none()
+    assert gateway.spend.hold([7, 0, 0, 0, 0, 0]).is_none()
+}

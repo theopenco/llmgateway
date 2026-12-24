@@ -1,0 +1,99 @@
+/// Requests this gateway does not serve itself go to the TypeScript gateway byte for byte, and its
+/// answer comes back the same way: any method, any body, streams, and WebSocket upgrades.
+namespace gateway.fallback
+
+/// The TypeScript gateway is always the first origin a reactor registers.
+pub const ORIGIN: u64 = 0
+
+/// Longest a deferred exchange may run. The TypeScript gateway enforces the real limits.
+priv const TIMEOUT_MS: u64 = 3_600_000
+
+/// Sends the untouched request of flight `f` to the TypeScript gateway.
+pub fn start(mut r: gateway.server.Reactor, f: u64) needs { std.sys.Net, std.sys.Poll } {
+    r.deferred += 1
+    r.flights[f].mode = .Deferred
+    r.flights[f].answered = false
+    let c = r.flights[f].conn
+    if r.origins.is_empty() {
+        gateway.flight.reply_error(mut r, f, 501, "This endpoint is served by the TypeScript gateway, and GATEWAY_FALLBACK_URL is not set", "server_error", "not_implemented")
+        return
+    }
+    let .Some(l) = gateway.server.open_link(mut r, ORIGIN, f, TIMEOUT_MS) else {
+        failed(mut r, f)
+        return
+    }
+    let claimed = r.conns[c].claimed
+    r.links[l].tx.push_bytes(r.conns[c].rx.view_of()[..claimed])
+    if !gateway.server.send_link(mut r, l) {
+        gateway.server.drop_link(mut r, l)
+        failed(mut r, f)
+    }
+}
+
+/// Passes on a response head.
+pub fn on_head(mut r: gateway.server.Reactor, l: u64, f: u64, head: http.ReplyHeadSpan) {
+    let c = r.flights[f].conn
+    r.flights[f].answered = true
+    let lines_end = head.head_end
+    r.conns[c].tx.push_bytes(r.links[l].rx.view_of()[..lines_end])
+    if r.cfg.debug_path { r.conns[c].tx.push_str("x-gateway-path: deferred\r\n") }
+    r.conns[c].tx.push_str("\r\n")
+    r.links[l].rx.consume(head.body_start)
+    if head.status == 101 {
+        r.flights[f].mode = .Tunnel
+        let claimed = r.conns[c].claimed
+        r.conns[c].rx.consume(claimed)
+        r.conns[c].claimed = 0
+        r.conns[c].keep = false
+    } else if !r.links[l].keep {
+        r.conns[c].keep = false
+    }
+}
+
+/// Passes on the body bytes that have arrived, ending the exchange after the last one.
+pub fn on_body(mut r: gateway.server.Reactor, l: u64, f: u64) needs { std.sys.Net, std.sys.Poll } {
+    let c = r.flights[f].conn
+    match r.links[l].take_raw(mut r.conns[c].tx, mut r.scratch) {
+        .More => gateway.server.flush_conn(mut r, c),
+        .Done => {
+            gateway.server.release_link(mut r, l)
+            gateway.flight.end(mut r, f)
+        },
+        .Bad => {
+            gateway.server.drop_link(mut r, l)
+            failed(mut r, f)
+        },
+    }
+}
+
+/// Copies whatever the upstream sent on an upgraded connection.
+pub fn tunnel_down(mut r: gateway.server.Reactor, l: u64, f: u64) needs { std.sys.Net, std.sys.Poll } {
+    let c = r.flights[f].conn
+    r.conns[c].tx.push_bytes(r.links[l].rx)
+    r.links[l].rx.clear()
+    gateway.server.flush_conn(mut r, c)
+}
+
+/// Copies whatever the client sent on an upgraded connection.
+pub fn tunnel_up(mut r: gateway.server.Reactor, f: u64) needs { std.sys.Net, std.sys.Poll } {
+    let c = r.flights[f].conn
+    let l = r.flights[f].link
+    if l == gateway.server.NONE { return }
+    r.links[l].tx.push_bytes(r.conns[c].rx)
+    r.conns[c].rx.clear()
+    if !gateway.server.send_link(mut r, l) {
+        gateway.server.drop_link(mut r, l)
+        gateway.server.close_conn(mut r, c)
+    }
+}
+
+/// The TypeScript gateway cannot be reached, or broke off. Answers `502` if nothing was sent yet,
+/// otherwise cuts the connection so the client sees an incomplete response, not a short one.
+pub fn failed(mut r: gateway.server.Reactor, f: u64) needs { std.sys.Net, std.sys.Poll } {
+    if r.flights[f].answered {
+        let c = r.flights[f].conn
+        gateway.server.close_conn(mut r, c)
+    } else {
+        gateway.flight.reply_error(mut r, f, 502, "Upstream connection terminated", "upstream_error", "bad_gateway")
+    }
+}

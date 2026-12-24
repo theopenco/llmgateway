@@ -1,0 +1,44 @@
+namespace gateway.data_tests
+
+/// Header bytes from a golden, where each character stands for one byte.
+priv fn header_bytes(node: std.json.DocNode) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for c in (node.as_str() ?? "").chars() { out.push(c.to_u8()) }
+    out
+}
+
+priv fn present(node: std.json.DocNode, bytes: [u8]) -> Option<[u8]> from { bytes } {
+    if node.is_null() { .None } else { .Some(bytes) }
+}
+
+test "tokens are taken from headers like parseApiTokenFromHeaders" {
+    provide { std.sys.Host } {
+        let doc = golden("auth")?
+        let cases = field(doc.root(), "tokens")?
+        let each = cases.elems()
+        while each.next(cases) is .Some(case) {
+            let authorization = field(case, "authorization")?
+            let key = field(case, "key")?
+            let a = header_bytes(authorization)
+            let k = header_bytes(key)
+            assert gateway.auth.token_from(present(authorization, a), present(key, k)) == field(case, "token")?.as_str()
+        }
+    }
+}
+
+test "fingerprints equal getApiKeyFingerprints for every secret in the keyring" {
+    provide { std.sys.Host } {
+        let doc = golden("auth")?
+        let cases = field(doc.root(), "fingerprints")?
+        let each = cases.elems()
+        while each.next(cases) is .Some(case) {
+            let hashes: Vec<str> = []
+            for secret in gateway.auth.hash_secrets(string(case, "secrets")?) {
+                hashes.push(gateway.auth.fingerprint(string(case, "token")?, secret))
+            }
+            assert command_json(hashes) == json(field(case, "hashes")?)
+        }
+    }
+    assert gateway.auth.fingerprint("test-token", "llmgateway-dev-api-key-hash-secret")
+        == "b5ce6274ba0a2d637f4c5f9b82ee0ddaabcb637d20b20278581494d81063ac10"
+}

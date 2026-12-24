@@ -1,0 +1,79 @@
+/// How a stream that the client already sees part of comes to a bad end, in the words TypeScript
+/// has for it: the error event, and `errorDetails` in the log row.
+namespace gateway.failure
+
+@derive(Copy, Eq)
+pub enum Cause {
+    /// The provider closed the connection too early.
+    Closed,
+    /// The provider's side reset the connection.
+    Reset,
+    /// What arrived is not HTTP.
+    Garbled,
+    /// The provider took longer than allowed.
+    TimedOut,
+    /// The connection was fine and its content was not; the stream knows why.
+    Content,
+}
+
+/// The `errorDetails` of a log row.
+pub struct Details {
+    pub status: u64,
+    pub status_text: str,
+    pub response_text: str,
+}
+
+/// How Node.js names a broken connection: the error code, if it has one, and the cause.
+priv fn node_error(cause: Cause) -> (str, str) {
+    match cause {
+        .Reset => ("ECONNRESET", "Error: read ECONNRESET (code: ECONNRESET)"),
+        .Garbled => ("", "HTTPParserError: Response does not match the HTTP/1.1 protocol (Invalid character in chunk size)"),
+        _ => ("UND_ERR_SOCKET", "SocketError: other side closed (code: UND_ERR_SOCKET)"),
+    }
+}
+
+priv const TIMEOUT: str = "The operation was aborted due to timeout"
+
+/// Appends the error event for the client and the final `[DONE]`.
+pub fn push_event(cause: Cause, mut s: gateway.stream.Stream, mut out: std.bytes.Bytes) {
+    if cause is .Content {
+        gateway.stream.push_failure(mut s, mut out)
+        return
+    }
+    let json = std.bytes.Bytes.with_capacity(320)
+    if cause is .TimedOut {
+        json.push_str("{\"error\":{\"message\":\"Upstream provider timeout: $TIMEOUT\",\"type\":\"upstream_timeout\",\"param\":null,\"code\":\"timeout\"}}")
+    } else {
+        let (code, why) = node_error(cause)
+        json.push_str("{\"error\":{\"message\":\"Upstream stream terminated unexpectedly before completion\",\"type\":\"gateway_error\",\"param\":null,\"code\":\"streaming_error\"")
+        let leftover = gateway.stream.leftover(s)
+        if !leftover.is_empty() {
+            json.push_str(",\"responseText\":")
+            gateway.js.push_str(mut json, leftover)
+        }
+        json.push_str(",\"details\":{\"statusCode\":502,\"statusText\":\"Upstream Stream Terminated\",\"errorName\":\"TypeError\"")
+        if !code.is_empty() { json.push_str(",\"errorCode\":\"$code\"") }
+        json.push_str(",\"cause\":\"$why\"}}}")
+    }
+    gateway.stream.push_error(mut s, json, mut out)
+}
+
+/// What the log row says about it.
+pub fn details(cause: Cause, s: gateway.stream.Stream, provider: str, model: str, now_ms: i64) -> Details {
+    if cause is .TimedOut {
+        return Details {
+            status: 500,
+            status_text: "Streaming Error",
+            response_text: "{\"message\":\"$TIMEOUT\",\"type\":\"upstream_timeout\",\"code\":\"timeout\",\"details\":{\"name\":\"TimeoutError\",\"timestamp\":\"${gateway.queries.iso_time(now_ms, "Z")}\",\"provider\":\"$provider\",\"model\":\"$model\"}}",
+        }
+    }
+    if cause is .Content {
+        let message = gateway.stream.failure_message(s)
+        if s.fault is .Some(.Truncated) {
+            return Details { status: 502, status_text: "Upstream Stream Terminated", response_text: gateway.stream.truncated_text(s) }
+        }
+        return Details { status: 500, status_text: "Streaming Error", response_text: message }
+    }
+    let (_, why) = node_error(cause)
+    Details { status: 502, status_text: "Upstream Stream Terminated", response_text: "terminated | cause: $why" }
+}

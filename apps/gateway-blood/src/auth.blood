@@ -1,0 +1,66 @@
+/// Who is calling: the token of a request, the fingerprint it is stored under, and why a request may not
+/// go on.
+namespace gateway.auth
+
+/// An error the TypeScript gateway answers instead of serving the request.
+@derive(Eq, Show)
+pub struct Refusal {
+    pub status: u16,
+    pub message: str,
+}
+
+/// JavaScript's `\s` within Latin-1, the charset Node decodes headers with.
+priv fn is_space(b: u8) -> bool { b == ' ' || (b >= 9 && b <= 13) || b == 0xA0 }
+
+/// Header bytes as the string Node hands to TypeScript: one character per byte.
+priv fn latin1(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    for b in bytes { out.push_scalar(b.to_u32()) }
+    out.into_str_lossy()
+}
+
+/// The token of a `Bearer <token>` header. The scheme is case-insensitive; anything after the token
+/// makes the header malformed.
+priv fn bearer(header: [u8]) -> Option<str> {
+    let from: u64 = 0
+    let to = header.len()
+    while from < to && is_space(header[from]) { from += 1 }
+    while to > from && is_space(header[to - 1]) { to -= 1 }
+    if to - from < 7 || !std.bytes.eq_ignore_ascii_case(header, from, from + 6, "bearer") { return .None }
+    let at = from + 6
+    while at < to && header[at] == ' ' { at += 1 }
+    if at == from + 6 || at == to { return .None }
+    for b in header[at..to] {
+        if is_space(b) { return .None }
+    }
+    .Some(latin1(header[at..to]))
+}
+
+/// The caller's token: a well-formed bearer header first, then `x-api-key`.
+pub fn token_from(authorization: Option<[u8]>, x_api_key: Option<[u8]>) -> Option<str> {
+    if authorization is .Some(header) {
+        if bearer(header) is .Some(token) { return .Some(token) }
+    }
+    if x_api_key is .Some(key) {
+        if key.len() > 0 { return .Some(latin1(key)) }
+    }
+    .None
+}
+
+/// The keyed fingerprint a token is stored and logged under.
+pub fn fingerprint(token: str, secret: str) -> str {
+    let mac = std.crypto.HmacSha256.new(secret)
+    mac.update(token)
+    std.enc.hex_32(mac.finish())
+}
+
+/// The keyring in `GATEWAY_API_KEY_HASH_SECRET`, newest first. The first entry signs, all of them
+/// authenticate.
+pub fn hash_secrets(value: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in value.split(",") {
+        let secret = part.trim()
+        if !secret.is_empty() { out.push(secret) }
+    }
+    out
+}

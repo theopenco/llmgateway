@@ -1,0 +1,265 @@
+// Shares the namespace of costs.blood to reach its private arithmetic.
+namespace gateway.costs
+
+/// Written by golden/costs/golden-costs.mjs from the compiled TypeScript.
+const GOLDEN: str = "testdata/costs-cases.json"
+
+priv struct Broken {
+    what: str,
+}
+
+priv fn at(node: std.json.DocNode, index: u64) -> std.json.DocNode from { node } fails { Broken } {
+    let .Some(found) = node.at(index) else { fail Broken { what: "missing element $index" } }
+    found
+}
+
+priv fn text(node: std.json.DocNode) -> Option<str> { node.as_str() }
+
+priv fn named(node: std.json.DocNode, key: str) -> std.json.DocNode from { node } fails { Broken } {
+    let .Some(found) = node.get(key) else { fail Broken { what: "missing $key" } }
+    found
+}
+
+priv fn mapping(quote: std.json.DocNode) -> gateway.types.Mapping fails { Broken } {
+    gateway.types.Mapping {
+        provider_id: "openai"
+        external_id: "x"
+        input_price: text(at(quote, 0)?)
+        output_price: text(at(quote, 1)?)
+        cached_input_price: text(at(quote, 2)?)
+        request_price: text(at(quote, 3)?)
+        max_output: at(quote, 4)?.as_u64()
+        context_size: at(quote, 5)?.as_u64()
+    }
+}
+
+priv fn prices(quote: std.json.DocNode) -> gateway.costs.Prices fails { Broken } {
+    let .Some(found) = gateway.costs.Prices.from_mapping(mapping(quote)?) else { fail Broken { what: "price refused" } }
+    found
+}
+
+priv fn multiplier(percent: str) -> gateway.costs.Multiplier fails { Broken } {
+    let .Some(found) = gateway.costs.Multiplier.from_discount(gateway.types.Discount { percent: percent.clone() }) else {
+        fail Broken { what: "discount refused" }
+    }
+    found
+}
+
+priv fn push_optional(mut out: std.bytes.Bytes, x: Option<f64>) {
+    if x is .Some(value) { gateway.js.push_number(mut out, value) } else { out.push_str("null") }
+    out.push_byte(',')
+}
+
+priv fn push_count(mut out: std.bytes.Bytes, x: Option<u64>) {
+    if x is .Some(value) { out.push_u64(value) } else { out.push_str("null") }
+    out.push_byte(',')
+}
+
+/// The costs as the golden file prints them.
+priv fn print(costs: gateway.types.Costs) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    push_optional(mut out, costs.input)
+    push_optional(mut out, costs.output)
+    push_optional(mut out, costs.cached_input)
+    push_optional(mut out, costs.cache_write_input)
+    push_optional(mut out, costs.request)
+    push_optional(mut out, costs.web_search)
+    push_optional(mut out, costs.content_filter)
+    push_optional(mut out, costs.total)
+    push_count(mut out, costs.prompt_tokens)
+    push_count(mut out, costs.completion_tokens)
+    out.push_str(if costs.estimated { "true," } else { "false," })
+    push_optional(mut out, costs.discount)
+    gateway.js.push_str(mut out, costs.data_storage)
+    out.push_byte(']')
+    out.to_str() ?? ""
+}
+
+priv fn raw(node: std.json.DocNode) -> str { std.bytes.to_str(node.raw_bytes()) ?? "" }
+
+test "every golden cost matches TypeScript to the last digit" {
+    provide { std.sys.Host } {
+        let doc = std.json.Doc.parse(std.sys.Fs.read_text(GOLDEN)?)?
+        let quotes = named(doc.root(), "quotes")?
+        let texts = named(doc.root(), "texts")?
+        let known: Vec<gateway.costs.Prices> = []
+        let each = quotes.elems()
+        while each.next(quotes) is .Some(quote) { known.push(prices(quote)?) }
+        let cases = named(doc.root(), "cases")?
+        let checked: u64 = 0
+        let items = cases.elems()
+        while items.next(cases) is .Some(item) {
+            let usage = gateway.types.Usage {
+                prompt_tokens: at(item, 1)?.as_u64()
+                completion_tokens: at(item, 2)?.as_u64()
+                cached_tokens: at(item, 3)?.as_u64()
+                reasoning_tokens: at(item, 4)?.as_u64()
+            }
+            let prompt_text = text(at(texts, at(item, 5)?.as_u64() ?? 99)?) ?? ""
+            let completion_text = text(at(texts, at(item, 6)?.as_u64() ?? 99)?) ?? ""
+            let costs = gateway.costs.calculate(
+                known[at(item, 0)?.as_u64() ?? 0],
+                usage,
+                prompt_text,
+                completion_text,
+                multiplier(text(at(item, 7)?) ?? "")?,
+                at(item, 8)?.as_bool() ?? false,
+            )
+            let got = print(costs)
+            let want = raw(at(item, 9)?)
+            if got != want { std.test.assert_eq(raw(item), got, want) }
+            checked += 1
+        }
+        assert checked == 909
+    }
+}
+
+test "every golden spend hold matches TypeScript" {
+    provide { std.sys.Host } {
+        let doc = std.json.Doc.parse(std.sys.Fs.read_text(GOLDEN)?)?
+        let quotes = named(doc.root(), "quotes")?
+        let holds = named(doc.root(), "holds")?
+        let checked: u64 = 0
+        let items = holds.elems()
+        while items.next(holds) is .Some(item) {
+            let price = prices(at(quotes, at(item, 0)?.as_u64() ?? 99999)?)?
+            let prompt = at(item, 1)?.as_u64() ?? 0
+            let most = gateway.costs.max_output_tokens(price, at(item, 2)?.as_f64(), prompt)
+            let cost = gateway.costs.estimate_max_cost(price, prompt, most, multiplier(text(at(item, 3)?) ?? "")?)
+            let out = std.bytes.Bytes.new()
+            out.push_byte('[')
+            push_optional(mut out, .Some(most))
+            if cost is .Some(value) { gateway.js.push_number(mut out, value) } else { out.push_str("null") }
+            out.push_byte(']')
+            let got = out.to_str()?
+            let want = raw(at(item, 4)?)
+            if got != want { std.test.assert_eq(raw(item), got, want) }
+            checked += 1
+        }
+        assert checked == 365
+    }
+}
+
+priv fn mini() -> gateway.types.Mapping {
+    gateway.types.Mapping {
+        provider_id: "openai"
+        external_id: "gpt-4o-mini"
+        input_price: .Some("0.15e-6")
+        output_price: .Some("0.6e-6")
+        cached_input_price: .Some("0.075e-6")
+        request_price: .Some("0")
+        context_size: .Some(128000)
+        max_output: .Some(16384)
+    }
+}
+
+/// `mantissa` + `e` + exponent without trailing zeros, as the golden file prints a decimal.js value.
+priv fn canonical(n: Num) -> str {
+    let value = Wide { a: n.lo, b: n.hi }
+    if n.lo == 0 && n.hi == 0 { return "0e0" }
+    let scale = n.scale
+    let reversed = std.bytes.Bytes.new()
+    while value.a != 0 || value.b != 0 {
+        let (rest, digit) = tenth_of(value)
+        value = rest
+        if digit == 0 && reversed.is_empty() { scale -= 1 } else { reversed.push_byte('0' + digit.to_u8()) }
+    }
+    let out = std.bytes.Bytes.new()
+    let digits: [u8] = reversed.view_of()
+    for i in 0..digits.len() { out.push_byte(digits[digits.len() - 1 - i]) }
+    out.push_byte('e')
+    out.push_i64(0 - scale)
+    out.to_str() ?? ""
+}
+
+test "products and sums round like decimal.js" {
+    provide { std.sys.Host } {
+        let doc = std.json.Doc.parse(std.sys.Fs.read_text("testdata/costs-decimal.json")?)?
+        let rows = doc.root()
+        let items = rows.elems()
+        let checked: u64 = 0
+        while items.next(rows) is .Some(item) {
+            let .Some(a) = parse(text(at(item, 0)?) ?? "") else { fail Broken { what: raw(item) } }
+            let .Some(b) = parse(text(at(item, 1)?) ?? "") else { fail Broken { what: raw(item) } }
+            let product = times(a, b)
+            let total = plus(product, times(b, Num { lo: 1 }))
+            let got = "${canonical(product)} ${canonical(total)}"
+            let want = "${text(at(item, 2)?) ?? ""} ${text(at(item, 3)?) ?? ""}"
+            if got != want { std.test.assert_eq(raw(item), got, want) }
+            checked += 1
+        }
+        assert checked == 956
+    }
+}
+
+test "the sample request reserves 8849 micros" {
+    let .Some(price) = gateway.costs.Prices.from_mapping(mini()) else { fail Broken { what: "price" } }
+    let discount = multiplier("0.10")?
+    let most = gateway.costs.max_output_tokens(price, .None, 11)
+    assert most == 16384.0
+    let cost = gateway.costs.estimate_max_cost(price, 11, most, discount) ?? 0.0
+    assert (cost * 1000000.0).round() == 8849.0
+    assert gateway.costs.estimate_max_cost(price, 0, most, discount).is_none()
+}
+
+test "prices and discounts outside the exact range are refused" {
+    let mapping = mini()
+    for bad in ["", "-1", "x", ".", "1e", "0.000000000000000000001", "1.2.3", "NaN", "1e999"] {
+        mapping.input_price = .Some(bad.clone())
+        assert gateway.costs.Prices.from_mapping(mapping).is_none()
+        assert gateway.costs.Multiplier.from_discount(gateway.types.Discount { percent: bad.clone() }).is_none()
+    }
+    mapping.input_price = .None
+    assert gateway.costs.Prices.from_mapping(mapping).is_none()
+    assert gateway.costs.Multiplier.from_discount(gateway.types.Discount { percent: "1.01" }).is_none()
+    assert gateway.costs.Multiplier.from_discount(gateway.types.Discount { percent: "1.0" }).is_some()
+}
+
+test "storage costs a cent per million tokens" {
+    assert gateway.costs.storage_cost(.Some(27), .Some(16), true) == "0.00000043"
+    assert gateway.costs.storage_cost(.Some(100), .None, true) == "0.000001"
+    assert gateway.costs.storage_cost(.Some(150_000_000), .Some(50_000_000), true) == "2"
+    assert gateway.costs.storage_cost(.Some(123_456_789), .Some(1), true) == "1.2345679"
+    assert gateway.costs.storage_cost(.None, .None, true) == "0"
+    assert gateway.costs.storage_cost(.Some(27), .Some(16), false) == "0"
+}
+
+test "a waived request keeps its storage cost" {
+    let .Some(price) = gateway.costs.Prices.from_mapping(mini()) else { fail Broken { what: "price" } }
+    let usage = gateway.types.Usage { prompt_tokens: .Some(27), completion_tokens: .Some(16) }
+    let costs = gateway.costs.calculate(price, usage, "", "", gateway.costs.Multiplier.full(), true)
+    assert costs.total == .Some(0.00001365)
+    gateway.costs.waive(mut costs)
+    assert print(costs) == "[0,0,0,0,0,0,0,0,27,16,false,null,\"0.00000043\"]"
+}
+
+test "costing a request allocates nothing" {
+    let .Some(price) = gateway.costs.Prices.from_mapping(mini()) else { fail Broken { what: "price" } }
+    let discount = gateway.types.Discount { percent: "0.10" }
+    let usage = gateway.types.Usage { prompt_tokens: .Some(2000), completion_tokens: .Some(300), cached_tokens: .Some(1536) }
+    let before = std.perf.heap_allocs()
+    let left = gateway.costs.Multiplier.from_discount(discount) ?? gateway.costs.Multiplier.full()
+    let costs = gateway.costs.calculate(price, usage, "a prompt", "an answer", left, true)
+    assert std.perf.heap_allocs() == before
+    assert costs.total == .Some(0.00032832)
+}
+
+/// `calculate` and its preparation for one request, as the hot path runs them.
+pub fn bench_calculate(mut b: std.perf.Bencher) -> u64 {
+    let .Some(price) = gateway.costs.Prices.from_mapping(mini()) else { return 0 }
+    let discount = gateway.types.Discount { percent: "0.10" }
+    let usage = gateway.types.Usage {
+        prompt_tokens: .Some(2000)
+        completion_tokens: .Some(300)
+        cached_tokens: .Some(1536)
+        reasoning_tokens: .Some(0)
+    }
+    let seen: u64 = 0
+    while b.step() {
+        let left = gateway.costs.Multiplier.from_discount(discount) ?? gateway.costs.Multiplier.full()
+        let costs = gateway.costs.calculate(price, usage, "a prompt", "an answer", left, true)
+        seen = seen.wrapping_add((costs.total ?? 0.0).to_bits())
+    }
+    seen
+}
