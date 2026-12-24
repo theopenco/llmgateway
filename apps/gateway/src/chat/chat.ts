@@ -13207,7 +13207,10 @@ chat.openapi(completions, async (c) => {
 
 				try {
 					while (true) {
-						const { done, value } = await reader.read();
+						// Events that already arrived are still read after an abort.
+						const { done, value } = await readBodyWithClientAbort<
+							Awaited<ReturnType<typeof reader.read>>
+						>(reader.read());
 						if (done) {
 							break;
 						}
