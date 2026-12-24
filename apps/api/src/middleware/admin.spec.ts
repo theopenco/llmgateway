@@ -198,6 +198,7 @@ describe("isAdminRequestAllowed", () => {
 		(role) => {
 			for (const path of [
 				"/organizations/o1/notes",
+				"/organizations/o1/unblock-preview",
 				"/sign-in-flags",
 				"/sign-in-flags/f1/review",
 				"/settings/sign-in-records",

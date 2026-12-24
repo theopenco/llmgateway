@@ -127,6 +127,7 @@ import {
 	calculateDataStorageCost,
 	errorFinishReasonDetails,
 	getUnifiedFinishReason,
+	holdWalletCost,
 	isContentFilterFinishReason,
 	isLengthLimitFinishReason,
 	insertLog as _insertLog,
@@ -194,7 +195,7 @@ import {
 	createSmartRoutingSessionStore,
 	type SmartRoutingSessionStore,
 } from "@/lib/smart-routing-session.js";
-import { assertSpendLimit } from "@/lib/spend-limit.js";
+import { assertSpendLimit, EMPTY_WALLET_MESSAGE } from "@/lib/spend-limit.js";
 import {
 	assertSpendHold,
 	estimateMaxRequestCostUsd,
@@ -8381,23 +8382,22 @@ chat.openapi(completions, async (c) => {
 			// starting balance, and sponsorship must not become a way around it.
 			if (!sponsoredOnboarding) {
 				throw new HTTPException(402, {
-					message: `Organization ${organization.id} has insufficient credits`,
+					message: endUserWallet
+						? EMPTY_WALLET_MESSAGE
+						: `Organization ${organization.id} has insufficient credits`,
 				});
 			}
 		}
 
 		// Per-org daily/monthly USD spend caps. Applies to regular pay-as-you-go
 		// orgs only (kind/enterprise/enabled gates live inside checkSpendLimit);
-		// free models are exempt. Wallet-funded end-user sessions are too: their
-		// inference debits the wallet, not org credits, so the developer org's
-		// cap must not reject independently funded wallets.
-		if (!endUserWallet) {
-			await assertSpendLimit(
-				c,
-				organization,
-				((finalModelInfo ?? modelInfo) as ModelDefinition).free === true,
-			);
-		}
+		// free models are exempt. For wallet-funded end-user sessions, the hold
+		// below checks the part the wallet cannot cover.
+		await assertSpendLimit(
+			c,
+			organization,
+			((finalModelInfo ?? modelInfo) as ModelDefinition).free === true,
+		);
 
 		if (usedProvider === "llmgateway") {
 			throw new HTTPException(400, {
@@ -8516,15 +8516,12 @@ chat.openapi(completions, async (c) => {
 			// This path bills org credits with a platform credential exactly like
 			// the `credits` branch above, so it needs the same spend-cap gate —
 			// otherwise a capped org could keep spending simply by using a hybrid
-			// project with no matching provider key. Wallet-funded sessions are
-			// exempt, as above.
-			if (!endUserWallet) {
-				await assertSpendLimit(
-					c,
-					organization,
-					isModelTrulyFree((finalModelInfo ?? modelInfo) as ModelDefinition),
-				);
-			}
+			// project with no matching provider key.
+			await assertSpendLimit(
+				c,
+				organization,
+				isModelTrulyFree((finalModelInfo ?? modelInfo) as ModelDefinition),
+			);
 			// Check regular credits, dev plan credits, and chat plan credits.
 			await assertDevPlanPremiumCapNotExceeded(
 				organization,
@@ -8941,6 +8938,9 @@ chat.openapi(completions, async (c) => {
 			await publishLog(tieredContentFilter, logData, options);
 			return;
 		}
+		const id = logData.id ?? shortid();
+		logData = { ...logData, id };
+		await holdWalletCost(logData, id);
 		// Never hold the response for a background evaluation: publish the row
 		// once it settles.
 		const deferredWrite = Promise.all([
@@ -10609,22 +10609,25 @@ chat.openapi(completions, async (c) => {
 	// Hold this request's worst-case cost while it runs, so a burst admitted
 	// together cannot outspend the balance or cap headroom before billing
 	// settles (see spend-reservation.ts). Only requests billed to org credits
-	// through a platform credential; BYOK, wallet-funded, sponsored and free
-	// requests never debit the org.
+	// or an end-user wallet through a platform credential; BYOK, sponsored and
+	// free requests never debit the org.
 	const holdProvider = usedProvider;
 	if (
 		holdProvider &&
 		project.mode !== "api-keys" &&
 		!providerKey &&
-		!endUserWallet &&
 		!sponsoredOnboarding &&
 		!isModelTrulyFree((finalModelInfo ?? modelInfo) as ModelDefinition)
 	) {
 		const holdOrganization = organization;
 		await assertSpendHold(c, {
 			org: holdOrganization,
-			availableCreditsUsd:
-				getAvailableCredits(holdOrganization).totalAvailableCredits,
+			...(endUserWallet
+				? { wallet: endUserWallet }
+				: {
+						availableCreditsUsd:
+							getAvailableCredits(holdOrganization).totalAvailableCredits,
+					}),
 			estimate: async () => {
 				// Model-aware, so image and file inputs count (the routing
 				// estimate is text-only).
