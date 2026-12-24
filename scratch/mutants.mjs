@@ -215,11 +215,16 @@ for (const [index, [name, file, find, replace, second]] of MUTANTS.entries()) {
 	);
 	writeFileSync(`${out}/${name}.model.log`, strip(model.stdout + model.stderr));
 	const reports = readdirSync(".")
-		.filter((f) => f.startsWith("model-report-"))
+		.filter(
+			(f) => f.startsWith("model-report-") && f !== "model-report-steps.json",
+		)
 		.map((f) => JSON.parse(readFileSync(f, "utf8")));
 	const found = reports.flatMap((r) =>
 		r.found.map((v) => ({ seed: r.seed, ...v })),
 	);
+	if (existsSync("model-report-steps.json")) {
+		result.steps = JSON.parse(readFileSync("model-report-steps.json", "utf8"));
+	}
 	const invariants = {};
 	for (const v of found) {
 		invariants[v.violation.invariant] =
