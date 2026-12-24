@@ -80,18 +80,6 @@ export interface TransactionalEmailOptions {
 /** The provider did not answer in time; the email may still go out. */
 export class EmailTimeoutError extends Error {}
 
-/** The provider refused the email. Leaves out its text, which can quote it. */
-export class EmailRejectedError extends Error {
-	public readonly code: string;
-	public readonly status: number | null;
-
-	public constructor(error: { name: string; statusCode: number | null }) {
-		super("The mail service refused the email");
-		this.code = error.name;
-		this.status = error.statusCode;
-	}
-}
-
 function withTimeout<T>(
 	promise: Promise<T>,
 	ms: number,
@@ -102,6 +90,18 @@ function withTimeout<T>(
 		timer = setTimeout(() => reject(new EmailTimeoutError(message)), ms);
 	});
 	return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+/** The provider refused the email. Leaves out its text, which can quote it. */
+export class EmailRejectedError extends Error {
+	public readonly code: string;
+	public readonly status: number | null;
+
+	public constructor(error: { name: string; statusCode: number | null }) {
+		super("The mail service refused the email");
+		this.code = error.name;
+		this.status = error.statusCode;
+	}
 }
 
 export function isReservedEmailAddress(email: string): boolean {
