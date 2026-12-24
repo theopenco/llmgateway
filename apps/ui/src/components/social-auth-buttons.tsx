@@ -21,6 +21,8 @@ import { Button } from "@/lib/components/button";
 import { toast } from "@/lib/components/use-toast";
 import { useAppConfig } from "@/lib/config";
 
+import { withSignupMethod } from "@llmgateway/shared/signup-method";
+
 type SocialProvider = "github" | "google";
 
 const PROVIDER_LABELS: Record<SocialProvider, string> = {
@@ -120,11 +122,7 @@ export function SocialAuthButtons({
 				// fire the signup analytics the email path fires inline — OAuth
 				// redirects away from this page before we could capture here.
 				newUserCallbackURL: newUserCallbackPath
-					? origin +
-						newUserCallbackPath +
-						(newUserCallbackPath.includes("?") ? "&" : "?") +
-						"signup_method=" +
-						provider
+					? origin + withSignupMethod(newUserCallbackPath, provider)
 					: undefined,
 			});
 			if (res?.error) {

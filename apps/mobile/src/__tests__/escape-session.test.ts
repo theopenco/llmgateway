@@ -160,6 +160,18 @@ test("a failed turn pauses without replaying or charging an automatic retry", as
 	expect(session.getSnapshot().game.step).toBe(1);
 });
 
+test("a model whose first turn failed can be exchanged, and later turns keep theirs", async () => {
+	const { session, turn } = setup();
+	turn.mockRejectedValueOnce(new Error("Choose another model"));
+	await session.step("broken");
+	expect(session.getSnapshot()).toMatchObject({ model: null, trace: [] });
+	await session.step("working");
+	expect(session.getSnapshot().model).toBe("working");
+	turn.mockRejectedValueOnce(new Error("Busy"));
+	await session.step("other");
+	expect(session.getSnapshot().model).toBe("working");
+});
+
 test("auto-run finishes, saves exactly once, and sends the complete move list and usage", async () => {
 	const { session, turn, save } = setup();
 	session.start("chosen");

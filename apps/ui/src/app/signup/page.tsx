@@ -119,6 +119,7 @@ export default function Signup() {
 						email: values.email,
 						newsletter: values.newsletter,
 					});
+					posthog.capture("signup_completed", { method: "email" });
 
 					if (values.newsletter) {
 						fetchClient

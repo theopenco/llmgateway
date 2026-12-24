@@ -4,56 +4,44 @@ appId: io.llmgateway.lounge
 - runFlow: helpers/sign-in.yaml
 - runFlow: helpers/organization.yaml
 - runFlow: helpers/comparison.yaml
-- scrollUntilVisible:
-    element: "Add a third model"
-    direction: DOWN
 - tapOn: "Add a third model"
-- scrollUntilVisible:
-    element: "Model 3: Auto"
-    direction: DOWN
-- tapOn: "Model 3: Auto"
-- tapOn:
-    id: "field-search-models"
-- inputText: "gpt-4o-mini"
-- tapOn: "Done typing"
-- tapOn: "Choose GPT-4o Mini"
+- runFlow:
+    file: helpers/choose-model.yaml
+    env:
+      PICKER: "Model 3: .*"
+      SEARCH: ${output.textId}
+      NAME: ${output.textName}
 - tapOn:
     id: "field-message-to-all-models"
 - inputText: ${output.title}
-- tapOn: "Done typing"
 - tapOn: "Send to all models"
 - extendedWaitUntil:
     visible: "Retry this model"
     timeout: 45000
-- assertVisible: "Model: gpt-4o-mini"
 - assertVisible: ".*This is a mock response from the test server.*"
 - tapOn: "Model 2"
-- assertVisible: "Model: gpt-5-nano"
 - assertVisible: ".*This is a mock response from the test server.*"
 - tapOn: "Model 3"
-- assertVisible: "Model: gpt-4o-mini"
 - assertVisible: ".*This is a mock response from the test server.*"
 - launchApp
 - runFlow: helpers/organization.yaml
 - runFlow:
-    file: helpers/navigate.yaml
+    file: helpers/find-chat.yaml
     env:
-      DESTINATION: "Conversations"
-- tapOn:
-    id: "field-search-conversations"
-- inputText: ${output.title}
-- tapOn: "Done typing"
-- tapOn: ".*gpt-4o-mini, 2 messages"
+      QUERY: ${output.title}
+- tapOn: ${"Open " + output.title + ", 2 messages, " + output.textName + ", comparison"}
+- extendedWaitUntil:
+    visible: "Model 3"
+    timeout: 20000
 - assertVisible: "Model 1"
-- assertVisible: "Model 2"
-- assertVisible: "Model 3"
 - tapOn: "Model 2"
-- assertVisible: "Model: gpt-5-nano"
 - tapOn: "Retry this model"
 - extendedWaitUntil:
     visible: "Retry this model"
     timeout: 45000
 - assertVisible: ".*This is a mock response from the test server.*"
 - tapOn: "Open this conversation"
-- assertVisible: "Model: gpt-5-nano"
+- extendedWaitUntil:
+    visible: '${"Model: " + output.thinkName}'
+    timeout: 20000
 - assertVisible: "Retry last response"

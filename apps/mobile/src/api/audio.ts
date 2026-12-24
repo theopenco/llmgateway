@@ -1,10 +1,15 @@
 import { gatewayClient } from "@/api/gateway";
 import { blobBase64 } from "@/lib/blob";
+import { selectedMappings } from "@/lib/models";
 
 import { getModelAudioConfig } from "@llmgateway/shared/audio-generation-config";
 
 import type { paths } from "@/lib/api/v1";
-import type { AudioFormat } from "@llmgateway/shared/audio-generation-config";
+import type { CatalogModel } from "@/lib/models";
+import type {
+	AudioFormat,
+	AudioModelConfig,
+} from "@llmgateway/shared/audio-generation-config";
 
 export type AudioHistoryItem =
 	paths["/playground/audio-history"]["get"]["responses"][200]["content"]["application/json"]["items"][number];
@@ -18,8 +23,38 @@ export interface AudioSettings {
 	speed: number;
 	instructions: string;
 }
-export function defaultAudioSettings(model: string): AudioSettings {
+
+/** What a model can say and how; voices in the catalogue win. */
+export function audioConfig(
+	catalogue: readonly CatalogModel[],
+	model: string,
+): AudioModelConfig {
 	const config = getModelAudioConfig(model);
+	const voices = selectedMappings(catalogue, model)[0]?.supportedVoices;
+	return voices?.length
+		? {
+				...config,
+				voices,
+				defaultVoice: voices.includes(config.defaultVoice)
+					? config.defaultVoice
+					: voices[0],
+			}
+		: config;
+}
+
+/** The chosen voice as this model spells it (Serena, serena), or its own. */
+export function fitVoice(
+	chosen: string,
+	{ voices, defaultVoice }: Pick<AudioModelConfig, "voices" | "defaultVoice">,
+) {
+	return (
+		voices.find((voice) => voice === chosen) ??
+		voices.find((voice) => voice.toLowerCase() === chosen.toLowerCase()) ??
+		defaultVoice
+	);
+}
+
+export function defaultAudioSettings(config: AudioModelConfig): AudioSettings {
 	return {
 		voice: config.defaultVoice,
 		format: config.defaultFormat,
@@ -27,20 +62,19 @@ export function defaultAudioSettings(model: string): AudioSettings {
 		instructions: "",
 	};
 }
+
 export async function generateSpeech(
 	projectId: string,
 	model: string,
 	input: string,
 	settings: AudioSettings,
+	config = getModelAudioConfig(model),
 ): Promise<AudioResult> {
 	try {
-		const config = getModelAudioConfig(model);
 		const format = config.availableFormats.includes(settings.format)
 			? settings.format
 			: config.defaultFormat;
-		const voice = config.voices.includes(settings.voice)
-			? settings.voice
-			: config.defaultVoice;
+		const voice = fitVoice(settings.voice, config);
 		const gateway = await gatewayClient(projectId, model);
 		const { data, response } = await gateway.POST("/v1/audio/speech", {
 			parseAs: "blob",
@@ -65,6 +99,7 @@ export async function generateSpeech(
 		return {
 			modelId: model,
 			modelName: model,
+			...(voice && { voice }),
 			audio: {
 				base64: await blobBase64(data),
 				mediaType:
@@ -80,4 +115,28 @@ export async function generateSpeech(
 				error instanceof Error ? error.message : "Speech generation failed.",
 		};
 	}
+}
+
+/** Turns a WAV recording into text. */
+export async function transcribeRecording(
+	projectId: string,
+	model: string,
+	base64: string,
+	signal: AbortSignal,
+) {
+	const gateway = await gatewayClient(projectId, model);
+	signal.throwIfAborted();
+	const form = new FormData();
+	form.append("model", model);
+	form.append("file", {
+		uri: `data:audio/wav;base64,${base64}`,
+		type: "audio/wav",
+		name: "dictation.wav",
+	});
+	const { data } = await gateway.POST("/v1/audio/transcriptions", {
+		signal,
+		body: { model },
+		bodySerializer: () => form,
+	});
+	return data?.text?.trim() ?? "";
 }

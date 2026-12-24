@@ -27,7 +27,8 @@ import {
 } from "@/chat/tools/retry-with-fallback.js";
 import { startTieredContentFilter } from "@/chat/tools/run-tiered-content-filter.js";
 import {
-	getContentFilterBlockMessage,
+	getContentFilterEvaluationMessage,
+	isContentFilterBlocked,
 	resolveTieredContentFilterPlan,
 	getContentFilterScoreThresholds,
 	type TieredContentFilterPlan,
@@ -159,6 +160,7 @@ import {
 	db,
 	eq,
 	findManagedProviderKeyById,
+	fitLogColumns,
 	getTableName,
 	gt,
 	isNull,
@@ -168,6 +170,7 @@ import {
 	UnifiedFinishReason,
 	type GatewayContentFilterEvaluation,
 	type InferSelectModel,
+	type LogInsertData,
 	or,
 	providerKeyAllowsModel,
 } from "@llmgateway/db";
@@ -192,6 +195,7 @@ import {
 	GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE,
 	getVideoProxyRedisKey,
 	isContentFilterErrorText,
+	toStorableRow,
 	VIDEO_PROXY_REDIS_TTL_SECONDS,
 } from "@llmgateway/shared";
 import { getClientIpFromRequest } from "@llmgateway/shared/client-ip";
@@ -203,6 +207,7 @@ import {
 	parseGcsUri,
 } from "@llmgateway/shared/gcs";
 import { readImageInfo } from "@llmgateway/shared/image-dimensions";
+import { classifyMinimaxError } from "@llmgateway/shared/provider-errors";
 import {
 	assertSafeUserContentUrl,
 	HostResolutionError,
@@ -648,6 +653,9 @@ const videoSourceVideoInputSchema = z
 		},
 	});
 
+const MAX_CALLBACK_FIELD_LENGTH = 8192;
+const callbackFieldTooLong = `Must be at most ${MAX_CALLBACK_FIELD_LENGTH} characters`;
+
 const createVideoRequestSchema = z
 	.object({
 		model: z.string().default("veo-3.1-generate-preview").openapi({
@@ -666,16 +674,26 @@ const createVideoRequestSchema = z
 				"Output resolution in OpenAI widthxheight format. Supported values depend on the selected model. Defaults to 1280x720 or the closest supported landscape size. Kling 4.5 Preview defaults to 1920x1080, or 848x480 for a draft.",
 			example: "1280x720",
 		}),
-		callback_url: z.string().url().optional().openapi({
-			description:
-				"LLMGateway extension. When set, a signed webhook is delivered after the job reaches a terminal state.",
-			example: "https://example.com/webhooks/video",
-		}),
-		callback_secret: z.string().min(1).optional().openapi({
-			description:
-				"LLMGateway extension. Shared secret used to sign webhook deliveries with HMAC-SHA256.",
-			example: "whsec_test_secret",
-		}),
+		callback_url: z
+			.string()
+			.max(MAX_CALLBACK_FIELD_LENGTH, callbackFieldTooLong)
+			.url()
+			.optional()
+			.openapi({
+				description:
+					"LLMGateway extension. When set, a signed webhook is delivered after the job reaches a terminal state.",
+				example: "https://example.com/webhooks/video",
+			}),
+		callback_secret: z
+			.string()
+			.min(1)
+			.max(MAX_CALLBACK_FIELD_LENGTH, callbackFieldTooLong)
+			.optional()
+			.openapi({
+				description:
+					"LLMGateway extension. Shared secret used to sign webhook deliveries with HMAC-SHA256.",
+				example: "whsec_test_secret",
+			}),
 		input_reference: z
 			.union([videoImageInputSchema, videoReferenceImagesSchema])
 			.optional()
@@ -3387,15 +3405,27 @@ async function getPublicVideoContentUrl(
 async function storeAcceptedVideoJob(
 	job: typeof tables.videoJob.$inferInsert & { id: string },
 ): Promise<VideoJobRecord> {
-	const insert = () => db.insert(tables.videoJob).values(job);
 	try {
-		const [created] = await insert().returning();
+		const [created] = await db
+			.insert(tables.videoJob)
+			.values(toStorableRow(job))
+			.returning();
 		return created;
 	} catch (error) {
-		if (job.usedProvider !== "atlascloud" || !isKling45Preview(job.model)) {
-			throw error;
-		}
-		const [retried] = await insert()
+		// The provider already works on the job, so it is stored without the parts
+		// that only serve debugging before the request fails.
+		logger.warn("Storing a submitted video job again without debug payload", {
+			videoJobId: job.id,
+			error: error instanceof Error ? error.message : String(error),
+		});
+		const {
+			llmgateway_raw_request: _rawRequest,
+			llmgateway_upstream_request: _upstreamRequest,
+			...upstreamCreateResponse
+		} = job.upstreamCreateResponse as Record<string, unknown>;
+		const [retried] = await db
+			.insert(tables.videoJob)
+			.values(toStorableRow({ ...job, upstreamCreateResponse }))
 			.onConflictDoNothing({ target: tables.videoJob.id })
 			.returning();
 		if (retried) {
@@ -4171,22 +4201,6 @@ interface VideoApplicationError {
 	aboutRequest?: boolean;
 }
 
-/** MiniMax codes that name a cause other than an upstream failure. */
-const MINIMAX_ERROR_STATUS: ReadonlyMap<number, ContentfulStatusCode> = new Map(
-	[
-		[1002, 429], // rate limit
-		[1004, 401], // authentication failed
-		[1008, 402], // insufficient balance
-		[1041, 429], // connection limit
-		[2049, 401], // invalid API key
-		[2056, 429], // usage limit
-	],
-);
-/** Sensitive input or output, invisible characters, invalid parameters. */
-const MINIMAX_REQUEST_ERRORS: ReadonlySet<number> = new Set([
-	1026, 1027, 1042, 2013,
-]);
-
 function readMinimaxVideoError(
 	body: Record<string, unknown>,
 ): VideoApplicationError | null {
@@ -4197,9 +4211,8 @@ function readMinimaxVideoError(
 	}
 	const code = baseResp.status_code ?? -1;
 	return {
-		status: MINIMAX_ERROR_STATUS.get(code) ?? 502,
+		...classifyMinimaxError(code),
 		message: `MiniMax video API error: ${baseResp.status_msg ?? "unknown error"} (code ${baseResp.status_code})`,
-		aboutRequest: MINIMAX_REQUEST_ERRORS.has(code),
 	};
 }
 
@@ -6316,6 +6329,10 @@ function videoDraftPolicyFingerprint(
 						? { csamBlockScoreThreshold: plan.csamBlockScoreThreshold }
 						: {}),
 					groups: plan.blockGroups ? [...plan.blockGroups].sort() : null,
+					// Only when set, so existing fingerprints stay valid.
+					...(plan.additionalBlockGroups
+						? { additionalGroups: [...plan.additionalBlockGroups].sort() }
+						: {}),
 				}
 			: null,
 	};
@@ -6479,7 +6496,7 @@ async function insertVideoClientErrorLog(options: {
 		!!upstreamFailure &&
 		shouldRedactProviderError(options.providerContext.providerId);
 	const clientSafetyParams = getClientSafetyIdentifierParams(options.request);
-	await db.insert(tables.log).values({
+	const row: LogInsertData = {
 		requestId: options.requestId,
 		apiOrigin: "videos",
 		params:
@@ -6596,7 +6613,8 @@ async function insertVideoClientErrorLog(options: {
 		upstreamRequest: null,
 		upstreamResponse: null,
 		dataStorageCost: "0",
-	});
+	};
+	await db.insert(tables.log).values(fitLogColumns(row));
 	markRequestLogged();
 }
 
@@ -7246,11 +7264,13 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 				return contentFilterEvaluation;
 			}) ?? null;
 	}
-	if (contentFilterEvaluation?.action === "blocked") {
-		const blockMessage = getContentFilterBlockMessage(
+	if (
+		contentFilterEvaluation &&
+		isContentFilterBlocked(contentFilterEvaluation)
+	) {
+		const blockMessage = getContentFilterEvaluationMessage(
 			contentFilterPlan,
-			contentFilterEvaluation.matchedGroups,
-			contentFilterEvaluation.lowTrustImageBlock,
+			contentFilterEvaluation,
 		);
 		const endedAt = Date.now();
 		const logBlocked = async (
@@ -7282,6 +7302,7 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 		if (pendingContentFilterEvaluation) {
 			// Shadow verdicts are still running: log once they settle, without
 			// holding the 403 for them.
+			markRequestLogged();
 			void trackPendingWork(
 				pendingContentFilterEvaluation
 					.then(logBlocked)

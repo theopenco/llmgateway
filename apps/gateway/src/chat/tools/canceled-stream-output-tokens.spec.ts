@@ -2,7 +2,9 @@ import { describe, expect, test } from "vitest";
 
 import {
 	canceledStreamOutputTokens,
+	type ImageReport,
 	measureStreamedOutput,
+	nextImageReport,
 	nextStreamedOutputCount,
 } from "./canceled-stream-output-tokens.js";
 
@@ -165,13 +167,95 @@ test("measures text, reasoning, tool calls and images", () => {
 	const stream = {
 		text: "ab",
 		reasoning: "c",
-		toolCalls: [null, { function: { name: "de", arguments: "fgh" } }],
+		toolCalls: [
+			null,
+			undefined,
+			{},
+			{ function: {} },
+			{ function: { name: null, arguments: null } },
+			{ function: { name: "de", arguments: "fgh" } },
+		],
 		imageCount: 2,
 		imageByteSize: 1500,
 		tokensPerImage: 1120,
+		imageReport: null,
 	};
 	expect(measureStreamedOutput(stream)).toEqual(output(7, 2240, 1));
 	expect(
 		measureStreamedOutput({ ...stream, tokensPerImage: undefined }),
 	).toEqual(output(7, 260, 1));
+});
+
+describe("image tokens of delivered and reported images", () => {
+	const PRO = [1120, 2000];
+	const FLASH = [747, 1120, 1680, 2520];
+	const NANO = [1120, 1680, 3780, 11340];
+
+	// Each report is [tokens, images delivered by then].
+	test.each<
+		[
+			string,
+			[number, number][],
+			number,
+			number | undefined,
+			readonly number[],
+			number,
+		]
+	>([
+		["one image", [[1120, 1]], 1, 1120, PRO, 1120],
+		["one of two", [[1120, 2]], 2, 1120, PRO, 2240],
+		["both", [[2240, 2]], 2, 1120, PRO, 2240],
+		["slightly fewer tokens", [[1100, 1]], 1, 1120, PRO, 1100],
+		["one smaller image", [[1120, 1]], 1, 2000, PRO, 1120],
+		["two smaller images", [[1494, 2]], 2, 1120, FLASH, 1494],
+		["one of two smaller images", [[747, 2]], 2, 1120, FLASH, 1494],
+		["images of two smaller sizes", [[2800, 2]], 2, 2520, FLASH, 2800],
+		["two sizes, then one more", [[3640, 3]], 3, 2520, FLASH, 6160],
+		["a report ahead of delivery", [[2240, 1]], 2, 1120, PRO, 2240],
+		["a report ahead, then one more", [[2240, 1]], 3, 1120, PRO, 3360],
+		["smaller images ahead of delivery", [[2240, 1]], 2, 2000, PRO, 2240],
+		["a report before any image", [[1120, 0]], 1, 1120, PRO, 1120],
+		[
+			"a repeated report",
+			[
+				[1120, 1],
+				[1120, 2],
+			],
+			2,
+			1120,
+			PRO,
+			2240,
+		],
+		[
+			"smaller images that add up to the requested size",
+			[
+				[3780, 1],
+				[7560, 2],
+				[11340, 3],
+			],
+			3,
+			11340,
+			NANO,
+			11340,
+		],
+		["no fixed number", [[1500, 2]], 2, undefined, [], 1500],
+		["no fixed number, then one more", [[1500, 1]], 2, undefined, [], 3000],
+	])("%s", (_name, reports, imageCount, requested, sizes, imageTokens) => {
+		const imageReport = reports.reduce<ImageReport | null>(
+			(previous, [tokens, delivered]) =>
+				nextImageReport(previous, tokens, delivered, requested, sizes),
+			null,
+		);
+		expect(
+			measureStreamedOutput({
+				text: "",
+				reasoning: "",
+				toolCalls: null,
+				imageCount,
+				imageByteSize: 0,
+				tokensPerImage: requested,
+				imageReport,
+			}).imageTokens,
+		).toBe(imageTokens);
+	});
 });

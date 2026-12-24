@@ -31,6 +31,8 @@ describe("usage of a canceled stream", () => {
 	// Events of the next upstream reply; a number is a pause in ms.
 	let events: unknown[] = [];
 	let sent = () => {};
+	// Ends the reply after its events instead of leaving it open.
+	let endStream = false;
 
 	beforeAll(async () => {
 		upstream = createServer((req, res) => {
@@ -43,6 +45,10 @@ describe("usage of a canceled stream", () => {
 					} else {
 						res.write(`data: ${JSON.stringify(event)}\n\n`);
 					}
+				}
+				if (endStream) {
+					res.end("data: [DONE]\n\n");
+					return;
 				}
 				await wait(150);
 				sent();
@@ -64,6 +70,7 @@ describe("usage of a canceled stream", () => {
 	});
 
 	beforeEach(async () => {
+		endStream = false;
 		await db.insert(tables.apiKey).values({
 			id: "token-id-canceled",
 			...hashApiKeyForStorage("real-token-canceled"),
@@ -83,18 +90,12 @@ describe("usage of a canceled stream", () => {
 		}
 	});
 
-	// Sends the events, leaves while the stream is still open, returns the log.
-	async function cancelAfter(
-		upstreamEvents: unknown[],
+	const post = (
 		body: Record<string, unknown>,
-		readLate = false,
-	) {
-		events = upstreamEvents;
-		const allSent = new Promise<void>((resolve) => {
-			sent = resolve;
-		});
-		const abort = new AbortController();
-		const res = await app.request("/v1/chat/completions", {
+		signal?: AbortSignal,
+		path = "/v1/chat/completions",
+	) =>
+		app.request(path, {
 			method: "POST",
 			headers: {
 				"Content-Type": "application/json",
@@ -106,8 +107,21 @@ describe("usage of a canceled stream", () => {
 				messages: [{ role: "user", content: "hello" }],
 				...body,
 			}),
-			signal: abort.signal,
+			signal,
 		});
+
+	// Sends the events, leaves while the stream is still open, returns the log.
+	async function cancelAfter(
+		upstreamEvents: unknown[],
+		body: Record<string, unknown>,
+		readLate = false,
+	) {
+		events = upstreamEvents;
+		const allSent = new Promise<void>((resolve) => {
+			sent = resolve;
+		});
+		const abort = new AbortController();
+		const res = await post(body, abort.signal);
 		expect(res.status).toBe(200);
 		const read = () => res.text().catch(() => "");
 		const text = readLate ? null : read();
@@ -557,6 +571,12 @@ describe("usage of a canceled stream", () => {
 			};
 		};
 
+		// One image in the details only.
+		const imageOnly = {
+			totalTokenCount: 2120,
+			candidatesTokensDetails: [{ modality: "IMAGE", tokenCount: 1120 }],
+		};
+
 		test.each<
 			[string, unknown[], Record<string, unknown>, number, number, number]
 		>([
@@ -592,6 +612,73 @@ describe("usage of a canceled stream", () => {
 				2,
 				1120,
 			],
+			[
+				"an image reported with the output count",
+				[gemini([image], { ...imageOnly, candidatesTokenCount: 1120 })],
+				{},
+				0,
+				1,
+				1120,
+			],
+			[
+				"an image reported without an output count",
+				[gemini([image], imageOnly)],
+				{},
+				0,
+				1,
+				1120,
+			],
+			[
+				"a second image after one reported without an output count",
+				[gemini([image], imageOnly), gemini([image])],
+				{},
+				0,
+				2,
+				1120,
+			],
+			[
+				"an image reported without an output count after counted text",
+				[gemini([text], imageUsage(0)), gemini([image], imageOnly)],
+				{},
+				700,
+				1,
+				1120,
+			],
+			[
+				"a second image next to a repeated report of the first",
+				[
+					gemini([text, image], imageUsage(1120)),
+					gemini([image], imageUsage(1120)),
+				],
+				{},
+				700,
+				2,
+				1120,
+			],
+			[
+				"two images next to a report of one",
+				[gemini([text, image, image], imageUsage(1120))],
+				{},
+				700,
+				2,
+				1120,
+			],
+			[
+				"two images next to a report of one without an output count",
+				[gemini([image, image], imageOnly)],
+				{},
+				0,
+				2,
+				1120,
+			],
+			[
+				"two images next to a report of both",
+				[gemini([text, image, image], imageUsage(2240))],
+				{},
+				700,
+				2,
+				1120,
+			],
 		])(
 			"bills %s at the image price",
 			async (_name, upstream, body, textTokens, images, perImage) => {
@@ -611,6 +698,244 @@ describe("usage of a canceled stream", () => {
 				expect(log.outputCost).toBeCloseTo(textCost + imageCost, 10);
 			},
 		);
+
+		const PRO = "gemini-3-pro-image";
+		const FLASH = "gemini-3.1-flash-image";
+		const NANO = "gemini-nano-banana-3";
+		test.each<
+			[string, string, string | undefined, unknown[], number, number, number]
+		>([
+			[
+				"two images sent as 512",
+				FLASH,
+				"512",
+				[gemini([text, image, image], imageUsage(1494))],
+				700,
+				1494,
+				60,
+			],
+			[
+				"two 1K images instead of 4K on Flash",
+				FLASH,
+				"4K",
+				[gemini([text, image, image], imageUsage(2240))],
+				700,
+				2240,
+				60,
+			],
+			[
+				"two 1K images instead of 4K on Pro",
+				PRO,
+				"4K",
+				[gemini([text, image, image], imageUsage(2240))],
+				700,
+				2240,
+				120,
+			],
+			[
+				"four 1K images instead of 4K on Pro",
+				PRO,
+				"4K",
+				[gemini([text, image, image, image, image], imageUsage(4480))],
+				700,
+				4480,
+				120,
+			],
+			[
+				"two 4K images instead of 8K",
+				NANO,
+				"8K",
+				[gemini([text, image, image], imageUsage(7560))],
+				700,
+				7560,
+				30,
+			],
+			[
+				"one 1K image instead of 4K without an output count",
+				PRO,
+				"4K",
+				[gemini([image], imageOnly)],
+				0,
+				1120,
+				120,
+			],
+			[
+				"one image sent as 512 without an output count",
+				FLASH,
+				"512",
+				[
+					gemini([image], {
+						totalTokenCount: 1747,
+						candidatesTokensDetails: [{ modality: "IMAGE", tokenCount: 747 }],
+					}),
+				],
+				0,
+				747,
+				60,
+			],
+			[
+				"two images reported before the second arrives",
+				PRO,
+				undefined,
+				[gemini([text, image], imageUsage(2240)), gemini([image])],
+				700,
+				2240,
+				120,
+			],
+			[
+				"a third image after a report ahead of delivery",
+				PRO,
+				undefined,
+				[gemini([text, image], imageUsage(2240)), gemini([image, image])],
+				700,
+				3360,
+				120,
+			],
+		])(
+			"bills %s as reported",
+			async (_name, model, size, upstream, textTokens, tokens, price) => {
+				const log = await cancelAfter(upstream, {
+					model: `google-ai-studio/${model}`,
+					...(size ? { image_config: { image_size: size } } : {}),
+				});
+				expect(log).toMatchObject({
+					completionTokens: String(textTokens + tokens),
+					imageOutputTokens: String(tokens),
+				});
+				expect(log.imageOutputCost).toBeCloseTo(tokens * price * 1e-6, 10);
+			},
+		);
+	});
+
+	describe("a tool call that starts without a name", () => {
+		// 4,000 characters, estimated at 1,000 tokens.
+		const args = JSON.stringify({ a: "x".repeat(3992) });
+		const chunk = (calls: unknown[], output?: number) => ({
+			id: "chatcmpl-1",
+			object: "chat.completion.chunk",
+			created: 1,
+			model: "gpt-4o",
+			choices: [
+				{ index: 0, delta: { tool_calls: calls }, finish_reason: null },
+			],
+			...(output === undefined
+				? {}
+				: {
+						usage: {
+							prompt_tokens: 1000,
+							completion_tokens: output,
+							total_tokens: 1000 + output,
+						},
+					}),
+		});
+		const start = (index: number, fn: unknown = { arguments: "" }) => ({
+			index,
+			id: `call_${index}`,
+			type: "function",
+			...(fn ? { function: fn } : {}),
+		});
+		const name = (index: number) => ({ index, function: { name: "get_time" } });
+		const rest = (index: number) => ({ index, function: { arguments: args } });
+
+		const cases: [string, unknown[], number][] = [
+			[
+				"the name comes later",
+				[chunk([start(0)]), chunk([name(0)]), chunk([rest(0)])],
+				1000,
+			],
+			["the name never comes", [chunk([start(0)]), chunk([rest(0)])], 1000],
+			[
+				"the name is null",
+				[chunk([start(0, { name: null, arguments: "" })]), chunk([rest(0)])],
+				1000,
+			],
+			["the function never comes", [chunk([start(0, null)])], 0],
+			[
+				"several names come late",
+				[
+					chunk([start(0), start(1)]),
+					chunk([rest(0)]),
+					chunk([name(1), name(0)]),
+					chunk([rest(1)]),
+				],
+				2000,
+			],
+			[
+				"a count comes before the name",
+				[chunk([start(0)], 5), chunk([name(0)], 7), chunk([rest(0)])],
+				1007,
+			],
+		];
+
+		test.each(cases)("%s: read to the end", async (_name, upstream) => {
+			endStream = true;
+			events = [
+				...upstream,
+				{
+					...chunk([], 40),
+					choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }],
+				},
+			];
+			const res = await post({ model: "openai/gpt-4o" });
+			const body = await res.text();
+			expect(body).not.toContain('"error"');
+			expect(body).toContain('"finish_reason":"tool_calls"');
+			expect(body).toContain("[DONE]");
+			const logs = await waitForLogs(1);
+			expect(logs).toHaveLength(1);
+			expect(logs[0]).toMatchObject({
+				hasError: false,
+				canceled: false,
+				promptTokens: "1000",
+				completionTokens: "40",
+			});
+			expect(logs[0].cost).toBeCloseTo(0.0029, 10);
+		});
+
+		test.each(
+			(["/v1/messages", "/v1/responses"] as const).flatMap((path) =>
+				cases.map(([name, upstream]) => [name, path, upstream] as const),
+			),
+		)("%s: read to the end on %s", async (name, path, upstream) => {
+			endStream = true;
+			events = [
+				...upstream,
+				{
+					...chunk([], 40),
+					choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }],
+				},
+			];
+			const res = await post(
+				{
+					model: "openai/gpt-4o",
+					...(path === "/v1/messages"
+						? { max_tokens: 100 }
+						: { messages: undefined, input: "hello" }),
+				},
+				undefined,
+				path,
+			);
+			expect(res.status).toBe(200);
+			const body = await res.text();
+			expect(body).not.toMatch(/"type":"error"|response\.failed/);
+			expect(body).toMatch(/message_stop|response\.completed/);
+			if (name === "the name comes later" && path === "/v1/messages") {
+				expect(body).toContain("get_time");
+			}
+			const logs = await waitForLogs(1);
+			expect(logs).toHaveLength(1);
+			expect(logs[0]).toMatchObject({
+				hasError: false,
+				canceled: false,
+				completionTokens: "40",
+			});
+			expect(logs[0].cost).toBeCloseTo(0.0029, 10);
+		});
+
+		test.each(cases)("%s: canceled", async (_name, upstream, output) => {
+			const log = await cancelAfter(upstream, { model: "openai/gpt-4o" });
+			expect(Number(log.completionTokens)).toBe(output);
+		});
 	});
 
 	test.each([

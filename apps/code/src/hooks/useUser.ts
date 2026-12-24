@@ -16,6 +16,7 @@ export type UserMe =
 export interface UseUserOptions {
 	redirectTo?: string;
 	redirectWhen?: "authenticated" | "unauthenticated";
+	enabled?: boolean;
 	initialData?: UserMe | null;
 }
 
@@ -36,6 +37,7 @@ export function useUser(options?: UseUserOptions) {
 			staleTime: 5 * 60 * 1000,
 			refetchOnWindowFocus: false,
 			initialData: options?.initialData ?? undefined,
+			enabled: options?.enabled ?? true,
 		},
 	);
 

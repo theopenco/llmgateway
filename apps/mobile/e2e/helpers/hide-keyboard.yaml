@@ -1,0 +1,7 @@
+appId: io.llmgateway.lounge
+---
+- runFlow:
+    when:
+      visible: "Dismiss keyboard"
+    commands:
+      - tapOn: "Dismiss keyboard"

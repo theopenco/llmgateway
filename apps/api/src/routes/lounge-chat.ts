@@ -208,6 +208,8 @@ loungeChat.openapi(
 		const result = streamText({
 			model: llmgateway.chat(body.model, { usage: { include: true } }),
 			messages: await convertToModelMessages(messages),
+			// Skills, project context and custom instructions arrive as one.
+			allowSystemInMessages: true,
 			...(definitions.length
 				? { tools }
 				: body.connectors.length

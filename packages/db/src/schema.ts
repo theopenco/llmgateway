@@ -1792,6 +1792,47 @@ export const organizationInvite = snakeCase.table(
 	],
 );
 
+// What an organization knows about an account besides its membership: the
+// addresses it had and its last removal, which auto-join respects. There is no
+// reference to the user, so that the row outlives a deleted account. Rows go
+// when the organization is closed.
+export const organizationMemberHistory = snakeCase.table(
+	"organization_member_history",
+	{
+		id: text().primaryKey().notNull().$defaultFn(shortid),
+		createdAt: timestamp().notNull().defaultNow(),
+		updatedAt: timestamp()
+			.notNull()
+			.defaultNow()
+			.$onUpdate(() => new Date()),
+		organizationId: text()
+			.notNull()
+			.references(() => organization.id, { onDelete: "cascade" }),
+		userId: text().notNull(),
+		// `getMailboxHashes` of the account's address, of its earlier ones and of
+		// the main addresses the directory (SCIM) sent for it.
+		mailboxHashes: text().array().notNull(),
+		// The main addresses the directory sent last.
+		pushedMailboxHashes: text().array(),
+		// `getExternalIdHashes` of the id the directory had for a removed member.
+		externalIdHash: text(),
+		// "directory" removals end when the directory activates the person.
+		source: text({ enum: ["team", "directory"] }),
+		removedAt: timestamp(),
+		// Set once an invitation or the directory brought the person back.
+		endedAt: timestamp(),
+		// When the audit log last said that the person was not added.
+		reportedAt: timestamp(),
+	},
+	(table) => [
+		unique("organization_member_history_organization_id_user_id_unique").on(
+			table.organizationId,
+			table.userId,
+		),
+		index("organization_member_history_user_id_idx").on(table.userId),
+	],
+);
+
 // Project-level access grants for project-scoped members. Owners/admins have
 // implicit access to every project in their org (no rows here); "developer"
 // members are limited to the projects granted via this table. Keyed on the
@@ -4943,7 +4984,14 @@ export const CONTENT_FILTER_STATS_ALL_CATEGORY = "all";
 // Whose verdict a content filter stats row counts: the classifier that decided
 // the request, or a shadow classifier that scored it in the background and
 // never blocked. Compare classifiers by grouping on classifier, not role.
-export const contentFilterStatsRoles = ["deciding", "shadow"] as const;
+// "fallback" counts requests a shadow verdict decided because the deciding
+// classifier had none; the same verdict is in the "shadow" rows, so leave the
+// fallback rows out when summing across roles.
+export const contentFilterStatsRoles = [
+	"deciding",
+	"shadow",
+	"fallback",
+] as const;
 
 // Hourly rollup of log.gatewayContentFilterEvaluation, so abuse rates can be
 // read per organization without scanning `log`. The "all" category row carries
@@ -5263,6 +5311,8 @@ export const contentFilterFlaggedPayload = snakeCase.table(
 		endpoint: text().notNull(),
 		provider: text().notNull(),
 		model: text(),
+		// Prefixed "fallback:" when a fallback verdict flagged it; read it with
+		// parsePayloadClassifier.
 		classifier: text().notNull(),
 		tier: integer().notNull(),
 		level: text().notNull(),
@@ -5546,6 +5596,7 @@ export const auditLogActions = [
 	"team_member.invite_accept",
 	"team_member.invite_revoke",
 	"team_member.auto_join",
+	"team_member.auto_join_skipped",
 	"team_member.iam_rule.create",
 	"team_member.iam_rule.update",
 	"team_member.iam_rule.delete",
@@ -6659,9 +6710,9 @@ export const airsideInviteCode = snakeCase.table(
 	(table) => [uniqueIndex("airside_invite_code_code_uidx").on(table.code)],
 );
 
-// A crew invite: an owner invites a teammate by email. If no account with
-// that email exists yet, the row waits; the invitee is attached as a member
-// the first time they open the portal with that (verified) email.
+// A crew invite: an owner invites a teammate by email. Without an account whose
+// email is confirmed, the row waits; the invitee is attached as a member the
+// first time they open the portal with that email confirmed.
 export const providerCompanyInvite = snakeCase.table(
 	"provider_company_invite",
 	{
@@ -8026,6 +8077,39 @@ export const providerKeyHourlyStats = snakeCase.table(
 		),
 		index("provider_key_hourly_stats_hour_timestamp_idx").on(
 			table.hourTimestamp,
+		),
+	],
+);
+
+// Calls the gateway makes for itself (content filter, request classifier, web
+// search) per credential, hour and model. They write no `log` row with a
+// providerKeyId, so providerKeyHourlyStats never includes them. Counted in Redis
+// and added here by the worker (`flushInternalCredentialCalls`). Cost is
+// not attributed to the credential here.
+export const providerKeyInternalHourlyStats = snakeCase.table(
+	"provider_key_internal_hourly_stats",
+	{
+		id: text().primaryKey().notNull().$defaultFn(shortid),
+		createdAt: timestamp().notNull().defaultNow(),
+		updatedAt: timestamp()
+			.notNull()
+			.defaultNow()
+			.$onUpdate(() => new Date()),
+		providerKeyId: text().notNull(),
+		hourTimestamp: timestamp().notNull(),
+		// Upstream model without the provider, which is the credential's.
+		model: text().notNull(),
+		requestCount: integer().notNull().default(0),
+		clientErrorCount: integer().notNull().default(0),
+		gatewayErrorCount: integer().notNull().default(0),
+		upstreamErrorCount: integer().notNull().default(0),
+	},
+	(table) => [
+		// Also serves the per-credential window reads.
+		unique("provider_key_internal_hourly_stats_key_hour_model_unique").on(
+			table.providerKeyId,
+			table.hourTimestamp,
+			table.model,
 		),
 	],
 );

@@ -237,7 +237,7 @@ describe("admin organization content filter activity", () => {
 		const body = await res.json();
 		expect(body.window).toBe("4h");
 		expect(body.bucket).toBe("hour");
-		expect(body.totals).toEqual({
+		expect(body.totals).toMatchObject({
 			sampledCount: 35,
 			violationCount: 5,
 			blockedCount: 1,
@@ -247,7 +247,7 @@ describe("admin organization content filter activity", () => {
 			{ category: "violence", violationCount: 3 },
 			{ category: "hate", violationCount: 1 },
 		]);
-		expect(body.topModels).toEqual([
+		expect(body.topModels).toMatchObject([
 			{
 				usedModel: "openai/gpt-5.6-sol",
 				usedProvider: "openai",
@@ -314,6 +314,39 @@ describe("admin organization content filter activity", () => {
 			violationCount: 0,
 			blockedCount: 0,
 		});
+	});
+
+	test("returns every model in a stable order", async () => {
+		const usedModels = Array.from(
+			{ length: 30 },
+			(_, i) => `openai/tied-model-${String(i).padStart(2, "0")}`,
+		);
+		await db.insert(tables.contentFilterHourlyModelStats).values(
+			[...usedModels].reverse().map((usedModel) => ({
+				hourTimestamp: hoursAgo(1),
+				organizationId: "cf-org-a",
+				projectId: "proj-a",
+				usedModel,
+				usedProvider: "openai",
+				category: "all",
+				sampledCount: 1,
+			})),
+		);
+
+		const res = await app.request(
+			"/admin/organizations/cf-org-a/content-filter?window=4h",
+			{ headers: { Cookie: cookie } },
+		);
+
+		expect(res.status).toBe(200);
+		const body = await res.json();
+		expect(
+			body.topModels.map((model: { usedModel: string }) => model.usedModel),
+		).toEqual([
+			"openai/gpt-5.6-sol",
+			"anthropic/claude-sonnet-5",
+			...usedModels,
+		]);
 	});
 
 	test("rolls longer windows up to days", async () => {

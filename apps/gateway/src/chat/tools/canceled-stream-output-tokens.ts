@@ -1,7 +1,5 @@
 import { estimateTokensFromTextLength } from "@llmgateway/shared";
 
-import type { ToolCall } from "./types.js";
-
 /** The size of everything a stream delivered that is billed as output. */
 export interface StreamedOutput {
 	/** Characters of text and tool calls. */
@@ -11,25 +9,102 @@ export interface StreamedOutput {
 	imageTokens: number;
 }
 
+/** The image tokens the provider reported and the images they stand for. */
+export interface ImageReport {
+	tokens: number;
+	/** Can be ahead of delivery. */
+	images: number;
+	/** What an image after these is estimated at. */
+	tokensPerImage: number;
+}
+
+/** Whether exactly this many images, each of one of the sizes, use the tokens. */
+function canHold(
+	tokens: number,
+	images: number,
+	sizes: readonly number[],
+): boolean {
+	if (images === 0) {
+		return tokens === 0;
+	}
+	return sizes.some(
+		(size, i) =>
+			tokens >= size && canHold(tokens - size, images - 1, sizes.slice(i)),
+	);
+}
+
+/**
+ * The report to keep once a usage event reported `tokens` for images. They are
+ * read as images of the requested size, or of the size seen so far. Images can be
+ * smaller than requested: if that does not add up, as most of the delivered
+ * images in sizes of the model, and then as more images of a single size.
+ */
+export function nextImageReport(
+	previous: ImageReport | null,
+	tokens: number,
+	delivered: number,
+	requestedSize: number | undefined,
+	modelSizes: readonly number[],
+): ImageReport {
+	if (previous?.tokens === tokens) {
+		return previous;
+	}
+	if (!requestedSize) {
+		const images = Math.max(1, delivered);
+		return { tokens, images, tokensPerImage: Math.ceil(tokens / images) };
+	}
+	const usualSize = previous?.tokensPerImage ?? requestedSize;
+	const sizes = [...new Set(modelSizes)].filter((size) => size > 0);
+	let images = Math.max(1, Math.round(tokens / usualSize));
+	if (tokens % usualSize !== 0) {
+		const closest = sizes
+			.filter((size) => tokens % size === 0)
+			.map((size) => tokens / size)
+			.sort((a, b) => Math.abs(a - delivered) - Math.abs(b - delivered))[0];
+		let held = delivered;
+		while (held > 0 && !canHold(tokens, held, sizes)) {
+			held--;
+		}
+		images = held || (closest ?? images);
+	}
+	const size = tokens / images;
+	return {
+		tokens,
+		images,
+		tokensPerImage: sizes.includes(size) ? size : usualSize,
+	};
+}
+
 export function measureStreamedOutput(stream: {
 	/** With refusals. */
 	text: string;
 	reasoning: string;
-	toolCalls: readonly (Pick<ToolCall, "function"> | null | undefined)[] | null;
+	/** Sparse, and a call can start without its function, name or arguments. */
+	toolCalls:
+		| readonly (
+				| { function?: { name?: string | null; arguments?: string | null } }
+				| null
+				| undefined
+		  )[]
+		| null;
 	imageCount: number;
 	imageByteSize: number;
 	/** The model's fixed number; the size decides without one. */
 	tokensPerImage: number | undefined;
+	imageReport: ImageReport | null;
 }): StreamedOutput {
 	let text = stream.text.length;
 	for (const call of stream.toolCalls ?? []) {
-		if (call) {
-			text += call.function.name.length;
-			text += call.function.arguments?.length ?? 0;
-		}
+		text += call?.function?.name?.length ?? 0;
+		text += call?.function?.arguments?.length ?? 0;
 	}
 	let imageTokens = 0;
-	if (stream.imageCount > 0) {
+	const report = stream.imageReport;
+	if (report) {
+		const unreported = Math.max(0, stream.imageCount - report.images);
+		const unreportedTokens = unreported * report.tokensPerImage;
+		imageTokens = report.tokens + unreportedTokens;
+	} else if (stream.imageCount > 0) {
 		imageTokens =
 			stream.tokensPerImage === undefined
 				? 258 + Math.ceil(stream.imageByteSize / 750)
@@ -102,7 +177,8 @@ export function canceledStreamOutputTokens(stream: {
 		estimateTokensFromTextLength(
 			delivered.text - covered.text + (delivered.reasoning - covered.reasoning),
 		) +
-		(delivered.imageTokens - covered.imageTokens);
+		// A count can include an image before it is delivered.
+		Math.max(0, delivered.imageTokens - covered.imageTokens);
 	if (!stream.lastCount && estimate === 0) {
 		return null;
 	}

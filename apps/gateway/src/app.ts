@@ -45,6 +45,7 @@ import { imagesRoute } from "./images/route.js";
 import { airsideInference } from "./internal/airside-inference.js";
 import { keyRoute } from "./key/route.js";
 import { backpressureMiddleware } from "./lib/backpressure.js";
+import { isRequestBodyAbort } from "./lib/client-abort.js";
 import {
 	CodedHTTPException,
 	renderGatewayError,
@@ -64,6 +65,8 @@ import {
 import { orgRateLimitMiddleware } from "./middleware/org-rate-limit.js";
 import { rejectionLogMiddleware } from "./middleware/rejection-log.js";
 import { requestDecompressionMiddleware } from "./middleware/request-decompression.js";
+import { requestIdMiddleware } from "./middleware/request-id.js";
+import { storableTextMiddleware } from "./middleware/storable-text.js";
 import { tracingMiddleware } from "./middleware/tracing.js";
 import { models } from "./models/route.js";
 import { moderationsRoute } from "./moderations/route.js";
@@ -137,6 +140,7 @@ const requestLifecycleMiddleware = createRequestLifecycleMiddleware({
 
 // Add tracing middleware first so instrumentation stays active for downstream handlers
 app.use("*", tracingMiddleware);
+app.use("*", requestIdMiddleware);
 app.use("*", requestLifecycleMiddleware);
 app.use("*", honoRequestLogger);
 app.use("*", corsMiddleware);
@@ -195,6 +199,9 @@ app.use("*", async (c, next) => {
 	}
 	return await next();
 });
+
+// After the content-type check, which rejects without reading the body.
+app.use("*", storableTextMiddleware);
 
 app.onError((error, c) => {
 	if (error instanceof UnsupportedAudioFormatError) {
@@ -289,9 +296,12 @@ app.onError((error, c) => {
 		return renderGatewayError(c, 504, "Gateway Timeout");
 	}
 
-	// Handle client disconnection (AbortError) - the client closed the
-	// connection before the response was sent. Not an application error.
-	if (error instanceof Error && error.name === "AbortError") {
+	// Handle client disconnection - the client closed the connection before the
+	// response was sent, or before its body was read. Not an application error.
+	if (
+		(error instanceof Error && error.name === "AbortError") ||
+		isRequestBodyAbort(error, c.req.raw.signal)
+	) {
 		logger.info("Request aborted by client", {
 			message: error.message,
 			path: c.req.path,

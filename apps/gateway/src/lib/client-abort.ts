@@ -77,3 +77,25 @@ export async function readErrorBody(
 			: "Failed to read the error response body";
 	}
 }
+
+/**
+ * True when reading the request body failed because the client disconnected.
+ * `@hono/node-server` reports this as a plain error, not an AbortError:
+ * "aborted" (ECONNRESET) for a partial upload, and "Body is unusable" when the
+ * whole body arrived in several chunks but the client left before it was read.
+ */
+export function isRequestBodyAbort(
+	error: unknown,
+	clientSignal: AbortSignal,
+): boolean {
+	if (!(error instanceof Error) || !clientSignal.aborted) {
+		return false;
+	}
+	return (
+		(error instanceof TypeError && error.message === "Body is unusable") ||
+		(error.message === "aborted" &&
+			"code" in error &&
+			error.code === "ECONNRESET") ||
+		error.message === "Client connection prematurely closed."
+	);
+}

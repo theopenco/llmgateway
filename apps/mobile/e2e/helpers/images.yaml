@@ -1,0 +1,13 @@
+appId: io.llmgateway.lounge
+---
+# Opens Image Studio with the mock's picture model.
+- runFlow:
+    file: navigate.yaml
+    env:
+      DESTINATION: "Image Studio"
+- runFlow:
+    file: choose-model.yaml
+    env:
+      PICKER: "Image model.*: .*"
+      SEARCH: ${output.pictureId}
+      NAME: ${output.pictureName}
