@@ -21,39 +21,27 @@ async function sendAndDisconnect(
 	chunks: string[],
 	headers: string[] = [],
 ): Promise<Response> {
-	const size = chunks.join("").length;
 	const client = new Socket();
-	client.setNoDelay(true);
 	let server: ServerType | undefined;
 	try {
 		return await new Promise<Response>((resolve, reject) => {
-			const handle = async (request: Request, env: HttpBindings) => {
-				while (env.incoming.readableLength < size) {
-					await sleep(1);
+			const handle = async (
+				request: Request,
+				{ incoming, outgoing }: HttpBindings,
+			) => {
+				let sent = 0;
+				for (const chunk of chunks) {
+					client.write(chunk);
+					sent += chunk.length;
+					// Wait for each chunk, so the server buffers them separately.
+					while (incoming.readableLength < sent) {
+						await sleep(1);
+					}
 				}
-				const closed = once(env.outgoing, "close");
+				const closed = once(outgoing, "close");
 				client.destroy();
 				await closed;
-				return await app.fetch(request, env);
-			};
-			const send = async (port: number) => {
-				client.connect(port, "127.0.0.1");
-				await once(client, "connect");
-				client.write(
-					[
-						"POST /v1/embeddings HTTP/1.1",
-						"Host: localhost",
-						"Content-Type: application/json",
-						`Content-Length: ${json.length}`,
-						...headers,
-						"\r\n",
-					].join("\r\n"),
-				);
-				for (const chunk of chunks) {
-					// Separate packets, so the server buffers separate chunks.
-					await sleep(20);
-					client.write(chunk);
-				}
+				return await app.fetch(request);
 			};
 			server = serve(
 				{
@@ -64,8 +52,20 @@ async function sendAndDisconnect(
 						return await response;
 					},
 				},
-				(info) => {
-					send(info.port).catch(reject);
+				({ port }) => {
+					client.on("error", reject);
+					client.connect(port, "127.0.0.1", () => {
+						client.write(
+							[
+								"POST /v1/embeddings HTTP/1.1",
+								"Host: localhost",
+								"Content-Type: application/json",
+								`Content-Length: ${json.length}`,
+								...headers,
+								"\r\n",
+							].join("\r\n"),
+						);
+					});
 				},
 			);
 		});
