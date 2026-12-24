@@ -389,6 +389,9 @@ describe("what the server logs", () => {
 						FOR EACH ROW EXECUTE FUNCTION refuse_inquiry()`),
 				);
 				expect((await post("", lead)).status).toBe(500);
+				expect(said("Failed to persist enterprise contact submission")).toEqual(
+					[{ error: "DrizzleQueryError", code: "P0001" }],
+				);
 			},
 		],
 		[
@@ -469,6 +472,29 @@ describe("what the server logs", () => {
 			]) {
 				expect(text).not.toContain(typed.toLowerCase());
 			}
+		},
+	);
+
+	test.each(["plain", "wrapped"])(
+		"keeps only the database's code when saving fails: %s error",
+		async (kind) => {
+			const refusal = Object.assign(new Error(quoted), {
+				code: "23505",
+				detail: quoted,
+				query: quoted,
+				parameters: [lead.email],
+			});
+			vi.spyOn(db, "insert").mockImplementationOnce(() => {
+				throw kind === "plain"
+					? refusal
+					: Object.assign(new Error(quoted, { cause: refusal }), {
+							code: quoted,
+						});
+			});
+			expect((await post("", lead)).status).toBe(500);
+			expect(said("Failed to persist enterprise contact submission")).toEqual([
+				{ error: "Error", code: "23505" },
+			]);
 		},
 	);
 
