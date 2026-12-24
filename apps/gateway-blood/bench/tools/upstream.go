@@ -15,7 +15,7 @@ import (
 	"time"
 )
 
-// Mock OpenAI-compatible provider. Response shapes match .context/blood/capture-upstream.mjs.
+// Mock OpenAI-compatible provider. Response shapes are those of the OpenAI chat completions API.
 //
 // Behaviour comes from the environment (UPSTREAM_TOKENS, UPSTREAM_INTERVAL_MS, UPSTREAM_TTFT_MS)
 // and any prompt can override it with a hint such as

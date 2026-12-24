@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Benchmarks two gateways against each other. See README.md.
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
 	copyFileSync,
 	existsSync,
@@ -76,7 +77,10 @@ const pairs = (text) =>
 			.map((entry) => entry.split(/=(.*)/s).slice(0, 2)),
 	);
 
-const bloodCatalogue = join(root, "apps/gateway-blood/bin/catalogue.json");
+const packageDir = join(root, "apps/gateway-blood");
+const bloodCatalogue = ["bin/catalogue.json", "catalogue.json"]
+	.map((path) => join(packageDir, path))
+	.find((path, index) => index === 1 || existsSync(path));
 
 // Identical for both sides, on top of gateway-env.sh.
 const sharedEnv = {
@@ -86,7 +90,7 @@ const sharedEnv = {
 	GATEWAY_MAX_INFLIGHT_REQUESTS: "5000",
 	// A request the Blood port defers must fail here instead of being served by TypeScript.
 	GATEWAY_FALLBACK_URL: "http://127.0.0.1:9",
-	// The catalogue built together with the binary; TypeScript ignores this.
+	// The catalogue copied beside the binary, or else the exported one; TypeScript ignores this.
 	GATEWAY_CATALOGUE: bloodCatalogue,
 	...pairs(opts.env),
 };
@@ -151,7 +155,11 @@ const results = {
 	date: new Date().toISOString(),
 	versions: versions(),
 	options: opts,
-	sides: sides.map(({ kind, label }) => ({ kind, label })),
+	sides: sides.map((side) => ({
+		kind: side.kind,
+		label: side.label,
+		...hashes(side),
+	})),
 	shared_env: sharedEnv,
 	notes: [],
 	summary: {},
@@ -202,6 +210,22 @@ function versions() {
 		),
 		redis: first(capture("redis-server", ["--version"])),
 		postgres: first(capture("postgres", ["--version"], { env })),
+	};
+}
+
+/** What the Blood gateway of a side is made of, so that a parity report can be matched to this one. */
+function hashes({ kind, env: own }) {
+	if (kind !== "blood") {
+		return {};
+	}
+	const { GATEWAY_BLOOD_BIN, GATEWAY_CATALOGUE } = { ...sharedEnv, ...own };
+	const sha1 = (path) =>
+		existsSync(path)
+			? createHash("sha1").update(readFileSync(path)).digest("hex")
+			: null;
+	return {
+		binary_sha1: sha1(GATEWAY_BLOOD_BIN ?? join(packageDir, "bin/gateway")),
+		catalogue_sha1: sha1(GATEWAY_CATALOGUE),
 	};
 }
 
@@ -1169,8 +1193,16 @@ async function main() {
 		}
 		save();
 	}
-	for (const side of sides) {
+	for (const [index, side] of sides.entries()) {
 		await stopGateway(side);
+		const { binary_sha1, catalogue_sha1 } = results.sides[index];
+		const now = hashes(side);
+		if (
+			now.binary_sha1 !== binary_sha1 ||
+			now.catalogue_sha1 !== catalogue_sha1
+		) {
+			note(`the binary or the catalogue of ${side.label} changed meanwhile`);
+		}
 	}
 	save();
 	for (const name of ["results.json", "results.md"]) {

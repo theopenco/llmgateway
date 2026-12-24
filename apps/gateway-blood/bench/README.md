@@ -7,7 +7,7 @@ tenants and payloads, one process each, and must do the same work for a run to c
 ## Run it
 
 Needs macOS, Node 24, Go, Xcode's clang, `wrk`, `psql`, and the isolated stack
-(`apps/gateway-blood/dev/stack.sh up`). Build `apps/gateway/dist` and `apps/gateway-blood/bin/gateway` first.
+(`apps/gateway-blood/dev/stack.sh up`, which also writes the schema and the seed into an empty database). Build `apps/gateway/dist` and `apps/gateway-blood/bin/gateway` first.
 
 ```sh
 node apps/gateway-blood/bench/run.mjs --a ts --b blood              # the real thing, on a quiet machine
@@ -18,7 +18,9 @@ node apps/gateway-blood/bench/run.mjs --only json,cpu --conns 1,64  # part of it
 
 The script seeds the tenants, compiles its tools, starts and stops the provider and both gateways, and
 writes `results.json` and `results.md` to `.context/blood/bench/results/<time>-<a>-vs-<b>/`, with a copy
-of the latest in `results/`. It exits with 1 if any run was invalid or the two sides answered differently.
+of the latest in `results/`. `sides` and `versions` in `results.json` name what was measured: the sha1 of the
+Blood binary and of its catalogue (`bin/catalogue.json` if it is there, or else `catalogue.json`), the commit, and
+whether the tree was dirty. It exits with 1 if any run was invalid or the two sides answered differently.
 
 | Flag                          | Default (`--quick`)       | Meaning                                                                                                       |
 | ----------------------------- | ------------------------- | ------------------------------------------------------------------------------------------------------------- |
@@ -109,6 +111,15 @@ core count before it.
 - Client, provider, Redis and Postgres share the CPU with the gateway. The report states how much
   faster the provider alone is; below 3x it says so.
 - Only warm-path requests that the port implements are measured.
+- Latency at 64 connections is queueing and follows from requests/s: the two are one measurement, not two.
+  What a gateway adds to a single request is **overhead**.
+- CPU per request is measured at a fixed 200 requests/s. At full load it is lower on both sides, and the ratio
+  is another one: see `gateway.cpu_us_per_request` of the `json.c64` runs in `results.json`.
+- Memory, start and size compare a TypeScript process that loads every endpoint with a Blood process that has
+  one and needs a TypeScript gateway beside it for the rest. Running Blood adds its process to that one.
+- No heap limit is set for Node.js, so V8 picks one from the memory of the machine and its resident size
+  depends on that.
+- Prometheus metrics are only written by TypeScript, so it does that much more work per request.
 - macOS moves processes between fast and slow cores. `performance_core_share` in `results.json`
   shows how much of a run was on fast ones.
 - wrk drops the requests in flight at the deadline, so rows cannot be counted exactly; oha has no
