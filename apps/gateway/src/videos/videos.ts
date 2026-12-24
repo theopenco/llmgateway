@@ -160,6 +160,7 @@ import {
 	db,
 	eq,
 	findManagedProviderKeyById,
+	fitLogColumns,
 	getTableName,
 	gt,
 	isNull,
@@ -169,6 +170,7 @@ import {
 	UnifiedFinishReason,
 	type GatewayContentFilterEvaluation,
 	type InferSelectModel,
+	type LogInsertData,
 	or,
 	providerKeyAllowsModel,
 } from "@llmgateway/db";
@@ -193,6 +195,7 @@ import {
 	GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE,
 	getVideoProxyRedisKey,
 	isContentFilterErrorText,
+	toStorableRow,
 	VIDEO_PROXY_REDIS_TTL_SECONDS,
 } from "@llmgateway/shared";
 import { getClientIpFromRequest } from "@llmgateway/shared/client-ip";
@@ -3388,15 +3391,27 @@ async function getPublicVideoContentUrl(
 async function storeAcceptedVideoJob(
 	job: typeof tables.videoJob.$inferInsert & { id: string },
 ): Promise<VideoJobRecord> {
-	const insert = () => db.insert(tables.videoJob).values(job);
 	try {
-		const [created] = await insert().returning();
+		const [created] = await db
+			.insert(tables.videoJob)
+			.values(toStorableRow(job))
+			.returning();
 		return created;
 	} catch (error) {
-		if (job.usedProvider !== "atlascloud" || !isKling45Preview(job.model)) {
-			throw error;
-		}
-		const [retried] = await insert()
+		// The provider already works on the job, so it is stored without the parts
+		// that only serve debugging before the request fails.
+		logger.warn("Storing a submitted video job again without debug payload", {
+			videoJobId: job.id,
+			error: error instanceof Error ? error.message : String(error),
+		});
+		const {
+			llmgateway_raw_request: _rawRequest,
+			llmgateway_upstream_request: _upstreamRequest,
+			...upstreamCreateResponse
+		} = job.upstreamCreateResponse as Record<string, unknown>;
+		const [retried] = await db
+			.insert(tables.videoJob)
+			.values(toStorableRow({ ...job, upstreamCreateResponse }))
 			.onConflictDoNothing({ target: tables.videoJob.id })
 			.returning();
 		if (retried) {
@@ -6480,7 +6495,7 @@ async function insertVideoClientErrorLog(options: {
 		!!upstreamFailure &&
 		shouldRedactProviderError(options.providerContext.providerId);
 	const clientSafetyParams = getClientSafetyIdentifierParams(options.request);
-	await db.insert(tables.log).values({
+	const row: LogInsertData = {
 		requestId: options.requestId,
 		apiOrigin: "videos",
 		params:
@@ -6597,7 +6612,8 @@ async function insertVideoClientErrorLog(options: {
 		upstreamRequest: null,
 		upstreamResponse: null,
 		dataStorageCost: "0",
-	});
+	};
+	await db.insert(tables.log).values(fitLogColumns(row));
 	markRequestLogged();
 }
 

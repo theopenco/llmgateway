@@ -238,6 +238,7 @@ interface ContentFilterSettingsFormProps {
 		decidingFailureFallbackGroups?: BlockGroup[];
 		internalScope: Scope;
 		openaiScope: Scope;
+		spreadModerationKeys?: boolean;
 		stopRateLimitedModeration?: boolean;
 		moderateImages: boolean;
 		moderateEmbeddings: boolean;
@@ -357,6 +358,9 @@ export function ContentFilterSettingsForm({
 	const [videoHashesEdit, setVideoHashesEdit] = useState<boolean | null>(null);
 	const storeVideoHashes =
 		videoHashesEdit ?? settings.storeVideoHashes ?? false;
+	const [spreadKeysEdit, setSpreadKeysEdit] = useState<boolean | null>(null);
+	const spreadModerationKeys =
+		spreadKeysEdit ?? settings.spreadModerationKeys ?? false;
 	const [stopRateLimitedEdit, setStopRateLimitedEdit] = useState<
 		boolean | null
 	>(null);
@@ -622,6 +626,7 @@ export function ContentFilterSettingsForm({
 				setFallbackGroupsEdit(null);
 				setImageHashesEdit(null);
 				setVideoHashesEdit(null);
+				setSpreadKeysEdit(null);
 				setStopRateLimitedEdit(null);
 				setSavedLowTrust({ enabled: lowTrustEnabled, ...lowTrustNumbers });
 				setSaved(true);
@@ -670,6 +675,7 @@ export function ContentFilterSettingsForm({
 						: {}),
 					...(imageHashesEdit !== null ? { storeImageHashes } : {}),
 					...(videoHashesEdit !== null ? { storeVideoHashes } : {}),
+					...(spreadKeysEdit !== null ? { spreadModerationKeys } : {}),
 					...(stopRateLimitedEdit !== null
 						? { stopRateLimitedModeration }
 						: {}),
@@ -1451,6 +1457,35 @@ export function ContentFilterSettingsForm({
 						KiB). Whole conversation sends the newest 256 KiB and takes longer
 						on long agent histories. Images are always checked.
 					</p>
+				</div>
+			)}
+
+			{!eu && (
+				<div className="flex items-center gap-3">
+					<Switch
+						id="content-filter-spread-moderation-keys"
+						checked={spreadModerationKeys}
+						disabled={pending || readOnly}
+						onCheckedChange={(checked) => {
+							setSaved(false);
+							setSpreadKeysEdit(checked);
+						}}
+					/>
+					<div className="space-y-0.5">
+						<Label htmlFor="content-filter-spread-moderation-keys">
+							Spread OpenAI moderation over all eligible keys
+						</Label>
+						<p className="text-xs text-muted-foreground">
+							Off by default. Applies to /v1/moderations, even while sampled
+							moderation is off, and to the filter&apos;s own OpenAI calls. Each
+							call starts at the next eligible key and skips one that answered
+							429 until its retry-after has passed. Which keys are eligible does
+							not change: internal-only and dedicated keys still go first. Helps
+							only when the keys belong to different OpenAI projects or
+							organizations, because OpenAI&apos;s limits apply to those, not to
+							a key.
+						</p>
+					</div>
 				</div>
 			)}
 

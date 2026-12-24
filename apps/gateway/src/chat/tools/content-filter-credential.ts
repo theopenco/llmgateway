@@ -1,4 +1,5 @@
 import {
+	isKeyHealthy,
 	isTrackedKeyHealthy,
 	reportTrackedKeyError,
 	reportTrackedKeySuccess,
@@ -117,6 +118,10 @@ async function hasInternalOnlyCredential(
  * Always the base credential, never the enterprise-plan env override: this is
  * our own safety filter, not the organization's inference.
  *
+ * `spreadPastIds` (the `spreadModerationKeys` setting) gives the eligible
+ * credentials equal turns, passing over these rate-limited ones while a healthy
+ * one is free.
+ *
  * Pass `advanceRoundRobin: false` to only ask which credential is available.
  */
 export async function resolveContentFilterCredential(
@@ -124,7 +129,10 @@ export async function resolveContentFilterCredential(
 	path: string,
 	selectionScope: string,
 	avoidIds: ReadonlySet<string> = new Set(),
-	options: { advanceRoundRobin?: boolean } = {},
+	options: {
+		spreadPastIds?: ReadonlySet<string>;
+		advanceRoundRobin?: boolean;
+	} = {},
 ): Promise<ContentFilterCredential> {
 	const defaultBaseUrl = getProviderDefaultBaseUrl(provider) ?? "";
 	const buildUrl = (baseUrl: string) => `${baseUrl.replace(/\/+$/, "")}${path}`;
@@ -142,6 +150,7 @@ export async function resolveContentFilterCredential(
 			selectionScope,
 			excludedKeyIds,
 			rotateEveryCall: true,
+			spreadEvenly: options.spreadPastIds !== undefined,
 			advanceRoundRobin: options.advanceRoundRobin,
 			traffic: "internal",
 			filter,
@@ -179,6 +188,24 @@ export async function resolveContentFilterCredential(
 	if (readsEnvironment && options.advanceRoundRobin !== false) {
 		envRotation++;
 	}
+	const findFreeEnv = (
+		excluded: ReadonlySet<string>,
+	): ContentFilterCredential | undefined => {
+		const envVarName = getProviderEnvVar(provider);
+		const free = Array.from({ length: envCount }, (_, index) => index).filter(
+			(index) =>
+				!excluded.has(`env:${index}`) &&
+				envVarName !== undefined &&
+				isKeyHealthy(envVarName, index, selectionScope),
+		);
+		return free.length > 0
+			? envCredential(
+					getProviderEnv(provider, {
+						configIndex: free[envStart % free.length],
+					}),
+				)
+			: undefined;
+	};
 	const findEnv = (
 		excluded: ReadonlySet<string>,
 	): ContentFilterCredential | undefined => {
@@ -190,6 +217,29 @@ export async function resolveContentFilterCredential(
 		}
 		return undefined;
 	};
+
+	if (options.spreadPastIds?.size) {
+		const limited = new Set([
+			...avoidIds,
+			...cooling,
+			...options.spreadPastIds,
+		]);
+		const free =
+			(await findManaged(
+				limited,
+				(key) => isInternalOnlyManagedKey(key) && isTrackedKeyHealthy(key.id),
+			)) ??
+			(await findManaged(
+				limited,
+				(key) =>
+					!isInternalOnlyManagedKey(key) &&
+					isTrackedKeyHealthy(key.id, selectionScope),
+			)) ??
+			findFreeEnv(limited);
+		if (free) {
+			return free;
+		}
+	}
 
 	if (hasInternalOnly) {
 		for (const healthyOnly of [true, false]) {

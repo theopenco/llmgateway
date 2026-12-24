@@ -231,6 +231,9 @@ export const contentFilterSettingsSchema = z.object({
 	internalScope: z.enum(CONTENT_FILTER_INTERNAL_SCOPES).default("full"),
 	// What OpenAI moderation reads of the text; images are always read whole.
 	openaiScope: z.enum(CONTENT_FILTER_INTERNAL_SCOPES).default("latest_turn"),
+	// Whether OpenAI moderation calls, `/v1/moderations` included, start at a
+	// different eligible platform key each time and skip a rate-limited one.
+	spreadModerationKeys: z.boolean().default(false),
 	// Whether the filter stops calling OpenAI for a request once every key has
 	// answered it with a 429 whose `retry-after` outlasts the longest pause.
 	stopRateLimitedModeration: z.boolean().default(false),
@@ -372,6 +375,7 @@ export function toEuContentFilterSettings(
 		classifier: "internal",
 		shadowClassifiers: [],
 		decidingFailureFallback: "off",
+		spreadModerationKeys: false,
 		stopRateLimitedModeration: false,
 		moderateImages: false,
 		preserveFlaggedPayloads: false,

@@ -9,6 +9,8 @@ const WARNING_INTERVAL_MS = 60_000;
 let lastWarningAt: number | undefined;
 
 export interface ModerationSettings {
+	/** The `spreadModerationKeys` admin setting; see `moderation-key-spread.ts`. */
+	spreadKeys: boolean;
 	/** The `stopRateLimitedModeration` admin setting. */
 	stopWhenRateLimited: boolean;
 }
@@ -37,6 +39,7 @@ export async function readModerationSettings(): Promise<ModerationSettings> {
 			}),
 		]);
 		return {
+			spreadKeys: settings.spreadModerationKeys === true,
 			stopWhenRateLimited: settings.stopRateLimitedModeration === true,
 		};
 	} catch (error) {
@@ -48,7 +51,7 @@ export async function readModerationSettings(): Promise<ModerationSettings> {
 			lastWarningAt = now;
 			logger.warn("Moderation settings unavailable; treated as off", { error });
 		}
-		return { stopWhenRateLimited: false };
+		return { spreadKeys: false, stopWhenRateLimited: false };
 	} finally {
 		clearTimeout(timer);
 	}

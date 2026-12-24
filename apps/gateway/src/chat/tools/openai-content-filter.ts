@@ -1,6 +1,10 @@
 import { setTimeout as sleep } from "node:timers/promises";
 
 import { isEuGatewayMode } from "@/lib/eu-mode.js";
+import {
+	getRateLimitedModerationKeyIds,
+	markModerationKeyRateLimited,
+} from "@/lib/moderation-key-spread.js";
 import { readModerationSettings } from "@/lib/moderation-settings.js";
 import { readOpenAIRateLimitHeaders } from "@/lib/openai-rate-limit-headers.js";
 import { isCancellationError, isTimeoutError } from "@/lib/timeout-config.js";
@@ -616,9 +620,14 @@ async function isEveryCredentialRateLimited(
 	}
 	const unusableIds = new Set([...blockedIds, ...rejectedIds]);
 	// The lookup returns an avoided credential only when no other is left.
-	const available = await resolveRetryCredential(unusableIds, context, signal, {
-		advanceRoundRobin: false,
-	});
+	// Which one goes first does not matter here, so key spreading is left out.
+	const available = await resolveRetryCredential(
+		false,
+		unusableIds,
+		context,
+		signal,
+		{ advanceRoundRobin: false },
+	);
 	return available !== undefined && unusableIds.has(available.id);
 }
 
@@ -653,7 +662,7 @@ async function runOpenAIContentFilterRequest(
 	/** Internal-only credentials the provider refused in this call. */
 	const rejectedIds = new Set<string>();
 	const retriesLeft = { rateLimit: 2, transient: 1 };
-	const { stopWhenRateLimited } = await readModerationSettings();
+	const { spreadKeys, stopWhenRateLimited } = await readModerationSettings();
 	const rateLimits = context.rateLimits ?? state.rateLimits;
 	let credential: ContentFilterCredential | undefined;
 	let previous: ContentFilterFailure | undefined;
@@ -681,7 +690,10 @@ async function runOpenAIContentFilterRequest(
 				return fail(failure, upstreamRequestId);
 			}
 		}
-		credential ??= await resolveOpenAIModerationCredential(new Set());
+		credential ??= await resolveOpenAIModerationCredential(
+			spreadKeys,
+			new Set(),
+		);
 		state.errors.keyTried(credential.id);
 		const sentAt = Date.now();
 		const result = await attemptOpenAIContentFilterRequest(
@@ -715,6 +727,7 @@ async function runOpenAIContentFilterRequest(
 				credential.id,
 				result.retryAfterMs,
 			);
+			markModerationKeyRateLimited(credential.id, result.retryAfterMs);
 			retryAt.set(credential.id, Date.now() + (result.retryAfterMs ?? 0));
 			rateLimits.record(credential.id, result.retryAfterMs, failure);
 		}
@@ -728,6 +741,7 @@ async function runOpenAIContentFilterRequest(
 			next =
 				rateLimited || rejected
 					? await resolveRetryCredential(
+							spreadKeys,
 							new Set([...retryAt.keys(), ...rejectedIds]),
 							context,
 							signal,
@@ -766,13 +780,18 @@ async function runOpenAIContentFilterRequest(
  * call then ends with its 429 instead of failing its sibling calls.
  */
 async function resolveRetryCredential(
+	spreadKeys: boolean,
 	avoidIds: ReadonlySet<string>,
 	context: GatewayContentFilterContext,
 	signal: AbortSignal,
 	options?: { advanceRoundRobin?: boolean },
 ): Promise<ContentFilterCredential | undefined> {
 	try {
-		return await resolveOpenAIModerationCredential(avoidIds, options);
+		return await resolveOpenAIModerationCredential(
+			spreadKeys,
+			avoidIds,
+			options,
+		);
 	} catch (error) {
 		if (signal.aborted || isCancellationError(error)) {
 			throw error;
@@ -793,6 +812,7 @@ async function resolveRetryCredential(
  * filter fails open.
  */
 async function resolveOpenAIModerationCredential(
+	spreadKeys: boolean,
 	avoidIds: ReadonlySet<string>,
 	options?: { advanceRoundRobin?: boolean },
 ): Promise<ContentFilterCredential> {
@@ -801,7 +821,9 @@ async function resolveOpenAIModerationCredential(
 		OPENAI_MODERATION_PATH,
 		OPENAI_MODERATION_MODEL,
 		avoidIds,
-		options,
+		spreadKeys
+			? { ...options, spreadPastIds: getRateLimitedModerationKeyIds() }
+			: options,
 	);
 }
 
