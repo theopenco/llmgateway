@@ -181,6 +181,8 @@ func (p *provider) serve(conn net.Conn) {
 		received := time.Now()
 		isStats := bytes.HasPrefix(requestLine, []byte("GET /__stats"))
 		isChat := bytes.HasPrefix(requestLine, []byte("POST /v1/chat/completions "))
+		isImages := bytes.HasPrefix(requestLine, []byte("POST /v1beta/models/")) && bytes.Contains(requestLine, []byte(":streamGenerateContent"))
+		videoPlan, isVideo := videoIn(requestLine)
 		length, chunked := 0, false
 		for {
 			line, err := reader.ReadSlice('\n')
@@ -198,6 +200,21 @@ func (p *provider) serve(conn net.Conn) {
 		}
 		if body, err = readBody(reader, length, chunked, body); err != nil {
 			return
+		}
+		if held, ok := planIn(body); isVideo || ok && (isChat || isImages) {
+			p.served.Add(1)
+			switch {
+			case isVideo:
+				err = videoPlan.holdVideo(conn, received)
+			case isImages:
+				err = held.holdImages(conn, received)
+			default:
+				err = held.holdChat(conn, received, bytes.Contains(body, []byte(`"include_usage":true`)))
+			}
+			if err != nil {
+				return
+			}
+			continue
 		}
 		if !isChat {
 			reply := `{"ok":true}`
@@ -249,7 +266,20 @@ func (p *provider) serve(conn net.Conn) {
 	}
 }
 
+// videoIn reads the plan from the name of the video: "GET /v1/videos/bench-<units>-<every>-<size>/content".
+func videoIn(requestLine []byte) (plan, bool) {
+	rest, ok := bytes.CutPrefix(requestLine, []byte("GET /v1/videos/bench-"))
+	if !ok {
+		return plan{}, false
+	}
+	p, every := plan{}, 0
+	_, err := fmt.Sscanf(string(rest), "%d-%d-%d/content", &p.units, &every, &p.size)
+	p.every = time.Duration(every) * time.Millisecond
+	return p, err == nil
+}
+
 func runUpstream() {
+	noise()
 	p := &provider{
 		base: behaviour{
 			tokens:   envInt("UPSTREAM_TOKENS", 16),

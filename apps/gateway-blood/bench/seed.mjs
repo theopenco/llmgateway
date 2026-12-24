@@ -15,6 +15,54 @@ export function tenantToken(index) {
 	return `llmgtwy_bench${pad(index)}K7qXw2VnR9tLzB4mHsD8cYpF`;
 }
 
+function psql(sql) {
+	const env = gatewayEnv();
+	const result = spawnSync("psql", ["-qXAt", env.DATABASE_URL], {
+		input: `\\set ON_ERROR_STOP on\n${sql}`,
+		env,
+		encoding: "utf8",
+	});
+	if (result.status !== 0) {
+		throw new Error(`psql failed: ${result.stderr || result.error}`);
+	}
+	return result.stdout.trim();
+}
+
+const tenantsFrom = (first, count) =>
+	`select lpad(n::text, 5, '0') as n from generate_series(${first}, ${first + count - 1}) as n`;
+
+/** Makes customers of old standing out of these tenants. The images of new ones are moderated first. */
+export function seedCustomers(first, count) {
+	psql(`begin;
+create temp table bench_old on commit drop as ${tenantsFrom(first, count)};
+update organization set created_at = now() - interval '90 days' where id in (select 'bench-org-' || n from bench_old);
+insert into project_hourly_stats (id, project_id, hour_timestamp, credits_cost)
+	select 'bench-stats-' || n, 'bench-project-' || n, date_trunc('hour', now() - interval '60 days'), 250 from bench_old
+	on conflict do nothing;
+commit;`);
+}
+
+/** A finished video for each of these tenants, which the provider knows as `upstreamId`. */
+export function seedVideos(first, count, upstreamId) {
+	psql(`begin;
+delete from video_job where id like 'bench-video-%';
+delete from log where id like 'bench-video-log-%';
+create temp table bench_video on commit drop as ${tenantsFrom(first, count)};
+insert into log (id, request_id, organization_id, project_id, api_key_id, duration, requested_model, used_model, used_provider, response_size, mode, used_mode)
+	select 'bench-video-log-' || n, 'bench-video-' || n, 'bench-org-' || n, 'bench-project-' || n, 'bench-key-' || n, 1000, 'openai/sora-2', 'openai/sora-2', 'openai', 0, 'credits', 'credits' from bench_video;
+insert into video_job (id, request_id, log_id, organization_id, project_id, api_key_id, mode, used_mode, model, used_provider, used_model, provider_config_index, upstream_id, prompt, status, progress, completed_at)
+	select 'bench-video-' || n, 'bench-video-' || n, 'bench-video-log-' || n, 'bench-org-' || n, 'bench-project-' || n, 'bench-key-' || n, 'credits', 'credits', 'sora-2', 'openai', 'sora-2', 0, '${upstreamId}', 'A cat', 'completed', 100, now() from bench_video;
+commit;`);
+}
+
+/** How many downloads of these videos the gateways have noted. */
+export const countDownloads = () =>
+	Number(
+		psql(
+			"select sum(video_download_count) from log where id like 'bench-video-log-%';",
+		),
+	);
+
 export function seed(tenants) {
 	const env = gatewayEnv();
 	// Same fingerprint as packages/shared/src/api-key-hash.ts: HMAC-SHA256 of the token.
@@ -27,8 +75,7 @@ export function seed(tenants) {
 			"\t",
 		),
 	);
-	const sql = `\\set ON_ERROR_STOP on
-begin;
+	psql(`begin;
 create temp table bench_tenant (n text primary key, token_hash text not null) on commit drop;
 copy bench_tenant from stdin;
 ${rows.join("\n")}
@@ -50,15 +97,7 @@ insert into api_key (id, token_hash, token_masked, description, status, project_
 	on conflict (id) do update set token_hash = excluded.token_hash, status = excluded.status;
 commit;
 analyze "user", organization, user_organization, project, api_key;
-`;
-	const result = spawnSync("psql", ["-qX", env.DATABASE_URL], {
-		input: sql,
-		env,
-		encoding: "utf8",
-	});
-	if (result.status !== 0) {
-		throw new Error(`seeding failed: ${result.stderr || result.error}`);
-	}
+`);
 	mkdirSync(dirname(keysFile), { recursive: true });
 	writeFileSync(keysFile, `${tokens.join("\n")}\n`);
 	return tenants;

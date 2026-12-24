@@ -1,7 +1,7 @@
 # Gateway benchmark
 
-Compares two builds of the gateway's core path, `POST /v1/chat/completions`: the TypeScript gateway
-(`ts`) and the Blood port (`blood`). Both get the same environment, Postgres, Redis, mock provider,
+Compares two builds of the gateway's core path, `POST /v1/chat/completions` and the download of
+finished videos: the TypeScript gateway (`ts`) and the Blood port (`blood`). Both get the same environment, Postgres, Redis, mock provider,
 tenants and payloads, one process each, and must do the same work for a run to count.
 
 ## Run it
@@ -25,10 +25,13 @@ whether the tree was dirty. It exits with 1 if any run was invalid or the two si
 | Flag                          | Default (`--quick`)       | Meaning                                                                                                       |
 | ----------------------------- | ------------------------- | ------------------------------------------------------------------------------------------------------------- |
 | `--a`, `--b`                  | `ts`, `blood`             | Starts `dev/<name>-gateway.sh`                                                                                |
-| `--only`                      | all                       | `json,stream,paced,cpu,memory,cold,overhead,size,redis`                                                       |
+| `--only`                      | all                       | `json,stream,paced,long,cpu,memory,cold,overhead,size,redis`                                                  |
 | `--rounds`                    | 5 (3)                     | Rounds, alternating A B and B A                                                                               |
 | `--duration`                  | 10 (2)                    | Seconds per run; keep it at 20 or less, see "Cache state"                                                     |
 | `--conns`, `--streams`        | `1,16,64,256`, `500,1000` | Connections, held streams                                                                                     |
+| `--answers`, `--shapes`       | 100, `text,image,video`   | Long answers held open at once, and what they carry                                                           |
+| `--long-seconds`              | 90 (20)                   | How long each of them lasts                                                                                   |
+| `--long-rounds`               | 3 (1)                     | Rounds of the long scenario                                                                                   |
 | `--rate`                      | 200 (100)                 | Requests/s for the CPU scenario; both sides must sustain it                                                   |
 | `--warmup`                    | 20000 (1500)              | JSON requests per gateway before measuring                                                                    |
 | `--reps`                      | 10 (3)                    | Cold starts                                                                                                   |
@@ -52,6 +55,13 @@ whether the tree was dirty. It exits with 1 if any run was invalid or the two si
   token's trip from provider to client. A stream lasts 2.2 s, so this also starts about 230 or 450 new
   streams a second. If a gateway cannot start them that fast, `added_ttft` is queueing. Memory here is that of a
   process that has already run the other scenarios.
+- **long**: 100 answers held open for 90 s, on a process that has only been warmed up. `text` is a token every
+  40 ms. `image` is a picture of 2 MB, in base64 and in one event, every 10 s, from a provider that speaks
+  Google's API. `video` is `GET /v1/videos/{id}/content`, which passes a file on at 1 MB/s in blocks of 256 KB.
+  CPU (100 is one core) and memory count from the moment all of them are open until the first one ends. `delay`
+  goes from when the provider begins to send a token, a picture or a block until the client has all of it.
+  `question` is a small chat somebody else asks every 100 ms meanwhile: how long it takes shows what the long
+  answers cost everybody else. The provider alone is measured once.
 - **cpu**: user and system time of the gateway process per request at a fixed rate, from
   `proc_pid_rusage`. Instructions per request are next to it and suffer least from a busy machine.
 - **memory**: fresh process, idle, then at 64 connections, then after load. Resident size counts

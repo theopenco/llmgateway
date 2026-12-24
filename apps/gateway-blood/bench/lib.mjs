@@ -85,7 +85,9 @@ export function buildTools() {
 	if (
 		stale(
 			benchtool,
-			["main.go", "load.go", "upstream.go"].map((name) => join(tools, name)),
+			["main.go", "load.go", "hold.go", "upstream.go"].map((name) =>
+				join(tools, name),
+			),
 		)
 	) {
 		execFileSync("go", ["build", "-o", benchtool, "."], {

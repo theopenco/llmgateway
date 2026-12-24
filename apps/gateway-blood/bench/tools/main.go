@@ -1,5 +1,6 @@
-// benchtool is the compiled half of the benchmark harness: the mock provider and the load
-// generator. Both are Go so that neither one is the bottleneck next to a single-process gateway.
+// benchtool is the compiled half of the benchmark harness: the mock provider, the load generator and
+// the client that holds long answers open. They are Go so that none is the bottleneck next to a
+// single-process gateway.
 package main
 
 import (
@@ -16,8 +17,11 @@ func main() {
 		case "load":
 			runLoad(os.Args[2:])
 			return
+		case "hold":
+			runHold(os.Args[2:])
+			return
 		}
 	}
-	fmt.Fprintln(os.Stderr, "usage: benchtool upstream | load [flags]")
+	fmt.Fprintln(os.Stderr, "usage: benchtool upstream | load [flags] | hold [flags]")
 	os.Exit(2)
 }

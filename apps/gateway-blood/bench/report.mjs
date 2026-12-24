@@ -28,6 +28,17 @@ const PACED_METRICS = {
 	rss_mb: (run) => run.gateway?.rss_mb,
 	footprint_mb: (run) => run.gateway?.footprint_mb,
 };
+const LONG_METRICS = {
+	cpu_pct: (run) => run.gateway?.cpu_pct,
+	rss_mb: (run) => run.gateway?.rss_mb,
+	peak_rss_mb: (run) => run.gateway?.peak_rss_mb,
+	footprint_mb: (run) => run.gateway?.footprint_mb,
+	delay_p50_ms: (run) => run.load.delay?.p50_ms,
+	delay_p99_ms: (run) => run.load.delay?.p99_ms,
+	delay_max_ms: (run) => run.load.delay?.max_ms,
+	question_p50_ms: (run) => run.load.question?.p50_ms,
+	question_p99_ms: (run) => run.load.question?.p99_ms,
+};
 const CPU_METRICS = {
 	cpu_us_per_request: (run) => run.gateway?.cpu_us_per_request,
 	instructions_per_request: (run) => run.gateway?.instructions_per_request,
@@ -39,6 +50,7 @@ const metricsOf = (cell) =>
 		overhead: JSON_METRICS,
 		stream: STREAM_METRICS,
 		paced: PACED_METRICS,
+		long: LONG_METRICS,
 		cpu: CPU_METRICS,
 	})[cell.split(".")[0]];
 
@@ -202,6 +214,7 @@ export function summarize({ runs, sides, details }) {
 			"cpu_pct",
 			"rss_mb",
 		]),
+		long: group("long", Object.keys(LONG_METRICS)),
 		cpu_us_per_request: bySide(
 			(label) => table.cpu?.[label]?.cpu_us_per_request?.median,
 		),

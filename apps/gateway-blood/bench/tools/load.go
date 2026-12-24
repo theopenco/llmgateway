@@ -82,6 +82,9 @@ type worker struct {
 	done      bool
 	streamErr error
 	measured  bool
+
+	// Takes the body instead of onBody, for answers that are not chats.
+	sink func([]byte)
 }
 
 func (w *worker) dial() error {
@@ -146,6 +149,10 @@ func (w *worker) onEvent(line []byte) {
 }
 
 func (w *worker) onBody(part []byte) {
+	if w.sink != nil {
+		w.sink(part)
+		return
+	}
 	if !w.opts.stream {
 		w.body = append(w.body, part...)
 		return

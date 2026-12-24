@@ -37,19 +37,23 @@ import {
 	devDir,
 } from "./lib.mjs";
 import { renderMarkdown, summarize } from "./report.mjs";
-import { seed } from "./seed.mjs";
+import { countDownloads, seed, seedCustomers, seedVideos } from "./seed.mjs";
 
 const quick = process.argv.includes("--quick");
 const opts = options({
 	a: "ts",
 	b: "blood",
 	quick: false,
-	only: "json,stream,paced,cpu,memory,cold,overhead,size,redis",
+	only: "json,stream,paced,long,cpu,memory,cold,overhead,size,redis",
 	rounds: quick ? 3 : 5,
 	duration: quick ? 2 : 10,
 	reps: quick ? 3 : 10,
 	conns: "1,16,64,256",
 	streams: "500,1000",
+	answers: 100,
+	shapes: "text,image,video",
+	long_seconds: quick ? 20 : 90,
+	long_rounds: quick ? 1 : 3,
 	rate: quick ? 100 : 200,
 	tenants: quick ? 500 : 2000,
 	warmup: quick ? 1500 : 20000,
@@ -92,6 +96,9 @@ const sharedEnv = {
 	GATEWAY_FALLBACK_URL: "http://127.0.0.1:9",
 	// The catalogue copied beside the binary, or else the exported one; TypeScript ignores this.
 	GATEWAY_CATALOGUE: bloodCatalogue,
+	// The same provider speaks Google's API for the images.
+	LLM_GOOGLE_AI_STUDIO_API_KEY: "bench-google",
+	LLM_GOOGLE_AI_STUDIO_BASE_URL: `http://127.0.0.1:${UPSTREAM_PORT}`,
 	...pairs(opts.env),
 };
 
@@ -114,9 +121,9 @@ sides[1].env = pairs(opts.env_b);
 const direct = { label: "direct", port: UPSTREAM_PORT };
 
 const SYSTEM = { role: "system", content: "You are concise." };
-const chat = (prompt, stream) =>
+const chat = (prompt, stream, model = "openai/gpt-4o-mini") =>
 	JSON.stringify({
-		model: "openai/gpt-4o-mini",
+		model,
 		messages: [SYSTEM, { role: "user", content: prompt }],
 		stream,
 	});
@@ -139,6 +146,34 @@ const kinds = {
 		tokens: PACED.tokens,
 		args: ["-stream", "-paced", "-tokens", String(PACED.tokens)],
 	},
+};
+
+/**
+ * Answers that stay open for a minute or two. `unit` is what arrives at once, every `every` ms: a token, a picture
+ * in base64, or a block of a file. `before` is what precedes one in the body, for the gateways and for the provider.
+ */
+const LONG = {
+	text: {
+		unit: 29,
+		every: 40,
+		body: (hint) => chat(`Tell me everything. ${hint}`, true),
+		before: ['"content":" ', '"content":" '],
+		done: ["[DONE]", "[DONE]"],
+	},
+	image: {
+		unit: 2 * 2 ** 20,
+		every: 10_000,
+		body: (hint) =>
+			chat(
+				`Draw a cat. ${hint}`,
+				true,
+				"google-ai-studio/gemini-3.1-flash-image",
+			),
+		before: [";base64,", '"data":"'],
+		done: ["[DONE]", '"responseId"'],
+		directPath: "/v1beta/models/bench:streamGenerateContent?alt=sse",
+	},
+	video: { unit: 256 * 2 ** 10, every: 250, before: ["", ""], done: ["", ""] },
 };
 
 const tools = buildTools();
@@ -333,7 +368,7 @@ for from = 0, added - 1, 500 do
 		if string.find(row, '"organizationId":"bench-org-', 1, true) then
 			bench = bench + 1
 			if string.find(row, '"unifiedFinishReason":"completed"', 1, true)
-				and string.find(row, '"completionTokens":"' .. ARGV[2] .. '"', 1, true)
+				and (ARGV[2] == '' or string.find(row, '"completionTokens":"' .. ARGV[2] .. '"', 1, true))
 				and string.find(row, '"hasError":false', 1, true)
 				and string.find(row, '"canceled":false', 1, true) then
 				good = good + 1
@@ -429,7 +464,11 @@ function loadArgs(side, spec) {
 		"load",
 		...["-addr", `127.0.0.1:${side.port}`],
 		...["-keys", keys],
-		...["-tenants", String(spec.tenants ?? tenantsFor(spec))],
+		...[
+			"-tenants",
+			String(spec.first ? opts.tenants : (spec.tenants ?? tenantsFor(spec))),
+		],
+		...["-tenant-offset", String(spec.first ?? 0)],
 		...["-c", String(spec.conns)],
 		...["-body", kind.body],
 		...kind.args,
@@ -507,7 +546,13 @@ async function send(side, spec, isRetry = false) {
 async function prepare(side, spec) {
 	const tenants = spec.tenants ?? tenantsFor(spec);
 	await resetLimits();
-	await send(side, { kind: "json", conns: 32, requests: tenants, tenants });
+	await send(side, {
+		kind: "json",
+		conns: 32,
+		requests: tenants,
+		tenants,
+		first: spec.first,
+	});
 	await resetLimits();
 	await cache.call("EVAL", SET_TTL, 0, PINNED_TTL);
 }
@@ -579,21 +624,14 @@ async function measure(cell, side, roundIndex) {
 	}
 }
 
-async function measureOnce(cell, side, roundIndex) {
+/** Runs a load and watches what the gateway and the rest of the machine do meanwhile. */
+async function observe(side, runLoad) {
 	const isGateway = side !== direct;
-	if (isGateway) {
-		await prepare(side, cell.spec);
-	}
 	await waitForQuiet();
-	const spec = cell.spec;
-	const useWrk = opts.json_tool === "wrk" && spec.kind === "json" && !spec.rate;
 	const others = sides.filter(({ pid }) => pid && pid !== side.pid);
 	const ownPids = [upstream.pid, ...redisPids, ...others.map(({ pid }) => pid)];
 	const ownCpu = () =>
 		ownPids.reduce((sum, pid) => sum + procstat(pid).cpu_us / 1000, 0);
-	const queueBefore = await cache.call("LLEN", QUEUE);
-	const servedBefore = await upstreamServed();
-	const commandsBefore = await commandCounts();
 	const loadBefore = os.loadavg()[0];
 	const ownBefore = ownCpu();
 	const redisBefore = procstat(redisPids[0]).cpu_us / 1000;
@@ -601,9 +639,7 @@ async function measureOnce(cell, side, roundIndex) {
 	const stopWatching = isGateway ? watch(tools.procstat, side.pid, 100) : null;
 	const busyBefore = cpuBusyMs();
 	const startedAt = Date.now();
-	const load = useWrk
-		? await runWrk(side, spec)
-		: JSON.parse(await run(tools.benchtool, loadArgs(side, spec)));
+	const load = await runLoad();
 	const wallMs = Date.now() - startedAt;
 	const busyMs = cpuBusyMs() - busyBefore;
 	const gatewayMs = isGateway
@@ -612,7 +648,38 @@ async function measureOnce(cell, side, roundIndex) {
 	const redisMs = procstat(redisPids[0]).cpu_us / 1000 - redisBefore;
 	const ownMs = ownCpu() - ownBefore + gatewayMs + (load.client_cpu_ms ?? 0);
 	const foreignCores = Math.max(0, (busyMs - ownMs) / wallMs);
-	const samples = stopWatching ? await stopWatching() : [];
+	return {
+		load,
+		startedAt,
+		samples: stopWatching ? await stopWatching() : [],
+		gatewayBefore,
+		gatewayMs,
+		redisMs,
+		conditions: {
+			busy: foreignCores > BUSY_CORES || loadBefore > cores,
+			foreign_cores: round(foreignCores),
+			load_before: round(loadBefore),
+			load_after: round(os.loadavg()[0]),
+		},
+	};
+}
+
+async function measureOnce(cell, side, roundIndex) {
+	const isGateway = side !== direct;
+	if (isGateway) {
+		await prepare(side, cell.spec);
+	}
+	const spec = cell.spec;
+	const useWrk = opts.json_tool === "wrk" && spec.kind === "json" && !spec.rate;
+	const queueBefore = await cache.call("LLEN", QUEUE);
+	const servedBefore = await upstreamServed();
+	const commandsBefore = await commandCounts();
+	const seen = await observe(side, async () =>
+		useWrk
+			? await runWrk(side, spec)
+			: JSON.parse(await run(tools.benchtool, loadArgs(side, spec))),
+	);
+	const { load, startedAt, samples, gatewayBefore, gatewayMs, redisMs } = seen;
 
 	const problems = [];
 	if (load.failed) {
@@ -687,10 +754,7 @@ async function measureOnce(cell, side, roundIndex) {
 	Object.assign(result, {
 		valid: problems.length === 0,
 		problems,
-		busy: foreignCores > BUSY_CORES || loadBefore > cores,
-		foreign_cores: round(foreignCores),
-		load_before: round(loadBefore),
-		load_after: round(os.loadavg()[0]),
+		...seen.conditions,
 		load,
 	});
 	results.runs.push(result);
@@ -700,8 +764,136 @@ async function measureOnce(cell, side, roundIndex) {
 	return result;
 }
 
-function steadyState(samples, from) {
-	const steady = samples.filter(({ t_ms }) => t_ms >= from);
+/** The long answers go to the last tenants, which no scenario with a low rate uses. */
+const firstLongTenant = () => opts.tenants - opts.answers - 1;
+
+/** Holds many long answers open on a process that has done little else, and asks it small questions meanwhile. */
+async function measureLong(name, side, roundIndex) {
+	const isGateway = side !== direct;
+	const { unit, every, body, before, done, directPath } = LONG[name];
+	const units = Math.max(2, Math.round((opts.long_seconds * 1000) / every));
+	const first = firstLongTenant();
+	const isVideo = name === "video";
+	const at = isGateway ? 0 : 1;
+	const args = [
+		"hold",
+		...["-addr", `127.0.0.1:${side.port}`],
+		...["-keys", keys],
+		...["-first", String(first), "-c", String(opts.answers)],
+		...["-units", String(units), "-size", String(unit)],
+		...["-before", before[at], "-done", done[at]],
+		...["-question", jsonBody],
+	];
+	if (isVideo) {
+		const upstreamId = `bench-${units}-${every}-${unit}`;
+		seedVideos(first, opts.answers, upstreamId);
+		const id = isGateway ? "bench-video-{n}" : upstreamId;
+		args.push("-method", "GET", "-path", `/v1/videos/${id}/content`);
+	} else {
+		args.push(
+			"-body",
+			body(`[bench units=${units} every=${every} size=${unit}]`),
+		);
+		if (!isGateway && directPath) {
+			args.push("-path", directPath);
+		}
+	}
+	if (isGateway) {
+		await startGateway(side);
+		await send(side, {
+			kind: "json",
+			conns: 32,
+			requests: Math.ceil(opts.warmup / 10),
+		});
+		await send(side, { kind: "stream", conns: 16, requests: 200 });
+		await prepare(side, { kind: "json", tenants: opts.answers + 1, first });
+	}
+	const queueBefore = await cache.call("LLEN", QUEUE);
+	const servedBefore = await upstreamServed();
+	const seen = await observe(side, async () =>
+		JSON.parse(await run(tools.benchtool, args)),
+	);
+	const { load } = seen;
+	const problems = [];
+	if (load.failed) {
+		problems.push(`${load.failed} failed: ${load.failures[0]}`);
+	}
+	const asked = load.answers + load.questions;
+	const served = (await upstreamServed()) - servedBefore;
+	if (served !== asked) {
+		problems.push(`upstream requests: ${served} for ${asked}`);
+	}
+	const result = { cell: `long.${name}`, round: roundIndex, side: side.label };
+	if (isGateway) {
+		// A download has its row from the time the video was made.
+		const expected = isVideo ? load.questions : asked;
+		const { rows, good } = await collectRows(queueBefore, expected, "");
+		if (rows !== expected || good !== rows) {
+			problems.push(`log rows: ${rows} (${good} good) for ${expected}`);
+		}
+		if (isVideo && countDownloads() !== load.answers) {
+			problems.push(`${countDownloads()} of ${load.answers} downloads noted`);
+		}
+		result.gateway = steadyState(
+			seen.samples,
+			load.steady_from_ms,
+			load.steady_to_ms,
+		);
+		await stopGateway(side);
+	}
+	results.runs.push({
+		...result,
+		valid: problems.length === 0,
+		problems,
+		...seen.conditions,
+		load,
+	});
+	log(
+		`round ${roundIndex + 1} ${result.cell.padEnd(12)} ${side.label.padEnd(8)} CPU ${result.gateway?.cpu_pct ?? "-"} % RSS ${result.gateway?.rss_mb ?? "-"} MB, delay p99 ${load.delay?.p99_ms.toFixed(2)} ms, question p99 ${load.question?.p99_ms.toFixed(2)} ms${problems.length ? `  INVALID: ${problems.join("; ")}` : ""}`,
+	);
+}
+
+async function long() {
+	results.details.long = {
+		answers: opts.answers,
+		seconds: opts.long_seconds,
+		units: Object.fromEntries(
+			Object.entries(LONG).map(([name, { unit, every }]) => [
+				name,
+				{ bytes: unit, every_ms: every },
+			]),
+		),
+	};
+	seedCustomers(firstLongTenant(), opts.answers + 1);
+	await cache.call("EVAL", DELETE_KEYS, 0, "drizzle:*");
+	for (let index = 0; index < opts.long_rounds; index++) {
+		for (const name of opts.shapes.split(",")) {
+			for (const side of index % 2 ? sides.toReversed() : sides) {
+				try {
+					await measureLong(name, side, index);
+				} catch (error) {
+					results.runs.push({
+						cell: `long.${name}`,
+						round: index,
+						side: side.label,
+						valid: false,
+						problems: [error.message],
+					});
+					log(`long.${name} ${side.label}  INVALID: ${error.message}`);
+					await stopGateway(side);
+				}
+			}
+			// The provider alone does not change from round to round.
+			if (index === 0) {
+				await measureLong(name, direct, index);
+			}
+		}
+		save();
+	}
+}
+
+function steadyState(samples, from, to = Infinity) {
+	const steady = samples.filter(({ t_ms }) => t_ms >= from && t_ms <= to);
 	if (steady.length < 2) {
 		return {};
 	}
@@ -712,6 +904,7 @@ function steadyState(samples, from) {
 		),
 		rss_mb: round(median(steady.map(({ rss_mb }) => rss_mb))),
 		footprint_mb: round(median(steady.map(({ footprint_mb }) => footprint_mb))),
+		peak_rss_mb: round(Math.max(...steady.map(({ rss_mb }) => rss_mb))),
 	};
 }
 
@@ -1163,6 +1356,9 @@ async function main() {
 	if (selected.has("size")) {
 		await artifactSize(key);
 		save();
+	}
+	if (selected.has("long")) {
+		await long();
 	}
 
 	const plan = cells();
