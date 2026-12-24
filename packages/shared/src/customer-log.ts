@@ -22,7 +22,11 @@ interface CustomerLogRow {
 	rawResponse: unknown;
 	upstreamResponse: unknown;
 	routingMetadata: {
-		providerScores?: { providerId: string; status_code?: number }[];
+		providerScores?: {
+			providerId: string;
+			status_code?: number;
+			error_type?: string;
+		}[];
 		routing?: {
 			provider: string;
 			status_code: number;
@@ -155,15 +159,18 @@ function toCustomerRouting<T extends CustomerLogRow>(log: T): T {
 			routing: routingMetadata?.routing?.map((attempt) =>
 				hidden.includes(attempt) ? { ...attempt, ...BAD_GATEWAY } : attempt,
 			),
-			providerScores: routingMetadata?.providerScores?.map((score) =>
-				hidden.some(
+			providerScores: routingMetadata?.providerScores?.map((score) => {
+				// A score copies the last failed attempt of its provider.
+				const source = routingMetadata.routing?.findLast(
 					(attempt) =>
 						attempt.provider === score.providerId &&
-						attempt.status_code === score.status_code,
-				)
+						attempt.status_code === score.status_code &&
+						attempt.error_type === score.error_type,
+				);
+				return source && hidden.includes(source)
 					? { ...score, ...BAD_GATEWAY }
-					: score,
-			),
+					: score;
+			}),
 		},
 	};
 }

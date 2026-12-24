@@ -940,7 +940,7 @@ Every provider attempt — both failed and successful — is recorded in the `ro
 
 This matters most in **hybrid** mode, where a request that fails on your own key falls back to LLM Gateway's credential: both attempts appear in the same `routing` array, and only `credentialSource` tells them apart — `apiKeyHash` is an opaque fingerprint that says two attempts used different keys, not which key was yours. The same value is stored on the log as `routingMetadata.usedCredentialSource` for the credential that ultimately served the request, and is shown as a **your key** / **LLM Gateway key** badge in the dashboard's routing view.
 
-In activity logs, a failed `platform` attempt that the provider answered with 401, 402, 403 or 429 is shown as 502: the problem is on our side, not with your key, credits or limits.
+In activity logs, a failed `platform` attempt that the provider answered with 401, 402, 403 or 429 is shown as 502: the problem is on our side, not with your key, credits or limits. A request that was itself refused, for example for its content, keeps its status.
 
 #### Which of your keys ran
 

@@ -632,6 +632,31 @@ describe("provider errors on customer log reads", () => {
 		expect(stored.routingMetadata).toEqual(routingMetadata);
 	});
 
+	test("a score follows the last failed attempt of its provider", async () => {
+		const refusal = {
+			...attempt,
+			error_type: "content_filter",
+			logId: "pe-log",
+		};
+		await seedLog({
+			...contentFilter,
+			errorDetails: { ...RAW_DETAILS, statusCode: 403 },
+			routingMetadata: {
+				providerScores: [
+					{ ...score, status_code: 403, error_type: "content_filter" },
+				],
+				routing: [{ ...attempt, logId: "other-key" }, refusal],
+			},
+		});
+
+		for (const row of (await readAsCustomer()).rows) {
+			expect(row.routingMetadata).toMatchObject({
+				providerScores: [{ status_code: 403, error_type: "content_filter" }],
+				routing: [{ status_code: 502, error_type: "upstream_error" }, refusal],
+			});
+		}
+	});
+
 	test.each<[string, Partial<LogInsert>, number]>([
 		["a platform row", {}, 502],
 		["an own-key row", { mode: "api-keys", usedMode: "api-keys" }, 403],
