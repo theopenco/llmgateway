@@ -82,8 +82,8 @@ function isOwnMessage(statusCode: number, text: string): boolean {
  * or their error fields to customers must pass them through here; admin views,
  * the provider portal and the worker read the stored row.
  *
- * What a provider answers on a platform credential is about our account, so a
- * failed row keeps its status code and gets a neutral text. Only `api-keys`
+ * A customer cannot act on what a provider answers on a platform credential, so
+ * such a failure keeps its status code and gets a neutral text. Only `api-keys`
  * marks the customer's own key; any other value counts as a platform credential.
  */
 export function toCustomerLog<T extends CustomerLogRow>(log: T): T {
