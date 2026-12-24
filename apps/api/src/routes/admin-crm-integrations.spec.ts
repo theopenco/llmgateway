@@ -199,10 +199,10 @@ describe("CRM integrations", () => {
 				),
 			).toBe("Hi there");
 			expect(gmailQueryFor(["a@x.io"])).toBe(
-				"{from:a@x.io to:a@x.io cc:a@x.io} -in:spam -in:trash",
+				"{from:a@x.io to:a@x.io cc:a@x.io bcc:a@x.io} -in:spam -in:trash",
 			);
 			expect(gmailQueryFor(["a@x.io"], "x.io")).toBe(
-				"{from:a@x.io to:a@x.io cc:a@x.io from:@x.io to:@x.io cc:@x.io} -in:spam -in:trash",
+				"{from:a@x.io to:a@x.io cc:a@x.io bcc:a@x.io from:@x.io to:@x.io cc:@x.io bcc:@x.io} -in:spam -in:trash",
 			);
 		});
 

@@ -44,6 +44,7 @@ import {
 	loadTrafficReport,
 	measureTrafficBaseline,
 } from "@/lib/growth-traffic.js";
+import { AdminOnlyHTTPException, errorClass } from "@/lib/log-safe.js";
 import {
 	draftShownFromToken,
 	enforceSendGuard,
@@ -1359,6 +1360,9 @@ const logTouch = createRoute({
 						kind: z.enum(["sent", "reply", "note"]),
 						subject: z.string().max(500).nullable().optional(),
 						body: z.string().max(20_000).nullable().optional(),
+						// With "sent": the unconfirmed send at this step did go out, so
+						// the touch belongs to the address that one went to.
+						confirmsAttempt: z.boolean().optional(),
 					}),
 				},
 			},
@@ -1397,20 +1401,24 @@ adminGrowth.openapi(logTouch, async (c) => {
 					})
 				: undefined;
 			step = current.sequenceStep + 1;
-			// The admin confirms the send left open at this step, which went to
-			// the address the target had then.
-			const open = await tx.query.growthSend.findFirst({
-				where: {
-					idempotencyKey: { eq: sendKey(current, step) },
-					messageId: { isNull: true },
-				},
-			});
-			const note = open
-				? await tx.query.growthTouch.findFirst({
-						where: { eventId: { eq: unconfirmedSendRef(open.id) } },
-					})
-				: undefined;
-			contactEmail = note?.contactEmail ?? contactEmail;
+			if (body.confirmsAttempt) {
+				const open = await tx.query.growthSend.findFirst({
+					where: {
+						idempotencyKey: { eq: sendKey(current, step) },
+						messageId: { isNull: true },
+					},
+				});
+				if (!open) {
+					throw new HTTPException(409, {
+						message:
+							"No unconfirmed send is left at this step. Reload and try again.",
+					});
+				}
+				const note = await tx.query.growthTouch.findFirst({
+					where: { eventId: { eq: unconfirmedSendRef(open.id) } },
+				});
+				contactEmail = note?.contactEmail ?? contactEmail;
+			}
 			set = sentUpdate(current, campaign?.sequence ?? [], now);
 		} else if (body.kind === "reply") {
 			set = {
@@ -1578,8 +1586,8 @@ async function reserveLiveSend(
 			if (!force) {
 				throw new HTTPException(428, {
 					message: viaGmail
-						? `An earlier send at this step was not confirmed. Check ${GMAIL_SENT_FOLDER}: if it went out, use Mark as sent elsewhere; if not, send anyway.`
-						: "An attempt at this step more than a day ago may have been delivered. Check the Resend logs: if it went out, use Mark as sent elsewhere; if not, send anyway.",
+						? `An earlier send at this step was not confirmed. Check ${GMAIL_SENT_FOLDER}: if it went out, confirm that; if not, send anyway.`
+						: "An attempt at this step more than a day ago may have been delivered. Check the Resend logs: if it went out, confirm that; if not, send anyway.",
 				});
 			}
 			if (viaGmail) {
@@ -1654,7 +1662,7 @@ async function noteUnconfirmedSend(
 		// The caller still has to report the unclear send itself.
 		logger.error("Unconfirmed outreach send could not be noted", {
 			prospectId: input.prospect.id,
-			error: error instanceof Error ? error.message : String(error),
+			error: errorClass(error),
 		});
 	}
 }
@@ -1707,7 +1715,7 @@ async function deliverViaResend(
 			await noteUnconfirmedSend(input, reservation.id);
 		}
 		if (error instanceof OutreachSendError) {
-			throw new HTTPException(error.status, {
+			throw new AdminOnlyHTTPException(error.status, {
 				message:
 					delivered === "unknown"
 						? `${error.message} Send again to retry; this step still goes out only once.`
@@ -1776,7 +1784,7 @@ async function deliverViaGmail(
 				const where =
 					existing.mode === "live" ? "the Resend logs" : GMAIL_SENT_FOLDER;
 				throw new HTTPException(428, {
-					message: `An earlier send at this step was not confirmed. Check ${where}: if it went out, use Mark as sent elsewhere; if not, send anyway.`,
+					message: `An earlier send at this step was not confirmed. Check ${where}: if it went out, confirm that; if not, send anyway.`,
 				});
 			}
 			refuseGmailInProgress(existing);
@@ -1978,7 +1986,7 @@ adminGrowth.openapi(sendEmail, async (c) => {
 	const { sent, result } = await withOutreachLock(
 		[contactEmail],
 		accounts.map((a) => a.id),
-		async () => {
+		async (renewLock) => {
 			await enforceSendGuard({
 				recipients: [contactEmail],
 				accounts,
@@ -1989,7 +1997,9 @@ adminGrowth.openapi(sendEmail, async (c) => {
 				channel: account
 					? "Growth outreach through a CRM mailbox"
 					: "Growth outreach through Resend",
+				noteOn: { prospectId: id },
 			});
+			await renewLock();
 			const step = prospect.sequenceStep + 1;
 			// Same key for the same step, so a double click or a retry mails once.
 			const idempotencyKey = sendKey(prospect, step);
@@ -2107,7 +2117,7 @@ adminGrowth.openapi(sendEmail, async (c) => {
 				logger.error("Outreach email sent but not recorded", {
 					prospectId: id,
 					messageId: sent.messageId,
-					error: error instanceof Error ? error.message : String(error),
+					error: errorClass(error),
 				});
 				throw error;
 			}
@@ -2131,7 +2141,7 @@ adminGrowth.openapi(sendEmail, async (c) => {
 						{
 							prospectId: id,
 							messageId: sent.messageId,
-							error: error instanceof Error ? error.message : String(error),
+							error: errorClass(error),
 						},
 					);
 				}

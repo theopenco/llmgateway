@@ -8,10 +8,14 @@ import {
 	type CrmIntegrationRow,
 	type CrmThreadMessage,
 	GMAIL_INBOUND_REF,
+	GMAIL_SENT_REF,
 	isOwnAddress,
 	searchGmailMessagePage,
 	searchGmailThreads,
 } from "@/lib/crm-integrations.js";
+import { mailedAddresses } from "@/lib/crm-mail.js";
+import { escapeLikePattern } from "@/lib/like-pattern.js";
+import { errorClass, withoutAddresses } from "@/lib/log-safe.js";
 import { chunks } from "@/utils/chunks.js";
 
 import {
@@ -32,6 +36,7 @@ import {
 	type CrmStage,
 	db,
 	eq,
+	ilike,
 	inArray,
 	isEmailSuppressed,
 	like,
@@ -352,6 +357,10 @@ async function loadMailEvents(
 	]);
 	const domains = [...new Set([...keys].flatMap(mailboxDomains))];
 	const accountIds = accounts.map((a) => a.id);
+	// Names everyone it went to, on mail we sent from a CRM mailbox.
+	const mailedLine = sql<string | null>`case
+		when ${tables.crmActivity.externalRef} like ${`${GMAIL_SENT_REF}%`}
+		then split_part(${tables.crmActivity.body}, chr(10), 1) end`;
 	const [touches, activities, integrations] = await Promise.all([
 		db
 			.select({
@@ -399,17 +408,19 @@ async function loadMailEvents(
 				ref: tables.crmActivity.externalRef,
 				email: tables.crmActivity.contactEmail,
 				accountId: tables.crmActivity.accountId,
+				mailed: mailedLine,
 			})
 			.from(tables.crmActivity)
 			.where(
 				and(
 					eq(tables.crmActivity.kind, "email"),
-					accountIds.length > 0
-						? or(
-								inArray(tables.crmActivity.accountId, accountIds),
-								inArray(emailDomain(tables.crmActivity.contactEmail), domains),
-							)
-						: inArray(emailDomain(tables.crmActivity.contactEmail), domains),
+					or(
+						inArray(tables.crmActivity.accountId, accountIds),
+						inArray(emailDomain(tables.crmActivity.contactEmail), domains),
+						...domains.map((domain) =>
+							ilike(mailedLine, `%@${escapeLikePattern(domain)}%`),
+						),
+					),
 				),
 			),
 		db.query.crmIntegration.findMany({ where: { provider: "gmail" } }),
@@ -420,6 +431,11 @@ async function loadMailEvents(
 		companyDomains.some(
 			(d) => contact.endsWith(`@${d}`) || contact.endsWith(`.${d}`),
 		);
+	const mailboxes = new Set(
+		integrations.map((row) => row.accountEmail.toLowerCase()),
+	);
+	const companyFirst = (contacts: string[]) =>
+		contacts.sort((a, b) => Number(atCompany(b)) - Number(atCompany(a)));
 	const events: MailEvent[] = [];
 	for (const t of touches) {
 		const email = t.sentTo ?? t.prospectEmail;
@@ -435,24 +451,28 @@ async function loadMailEvents(
 		}
 	}
 	for (const a of activities) {
-		const contact = a.email ? mailboxKey(a.email) : null;
+		const contacts = [
+			...new Set(
+				[a.email, ...(a.mailed ? mailedAddresses(a.mailed) : [])].flatMap(
+					(email) =>
+						email && !isOwnAddress(email, mailboxes) ? [mailboxKey(email)] : [],
+				),
+			),
+		];
 		if (
 			accountIds.includes(a.accountId) ||
-			(contact !== null && recipientKeys.has(contact))
+			contacts.some((contact) => recipientKeys.has(contact))
 		) {
 			events.push({
 				at: a.at,
 				direction: a.ref?.startsWith(GMAIL_INBOUND_REF) ? "in" : "out",
-				contacts: contact ? [contact] : [],
-				company: contact === null || atCompany(contact),
+				contacts: companyFirst(contacts),
+				company: a.email === null || contacts.some(atCompany),
 				where: "the CRM feed",
 			});
 		}
 	}
 	const problems: string[] = [];
-	const mailboxes = new Set(
-		integrations.map((row) => row.accountEmail.toLowerCase()),
-	);
 	const others = [...new Set(accounts.flatMap((a) => a.emails))].filter(
 		(email) => !recipientKeys.has(mailboxKey(email)),
 	);
@@ -465,16 +485,15 @@ async function loadMailEvents(
 			const outbound = isOwnAddress(message.from.email, mailboxes);
 			// A reply counts for its sender; our email for those it went to,
 			// not for everyone else on the thread.
-			const contacts = (
-				outbound
+			// The company's own people first: a refusal names the first one.
+			const contacts = companyFirst(
+				(outbound
 					? [...message.to, ...message.cc, ...message.bcc]
 							.map((a) => a.email)
 							.filter((email) => !isOwnAddress(email, mailboxes))
 					: [message.from.email]
-			)
-				.map(mailboxKey)
-				// The company's own people first: a refusal names the first one.
-				.sort((a, b) => Number(atCompany(b)) - Number(atCompany(a)));
+				).map(mailboxKey),
+			);
 			events.push({
 				at: new Date(message.date),
 				direction: outbound ? "out" : "in",
@@ -559,8 +578,8 @@ async function loadMailEvents(
 				const message =
 					error instanceof Error ? error.message : "Gmail request failed";
 				logger.warn("Send guard could not check a CRM mailbox", {
-					mailbox: row.accountEmail,
-					error: message,
+					integrationId: row.id,
+					error: errorClass(error),
 				});
 				problems.push(
 					`Could not check ${row.accountEmail} for recent mail (${message}).`,
@@ -769,8 +788,8 @@ async function newestInbound(
 					const message =
 						error instanceof Error ? error.message : "Gmail request failed";
 					logger.warn("Send guard could not check a CRM mailbox", {
-						mailbox: row.accountEmail,
-						error: message,
+						integrationId: row.id,
+						error: errorClass(error),
 					});
 					problems.push(
 						`Could not check ${row.accountEmail} for recent mail (${message}).`,
@@ -930,6 +949,8 @@ export interface SendGuardContext {
 	override?: SendGuardOverride;
 	actorEmail: string | null;
 	channel: string;
+	/** Where an override is noted when the recipients are at no CRM account. */
+	noteOn?: { accountId?: string; prospectId?: string };
 }
 
 /**
@@ -952,39 +973,43 @@ export async function enforceSendGuards(
 	if (soft.length === 0) {
 		return;
 	}
-	const { override, actorEmail, channel } = context;
+	const { override, actorEmail, channel, noteOn } = context;
 	if (!override) {
 		throw new HTTPException(409, {
 			message: `${SEND_BLOCKED_PREFIX} ${soft.join(" ")} Send anyway only with an override and a reason.`,
 		});
 	}
 	const recipients = [...new Set(checks.flatMap((c) => c.recipients))];
-	const accounts = [
-		...new Map(
-			checks.flatMap((c) => c.accounts).map((a) => [a.id, a] as const),
-		).values(),
+	const accountIds = [
+		...new Set(checks.flatMap((c) => c.accounts).map((a) => a.id)),
 	];
+	if (accountIds.length === 0 && noteOn?.accountId) {
+		accountIds.push(noteOn.accountId);
+	}
+	// Who, why and to whom stay on the notes below, never in the server log.
 	logger.warn("Outreach send guard overridden", {
-		channel,
-		actorEmail,
-		recipients,
-		accountIds: accounts.map((a) => a.id),
-		blocks: soft,
-		reason: override.reason,
+		channel: withoutAddresses(channel),
+		recipientCount: recipients.length,
+		accountIds: accountIds.map(withoutAddresses),
 	});
-	for (const account of accounts) {
+	const note = {
+		kind: "note" as const,
+		subject: "Send guard overridden",
+		body: `${actorEmail ?? "An admin"} overrode the send guard for an email to ${recipients.join(", ")} (${channel}).\n\nBlocked because:\n${soft.map((b) => `- ${b}`).join("\n")}\n\nReason: ${override.reason}`,
+		contactEmail: recipients[0]?.toLowerCase() ?? null,
+		authorEmail: actorEmail,
+	};
+	for (const accountId of accountIds) {
 		await db
 			.insert(tables.crmAccount)
-			.values({ id: account.id })
+			.values({ id: accountId })
 			.onConflictDoNothing();
-		await db.insert(tables.crmActivity).values({
-			accountId: account.id,
-			kind: "note",
-			subject: "Send guard overridden",
-			body: `${actorEmail ?? "An admin"} overrode the send guard for an email to ${recipients.join(", ")} (${channel}).\n\nBlocked because:\n${soft.map((b) => `- ${b}`).join("\n")}\n\nReason: ${override.reason}`,
-			contactEmail: recipients[0]?.toLowerCase() ?? null,
-			authorEmail: actorEmail,
-		});
+		await db.insert(tables.crmActivity).values({ ...note, accountId });
+	}
+	if (accountIds.length === 0 && noteOn?.prospectId) {
+		await db
+			.insert(tables.growthTouch)
+			.values({ ...note, prospectId: noteOn.prospectId });
 	}
 }
 
@@ -997,20 +1022,33 @@ export async function enforceSendGuard(
 // Longer than a send's slowest path (token refresh, mailbox searches and the
 // send, each capped at 20 s), so the lock outlives the send it guards.
 const OUTREACH_LOCK_TTL_MS = 5 * 60_000;
-const RELEASE_TIMEOUT_MS = 2000;
+const REDIS_TIMEOUT_MS = 2000;
+const RENEW_LOCK = `if redis.call("get", KEYS[1]) == ARGV[1] then return redis.call("pexpire", KEYS[1], ARGV[2]) end return 0`;
 const RELEASE_LOCK = `if redis.call("get", KEYS[1]) == ARGV[1] then return redis.call("del", KEYS[1]) end return 0`;
+
+/** Redis waits for a lost connection to return; a send must not. */
+async function redisInTime<T>(command: Promise<T>): Promise<T> {
+	return await Promise.race([
+		command,
+		sleep(REDIS_TIMEOUT_MS, undefined, { ref: false }).then(() => {
+			throw new Error("Redis did not answer in time");
+		}),
+	]);
+}
 
 /**
  * Runs a send with every recipient mailbox and account locked, so two sends
  * to one contact cannot both pass the guard before either is recorded. The
  * locks live in Redis, not a database transaction, so a send holds no
  * connection while it waits on Gmail. A send that finds one taken is refused
- * with a 409 rather than queued.
+ * with a 409 rather than queued. `send` calls `renew` once the guard has
+ * passed: it refuses when the checks outlasted a lock, since another send may
+ * have gone out meanwhile, and otherwise restarts the clock for the delivery.
  */
 export async function withOutreachLock<T>(
 	recipients: string[],
 	accountIds: string[],
-	send: () => Promise<T>,
+	send: (renew: () => Promise<void>) => Promise<T>,
 ): Promise<T> {
 	const keys = [
 		...new Set([
@@ -1020,6 +1058,27 @@ export async function withOutreachLock<T>(
 	].sort();
 	const owner = randomUUID();
 	const held: string[] = [];
+	const renew = async () => {
+		const renewed = await Promise.all(
+			held.map(
+				async (key) =>
+					await redisInTime(
+						redisClient.eval(
+							RENEW_LOCK,
+							1,
+							`outreach-lock:${key}`,
+							owner,
+							OUTREACH_LOCK_TTL_MS,
+						),
+					),
+			),
+		);
+		if (renewed.some((answer) => answer !== 1)) {
+			throw new HTTPException(409, {
+				message: `${SEND_BLOCKED_PREFIX} The checks took too long, so nothing was sent. Try again.`,
+			});
+		}
+	};
 	try {
 		for (const key of keys) {
 			const taken = await redisClient.set(
@@ -1036,7 +1095,7 @@ export async function withOutreachLock<T>(
 			}
 			held.push(key);
 		}
-		return await send();
+		return await send(renew);
 	} finally {
 		// In parallel and with a deadline, so a slow or silent Redis delays a sent
 		// email's response once and briefly. A failed release must not turn a sent
@@ -1044,22 +1103,17 @@ export async function withOutreachLock<T>(
 		const released = await Promise.allSettled(
 			held.map(
 				async (key) =>
-					await Promise.race([
+					await redisInTime(
 						redisClient.eval(RELEASE_LOCK, 1, `outreach-lock:${key}`, owner),
-						sleep(RELEASE_TIMEOUT_MS, undefined, { ref: false }).then(() => {
-							throw new Error("Redis did not answer in time");
-						}),
-					]),
+					),
 			),
 		);
 		for (const [i, result] of released.entries()) {
 			if (result.status === "rejected") {
 				logger.error("Outreach lock could not be released", {
-					key: held[i],
-					error:
-						result.reason instanceof Error
-							? result.reason.message
-							: String(result.reason),
+					// The rest of the key is an address or an account id.
+					lock: held[i]?.split(":")[0],
+					error: errorClass(result.reason),
 				});
 			}
 		}

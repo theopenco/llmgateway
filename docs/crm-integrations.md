@@ -62,16 +62,20 @@ with a 409 (`Send blocked: …`) when:
   contact or company (up to five pages) hold no mail that settles the points
   above.
 
-`override: { reason }` sends anyway; it is logged and noted on the account.
+`override: { reason }` sends anyway; who, why and to whom are noted on the
+account, or on the Growth target when there is none.
 An email that went out but could not be added to the CRM feed returns 200
 with a `warning`, never an error that invites a resend. When Gmail gives no
 clear answer to a send (a 5xx, a timeout, an unreadable success), the error says
 the email may have gone out and to check the Sent folder first; a Growth step
 then stays taken: a second send that passes the guard answers 428 until an
 admin confirms the first never went out. A note on the target keeps the address
-that send went to, so "Mark as sent elsewhere" credits it even after the
-target's address was changed.
+that send went to, so "It went out" on the 428 credits it even after the
+target's address was changed. "Mark as sent elsewhere" is for an email written by
+hand and credits the current address.
 A 4xx, or a failure before the send call, sent nothing and frees the step.
+Server logs around all of this hold ids and error classes only, never an
+address, a subject, a reason or an error's message (`lib/log-safe.ts`).
 Outreach to an address whose mailbox is on the marketing suppression list is
 refused even with an override; replies and account email are not.
 
@@ -79,8 +83,9 @@ Growth outreach to a company already in the CRM goes out from a CRM mailbox
 (the shared one matching `GROWTH_REPLY_TO` by default) with the same
 unsubscribe footer and `List-Unsubscribe` headers, and counts against
 `GROWTH_DAILY_SEND_LIMIT`; dry-run mode sends nothing on any route. Growth
-Resend only mails cold prospects. Contact-form replies go out from the shared
-inbox. `/send-email` refuses leads and Growth prospects in either category;
+Resend only mails cold prospects. Contact-form replies go out from
+`contact@llmgateway.io` only, and are refused until that mailbox is connected
+and shared. `/send-email` refuses leads and Growth prospects in either category;
 only customers' account email goes through it, guarded, and email to people
 sales has no record of, which is not. The bulk scripts in
 `packages/scripts` skip anyone sales is talking to, read from the same book

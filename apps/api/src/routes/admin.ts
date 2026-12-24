@@ -46,7 +46,8 @@ import {
 } from "@/lib/credit-purchase-guard.js";
 import { RESEND_SENT_REF, sendGmail } from "@/lib/crm-integrations.js";
 import {
-	defaultSalesMailbox,
+	CONTACT_ADDRESS,
+	contactMailbox,
 	logCrmMail,
 	SENT_NOT_LOGGED,
 } from "@/lib/crm-mail.js";
@@ -65,6 +66,7 @@ import {
 	listIgnoredErrorMatchers,
 } from "@/lib/error-filters.js";
 import { buildLogErrorFilter } from "@/lib/log-error-filter.js";
+import { errorClass, withoutAddresses } from "@/lib/log-safe.js";
 import {
 	mappingErrorShapesSchema,
 	mappingErrorWindowSchema,
@@ -9647,10 +9649,10 @@ admin.openapi(manualCreditsRoute, async (c) => {
 			}),
 		);
 	} catch (error) {
-		logger.error(
-			"Invoice email failed (manual payment); credits were added",
-			error as Error,
-		);
+		logger.error("Invoice email failed (manual payment); credits were added", {
+			organizationId: org.id,
+			error: errorClass(error),
+		});
 	}
 
 	return c.json({
@@ -11235,9 +11237,9 @@ admin.openapi(bulkBlockOrganizationsRoute, async (c) => {
 					: error instanceof Error
 						? error.message
 						: "Unknown error";
-			logger.error(
-				`Bulk block failed for organization ${candidate.id}: ${message}`,
-			);
+			logger.error(`Bulk block failed for organization ${candidate.id}`, {
+				error: errorClass(error),
+			});
 			failed.push({ id: candidate.id, name: candidate.name, error: message });
 		}
 	}
@@ -15513,13 +15515,13 @@ admin.openapi(replyContactSubmission, async (c) => {
 	}
 	const email = submission.email.trim().toLowerCase();
 
-	// A lead is a sales conversation: it goes out from the shared CRM inbox
-	// (Sent copy, thread, CRM feed), never the account-email domain.
-	const mailbox = await defaultSalesMailbox();
+	// A lead is a sales conversation: it goes out from the shared contact@
+	// inbox (Sent copy, thread, CRM feed), never a colleague's mailbox or the
+	// account-email domain.
+	const mailbox = await contactMailbox();
 	if (!mailbox) {
 		throw new HTTPException(409, {
-			message:
-				"Share a Gmail mailbox in CRM settings first: replies to leads go out through it, never account email.",
+			message: `Connect ${CONTACT_ADDRESS} in CRM settings and share it first: replies to leads go out from that mailbox only.`,
 		});
 	}
 	const shown = draftShownFromToken(draftToken);
@@ -15529,7 +15531,7 @@ admin.openapi(replyContactSubmission, async (c) => {
 	const logged = await withOutreachLock(
 		[email],
 		[accountId, ...accounts.map((a) => a.id)],
-		async () => {
+		async (renewLock) => {
 			await enforceSendGuard({
 				recipients: [email],
 				accounts,
@@ -15539,7 +15541,9 @@ admin.openapi(replyContactSubmission, async (c) => {
 				override,
 				actorEmail,
 				channel: `contact form reply from ${mailbox.accountEmail}`,
+				noteOn: { accountId },
 			});
+			await renewLock();
 			const sent = await sendGmail(mailbox, {
 				from: { email: mailbox.accountEmail, name: mailbox.displayName },
 				to: [{ email, name: submission.name }],
@@ -15562,9 +15566,10 @@ admin.openapi(replyContactSubmission, async (c) => {
 			} catch (error) {
 				// The reply is out; failing the request would invite a resend.
 				logger.error("Contact form reply sent but not logged on its account", {
-					accountId,
+					submissionId: id,
+					accountId: withoutAddresses(accountId),
 					messageId: sent.id,
-					error: error instanceof Error ? error.message : String(error),
+					error: errorClass(error),
 				});
 				return false;
 			}
@@ -15659,7 +15664,7 @@ admin.openapi(sendEmail, async (c) => {
 		return await withOutreachLock(
 			[to],
 			accounts.map((a) => a.id),
-			async () => {
+			async (renewLock) => {
 				await enforceSendGuard({
 					recipients: [to],
 					accounts,
@@ -15668,6 +15673,7 @@ admin.openapi(sendEmail, async (c) => {
 					actorEmail,
 					channel: "admin transactional email",
 				});
+				await renewLock();
 				return c.json(
 					await sendAdminEmail({
 						to,
@@ -15768,9 +15774,9 @@ async function sendAdminEmail(input: {
 		}
 	} catch (error) {
 		logger.error("Admin email sent but not logged on its CRM account", {
-			accountIds: input.accountIds,
+			accountIds: input.accountIds.map(withoutAddresses),
 			messageId: data?.id ?? null,
-			error: error instanceof Error ? error.message : String(error),
+			error: errorClass(error),
 		});
 		return { success: true, message: "Email sent.", warning: SENT_NOT_LOGGED };
 	}

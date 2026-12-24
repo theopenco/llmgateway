@@ -19,6 +19,7 @@ import {
 	upsertMeetingActivity,
 } from "@/lib/crm-integrations.js";
 import { canUseMailbox, logCrmMail, SENT_NOT_LOGGED } from "@/lib/crm-mail.js";
+import { errorClass, withoutAddresses } from "@/lib/log-safe.js";
 import {
 	draftShownFromToken,
 	enforceSendGuards,
@@ -246,7 +247,7 @@ adminCrmIntegrations.openapi(gmailCallback, async (c) => {
 		);
 		if (!(err instanceof HTTPException)) {
 			logger.error("CRM Gmail callback failed", {
-				error: err instanceof Error ? err.message : String(err),
+				error: errorClass(err),
 			});
 		}
 	}
@@ -662,14 +663,16 @@ adminCrmIntegrations.openapi(sendMail, async (c) => {
 	const { sent, activity } = await withOutreachLock(
 		recipients,
 		[entry.id, ...checks.flatMap((check) => check.accounts.map((a) => a.id))],
-		async () => {
+		async (renewLock) => {
 			// Every recipient's reasons together, so a 409 lists them all and an
 			// unsubscribe anywhere stops the send before any override note.
 			await enforceSendGuards(checks, {
 				override: body.override,
 				actorEmail: user.email,
 				channel: `CRM mail from ${row.accountEmail}`,
+				noteOn: { accountId: entry.id },
 			});
+			await renewLock();
 			const sent = await sendGmail(row, {
 				from: { email: row.accountEmail, name: row.displayName },
 				to,
@@ -685,6 +688,7 @@ adminCrmIntegrations.openapi(sendMail, async (c) => {
 				mailbox: row.accountEmail,
 				messageId: sent.id,
 				to,
+				cc,
 				subject: body.subject,
 				text: body.text,
 				reply: !!body.threadId,
@@ -692,9 +696,9 @@ adminCrmIntegrations.openapi(sendMail, async (c) => {
 			}).catch((error: unknown) => {
 				// The email is out; failing the request would invite a resend.
 				logger.error("CRM mail sent but not logged on its account", {
-					accountId: entry.id,
+					accountId: withoutAddresses(entry.id),
 					messageId: sent.id,
-					error: error instanceof Error ? error.message : String(error),
+					error: errorClass(error),
 				});
 				return null;
 			});

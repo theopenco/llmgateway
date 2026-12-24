@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "vitest";
+import { afterEach, expect, test, vi } from "vitest";
 
 import { db, inArray, tables } from "@llmgateway/db";
 
@@ -108,4 +108,46 @@ test("a bulk script never emails someone sales is talking to", async () => {
 	);
 	expect(sent).toEqual(["user@script-user.example"]);
 	expect(result).toEqual({ sent: 1, failed: 0, skipped: 9 });
+});
+
+test("a bulk script names recipients by their place in the list only", async () => {
+	const out = ["log", "error"].map((method) =>
+		vi
+			.spyOn(console, method as "log" | "error")
+			.mockImplementation(() => undefined),
+	);
+	await db.insert(tables.growthProspect).values({
+		channel: "cold_email",
+		name: "Prospect",
+		contactEmail: PROSPECT_EMAIL,
+	});
+	const resend = {
+		emails: {
+			send: async (email: { to: string }) =>
+				email.to.startsWith("bad")
+					? {
+							data: null,
+							error: {
+								name: "validation_error",
+								message: `Invalid to: ${email.to}`,
+								statusCode: 422,
+							},
+						}
+					: { data: { id: "e-1" }, error: null },
+		},
+	} as unknown as Resend;
+	await sendMarketingBatch(
+		resend,
+		[PROSPECT_EMAIL, "bad@script-user.example", "user@script-user.example"].map(
+			(to) => ({ to, subject: "News", text: "Hello" }),
+		),
+		0,
+	);
+	const lines = out.flatMap((spy) => spy.mock.calls.map((c) => c.join(" ")));
+	vi.restoreAllMocks();
+	expect(lines).toEqual([
+		"Recipient 1 skipped: a sales contact",
+		"Recipient 3 sent: e-1",
+		"Recipient 2 failed: validation_error",
+	]);
 });

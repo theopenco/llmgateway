@@ -7,6 +7,7 @@ import {
 	isOwnAddress,
 	searchGmailMessages,
 } from "@/lib/crm-integrations.js";
+import { errorClass } from "@/lib/log-safe.js";
 import { chunks } from "@/utils/chunks.js";
 
 import {
@@ -22,7 +23,6 @@ import {
 	eq,
 	inArray,
 	isNotNull,
-	isNull,
 	tables,
 } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
@@ -62,21 +62,34 @@ export function companyHost(url: string | null): string | null {
 
 /**
  * Adds the prospect's company to the CRM as a lead, keyed by its work email
- * domain or homepage. Returns the account id, or null without either. A
- * prospect whose address changed since it was read is not linked; with
- * `mustLink` that refuses the whole promotion.
+ * domain or homepage as it is now. Returns the account id, or null without
+ * either. When the address changed since `prospect` was read, the company it
+ * was read with is added but not linked; with `mustLink` nothing is.
  */
 export async function promoteProspectToCrm(
-	prospect: ProspectRow,
+	read: ProspectRow,
 	ownerEmail: string | null,
 	{ mustLink = false }: { mustLink?: boolean } = {},
 ): Promise<string | null> {
-	const domain =
-		corporateDomain(prospect.contactEmail) ?? companyHost(prospect.url);
-	if (!domain) {
-		return null;
-	}
-	await db.transaction(async (tx) => {
+	return await db.transaction(async (tx) => {
+		const [current] = await tx
+			.select()
+			.from(tables.growthProspect)
+			.where(eq(tables.growthProspect.id, read.id))
+			.for("update");
+		const sameContact = current?.contactEmail === read.contactEmail;
+		if (!sameContact && mustLink) {
+			throw new HTTPException(409, {
+				message:
+					"This target changed since you opened it. Reload and try again.",
+			});
+		}
+		const prospect = current && sameContact ? current : read;
+		const domain =
+			corporateDomain(prospect.contactEmail) ?? companyHost(prospect.url);
+		if (!domain) {
+			return null;
+		}
 		await tx
 			.insert(tables.crmAccount)
 			.values({
@@ -101,27 +114,14 @@ export async function promoteProspectToCrm(
 				})
 				.onConflictDoNothing();
 		}
-		const [linked] = await tx
-			.update(tables.growthProspect)
-			.set({ crmAccountId: domain })
-			.where(
-				and(
-					eq(tables.growthProspect.id, prospect.id),
-					// A contact replaced since this row was read is not from here.
-					prospect.contactEmail
-						? eq(tables.growthProspect.contactEmail, prospect.contactEmail)
-						: isNull(tables.growthProspect.contactEmail),
-				),
-			)
-			.returning({ id: tables.growthProspect.id });
-		if (!linked && mustLink) {
-			throw new HTTPException(409, {
-				message:
-					"This target changed since you opened it. Reload and try again.",
-			});
+		if (sameContact) {
+			await tx
+				.update(tables.growthProspect)
+				.set({ crmAccountId: domain })
+				.where(eq(tables.growthProspect.id, read.id));
 		}
+		return domain;
 	});
-	return domain;
 }
 
 interface ReplyMatch {
@@ -341,8 +341,8 @@ export async function syncGrowthReplies(
 			const message =
 				error instanceof Error ? error.message : "Gmail request failed";
 			logger.warn("Growth reply sync could not read a CRM mailbox", {
-				mailbox: row.accountEmail,
-				error: message,
+				integrationId: row.id,
+				error: errorClass(error),
 			});
 			errors.push({ mailbox: row.accountEmail, message });
 		}
@@ -377,7 +377,7 @@ export async function syncGrowthReplies(
 			logger.error("Growth reply could not be logged on its CRM account", {
 				prospectId: match.prospect.id,
 				messageId: match.message.id,
-				error: message,
+				error: errorClass(error),
 			});
 			errors.push({ mailbox: match.mailbox, message });
 			continue;
@@ -398,11 +398,6 @@ export async function syncGrowthReplies(
 /** Notes a skipped auto-reply on the prospect; the status stays. */
 async function recordAutoReply(match: ReplyMatch): Promise<boolean> {
 	const from = match.message.from?.email ?? "unknown sender";
-	logger.info("Growth reply sync skipped an auto-reply", {
-		prospectId: match.prospect.id,
-		messageId: match.message.id,
-		from,
-	});
 	const [touch] = await db
 		.insert(tables.growthTouch)
 		.values({
@@ -418,6 +413,12 @@ async function recordAutoReply(match: ReplyMatch): Promise<boolean> {
 		})
 		.onConflictDoNothing()
 		.returning({ id: tables.growthTouch.id });
+	if (touch) {
+		logger.info("Growth reply sync skipped an auto-reply", {
+			prospectId: match.prospect.id,
+			messageId: match.message.id,
+		});
+	}
 	return !!touch;
 }
 

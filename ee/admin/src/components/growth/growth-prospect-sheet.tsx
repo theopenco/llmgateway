@@ -172,10 +172,15 @@ function Composer({
 			await Promise.all([invalidate(), mail.refetch()]);
 		},
 	});
-	const markSent = () =>
+	const markSent = (confirmsAttempt: boolean) =>
 		log.mutate({
 			params: { path: { id: prospect.id } },
-			body: { kind: "sent", subject: subject || null, body: body || null },
+			body: {
+				kind: "sent",
+				subject: subject || null,
+				body: body || null,
+				confirmsAttempt,
+			},
 		});
 	const sendNow = (next: boolean) => {
 		if (confirming !== (next ? "next" : "send")) {
@@ -221,7 +226,7 @@ function Composer({
 					variant="outline"
 					className="self-start"
 					disabled={log.isPending}
-					onClick={markSent}
+					onClick={() => markSent(false)}
 				>
 					<Send className="mr-1.5 h-4 w-4" /> Log outreach
 				</Button>
@@ -289,9 +294,11 @@ function Composer({
 					onChange={(event) => setDraft({ subject, body: event.target.value })}
 				/>
 				<p className="text-[11px] text-muted-foreground">
+					An unsubscribe link and our postal address are added below the
+					signature when sent.
 					{viaCrm
-						? "Sent from the shared CRM inbox and logged on the CRM account."
-						: "An unsubscribe link and our postal address are added below the signature when sent."}
+						? " It goes out from the shared CRM inbox and is logged on the CRM account."
+						: ""}
 				</p>
 			</div>
 			{config ? (
@@ -333,8 +340,16 @@ function Composer({
 					</span>
 					<Button
 						size="sm"
+						variant="outline"
+						disabled={log.isPending || send.isPending}
+						onClick={() => markSent(true)}
+					>
+						It went out
+					</Button>
+					<Button
+						size="sm"
 						variant="destructive"
-						disabled={send.isPending}
+						disabled={log.isPending || send.isPending}
 						onClick={() =>
 							send.mutate({
 								params: { path: { id: prospect.id } },
@@ -406,7 +421,7 @@ function Composer({
 					size="sm"
 					variant="ghost"
 					disabled={log.isPending}
-					onClick={markSent}
+					onClick={() => markSent(false)}
 				>
 					Mark as sent elsewhere
 				</Button>

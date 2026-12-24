@@ -3,6 +3,8 @@ import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
+import { AdminOnlyHTTPException, errorClass } from "@/lib/log-safe.js";
+
 import { corporateDomain } from "@llmgateway/actions/crm";
 import { db, eq, sql, tables } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
@@ -567,7 +569,12 @@ export function gmailQueryFor(
 ): string {
 	const addresses = emails.slice(0, 25);
 	const scopes = domain ? [...addresses, `@${domain}`] : addresses;
-	const terms = scopes.flatMap((e) => [`from:${e}`, `to:${e}`, `cc:${e}`]);
+	const terms = scopes.flatMap((e) => [
+		`from:${e}`,
+		`to:${e}`,
+		`cc:${e}`,
+		`bcc:${e}`,
+	]);
 	return `{${terms.join(" ")}} -in:spam -in:trash`;
 }
 
@@ -919,7 +926,7 @@ export function buildRawMessage(mail: OutgoingMail): string {
 }
 
 /** Gmail got the email but gave no clear answer, so it may have gone out. */
-export class GmailSendUnconfirmedError extends HTTPException {
+export class GmailSendUnconfirmedError extends AdminOnlyHTTPException {
 	public constructor(mailbox: string) {
 		super(502, {
 			message: `Gmail did not confirm this email, so it may have gone out. Check the Sent folder of ${mailbox} before sending it again.`,
@@ -952,7 +959,7 @@ export async function sendGmail(
 		}
 		logger.warn("Gmail did not confirm a send", {
 			integrationId: row.id,
-			error: error instanceof Error ? error.message : String(error),
+			error: errorClass(error),
 		});
 		throw new GmailSendUnconfirmedError(row.accountEmail);
 	}
@@ -1234,11 +1241,7 @@ export async function runWebResearch(input: {
 		signal: AbortSignal.timeout(120_000),
 	});
 	if (!response.ok) {
-		const detail = await response.text().catch(() => "");
-		logger.warn("CRM research request failed", {
-			status: response.status,
-			detail: detail.slice(0, 300),
-		});
+		logger.warn("CRM research request failed", { status: response.status });
 		throw new HTTPException(502, {
 			message: `Research model request failed (${response.status})`,
 		});
