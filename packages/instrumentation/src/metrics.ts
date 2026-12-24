@@ -104,8 +104,11 @@ export const gatewayRequestsShedTotal = new Counter({
 
 // In-flight spend holds (apps/gateway/src/lib/spend-reservation.ts). result is
 // admitted, rejected, shadow_rejected (shadow mode would have rejected),
-// fail_open (Redis error or timeout) or skipped (unpriced model); reason is
-// the headroom that did not fit (balance, daily, monthly) or "".
+// shadow_cap_reached (it would have because the cap in reason was already
+// reached and the end-user wallet did not cover the request; also without a
+// hold), fail_open (Redis error or timeout) or skipped (unpriced model); reason
+// is the headroom that did not fit (balance, daily, monthly) or "". A wallet's
+// request counts under one of the two shadow results at most, and once.
 export const gatewaySpendHoldsTotal = new Counter({
 	name: "gateway_spend_holds_total",
 	help: "In-flight spend hold reservations by result and limiting headroom",
