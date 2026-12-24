@@ -12,7 +12,7 @@ Skills: `local-stack`, `testing`, `verify`, `database`, `migrations`, `gateway`,
 
 Run all `pnpm` commands from the repository root, not from app directories.
 
-- `pnpm install` - Install all dependencies with the pinned pnpm (10.28.1, `.tool-versions` and `packageManager`); a newer pnpm can reject the `xlsx` sheetjs tarball. Run it first in a fresh worktree.
+- `pnpm install` - Install all dependencies with the pinned pnpm (10.28.1, `.tool-versions` and `packageManager`). Run it first in a fresh worktree.
 - `pnpm setup` - Full setup. DESTROYS the compose project's volumes (`docker compose down -v`: all local Postgres and Redis data); run it only after confirming your own project name (`local-stack` skill).
 - `docker compose -p "llmgateway${STACK_SUFFIX}" up -d` - Start PostgreSQL and Redis services; always pass `-p` (or export `COMPOSE_PROJECT_NAME`), see `local-stack`
 - `pnpm wait-for-services` - Block until Postgres (including the `test` database) and both Redis instances accept connections. Run it before `pnpm push`/`pnpm seed` after starting the stack.

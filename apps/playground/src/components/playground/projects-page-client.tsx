@@ -61,7 +61,7 @@ import {
 	isPdfFile,
 	MAX_KNOWLEDGE_PDF_BYTES,
 	pdfTooLargeMessage,
-} from "@llmgateway/shared/knowledge-files";
+} from "@llmgateway/shared/knowledge-file";
 
 import type {
 	ChatProject,

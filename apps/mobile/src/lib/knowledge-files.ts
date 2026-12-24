@@ -2,7 +2,7 @@ import { types } from "@react-native-documents/picker";
 
 import { pickFile } from "@/lib/files";
 
-import { MAX_KNOWLEDGE_PDF_BYTES } from "@llmgateway/shared/knowledge-files";
+import { MAX_KNOWLEDGE_PDF_BYTES } from "@llmgateway/shared/knowledge-file";
 
 const supportedExtension =
 	/\.(txt|md|markdown|mdx|csv|tsv|json|yaml|yml|xml|html|log|js|jsx|ts|tsx|py|rb|go|rs|java|c|cpp|h|css|pdf|xlsx)$/i;

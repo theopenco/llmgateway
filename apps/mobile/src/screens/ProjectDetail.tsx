@@ -26,7 +26,7 @@ import { useHeaderActions } from "@/hooks/use-header-actions";
 import { relativeDate } from "@/lib/chat-dates";
 import { pickKnowledgeFile } from "@/lib/knowledge-files";
 
-import { MAX_KNOWLEDGE_PDF_SIZE_LABEL } from "@llmgateway/shared/knowledge-files";
+import { MAX_KNOWLEDGE_PDF_SIZE_LABEL } from "@llmgateway/shared/knowledge-file";
 
 import type { ProjectDraft } from "@/components/ProjectForm";
 
@@ -249,9 +249,8 @@ export function ProjectDetail({
 					</ListSection>
 				) : (
 					<Text style={styles.muted}>
-						Add PDFs up to {MAX_KNOWLEDGE_PDF_SIZE_LABEL}, or spreadsheets,
-						text, and code up to 10 MB, and every conversation here can draw on
-						them.
+						Add PDFs up to {MAX_KNOWLEDGE_PDF_SIZE_LABEL}, or text and code up
+						to 10 MB, and every conversation here can draw on them.
 					</Text>
 				)}
 			</View>

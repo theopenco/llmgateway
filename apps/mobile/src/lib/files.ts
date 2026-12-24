@@ -6,7 +6,7 @@ import {
 } from "@react-native-documents/picker";
 import { FileSystem } from "react-native-file-access";
 
-import { isPdfFile } from "@llmgateway/shared/knowledge-files";
+import { isPdfFile } from "@llmgateway/shared/knowledge-file";
 
 const maxFileBytes = 10_000_000;
 
