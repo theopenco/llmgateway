@@ -1,5 +1,6 @@
 import { OpenAPIHono, z } from "@hono/zod-openapi";
 import { generateText, tool } from "ai";
+import { bodyLimit } from "hono/body-limit";
 import { HTTPException } from "hono/http-exception";
 
 import { FileExtractError } from "@/lib/file-extract-error.js";
@@ -11,16 +12,22 @@ import {
 	getGatewayUrl,
 	resolvePlaygroundToken,
 } from "@/utils/playground-key.js";
+import { consumeRateLimit } from "@/utils/public-rate-limit.js";
 
 import { createLLMGateway } from "@llmgateway/ai-sdk-provider";
 import { db, tables, eq, and, count, desc, asc, inArray } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 import { deferDownloadsToGateway } from "@llmgateway/shared/ai-sdk-download";
-import { forwardedIpHeaders } from "@llmgateway/shared/client-ip";
+import {
+	forwardedIpHeaders,
+	getClientIpFromContext,
+	getIpRateLimitBucket,
+} from "@llmgateway/shared/client-ip";
 import { knowledgeFileRefusal } from "@llmgateway/shared/knowledge-file";
 import { LOUNGE_SOURCE } from "@llmgateway/shared/lounge-source";
 
 import type { ServerTypes } from "@/vars.js";
+import type { MiddlewareHandler } from "hono";
 
 export const chatProjects = new OpenAPIHono<ServerTypes>();
 
@@ -28,6 +35,11 @@ const MAX_FILES_PER_PROJECT = 20;
 const MAX_FILE_CONTENT_CHARS = 500_000;
 // Base64 payload cap for binary uploads (~10 MB of file data).
 const MAX_UPLOAD_BASE64_CHARS = 14_000_000;
+// Room for that payload and its JSON.
+const MAX_UPLOAD_BODY_BYTES = 15 * 1024 * 1024;
+const UPLOADS_PER_USER = 20;
+const UPLOADS_PER_IP = 60;
+const UPLOAD_WINDOW_SECONDS = 10 * 60;
 const DEFAULT_TOP_K = 6;
 const MAX_TOP_K = 20;
 // Chunks scoring below this cosine similarity are never returned; unrelated
@@ -489,10 +501,69 @@ chatProjects.openapi(deleteProject, async (c) => {
 	return c.json({ success: true });
 });
 
+async function assertProjectTakesFile(projectId: string, userId: string) {
+	await getOwnedProject(projectId, userId);
+	const [existingFiles] = await db
+		.select({ count: count() })
+		.from(tables.chatProjectFile)
+		.where(eq(tables.chatProjectFile.projectId, projectId));
+	if (existingFiles.count >= MAX_FILES_PER_PROJECT) {
+		throw new HTTPException(400, {
+			message: `Projects can hold at most ${MAX_FILES_PER_PROJECT} files`,
+		});
+	}
+}
+
+/** The address counts only uploads that the user's own limit let through. */
+async function withinUploadLimits(userId: string, clientIp: string | null) {
+	const userAllowed = await consumeRateLimit(
+		`chat_project_upload:user:${userId}`,
+		UPLOADS_PER_USER,
+		UPLOAD_WINDOW_SECONDS,
+	);
+	if (!userAllowed || !clientIp) {
+		return userAllowed;
+	}
+	return await consumeRateLimit(
+		`chat_project_upload:ip:${getIpRateLimitBucket(clientIp)}`,
+		UPLOADS_PER_IP,
+		UPLOAD_WINDOW_SECONDS,
+	);
+}
+
+/** Refuses an upload that cannot be accepted before its body is read. */
+const checkUploadAllowed: MiddlewareHandler<ServerTypes, "/:id/files"> = async (
+	c,
+	next,
+) => {
+	const user = c.get("user");
+	if (!user) {
+		throw new HTTPException(401, { message: "Unauthorized" });
+	}
+	if (!(await withinUploadLimits(user.id, getClientIpFromContext(c)))) {
+		throw new HTTPException(429, {
+			message: "Too many file uploads. Please try again in a few minutes.",
+		});
+	}
+	await assertProjectTakesFile(c.req.param("id"), user.id);
+	await next();
+};
+
 // Upload a knowledge base file: chunk, embed via the gateway, and store.
 const uploadFile = createRoute({
 	method: "post",
 	path: "/{id}/files",
+	middleware: [
+		checkUploadAllowed,
+		bodyLimit({
+			maxSize: MAX_UPLOAD_BODY_BYTES,
+			onError: () => {
+				throw new HTTPException(413, {
+					message: "The file is too large to upload",
+				});
+			},
+		}),
+	] as const,
 	request: {
 		params: z.object({ id: z.string() }),
 		body: {
@@ -523,17 +594,8 @@ chatProjects.openapi(uploadFile, async (c) => {
 
 	const { id } = c.req.valid("param");
 	const body = c.req.valid("json");
-	await getOwnedProject(id, user.id);
-
-	const [existingFiles] = await db
-		.select({ count: count() })
-		.from(tables.chatProjectFile)
-		.where(eq(tables.chatProjectFile.projectId, id));
-	if (existingFiles.count >= MAX_FILES_PER_PROJECT) {
-		throw new HTTPException(400, {
-			message: `Projects can hold at most ${MAX_FILES_PER_PROJECT} files`,
-		});
-	}
+	// Again: the project can change while the body is read.
+	await assertProjectTakesFile(id, user.id);
 
 	assertSupportedFile(body);
 

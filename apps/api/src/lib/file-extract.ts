@@ -13,6 +13,9 @@ import { FileExtractError } from "./file-extract-error.js";
 const MAX_EXTRACT_BYTES = 10_000_000;
 const MAX_EXTRACT_CHARS = 500_000;
 const MAX_PDF_PAGES = 2000;
+const PDF_HEADER = "%PDF-";
+// Some writers put bytes before the header; pdf.js looks this far for it.
+const PDF_HEADER_SEARCH_BYTES = 1024;
 
 // Reads one page at a time, so extraction ends at the first limit it reaches.
 // Pages are joined with a newline and every whitespace run becomes one space.
@@ -97,6 +100,12 @@ export async function extractFileText(
 	}
 
 	if (isPdf) {
+		if (!buffer.subarray(0, PDF_HEADER_SEARCH_BYTES).includes(PDF_HEADER)) {
+			throw new FileExtractError(
+				"invalid_pdf",
+				`${name} is not a valid PDF file`,
+			);
+		}
 		return await extractPdfText(name, buffer, maxChars);
 	}
 
