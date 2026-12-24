@@ -6,6 +6,7 @@ import { redisClient } from "@llmgateway/cache";
 import { shortid } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 
+import { readResponseImages } from "./extract-images.js";
 import { dedupeGoogleCandidateParts } from "./google-candidates.js";
 import { mapFinishReasonToOpenai } from "./map-finish-reason-to-openai.js";
 import { toOpenAiAnnotations } from "./openai-annotations.js";
@@ -561,6 +562,10 @@ export function transformResponseToOpenai(
 			}
 			if (writeAnnotations && annotations && annotations.length > 0) {
 				message.annotations = annotations;
+			}
+			// The provider's own list, no longer than the one that was screened.
+			if (message.images) {
+				message.images = readResponseImages(message.images);
 			}
 		}
 		// Canonicalizations applied by parseProviderResponse (e.g. "abort" ->

@@ -30,10 +30,16 @@ link-local, metadata, and IPv4-mapped IPv6 addresses, and refuses redirects.
 When the guard rejects a URL, fail the request; forwarding it upstream lets the
 provider fetch what we refused. Download URLs in a provider response (video,
 audio) are tenant-controlled under BYOK: fetch them with
-`fetchProviderIssuedUrl` from `apps/gateway/src/lib/fetch-provider.ts`.
+`fetchProviderIssuedUrl` from `apps/gateway/src/lib/fetch-provider.ts`. It and
+`fetchProvider` with a tenant base URL bound the body: say `long` for a
+stream or audio, and `unlimited` only for one passed on or bounded by the
+caller.
 Worker requests to a BYOK base URL or webhook target pass `tenantControlled`
 to `fetchWithSignals` in `apps/worker/src/services/video-jobs.ts`. Route every non-`data:` URL through the guard
 wherever remote content is inlined (e.g. `requiresBase64Images` mappings).
+Read the images of a provider answer with `readResponseImages`, which bounds how
+many of them are downloaded, and give `convertImagesToBase64` a byte limit when
+a tenant runs the server.
 
 Start content-download deadlines before URL/DNS validation and keep them through
 body consumption. Race unabortable validation awaits; late completion must never

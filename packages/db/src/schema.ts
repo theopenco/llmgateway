@@ -295,7 +295,8 @@ export const organizationBlock = snakeCase.table(
 		source: text({ enum: ORGANIZATION_BLOCK_SOURCES }).notNull(),
 		blockedByUserId: text(),
 		parentBlockId: text(),
-		// Members this block switched from active to deactivated.
+		// Members this block switched from active to deactivated. While it is open
+		// it also answers for those a lifted block left to it.
 		deactivatedUserIds: text()
 			.array()
 			.notNull()
@@ -5694,6 +5695,7 @@ export const auditLogActions = [
 	"organization.update",
 	"organization.delete",
 	"organization.block",
+	"organization.unblock",
 	"organization.manage",
 	"organization.sso_auto_join.update",
 	"organization.provider_access_update",
@@ -6021,6 +6023,9 @@ export const platformAuditLogActions = [
 	"organization.legal_hold.extend",
 	// Save of the content filter settings, standard or EU.
 	"content_filter_settings.update",
+	// Block lifted, or its customer-visible reason changed, by a platform admin.
+	"organization.unblock",
+	"organization.block_reason.update",
 ] as const;
 
 export type PlatformAuditLogAction = (typeof platformAuditLogActions)[number];
@@ -6056,6 +6061,23 @@ export interface LegalHoldAuditMetadata {
 	previousLegalHoldUntil: string | null;
 	legalHoldUntil: string;
 	reason: string;
+}
+
+/** Metadata of an `organization.unblock` or `organization.block_reason.update` entry. */
+export interface OrganizationBlockAuditMetadata {
+	actorEmail: string;
+	organizationId: string;
+	/** The block records it lifted or changed. */
+	blockIds: string[];
+	organizationIds: string[];
+	restoredUserIds?: string[];
+	/** Those the admin picked because no open block accounted for them. */
+	pickedUserIds?: string[];
+	/** Kept deactivated: another blocked organization holds them. */
+	heldUserIds?: string[];
+	comment?: string;
+	previousReason?: string | null;
+	reason?: string;
 }
 
 /** Metadata of a `child_safety_review.*` entry. */
@@ -6110,6 +6132,7 @@ export const platformAuditLog = snakeCase.table(
 			| ProviderKeyModelSyncMetadata
 			| FlaggedPayloadAuditMetadata
 			| LegalHoldAuditMetadata
+			| OrganizationBlockAuditMetadata
 			| ChildSafetyReviewAuditMetadata
 			| AbuseReportAuditMetadata
 			| ContentFilterSettingsAuditMetadata

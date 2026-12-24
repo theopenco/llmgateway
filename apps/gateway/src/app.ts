@@ -49,6 +49,7 @@ import { isRequestBodyAbort } from "./lib/client-abort.js";
 import {
 	CodedHTTPException,
 	renderGatewayError,
+	setRetryAfter,
 } from "./lib/error-response.js";
 import { ExpectedHTTPException } from "./lib/expected-http-exception.js";
 import { setInternalRequestHandler } from "./lib/internal-request.js";
@@ -258,6 +259,7 @@ app.onError((error, c) => {
 
 	if (error instanceof HTTPException) {
 		const status = error.status;
+		setRetryAfter(c, error.cause);
 
 		// 502/503/504 are upstream/gateway conditions (e.g. a provider
 		// terminating the connection), not application bugs. They are already
@@ -333,7 +335,7 @@ app.onError((error, c) => {
 			path: c.req.path,
 			method: c.req.method,
 		});
-		c.header("Retry-After", error.retryAfterSeconds.toString());
+		setRetryAfter(c, error);
 		return renderGatewayError(c, 503, "Service temporarily unavailable");
 	}
 
