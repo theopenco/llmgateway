@@ -1,3 +1,5 @@
+import { setImmediate } from "node:timers/promises";
+
 import { getDocumentProxy } from "unpdf";
 
 import {
@@ -74,6 +76,8 @@ async function extractPdfText(name: string, buffer: Buffer, maxChars: number) {
 				}
 			}
 			page.cleanup();
+			// Lets the process answer other requests between pages.
+			await setImmediate();
 		}
 		return parts.join("");
 	} finally {
