@@ -10,6 +10,7 @@ const PER_REQUEST = [
 	/^org_activity:/,
 	/^log_queue_/,
 	/limit_hits/,
+	/^reasoning_credential:/,
 ];
 
 /** Written on a timer by every gateway process, not by a request. */

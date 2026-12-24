@@ -5,15 +5,24 @@
 // request id that differs between the response header and the log row still shows up as a difference.
 // A time is only replaced when it lies inside the run (or a fixed distance from it), so a wrong
 // window, lease or expiry shows up too.
+import { createHash } from "node:crypto";
 
 const SHORT_ID = (length) => new RegExp(`^[0-9A-Za-z]{${length}}$`);
 const HEX = (length) => new RegExp(`^[0-9a-f]{${length}}$`);
-/** Version 4 UUIDs and the ids of the Responses API; numbered by first appearance. */
+/**
+ * Version 4 UUIDs, the ids of the Responses API, and those the gateway gives to Google's tool calls,
+ * which have none (the scripted provider calls these two tools); numbered by first appearance.
+ */
 const GENERATED =
-	/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}|\b(?:resp|msg)_[0-9A-Za-z]{24}\b/g;
+	/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}|\b(?:resp|msg|get_weather|get_time)_[0-9A-Za-z]{24}\b/g;
 
-/** Fixed distances from now the gateway writes: rate-limit window, in-flight staleness, hold lease. */
-const MS_OFFSETS = [0, -60_000, -1_800_000, 90_000];
+/**
+ * Fixed distances from now the gateway writes: rate-limit window, in-flight staleness, hold lease, and
+ * the life of a cached access token (3599 seconds less ten minutes).
+ */
+const MS_OFFSETS = [0, -60_000, -86_400_000, -1_800_000, 90_000, 2_999_000];
+/** A sixtieth of a minute and of a day. */
+const TOKEN_BUCKETS_MS = [1000, 1_440_000];
 /** Reset times: a fresh window, and the partly used window the rate-limit cases set up. */
 const SECOND_OFFSETS = [0, 60, 50];
 const SLACK_MS = 5;
@@ -33,6 +42,11 @@ export class Normaliser {
 		this.filled = observation.filled;
 		this.known = new Map();
 		this.uuids = new Map();
+		// Each gateway reaches the scripted provider on a port of its own, see lib/upstream.mjs.
+		this.provider = new RegExp(
+			`(?<=127\\.0\\.0\\.1:)(?:${observation.providerPorts.join("|")})(?!\\d)`,
+			"g",
+		);
 		observation.exchange.responses.forEach((response, index) => {
 			this.learnTrace(response.headers, `response${index}`);
 			this.learnRequestId(headerValue(response.headers, "x-request-id"), index);
@@ -73,6 +87,10 @@ export class Normaliser {
 				`upstream${index}`,
 			);
 		});
+		observation.tokens.forEach((request, index) =>
+			this.learnTrace(request.headers, `token${index}`),
+		);
+		this.learnDigests(observation.exchange.responses);
 		const values = [...this.known.keys()].sort((a, b) => b.length - a.length);
 		this.pattern = values.length
 			? new RegExp(
@@ -103,6 +121,19 @@ export class Normaliser {
 		);
 	}
 
+	/** Which credential a tool call belongs to is remembered under half the SHA-256 of its random id. */
+	learnDigests(responses) {
+		const ids = new Set(
+			responses.flatMap(
+				({ body }) => body.toString("utf8").match(GENERATED) ?? [],
+			),
+		);
+		[...ids].forEach((id, index) => {
+			const digest = createHash("sha256").update(`call:${id}`).digest("hex");
+			this.learn(digest.slice(0, 32), HEX(32), `digest-of-id-${index}`);
+		});
+	}
+
 	learnTrace(headers, name) {
 		this.learn(headerValue(headers, "x-trace-id"), HEX(32), `trace-${name}`);
 		const cloud = /^([0-9a-f]{32})\/(\d{1,20});o=[01]$/.exec(
@@ -122,7 +153,7 @@ export class Normaliser {
 
 	/** Replaces ids and times in any text. */
 	text(input) {
-		let output = input;
+		let output = input.replace(this.provider, "<provider>");
 		if (this.pattern) {
 			output = output.replace(this.pattern, (value) => this.known.get(value));
 		}
@@ -137,10 +168,15 @@ export class Normaliser {
 		});
 		output = output.replace(/(?<![\d.])1[789]\d{11}(?!\d)/g, (digits) => {
 			const offset = this.offsetOf(Number(digits), MS_OFFSETS, 1);
-			if (offset === undefined && this.whileFilling(Number(digits))) {
-				return "<cache-fill>";
+			if (offset !== undefined) {
+				return `<now${label(offset, "ms")}>`;
 			}
-			return offset === undefined ? digits : `<now${label(offset, "ms")}>`;
+			const filled = MS_OFFSETS.find((distance) =>
+				this.whileFilling(Number(digits) - distance),
+			);
+			return filled === undefined
+				? digits
+				: `<cache-fill${label(filled, "ms")}>`;
 		});
 		output = output.replace(/(?<![\d.])1[789]\d{8}(?!\d)/g, (digits) => {
 			const offset = this.offsetOf(Number(digits), SECOND_OFFSETS, 1000);
@@ -157,6 +193,22 @@ export class Normaliser {
 		});
 		return output.replace(/\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z/g, (iso) =>
 			this.offsetOf(Date.parse(iso), [0], 1) === undefined ? iso : "<now-iso>",
+		);
+	}
+
+	/** Token limits count in buckets of a sixtieth of their window, named by the time they begin. */
+	bucketed(input) {
+		const from = (this.filled?.startedAt ?? this.start) - SLACK_MS;
+		return this.text(
+			input.replace(/(?<![\d.])1[789]\d{11}(?!\d)/g, (digits) => {
+				const value = Number(digits);
+				const size = TOKEN_BUCKETS_MS.find(
+					(bucket) => value % bucket === 0 && value + bucket > from,
+				);
+				return size && value <= this.end + SLACK_MS
+					? `<bucket of ${size}ms>`
+					: digits;
+			}),
 		);
 	}
 

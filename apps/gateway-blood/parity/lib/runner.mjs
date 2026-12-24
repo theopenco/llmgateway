@@ -1,5 +1,6 @@
 // Runs one case on one gateway and records everything it did.
 import { connect, exchange } from "./client.mjs";
+import { accessToken } from "./formats.mjs";
 import { headerValue } from "./normalise.mjs";
 import { sleep } from "./stack.mjs";
 import { isBackgroundKey } from "./state.mjs";
@@ -26,19 +27,30 @@ async function settle(stores, upstream) {
 /**
  * `side`: { name, host, port, pids, claims }. `pids` are the processes whose Redis traffic belongs to
  * this side (the Blood gateway and its TypeScript fallback); empty means everything counts.
- * `filled` is the earlier run whose cache entries this one finds.
+ * `filled` is the earlier run whose cache entries this one finds. `hasToken` is kept on the side: a
+ * process that exchanged its service account for an access token uses it for the next hour.
  */
-export async function observe({ side, testCase, filled, stores, upstream }) {
+export async function observe({
+	side,
+	testCase,
+	filled,
+	stores,
+	upstream,
+	database,
+}) {
 	upstream.dropConnections();
-	upstream.begin(testCase.upstream);
+	upstream.begin(testCase.upstream, testCase.token ?? accessToken);
 	if (testCase.refuseUpstream) {
 		await upstream.refuse();
 	}
-	await testCase.before?.(stores.main);
+	await testCase.before?.(stores.main, database);
 	await sleep(10);
 	const socket = await connect(side);
 	await stores.begin();
 	const startedAt = Date.now();
+	const reopened = testCase.refuseUpstream?.forMs
+		? sleep(testCase.refuseUpstream.forMs).then(() => upstream.start())
+		: undefined;
 	const result = await exchange({
 		socket,
 		steps: testCase.steps,
@@ -65,16 +77,29 @@ export async function observe({ side, testCase, filled, stores, upstream }) {
 	const rows = (await stores.main.lrange(LOG_QUEUE, 0, -1)).reverse();
 	const state = await stores.read();
 	if (testCase.refuseUpstream) {
-		await upstream.start();
+		await (reopened ?? upstream.start());
 	}
+	await testCase.after?.(stores.main, database);
+	const { requests, tokens } = upstream.take();
+	const hadToken = side.hasToken;
+	// `blood`, or `deferred; <why Blood left it to TypeScript>`.
+	const [servedBy, why] =
+		headerValue(
+			result.responses.at(-1)?.headers ?? [],
+			"x-gateway-path",
+		)?.split("; ") ?? [];
+	side.hasToken ||= tokens.length > 0;
 	return {
 		side: side.name,
 		startedAt,
 		endedAt,
 		filled,
 		exchange: result,
-		path: headerValue(result.responses.at(-1)?.headers ?? [], "x-gateway-path"),
-		upstream: upstream.take(),
+		path: servedBy,
+		why,
+		upstream: requests,
+		tokens,
+		hadToken,
 		commands,
 		roundTrips,
 		rows,
@@ -82,6 +107,7 @@ export async function observe({ side, testCase, filled, stores, upstream }) {
 		earlierClaims,
 		strict: testCase.strict ?? false,
 		callerIds: testCase.callerIds ?? [],
+		providerPorts: upstream.ports,
 		expectHeld: testCase.leavesHeld ?? false,
 	};
 }

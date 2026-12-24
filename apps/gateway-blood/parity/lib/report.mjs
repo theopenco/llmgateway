@@ -108,7 +108,7 @@ export function groupFailures(results) {
 	const general = (text) =>
 		String(text)
 			.replace(/parity-(token|org|key|user|project|member)-\w+/g, "parity-$1-*")
-			.replace(/\b[0-9a-f]{64}\b/g, "<hash>");
+			.replace(/\b(?:[0-9a-f]{32}|[0-9a-f]{64})\b/g, "<hash>");
 	const groups = new Map();
 	for (const { case: name, state, failures } of results) {
 		for (const { area, path, a, b } of failures) {
@@ -133,6 +133,63 @@ export function groupFailures(results) {
 		}
 	}
 	return [...groups.values()].sort((x, y) => y.cases.length - x.cases.length);
+}
+
+/** Per group of cases ("route", "retry"): how many there are, who answered, and what went wrong. */
+export function summariseGroups(results) {
+	const summary = {};
+	for (const { case: name, path, status, verdict } of results) {
+		const group = (summary[name.split("/")[0]] ??= {
+			cases: new Set(),
+			comparisons: 0,
+			blood: 0,
+			deferred: 0,
+			failed: 0,
+			statuses: {},
+		});
+		group.cases.add(name);
+		group.comparisons++;
+		if (path === "blood" || path === "deferred") {
+			group[path]++;
+		}
+		if (verdict === "FAIL") {
+			group.failed++;
+		}
+		if (status !== undefined) {
+			group.statuses[status] = (group.statuses[status] ?? 0) + 1;
+		}
+	}
+	for (const group of Object.values(summary)) {
+		group.cases = group.cases.size;
+	}
+	return summary;
+}
+
+export function printGroupSummary(summary) {
+	const row = (cells) =>
+		console.log(
+			`  ${cells[0].padEnd(12)}${cells
+				.slice(1, 6)
+				.map((cell) => String(cell).padStart(17))
+				.join("")}   ${cells[6]}`,
+		);
+	console.log("\nGroups:");
+	row([
+		"group",
+		"cases",
+		"comparisons",
+		"served by Blood",
+		"deferred",
+		"failed",
+		"statuses",
+	]);
+	for (const [name, group] of Object.entries(summary)) {
+		const { cases, comparisons, blood, deferred, failed, statuses } = group;
+		const seen = Object.entries(statuses).map(
+			([status, times]) => `${status || "none"}: ${times}`,
+		);
+		row([name, cases, comparisons, blood, deferred, failed, seen.join(", ")]);
+	}
 }
 
 export function printGroups(groups) {

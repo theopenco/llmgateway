@@ -1,6 +1,6 @@
 // Sends the same raw requests to two gateways and compares everything they do. See README.md.
 import { execFileSync } from "node:child_process";
-import { mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
@@ -8,23 +8,30 @@ import { parseArgs } from "node:util";
 import { cases } from "./corpus.mjs";
 import { FAULTS } from "./faults.mjs";
 import { compare } from "./lib/compare.mjs";
+import { providerEnvironment } from "./lib/providers.mjs";
 import {
 	groupFailures,
 	judge,
 	loadAccepted,
 	printFailures,
 	printGroups,
+	printGroupSummary,
 	printHeader,
 	printResult,
+	summariseGroups,
 	writeReport,
 } from "./lib/report.mjs";
 import { observe } from "./lib/runner.mjs";
 import { connectDatabase, invalidateTables, seed } from "./lib/seed.mjs";
 import {
+	MAX_SHARDS,
+	portsOf,
 	prepareScripts,
+	privateDatabase,
 	Processes,
 	runEnvironment,
 	SCRATCH,
+	SHARED_DATABASE,
 	sleep,
 	startGateway,
 	startRedis,
@@ -46,6 +53,9 @@ const { values: options } = parseArgs({
 		"redis-port": { type: "string" },
 		"upstream-port": { type: "string" },
 		only: { type: "string", multiple: true, default: [] },
+		env: { type: "string", multiple: true, default: [] },
+		shard: { type: "string" },
+		shards: { type: "string" },
 		list: { type: "boolean", default: false },
 		cold: { type: "boolean", default: false },
 		warm: { type: "boolean", default: false },
@@ -61,6 +71,9 @@ const { values: options } = parseArgs({
 	},
 });
 
+// The self-test breaks gateways of its own.
+options.start ||= options.selftest;
+
 const environment = runEnvironment(options);
 
 const HELP = `node parity.mjs --start [options]
@@ -71,6 +84,9 @@ const HELP = `node parity.mjs --start [options]
   --redis-port <n>     Redis of the running gateways; it is flushed
   --upstream-port <n>  port the scripted upstream listens on
   --only <substring>   run matching cases (repeatable)   --list   print the cases
+  --env <name>         openai, all or keys: only the cases of these providers (repeatable)
+  --shards <n>         split the cases over n processes side by side, up to ${MAX_SHARDS}, and join the reports
+  --shard <i>/<n>      run one of those parts
   --cold --warm        run one cache state only (default: both)
   --cross              run every case on the other gateway's caches, not only the marked ones
   --strict             wait out the 5 s mirror skip before every cold run
@@ -79,12 +95,45 @@ const HELP = `node parity.mjs --start [options]
   --selftest           prove that injected faults are caught
   --quiet              print failures only          --report <file>   default ${path.relative(process.cwd(), options.report)}`;
 
-const selected = cases.filter(
-	({ name, slow = false }) =>
-		slow === options.slow &&
-		(options.only.length === 0 ||
-			options.only.some((part) => name.includes(part))),
-);
+const shard = (() => {
+	const [index, total] = (options.shard ?? "1/1").split("/").map(Number);
+	if (!(index >= 1 && index <= total && total <= MAX_SHARDS)) {
+		throw new Error(`--shard takes i/n with n up to ${MAX_SHARDS}`);
+	}
+	return { index: index - 1, total, label: `s${index}` };
+})();
+
+/**
+ * The providers a pair of gateways is started with. `openai` has a base URL on this machine; in the
+ * others every provider has a key (two in `keys`) and is called under its real name.
+ */
+const ENVIRONMENTS = {
+	openai: {},
+	all: { ...providerEnvironment(), LLM_OPENAI_BASE_URL: undefined },
+	keys: {
+		...providerEnvironment({ keys: 2 }),
+		LLM_OPENAI_BASE_URL: undefined,
+	},
+};
+const wantedEnvironments = options.env.length
+	? options.env
+	: // With several providers a route explored at random is a different one on each side.
+		(options.start && !options.explore) || options.list
+		? Object.keys(ENVIRONMENTS)
+		: ["openai"];
+
+/** One environment after the other, because changing it restarts both gateways. */
+const selected = wantedEnvironments
+	.flatMap((wanted) =>
+		cases.filter(
+			({ name, env, slow = false }) =>
+				env === wanted &&
+				slow === options.slow &&
+				(options.only.length === 0 ||
+					options.only.some((part) => name.includes(part))),
+		),
+	)
+	.filter((_, index) => index % shard.total === shard.index);
 
 /** A process and everything it spawned: the start scripts may exec or fork the gateway. */
 function processTree(pid) {
@@ -104,30 +153,48 @@ function processTree(pid) {
 
 /** Everything one run needs: Redis, MONITOR, upstream, database and the two sides. */
 class Bench {
-	constructor(processes, sides) {
+	constructor(processes, sides, { url, client }) {
 		this.processes = processes;
 		this.kinds = sides;
-		this.redisPort = Number(
-			options["redis-port"] ?? (options.start ? 15381 : 15379),
-		);
-		this.upstreamPort = Number(
-			options["upstream-port"] ?? (options.start ? 15699 : 14999),
-		);
+		this.databaseUrl = url;
+		this.database = client;
+		this.ports = options.start
+			? portsOf(shard.index)
+			: {
+					redis: {
+						main: Number(options["redis-port"] ?? 15379),
+						storage: Number(options["redis-port"] ?? 15379) + 100,
+					},
+					upstream: Number(options["upstream-port"] ?? 14999),
+				};
 		this.started = [];
 	}
 
 	async open() {
+		const { redis, upstream } = this.ports;
 		if (options.start) {
-			await startRedis(this.processes, "redis-main", this.redisPort);
-			await startRedis(this.processes, "redis-storage", this.redisPort + 100);
+			await startRedis(this.processes, `${shard.label}-redis`, redis.main);
+			await startRedis(
+				this.processes,
+				`${shard.label}-redis-storage`,
+				redis.storage,
+			);
 		}
-		this.stores = new Stores(this.redisPort, this.redisPort + 100);
+		this.stores = new Stores(redis.main, redis.storage);
 		await this.stores.open();
-		this.upstream = new Upstream(this.upstreamPort);
+		this.upstream = new Upstream(upstream);
 		await this.upstream.start();
-		this.database = await connectDatabase();
-		await seed(this.database, this.upstreamPort);
+	}
+
+	/** Makes sure both sides run with the providers a case needs; says whether they were started. */
+	async use(environment) {
+		if (this.environment === environment) {
+			return false;
+		}
+		this.environment = environment;
+		await this.stopSides();
 		await this.startSides();
+		return true;
 	}
 
 	async startSides() {
@@ -145,23 +212,35 @@ class Bench {
 			return;
 		}
 		const [a, b] = this.kinds;
+		const [portA, portB] = this.ports.sides;
 		this.sides = [
-			await this.startSide("A", a, 15611),
-			await this.startSide("B", b, 15612),
+			await this.startSide("A", a, portA),
+			await this.startSide("B", b, portB),
 		];
 	}
 
-	async startSide(name, kind, port) {
-		const scripts = prepareScripts(
-			this.redisPort,
-			this.redisPort + 100,
-			environment,
+	/** The start scripts for this environment; `redis` differs for a side behind the fault proxy. */
+	scriptsFor(redis) {
+		return prepareScripts(
+			`${this.environment}-${redis.main}`,
+			{ redisPort: redis, databaseUrl: this.databaseUrl },
+			{ ...environment, ...ENVIRONMENTS[this.environment] },
 		);
-		const common = { scripts, upstreamPort: this.upstreamPort };
+	}
+
+	async startSide(name, kind, port) {
+		const { redis, redisProxy, upstream, upstreamProxy } = this.ports;
+		const common = {
+			scripts: this.scriptsFor(redis),
+			upstreamPort: upstream,
+			redirected: this.environment !== "openai",
+			shard: shard.label,
+		};
 		const entries = [];
-		const launch = async (settings) => {
+		const launch = async (label, settings) => {
 			const entry = await startGateway(this.processes, {
 				...common,
+				label: `${shard.label}-${label}`,
 				...settings,
 			});
 			entries.push(entry);
@@ -169,12 +248,11 @@ class Bench {
 		};
 		if (kind === "blood") {
 			// The fallback starts first and is silent by the time Blood publishes its own inventory.
-			await launch({ kind: "ts", label: `${name}-fallback`, port: port + 10 });
+			await launch(`${name}-fallback`, { kind: "ts", port: port + 10 });
 			await sleep(500);
 			await this.stores.main.del(INVENTORY);
-			await launch({
+			await launch(name, {
 				kind,
-				label: name,
 				port,
 				fallbackUrl: `http://127.0.0.1:${port + 10}`,
 			});
@@ -182,11 +260,9 @@ class Bench {
 			const fault = kind.slice("fault:".length);
 			const gateways =
 				FAULTS[fault].processes === 2 ? [port + 10, port + 20] : [port + 10];
-			const redisProxyPort = this.redisPort + 1;
-			const upstreamProxyPort = this.upstreamPort - 1;
 			entries.push(
 				await this.processes.spawn(
-					`${name}-faults`,
+					`${shard.label}-${name}-faults`,
 					process.execPath,
 					[
 						path.join(HERE, "faults.mjs"),
@@ -194,33 +270,28 @@ class Bench {
 						...[
 							port,
 							gateways,
-							redisProxyPort,
-							this.redisPort,
-							upstreamProxyPort,
-							this.upstreamPort,
+							redisProxy,
+							redis.main,
+							upstreamProxy,
+							upstream,
 						].map(String),
 					],
-					{ port: redisProxyPort },
+					{ port: redisProxy },
 				),
 			);
 			for (const gateway of gateways) {
-				await launch({
+				await launch(`${name}-${gateway}`, {
 					kind: "ts",
-					label: `${name}-${gateway}`,
 					port: gateway,
 					// Two gateways talk to Redis directly, so their commands stay tellable apart.
 					...(gateways.length === 1 && {
-						scripts: prepareScripts(
-							redisProxyPort,
-							this.redisPort + 100,
-							environment,
-						),
+						scripts: this.scriptsFor({ ...redis, main: redisProxy }),
 					}),
-					upstreamPort: upstreamProxyPort,
+					upstreamPort: upstreamProxy,
 				});
 			}
 		} else {
-			await launch({ kind, label: name, port });
+			await launch(name, { kind, port });
 		}
 		this.started.push(...entries);
 		await sleep(300);
@@ -243,6 +314,12 @@ class Bench {
 			.join(", ");
 	}
 
+	async stopSides() {
+		await Promise.all(
+			this.started.splice(0).map((entry) => this.processes.stop(entry)),
+		);
+	}
+
 	/** The gateways keep credential health in memory, so a poisoned process has to go. */
 	async restartSides() {
 		if (!options.start) {
@@ -251,28 +328,33 @@ class Bench {
 			);
 			return;
 		}
-		await Promise.all(
-			this.started.splice(0).map((entry) => this.processes.stop(entry)),
-		);
+		await this.stopSides();
 		await this.startSides();
 	}
 
 	async close() {
 		this.stores?.close();
-		await this.database?.end();
 		await this.upstream?.stop();
 	}
 
 	/** `filled` is the earlier run whose cache entries this one finds. */
 	async run(side, testCase, filled) {
-		const { stores, upstream } = this;
-		return await observe({ side, testCase, filled, stores, upstream });
+		const { stores, upstream, database } = this;
+		return await observe({
+			side,
+			testCase,
+			filled,
+			stores,
+			upstream,
+			database,
+		});
 	}
 }
 
 /** Runs one case on both sides in every requested cache state; yields the pairs to compare. */
 async function* pairsOf(bench, testCase) {
-	const both = options.cold === options.warm;
+	const { coldOnly = false } = testCase;
+	const both = options.cold === options.warm && !coldOnly;
 	const { stores, sides } = bench;
 	const redis = stores.main;
 	if (testCase.change || testCase.warmUp) {
@@ -316,7 +398,7 @@ async function* pairsOf(bench, testCase) {
 		cold.push(await bench.run(side, testCase));
 		caches.push(await stores.dump());
 	}
-	if (both || options.cold) {
+	if (both || options.cold || coldOnly) {
 		yield ["cold", ...cold];
 	}
 	const onCaches = async (order) => {
@@ -327,7 +409,7 @@ async function* pairsOf(bench, testCase) {
 		}
 		return pair;
 	};
-	if (both || options.warm) {
+	if (both || (options.warm && !coldOnly)) {
 		yield ["warm", ...(await onCaches([0, 1]))];
 	}
 	if (testCase.cross || options.cross) {
@@ -343,18 +425,35 @@ const stripTimes = (text) =>
 
 /**
  * TypeScript itself is not deterministic everywhere: releasing the in-flight slot races with the
- * billing tail. When nothing but the order of the same Redis commands differs, the case runs again,
- * and the report says on which attempt both sides agreed. Any other difference fails at once.
+ * billing tail, and the seconds until a limit ends depend on the moment of asking. When nothing but the
+ * order of the same Redis commands or one such second differs, the case runs again, and the report says
+ * on which attempt both sides agreed. Any other difference fails at once.
  */
-const onlyOrder = ({ failures }) =>
+const onlyChance = ({ failures }) =>
 	failures.length > 0 &&
-	failures.every(({ path }) => path.endsWith("command order"));
+	failures.every(
+		({ path, a, b }) =>
+			path.endsWith("command order") ||
+			// Seconds until a window ends, rounded up on both sides of a tick.
+			(/(?:ratelimit-reset|retry-after)$/i.test(path) &&
+				Math.abs(Number(a) - Number(b)) === 1),
+	);
 
 /** One pass over a case: a result per cache state. */
 async function measure(bench, testCase, accepted) {
 	const results = [];
 	for await (const [state, a, b] of pairsOf(bench, testCase)) {
 		const { differences, commandOrder, excusedMirrors } = compare(a, b);
+		const status = a.exchange.responses.map((one) => one.status).join(",");
+		// Two gateways that refuse a request alike prove little about the answer it was meant to get.
+		if (testCase.expect !== undefined && status !== String(testCase.expect)) {
+			differences.push({
+				area: "harness",
+				path: "the case does not test what it says",
+				a: `${status} ${a.exchange.responses[0]?.body.toString("utf8").slice(0, 300)}`,
+				b: `expected ${testCase.expect}`,
+			});
+		}
 		const { failures, allowed } = judge(
 			testCase.name,
 			b.path,
@@ -365,8 +464,10 @@ async function measure(bench, testCase, accepted) {
 			case: testCase.name,
 			state,
 			path: b.path ?? "-",
-			status: a.exchange.responses.map(({ status }) => status).join(","),
+			why: b.why,
+			status,
 			upstreamRequests: { a: a.upstream.length, b: b.upstream.length },
+			asked: a.upstream.map(({ url }) => url),
 			logRows: { a: a.rows.length, b: b.rows.length },
 			failures,
 			allowed,
@@ -392,7 +493,7 @@ async function runCases(bench, list, accepted, { print = true } = {}) {
 	if (print) {
 		printHeader(width);
 	}
-	if (options.start && options.only.length === 0) {
+	const compareInventories = () => {
 		const [a, b] = bench.sides.map(({ inventory }) => stripTimes(inventory));
 		const differences =
 			a === b
@@ -405,14 +506,10 @@ async function runCases(bench, list, accepted, { print = true } = {}) {
 							b: String(b),
 						},
 					];
-		const { failures, allowed } = judge(
-			"startup/env-inventory",
-			undefined,
-			differences,
-			accepted,
-		);
+		const name = `startup/env-inventory-${bench.environment}`;
+		const { failures, allowed } = judge(name, undefined, differences, accepted);
 		record({
-			case: "startup/env-inventory",
+			case: name,
 			state: "start",
 			path: "-",
 			failures,
@@ -420,8 +517,15 @@ async function runCases(bench, list, accepted, { print = true } = {}) {
 			roundTrips: { a: 0, b: 0 },
 			verdict: failures.length ? "FAIL" : "ok",
 		});
-	}
+	};
 	for (const testCase of list) {
+		if (await bench.use(testCase.env)) {
+			if (print && options.start && options.only.length === 0) {
+				compareInventories();
+			}
+		} else if (testCase.fresh) {
+			await bench.restartSides();
+		}
 		// Daily spend keys change at midnight UTC; no case may straddle it.
 		const untilMidnight = 86_400_000 - (Date.now() % 86_400_000);
 		if (untilMidnight < 60_000) {
@@ -431,12 +535,12 @@ async function runCases(bench, list, accepted, { print = true } = {}) {
 			let measured = await measure(bench, testCase, accepted);
 			for (
 				let attempt = 2;
-				attempt <= ATTEMPTS && measured.some(onlyOrder);
+				attempt <= ATTEMPTS && measured.some(onlyChance);
 				attempt++
 			) {
 				const again = await measure(bench, testCase, accepted);
 				measured = measured.map((result, index) =>
-					onlyOrder(result) && again[index].verdict === "ok"
+					onlyChance(result) && again[index].verdict === "ok"
 						? { ...again[index], attempt }
 						: result,
 				);
@@ -474,76 +578,189 @@ function count(list, key) {
 	return totals;
 }
 
+/** The database this run works on, seeded, and what has to be closed afterwards. */
+async function openDatabase() {
+	const own = options.start ? await privateDatabase(shard.index) : undefined;
+	const url = own?.url ?? SHARED_DATABASE;
+	const client = await connectDatabase(url);
+	await seed(
+		client,
+		options.start
+			? portsOf(shard.index).upstream
+			: Number(options["upstream-port"] ?? 14999),
+		{ isPrivate: options.start },
+	);
+	return {
+		url,
+		client,
+		close: async () => {
+			await client.end();
+			await own?.lock.end();
+		},
+	};
+}
+
+/** Prints and writes what a run found; true when nothing differs. */
+function conclude(results, { startedAt, unused }) {
+	printFailures(results);
+	const groups = groupFailures(results);
+	printGroups(groups);
+	const byGroup = summariseGroups(results);
+	printGroupSummary(byGroup);
+	const failed = results.filter(({ verdict }) => verdict === "FAIL");
+	const sum = (pick) =>
+		results.reduce((total, result) => total + pick(result), 0);
+	const summary = {
+		cases: new Set(results.map((result) => result.case)).size,
+		comparisons: results.length,
+		failedCases: new Set(failed.map((result) => result.case)).size,
+		failed: failed.length,
+		paths: count(results, (result) => result.path),
+		deferredFor: count(
+			results.filter((result) => result.path === "deferred"),
+			(result) => result.why,
+		),
+		acceptedDifferences: sum(({ allowed }) => allowed.length),
+		reorderedCacheTraffic: results.filter(
+			({ commandOrder }) => commandOrder === "reordered",
+		).length,
+		passedAfterRetry: results.filter(({ attempt }) => attempt).length,
+		roundTrips: {
+			a: sum(({ roundTrips }) => roundTrips.a),
+			b: sum(({ roundTrips }) => roundTrips.b),
+		},
+		seconds: Math.round((Date.now() - startedAt) / 1000),
+	};
+	writeReport(options.report, {
+		startedAt: startedAt.toISOString(),
+		sides: options.start ? options.sides.split(",") : [options.a, options.b],
+		environment,
+		summary,
+		byGroup,
+		unusedAcceptedRules: unused,
+		groups,
+		results,
+	});
+	console.log(
+		`\n${JSON.stringify(summary, null, 2)}\nreport: ${options.report}`,
+	);
+	for (const rule of unused) {
+		console.log(
+			`accepted.json rule matched nothing: ${rule.case} ${rule.area} ${rule.path}`,
+		);
+	}
+	return failed.length === 0;
+}
+
 async function compareGateways(processes) {
 	const accepted = loadAccepted(options.accepted);
-	const bench = new Bench(processes, options.sides.split(","));
 	const startedAt = new Date();
+	const database = await openDatabase();
+	const bench = new Bench(processes, options.sides.split(","), database);
 	try {
 		await bench.open();
 		const results = await runCases(bench, selected, accepted);
-		printFailures(results);
-		const groups = groupFailures(results);
-		printGroups(groups);
-		const failed = results.filter(({ verdict }) => verdict === "FAIL");
-		const unused = accepted.filter(({ used }) => used === 0);
-		const summary = {
-			cases: new Set(results.map((result) => result.case)).size,
-			comparisons: results.length,
-			failedCases: new Set(failed.map((result) => result.case)).size,
-			failed: failed.length,
-			paths: count(results, (result) => result.path),
-			acceptedDifferences: results.reduce(
-				(sum, { allowed }) => sum + allowed.length,
-				0,
-			),
-			reorderedCacheTraffic: results.filter(
-				({ commandOrder }) => commandOrder === "reordered",
-			).length,
-			passedAfterRetry: results.filter(({ attempt }) => attempt).length,
-			roundTrips: {
-				a: results.reduce((sum, { roundTrips }) => sum + roundTrips.a, 0),
-				b: results.reduce((sum, { roundTrips }) => sum + roundTrips.b, 0),
-			},
-			seconds: Math.round((Date.now() - startedAt) / 1000),
-		};
-		writeReport(options.report, {
-			startedAt: startedAt.toISOString(),
-			sides: options.start ? options.sides.split(",") : [options.a, options.b],
-			environment,
-			summary,
-			unusedAcceptedRules: unused.map(({ matches, used, ...rule }) => rule),
-			groups,
-			results,
+		return conclude(results, {
+			startedAt,
+			unused: accepted
+				.filter(({ used }) => used === 0)
+				.map(({ matches, used, ...rule }) => rule),
 		});
-		console.log(
-			`\n${JSON.stringify(summary, null, 2)}\nreport: ${options.report}`,
-		);
-		for (const rule of unused) {
-			console.log(
-				`accepted.json rule matched nothing: ${rule.case} ${rule.area} ${rule.path}`,
-			);
-		}
-		return failed.length === 0;
 	} finally {
 		await bench.close();
+		await database.close();
 	}
+}
+
+/** Runs every shard as a process of its own, side by side, and joins their reports. */
+async function runShards(processes) {
+	const startedAt = new Date();
+	const total = Number(options.shards);
+	if (!(total >= 1 && total <= MAX_SHARDS)) {
+		throw new Error(`--shards takes 1 to ${MAX_SHARDS}`);
+	}
+	const passedOn = process.argv
+		.slice(2)
+		.filter(
+			(argument, index, all) =>
+				!/^--(?:shards|report)\b/.test(argument) &&
+				!/^--(?:shards|report)$/.test(all[index - 1] ?? ""),
+		);
+	const reports = await Promise.all(
+		Array.from({ length: total }, async (_, index) => {
+			const part = `${index + 1}/${total}`;
+			const report = path.join(SCRATCH, `report-shard-${index + 1}.json`);
+			rmSync(report, { force: true });
+			await processes.runToEnd(
+				process.execPath,
+				[
+					fileURLToPath(import.meta.url),
+					...passedOn,
+					"--shard",
+					part,
+					"--report",
+					report,
+				],
+				path.join(SCRATCH, "logs", `shard-${index + 1}.txt`),
+				(line) => {
+					if (/^\S+\/\S+ .*\bFAIL$/.test(line)) {
+						console.log(`${part} ${line}`);
+					}
+				},
+			);
+			if (!existsSync(report)) {
+				throw new Error(
+					`shard ${part} ended without a report; see ${SCRATCH}/logs/shard-${index + 1}.txt`,
+				);
+			}
+			return JSON.parse(readFileSync(report, "utf8"));
+		}),
+	);
+	const [first, ...others] = reports.map(
+		({ unusedAcceptedRules }) => unusedAcceptedRules,
+	);
+	const same = (a) => (b) => JSON.stringify(a) === JSON.stringify(b);
+	return conclude(
+		reports.flatMap(({ results }) => results),
+		{
+			startedAt,
+			unused: first.filter((rule) =>
+				others.every((list) => list.some(same(rule))),
+			),
+		},
+	);
 }
 
 /** Every fault must fail the comparison in the area it breaks, and no fault must pass. */
 async function selftest(processes) {
-	options.start = true;
-	const list = cases.filter(({ name }) =>
-		["chat/user-only", "chat/stream"].includes(name),
-	);
 	let good = true;
-	for (const [fault, { area }] of Object.entries(FAULTS)) {
-		const bench = new Bench(processes, ["ts", `fault:${fault}`]);
+	const database = await openDatabase();
+	const wanted = ([name]) =>
+		options.only.length === 0 ||
+		options.only.some((part) => name.includes(part));
+	for (const [fault, { area, cases: names, swapsReads }] of Object.entries(
+		FAULTS,
+	).filter(wanted)) {
+		const list = (names ?? ["chat/user-only", "chat/stream"]).map((name) => {
+			const found = cases.find((testCase) => testCase.name === name);
+			if (!found) {
+				throw new Error(`fault ${fault} names an unknown case ${name}`);
+			}
+			return found;
+		});
+		const bench = new Bench(processes, ["ts", `fault:${fault}`], database);
 		try {
 			await bench.open();
 			const results = await runCases(bench, list, [], { print: false });
 			const failures = results.flatMap((result) => result.failures);
 			const caught = failures.filter((difference) => difference.area === area);
-			const passed = area ? caught.length > 0 : failures.length === 0;
+			const wasSwapped = results.some(
+				({ state, commandOrder }) =>
+					state === "warm" && commandOrder === "reordered",
+			);
+			const passed = area
+				? caught.length > 0
+				: failures.length === 0 && (!swapsReads || wasSwapped);
 			good &&= passed;
 			const [first] = area ? caught : failures;
 			console.log(
@@ -554,6 +771,7 @@ async function selftest(processes) {
 			await processes.stopAll();
 		}
 	}
+	await database.close();
 	return good;
 }
 
@@ -583,7 +801,7 @@ if (
 	try {
 		const passed = options.selftest
 			? await selftest(processes)
-			: await compareGateways(processes);
+			: await (options.shards ? runShards : compareGateways)(processes);
 		process.exitCode = passed ? 0 : 1;
 	} catch (error) {
 		console.error(error);

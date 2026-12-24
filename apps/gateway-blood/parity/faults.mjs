@@ -6,7 +6,12 @@
 import net from "node:net";
 import { pathToFileURL } from "node:url";
 
-/** Each fault names the area of the comparison that has to catch it. */
+import { FOUR, MANY } from "./lib/providers.mjs";
+
+/**
+ * Each fault names the area of the comparison that has to catch it, and the cases to try it on when
+ * they are not the two ordinary ones. Without an area nothing may differ.
+ */
 export const FAULTS = {
 	none: { area: undefined },
 	// Not a fault: requests alternate between two processes, as they do between Blood and its fallback.
@@ -75,6 +80,104 @@ export const FAULTS = {
 		upstreamRequest: (text) =>
 			text.replace("accept-language: *", "accept-language: x"),
 	},
+	// From here on every provider is configured, and the cases speak the other APIs.
+	"none-all-providers": {
+		area: undefined,
+		cases: [
+			"retry/access-token/granted",
+			"format/anthropic/thoughts-and-tools-stream",
+			"format/converse/thoughts-and-tools-stream",
+			"format/google/thoughts-and-tools",
+		],
+	},
+	// Not a fault either: lookups may come in any order as long as they are the same.
+	"cached-reads-swapped": {
+		area: undefined,
+		cases: [`name/session/${MANY.id}`],
+		swapsReads: true,
+	},
+	"cached-read-of-another-key": {
+		area: "redis",
+		cases: [`name/session/${MANY.id}`],
+		command: (args) => {
+			if (args[2] === "drizzle:tables:provider_routing_settings") {
+				args[1] = `${args[1].slice(0, -1)}x`;
+			}
+			return args;
+		},
+	},
+	"wrong-host": {
+		area: "upstream",
+		cases: [`name/session/${FOUR.id}`],
+		upstreamRequest: (text) =>
+			text.replace(/(host: [^\r]*)[a-z](?=\r)/i, "$1_"),
+	},
+	"anthropic-version-changed": {
+		area: "upstream",
+		cases: ["format/anthropic/text"],
+		upstreamRequest: (text) =>
+			text.replace(
+				"anthropic-version: 2023-06-01",
+				"anthropic-version: 2023-06-02",
+			),
+	},
+	"anthropic-cache-mark-lost": {
+		area: "upstream",
+		cases: ["params/cache_control/anthropic"],
+		upstreamRequest: (text) =>
+			text.replace('"cache_control"', '"cache_contro1"'),
+	},
+	"google-path-changed": {
+		area: "upstream",
+		cases: ["format/google/text-stream"],
+		upstreamRequest: (text) => text.replace("alt=sse", "alt=SSE"),
+	},
+	"token-signature-wrong": {
+		area: "upstream",
+		cases: ["retry/access-token/granted"],
+		upstreamRequest: (text) =>
+			text.replace(/(assertion=[^.&]+\.[^.&]+\.)(....)(....)/, "$1$3$2"),
+	},
+	"converse-frame-misread": {
+		area: "response",
+		cases: ["format/converse/text-stream"],
+		upstreamAnswer: (text) => text.replace("weather in", "weather on"),
+	},
+	"anthropic-event-misread": {
+		area: "response",
+		cases: ["format/anthropic/thoughts-and-tools-stream"],
+		upstreamAnswer: (text) => text.replaceAll("partial_json", "partial_js0n"),
+	},
+	"google-thought-as-text": {
+		area: "response",
+		cases: ["format/google/thoughts"],
+		upstreamAnswer: (text) => text.replace('"thought":true', '"thought":null'),
+	},
+	"responses-reasoning-lost": {
+		area: "response",
+		cases: ["format/responses/thoughts-stream"],
+		upstreamAnswer: (text) =>
+			text.replaceAll(
+				"response.reasoning_summary_text.delta",
+				"response.reasoning_summary_text.de1ta",
+			),
+	},
+	"retried-attempt-not-logged": {
+		area: "log",
+		cases: ["retry/next-provider/500"],
+		command: (args) =>
+			args[0] === "lpush" && args[2].includes('"retried":true')
+				? undefined
+				: args,
+	},
+	"provider-limit-not-counted": {
+		area: "state",
+		cases: ["limits/limit_first/first"],
+		command: (args) =>
+			args[1]?.startsWith("rate_limit:provider_cap:") && args[0] === "zadd"
+				? undefined
+				: args,
+	},
 };
 
 /** Length of the first complete RESP value in `bytes`, or 0 while it is incomplete. */
@@ -129,34 +232,61 @@ function link(from, to) {
 	}
 }
 
-function redisProxy(listenPort, targetPort, edit) {
+const isCachedRead = (args) =>
+	/^m?get$/i.test(args[0]) && args[1].startsWith("drizzle:cache:");
+
+/** What the reply to a command in flight is for: the client, nobody, or the second of a swapped pair. */
+const [ANSWER, SWALLOWED, LATE] = ["answer", "swallowed", "late"];
+
+function redisProxy(listenPort, targetPort, { command: edit, swapsReads }) {
 	net
 		.createServer((client) => {
 			const server = net.connect({ host: "127.0.0.1", port: targetPort });
 			link(client, server);
-			// One entry per command in flight: true when the client waits for a reply Redis will not send.
 			const pending = [];
+			let late;
 			let fromClient = Buffer.alloc(0);
 			let fromServer = Buffer.alloc(0);
 			const flushSwallowed = () => {
-				while (pending[0] === true) {
+				while (pending[0] === SWALLOWED) {
 					pending.shift();
 					client.write(":1\r\n");
 				}
 			};
+			const nextCommand = () => {
+				const size = respLength(fromClient);
+				if (size === 0) {
+					return undefined;
+				}
+				const args = parseCommand(fromClient.subarray(0, size));
+				fromClient = fromClient.subarray(size);
+				return args;
+			};
+			const forward = (args, purpose = ANSWER) => {
+				const edited = edit ? edit(args) : args;
+				pending.push(edited ? purpose : SWALLOWED);
+				if (edited) {
+					server.write(encodeCommand(edited));
+				}
+			};
 			client.on("data", (bytes) => {
 				fromClient = Buffer.concat([fromClient, bytes]);
-				for (
-					let size = respLength(fromClient);
-					size > 0;
-					size = respLength(fromClient)
-				) {
-					const args = edit(parseCommand(fromClient.subarray(0, size)));
-					pending.push(args === undefined);
-					if (args) {
-						server.write(encodeCommand(args));
+				let args = nextCommand();
+				while (args) {
+					let following = nextCommand();
+					if (
+						swapsReads &&
+						following &&
+						isCachedRead(args) &&
+						isCachedRead(following)
+					) {
+						forward(following, LATE);
+						forward(args);
+						following = nextCommand();
+					} else {
+						forward(args);
 					}
-					fromClient = fromClient.subarray(size);
+					args = following;
 				}
 				flushSwallowed();
 			});
@@ -167,9 +297,17 @@ function redisProxy(listenPort, targetPort, edit) {
 					size > 0;
 					size = respLength(fromServer)
 				) {
-					client.write(fromServer.subarray(0, size));
+					const reply = fromServer.subarray(0, size);
 					fromServer = fromServer.subarray(size);
-					pending.shift();
+					if (pending.shift() === LATE) {
+						late = reply;
+					} else {
+						client.write(reply);
+						if (late) {
+							client.write(late);
+							late = undefined;
+						}
+					}
 					flushSwallowed();
 				}
 			});
@@ -259,7 +397,12 @@ function dechunk(bytes) {
 	}
 }
 
-function upstreamProxy(listenPort, targetPort, edit) {
+/** Edits must keep the length: a request may arrive in pieces and its length went ahead of it. */
+function upstreamProxy(
+	listenPort,
+	targetPort,
+	{ upstreamRequest = (text) => text, upstreamAnswer },
+) {
 	net
 		.createServer((client) => {
 			const server = net.connect({ host: "127.0.0.1", port: targetPort });
@@ -269,9 +412,17 @@ function upstreamProxy(listenPort, targetPort, edit) {
 				const text = bytes
 					.toString("latin1")
 					.replace(`127.0.0.1:${listenPort}`, `127.0.0.1:${targetPort}`);
-				server.write(Buffer.from(edit(text), "latin1"));
+				server.write(Buffer.from(upstreamRequest(text), "latin1"));
 			});
-			server.pipe(client);
+			if (upstreamAnswer) {
+				server.on("data", (bytes) =>
+					client.write(
+						Buffer.from(upstreamAnswer(bytes.toString("latin1")), "latin1"),
+					),
+				);
+			} else {
+				server.pipe(client);
+			}
 		})
 		.listen(listenPort, "127.0.0.1");
 }
@@ -290,11 +441,10 @@ if (
 		upstreamTarget,
 	] = process.argv.slice(2);
 	const fault = FAULTS[name];
-	redisProxy(redisPort, redisTarget, fault.command ?? ((args) => args));
-	upstreamProxy(
-		upstreamPort,
-		upstreamTarget,
-		fault.upstreamRequest ?? ((text) => text),
-	);
+	redisProxy(redisPort, redisTarget, fault);
+	// The second pair carries what was meant for https; see lib/upstream.mjs.
+	for (const below of [0, 2]) {
+		upstreamProxy(upstreamPort - below, upstreamTarget - below, fault);
+	}
 	httpProxy(httpPort, gatewayPorts.split(","), fault);
 }

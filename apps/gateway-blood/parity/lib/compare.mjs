@@ -1,6 +1,9 @@
 // Compares one run on gateway A with the same run on gateway B.
+import { verify } from "node:crypto";
+
 import { diffJson } from "./json-tokens.mjs";
 import { Normaliser } from "./normalise.mjs";
+import { SERVICE_ACCOUNT_KEYS } from "./providers.mjs";
 import { isBackgroundKey } from "./state.mjs";
 
 const TTL_SLACK_SECONDS = 3;
@@ -10,6 +13,7 @@ const MIRROR_TTL_SECONDS = 14_400;
 const THROTTLE = "swr:v2:throttle:";
 const MIRROR = "swr:v2:";
 const INDEX = "swr:v2:tables:";
+const TOKEN = "gcp:service-account:access_token:";
 const DEBUG_HEADER = "x-gateway-path";
 
 const clip = (text, length = 400) =>
@@ -76,7 +80,11 @@ export function diffLists(a, b) {
 }
 
 /** The changed lines of a list diff with a little context, ready to print. */
-export function renderDiff(a, b, context = 2) {
+export function renderDiff(
+	a,
+	b,
+	context = Number(process.env.PARITY_CONTEXT ?? 2),
+) {
 	const script = diffLists(a, b);
 	const removed = script.filter(([mark]) => mark === "-");
 	const added = script.filter(([mark]) => mark === "+");
@@ -230,11 +238,59 @@ function compareResponses(out, a, b) {
 	}
 }
 
+/**
+ * An access token lives in process memory for an hour, so the first request that needs one fetches it
+ * and the rest do not. Two sides that served different requests before may differ in who fetches it:
+ * excused when the side that did less with tokens is one that already had one.
+ */
+function excusedToken(a, b) {
+	const effort = ({ tokens, commands }) =>
+		tokens.length +
+		commands.filter(({ args }) => args[1]?.startsWith(TOKEN)).length;
+	const [left, right] = [effort(a), effort(b)];
+	return left !== right && (left < right ? a : b).hadToken;
+}
+
+/** Token requests with the signed statement opened: its claims, and whether the signature holds. */
+function signed(requests) {
+	return requests.map((request) => {
+		const body = request.body
+			.toString("utf8")
+			.replace(
+				/assertion=([^.&]+)\.([^.&]+)\.([^.&]+)/,
+				(_, head, claims, signature) => {
+					const open = (part) =>
+						Buffer.from(part, "base64url").toString("utf8");
+					const valid = verify(
+						"RSA-SHA256",
+						Buffer.from(`${head}.${claims}`),
+						SERVICE_ACCOUNT_KEYS.publicKey,
+						Buffer.from(signature, "base64url"),
+					);
+					const iat = Number(/"iat":(\d+)/.exec(open(claims))?.[1]);
+					const lasting = open(claims).replace(
+						/"exp":(\d+)/,
+						(__, exp) => `"exp":"iat+${Number(exp) - iat}"`,
+					);
+					return `assertion=${open(head)}.${lasting}.${valid ? "valid" : "invalid"}`;
+				},
+			);
+		return { ...request, body: Buffer.from(body) };
+	});
+}
+
 function compareUpstream(out, a, b) {
-	out.equal("upstream", "requests", a.upstream.length, b.upstream.length);
-	for (let i = 0; i < Math.min(a.upstream.length, b.upstream.length); i++) {
-		const [x, y] = [a.upstream[i], b.upstream[i]];
-		const at = a.upstream.length > 1 ? `#${i} ` : "";
+	compareRequests(out, "", a, b, a.upstream, b.upstream);
+	if (!excusedToken(a, b)) {
+		compareRequests(out, "token ", a, b, signed(a.tokens), signed(b.tokens));
+	}
+}
+
+function compareRequests(out, name, a, b, left, right) {
+	out.equal("upstream", `${name}requests`, left.length, right.length);
+	for (let i = 0; i < Math.min(left.length, right.length); i++) {
+		const [x, y] = [left[i], right[i]];
+		const at = `${name}${left.length > 1 ? `#${i} ` : ""}`;
 		out.equal(
 			"upstream",
 			`${at}request line`,
@@ -360,26 +416,85 @@ function withoutMirrors(commands, excused) {
 	return kept;
 }
 
-const render = (side, command) =>
-	`${command.lua ? "  lua " : ""}${command.args
-		.map((arg, index) =>
+/** Limits on tokens per minute and per day, of a provider or of a key. */
+const TOKEN_LIMIT = /^rate_limit:provider_(?:cap|key|key_model):tp[md]:/;
+
+/** Two requests land in one bucket or in two, depending on the second; the sum is what counts. */
+function inOneBucket(side, buckets) {
+	const isKnown = ([start]) => side.normaliser.bucketed(start) !== start;
+	const sum = buckets
+		.filter(isKnown)
+		.reduce((total, [, tokens]) => total + Number(tokens), 0);
+	return [
+		["all buckets", String(sum)],
+		...buckets.filter((bucket) => !isKnown(bucket)),
+	];
+}
+
+/** A key or a value of the main Redis, with what is random or read from the clock left out. */
+const inMain = (side, key, text) =>
+	TOKEN_LIMIT.test(key)
+		? side.normaliser.bucketed(text)
+		: side.normaliser.text(text);
+
+const render = (side, { args, lua, store }) =>
+	`${lua ? "  lua " : ""}${args
+		.map((arg, index) => {
 			// The row itself is compared field by field in the "log" area.
-			command.args[0].toLowerCase() === "lpush" && index === 2
-				? "<log-row>"
-				: command.store === "storage"
-					? side.normaliser.stored(arg)
-					: side.normaliser.text(arg),
-		)
+			if (args[0].toLowerCase() === "lpush" && index === 2) {
+				return "<log-row>";
+			}
+			// Whole seconds left of a life of 2,999, which a millisecond ago were one more.
+			if (args[1]?.startsWith(TOKEN) && /^299[89]$/.test(arg)) {
+				return "<token-life>";
+			}
+			return store === "storage"
+				? side.normaliser.stored(arg)
+				: inMain(side, args[1] ?? "", arg);
+		})
 		.map((arg) => (/^[^\s"]+$/.test(arg) ? arg : JSON.stringify(arg)))
 		.join(" ")}`;
+
+/** Looking up a cached query together with the stamps of its tables. */
+const isCachedRead = (line) =>
+	/^m?get(?: "?drizzle:(?:cache|tables):\S+)+$/i.test(line);
+
+/**
+ * A lookup has no side effect, so lookups with nothing but lookups between them may come in any order.
+ * Each such stretch is sorted; a missing or an extra one still shows.
+ */
+function sortReads(lines) {
+	const sorted = [];
+	let stretch = [];
+	const close = () => {
+		sorted.push(...stretch.sort());
+		stretch = [];
+	};
+	for (const line of lines) {
+		if (isCachedRead(line)) {
+			stretch.push(line);
+		} else {
+			close();
+			sorted.push(line);
+		}
+	}
+	close();
+	return sorted;
+}
 
 /** Cache traffic: looking up, filling and indexing cached queries. */
 const isCache = (line) => /^\s*\S+ "?(?:drizzle|swr):/.test(line);
 
+/** Asking how much of a provider's or a provider key's limit is left, which follows such a lookup. */
+const CAP_KEY = /rate_limit:provider_(?:cap|key|key_model):[^\s"]+/;
+const isConcurrent = (line) =>
+	isCache(line) ||
+	(CAP_KEY.test(line) && !/^\s*(?:zadd|hincrby|p?expire) /i.test(line));
+
 /**
- * TypeScript starts several lookups at once, so in a cold run the order in which their fills reach
- * Redis depends on which Postgres answer lands first. Lines may only swap when they are cache
- * traffic for different keys: everything else keeps its order, and so does each key's own history.
+ * TypeScript starts several lookups at once, one per candidate, so in a cold run the order in which
+ * their fills reach Redis depends on which Postgres answer lands first. Lines may only swap when they
+ * belong to different lookups: everything else keeps its order, and so does each key's own history.
  */
 function onlyConcurrentCacheMoved(a, b) {
 	const sorted = (lines) => [...lines].sort().join("\n");
@@ -390,14 +505,15 @@ function onlyConcurrentCacheMoved(a, b) {
 	if (!fills || sorted(a) !== sorted(b)) {
 		return false;
 	}
-	const effects = (lines) => lines.filter((line) => !isCache(line)).join("\n");
+	const effects = (lines) =>
+		lines.filter((line) => !isConcurrent(line)).join("\n");
 	if (effects(a) !== effects(b)) {
 		return false;
 	}
 	const histories = (lines) => {
 		const byKey = new Map();
-		for (const line of lines.filter(isCache)) {
-			const key = line.trim().split(" ")[1];
+		for (const line of lines.filter(isConcurrent)) {
+			const key = CAP_KEY.exec(line)?.[0] ?? line.trim().split(" ")[1];
 			byKey.set(key, `${byKey.get(key) ?? ""}${line.split(" ")[0]}\n`);
 		}
 		return JSON.stringify([...byKey].sort());
@@ -407,6 +523,7 @@ function onlyConcurrentCacheMoved(a, b) {
 
 function compareCommands(out, a, b, excused) {
 	const isMirror = ({ args }) => args[1]?.startsWith(MIRROR) ?? false;
+	const skipToken = excusedToken(a, b);
 	// Mirror bookkeeping is detached from the request in TypeScript, so it is a list of its own.
 	const lists = [
 		[
@@ -425,12 +542,17 @@ function compareCommands(out, a, b, excused) {
 		const lines = (side) =>
 			withoutMirrors(side.commands, excused)
 				.filter(belongs)
+				.filter(({ args }) => !skipToken || !args[1]?.startsWith(TOKEN))
 				.map((command) => render(side, command));
-		const [left, right] = [lines(a), lines(b)];
-		if (left.join("\n") === right.join("\n")) {
+		const sent = [lines(a), lines(b)];
+		if (sent[0].join("\n") === sent[1].join("\n")) {
 			return "same";
 		}
-		if (onlyConcurrentCacheMoved(left, right)) {
+		const [left, right] = sent.map(sortReads);
+		if (
+			left.join("\n") === right.join("\n") ||
+			onlyConcurrentCacheMoved(left, right)
+		) {
 			return "reordered";
 		}
 		const script = diffLists(left, right);
@@ -510,10 +632,15 @@ function compareMirrorShape(out, a, b) {
 }
 
 function compareState(out, a, b, excused) {
+	const skipToken = excusedToken(a, b);
 	const view = (side) => {
 		const entries = new Map();
 		for (const [key, entry] of side.state) {
-			if (isBackgroundKey(key) || key.startsWith("log_queue_")) {
+			if (
+				isBackgroundKey(key) ||
+				key.startsWith("log_queue_") ||
+				(skipToken && key.startsWith(TOKEN))
+			) {
 				continue;
 			}
 			const suffix = key.startsWith(THROTTLE)
@@ -535,12 +662,15 @@ function compareState(out, a, b, excused) {
 				}
 			}
 			value = withoutPrepared(entry.type, value);
+			if (entry.type === "hash" && TOKEN_LIMIT.test(key)) {
+				value = inOneBucket(side, value);
+			}
 			const text = typeof value === "string" ? value : JSON.stringify(value);
 			entries.set(side.normaliser.text(key), {
 				type: entry.type,
 				value: key.startsWith("storage ")
 					? side.normaliser.stored(text)
-					: side.normaliser.text(text),
+					: inMain(side, key, text),
 				ttl: partial ? undefined : entry.ttl,
 			});
 		}

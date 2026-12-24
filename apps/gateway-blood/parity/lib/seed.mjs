@@ -3,6 +3,7 @@
 import { createHmac } from "node:crypto";
 import { pathToFileURL } from "node:url";
 
+import { FOUR, FOUR_PROVIDERS, textModels } from "./providers.mjs";
 import { pg, WORKTREE } from "./stack.mjs";
 
 const SECRET = "llmgateway-dev-api-key-hash-secret";
@@ -12,6 +13,11 @@ export const ROTATING_TENANTS = 24;
 
 const daysAgo = (days) =>
 	`${new Date(Date.now() - days * 86_400_000).toISOString().slice(0, 10)} 00:00:00.25`;
+const MONTHLY = (limit) => ({
+	period_usage_limit: limit,
+	period_usage_duration_value: 1,
+	period_usage_duration_unit: "month",
+});
 /** Columns per account age; without a date the tenant is almost a year old. */
 const AGES = [
 	{ created_at: daysAgo(0), credits: "5" },
@@ -24,9 +30,12 @@ const hashToken = (value) =>
 	createHmac("sha256", SECRET).update(value).digest("hex");
 
 /**
- * Overrides per tenant: `org`, `project`, `key` are extra columns; `rules` are API key IAM rules;
- * `rateLimit` is an organization rate limit row; `providerKey` adds a BYOK key.
+ * Overrides per tenant: `org`, `project`, `key` are extra columns; `rules` are API key IAM rules, and
+ * `member` and `team` have { columns, rules } of their own; `rateLimits` are rows of the organization's
+ * rate limits, `providerKeys` its own provider keys, `spent` what the API key has cost so far.
  */
+const LOCAL_UPSTREAM = "the scripted provider";
+const OPENAI_KEY = [{ provider: "openai", base_url: LOCAL_UPSTREAM }];
 const SPECIAL = {
 	nocredits: { org: { credits: "0" } },
 	negative: { org: { credits: "-3.5" } },
@@ -56,12 +65,12 @@ const SPECIAL = {
 	noretention: { org: { retention_level: "none" } },
 	hybrid: { project: { mode: "hybrid" } },
 	apikeysmode: { project: { mode: "api-keys" } },
-	byok: { project: { mode: "api-keys" }, providerKey: true },
-	hybridbyok: { project: { mode: "hybrid" }, providerKey: true },
+	byok: { project: { mode: "api-keys" }, providerKeys: OPENAI_KEY },
+	hybridbyok: { project: { mode: "hybrid" }, providerKeys: OPENAI_KEY },
 	enterprise: { org: { plan: "enterprise" } },
 	pro: { org: { plan: "pro" } },
 	orgrpm: {
-		rateLimit: { provider: "openai", model: "gpt-4o-mini", max_rpm: 1 },
+		rateLimits: [{ provider: "openai", model: "gpt-4o-mini", max_rpm: 1 }],
 	},
 	caching: { project: { caching_enabled: true, cache_duration_seconds: 60 } },
 	unicode: {
@@ -69,7 +78,191 @@ const SPECIAL = {
 		project: { name: 'quotes " and \\ slashes' },
 	},
 	invalidate: {},
+	projectspent: { project: { usage_limit: "2" }, spent: "5" },
+	projectperiod: { project: MONTHLY("2"), spent: "5" },
+	projectperiodok: { project: MONTHLY("20"), spent: "5" },
+	memberspent: { member: { columns: { usage_limit: "2" } }, spent: "5" },
+	memberperiod: { member: { columns: MONTHLY("2") }, spent: "5" },
+	memberperiodok: { member: { columns: MONTHLY("20") }, spent: "5" },
+	teamspent: {
+		member: { columns: { role: "developer" } },
+		team: { columns: { usage_limit: "2" } },
+		spent: "5",
+	},
+	developerspent: {
+		org: { default_developer_usage_limit: "2" },
+		member: { columns: { role: "developer" } },
+		spent: "5",
+	},
 };
+
+const [FIRST, SECOND, THIRD] = FOUR_PROVIDERS;
+/** What `auto` may pick: it prefers Anthropic's models. */
+const AUTO_MODELS = textModels
+	.filter(({ providers }) =>
+		providers.some(({ providerId }) => providerId === "anthropic"),
+	)
+	.map(({ id }) => id);
+
+/** Per rule type, a value that lets FOUR and `auto` through and one that stops FOUR. */
+const RULE_VALUES = {
+	allow_models: [
+		{ models: [FOUR.id, ...AUTO_MODELS] },
+		{ models: AUTO_MODELS },
+	],
+	deny_models: [{ models: ["claude-haiku-4-5"] }, { models: [FOUR.id] }],
+	allow_providers: [
+		{ providers: [SECOND, THIRD, "anthropic"] },
+		{ providers: ["groq"] },
+	],
+	deny_providers: [{ providers: [FIRST] }, { providers: FOUR_PROVIDERS }],
+	allow_pricing: [
+		{ pricingType: "paid", maxInputPrice: 0.001, maxOutputPrice: 0.001 },
+		{ maxOutputPrice: 0.0000001 },
+	],
+	deny_pricing: [{ pricingType: "free" }, { pricingType: "paid" }],
+	allow_ip_cidrs: [
+		{ ipCidrs: ["203.0.113.0/24"] },
+		{ ipCidrs: ["198.51.100.0/24", "2001:db8::/32"] },
+	],
+	deny_ip_cidrs: [
+		{ ipCidrs: ["198.51.100.0/24"] },
+		{ ipCidrs: ["203.0.113.7/32"] },
+	],
+};
+const SCOPES = {
+	key: (rules) => ({ rules }),
+	member: (rules) => ({ member: { rules } }),
+	team: (rules) => ({ team: { rules } }),
+};
+
+/** Tenants with one rule each: iam_<scope>_<rule type>_<passes|stops>. */
+export const IAM_TENANTS = {
+	...Object.fromEntries(
+		Object.entries(SCOPES).flatMap(([scope, build]) =>
+			Object.entries(RULE_VALUES).flatMap(([type, [passes, stops]]) => [
+				[`iam_${scope}_${type}_passes`, build([[type, passes]])],
+				[`iam_${scope}_${type}_stops`, build([[type, stops]])],
+			]),
+		),
+	),
+	// Three scopes at once, each of which leaves fewer providers to the next.
+	iam_all_scopes: {
+		team: { rules: [["deny_providers", { providers: [FIRST] }]] },
+		member: { rules: [["deny_providers", { providers: [SECOND] }]] },
+		rules: [["allow_providers", { providers: [FIRST, THIRD] }]],
+	},
+	iam_nothing_left: {
+		team: { rules: [["allow_providers", { providers: [FIRST] }]] },
+		rules: [["deny_providers", { providers: [FIRST] }]],
+	},
+	iam_two_allow_rules: {
+		rules: [
+			["allow_providers", { providers: [SECOND] }],
+			["allow_providers", { providers: [THIRD] }],
+		],
+	},
+	iam_inactive_and_empty: { rules: [["allow_models", {}]] },
+};
+
+const KEY_SETS = {
+	none: [],
+	one: [{ provider: SECOND }],
+	several: [
+		{ provider: SECOND, description: "first" },
+		{ provider: SECOND, description: "second", sort_order: 1 },
+		{ provider: THIRD },
+		{ provider: "anthropic" },
+	],
+	roundrobin: [
+		{ provider: SECOND, selection_strategy: "round_robin" },
+		{ provider: SECOND, selection_strategy: "round_robin" },
+	],
+	foreign: [{ provider: "groq" }],
+	disabled: [{ provider: SECOND, status: "inactive" }],
+	allowed: [{ provider: SECOND, allowed_models: [FOUR.id] }],
+	notallowed: [{ provider: SECOND, allowed_models: ["gpt-4o-mini"] }],
+	baseurl: [
+		{ provider: SECOND, base_url: "https://byok.parity.test/custom/v9" },
+	],
+	region: [
+		{ provider: "alibaba", options: { alibaba_region: "cn-beijing" } },
+		{ provider: "aws-bedrock", options: { aws_bedrock_region: "eu" } },
+	],
+	settings: [
+		{
+			provider: "azure",
+			options: { azure_resource: "customer-resource" },
+		},
+		{
+			provider: "cloudflare",
+			options: { cloudflare_account_id: "f".repeat(32) },
+		},
+		{
+			provider: "google-vertex",
+			options: { google_vertex_project_id: "customer-project" },
+		},
+	],
+	capped: [{ provider: SECOND, max_rpm: 1 }, { provider: THIRD }],
+	modelcapped: [
+		{
+			provider: SECOND,
+			model_rate_limits: JSON.stringify({ [FOUR.id]: { maxRpm: 1 } }),
+		},
+	],
+};
+
+/** Organizations with provider keys of their own: byok_<set> and hybrid_<set>. */
+export const KEY_TENANTS = Object.fromEntries(
+	Object.entries(KEY_SETS).flatMap(([name, providerKeys]) => [
+		[`byok_${name}`, { project: { mode: "api-keys" }, providerKeys }],
+		[`hybrid_${name}`, { project: { mode: "hybrid" }, providerKeys }],
+	]),
+);
+
+const limitOf = (provider, columns) => ({ provider, model: null, ...columns });
+
+/** Organizations whose rate limits per provider and model stop some candidates or all of them. */
+const limitAll = (columns) => ({
+	rateLimits: FOUR_PROVIDERS.map((id) => limitOf(id, columns)),
+});
+
+/** Organizations whose rate limits per provider and model stop some candidates or all of them. */
+export const LIMIT_TENANTS = {
+	limit_first: { rateLimits: [limitOf(FIRST, { max_rpm: 1 })] },
+	limit_model: {
+		rateLimits: [{ provider: null, model: FOUR.id, max_rpm: 1 }],
+	},
+	limit_two: {
+		rateLimits: [
+			limitOf(FIRST, { max_rpm: 1 }),
+			limitOf(SECOND, { max_rpd: 1 }),
+		],
+	},
+	limit_all: limitAll({ max_rpm: 1 }),
+	limit_lax: limitAll({ max_rpm: 1, mode: "lax" }),
+	limit_soft: limitAll({ max_rpm: 1, mode: "soft" }),
+	limit_tokens: limitAll({ max_tpm: 100 }),
+	limit_tokens_day: { rateLimits: [limitOf(FIRST, { max_tpd: 100 })] },
+};
+
+/** A limit all organizations share. The model has a limit nobody else runs into: one request a minute. */
+export const SHARED_LIMIT = textModels.find(
+	({ id, providers }) => providers.length === 3 && id !== FOUR.id,
+).id;
+const GLOBAL_ROWS = [
+	[
+		"rate_limit",
+		{
+			id: "parity-limit-global",
+			organization_id: null,
+			provider: null,
+			model: SHARED_LIMIT,
+			max_rpm: 1,
+			enforcement: "global",
+		},
+	],
+];
 
 export const token = (name) => `parity-token-${name}`;
 export const orgId = (name) => `parity-org-${name}`;
@@ -91,25 +284,30 @@ function upsert(table, row) {
 	};
 }
 
-export async function connectDatabase() {
-	const client = new pg.Client({
-		connectionString: "postgres://postgres:pw@127.0.0.1:6332/db",
-	});
+export async function connectDatabase(connectionString) {
+	const client = new pg.Client({ connectionString });
 	await client.connect();
-	// Runs share their tenants and change some of them, so a second run waits for the first.
-	const { rows } = await client.query(
-		"select pg_try_advisory_lock(7272389) as free",
-	);
-	if (!rows[0].free) {
-		console.log("waiting for another parity run on this database…");
-		await client.query("select pg_advisory_lock(7272389)");
-	}
 	return client;
 }
 
-function tenantRows(name, tenant, stamp) {
+function tenantRows(name, tenant, stamp, secrets) {
 	const stamps = { created_at: stamp, updated_at: stamp };
-	const rows = [
+	const memberId = `parity-member-${name}`;
+	const teamId = `parity-team-${name}`;
+	const rule =
+		(table, owner, prefix) =>
+		([type, value], index) => [
+			table,
+			{
+				id: `parity-${prefix}-${name}-${index}`,
+				...owner,
+				rule_type: type,
+				rule_value: JSON.stringify(value),
+				...stamps,
+			},
+		];
+	const hour = `${new Date().toISOString().slice(0, 13).replace("T", " ")}:00:00`;
+	return [
 		[
 			"user",
 			{
@@ -132,14 +330,32 @@ function tenantRows(name, tenant, stamp) {
 				...tenant.org,
 			},
 		],
+		...(tenant.team
+			? [
+					[
+						"organization_team",
+						{
+							id: teamId,
+							organization_id: orgId(name),
+							name: `Team ${name}`,
+							...stamps,
+							...tenant.team.columns,
+						},
+					],
+				]
+			: []),
 		[
 			"user_organization",
 			{
-				id: `parity-member-${name}`,
+				id: memberId,
 				user_id: `parity-user-${name}`,
 				organization_id: orgId(name),
-				role: "owner",
+				// Only developers can be in a team.
+				...(tenant.team
+					? { role: "developer", team_id: teamId }
+					: { role: "owner" }),
 				...stamps,
+				...tenant.member?.columns,
 			},
 		],
 		[
@@ -163,6 +379,7 @@ function tenantRows(name, tenant, stamp) {
 				token_hash: hashToken(token(name)),
 				token_masked: `${token(name).slice(0, 12)}•••••`,
 				...stamps,
+				...(tenant.spent && { usage: tenant.spent }),
 				...tenant.key,
 				...(tenant.key?.period_usage_limit
 					? {
@@ -171,34 +388,85 @@ function tenantRows(name, tenant, stamp) {
 					: {}),
 			},
 		],
-	];
-	for (const [index, [type, value]] of (tenant.rules ?? []).entries()) {
-		rows.push([
-			"api_key_iam_rule",
-			{
-				id: `parity-rule-${name}-${index}`,
-				api_key_id: `parity-key-${name}`,
-				rule_type: type,
-				rule_value: JSON.stringify(value),
-				...stamps,
-			},
-		]);
-	}
-	if (tenant.rateLimit) {
-		rows.push([
+		...(tenant.spent
+			? [
+					[
+						"api_key_hourly_stats",
+						{
+							id: `parity-hour-${name}`,
+							api_key_id: `parity-key-${name}`,
+							project_id: `parity-project-${name}`,
+							hour_timestamp: hour,
+							cost: tenant.spent,
+						},
+					],
+				]
+			: []),
+		// A developer has to be let into a project by name, and the team, if there is one, as well.
+		...(tenant.team
+			? [
+					[
+						"organization_team_project",
+						{
+							id: `parity-team-project-${name}`,
+							team_id: teamId,
+							project_id: `parity-project-${name}`,
+						},
+					],
+				]
+			: []),
+		...(tenant.team || tenant.member?.columns?.role === "developer"
+			? [
+					[
+						"user_project",
+						{
+							id: `parity-user-project-${name}`,
+							user_organization_id: memberId,
+							project_id: `parity-project-${name}`,
+						},
+					],
+				]
+			: []),
+		...(tenant.rules ?? []).map(
+			rule("api_key_iam_rule", { api_key_id: `parity-key-${name}` }, "rule"),
+		),
+		...(tenant.member?.rules ?? []).map(
+			rule("user_iam_rule", { user_organization_id: memberId }, "member-rule"),
+		),
+		...(tenant.team?.rules ?? []).map(
+			rule("organization_team_iam_rule", { team_id: teamId }, "team-rule"),
+		),
+		...(tenant.rateLimits ?? []).map((limit, index) => [
 			"rate_limit",
 			{
-				id: `parity-limit-${name}`,
+				id: `parity-limit-${name}${index || ""}`,
 				organization_id: orgId(name),
 				...stamps,
-				...tenant.rateLimit,
+				...limit,
 			},
-		]);
-	}
-	return rows;
+		]),
+		...(tenant.providerKeys ?? []).map((key, index) => {
+			const id = `parity-provider-key-${name}${index || ""}`;
+			const secret = `sk-parity-${name}${index || ""}-not-a-real-key`;
+			return [
+				"provider_key",
+				{
+					id,
+					organization_id: orgId(name),
+					token_masked: "sk-parity-•••••",
+					token_hash: hashToken(secret),
+					// The ciphertext uses a fresh IV, so an existing row keeps its own.
+					token_ciphertext:
+						secrets.kept.get(id) ?? secrets.encrypt(secret, id, orgId(name)),
+					...stamps,
+					...key,
+				},
+			];
+		}),
+	];
 }
 
-export async function seed(client, upstreamPort) {
+export async function seed(client, upstreamPort, { isPrivate }) {
 	process.env.GATEWAY_API_KEY_HASH_SECRET ??= SECRET;
 	const { encryptProviderKey } = await import(
 		pathToFileURL(`${WORKTREE}/packages/shared/dist/provider-key-crypto.js`)
@@ -212,49 +480,29 @@ export async function seed(client, upstreamPort) {
 			{ org: AGES[index % AGES.length] },
 		]),
 	);
-	Object.assign(tenants, SPECIAL);
+	Object.assign(tenants, SPECIAL, IAM_TENANTS, KEY_TENANTS, LIMIT_TENANTS);
+	const { rows: existing } = await client.query(
+		`select id, token_ciphertext from "provider_key" where id like 'parity-%'`,
+	);
+	const secrets = {
+		encrypt: encryptProviderKey,
+		kept: new Map(existing.map((row) => [row.id, row.token_ciphertext])),
+	};
 	await client.query("begin");
 	for (const [index, [name, tenant]] of Object.entries(tenants).entries()) {
 		// Postgres prints .5, .123456 or no fraction at all, and each form must survive the caches.
 		const fraction = ["", ".5", ".123456", ".120000", ".000001"][index % 5];
 		const stamp = `2026-01-0${(index % 9) + 1} 10:20:30${fraction}`;
-		const rows = tenantRows(name, tenant, stamp);
-		const after = [];
-		const id = `parity-provider-key-${name}`;
-		// The ciphertext uses a fresh IV, so an existing row is kept as it is.
-		if (
-			tenant.providerKey &&
-			(await client.query('select 1 from "provider_key" where id = $1', [id]))
-				.rowCount === 0
-		) {
-			const secret = `sk-parity-${name}-not-a-real-key`;
-			rows.push([
-				"provider_key",
-				{
-					id,
-					organization_id: orgId(name),
-					provider: "openai",
-					token_ciphertext: encryptProviderKey(secret, id, orgId(name)),
-					token_masked: "sk-parity-•••••",
-					token_hash: hashToken(secret),
-					created_at: stamp,
-					updated_at: stamp,
-				},
-			]);
-		}
-		if (tenant.providerKey) {
-			// Without a base URL a customer's key goes to api.openai.com, not to LLM_OPENAI_BASE_URL.
-			after.push({
-				text: 'update "provider_key" set base_url = $2 where id = $1',
-				values: [id, `http://127.0.0.1:${upstreamPort}`],
-			});
-		}
-		for (const [table, row] of rows) {
+		for (const [table, row] of tenantRows(name, tenant, stamp, secrets)) {
+			if (row.base_url === LOCAL_UPSTREAM) {
+				row.base_url = `http://127.0.0.1:${upstreamPort}`;
+			}
 			await client.query(upsert(table, row));
 		}
-		for (const statement of after) {
-			await client.query(statement);
-		}
+	}
+	// These touch requests of every organization, which other users of a shared database would notice.
+	for (const [table, row] of isPrivate ? GLOBAL_ROWS : []) {
+		await client.query(upsert(table, row));
 	}
 	await client.query("commit");
 }

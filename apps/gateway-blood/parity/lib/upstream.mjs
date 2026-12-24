@@ -1,42 +1,76 @@
-// The scripted OpenAI-compatible upstream. It runs inside the harness, records each request byte for
-// byte, and answers what the current case tells it to.
+// The scripted provider. It runs inside the harness, stands in for every host a gateway calls,
+// records each request byte for byte, and answers what the current case tells it to.
+//
+// A request reaches it in one of three ways, and `target` means the same in all of them: straight to
+// a base URL on this machine; from the TypeScript gateway through lib/preload.mjs, as the provider
+// would get it (https on the second port); or from Blood, which names the whole URL as to a proxy.
 import http from "node:http";
+
+const TOKEN_HOST = "oauth2.googleapis.com";
+
+/** Where a request was going: { scheme, host, path }. */
+function targetOf(req, encrypted) {
+	const absolute = /^(https?):\/\/([^/?]+)(.*)$/is.exec(req.url);
+	return absolute
+		? { scheme: absolute[1], host: absolute[2], path: absolute[3] || "/" }
+		: {
+				scheme: encrypted ? "https" : "http",
+				host: req.headers.host ?? "",
+				path: req.url,
+			};
+}
 
 export class Upstream {
 	constructor(port) {
-		this.port = port;
+		this.ports = [port, port - 2];
 		this.requests = [];
+		this.tokens = [];
 		this.sockets = new Set();
 		this.behaviour = undefined;
 	}
 
 	async start() {
-		this.server = http.createServer((req, res) => this.handle(req, res));
-		this.server.keepAliveTimeout = 620_000;
-		this.server.on("connection", (socket) => {
-			this.sockets.add(socket);
-			socket.on("close", () => this.sockets.delete(socket));
-			socket.on("error", () => {});
+		this.servers = this.ports.map((port, index) => {
+			const server = http.createServer((req, res) =>
+				this.handle(req, res, index === 1),
+			);
+			server.keepAliveTimeout = 620_000;
+			server.on("connection", (socket) => {
+				this.sockets.add(socket);
+				socket.on("close", () => this.sockets.delete(socket));
+				socket.on("error", () => {});
+			});
+			return { server, port };
 		});
-		await new Promise((resolve, reject) => {
-			this.server.once("error", reject);
-			this.server.listen(this.port, "127.0.0.1", resolve);
-		});
+		await Promise.all(
+			this.servers.map(
+				({ server, port }) =>
+					new Promise((resolve, reject) => {
+						server.once("error", reject);
+						server.listen(port, "127.0.0.1", resolve);
+					}),
+			),
+		);
 	}
 
-	handle(req, res) {
+	handle(req, res, encrypted) {
+		const target = targetOf(req, encrypted);
 		const record = {
 			method: req.method,
-			url: req.url,
+			url: `${target.scheme}://${target.host}${target.path}`,
 			httpVersion: req.httpVersion,
 			headers: [],
 			body: Buffer.alloc(0),
 			gatewayHungUp: false,
+			at: Date.now(),
 		};
 		for (let i = 0; i < req.rawHeaders.length; i += 2) {
 			record.headers.push([req.rawHeaders[i], req.rawHeaders[i + 1]]);
 		}
-		const attempt = this.requests.push(record) - 1;
+		// Access tokens are cached for an hour, so their exchange belongs to no particular attempt.
+		const isToken = target.host === TOKEN_HOST;
+		const attempt = isToken ? 0 : this.requests.length;
+		(isToken ? this.tokens : this.requests).push(record);
 		const chunks = [];
 		req.on("data", (chunk) => chunks.push(chunk));
 		req.on("error", () => {});
@@ -52,12 +86,14 @@ export class Upstream {
 			} catch {
 				json = {};
 			}
-			const script = this.behaviour;
+			const script = isToken ? this.tokenAnswer : this.behaviour;
 			const answer = Array.isArray(script)
 				? script[Math.min(attempt, script.length - 1)]
 				: script;
+			// Answers look at the path as the provider would see it.
+			req.url = target.path;
 			try {
-				await answer({ req, res, json, record });
+				await answer({ req, res, json, record, target });
 			} catch (error) {
 				record.scriptError = String(error);
 				res.destroy();
@@ -65,15 +101,18 @@ export class Upstream {
 		});
 	}
 
-	begin(behaviour) {
+	begin(behaviour, tokenAnswer) {
 		this.requests = [];
+		this.tokens = [];
 		this.behaviour = behaviour;
+		this.tokenAnswer = tokenAnswer;
 	}
 
 	take() {
-		const taken = this.requests;
+		const { requests, tokens } = this;
 		this.requests = [];
-		return taken;
+		this.tokens = [];
+		return { requests, tokens };
 	}
 
 	/** Drops pooled connections, so both gateways meet the same connection state. */
@@ -85,13 +124,18 @@ export class Upstream {
 
 	/** Connection refused: nothing listens until `start` runs again. */
 	async refuse() {
-		const closed = new Promise((resolve) => this.server.close(resolve));
+		const closed = Promise.all(
+			this.servers.map(
+				({ server }) => new Promise((resolve) => server.close(resolve)),
+			),
+		);
 		this.dropConnections();
 		await closed;
+		this.servers = undefined;
 	}
 
 	async stop() {
-		if (this.server?.listening) {
+		if (this.servers) {
 			await this.refuse();
 		}
 	}
