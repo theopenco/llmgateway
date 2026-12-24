@@ -11,7 +11,7 @@ export const PROJECT_DESCRIPTION_MAX = 2000;
 export const PROJECT_INSTRUCTIONS_MAX = 20000;
 // Matches the API's per-file text limit (500k chars) for text uploads.
 export const PROJECT_FILE_MAX_BYTES = 500_000;
-// Binary uploads (PDF, Excel) are sent as base64 and extracted server-side.
+// Binary uploads (PDF) are sent as base64 and extracted server-side.
 export const PROJECT_BINARY_FILE_MAX_BYTES = 10_000_000;
 export const PROJECT_MEMORY_MAX = 1000;
 

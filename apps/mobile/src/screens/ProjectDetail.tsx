@@ -247,8 +247,8 @@ export function ProjectDetail({
 					</ListSection>
 				) : (
 					<Text style={styles.muted}>
-						Add PDFs, spreadsheets, text, or code up to 10 MB, and every
-						conversation here can draw on them.
+						Add PDFs, CSV, text, or code up to 10 MB, and every conversation
+						here can draw on them.
 					</Text>
 				)}
 			</View>
