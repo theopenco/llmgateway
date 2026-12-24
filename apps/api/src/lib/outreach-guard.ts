@@ -355,7 +355,10 @@ async function loadMailEvents(
 		...recipientKeys,
 		...accounts.flatMap((a) => a.emails.map(mailboxKey)),
 	]);
-	const domains = [...new Set([...keys].flatMap(mailboxDomains))];
+	const companyDomains = accounts.flatMap((a) => a.domain ?? []);
+	const domains = [
+		...new Set([...[...keys].flatMap(mailboxDomains), ...companyDomains]),
+	];
 	const accountIds = accounts.map((a) => a.id);
 	// Names everyone it went to, on mail we sent from a CRM mailbox.
 	const mailedLine = sql<string | null>`case
@@ -425,7 +428,6 @@ async function loadMailEvents(
 			),
 		db.query.crmIntegration.findMany({ where: { provider: "gmail" } }),
 	]);
-	const companyDomains = accounts.flatMap((a) => a.domain ?? []);
 	const atCompany = (contact: string) =>
 		keys.has(contact) ||
 		companyDomains.some(
@@ -440,7 +442,7 @@ async function loadMailEvents(
 	for (const t of touches) {
 		const email = t.sentTo ?? t.prospectEmail;
 		const contact = email ? mailboxKey(email) : null;
-		if (contact && keys.has(contact)) {
+		if (contact && atCompany(contact)) {
 			events.push({
 				at: t.at,
 				direction: t.kind === "reply" ? "in" : "out",
@@ -459,10 +461,7 @@ async function loadMailEvents(
 				),
 			),
 		];
-		if (
-			accountIds.includes(a.accountId) ||
-			contacts.some((contact) => recipientKeys.has(contact))
-		) {
+		if (accountIds.includes(a.accountId) || contacts.some(atCompany)) {
 			events.push({
 				at: a.at,
 				direction: a.ref?.startsWith(GMAIL_INBOUND_REF) ? "in" : "out",

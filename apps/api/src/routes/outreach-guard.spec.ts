@@ -3315,6 +3315,43 @@ describe("outreach send guard", () => {
 				);
 			});
 
+			it("counts a colleague in Cc on another company's CRM email", async () => {
+				await setUp([]);
+				await seedAccount({
+					id: "initech.dev",
+					name: "Initech",
+					stage: "lead",
+					contact: "cto@initech.dev",
+				});
+				const mailed = await crmMail("globex.dev", {
+					to: [THEM],
+					cc: ["ops@initech.dev"],
+				});
+				expect(mailed.status).toBe(200);
+				fakeGmail([]);
+				const other = await prospect("cto@initech.dev", "Initech");
+				const res = await growthSend(other.id);
+				expect(res.status).toBe(409);
+				expect(await messageOf(res)).toContain(
+					"ops@initech.dev at Initech was emailed on",
+				);
+			});
+
+			it("counts a Growth email to a colleague the account does not list", async () => {
+				const target = await setUp([]);
+				const colleague = await prospect("ops@globex.dev", "Globex ops");
+				await db.insert(tables.growthTouch).values({
+					prospectId: colleague.id,
+					kind: "sent",
+					contactEmail: "ops@globex.dev",
+				});
+				const res = await growthSend(target.id);
+				expect(res.status).toBe(409);
+				expect(await messageOf(res)).toContain(
+					"ops@globex.dev at Globex was emailed on",
+				);
+			});
+
 			it("keeps everyone a CRM email went to once Gmail no longer shows it", async () => {
 				const target = await setUp([]);
 				const mailed = await crmMail("globex.dev", {
