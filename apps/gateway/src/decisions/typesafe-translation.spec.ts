@@ -3,10 +3,12 @@ import { describe, expect, it } from "vitest";
 
 import {
 	fromTypeSafeResponse,
+	loadClefImages,
 	loadPerplexityImages,
 	loadTypeSafeAssets,
 	MAX_PERPLEXITY_DECISION_IMAGES,
 	MAX_TYPESAFE_IMAGES,
+	planClefImages,
 	planPerplexityImages,
 	planTypeSafeImages,
 	toPerplexityDecisionRequest,
@@ -397,5 +399,48 @@ describe("perplexity translation", () => {
 				),
 			),
 		).toThrow(`at most ${MAX_PERPLEXITY_DECISION_IMAGES} images`);
+	});
+});
+
+describe("clef translation", () => {
+	it("numbers images and accepts only embedded formats Clef reads", () => {
+		expect(planClefImages(imageInput(["first", "second"])).refs).toEqual([
+			"[image 1]",
+			"[image 2]",
+		]);
+		expect(() =>
+			planClefImages(imageInput(["data:image/gif;base64,R0lG"])),
+		).toThrow("PNG, JPEG and WebP");
+		expect(() =>
+			planClefImages(
+				imageInput(
+					Array.from({ length: MAX_TYPESAFE_IMAGES + 1 }, () => "url"),
+				),
+			),
+		).toThrow(`at most ${MAX_TYPESAFE_IMAGES} images`);
+	});
+
+	it("limits images to 4 MB each and 16 MB in total", async () => {
+		const limits: number[] = [];
+		// 3.75 MiB decoded.
+		const data = "A".repeat(5 * 1024 * 1024);
+		const load = (count: number) =>
+			loadClefImages(
+				Array.from({ length: count }, () => "url"),
+				async (_url, maxSizeMB) => {
+					limits.push(maxSizeMB);
+					return { data, mimeType: "image/jpg" };
+				},
+			);
+
+		const images = await load(4);
+		expect(images[0].content_type).toBe("image/jpeg");
+		expect(limits).toEqual([4, 4, 4, 4]);
+
+		limits.length = 0;
+		await load(5);
+		// Four images leave 1 MB of the total for the fifth.
+		expect(limits[4]).toBeLessThanOrEqual(1);
+		await expect(load(6)).rejects.toThrow("at most 16MB");
 	});
 });

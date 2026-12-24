@@ -64,7 +64,12 @@ describe("decisions", () => {
 	async function seedProviderKey(
 		suffix: string,
 		provider:
-			"openai" | "typesafe" | "azure" | "google-ai-studio" | "perplexity",
+			| "openai"
+			| "typesafe"
+			| "azure"
+			| "google-ai-studio"
+			| "perplexity"
+			| "cloudflare",
 	) {
 		await db.insert(tables.providerKey).values({
 			id: `provider-key-${suffix}`,
@@ -566,6 +571,181 @@ describe("decisions", () => {
 		});
 		// Input tokens only; DeepInfra does not bill output tokens.
 		expect(Number(log?.cost)).toBeCloseTo(441 * 0.042e-6, 12);
+	});
+
+	test("/v1/decisions serves Clef on Cloudflare's run route", async () => {
+		await seedApiKey("decisions-clef");
+		await seedProviderKey("decisions-clef", "cloudflare");
+
+		const res = await postDecision("decisions-clef", {
+			model: "cloudflare/clef-2",
+			input: "Checkout is down for all EU customers since 09:00.",
+			questions: QUESTIONS,
+		});
+
+		const json = await res.json();
+		expect(res.status, JSON.stringify(json)).toBe(200);
+		expect(json.model).toBe("cloudflare/clef-2");
+		expect(json.answers).toEqual([
+			expect.objectContaining({ type: "choice", choice: "billing" }),
+			{ type: "predicate", name: "urgency", probability: 0.01 },
+			expect.objectContaining({ type: "score", score: 2 }),
+		]);
+		expect(json.usage).toMatchObject({ input_tokens: 441, output_tokens: 69 });
+
+		const logs = await waitForLogs(1);
+		const log = logs.find((l) => l.usedModel === "cloudflare/clef-2");
+		expect(log?.hasError).toBe(false);
+		expect(log?.usedModelMapping).toBe("@cf/cloudflare/clef-2");
+		expect(log?.upstreamRequest).toMatchObject({
+			model: "clef-2",
+			state: "Checkout is down for all EU customers since 09:00.",
+		});
+		expect(log?.promptTokens).toBe("441");
+		expect(log?.estimatedCost).toBe(false);
+		// Input tokens only; Cloudflare does not bill output tokens.
+		expect(Number(log?.cost)).toBeCloseTo(441 * 0.24e-6, 12);
+	});
+
+	test("/v1/decisions sends Clef images inline and marks their place", async () => {
+		await seedApiKey("decisions-clef-image");
+		await seedProviderKey("decisions-clef-image", "cloudflare");
+
+		const image = (type: string, data: string) => ({
+			type: "input_image",
+			image_url: `data:${type};base64,${data}`,
+		});
+		const res = await postDecision("decisions-clef-image", {
+			model: "clef-2",
+			input: [
+				{
+					role: "user",
+					content: [
+						{ type: "input_text", text: "Before:" },
+						image("image/webp", "UklGRg=="),
+						{ type: "input_text", text: "After:" },
+						image("image/png", "iVBORw0KGgo="),
+					],
+				},
+			],
+			questions: [QUESTIONS[1]],
+		});
+
+		const json = await res.json();
+		expect(res.status, JSON.stringify(json)).toBe(200);
+		const [log] = await waitForLogs(1);
+		expect(log.upstreamRequest).toMatchObject({
+			state: "Before:\n[image 1]\nAfter:\n[image 2]",
+			images: [
+				{ content_type: "image/webp", base64: "UklGRg==" },
+				{ content_type: "image/png", base64: "iVBORw0KGgo=" },
+			],
+		});
+	});
+
+	test.each([
+		{ status: 422, clientStatus: 422, message: "AiError: Clef rejected this" },
+		{
+			status: 429,
+			clientStatus: 502,
+			message: "The request failed on your own cloudflare provider key.",
+		},
+	])(
+		"/v1/decisions unwraps Cloudflare's $status error",
+		async ({ status, clientStatus, message }) => {
+			await seedApiKey("decisions-clef-error");
+			await seedProviderKey("decisions-clef-error", "cloudflare");
+
+			const res = await postDecision("decisions-clef-error", {
+				model: "cloudflare/clef-2",
+				input: `TRIGGER_STATUS_${status}`,
+				questions: [QUESTIONS[1]],
+			});
+
+			const json = await res.json();
+			expect(res.status, JSON.stringify(json)).toBe(clientStatus);
+			expect(json).toEqual({
+				error: expect.objectContaining({
+					message: expect.stringContaining(message),
+				}),
+			});
+			const [log] = await waitForLogs(1);
+			expect(log.hasError).toBe(true);
+			expect(Number(log.cost)).toBe(0);
+		},
+	);
+
+	test("/v1/decisions calls Clef on the key's own Cloudflare account", async () => {
+		const accountId = "0123456789abcdef".repeat(2);
+		await seedApiKey("decisions-clef-account");
+		await db.insert(tables.providerKey).values({
+			id: "provider-key-decisions-clef-account",
+			...encryptProviderKeyForStorage(
+				"cloudflare-token",
+				"provider-key-decisions-clef-account",
+				"org-id",
+			),
+			provider: "cloudflare",
+			organizationId: "org-id",
+			options: { cloudflare_account_id: accountId },
+		});
+		const originalFetch = globalThis.fetch;
+		const upstreamUrls: string[] = [];
+		const fetch = vi
+			.spyOn(globalThis, "fetch")
+			.mockImplementation(async (input, init) => {
+				const url = input instanceof Request ? input.url : input.toString();
+				if (!url.startsWith("https://api.cloudflare.com/")) {
+					return await originalFetch(input, init);
+				}
+				upstreamUrls.push(url);
+				return Response.json({
+					result: {
+						model: "clef-2",
+						answers: { urgency: { type: "noul", noul: 0.9 } },
+						usage: { input_tokens: 100, output_tokens: 0 },
+					},
+					success: true,
+					errors: [],
+					messages: [],
+				});
+			});
+		try {
+			const res = await postDecision("decisions-clef-account", {
+				model: "cloudflare/clef-2",
+				input: "hello",
+				questions: [QUESTIONS[1]],
+			});
+			expect(res.status).toBe(200);
+			expect(upstreamUrls).toEqual([
+				`https://api.cloudflare.com/client/v4/accounts/${accountId}/ai/run/@cf/cloudflare/clef-2`,
+			]);
+		} finally {
+			fetch.mockRestore();
+		}
+	});
+
+	test("/v1/decisions reports a Cloudflare key without an account id as a 400", async () => {
+		await seedApiKey("decisions-clef-no-account");
+		await db.insert(tables.providerKey).values({
+			id: "provider-key-decisions-clef-no-account",
+			...encryptProviderKeyForStorage(
+				"cloudflare-token",
+				"provider-key-decisions-clef-no-account",
+				"org-id",
+			),
+			provider: "cloudflare",
+			organizationId: "org-id",
+		});
+
+		const res = await postDecision("decisions-clef-no-account", {
+			model: "cloudflare/clef-2",
+			input: "hello",
+			questions: [QUESTIONS[1]],
+		});
+
+		expect(res.status).toBe(400);
+		expect((await res.json()).error.message).toContain("account ID");
 	});
 
 	test("/v1/decisions serves gpt-6-luna-decisions via Azure's OpenAI route", async () => {

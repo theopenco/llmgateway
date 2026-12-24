@@ -269,6 +269,14 @@ describe("airside decision listings", () => {
 			});
 		expect(withImage(10)).toBe(withImage(4_000_000));
 		expect(withImage(10)).toBeGreaterThan(765);
+
+		const withClefImage = (bytes: number) =>
+			estimateInputTokens({
+				state: "[image 1]",
+				images: [{ content_type: "image/png", base64: "A".repeat(bytes) }],
+			});
+		expect(withClefImage(10)).toBe(withClefImage(4_000_000));
+		expect(withClefImage(10)).toBeGreaterThan(765);
 	});
 
 	test("is not served on chat completions or /v1/systemone", async () => {

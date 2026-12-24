@@ -19,12 +19,14 @@ import {
 } from "./gcp-access-token.js";
 import {
 	getAzureFoundryBaseUrl,
+	getCloudflareWorkersAiBaseUrl,
 	resolveAzureBaseUrl,
 	getDecisionsUpstreamPath,
 	getGoogleVertexPublisherModelPath,
 	getOpenAiV1Prefix,
 	getProviderDefaultBaseUrl,
 	getProviderEndpoint,
+	getSystemOneModel,
 	ProviderConfigError,
 	getDecisionWireFormat,
 } from "./get-provider-endpoint.js";
@@ -370,7 +372,12 @@ function getValidationBaseUrl(
 		(provider === "azure"
 			? resolveAzureBaseUrl({ providerKeyOptions, skipEnvVars: true })
 			: (providerKeyOptions?.env_config?.baseUrl ??
-				getProviderDefaultBaseUrl(provider)));
+				(provider === "cloudflare"
+					? getCloudflareWorkersAiBaseUrl(
+							providerKeyOptions?.env_config?.accountId ??
+								providerKeyOptions?.cloudflare_account_id,
+						)
+					: getProviderDefaultBaseUrl(provider))));
 	if (!resolved) {
 		throw new Error(`Provider ${provider} requires a base URL`);
 	}
@@ -595,11 +602,15 @@ export async function validateProviderKey(
 				azureResource && !providerKeyOptions?.env_config?.baseUrl
 					? getAzureFoundryBaseUrl(azureResource)
 					: getValidationBaseUrl(provider, baseUrl, providerKeyOptions),
-				getDecisionsUpstreamPath(provider, decisionWireFormat),
+				getDecisionsUpstreamPath(
+					provider,
+					decisionWireFormat,
+					validationModel.externalId,
+				),
 			);
 			const instructions = "Is this a greeting?";
 			payload = {
-				model: validationModel.externalId,
+				model: getSystemOneModel(provider, validationModel.externalId),
 				[decisionWireFormat === "system-one" ? "state" : "input"]: "Hello",
 				questions:
 					decisionWireFormat === "openai"

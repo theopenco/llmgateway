@@ -221,17 +221,18 @@ async function loadDecisionImages(
 	loadImage: DecisionImageLoader,
 	formats: Record<string, string>,
 	usedBase64MB = 0,
+	maxImageMB = MAX_TYPESAFE_IMAGE_MB,
+	maxTotalBase64MB = MAX_TYPESAFE_IMAGE_BASE64_MB,
 ): Promise<{ data: string; mimeType: string }[]> {
 	const images: { data: string; mimeType: string }[] = [];
 	for (const url of urls) {
-		const remainingBase64MB = MAX_TYPESAFE_IMAGE_BASE64_MB - usedBase64MB;
+		const remainingBase64MB = maxTotalBase64MB - usedBase64MB;
 		const remainingMB = remainingBase64MB / BASE64_PER_DECODED_BYTE;
 		// One decimal keeps size errors readable ("the 6.2MB limit").
-		const limitMB =
-			Math.floor(Math.min(MAX_TYPESAFE_IMAGE_MB, remainingMB) * 10) / 10;
+		const limitMB = Math.floor(Math.min(maxImageMB, remainingMB) * 10) / 10;
 		if (limitMB <= 0) {
 			throw badRequest(
-				`Images in one request may total at most ${MAX_TYPESAFE_TOTAL_IMAGE_MB}MB.`,
+				`Images in one request may total at most ${maxTotalBase64MB / BASE64_PER_DECODED_BYTE}MB.`,
 			);
 		}
 		const image = await loadImage(url, limitMB);
@@ -533,11 +534,49 @@ export async function loadPerplexityImages(
 		loadImage,
 		PERPLEXITY_IMAGE_FORMATS,
 	);
-	return images.map(({ data, mimeType }) => {
-		// `image/jpg` is not a registered type; send the canonical one.
-		const type = mimeType.toLowerCase();
-		return `data:${type === "image/jpg" ? "image/jpeg" : type};base64,${data}`;
-	});
+	return images.map(
+		({ data, mimeType }) =>
+			`data:${canonicalImageType(mimeType)};base64,${data}`,
+	);
+}
+
+/** `image/jpg` is not a registered type; upstreams want `image/jpeg`. */
+function canonicalImageType(mimeType: string): string {
+	const type = mimeType.toLowerCase();
+	return type === "image/jpg" ? "image/jpeg" : type;
+}
+
+/** Cloudflare's decoded size limits for Clef: one image, and all of them. */
+const MAX_CLEF_IMAGE_MB = 4;
+const MAX_CLEF_TOTAL_IMAGE_MB = 16;
+
+/**
+ * Plans the `input_image` parts of a Clef request. Clef reads `images` before
+ * the state, so numbered references keep each image's place in the text.
+ */
+export function planClefImages(input: DecisionInput): TypeSafeImagePlan {
+	const urls = inputImageUrls(input);
+	checkImageUrls(urls, MAX_TYPESAFE_IMAGES, PERPLEXITY_IMAGE_FORMATS);
+	return { urls, refs: urls.map((_url, index) => `[image ${index + 1}]`) };
+}
+
+/** Loads images as Clef's inline `images`; it rejects http(s) URLs. */
+export async function loadClefImages(
+	urls: string[],
+	loadImage: DecisionImageLoader,
+): Promise<{ content_type: string; base64: string }[]> {
+	const images = await loadDecisionImages(
+		urls,
+		loadImage,
+		PERPLEXITY_IMAGE_FORMATS,
+		0,
+		MAX_CLEF_IMAGE_MB,
+		MAX_CLEF_TOTAL_IMAGE_MB * BASE64_PER_DECODED_BYTE,
+	);
+	return images.map(({ data, mimeType }) => ({
+		content_type: canonicalImageType(mimeType),
+		base64: data,
+	}));
 }
 
 /**
@@ -586,7 +625,7 @@ export function toPerplexityDecisionRequest(
 	};
 }
 
-function asRecord(value: unknown): Record<string, unknown> {
+export function asRecord(value: unknown): Record<string, unknown> {
 	return value && typeof value === "object" && !Array.isArray(value)
 		? (value as Record<string, unknown>)
 		: {};

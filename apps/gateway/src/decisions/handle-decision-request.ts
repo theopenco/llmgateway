@@ -87,6 +87,7 @@ import { validateModelOutput } from "@/lib/validate-model-output.js";
 
 import {
 	getAzureFoundryBaseUrl,
+	getCloudflareWorkersAiBaseUrl,
 	getProviderDefaultBaseUrl,
 	getProviderHeaders,
 	getUpstreamRequestId,
@@ -94,6 +95,7 @@ import {
 	providerKeyLabel,
 	readProviderKey,
 	getDecisionWireFormat,
+	ProviderConfigError,
 } from "@llmgateway/actions";
 import { shortid } from "@llmgateway/db";
 import {
@@ -105,6 +107,8 @@ import {
 	type Provider,
 } from "@llmgateway/models";
 import { getClientIpFromRequest } from "@llmgateway/shared/client-ip";
+
+import { asRecord } from "./typesafe-translation.js";
 
 import type { RoutingAttempt } from "@/chat/tools/retry-with-fallback.js";
 import type { RequestVideo } from "@/lib/video-hash.js";
@@ -309,11 +313,13 @@ export function estimateInputTokens(body: Record<string, unknown>): number {
 	const text = JSON.stringify(
 		body,
 		function (this: Record<string, unknown>, key, value: unknown) {
-			// `image_url` on the OpenAI shape, `data_base64` on a System One asset.
+			// `image_url` on the OpenAI shape, `data_base64` on a System One asset,
+			// `base64` on a Clef image.
 			if (
 				(key === "image_url" ||
 					key === "data_base64" ||
-					(key === "data" && typeof this.mime_type === "string")) &&
+					(key === "data" && typeof this.mime_type === "string") ||
+					(key === "base64" && typeof this.content_type === "string")) &&
 				typeof value === "string"
 			) {
 				images++;
@@ -335,6 +341,28 @@ function toAzureFoundryBaseUrl(resource: string): string {
 			message: `Invalid Azure resource "${resource}": must be 1-64 letters, digits, or hyphens`,
 		});
 	}
+}
+
+/** Reports a provider key without a valid account id as a 400, as chat does. */
+function toCloudflareBaseUrl(
+	accountId: string | undefined,
+	byok: boolean,
+): string {
+	try {
+		return getCloudflareWorkersAiBaseUrl(accountId);
+	} catch (error) {
+		if (byok && error instanceof ProviderConfigError) {
+			throw new HTTPException(400, { message: error.message });
+		}
+		throw error;
+	}
+}
+
+/** First error message in Cloudflare's API envelope (`{ errors: [...] }`). */
+function cloudflareErrorMessage(body: unknown): string | undefined {
+	const { errors } = asRecord(body);
+	const { message } = asRecord(Array.isArray(errors) ? errors[0] : undefined);
+	return typeof message === "string" ? message : undefined;
 }
 
 async function assertCreditsAvailable(
@@ -845,7 +873,16 @@ export async function handleDecisionRequest(
 				variant: envVariant,
 			}) ??
 			regionBaseUrl ??
-			getProviderDefaultBaseUrl(providerId);
+			(providerId === "cloudflare"
+				? toCloudflareBaseUrl(
+						providerKeyInner?.options?.cloudflare_account_id ??
+							getCredentialSetting("cloudflare", "accountId", credential, {
+								configIndex,
+								variant: envVariant,
+							}),
+						providerKeyInner !== undefined,
+					)
+				: getProviderDefaultBaseUrl(providerId));
 		if (!resolvedBaseUrl) {
 			throw new HTTPException(500, {
 				message: `No base URL set for provider: ${providerId}`,
@@ -1334,11 +1371,15 @@ export async function handleDecisionRequest(
 					);
 				}
 
+				const errorBody =
+					(providerId === "cloudflare"
+						? cloudflareErrorMessage(upstreamJson)
+						: undefined) ?? upstreamJson;
 				const normalizedUpstreamError: Record<string, unknown> = {
 					error: {
 						message:
-							typeof upstreamJson === "string"
-								? upstreamJson
+							typeof errorBody === "string"
+								? errorBody
 								: (upstreamResponse.statusText ?? "Upstream error"),
 						type: "upstream_error",
 						param: null,
@@ -1347,8 +1388,8 @@ export async function handleDecisionRequest(
 				};
 
 				return c.json(
-					upstreamJson && typeof upstreamJson === "object"
-						? upstreamJson
+					errorBody && typeof errorBody === "object"
+						? errorBody
 						: normalizedUpstreamError,
 					status as 400 | 401 | 403 | 404 | 410 | 429 | 500 | 502 | 503 | 504,
 				);
