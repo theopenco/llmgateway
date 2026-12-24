@@ -9,6 +9,11 @@
 			"types": "./dist/index.d.ts",
 			"import": "./dist/index.js",
 			"default": "./dist/index.js"
+		},
+		"./image-format": {
+			"types": "./dist/image-format.d.ts",
+			"import": "./dist/image-format.js",
+			"default": "./dist/image-format.js"
 		}
 	},
 	"module": "./dist/index.js",

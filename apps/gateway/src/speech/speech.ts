@@ -262,6 +262,7 @@ async function downloadDashScopeAudio(
 			const audioResponse = await fetchProviderIssuedUrl(
 				toHttpsDashScopeResultUrl(audioUrl),
 				{ signal: createCombinedSignal(controller) },
+				"long",
 			);
 			if (audioResponse.ok) {
 				const bytes = Buffer.from(await audioResponse.arrayBuffer());
@@ -275,6 +276,7 @@ async function downloadDashScopeAudio(
 					out = bytes;
 				}
 			} else {
+				await audioResponse.body?.cancel();
 				downloadStatusCode = audioResponse.status;
 				downloadError = `Audio download failed with status ${audioResponse.status}`;
 			}
@@ -1657,6 +1659,7 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 						signal: fetchSignal,
 					},
 					attempt.tenantBaseUrl,
+					"long",
 				);
 				const unexpectedAudioType =
 					isEncodedPassthrough && isNonAudioSpeechResponse(upstreamResponse);
