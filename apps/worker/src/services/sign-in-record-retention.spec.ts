@@ -104,9 +104,10 @@ describe("sign-in records", () => {
 		const old = new Date("2024-11-01T00:00:00Z");
 		const recent = new Date("2025-01-10T00:00:00Z");
 
-		async function blockedAt(createdAt: Date) {
+		async function blockedAt(createdAt: Date, unblockedAt?: Date) {
 			await db.insert(tables.organizationBlock).values({
 				createdAt,
+				unblockedAt,
 				organizationId: ORG_ID,
 				category: "other",
 				internalComment: "Test",
@@ -157,11 +158,37 @@ describe("sign-in records", () => {
 		});
 
 		test("counts from the latest deactivation", async () => {
-			await blockedAt(new Date("2024-11-02T00:00:00Z"));
+			await blockedAt(
+				new Date("2024-11-02T00:00:00Z"),
+				new Date("2025-03-01T00:00:00Z"),
+			);
 			await blockedAt(new Date("2025-06-01T00:00:00Z"));
 			expect(await cleanupExpiredSignInRecords(now)).toBe(1);
 			expect(await left()).toContain("192.0.2.3");
 		});
+
+		// An unblock adds a member it cannot restore to the list of the block that
+		// still holds them, also from there to a third one.
+		test.each([
+			["expired", "2024-12-19T00:00:00Z", ["192.0.2.2", "192.0.2.4"]],
+			[
+				"not expired",
+				"2024-12-21T00:00:00Z",
+				["192.0.2.2", "192.0.2.3", "192.0.2.4"],
+			],
+		])(
+			"counts from the first block of a member passed to later ones: %s",
+			async (_name, first, kept) => {
+				await blockedAt(new Date(first), new Date("2025-08-01T00:00:00Z"));
+				await blockedAt(
+					new Date("2025-06-01T00:00:00Z"),
+					new Date("2025-09-01T00:00:00Z"),
+				);
+				await blockedAt(new Date("2025-07-01T00:00:00Z"));
+				await cleanupExpiredSignInRecords(now);
+				expect(await left()).toEqual(kept);
+			},
+		);
 
 		test("counts from the last use without a known deactivation date", async () => {
 			expect(await cleanupExpiredSignInRecords(now)).toBe(2);
