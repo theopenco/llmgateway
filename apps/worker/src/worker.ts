@@ -2071,7 +2071,11 @@ export async function batchProcessLogs(): Promise<number> {
 								: new Decimal(0);
 						await deductFromPlanPool(orgId, pool, take, premiumTake);
 						remaining = remaining.minus(take);
-						remainingPremium = remainingPremium.minus(premiumTake);
+						// The chat pool pays for other usage first, then for premium.
+						remainingPremium = Decimal.min(
+							remainingPremium.minus(premiumTake),
+							remaining,
+						);
 					}
 					return {
 						remaining: remaining.plus(premiumOverflow).plus(dailyOverflow),

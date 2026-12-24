@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { setTimeout as sleep } from "node:timers/promises";
 
 import { Decimal } from "decimal.js";
 import { HTTPException } from "hono/http-exception";
@@ -737,18 +738,21 @@ async function checkWalletCap(org: SpendCapOrg): Promise<SpendLimitResult> {
 
 /**
  * Like `assertSpendLimit`, for a wallet that cannot cover its request: refuses
- * it with `enforce`, and returns what to report with `shadow`.
+ * it with `enforce`, and returns what to report with `shadow`. A `knownCap` is
+ * not read again: that read could fail open and lose a cap that is reached.
  */
 async function judgeShortfall(
 	c: Pick<Context, "header">,
 	org: SpendCapOrg,
 	shortfallUsd = 0,
+	knownCap?: SpendLimitResult,
 ): Promise<ShadowOutcome | undefined> {
 	if (shortfallUsd <= 0) {
 		return undefined;
 	}
 	const mode = getSpendHoldMode();
-	const { allowed, period, retryAfter } = await checkWalletCap(org);
+	const { allowed, period, retryAfter } =
+		knownCap ?? (await checkWalletCap(org));
 	if (allowed) {
 		return undefined;
 	}
@@ -820,37 +824,57 @@ function roundUsd(value: Decimal.Value): Decimal {
 	return new Decimal(value).toDecimalPlaces(6);
 }
 
+/** How often a wallet's holds are read again until they fit its balance. */
+const HOLDS_POLL_MS = 25;
+
 /**
- * What a wallet has left besides its holds, never more than its balance. Billing
- * debits the balance first and ends the holds right after. In between, a newer
- * and lower balance already lacks a cost that is still held, so the holds come
- * out of the balance that was stored with them.
+ * What a wallet has left besides its holds, never more than its balance. Usage
+ * is debited from the balance first and its holds end right after. In between, a
+ * newer and lower balance already lacks a cost that is still held, or it was
+ * refunded and lacks nothing. Where that decides over `neededUsd`, this waits
+ * for the holds to follow. When they do not, they count as debited: like the
+ * holds, that fails open.
  */
 async function getWalletLeftUsd(
 	walletId: string,
 	wallet: HoldWallet | undefined,
+	neededUsd: Decimal,
 ): Promise<Decimal> {
-	// Read after the balance, so a request that was billed in between left its
-	// newer balance here.
-	const { heldUsd, stored } = await sumWalletHolds(
-		withTimeout(
-			redisClient.hgetall(walletHoldKey(walletId)),
-			HOLD_TIMEOUT_MS,
-			"wallet read",
-		),
-		{ videos: true },
-	);
-	let balance = roundUsd(wallet?.balance ?? 0);
-	if (
-		wallet &&
-		stored &&
-		stored.version > walletVersion(wallet) &&
-		stored.expiresAt > Date.now()
-	) {
-		balance = stored.balanceUsd;
+	const deadline = Date.now() + HOLD_TIMEOUT_MS;
+	for (;;) {
+		// Read after the balance, so a request that was billed in between left its
+		// newer balance here.
+		const { heldUsd, stored } = await sumWalletHolds(
+			withTimeout(
+				redisClient.hgetall(walletHoldKey(walletId)),
+				HOLD_TIMEOUT_MS,
+				"wallet read",
+			),
+			{ videos: true },
+		);
+		const version = wallet ? walletVersion(wallet) : 0;
+		let balance = roundUsd(wallet?.balance ?? 0);
+		if (
+			wallet &&
+			stored &&
+			stored.version > version &&
+			stored.expiresAt > Date.now()
+		) {
+			balance = stored.balanceUsd;
+		}
+		const beforeDebit = Decimal.max(balance, stored?.balanceUsd ?? balance);
+		const leftUsd = Decimal.min(balance, beforeDebit.minus(heldUsd));
+		if (
+			!stored ||
+			stored.version >= version ||
+			leftUsd.lessThan(neededUsd) ||
+			balance.minus(heldUsd).greaterThanOrEqualTo(neededUsd) ||
+			Date.now() >= deadline
+		) {
+			return Decimal.max(0, leftUsd);
+		}
+		await sleep(HOLDS_POLL_MS);
 	}
-	const beforeDebit = Decimal.max(balance, stored?.balanceUsd ?? balance);
-	return Decimal.max(0, Decimal.min(balance, beforeDebit.minus(heldUsd)));
 }
 
 /**
@@ -879,7 +903,11 @@ async function judgeUnheldWallet(
 	c: Pick<Context, "header">,
 	{ org, wallet, estimate }: AssertSpendHoldOptions,
 ): Promise<HoldJudgement | undefined> {
-	if (!wallet || (await checkWalletCap(org)).allowed) {
+	if (!wallet) {
+		return undefined;
+	}
+	const cap = await checkWalletCap(org);
+	if (cap.allowed) {
 		return undefined;
 	}
 	let estimateUsd: number | null;
@@ -893,12 +921,13 @@ async function judgeUnheldWallet(
 		return undefined;
 	}
 	const current = await readCurrentWallet(wallet);
-	const leftUsd = await getWalletLeftUsd(wallet.id, current);
-	const shortfallUsd = Decimal.max(
-		0,
-		roundUsd(estimateUsd ?? 0).minus(leftUsd),
-	).toNumber();
-	return { shortfallUsd, shadow: await judgeShortfall(c, org, shortfallUsd) };
+	const neededUsd = roundUsd(estimateUsd ?? 0);
+	const leftUsd = await getWalletLeftUsd(wallet.id, current, neededUsd);
+	const shortfallUsd = Decimal.max(0, neededUsd.minus(leftUsd)).toNumber();
+	return {
+		shortfallUsd,
+		shadow: await judgeShortfall(c, org, shortfallUsd, cap),
+	};
 }
 
 /**

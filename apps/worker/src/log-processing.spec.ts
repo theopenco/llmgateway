@@ -426,6 +426,33 @@ describe("Log Processing", () => {
 					});
 					expect(billed).toEqual({ plan: 0, premium, credits: 98 });
 				});
+
+				test.each<[string, [string, number][], number]>([
+					["premium usage", [[PREMIUM, 3]], 1.5],
+					// The other usage is what the chat plan pays for first.
+					[
+						"both",
+						[
+							[PREMIUM, 2.2],
+							[VIDEO, 0.8],
+						],
+						1.2,
+					],
+				])(
+					"does not count %s that the chat plan paid for as the dev plan's",
+					async (_, usage, premium) => {
+						// $1 left in the dev plan and $0.50 in the chat plan.
+						const billed = await bill("1", usage, {
+							devPlanCreditsUsed: "157",
+							chatPlan: "plus",
+							chatPlanCreditsLimit: "19",
+							chatPlanCreditsUsed: "18.5",
+						});
+						expect(billed.plan - 107).toBeCloseTo(1.5, 6);
+						expect(billed.premium).toBeCloseTo(premium, 6);
+						expect(billed.credits).toBe(100);
+					},
+				);
 			});
 
 			describe("in the spend counters of the organization", () => {

@@ -874,6 +874,30 @@ describe("assertSpendHold with an end-user wallet", () => {
 			await changeWalletHolds(owner, { wallet: current });
 			await judge("enforce", 0.01, false);
 		});
+
+		it.each(["enforce", "shadow"])(
+			"does not take a refund for the cost that is held (%s)",
+			async (mode) => {
+				vi.stubEnv("GATEWAY_SPEND_HOLD_MODE", mode);
+				current = { ...debited, balance: "4.5" };
+				// The API writes the balance to the holds after its commit, here
+				// after the two reads of a request that does not wait for it.
+				let reads = 0;
+				const read = redisClient.hgetall.bind(redisClient);
+				const holds = vi
+					.spyOn(redisClient, "hgetall")
+					.mockImplementation((async (key: string) => {
+						const before = await read(key);
+						if (++reads === 2) {
+							await changeWalletHolds(owner, { wallet: current });
+						}
+						return before;
+					}) as typeof redisClient.hgetall);
+				await judge(mode, 1, false);
+				await judge(mode, 0.5, true);
+				holds.mockRestore();
+			},
+		);
 	});
 
 	describe("when the read of the current wallet fails", () => {
@@ -942,6 +966,18 @@ describe("assertSpendHold with an end-user wallet", () => {
 		},
 		5_000,
 	);
+
+	it("refuses a shortfall although Redis stops answering after the cap check", async () => {
+		await redisClient.set(DAILY_KEY, "1000000");
+		const read = redisClient.mget.bind(redisClient);
+		const caps = vi
+			.spyOn(redisClient, "mget")
+			.mockImplementation((() => new Promise(() => undefined)) as never)
+			.mockImplementationOnce(read as never);
+		const { refusal } = await request(2, "1", { tier: 3 });
+		caps.mockRestore();
+		expect(refusal?.status).toBe(429);
+	});
 
 	it("refuses a shortfall without waiting for the count of refusals", async () => {
 		await redisClient.set(DAILY_KEY, "1000000");
