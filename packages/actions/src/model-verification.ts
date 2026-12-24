@@ -41,6 +41,7 @@ import {
 	encryptProviderKey,
 } from "./provider-key/crypto.js";
 import { redactToken } from "./provider-key/redact.js";
+import { readProbeText } from "./read-probe-text.js";
 import { RED_IMAGE_DATA_URL, RED_IMAGE_URL } from "./verification-image.js";
 import {
 	promptTokensShowSearchContext,
@@ -1960,7 +1961,7 @@ async function executeCheck(
 		body: payload instanceof FormData ? payload : JSON.stringify(payload),
 		signal: AbortSignal.timeout(checkTimeoutMs(definition)),
 	});
-	const bodyText = await response.text();
+	const bodyText = await readProbeText(response);
 	if (!response.ok) {
 		return {
 			message: redactSecrets(

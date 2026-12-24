@@ -22,19 +22,13 @@ import {
 	deleteResendContact,
 	updateResendContact,
 } from "@/lib/resend-contacts.js";
+import { evictMemberAccess } from "@/lib/revoke-member-api-keys.js";
 import { getAdminRole } from "@/middleware/admin.js";
 import { createRoute } from "@/utils/create-route.js";
 import { notifyUserAccountDeleted } from "@/utils/discord.js";
 import { computeProfileData, profileSchema } from "@/utils/profile.js";
 
-import {
-	and,
-	db,
-	drizzleCache,
-	eq,
-	getTableName,
-	tables,
-} from "@llmgateway/db";
+import { and, db, eq, tables } from "@llmgateway/db";
 import { getEnterpriseLicenseStatus } from "@llmgateway/shared/enterprise-license";
 
 import type { AdminRole } from "@/middleware/admin.js";
@@ -792,15 +786,8 @@ user.openapi(deleteUser, async (c) => {
 		});
 	}
 
-	// The delete cascades the user's API keys and memberships without touching
-	// the query cache; evict the gateway's copies so they stop authorizing now.
-	await drizzleCache.onMutate({
-		tables: [
-			getTableName(tables.apiKey),
-			getTableName(tables.userOrganization),
-			getTableName(tables.userProject),
-		],
-	});
+	// The delete cascades the user's API keys and memberships.
+	await evictMemberAccess();
 
 	await notifyUserAccountDeleted(userRecord.email, userRecord.name, {
 		closedOrganizations: closedOrganizations.length,

@@ -147,7 +147,7 @@ describe("admin organization deletion credit guard", () => {
 			await db.query.user.findFirst({
 				where: { id: { eq: "reason-member" } },
 			}),
-		).toMatchObject({ status: "deactivated", blockReason });
+		).toMatchObject({ status: "active", blockReason: null });
 	});
 
 	it("rejects a free-text reason without blocking the account", async () => {
@@ -552,7 +552,7 @@ describe("admin organization deletion credit guard", () => {
 		},
 	);
 
-	it("re-enabling an organization does not reactivate a blocked member", async () => {
+	it("re-enabling an organization reactivates the members its block deactivated", async () => {
 		await insertOrg("blocked-member-org", "0");
 		await db.insert(tables.user).values({
 			id: "blocked-member",
@@ -574,7 +574,7 @@ describe("admin organization deletion credit guard", () => {
 		const member = await db.query.user.findFirst({
 			where: { id: { eq: "blocked-member" } },
 		});
-		expect(member?.status).toBe("deactivated");
+		expect(member).toMatchObject({ status: "active", blockReason: null });
 		expect(await getStatus("blocked-member-org")).toBe("active");
 	});
 });

@@ -7,7 +7,7 @@ import {
 } from "@llmgateway/shared/url-safety-node";
 
 import { fetchNoRedirect } from "./fetch-no-redirect.js";
-import { imageFormatFromBase64, imageMimeType } from "./image-format.js";
+import { sniffRasterImageMimeType } from "./image-format.js";
 import { parseDataUrl } from "./parse-data-url.js";
 import { RequestError } from "./request-error.js";
 
@@ -16,14 +16,6 @@ const GENERIC_BINARY_TYPES = new Set([
 	"application/octet-stream",
 	"binary/octet-stream",
 ]);
-
-// Raster formats only: an SVG served as a generic binary is not trusted as an image.
-function sniffRasterImageMimeType(bytes: Buffer): string | undefined {
-	const format = imageFormatFromBase64(
-		bytes.subarray(0, 12).toString("base64"),
-	);
-	return format && format !== "svg" ? imageMimeType(format) : undefined;
-}
 
 const DEFAULT_IMAGE_FETCH_TIMEOUT_MS = 15_000;
 const MAX_IMAGE_FETCH_TIMEOUT_MS = 2_147_483_647;

@@ -25,26 +25,23 @@ spec:
             - name: redis
               containerPort: 6379
               protocol: TCP
-          {{- if .Values.redis.password }}
+          # Not through the image's entrypoint: it drops to a user that cannot
+          # write to a volume with a lost+found directory, and then no save works.
           command:
-            - redis-server
-            - --requirepass
-            - $(REDIS_PASSWORD)
+            - sh
+            - -c
+            - exec redis-server --requirepass "${REDISCLI_AUTH:?is empty, set REDIS_PASSWORD}"
           env:
-            - name: REDIS_PASSWORD
+            # The probes' redis-cli reads the password from this name.
+            - name: REDISCLI_AUTH
               valueFrom:
                 secretKeyRef:
                   name: {{ include "llmgateway.secretName" . }}
                   key: REDIS_PASSWORD
-          {{- end }}
           readinessProbe:
             exec:
               command:
                 - redis-cli
-                {{- if .Values.redis.password }}
-                - -a
-                - $(REDIS_PASSWORD)
-                {{- end }}
                 - ping
             initialDelaySeconds: 5
             periodSeconds: 10
@@ -53,10 +50,6 @@ spec:
             exec:
               command:
                 - redis-cli
-                {{- if .Values.redis.password }}
-                - -a
-                - $(REDIS_PASSWORD)
-                {{- end }}
                 - ping
             initialDelaySeconds: 15
             periodSeconds: 30

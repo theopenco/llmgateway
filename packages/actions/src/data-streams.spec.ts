@@ -75,6 +75,16 @@ describe("data streams", () => {
 					authorization: req.headers.authorization,
 				});
 				res.statusCode = status;
+				if (status === 507) {
+					const send = () => {
+						while (!res.destroyed && res.write("x".repeat(65_536))) {
+							// Fills the socket buffer.
+						}
+					};
+					res.on("drain", send);
+					send();
+					return;
+				}
 				res.end(status === 200 ? "ok" : "bo\0om");
 			});
 		});
@@ -427,6 +437,15 @@ describe("data streams", () => {
 		const recovered = await reload();
 		expect(recovered.lastError).toBeNull();
 		expect(recovered.failureCount).toBe(0);
+	});
+
+	test("keeps the start of an error that never ends", async () => {
+		const old = new Date(Date.now() - TEN_MINUTES_MS);
+		await seedAudit(["e1"], old);
+		const stream = await seedStream(new Date(old.getTime() - 1000));
+		status = 507;
+		const { error } = await runDataStream(stream);
+		expect(error).toBe(`Destination responded 507: ${"x".repeat(300)}`);
 	});
 
 	test("retry delay doubles per failure and is capped", () => {

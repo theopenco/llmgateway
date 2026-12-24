@@ -47,7 +47,6 @@ import {
 } from "@/lib/credit-purchase-guard.js";
 import {
 	EnterpriseSeatLimitError,
-	withEnterpriseSeatsForActivation,
 	withEnterpriseSeatsForPromotion,
 } from "@/lib/enterprise-seats.js";
 import {
@@ -77,7 +76,11 @@ import {
 	getModelErrorRateAlertsSettings,
 	setModelErrorRateAlertsSettings,
 } from "@/lib/model-error-rate-alerts.js";
-import { requireBlockDetails } from "@/lib/organization-blocks.js";
+import {
+	describeUnblock,
+	requireBlockDetails,
+	unblockOrganization,
+} from "@/lib/organization-blocks.js";
 import { buildOrganizationSearchFilter } from "@/lib/organization-search.js";
 import {
 	getOrganizationTimeseries,
@@ -188,13 +191,12 @@ import {
 	REFUND_TRANSACTION_TYPES,
 	DISCOUNT_EXCLUDABLE_COST_TYPES,
 	type DiscountExcludableCostType,
-	closeOrganizationBlocks,
+	lockOrganizationBlocks,
 	ORGANIZATION_BLOCK_CATEGORIES,
 	ORGANIZATION_BLOCK_COMMENT_MAX_LENGTH,
 	type OrganizationBlockDetails,
 	recordOrganizationBlock,
 	retainSessionAddresses,
-	isHeldByChildSafetyReview,
 } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 import {
@@ -10571,6 +10573,9 @@ const setOrganizationStatusRoute = createRoute({
 							.trim()
 							.max(ORGANIZATION_BLOCK_COMMENT_MAX_LENGTH)
 							.optional(),
+						// Re-enable only: leave members another blocked organization
+						// holds deactivated instead of refusing.
+						keepHeldMembers: z.boolean().optional(),
 					}),
 				},
 			},
@@ -10614,7 +10619,8 @@ const setOrganizationStatusRoute = createRoute({
 admin.openapi(setOrganizationStatusRoute, async (c) => {
 	const user = c.get("user");
 	const { orgId } = c.req.valid("param");
-	const { status, category, internalComment } = c.req.valid("json");
+	const { status, category, internalComment, keepHeldMembers } =
+		c.req.valid("json");
 	const details =
 		status === "deleted"
 			? requireBlockDetails({ category, internalComment })
@@ -10628,76 +10634,42 @@ admin.openapi(setOrganizationStatusRoute, async (c) => {
 		throw new HTTPException(404, { message: "Organization not found" });
 	}
 
-	if (status === "deleted") {
-		assertOrganizationDeletable(org);
+	if (!details) {
+		// Re-enabling an active organization changes nothing.
+		if ((org.status ?? "active") === "active") {
+			return c.json({ message: "Organization is active", status });
+		}
+		const outcome = await unblockOrganization(orgId, user!, {
+			internalComment,
+			keepHeldMembers,
+		});
+		return c.json({ message: describeUnblock(orgId, outcome), status });
 	}
 
-	const cancelledSubscriptionIds =
-		status === "deleted" ? await cancelOrganizationSubscriptions(org) : [];
+	assertOrganizationDeletable(org);
+	const cancelledSubscriptionIds = await cancelOrganizationSubscriptions(org);
 
-	const updateOrganization = async (
-		executor: Pick<typeof db, "insert" | "select" | "update" | "delete">,
-	): Promise<void> => {
-		// Lifted only through the review queue, which audits the decision. The
-		// case decides, not the stored reason: a block overwrites that, and it
-		// outlives the case when the organization was disabled.
-		if (
-			status === "active" &&
-			(await isHeldByChildSafetyReview(executor, orgId))
-		) {
-			throw new HTTPException(409, {
-				message:
-					"A child-safety review case holds this organization suspended, so it cannot be re-enabled here. Restore or dismiss the case in the child-safety review queue first.",
-			});
-		}
-		await executor
+	await db.transaction(async (tx) => {
+		await lockOrganizationBlocks(tx);
+		await tx
 			.update(tables.organization)
-			.set({
-				status,
-				...(status === "active" ? { blockReason: null } : {}),
-				...(status === "deleted" ? getCancelledOrganizationPlanState() : {}),
-			})
+			.set({ status, ...getCancelledOrganizationPlanState() })
 			.where(eq(tables.organization.id, orgId));
-		if (details) {
-			await recordOrganizationBlock(executor, {
-				organizationId: orgId,
-				...details,
-				source: "admin_disable",
-				blockedByUserId: user!.id,
-			});
-		} else {
-			// Only stamps the records; members stay as they are.
-			await closeOrganizationBlocks(executor, {
-				organizationId: orgId,
-				unblockedByUserId: user!.id,
-				unblockComment: internalComment,
-			});
-		}
-		if (status === "deleted") {
-			await deleteMemberRemovals(executor, orgId);
-		}
-	};
-
-	try {
-		if (status === "active" && org.status !== "active") {
-			await withEnterpriseSeatsForActivation(orgId, updateOrganization);
-		} else {
-			await db.transaction(updateOrganization);
-		}
-	} catch (error) {
-		if (error instanceof EnterpriseSeatLimitError) {
-			throw new HTTPException(409, { message: error.message });
-		}
-		throw error;
-	}
+		await recordOrganizationBlock(tx, {
+			organizationId: orgId,
+			...details,
+			source: "admin_disable",
+			blockedByUserId: user!.id,
+		});
+		await deleteMemberRemovals(tx, orgId);
+	});
 
 	await invalidateOrganizationsCache([orgId]);
 
 	await logAuditEvent({
 		organizationId: orgId,
 		userId: user!.id,
-		action:
-			status === "deleted" ? "organization.delete" : "organization.update",
+		action: "organization.delete",
 		resourceType: "organization",
 		resourceId: orgId,
 		metadata: {
@@ -10709,13 +10681,7 @@ admin.openapi(setOrganizationStatusRoute, async (c) => {
 		},
 	});
 
-	return c.json({
-		message:
-			status === "deleted"
-				? "Organization disabled successfully"
-				: "Organization re-enabled successfully",
-		status,
-	});
+	return c.json({ message: "Organization disabled successfully", status });
 });
 
 // --- Block Organization (cancel subscriptions immediately + disable access) ---
@@ -10863,7 +10829,21 @@ async function blockSoleMemberOrganizations(
 
 		const cancelledSubscriptionIds = await cancelOrganizationSubscriptions(org);
 
-		await db.transaction(async (tx) => {
+		const blocked = await db.transaction(async (tx) => {
+			await lockOrganizationBlocks(tx);
+			// An admin may have lifted the block this one follows from meanwhile.
+			const [parentBlock] = await tx
+				.select({ id: tables.organizationBlock.id })
+				.from(tables.organizationBlock)
+				.where(
+					and(
+						eq(tables.organizationBlock.id, parent.blockId),
+						isNull(tables.organizationBlock.unblockedAt),
+					),
+				);
+			if (!parentBlock) {
+				return false;
+			}
 			await tx
 				.update(tables.organization)
 				.set({
@@ -10882,7 +10862,11 @@ async function blockSoleMemberOrganizations(
 				parentBlockId: parent.blockId,
 			});
 			await deleteMemberRemovals(tx, org.id);
+			return true;
 		});
+		if (!blocked) {
+			break;
+		}
 
 		await invalidateOrganizationsCache([org.id]);
 
@@ -10970,6 +10954,7 @@ async function blockOrganizationById(
 	const memberUserIds = memberLinks.map((m) => m.userId);
 
 	const { creditsAtBlock, blockId } = await db.transaction(async (tx) => {
+		await lockOrganizationBlocks(tx);
 		const [blocked] = await tx
 			.update(tables.organization)
 			.set({
