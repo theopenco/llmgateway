@@ -651,6 +651,7 @@ const AssistantMessage = memo(
 		forkChat,
 		isForkingChat,
 		onToolApproval,
+		isPublic,
 	}: {
 		message: UIMessage;
 		modelNames?: Map<string, string>;
@@ -665,6 +666,7 @@ const AssistantMessage = memo(
 		forkChat?: () => void | Promise<void>;
 		isForkingChat?: boolean;
 		onToolApproval?: ToolApprovalHandler;
+		isPublic?: boolean;
 	}) => {
 		// useMemo for extracted parts to avoid recomputation
 		const { textParts, imageParts, toolParts, reasoningContent, sourceParts } =
@@ -690,7 +692,9 @@ const AssistantMessage = memo(
 						}
 					>
 						<ReasoningTrigger />
-						<ReasoningContent>{reasoningContent}</ReasoningContent>
+						<ReasoningContent isPublic={isPublic}>
+							{reasoningContent}
+						</ReasoningContent>
 					</Reasoning>
 				) : null}
 
@@ -740,7 +744,10 @@ const AssistantMessage = memo(
 				))}
 
 				{textContent ? (
-					<Response isStreaming={status === "streaming" && isLastMessage}>
+					<Response
+						isStreaming={status === "streaming" && isLastMessage}
+						isPublic={isPublic}
+					>
 						{textContent}
 					</Response>
 				) : null}
@@ -1317,7 +1324,13 @@ function PreviousReply({ reply }: { reply: SavedMessage }) {
 // In document flow, not virtualized: no caller windows this list, and a
 // virtualizer's estimated offsets overlap every row in the server HTML until
 // hydration measures them. A boundary keeps a failed hydration to its message.
-export function ReadOnlyChatMessages({ messages }: { messages: UIMessage[] }) {
+export function ReadOnlyChatMessages({
+	messages,
+	isPublic,
+}: {
+	messages: UIMessage[];
+	isPublic?: boolean;
+}) {
 	return (
 		<div className="h-full flex-1 overflow-y-auto" role="log">
 			<div className="mx-auto max-w-4xl">
@@ -1330,6 +1343,7 @@ export function ReadOnlyChatMessages({ messages }: { messages: UIMessage[] }) {
 								status="ready"
 								regenerate={() => {}}
 								finishReason={null}
+								isPublic={isPublic}
 							/>
 						) : (
 							<UserMessage

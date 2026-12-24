@@ -331,7 +331,7 @@ async function authenticateRequest(
 			await assertProjectWithinBudget(project, apiKey);
 		}
 	} catch (e) {
-		if (e instanceof HTTPException) {
+		if (e instanceof HTTPException && e.status < 500) {
 			// Keep spend-limit codes so clients and the batch worker can tell a
 			// reached limit from a bad key.
 			return {
