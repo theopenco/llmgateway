@@ -109,7 +109,11 @@ function buildLogEntry(options: CreateLogEntryOptions) {
 					aspect_ratio: config.aspect_ratio,
 					image_size:
 						config.image_size &&
-						canonicalImageSize(config.image_size, options.usedProvider),
+						canonicalImageSize(
+							config.image_size,
+							options.usedProvider,
+							options.usedModelMapping,
+						),
 					image_quality: config.image_quality,
 					moderation: config.moderation,
 					background: config.background,

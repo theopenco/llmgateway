@@ -156,39 +156,6 @@ describe("getImageConstraintError", () => {
 		);
 	});
 
-	test("treats 512 as 0.5K on Google mappings", () => {
-		const error = (model: string, size: string) =>
-			getImageConstraintError(model, { ...base, size });
-		for (const size of ["0.5K", "512"]) {
-			expect(error("gemini-3.1-flash-image", size)).toBeUndefined();
-			expect(error("google-ai-studio/gemini-3-pro-image", size)).toBe(
-				`Requested parameters are not supported for google-ai-studio/gemini-3-pro-image. google-ai-studio: size ${size} is unsupported (supported resolutions: 1K, 2K, 4K).`,
-			);
-		}
-	});
-
-	test("keeps 512 as another provider's own size", () => {
-		const mapping = {
-			providerId: "fal-ai",
-			externalId: "own-size",
-			supportedImageResolutions: ["1K", "2K"],
-		} as ProviderModelMapping;
-		expect(
-			getImageMappingConstraintReasons(mapping, { ...base, size: "512" }),
-		).toEqual([]);
-		expect(
-			getImageMappingConstraintReasons(
-				{ ...fixedSizes, supportedImageSizes: ["512"] },
-				{ ...base, size: "512" },
-			),
-		).toEqual([]);
-		expect(
-			getImageMappingConstraintReasons(fixedSizes, { ...base, size: "512" }),
-		).toEqual([
-			"size 512 is unsupported (supported sizes: 1024x1024, 1536x1024)",
-		]);
-	});
-
 	test("leaves unknown models to the chat handler", () => {
 		expect(
 			getImageConstraintError("not-a-model", { ...base, n: 99 }),

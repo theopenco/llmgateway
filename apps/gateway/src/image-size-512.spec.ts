@@ -39,6 +39,7 @@ describe("the smallest Gemini image size by either name", () => {
 	let holdOpen = false;
 	let sent = () => {};
 	let sentSize: unknown;
+	let model = "";
 
 	beforeAll(async () => {
 		upstream = createServer((req, res) => {
@@ -98,6 +99,7 @@ describe("the smallest Gemini image size by either name", () => {
 	beforeEach(async () => {
 		holdOpen = false;
 		sentSize = undefined;
+		model = "gemini-3.1-flash-image";
 		await db.insert(tables.apiKey).values({
 			id: "token-id-size",
 			...hashApiKeyForStorage("real-token-size"),
@@ -127,7 +129,7 @@ describe("the smallest Gemini image size by either name", () => {
 				"x-no-fallback": "true",
 			},
 			body: JSON.stringify({
-				model: "google-ai-studio/gemini-3.1-flash-image",
+				model: `google-ai-studio/${model}`,
 				...body,
 			}),
 			signal,
@@ -265,4 +267,30 @@ describe("the smallest Gemini image size by either name", () => {
 		const log = await logOf(kind, "512");
 		expect(log.params).toMatchObject({ image_config: { image_size: "0.5K" } });
 	});
+
+	// Models without a 0.5K size: Google gets the size as sent.
+	test.each(
+		Object.keys(kinds).flatMap((kind) => [
+			{ kind, id: "gemini-3-pro-image", tokens: 1120, price: "120e-6" },
+			{ kind, id: "gemini-2.5-flash-image", tokens: 1290, price: "30e-6" },
+		]),
+	)(
+		"$kind of 512 on $id: passes it on at the model's default",
+		async ({ kind, id, tokens, price }) => {
+			model = id;
+			usage = {
+				promptTokenCount: 1000,
+				candidatesTokenCount: 3000,
+				totalTokenCount: 4000,
+			};
+			const log = await logOf(kind, "512");
+			expect(sentSize).toBe("512");
+			expect(log.imageOutputTokens).toBe(String(tokens));
+			expect(log.imageOutputCost).toBeCloseTo(
+				new Decimal(tokens).times(price).toNumber(),
+				10,
+			);
+			expect(log.params).toMatchObject({ image_config: { image_size: "512" } });
+		},
+	);
 });

@@ -1,4 +1,3 @@
-import { canonicalImageSize } from "@llmgateway/actions";
 import { models } from "@llmgateway/models";
 
 import type { ProviderModelMapping } from "@llmgateway/models";
@@ -31,10 +30,9 @@ export function getImageMappingConstraintReasons(
 	if (size !== undefined && size !== "auto") {
 		const resolutions = mapping.supportedImageResolutions;
 		const sizes = mapping.supportedImageSizes;
-		const tier = canonicalImageSize(size, mapping.providerId);
-		if (RESOLUTION_TIER.test(tier)) {
+		if (RESOLUTION_TIER.test(size)) {
 			if (resolutions?.length) {
-				if (!resolutions.some((r) => r.toLowerCase() === tier.toLowerCase())) {
+				if (!resolutions.some((r) => r.toLowerCase() === size.toLowerCase())) {
 					reasons.push(
 						`size ${size} is unsupported (supported resolutions: ${resolutions.join(", ")})`,
 					);

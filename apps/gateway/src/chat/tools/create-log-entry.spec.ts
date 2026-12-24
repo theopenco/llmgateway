@@ -177,19 +177,25 @@ describe("createLogEntry", () => {
 	});
 
 	it.each([
-		["google-ai-studio", "512", "0.5K"],
-		["google-vertex", "512", "0.5K"],
-		["quartz", "512", "0.5K"],
-		["google-ai-studio", "0.5K", "0.5K"],
-		["google-ai-studio", "512x512", "512x512"],
-		["google-ai-studio", "4K", "4K"],
-		["openai", "512", "512"],
-		["alibaba", "512", "512"],
-	])("logs the %s image size %s as %s", (usedProvider, size, logged) => {
-		expect(
-			entry({ usedProvider, imageConfig: { image_size: size } }).params,
-		).toEqual({ image_config: { image_size: logged } });
-	});
+		["google-ai-studio", "gemini-3.1-flash-image", "512", "0.5K"],
+		["google-vertex", "gemini-3.1-flash-image", "512", "0.5K"],
+		["quartz", "gemini-3.1-flash-image", "512", "0.5K"],
+		["google-ai-studio", "gemini-3.1-flash-image", "0.5K", "0.5K"],
+		["google-ai-studio", "gemini-3.1-flash-image", "512x512", "512x512"],
+		["google-ai-studio", "gemini-3.1-flash-image", "4K", "4K"],
+		["openai", "gpt-image-2", "512", "512"],
+	])(
+		"logs an image of %s/%s with size %s as %s",
+		(usedProvider, usedModelMapping, size, logged) => {
+			expect(
+				entry({
+					usedProvider,
+					usedModelMapping,
+					imageConfig: { image_size: size },
+				}).params,
+			).toEqual({ image_config: { image_size: logged } });
+		},
+	);
 });
 
 describe("client safety identifier metadata", () => {
