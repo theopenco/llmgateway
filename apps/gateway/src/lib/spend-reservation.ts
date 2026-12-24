@@ -100,9 +100,9 @@ const MICROS_PER_USD = 1_000_000;
 export const UNKNOWN_MAX_OUTPUT_TOKENS = 32_768;
 
 /**
- * Give up on the tier lookup, the cost estimate, the reservation round trip and
- * the Redis reads and writes of a wallet's request, each after this long, and
- * fail open.
+ * Give up on the tier lookup, the cost estimate, the reservation round trip, the
+ * Redis reads that judge a wallet's request and the early hold of its cost, each
+ * after this long, and fail open.
  */
 export const HOLD_TIMEOUT_MS = 250;
 
@@ -719,13 +719,10 @@ function reportShadow(
  * `checkSpendLimit` under a deadline: the check of a wallet that follows a
  * reservation must not wait for the Redis that the reservation gave up on.
  */
-async function checkWalletCap(
-	org: SpendCapOrg,
-	options: { record: boolean },
-): Promise<SpendLimitResult> {
+async function checkWalletCap(org: SpendCapOrg): Promise<SpendLimitResult> {
 	try {
 		return await withTimeout(
-			checkSpendLimit(org, options),
+			checkSpendLimit(org, { record: false }),
 			HOLD_TIMEOUT_MS,
 			"cap check",
 		);
@@ -751,14 +748,20 @@ async function judgeShortfall(
 		return undefined;
 	}
 	const mode = getSpendHoldMode();
-	const enforce = mode === "enforce";
-	const { allowed, period, retryAfter } = await checkWalletCap(org, {
-		record: enforce,
-	});
+	const { allowed, period, retryAfter } = await checkWalletCap(org);
 	if (allowed) {
 		return undefined;
 	}
-	if (enforce) {
+	if (mode === "enforce") {
+		logger.info("Reached org spend cap rejected", {
+			organizationId: org.id,
+			limit: period,
+		});
+		// Not awaited: tracking must not delay the rejection (it never throws).
+		void recordLimitHit({
+			organizationId: org.id,
+			limitType: period === "daily" ? "spend_cap_daily" : "spend_cap_monthly",
+		});
 		throw endUserLimitError(c, retryAfter);
 	}
 	return {
@@ -876,7 +879,7 @@ async function judgeUnheldWallet(
 	c: Pick<Context, "header">,
 	{ org, wallet, estimate }: AssertSpendHoldOptions,
 ): Promise<HoldJudgement | undefined> {
-	if (!wallet || (await checkWalletCap(org, { record: false })).allowed) {
+	if (!wallet || (await checkWalletCap(org)).allowed) {
 		return undefined;
 	}
 	let estimateUsd: number | null;
@@ -929,10 +932,7 @@ export async function assertSpendHold(
 	try {
 		judged = await holdOrReject(c, options);
 		// Covered by a cached balance, so a reached cap needs the current one.
-		if (
-			!judged?.shortfallUsd &&
-			(await checkWalletCap(org, { record: false })).allowed
-		) {
+		if (!judged?.shortfallUsd && (await checkWalletCap(org)).allowed) {
 			reportShadow(c, judged?.shadow);
 			return;
 		}

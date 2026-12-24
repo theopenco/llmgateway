@@ -943,6 +943,28 @@ describe("assertSpendHold with an end-user wallet", () => {
 		5_000,
 	);
 
+	it("refuses a shortfall without waiting for the count of refusals", async () => {
+		await redisClient.set(DAILY_KEY, "1000000");
+		// Only this count; ioredis itself sends other commands in pipelines.
+		let counting = 0;
+		const pipeline = redisClient.pipeline.bind(redisClient);
+		vi.spyOn(redisClient, "pipeline").mockImplementation(() => {
+			const commands = pipeline();
+			const hincrby = commands.hincrby.bind(commands);
+			commands.hincrby = (...args) => {
+				if (args[0] === HITS_KEY) {
+					counting++;
+					commands.exec = async () => await new Promise(() => undefined);
+				}
+				return hincrby(...args);
+			};
+			return commands;
+		});
+		const { refusal } = await request(2, "1", { tier: 3 });
+		expect(counting).toBe(1);
+		expect(refusal?.status).toBe(429);
+	});
+
 	it.each(["before", "after"])(
 		"holds a cost once when its first write fails %s it is done",
 		async (moment) => {
