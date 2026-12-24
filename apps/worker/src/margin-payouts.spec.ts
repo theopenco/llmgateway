@@ -183,10 +183,11 @@ describe("processMarginPayouts", () => {
 
 			expect(stripeMock.transfers.create).not.toHaveBeenCalled();
 			const [params] = stripeMock.transfers.list.mock.calls[0];
-			expect(params.destination).toBe("acct_margin_payout_test");
-			expect(params.created.gte).toBeLessThanOrEqual(
-				(Date.now() - DAY_MS) / 1000,
-			);
+			// Not limited to one account: the organization's can change.
+			expect(params.destination).toBeUndefined();
+			const now = Date.now() / 1000;
+			expect(params.created.gte).toBeLessThan((Date.now() - DAY_MS) / 1000);
+			expect(params.created.lte).toBeGreaterThan(now);
 			expect(await readPayout()).toMatchObject({
 				status: "completed",
 				description: "End-user margin payout (transfer tr_found)",
@@ -249,15 +250,18 @@ describe("processMarginPayouts", () => {
 			},
 		],
 	])("changes nothing and reports it when %s", async (_case, list) => {
+		stripeMock.transfers.create.mockResolvedValue({ id: "tr_margin_test" });
 		await pendingPayout(DAY_MS);
 		stripeMock.transfers.list.mockImplementation(list);
 		const error = vi.spyOn(logger, "error");
 
 		await processMarginPayouts();
 
-		expect(stripeMock.transfers.create).not.toHaveBeenCalled();
 		expect((await readPayout())?.status).toBe("pending");
-		expect(await readBalance()).toBe(30);
+		// Later margin is still paid out, without the unclear amount.
+		expect(stripeMock.transfers.create).toHaveBeenCalledTimes(1);
+		expect(stripeMock.transfers.create.mock.calls[0][0].amount).toBe(3000);
+		expect(await readBalance()).toBe(0);
 		const reports = error.mock.calls.filter(([message]) =>
 			String(message).includes("pending-margin-payout"),
 		);

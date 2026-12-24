@@ -3940,6 +3940,10 @@ const MARGIN_PAYOUT_RETRY_WINDOW_MS = 23 * 60 * 60 * 1000;
  */
 const MARGIN_PAYOUT_LOOKUP_AFTER_MS = 24 * 60 * 60 * 1000;
 
+/** Transfers looked at: from an hour before the payout to 25 hours after it. */
+const MARGIN_PAYOUT_LOOKUP_MARGIN_S = 60 * 60;
+const MARGIN_PAYOUT_LOOKUP_RANGE_S = 25 * 60 * 60;
+
 interface PendingMarginPayout extends MarginPayout {
 	createdAt: Date;
 }
@@ -3989,24 +3993,18 @@ async function sendAndLogMarginPayout(
 /**
  * Settles a payout that is too old to retry: completed when Stripe has its
  * transfer, returned to the balance when it does not. Anything else changes
- * nothing. Returns whether the payout is settled.
+ * nothing. The lookup is by payout, not by the organization's account, which
+ * can be another one by now.
  */
-async function settleMarginPayout(
-	payout: PendingMarginPayout,
-): Promise<boolean> {
+async function settleMarginPayout(payout: PendingMarginPayout): Promise<void> {
 	try {
-		const org = await db.query.organization.findFirst({
-			where: { id: { eq: payout.organizationId } },
-			columns: { stripeConnectAccountId: true },
-		});
-		if (!org?.stripeConnectAccountId) {
-			throw new Error("The organization has no connected account");
-		}
 		let transfer: Stripe.Transfer | undefined;
 		const createdAt = Math.floor(payout.createdAt.getTime() / 1000);
 		for await (const candidate of getStripe().transfers.list({
-			destination: org.stripeConnectAccountId,
-			created: { gte: createdAt - 3600 },
+			created: {
+				gte: createdAt - MARGIN_PAYOUT_LOOKUP_MARGIN_S,
+				lte: createdAt + MARGIN_PAYOUT_LOOKUP_RANGE_S,
+			},
 			limit: 100,
 		})) {
 			if (candidate.metadata.payoutRef === payout.id) {
@@ -4025,13 +4023,11 @@ async function settleMarginPayout(
 		logger.warn(
 			`Settled margin payout ${payout.id} for organization ${payout.organizationId}: ${transfer ? `transfer ${transfer.id}` : "no transfer, returned to the balance"}`,
 		);
-		return true;
 	} catch (error) {
 		logger.error(
 			`Could not settle margin payout ${payout.id} for organization ${payout.organizationId}; it stays pending and is checked again next run`,
 			error instanceof Error ? error : new Error(String(error)),
 		);
-		return false;
 	}
 }
 
@@ -4064,11 +4060,10 @@ export async function processMarginPayouts(): Promise<void> {
 		for (const row of pendingPayouts) {
 			const payout = { ...row, amount: new Decimal(row.amount ?? "0") };
 			const age = Date.now() - payout.createdAt.getTime();
-			// Settled for every organization, also those not paid out right now.
-			if (
-				age >= MARGIN_PAYOUT_LOOKUP_AFTER_MS &&
-				(await settleMarginPayout(payout))
-			) {
+			// Settled for every organization, also those not paid out right now. One
+			// that stays unclear does not hold back later payouts.
+			if (age >= MARGIN_PAYOUT_LOOKUP_AFTER_MS) {
+				await settleMarginPayout(payout);
 				continue;
 			}
 			const pending = pendingByOrg.get(payout.organizationId) ?? [];
