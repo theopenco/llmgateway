@@ -162,6 +162,10 @@ import { syncProviderKeyModels } from "./services/provider-key-model-sync.js";
 import { tearDownPendingProviderKeys } from "./services/provider-key-teardown.js";
 import { runRoutingBaselineBackfillStep } from "./services/routing-baseline-backfill.js";
 import {
+	cleanupExpiredSignInRecords,
+	copyNewSessionsToSignInRecords,
+} from "./services/sign-in-record-retention.js";
+import {
 	backfillHistoryIfNeeded,
 	backfillHourlyHistoryIfNeeded,
 	calculateAggregatedStatistics,
@@ -3587,6 +3591,22 @@ async function runDataRetentionLoop() {
 				} catch (error) {
 					logger.error(
 						"Error deleting expired image hash records",
+						error instanceof Error ? error : new Error(String(error)),
+					);
+				}
+				try {
+					await copyNewSessionsToSignInRecords(isStopRequested);
+				} catch (error) {
+					logger.error(
+						"Error copying sessions to sign-in records",
+						error instanceof Error ? error : new Error(String(error)),
+					);
+				}
+				try {
+					await cleanupExpiredSignInRecords(new Date(), isStopRequested);
+				} catch (error) {
+					logger.error(
+						"Error deleting expired sign-in records",
 						error instanceof Error ? error : new Error(String(error)),
 					);
 				}

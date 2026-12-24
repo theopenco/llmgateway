@@ -17,6 +17,11 @@ import {
 } from "drizzle-orm/pg-core";
 import { customAlphabet } from "nanoid";
 
+import {
+	ORGANIZATION_BLOCK_CATEGORIES,
+	type OrganizationBlockCategory,
+} from "@llmgateway/shared/account-block";
+
 import { logErrorSql, rootModelIdSql } from "./log-filters.js";
 
 import type {
@@ -216,6 +221,117 @@ export const session = snakeCase.table(
 			.references(() => user.id, { onDelete: "cascade" }),
 	},
 	(table) => [index("session_user_id_idx").on(table.userId)],
+);
+
+/**
+ * Retained sign-in record: one row per user, address and user agent. Unlike
+ * `session`, it survives sign-out, session expiry and an account block, so
+ * admins keep the addresses of blocked accounts. Staff only.
+ */
+export const signInRecord = snakeCase.table(
+	"sign_in_record",
+	{
+		id: text().primaryKey().$defaultFn(shortid),
+		userId: text()
+			.notNull()
+			.references(() => user.id, { onDelete: "cascade" }),
+		ipAddress: text().notNull(),
+		userAgent: text().notNull().default(""),
+		firstSeenAt: timestamp().notNull().defaultNow(),
+		lastSeenAt: timestamp().notNull().defaultNow(),
+		// Blocked-address review flag: this address was also used by a
+		// deactivated account. Never blocks; see BLOCKED_ADDRESS_FLAG_SETTING_ID.
+		flaggedAt: timestamp(),
+		flagSource: text({ enum: ["signup", "signin"] }),
+		flagMatchedUserId: text(),
+		flagReviewedAt: timestamp(),
+		flagReviewedByUserId: text(),
+	},
+	(table) => [
+		uniqueIndex("sign_in_record_user_ip_ua_idx").on(
+			table.userId,
+			table.ipAddress,
+			table.userAgent,
+		),
+		index("sign_in_record_ip_address_idx").on(table.ipAddress),
+		index("sign_in_record_last_seen_at_idx").on(table.lastSeenAt),
+		index("sign_in_record_flagged_at_idx")
+			.on(table.flaggedAt)
+			.where(sql`flagged_at is not null`),
+	],
+);
+
+export { ORGANIZATION_BLOCK_CATEGORIES };
+export type { OrganizationBlockCategory };
+
+export const ORGANIZATION_BLOCK_SOURCES = [
+	"admin",
+	"admin_bulk",
+	"admin_disable",
+	// Another organization whose only members were blocked with the parent.
+	"member_cascade",
+] as const;
+
+export type OrganizationBlockSource =
+	(typeof ORGANIZATION_BLOCK_SOURCES)[number];
+
+/**
+ * One row per admin block of an organization, with the internal category and
+ * comment the admin must give. Staff only: no customer-facing route,
+ * audit log entry, invoice or email may read it (organization-block-privacy.spec.ts).
+ */
+export const organizationBlock = snakeCase.table(
+	"organization_block",
+	{
+		id: text().primaryKey().$defaultFn(shortid),
+		createdAt: timestamp().notNull().defaultNow(),
+		organizationId: text()
+			.notNull()
+			.references(() => organization.id, { onDelete: "cascade" }),
+		category: text({ enum: ORGANIZATION_BLOCK_CATEGORIES }).notNull(),
+		internalComment: text().notNull(),
+		// The customer-visible reason this block set, if any.
+		customerReason: text(),
+		source: text({ enum: ORGANIZATION_BLOCK_SOURCES }).notNull(),
+		blockedByUserId: text(),
+		parentBlockId: text(),
+		// Members this block switched from active to deactivated.
+		deactivatedUserIds: text()
+			.array()
+			.notNull()
+			.default(sql`'{}'::text[]`),
+		unblockedAt: timestamp(),
+		unblockedByUserId: text(),
+		unblockComment: text(),
+	},
+	(table) => [
+		index("organization_block_organization_id_idx").on(
+			table.organizationId,
+			table.createdAt,
+		),
+		index("organization_block_parent_block_id_idx").on(table.parentBlockId),
+	],
+);
+
+/** Staff-only notes on an organization. */
+export const organizationNote = snakeCase.table(
+	"organization_note",
+	{
+		id: text().primaryKey().$defaultFn(shortid),
+		createdAt: timestamp().notNull().defaultNow(),
+		organizationId: text()
+			.notNull()
+			.references(() => organization.id, { onDelete: "cascade" }),
+		authorUserId: text(),
+		category: text({ enum: ORGANIZATION_BLOCK_CATEGORIES }),
+		body: text().notNull(),
+	},
+	(table) => [
+		index("organization_note_organization_id_idx").on(
+			table.organizationId,
+			table.createdAt,
+		),
+	],
 );
 
 export const account = snakeCase.table(

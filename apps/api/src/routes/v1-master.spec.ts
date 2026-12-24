@@ -129,7 +129,7 @@ describe("v1/master cache invalidation", () => {
 			.update(tables.organization)
 			.set({
 				status: "deleted",
-				blockReason: "Key sharing violates our terms.",
+				blockReason: "Sharing or reselling of account access",
 			})
 			.where(eq(tables.organization.id, "test-org-id"));
 		const response = await app.request("/v1/master/keys", {
@@ -138,7 +138,7 @@ describe("v1/master cache invalidation", () => {
 		expect(response.status).toBe(403);
 		expect(await response.json()).toMatchObject({
 			message:
-				"Your account has been blocked. Reason: Key sharing violates our terms.",
+				"Your account has been blocked. Reason: Sharing or reselling of account access",
 		});
 	});
 

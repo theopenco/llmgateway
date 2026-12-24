@@ -47,14 +47,22 @@ async function preview(search: string, token?: string): Promise<Response> {
 	);
 }
 
-async function bulkBlock(body: unknown, token?: string): Promise<Response> {
+async function bulkBlock(
+	body: Record<string, unknown>,
+	token?: string,
+): Promise<Response> {
 	return await app.request("/admin/organizations/bulk-block", {
 		method: "POST",
 		headers: {
 			...(token ? { Cookie: token } : {}),
 			"Content-Type": "application/json",
 		},
-		body: JSON.stringify(body),
+		body: JSON.stringify({
+			category: "other",
+			internalComment: "Test bulk block",
+			reason: "Activity that violates our Terms of Use",
+			...body,
+		}),
 	});
 }
 
