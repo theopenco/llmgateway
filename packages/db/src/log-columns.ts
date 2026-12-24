@@ -133,9 +133,9 @@ function shortenErrorText(value: unknown): unknown {
 }
 
 /** Shortens every field: some details carry more than their declared type. */
-export function shortenErrorDetails<T extends LogInsertData["errorDetails"]>(
-	details: T,
-): T {
+export function shortenErrorDetails<
+	T extends LogInsertData["internalErrorDetails"],
+>(details: T): T {
 	return (
 		details &&
 		(Object.fromEntries(

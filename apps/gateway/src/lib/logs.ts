@@ -512,7 +512,10 @@ export async function insertLog(
 		if (logData.errorDetails) {
 			logData.errorDetails = redactErrorDetails(logData.errorDetails);
 		}
-		if (logData.internalErrorDetails) {
+		if (
+			logData.internalErrorDetails &&
+			!("failedKeyAttempts" in logData.internalErrorDetails)
+		) {
 			logData.internalErrorDetails = redactErrorDetails(
 				logData.internalErrorDetails,
 			);

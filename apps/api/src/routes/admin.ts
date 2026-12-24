@@ -35,8 +35,8 @@ import {
 	getContentFilterSettings,
 	getEuContentFilterSettings,
 	listContentFilterProviders,
-	setContentFilterSettings,
 	setEuContentFilterSettings,
+	updateContentFilterSettings,
 } from "@/lib/content-filter-settings.js";
 import { resetLowBalanceBaseline } from "@/lib/credit-alerts.js";
 import {
@@ -6868,8 +6868,7 @@ admin.openapi(getContentFilterSettingsRoute, async (c) => {
 
 admin.openapi(updateContentFilterSettingsRoute, async (c) => {
 	const input = c.req.valid("json");
-	const stored = await getContentFilterSettings();
-	const settings = await setContentFilterSettings({
+	const settings = await updateContentFilterSettings((stored) => ({
 		...input,
 		devPassEnforceProviderIds:
 			input.devPassEnforceProviderIds ?? stored.devPassEnforceProviderIds,
@@ -6910,7 +6909,7 @@ admin.openapi(updateContentFilterSettingsRoute, async (c) => {
 			input.lowTrustImageMinorsThreshold,
 			stored.lowTrustImageMinorsThreshold,
 		),
-	});
+	}));
 	return c.json(contentFilterSettingsResponse(settings));
 });
 

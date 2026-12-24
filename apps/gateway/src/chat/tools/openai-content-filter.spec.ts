@@ -25,6 +25,7 @@ import {
 } from "@llmgateway/shared";
 
 import { resetContentFilterCredentialCooldowns } from "./content-filter-credential.js";
+import { classifyContentFilterError } from "./content-filter-error.js";
 import { ContentFilterRequestState } from "./content-filter-request-state.js";
 import {
 	MODERATION_CACHE_TTL_SECONDS,
@@ -1885,6 +1886,152 @@ describe("moderation throughput", () => {
 			// Another request asks the keys again.
 			await check("text");
 			expect(fetchSpy.mock.calls.length).toBeGreaterThan(2);
+		});
+
+		it("takes no turn for a retry it stops", async () => {
+			let turns = 0;
+			vi.mocked(findManagedProviderKey).mockImplementation(
+				async (_provider, options) => {
+					const id = ["key-a", "key-b"].find(
+						(key) => !options?.excludedKeyIds?.has(key),
+					);
+					if (id && options?.advanceRoundRobin !== false) {
+						turns++;
+					}
+					return id ? managedKey(id) : undefined;
+				},
+			);
+			const { keys, onTextCheck } = imagesAfterText(() =>
+				rateLimited({ "retry-after": "30" }),
+			);
+
+			await checkOpenAIContentFilter(MANY_IMAGES, CONTEXT, undefined, {
+				onTextCheck,
+			});
+
+			expect(keys()).toHaveLength(IMAGES + 2);
+			expect(turns).toBe(IMAGES + 2);
+		});
+
+		/** A request that already met a 429 on both keys. */
+		function limitedRequest() {
+			const contentFilter = new ContentFilterRequestState();
+			const { rateLimits, errors } = contentFilter;
+			for (const key of ["key-a", "key-b"]) {
+				rateLimits.record(key, 30_000, {
+					context: CONTEXT,
+					error: classifyContentFilterError({ source: "openai", status: 429 }),
+					payload: { status: 429 },
+				});
+			}
+			return {
+				rateLimits,
+				stopped: vi.spyOn(errors, "callStopped"),
+				check: async (content: string) =>
+					await requestLogContext.run(
+						{ logged: false, contentFilter },
+						async () =>
+							await checkOpenAIContentFilter(
+								[{ role: "user", content }],
+								CONTEXT,
+							),
+					),
+			};
+		}
+
+		it("does not stop when a key came free during the lookup", async () => {
+			const { rateLimits, stopped, check } = limitedRequest();
+			vi.mocked(findManagedProviderKey).mockImplementation(async () => {
+				// The verdict of another call of the same request.
+				rateLimits.callSent("key-a")(true);
+				return managedKey("key-a");
+			});
+			const fetchSpy = vi
+				.spyOn(globalThis, "fetch")
+				.mockImplementation(async () => moderationResponse([{}]));
+
+			const result = await check("came free");
+
+			expect(stopped).not.toHaveBeenCalled();
+			expect(fetchSpy).toHaveBeenCalledTimes(1);
+			expect(result.errors).toEqual([]);
+		});
+
+		it("never stops on a key that came free at any step up to the stop", async () => {
+			vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+				moderationResponse([{}]),
+			);
+			let stops = 0;
+			let calls = 0;
+			for (let steps = 0; steps < 40; steps++) {
+				const { rateLimits, stopped, check } = limitedRequest();
+				let isFree = false;
+				let wasFreeAtStop = false;
+				stopped.mockImplementation(() => {
+					wasFreeAtStop = isFree;
+				});
+				let armed = false;
+				vi.mocked(findManagedProviderKey).mockImplementation(async () => {
+					if (!armed) {
+						armed = true;
+						// The verdict arrives this many microtasks after the lookup.
+						void (async () => {
+							for (let step = 0; step < steps; step++) {
+								await Promise.resolve();
+							}
+							rateLimits.callSent("key-a")(true);
+							isFree = true;
+						})();
+					}
+					return managedKey("key-a");
+				});
+
+				const result = await check(`step ${steps}`);
+
+				expect(wasFreeAtStop, `after ${steps} steps`).toBe(false);
+				if (result.errors.length > 0) {
+					stops++;
+				} else {
+					calls++;
+				}
+			}
+			// The verdict came before the stop in some runs and after it in others.
+			expect(stops).toBeGreaterThan(0);
+			expect(calls).toBeGreaterThan(0);
+		});
+
+		it("does not stop while another call on a rate-limited key is underway", async () => {
+			const { rateLimits, stopped, check } = limitedRequest();
+			let answer: (response: Response) => void = () => {};
+			const fetchSpy = vi
+				.spyOn(globalThis, "fetch")
+				.mockImplementationOnce(
+					async () =>
+						await new Promise<Response>((resolve) => {
+							answer = resolve;
+						}),
+				)
+				.mockImplementation(async () => moderationResponse([{}]));
+			// It was let through while a key was free, which then answered 429 too.
+			rateLimits.callSent("key-a")(true);
+			vi.mocked(findManagedProviderKey).mockImplementationOnce(async () => {
+				rateLimits.record("key-a", 30_000, {
+					context: CONTEXT,
+					error: classifyContentFilterError({ source: "openai", status: 429 }),
+					payload: { status: 429 },
+				});
+				return managedKey("key-a");
+			});
+			const first = check("first");
+			await vi.waitFor(() => expect(fetchSpy).toHaveBeenCalledTimes(1));
+
+			const second = await check("second");
+			expect(fetchSpy).toHaveBeenCalledTimes(2);
+			expect(second.errors).toEqual([]);
+
+			answer(moderationResponse([{}]));
+			expect((await first).errors).toEqual([]);
+			expect(stopped).not.toHaveBeenCalled();
 		});
 
 		it("does not wait for a key that refused the call", async () => {

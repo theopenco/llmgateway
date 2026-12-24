@@ -54,6 +54,22 @@ function cleanContentFilterSettings(
 	});
 }
 
+type Transaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
+
+/** One save at a time: a merge onto a stale read would revert another save. */
+async function withStoredSetting<T>(
+	id: string,
+	save: (stored: string | null | undefined, tx: Transaction) => Promise<T>,
+): Promise<T> {
+	return await db.transaction(async (tx) => {
+		await tx.execute(
+			sql`SELECT pg_advisory_xact_lock(hashtext(${`system-setting:${id}`}))`,
+		);
+		const stored = await tx.query.systemSetting.findFirst({ where: { id } });
+		return await save(stored?.value, tx);
+	});
+}
+
 // Through the uncached client: the gateways re-read the row within the
 // minute their cached copy lives.
 async function storeContentFilterSettings(
@@ -71,12 +87,19 @@ async function storeContentFilterSettings(
 		});
 }
 
-export async function setContentFilterSettings(
-	input: ContentFilterSettings,
+export async function updateContentFilterSettings(
+	merge: (stored: ContentFilterSettings) => ContentFilterSettings,
 ): Promise<ContentFilterSettings> {
-	const settings = cleanContentFilterSettings(input);
-	await storeContentFilterSettings(CONTENT_FILTER_SETTING_ID, settings);
-	return settings;
+	return await withStoredSetting(
+		CONTENT_FILTER_SETTING_ID,
+		async (stored, tx) => {
+			const settings = cleanContentFilterSettings(
+				merge(parseContentFilterSettings(stored)),
+			);
+			await storeContentFilterSettings(CONTENT_FILTER_SETTING_ID, settings, tx);
+			return settings;
+		},
+	);
 }
 
 /**
@@ -89,27 +112,23 @@ export async function setEuContentFilterSettings(
 	const defined = Object.fromEntries(
 		Object.entries(input).filter(([, value]) => value !== undefined),
 	) as EuContentFilterSettingsInput;
-	// One save at a time: a merge onto a stale read would revert another save.
-	return await db.transaction(async (tx) => {
-		await tx.execute(
-			sql`SELECT pg_advisory_xact_lock(hashtext(${`system-setting:${EU_CONTENT_FILTER_SETTING_ID}`}))`,
-		);
-		const stored = await tx.query.systemSetting.findFirst({
-			where: { id: EU_CONTENT_FILTER_SETTING_ID },
-		});
-		const settings = toEuContentFilterSettings(
-			cleanContentFilterSettings({
-				...parseEuContentFilterSettings(stored?.value),
-				...defined,
-			}),
-		);
-		await storeContentFilterSettings(
-			EU_CONTENT_FILTER_SETTING_ID,
-			settings,
-			tx,
-		);
-		return settings;
-	});
+	return await withStoredSetting(
+		EU_CONTENT_FILTER_SETTING_ID,
+		async (stored, tx) => {
+			const settings = toEuContentFilterSettings(
+				cleanContentFilterSettings({
+					...parseEuContentFilterSettings(stored),
+					...defined,
+				}),
+			);
+			await storeContentFilterSettings(
+				EU_CONTENT_FILTER_SETTING_ID,
+				settings,
+				tx,
+			);
+			return settings;
+		},
+	);
 }
 
 /** Every catalogue provider with its enabled and enforced flags, for the admin page. */

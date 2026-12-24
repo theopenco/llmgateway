@@ -35,12 +35,35 @@ describe("ModerationRateLimits", () => {
 
 	it("frees a key on a verdict sent after its 429, not on an older one", () => {
 		const limits = new ModerationRateLimits();
+		const blocked = () => limits.blockedFor(2_000, 1_000).size;
+		// All in one millisecond: only the order counts.
+		const olderEnded = limits.callSent("key-a");
 		limits.record("key-a", 30_000, FAILURE, 1_000);
+		olderEnded(true);
+		expect(blocked()).toBe(1);
 
-		limits.recordVerdict("key-a", 999);
-		expect(limits.blockedFor(2_000, 1_500).size).toBe(1);
-		limits.recordVerdict("key-a", 1_200);
-		expect(limits.blockedFor(2_000, 1_500).size).toBe(0);
+		const outdatedEnded = limits.callSent("key-a");
+		limits.record("key-a", 30_000, FAILURE, 1_000);
+		outdatedEnded(true);
+		expect(blocked()).toBe(1);
+
+		const newerEnded = limits.callSent("key-a");
+		newerEnded(true);
+		expect(blocked()).toBe(0);
+	});
+
+	it("does not count a key while a call sent after its 429 is underway", () => {
+		const limits = new ModerationRateLimits();
+		const blocked = () => limits.blockedFor(2_000, 1_000).size;
+		limits.record("key-a", 30_000, FAILURE, 1_000);
+		const firstEnded = limits.callSent("key-a");
+		const secondEnded = limits.callSent("key-a");
+
+		expect(blocked()).toBe(0);
+		firstEnded(false);
+		expect(blocked()).toBe(0);
+		secondEnded(false);
+		expect(blocked()).toBe(1);
 	});
 });
 

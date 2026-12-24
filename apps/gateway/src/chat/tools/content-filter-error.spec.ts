@@ -277,6 +277,7 @@ describe("ContentFilterErrorSummary", () => {
 				errorCause: "Error: other side closed",
 				outcome: { internal: "failed", openai: "failed" },
 				errorCounts: { network: 1, "upstream_4xx:429": 1 },
+				lastUpstreamRequestId: "req-rate_limit_exceeded",
 			}),
 			failure.thrown,
 		);

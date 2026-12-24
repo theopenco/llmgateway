@@ -29,7 +29,6 @@ import {
 	getRetriedModerationFields,
 	isRetriedModeration,
 	retriedModerationAttempts,
-	retriedModerationKey,
 	retriedModerationKeyId,
 } from "./retried-moderation-attempts.js";
 
@@ -349,7 +348,6 @@ export async function aggregateProviderKeyWindowIntoStats(
 		.from(log)
 		.leftJoin(organization, eq(log.organizationId, organization.id))
 		.innerJoin(retriedModerationAttempts, sql`true`)
-		.innerJoin(retriedModerationKey, sql`true`)
 		.where(and(window, isRetriedModeration))
 		.groupBy(
 			retriedModerationKeyId,

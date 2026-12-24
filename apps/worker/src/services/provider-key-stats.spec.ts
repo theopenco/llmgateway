@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
 
-import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+
+import { cleanupExpiredLogData, resetLogRetentionCursor } from "@/worker.js";
 
 import {
 	and,
@@ -15,7 +17,13 @@ import {
 	user,
 } from "@llmgateway/db";
 
-import { refreshCurrentHourStats } from "./project-stats-aggregator.js";
+import {
+	formatUTCTimestamp,
+	recalculateBucket,
+	refreshCurrentHourStats,
+} from "./project-stats-aggregator.js";
+
+import type { FailedKeyAttempt } from "@llmgateway/db";
 
 describe("provider key hourly stats aggregation", () => {
 	// Fresh ids per test: the shared test database is not reset between runs, so
@@ -36,24 +44,16 @@ describe("provider key hourly stats aggregation", () => {
 		cached?: boolean;
 		hasError?: boolean;
 		unifiedFinishReason?: string;
-		canceled?: boolean;
-		attempts?: { key: string; status: number }[];
+		createdAt?: Date;
+		failedKeyAttempts?: FailedKeyAttempt[];
 		apiOrigin?: "moderations" | "chat-completions";
 	}) =>
 		db.insert(log).values({
 			requestId: `pk-stats-request-${randomUUID()}`,
-			canceled: values.canceled ?? false,
+			createdAt: values.createdAt,
 			apiOrigin: values.apiOrigin ?? "chat-completions",
-			routingMetadata: values.attempts && {
-				routing: values.attempts.map(({ key, status }) => ({
-					provider: "openai",
-					model: "openai-moderation",
-					status_code: status,
-					error_type: status === 200 ? "none" : "upstream_error",
-					succeeded: status === 200,
-					apiKeyHash: `hash-${key}-${suffix}`,
-					credentialSource: "platform" as const,
-				})),
+			internalErrorDetails: values.failedKeyAttempts && {
+				failedKeyAttempts: values.failedKeyAttempts,
 			},
 			organizationId: ids.orgId,
 			projectId: ids.projectId,
@@ -244,34 +244,17 @@ describe("provider key hourly stats aggregation", () => {
 			);
 		};
 
-		const insertManagedKey = (
+		const failed = (
 			name: string,
-			values: { token?: string; status?: "active" | "deleted" } = {},
-		) =>
-			db.insert(tables.providerKey).values({
-				id: keyId(name),
-				tokenCiphertext: "encrypted",
-				tokenHash: `hash-${values.token ?? name}-${suffix}`,
-				tokenMasked: "masked",
-				provider: "openai",
-				managed: true,
-				status: values.status ?? "active",
-			});
-
-		beforeEach(async () => {
-			await insertManagedKey("first");
-			await insertManagedKey("second");
-			await insertManagedKey("third");
-		});
+			finishReason: FailedKeyAttempt["finishReason"] = "upstream_error",
+		) => ({ providerKeyId: keyId(name), finishReason });
 
 		afterEach(async () => {
-			for (const name of ["first", "second", "third", "copy"]) {
+			vi.unstubAllEnvs();
+			for (const name of ["first", "second", "third"]) {
 				await db
 					.delete(providerKeyHourlyStats)
 					.where(eq(providerKeyHourlyStats.providerKeyId, keyId(name)));
-				await db
-					.delete(tables.providerKey)
-					.where(eq(tables.providerKey.id, keyId(name)));
 			}
 		});
 
@@ -281,23 +264,16 @@ describe("provider key hourly stats aggregation", () => {
 				apiOrigin: "moderations",
 				providerKeyId: keyId("third"),
 				cost: 0.01,
-				attempts: [
-					{ key: "first", status: 429 },
-					{ key: "second", status: 401 },
-					{ key: "third", status: 200 },
-				],
+				failedKeyAttempts: [failed("first"), failed("second", "gateway_error")],
 			});
-			// Failed on both keys: the row already stands for the second one.
+			// Failed on both keys: the row stands for the second one.
 			await insertLog({
 				apiOrigin: "moderations",
 				providerKeyId: keyId("second"),
 				cost: 0,
 				hasError: true,
 				unifiedFinishReason: "upstream_error",
-				attempts: [
-					{ key: "first", status: 0 },
-					{ key: "second", status: 500 },
-				],
+				failedKeyAttempts: [failed("first")],
 			});
 
 			// Twice: a bucket is replaced, never added to itself.
@@ -327,48 +303,35 @@ describe("provider key hourly stats aggregation", () => {
 			});
 		});
 
-		test("counts every failed key when the caller hung up on the last one", async () => {
+		test("still counts them once the retention cleanup has been over the row", async () => {
+			const hour = new Date("2020-01-01T05:00:00Z");
 			await insertLog({
 				apiOrigin: "moderations",
 				providerKeyId: keyId("second"),
 				cost: 0,
-				canceled: true,
-				unifiedFinishReason: "canceled",
-				attempts: [{ key: "first", status: 429 }],
+				createdAt: hour,
+				failedKeyAttempts: [failed("first")],
 			});
+			vi.stubEnv("ENABLE_DATA_RETENTION_CLEANUP", "true");
+			resetLogRetentionCursor();
+			await cleanupExpiredLogData();
+			const [row] = await db
+				.select()
+				.from(log)
+				.where(eq(log.projectId, ids.projectId));
+			expect(row.dataRetentionCleanedUp).toBe(true);
 
-			await refreshCurrentHourStats();
+			await recalculateBucket([ids.projectId], formatUTCTimestamp(hour));
 
 			expect(await readKey("first")).toMatchObject({ requests: 1, errors: 1 });
 			expect(await readKey("second")).toMatchObject({ requests: 1, errors: 0 });
-		});
-
-		test("counts an attempt once when two stored keys share a token", async () => {
-			await insertManagedKey("copy", { token: "first", status: "deleted" });
-			await insertLog({
-				apiOrigin: "moderations",
-				providerKeyId: keyId("second"),
-				cost: 0,
-				attempts: [
-					{ key: "first", status: 429 },
-					{ key: "second", status: 200 },
-				],
-			});
-
-			await refreshCurrentHourStats();
-
-			expect(await readKey("first")).toMatchObject({ requests: 1, errors: 1 });
-			expect(await readKey("copy")).toBeUndefined();
 		});
 
 		test("leaves the other endpoints alone: they have a row per attempt", async () => {
 			await insertLog({
 				providerKeyId: keyId("second"),
 				cost: 0,
-				attempts: [
-					{ key: "first", status: 429 },
-					{ key: "second", status: 200 },
-				],
+				failedKeyAttempts: [failed("first")],
 			});
 
 			await refreshCurrentHourStats();

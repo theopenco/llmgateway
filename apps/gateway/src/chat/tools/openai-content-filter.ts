@@ -602,21 +602,22 @@ function maxModerationRetryPauseMs(remainingMs: number): number {
 }
 
 /**
- * Whether every credential this call could use has answered the request with a
- * 429 and none may be used again within the longest retry pause.
+ * The rate-limited credentials, when each one this call could use has answered
+ * the request with a 429 and cannot be used again within the longest retry
+ * pause. The lookup takes time, so ask `areRateLimited` before acting on it.
  */
-async function isEveryCredentialRateLimited(
+async function findRateLimitedCredentials(
 	rateLimits: ModerationRateLimits,
 	rejectedIds: ReadonlySet<string>,
 	context: GatewayContentFilterContext,
 	signal: AbortSignal,
 	deadline: number,
-): Promise<boolean> {
+): Promise<ReadonlySet<string> | undefined> {
 	const blockedIds = rateLimits.blockedFor(
 		maxModerationRetryPauseMs(deadline - Date.now()),
 	);
 	if (blockedIds.size === 0) {
-		return false;
+		return undefined;
 	}
 	const unusableIds = new Set([...blockedIds, ...rejectedIds]);
 	// The lookup returns an avoided credential only when no other is left.
@@ -628,7 +629,7 @@ async function isEveryCredentialRateLimited(
 		signal,
 		{ advanceRoundRobin: false },
 	);
-	return available !== undefined && unusableIds.has(available.id);
+	return available && unusableIds.has(available.id) ? blockedIds : undefined;
 }
 
 /**
@@ -664,20 +665,31 @@ async function runOpenAIContentFilterRequest(
 	const retriesLeft = { rateLimit: 2, transient: 1 };
 	const { spreadKeys, stopWhenRateLimited } = await readModerationSettings();
 	const rateLimits = context.rateLimits ?? state.rateLimits;
+	const findRateLimited = async () =>
+		stopWhenRateLimited
+			? await findRateLimitedCredentials(
+					rateLimits,
+					rejectedIds,
+					context,
+					signal,
+					deadline,
+				)
+			: undefined;
+	/** Whether none of them came free since. */
+	const areRateLimited = (ids: ReadonlySet<string>) => {
+		const blockedIds = rateLimits.blockedFor(
+			maxModerationRetryPauseMs(deadline - Date.now()),
+		);
+		return [...ids].every((id) => blockedIds.has(id) || rejectedIds.has(id));
+	};
 	let credential: ContentFilterCredential | undefined;
 	let previous: ContentFilterFailure | undefined;
 	let upstreamRequestId: string | null = null;
 	for (let attempt = 1; ; attempt++) {
-		if (
-			stopWhenRateLimited &&
-			(await isEveryCredentialRateLimited(
-				rateLimits,
-				rejectedIds,
-				context,
-				signal,
-				deadline,
-			))
-		) {
+		const limitedIds = await findRateLimited();
+		// Nothing may be awaited from this check to the end of the call: the
+		// verdict of another call could free a key in between.
+		if (limitedIds && areRateLimited(limitedIds)) {
 			const last = previous ?? rateLimits.last;
 			if (last) {
 				const failure = {
@@ -695,16 +707,22 @@ async function runOpenAIContentFilterRequest(
 			new Set(),
 		);
 		state.errors.keyTried(credential.id);
-		const sentAt = Date.now();
-		const result = await attemptOpenAIContentFilterRequest(
-			request,
-			context,
-			credential,
-			signal,
-			state,
-		);
+		const callEnded = rateLimits.callSent(credential.id);
+		let gotVerdict = false;
+		let result: Awaited<ReturnType<typeof attemptOpenAIContentFilterRequest>>;
+		try {
+			result = await attemptOpenAIContentFilterRequest(
+				request,
+				context,
+				credential,
+				signal,
+				state,
+			);
+			gotVerdict = result.success;
+		} finally {
+			callEnded(gotVerdict);
+		}
 		if (result.success) {
-			rateLimits.recordVerdict(credential.id, sentAt);
 			return result;
 		}
 
@@ -745,6 +763,8 @@ async function runOpenAIContentFilterRequest(
 							new Set([...retryAt.keys(), ...rejectedIds]),
 							context,
 							signal,
+							// No turn for a retry that is about to be stopped.
+							{ advanceRoundRobin: !(await findRateLimited()) },
 						)
 					: credential;
 			if (next && rejectedIds.has(next.id)) {

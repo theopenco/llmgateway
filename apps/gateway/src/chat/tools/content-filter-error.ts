@@ -232,6 +232,7 @@ export class ContentFilterErrorSummary {
 	private described:
 		{ rank: number; failure: ContentFilterFailure } | undefined;
 	private firstErrorAt: Date | undefined;
+	private lastUpstreamRequestId: string | undefined;
 	private failedAttempts = 0;
 	private stoppedCalls = 0;
 	private readonly errorCounts: Record<string, number> = {};
@@ -264,6 +265,10 @@ export class ContentFilterErrorSummary {
 		this.errorCounts[type] = (this.errorCounts[type] ?? 0) + 1;
 		this.failedAttempts++;
 		this.firstErrorAt ??= new Date();
+		const { upstreamRequestId } = failure.payload;
+		if (typeof upstreamRequestId === "string" && upstreamRequestId) {
+			this.lastUpstreamRequestId = upstreamRequestId;
+		}
 		this.callsOf(source).failedAttempts++;
 		this.describe(0, failure);
 	}
@@ -321,6 +326,11 @@ export class ContentFilterErrorSummary {
 				? { rateLimits: this.rateLimits }
 				: {}),
 			firstErrorAt: this.firstErrorAt?.toISOString(),
+			// Of another attempt than the one described above.
+			...(this.lastUpstreamRequestId &&
+			this.lastUpstreamRequestId !== failure.payload.upstreamRequestId
+				? { lastUpstreamRequestId: this.lastUpstreamRequestId }
+				: {}),
 		};
 		const level = rank === 2 ? "error" : "warn";
 		if (failure.thrown instanceof Error) {

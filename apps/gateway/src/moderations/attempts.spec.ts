@@ -154,16 +154,14 @@ describe("/v1/moderations attempts", () => {
 			},
 			expect.objectContaining({ status_code: 429, succeeded: false }),
 		]);
-		// How the worker books each attempt on its key.
+		// How the worker books the first attempt on its key; the row is the second.
 		expect(log.apiOrigin).toBe("moderations");
 		expect(log.usedProvider).toBe("openai");
-		const stored = await db.query.providerKey.findMany({
-			where: { id: { in: KEYS } },
-			orderBy: { sortOrder: "asc" },
+		expect(log.internalErrorDetails).toEqual({
+			failedKeyAttempts: [
+				{ providerKeyId: KEYS[0], finishReason: "upstream_error" },
+			],
 		});
-		expect(routing!.map(({ apiKeyHash }) => apiKeyHash)).toEqual(
-			stored.slice(0, 2).map(({ tokenHash }) => tokenHash),
-		);
 
 		expect(lines).toHaveLength(1);
 		const rateLimit = {
@@ -195,6 +193,8 @@ describe("/v1/moderations attempts", () => {
 			JSON.stringify([...res.headers]),
 			JSON.stringify(log),
 		];
+		// The id of our own key is not for the customer either.
+		expect(JSON.stringify(log.routingMetadata)).not.toContain(KEYS[0]);
 		for (const value of LIMIT_VALUES) {
 			expect(visible.some((part) => part.includes(value))).toBe(false);
 		}
@@ -225,6 +225,30 @@ describe("/v1/moderations attempts", () => {
 		expect(getTrackedKeyMetrics(KEYS[1]).consecutiveErrors).toBe(0);
 		expect(await requestsCounted()).toEqual([1, 1]);
 	});
+
+	it.each([
+		["a refused credential", 401, "Incorrect API key", "gateway_error"],
+		[
+			"a model the account does not have",
+			400,
+			"The model `omni-moderation-latest` does not exist",
+			"upstream_error",
+		],
+	] as const)(
+		"keeps the finish reason of %s for the key's numbers",
+		async (_name, status, message, finishReason) => {
+			await seedPlatformKeys();
+			const { res, log } = await moderate([
+				() => Response.json({ error: { message } }, { status }),
+				verdict,
+			]);
+
+			expect(res.status).toBe(200);
+			expect(log.internalErrorDetails).toEqual({
+				failedKeyAttempts: [{ providerKeyId: KEYS[0], finishReason }],
+			});
+		},
+	);
 
 	it.each([
 		["network_error", () => new TypeError("fetch failed"), 502],
@@ -270,6 +294,11 @@ describe("/v1/moderations attempts", () => {
 		expect(log.canceled).toBe(true);
 		expect(log.hasError).toBe(false);
 		expect(log.routingMetadata?.routing).toMatchObject([{ status_code: 429 }]);
+		expect(log.internalErrorDetails).toEqual({
+			failedKeyAttempts: [
+				{ providerKeyId: KEYS[0], finishReason: "upstream_error" },
+			],
+		});
 		expect(lines).toEqual([expect.objectContaining({ outcome: "canceled" })]);
 	});
 
@@ -302,6 +331,7 @@ describe("/v1/moderations attempts", () => {
 		const { log, lines } = await moderate([verdict]);
 
 		expect(log.routingMetadata).toBeNull();
+		expect(log.internalErrorDetails).toBeNull();
 		expect(log.providerKeyId).toBe(KEYS[0]);
 		expect(lines).toEqual([]);
 		expect(await requestsCounted()).toEqual([1, 0]);

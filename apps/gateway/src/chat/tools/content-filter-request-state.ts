@@ -6,10 +6,10 @@ import {
 } from "./content-filter-error.js";
 
 interface RateLimitedKey {
-	/** When the 429 came in (epoch ms). */
-	at: number;
 	/** When the key may be used again (epoch ms). */
 	until: number;
+	/** Calls sent on the key after this 429 that have not ended. */
+	underway: number;
 }
 
 /**
@@ -27,23 +27,36 @@ export class ModerationRateLimits {
 		failure: ContentFilterFailure,
 		now = Date.now(),
 	): void {
-		this.keys.set(keyId, { at: now, until: now + (retryAfterMs ?? 0) });
+		this.keys.set(keyId, { until: now + (retryAfterMs ?? 0), underway: 0 });
 		this.last = failure;
 	}
 
-	/** A verdict from a call sent after the 429 shows the key is free again. */
-	public recordVerdict(keyId: string, sentAt: number): void {
-		const key = this.keys.get(keyId);
-		if (key && sentAt >= key.at) {
-			this.keys.delete(keyId);
+	/**
+	 * Call when a call is sent, and the returned function when it ends. Its
+	 * verdict frees the key from the 429 it was sent after, not from a later one.
+	 */
+	public callSent(keyId: string): (gotVerdict: boolean) => void {
+		const limited = this.keys.get(keyId);
+		if (!limited) {
+			return () => {};
 		}
+		limited.underway++;
+		return (gotVerdict) => {
+			limited.underway--;
+			if (gotVerdict && this.keys.get(keyId) === limited) {
+				this.keys.delete(keyId);
+			}
+		};
 	}
 
-	/** Keys that cannot be used again within `pauseMs`. */
+	/**
+	 * Keys that cannot be used again within `pauseMs`. A call underway since the
+	 * 429 may still show its key is free, so that key does not count.
+	 */
 	public blockedFor(pauseMs: number, now = Date.now()): Set<string> {
 		const ids = new Set<string>();
-		for (const [id, { until }] of this.keys) {
-			if (until > now && until - now >= pauseMs) {
+		for (const [id, { until, underway }] of this.keys) {
+			if (underway === 0 && until > now && until - now >= pauseMs) {
 				ids.add(id);
 			}
 		}

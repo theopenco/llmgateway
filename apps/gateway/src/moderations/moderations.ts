@@ -94,7 +94,11 @@ import { models } from "@llmgateway/models";
 import { getClientIpFromRequest } from "@llmgateway/shared/client-ip";
 
 import type { ServerTypes } from "@/vars.js";
-import type { InferSelectModel, tables } from "@llmgateway/db";
+import type {
+	FailedKeyAttempt,
+	InferSelectModel,
+	tables,
+} from "@llmgateway/db";
 import type { Context } from "hono";
 
 /**
@@ -736,17 +740,25 @@ moderations.openapi(createModeration, async (c): Promise<any> => {
 			...details,
 		});
 	};
-	// `insertLog` counts the row's key against that key's own caps. A retried
-	// attempt has no row, so it is counted here.
-	const countRetriedAttempt = async (keyId: string | undefined) => {
-		if (keyId) {
-			await recordProviderKeyUsageById(keyId, 0, MODERATION_MODEL_ID);
+	// A retried attempt has no row. Its use of the key's own caps is counted here,
+	// as `insertLog` does for a row; its failure goes to the worker's per-key
+	// stats through the row's internal details.
+	const failedKeyAttempts: FailedKeyAttempt[] = [];
+	const countRetriedAttempt = async (
+		providerKeyId: string | undefined,
+		finishReason: FailedKeyAttempt["finishReason"],
+	) => {
+		if (providerKeyId) {
+			failedKeyAttempts.push({ providerKeyId, finishReason });
+			await recordProviderKeyUsageById(providerKeyId, 0, MODERATION_MODEL_ID);
 		}
 	};
 	// The key and attempts of the row, read once the last attempt has ended.
 	const attemptLogFields = () => ({
 		providerKeyId: providerKey?.id ?? managedKey?.id ?? null,
 		routingMetadata: attempts.length > 0 ? { routing: attempts } : null,
+		internalErrorDetails:
+			failedKeyAttempts.length > 0 ? { failedKeyAttempts } : null,
 	});
 	const logFailedAttempts = (outcome: "recovered" | "failed" | "canceled") => {
 		logFailedModerationAttempts(
@@ -893,7 +905,7 @@ moderations.openapi(createModeration, async (c): Promise<any> => {
 					);
 				}
 				if (!isCanceled && (await rotateToNextCredential())) {
-					await countRetriedAttempt(failedKeyId);
+					await countRetriedAttempt(failedKeyId, "upstream_error");
 					continue;
 				}
 
@@ -1050,7 +1062,10 @@ moderations.openapi(createModeration, async (c): Promise<any> => {
 					) &&
 					(await rotateToNextCredential())
 				) {
-					await countRetriedAttempt(failedKeyId);
+					await countRetriedAttempt(
+						failedKeyId,
+						finishReason === "gateway_error" ? finishReason : "upstream_error",
+					);
 					continue;
 				}
 

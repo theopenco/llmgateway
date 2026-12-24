@@ -32,7 +32,6 @@ import {
 	getRetriedModerationFields,
 	isRetriedModeration,
 	retriedModerationAttempts,
-	retriedModerationKey,
 	retriedModerationKeyId,
 } from "./retried-moderation-attempts.js";
 
@@ -1037,7 +1036,6 @@ async function recalculateProviderKeyHourlyStats(
 		})
 		.from(log)
 		.innerJoin(retriedModerationAttempts, sql`true`)
-		.innerJoin(retriedModerationKey, sql`true`)
 		.where(
 			and(
 				inArray(log.projectId, projectIds),
