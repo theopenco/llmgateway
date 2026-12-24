@@ -336,6 +336,11 @@ key's own settings (such as an Azure resource) applied. Set
 default. [Custom providers](/features/custom-providers) are unaffected — their
 base URL defines them.
 
+An answer from such a base URL, or from a custom provider, is refused past
+`MAX_STREAMING_BUFFER_MB` (default `50`), or past 128 MB for a stream or audio.
+Raise it for a server of your own that returns more, such as large embedding
+batches.
+
 Where the override is disallowed, a key that already stores one is skipped by
 routing rather than redirected to the published endpoint, whose host the key's
 token may not be meant for. Another key for the provider, another provider, or

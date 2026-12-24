@@ -13,16 +13,43 @@ import {
 	assertSafeUserUrl,
 	isProviderUrlGuardEnabled,
 } from "@llmgateway/shared";
+import { limitResponseBody } from "@llmgateway/shared/limit-response";
+
+const MEGABYTE = 1024 * 1024;
+// Four streamed completions of 128k tokens, at about 250 bytes per token.
+const MAX_LONG_BYTES = 128 * MEGABYTE;
+
+/** Most bytes held of one provider answer, or of one event of a stream. */
+export function getMaxBufferedBytes(): number {
+	return (Number(process.env.MAX_STREAMING_BUFFER_MB) || 50) * MEGABYTE;
+}
+
+/**
+ * What a tenant-controlled answer may hold: a JSON body, a `long` one (a stream,
+ * or audio), or anything, if the caller passes it on or bounds it itself.
+ */
+type BodyKind = "json" | "long" | "unlimited";
+
+function limitTenantBody(response: Response, bodyKind: BodyKind): Response {
+	return bodyKind === "unlimited"
+		? response
+		: limitResponseBody(
+				response,
+				bodyKind === "long" ? MAX_LONG_BYTES : getMaxBufferedBytes(),
+			);
+}
 
 /**
  * Route redirect policy rejections through the normal 4xx logging flow. Pass
  * the tenant-supplied base URL the request was built from, if any, so its
- * connection is checked against private and reserved addresses.
+ * connection is checked against private and reserved addresses and its answer
+ * is bounded.
  */
 export async function fetchProvider(
 	input: string | URL | Request,
 	init?: RequestInit,
 	tenantBaseUrl?: string | null,
+	bodyKind: BodyKind = "json",
 ): Promise<Response> {
 	// EU mode: never reach a non-EU deployment, whichever route built the URL
 	// or the Bedrock model in the body.
@@ -35,7 +62,8 @@ export async function fetchProvider(
 				} as RequestInit)
 			: init;
 	try {
-		return await fetchNoRedirect(input, requestInit);
+		const response = await fetchNoRedirect(input, requestInit);
+		return tenantBaseUrl ? limitTenantBody(response, bodyKind) : response;
 	} catch (error) {
 		if (!(error instanceof RedirectError)) {
 			throw error;
@@ -102,18 +130,20 @@ export async function fetchBufferedProvider(
  * Fetch a download URL a provider returned (video or audio content). A BYOK
  * base URL makes the provider tenant-controlled, so the URL gets the user-URL
  * guard: https, no internal hosts, addresses checked at connect time, no
- * redirects.
+ * redirects, and a bounded body.
  */
 export async function fetchProviderIssuedUrl(
 	url: string,
 	init?: RequestInit,
+	bodyKind: BodyKind = "json",
 ): Promise<Response> {
 	if (!isProviderUrlGuardEnabled()) {
-		return await fetchNoRedirect(url, init);
+		return limitTenantBody(await fetchNoRedirect(url, init), bodyKind);
 	}
 	assertSafeUserUrl(url);
-	return await fetchNoRedirect(url, {
+	const response = await fetchNoRedirect(url, {
 		...init,
 		dispatcher: getTenantUpstreamDispatcher(),
 	} as RequestInit);
+	return limitTenantBody(response, bodyKind);
 }
