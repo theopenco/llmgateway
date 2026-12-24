@@ -140,6 +140,8 @@ Earlier versions of the chart installed with a published PostgreSQL password and
 
 4. **Other clients** of the built-in data stores, such as a backup job or an exporter, lose access where the cluster enforces network policies. [Let them in](#network-access-to-the-data-stores) with the same upgrade.
 
+Plan a short interruption: until the new pods run, the old ones can neither reach the data stores nor read what the new ones encrypt. If the upgrade fails, correct the values and run it again; `helm rollback` does not bring back the old PostgreSQL password.
+
 Pass your own values again on this upgrade, for example with `-f values.yaml`. `--reuse-values` brings back the defaults of the old chart, published secrets included.
 
 Whoever could reach those data stores could also read them. If other workloads share the cluster, issue new keys at your providers and a new `auth.authSecret`, which signs everyone out.
