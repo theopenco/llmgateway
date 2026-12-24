@@ -1026,29 +1026,110 @@ describe("return of a removed member", () => {
 		},
 	);
 
-	test("an open invitation to a former address is for its new owner", async () => {
+	test("a removal revokes the invitations to every address of the person", async () => {
 		await joinWithFormerMain();
 		await scim("PUT", "/jane", {
 			userName: personalEmail,
 			emails: [{ value: john, primary: true }],
 			active: true,
 		});
-		for (identity of [newEmail, personalEmail, john]) {
+		const other = `other@${DOMAIN}`;
+		for (identity of [newEmail, personalEmail, john, other]) {
 			await invite();
 		}
 		identity = email;
 		await removeOnTeamPage();
-		// Neither this nor a later deactivation concerns the new owner.
+		const pending = async () => {
+			const invites = await db.query.organizationInvite.findMany({
+				where: { status: { eq: "pending" } },
+				orderBy: { createdAt: "asc" },
+			});
+			return invites.map((entry) => entry.email);
+		};
+		expect(await pending()).toEqual([other]);
+		await asColleague(invite);
+		// A later deactivation leaves the new owner's invitation alone.
 		await scim("PUT", "/jane", { active: false });
-		const invites = await db.query.organizationInvite.findMany({
-			where: { status: { eq: "pending" } },
-		});
-		expect(invites.map((entry) => entry.email)).toEqual([newEmail]);
+		expect(await pending()).toEqual([other, newEmail]);
 		await signIns.SSO();
 		expect(await membership()).toBeUndefined();
-		identity = newEmail;
-		await signIns.SSO();
+		for (identity of [newEmail, other]) {
+			await signIns.SSO();
+			expect((await membership())?.role).toBe("admin");
+		}
+	});
+
+	// Gives Jane an earlier address, invites it, and returns it.
+	const earlierAddresses = {
+		"the directory": async () => {
+			identity = newEmail;
+			await syncs.PUT();
+			await invite();
+			identity = email;
+			await syncs.PUT();
+			return newEmail;
+		},
+		"the account": async () => {
+			await changeAddress(email, newEmail);
+			await invite();
+			identity = newEmail;
+			return email;
+		},
+	};
+
+	test.each(
+		joiningSignIns.flatMap((signIn) =>
+			(Object.keys(earlierAddresses) as (keyof typeof earlierAddresses)[]).map(
+				(source) => [signIn, source] as const,
+			),
+		),
+	)(
+		"%s sign-up with an earlier address in %s needs an invitation from after the removal",
+		async (signIn, source) => {
+			await configure(signIn);
+			await createAccount();
+			await signIns[signIn]();
+			const earlier = await earlierAddresses[source]();
+			await removeOnTeamPage();
+			identity = earlier;
+			lastingId = "another-login";
+			await signIns[signIn]();
+			await expectOutside();
+			await invite();
+			await signIns[signIn]();
+			expect((await membership())?.role).toBe("admin");
+			expect(await isMember("jane")).toBe(false);
+		},
+	);
+
+	test("a colleague keeps an earlier invitation to an address of their own", async () => {
+		await joinWithFormerMain();
+		await createJohn();
+		await inviteJohn();
+		await removeOnTeamPage();
+		await scim("POST", "", {
+			userName: newEmail,
+			emails: [{ value: john, primary: true }],
+			active: true,
+		});
+		identity = john;
 		expect((await membership())?.role).toBe("admin");
+	});
+
+	test("a colleague with two earlier addresses of a removed person needs one new invitation", async () => {
+		await joinWithFormerMain();
+		await scim("PUT", "/jane", { ...payload(), userName: personalEmail });
+		await syncs.PUT();
+		await asColleague(invite);
+		await removeOnTeamPage();
+		await createJohn();
+		const push = async (userName: string) =>
+			(await pushJohn({ userName, method: "PUT" })).status;
+		expect(await push(personalEmail)).toBe(409);
+		expect(await push(newEmail)).toBe(409);
+		await asColleague(invite);
+		expect(await push(newEmail)).toBe(200);
+		expect(await isMember("john")).toBe(true);
 	});
 
 	// Each way an address of Jane's login becomes a former one of the directory.
@@ -1079,7 +1160,7 @@ describe("return of a removed member", () => {
 			[way, "is removed and then deactivated"] as const,
 		]),
 	)(
-		"an earlier invitation is not for who had the address (%s, %s)",
+		"an earlier invitation to a former address adds nobody (%s, %s)",
 		async (way, then) => {
 			await configure("SSO");
 			await createAccount();
@@ -1098,6 +1179,9 @@ describe("return of a removed member", () => {
 			await db
 				.insert(tables.user)
 				.values({ id: "john", email: newEmail, emailVerified: true });
+			await signIns.SSO();
+			expect(await isMember("john")).toBe(false);
+			await invite();
 			await signIns.SSO();
 			expect((await membership())?.role).toBe("admin");
 			expect(await isMember("jane")).toBe(false);

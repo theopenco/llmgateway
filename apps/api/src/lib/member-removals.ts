@@ -120,10 +120,11 @@ async function lockOpenOrganization(
 }
 
 /**
- * Records that a member was removed and revokes the pending invitations to their
- * current addresses: that of the account and those the directory sent last. Call
- * in the transaction that deletes the membership, before the delete. `pushed` is
- * what the directory sent for them now.
+ * Records that a member was removed and revokes the pending invitations to every
+ * address known of them, now or earlier. For someone who is not a member any
+ * more only those to their current addresses: a former one can have a new owner,
+ * who was invited since. Call in the transaction that deletes the membership,
+ * before the delete. `pushed` is what the directory sent for them now.
  */
 export async function recordMemberRemoval(
 	tx: Transaction,
@@ -160,8 +161,8 @@ export async function recordMemberRemoval(
 		source,
 		removedAt: databaseNow,
 	});
-	const current = [
-		...addresses.mailboxHashes,
+	const revoked = [
+		...(membership ? known : addresses).mailboxHashes,
 		...(known.pushedMailboxHashes ?? []),
 	];
 
@@ -173,7 +174,7 @@ export async function recordMemberRemoval(
 		columns: { id: true, email: true },
 	});
 	for (const { id, email } of invites) {
-		if (getMailboxLookupHashes(email).some((hash) => current.includes(hash))) {
+		if (getMailboxLookupHashes(email).some((hash) => revoked.includes(hash))) {
 			await tx
 				.update(tables.organizationInvite)
 				.set({ status: "revoked" })
@@ -282,8 +283,9 @@ export async function findMemberRemoval(
 /**
  * Whether an invitation to an address of the person lets them in despite the
  * removal. One from before it does not for the removed person, but it does for
- * somebody else who has the address now. A removal that only the audit log has
- * revoked no invitation, so then only a later one does.
+ * somebody else: it is to an address of their own, as the removal revoked those
+ * to the removed person's. One that only the audit log has revoked none, so then
+ * only a later invitation does.
  */
 export function letsReturn(
 	invite: { createdAt: Date },
