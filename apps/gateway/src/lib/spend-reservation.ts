@@ -26,6 +26,7 @@ import {
 	getRateLimitEnvNumber,
 	isCappedOrg,
 	isSpendCapEnabled,
+	type OrgLimitType,
 	spendDailyKey,
 	spendHoldKey,
 	spendMonthlyKey,
@@ -686,6 +687,16 @@ interface HoldJudgement {
 	shadow?: ShadowOutcome;
 }
 
+/** Refuses a wallet's request, unless its current wallet covers it. */
+class WalletRefusal extends Error {
+	public constructor(
+		public readonly exception: HTTPException,
+		public readonly limitType: OrgLimitType,
+	) {
+		super(exception.message);
+	}
+}
+
 /** Client requests that `shadow` already reported as refused. */
 const reportedRequests = new WeakSet();
 
@@ -763,12 +774,10 @@ async function judgeShortfall(
 			organizationId: org.id,
 			limit: period,
 		});
-		// Not awaited: tracking must not delay the rejection (it never throws).
-		void recordLimitHit({
-			organizationId: org.id,
-			limitType: period === "daily" ? "spend_cap_daily" : "spend_cap_monthly",
-		});
-		throw endUserLimitError(c, retryAfter);
+		throw new WalletRefusal(
+			endUserLimitError(c, retryAfter),
+			period === "daily" ? "spend_cap_daily" : "spend_cap_monthly",
+		);
 	}
 	return {
 		result: "shadow_cap_reached",
@@ -991,6 +1000,28 @@ export async function assertSpendHold(
 	) {
 		return;
 	}
+	try {
+		await assertWalletHold(c, options, wallet);
+	} catch (error) {
+		if (!(error instanceof WalletRefusal)) {
+			throw error;
+		}
+		// Not awaited: tracking must not delay the rejection (it never throws).
+		void recordLimitHit({
+			organizationId: org.id,
+			limitType: error.limitType,
+		});
+		throw error.exception;
+	}
+}
+
+/** Judges a wallet's request, and again if the wallet has changed since. */
+async function assertWalletHold(
+	c: Pick<Context, "header">,
+	options: AssertSpendHoldOptions,
+	wallet: HoldWallet,
+): Promise<void> {
+	const { org } = options;
 	const request = { ...options, holdsWait: { leftMs: HOLD_TIMEOUT_MS } };
 	let judged: HoldJudgement | undefined;
 	let refusal: Error | undefined;
@@ -1126,20 +1157,20 @@ async function holdOrReject(
 
 	gatewaySpendHoldsTotal.inc({ result: "rejected", reason });
 	logger.info("Org in-flight spend hold rejected", logFields);
-	// Not awaited: tracking must not delay the rejection (it never throws).
-	void recordLimitHit({
-		organizationId: org.id,
-		limitType:
-			result.limit === "daily"
-				? "spend_cap_daily"
-				: result.limit === "monthly"
-					? "spend_cap_monthly"
-					: "inflight_spend",
-	});
-
+	const limitType =
+		result.limit === "daily"
+			? "spend_cap_daily"
+			: result.limit === "monthly"
+				? "spend_cap_monthly"
+				: "inflight_spend";
 	if (wallet) {
-		throw endUserLimitError(c, SPEND_HOLD_RETRY_AFTER_SECONDS);
+		throw new WalletRefusal(
+			endUserLimitError(c, SPEND_HOLD_RETRY_AFTER_SECONDS),
+			limitType,
+		);
 	}
+	// Not awaited: tracking must not delay the rejection (it never throws).
+	void recordLimitHit({ organizationId: org.id, limitType });
 	c.header("Retry-After", String(SPEND_HOLD_RETRY_AFTER_SECONDS));
 	const room =
 		result.limit === "daily" || result.limit === "monthly"

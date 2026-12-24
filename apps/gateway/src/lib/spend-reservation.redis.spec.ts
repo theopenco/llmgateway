@@ -1034,6 +1034,30 @@ describe("assertSpendHold with an end-user wallet", () => {
 		expect(refusal?.status).toBe(429);
 	});
 
+	it.each([
+		{ about: "at a reached cap without a hold", spent: "25", tier: 3 },
+		{ about: "at a reached cap with a hold", spent: "25", tier: 0 },
+		{ about: "that does not fit next to others", spent: "24", tier: 0 },
+	])(
+		"counts a refusal once, and only when it stands, $about",
+		async ({ spent, tier }) => {
+			await redisClient.set(DAILY_KEY, "24");
+			await request(1, "0", { id: WALLETS[2] });
+			await redisClient.set(DAILY_KEY, spent);
+			const hits = async () =>
+				Object.values(await redisClient.hgetall(HITS_KEY));
+			// Refused by the balance the request has, and by the current one.
+			current = { balance: "1", updatedAt: new Date(readAt.getTime() + 1) };
+			expect((await request(3, "0", { tier })).refusal?.status).toBe(429);
+			expect(await hits()).toEqual(["1"]);
+			// The current balance covers it.
+			current = { ...current, balance: "3" };
+			const covered = await request(3, "0", { tier, id: WALLETS[1] });
+			expect(covered.refusal).toBeUndefined();
+			expect(await hits()).toEqual(["1"]);
+		},
+	);
+
 	it("refuses a shortfall without waiting for the count of refusals", async () => {
 		await redisClient.set(DAILY_KEY, "1000000");
 		// Only this count; ioredis itself sends other commands in pipelines.
