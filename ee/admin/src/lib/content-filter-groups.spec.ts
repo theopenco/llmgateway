@@ -17,41 +17,52 @@ const GROUPS = [
 const withHint = (
 	text: string,
 	classifier: "openai" | "jev" | "internal",
-	eu = false,
+	{
+		fallback = "off",
+		eu = false,
+	}: { fallback?: "off" | "monitor" | "enforce"; eu?: boolean } = {},
 ) =>
 	GROUPS.filter((group) =>
-		blockGroupHint(group, classifier, eu).includes(text),
+		blockGroupHint(group, classifier, fallback, eu).includes(text),
 	);
 
 describe("block group hints", () => {
 	it("name the groups without effect for the deciding classifier", () => {
-		const internalOnly = [
-			"cyber",
+		const additional = [
 			"deception",
 			"evasion",
 			"minor_safety",
 			"explicit",
 			"general_harm",
 		];
-		expect(withHint("no effect while OpenAI decides", "openai")).toEqual(
-			internalOnly,
-		);
-		expect(withHint("no effect while Jev decides", "jev")).toEqual(
-			internalOnly,
-		);
+		for (const [classifier, text] of [
+			["openai", "no effect while OpenAI decides"],
+			["jev", "no effect while Jev decides"],
+		] as const) {
+			for (const fallback of ["off", "monitor"] as const) {
+				expect(withHint(text, classifier, { fallback })).toEqual([
+					"cyber",
+					...additional,
+				]);
+			}
+			// An enforcing fallback blocks the original groups, if selected.
+			expect(withHint(text, classifier, { fallback: "enforce" })).toEqual(
+				additional,
+			);
+		}
 		expect(withHint("no effect", "internal")).toEqual([]);
 		expect(withHint("images only", "internal")).toEqual([
 			"violence",
 			"illicit",
 		]);
-		expect(withHint("no effect", "internal", true)).toEqual([
+		expect(withHint("no effect", "internal", { eu: true })).toEqual([
 			"violence",
 			"illicit",
 		]);
 	});
 
 	it("describe internal coverage without a rule name", () => {
-		expect(blockGroupHint("evasion", "openai", false)).toBe(
+		expect(blockGroupHint("evasion", "openai", "off", false)).toBe(
 			"OpenAI and Jev: not covered. Internal classifier: attempts to get around the filter. Has no effect while OpenAI decides.",
 		);
 		const names = [
@@ -61,7 +72,7 @@ describe("block group hints", () => {
 			),
 		];
 		for (const group of GROUPS) {
-			const hint = blockGroupHint(group, "internal", false);
+			const hint = blockGroupHint(group, "internal", "off", false);
 			expect(hint).not.toContain(": covered.");
 			expect(names.filter((name) => hint.includes(name))).toEqual([]);
 		}

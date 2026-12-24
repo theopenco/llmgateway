@@ -848,7 +848,7 @@ export function ContentFilterSettingsForm({
 												id={`${id}-hint`}
 												className="break-words text-xs text-muted-foreground"
 											>
-												{blockGroupHint(group, classifier, eu)}
+												{blockGroupHint(group, classifier, fallbackMode, eu)}
 											</p>
 										</div>
 									</div>

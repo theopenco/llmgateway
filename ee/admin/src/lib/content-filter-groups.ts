@@ -1,4 +1,7 @@
-import { getContentFilterGroupCoverage } from "@llmgateway/shared";
+import {
+	CONTENT_FILTER_BLOCK_GROUPS,
+	getContentFilterGroupCoverage,
+} from "@llmgateway/shared";
 
 import type { ContentFilterSettingsInput } from "./admin-settings";
 import type { ContentFilterAdditionalBlockGroup } from "@llmgateway/shared";
@@ -34,11 +37,12 @@ const DECIDING_LABELS: Record<
 
 /**
  * What a block group covers and whether it takes effect with the deciding
- * classifier. The EU runs only the internal classifier.
+ * classifier and its fallback. The EU runs only the internal classifier.
  */
 export function blockGroupHint(
 	group: AnyBlockGroup,
 	classifier: ContentFilterSettingsInput["classifier"],
+	fallback: ContentFilterSettingsInput["decidingFailureFallback"],
 	eu: boolean,
 ): string {
 	const { categories, internal } = getContentFilterGroupCoverage(group);
@@ -55,7 +59,11 @@ export function blockGroupHint(
 			? `OpenAI and Jev: ${categories.join(", ")}.`
 			: "OpenAI and Jev: not covered.",
 	);
-	if (classifier !== "internal" && categories.length === 0) {
+	// An enforcing fallback also blocks the original groups, if selected here.
+	const fallbackBlocks =
+		fallback === "enforce" &&
+		CONTENT_FILTER_BLOCK_GROUPS.some((original) => original === group);
+	if (classifier !== "internal" && categories.length === 0 && !fallbackBlocks) {
 		parts.push(`Has no effect while ${DECIDING_LABELS[classifier]} decides.`);
 	}
 	// Images go to OpenAI whichever classifier decides on the text.
