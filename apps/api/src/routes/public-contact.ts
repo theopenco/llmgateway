@@ -200,6 +200,17 @@ async function updateSubmissionStatus(
 		.where(eq(tables.enterpriseContactSubmission.id, submissionId));
 }
 
+/** The five-character SQLSTATE of a database error, wrapped or not. */
+function databaseErrorCode(error: unknown): string | undefined {
+	for (let e = error; e instanceof Error; e = e.cause) {
+		const { code } = e as Error & { code?: unknown };
+		if (typeof code === "string" && /^[0-9A-Z]{5}$/.test(code)) {
+			return code;
+		}
+	}
+	return undefined;
+}
+
 publicContact.openapi(submitEnterpriseContact, async (c) => {
 	const body = c.req.valid("json");
 	const validatedData = {
@@ -258,10 +269,10 @@ publicContact.openapi(submitEnterpriseContact, async (c) => {
 		}
 		submission = inserted;
 	} catch (error) {
-		logger.error(
-			"Failed to persist enterprise contact submission",
-			errorForLog(error),
-		);
+		logger.error("Failed to persist enterprise contact submission", {
+			error: errorForLog(error).error,
+			code: databaseErrorCode(error),
+		});
 		return c.json(
 			{
 				success: false,
