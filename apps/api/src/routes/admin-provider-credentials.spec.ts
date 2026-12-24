@@ -26,6 +26,7 @@ import {
 	waitForSwrMirrorWrites,
 } from "@llmgateway/cache";
 import { and, asc, cdb, db, eq, getTableName, tables } from "@llmgateway/db";
+import { logger } from "@llmgateway/logger";
 import {
 	getProviderDefinition,
 	getRegionEnvVarSuffix,
@@ -63,6 +64,7 @@ interface Credential {
 	provider: string;
 	comment: string | null;
 	variant: string;
+	audience: string[] | null;
 	selectionStrategy: "ordered" | "round_robin";
 	trafficScope: "all" | "customer" | "internal";
 	region: string | null;
@@ -239,6 +241,99 @@ describe("admin provider credentials", () => {
 		).toBe(400);
 	});
 
+	test("limits a credential to the kinds of organizations it lists", async () => {
+		const res = await create({
+			provider: "mistral",
+			token: "test-audience-token",
+			skipValidation: true,
+		});
+		expect(res.status).toBe(201);
+		const { credential } = (await res.json()) as { credential: Credential };
+		expect(credential.audience).toBeNull();
+		const patch = async (body: Record<string, unknown>) =>
+			await app.request(`/admin/provider-credentials/${credential.id}`, {
+				method: "PATCH",
+				headers: { Cookie: cookie, "Content-Type": "application/json" },
+				body: JSON.stringify(body),
+			});
+		const stored = async () =>
+			await db.query.providerKey.findFirst({
+				where: { id: { eq: credential.id } },
+				columns: { variant: true, audience: true },
+			});
+		const info = vi.spyOn(logger, "info");
+		const logged = () =>
+			info.mock.calls
+				.filter(
+					([message]) => message === "Managed provider credential updated",
+				)
+				.at(-1)?.[1];
+
+		// Edits that leave the setting alone change nothing, for any variant.
+		for (const variant of ["enterprise", "plans", "default"]) {
+			expect((await patch({ variant, audience: null })).status).toBe(200);
+			expect((await patch({ comment: "unrelated edit" })).status).toBe(200);
+			expect(await stored()).toEqual({ variant, audience: null });
+			expect(logged()).not.toHaveProperty("audience");
+		}
+
+		// Stored once each in a fixed order, whatever was submitted.
+		expect(
+			(await patch({ audience: ["plans", "default", "plans"] })).status,
+		).toBe(200);
+		expect(logged()).toMatchObject({
+			audience: ["default", "plans"],
+			previousAudience: null,
+		});
+		expect((await list())[0].audience).toEqual(["default", "plans"]);
+		// A form that does not know the setting keeps it.
+		expect((await patch({ variant: "enterprise" })).status).toBe(200);
+		expect(await stored()).toEqual({
+			variant: "default",
+			audience: ["default", "plans"],
+		});
+
+		expect((await patch({ audience: [] })).status).toBe(400);
+		expect((await patch({ audience: ["everyone"] })).status).toBe(400);
+		// Internal-only and dedicated credentials ignore the plan altogether.
+		expect((await patch({ trafficScope: "internal" })).status).toBe(400);
+		await db.insert(tables.organization).values({
+			id: "org-audience",
+			name: "Audience Org",
+			billingEmail: "a@audience.test",
+		});
+		expect(
+			(await patch({ dedicatedOrganizationIds: ["org-audience"] })).status,
+		).toBe(400);
+		expect(
+			(
+				await patch({
+					audience: null,
+					dedicatedOrganizationIds: ["org-audience"],
+				})
+			).status,
+		).toBe(200);
+		expect(logged()).toMatchObject({
+			audience: null,
+			previousAudience: ["default", "plans"],
+		});
+		expect((await patch({ audience: ["default"] })).status).toBe(400);
+
+		const created = await create({
+			provider: "mistral",
+			token: "test-audience-token-plans",
+			audience: ["enterprise", "plans"],
+			skipValidation: true,
+		});
+		expect(created.status).toBe(201);
+		expect(
+			((await created.json()) as { credential: Credential }).credential,
+		).toMatchObject({
+			variant: "enterprise",
+			audience: ["enterprise", "plans"],
+		});
+	});
+
 	describe("last credential of the content filter", () => {
 		type Scope = Credential["trafficScope"];
 
@@ -342,6 +437,24 @@ describe("admin provider credentials", () => {
 				expect(res.status).toBe(200);
 			},
 		);
+
+		test("refuses to exclude a kind of organization no other one covers", async () => {
+			const id = await add("all");
+			const audience = ["default", "plans"];
+			const refused = await send("PATCH", id, { audience });
+			expect(refused.status).toBe(409);
+			expect(((await refused.json()) as { message: string }).message).toContain(
+				"of enterprise organizations",
+			);
+
+			const other = await add("all");
+			expect((await send("PATCH", id, { audience })).status).toBe(200);
+			// The other one is now the last for enterprise only.
+			expect((await send("DELETE", other)).status).toBe(409);
+			expect(
+				(await send("PATCH", id, { audience: ["enterprise"] })).status,
+			).toBe(200);
+		});
 
 		test("counts the env var only while no credential serves customers", async () => {
 			vi.stubEnv("LLM_OPENAI_API_KEY", "test-env-token");

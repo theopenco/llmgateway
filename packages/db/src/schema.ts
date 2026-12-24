@@ -2797,6 +2797,11 @@ export const providerKey = snakeCase.table(
 		// only those for its credits-mode traffic, and a dedicated credential
 		// never serves any other organization. NULL = shared fleet.
 		dedicatedOrganizationIds: text().array(),
+		// Managed only: the organization kinds this credential serves, exactly.
+		// It counts as each listed kind's own credential and never serves the
+		// others, not even as the `default` fallback; `variant` then only holds
+		// the first listed kind. NULL = `variant` and its fallback decide.
+		audience: text({ enum: ["default", "enterprise", "plans"] }).array(),
 		// Dedicated only: when true, its organizations still fall back to the
 		// shared fleet (shared managed credentials, else the `LLM_*` env vars)
 		// for requests no dedicated credential can serve — down, capped, or a

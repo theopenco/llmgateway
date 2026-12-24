@@ -36,6 +36,7 @@ import {
 	providerKey,
 	providerKeyAllowsModel,
 	type InferInsertModel,
+	type ProviderKeyVariant,
 } from "@llmgateway/db";
 
 import {
@@ -51,6 +52,7 @@ import {
 	findRateLimitedManagedKeyIds,
 	hasManagedProviderCredential,
 	managedKeyServesOrganization,
+	narrowManagedKeysToVariant,
 	withModelRateLimitedManagedKeyIds,
 } from "./cached-queries.js";
 import { withManagedKeySelection } from "./managed-key-selection.js";
@@ -125,6 +127,7 @@ describe("managed provider-key selection strategies", () => {
 					"openai",
 					"/v1/moderations",
 					"omni-moderation-latest",
+					ORG_ID,
 				)
 			).id;
 
@@ -162,6 +165,7 @@ describe("managed provider-key selection strategies", () => {
 					"openai",
 					"/v1/moderations",
 					"omni-moderation-latest",
+					ORG_ID,
 					new Set(["ord-b"]),
 				)
 			).id,
@@ -204,6 +208,7 @@ describe("managed credential traffic scope", () => {
 				"openai",
 				"/v1/moderations",
 				"omni-moderation-latest",
+				ORG_ID,
 				avoidIds,
 			)
 		).id;
@@ -226,8 +231,10 @@ describe("managed credential traffic scope", () => {
 					provider: "openai",
 					dedicatedOrganizationIds: null,
 					trafficScope: "internal",
+					audience: null,
 				},
 				ORG_ID,
+				undefined,
 			),
 		).toBe(false);
 	});
@@ -239,7 +246,7 @@ describe("managed credential traffic scope", () => {
 		expect((await findManagedProviderKey("openai"))?.id).toBe("customer");
 		expect(await hasManagedProviderCredential("openai", ORG_ID)).toBe(true);
 		// Attempted and reported as failed rather than silently skipped.
-		expect(await hasContentFilterCredential("openai")).toBe(true);
+		expect(await hasContentFilterCredential("openai", ORG_ID)).toBe(true);
 		await expect(resolveInternal()).rejects.toThrow("No managed credential");
 	});
 
@@ -379,7 +386,7 @@ describe("managed credential traffic scope", () => {
 			"google-ai-studio": {
 				model: "gemini-3.1-flash-lite",
 				call: () =>
-					planWebSearch([{ role: "user", content: "q" }], true, "req"),
+					planWebSearch([{ role: "user", content: "q" }], true, "req", ORG_ID),
 			},
 			perplexity: {
 				model: "perplexity-web-search",
@@ -389,6 +396,7 @@ describe("managed credential traffic scope", () => {
 						["q"],
 						{ type: "web_search" },
 						"req",
+						ORG_ID,
 					),
 			},
 			typesafe: {
@@ -872,6 +880,234 @@ describe("findManagedProviderAvailability", () => {
 	});
 });
 
+describe("managed credential audience", () => {
+	const KINDS = [undefined, "enterprise", "plans"] as const;
+	const NOT_ENTERPRISE: ProviderKeyVariant[] = ["default", "plans"];
+
+	beforeEach(async () => {
+		resetKeyHealth();
+		resetContentFilterCredentialCooldowns();
+		await waitForSwrMirrorWrites();
+		await db.delete(providerKey);
+		await db.delete(organization);
+		await redisClient.flushdb();
+	});
+
+	afterEach(async () => {
+		await db.delete(providerKey);
+		await db.delete(organization);
+	});
+
+	const selected = async (provider = "openai") =>
+		await Promise.all(
+			KINDS.map(
+				async (variant) =>
+					(await findManagedProviderKey(provider, { variant }))?.id,
+			),
+		);
+
+	it("leaves the selection between credentials without one as it was", () => {
+		const before = (
+			keys: { variant: string }[],
+			variant: string | undefined,
+		) => {
+			const own = keys.filter((key) => key.variant === (variant ?? "default"));
+			return own.length > 0
+				? own
+				: keys.filter((key) => key.variant === "default");
+		};
+		const variants: ProviderKeyVariant[] = ["default", "enterprise", "plans"];
+		for (let mask = 0; mask < 8; mask++) {
+			// The last key stands for a row cached before the column existed.
+			const keys = variants
+				.filter((_, index) => mask & (1 << index))
+				.flatMap((variant) => [
+					{ variant, audience: null, dedicatedOrganizationIds: null },
+					{
+						variant,
+						audience: undefined as unknown as null,
+						dedicatedOrganizationIds: null,
+					},
+				]);
+			for (const kind of KINDS) {
+				expect(narrowManagedKeysToVariant(keys, kind)).toEqual(
+					before(keys, kind),
+				);
+			}
+		}
+	});
+
+	it("serves the listed kinds and never falls back for the others", async () => {
+		await insertManaged({ id: "no-ent", audience: NOT_ENTERPRISE });
+		expect(await selected()).toEqual(["no-ent", undefined, "no-ent"]);
+		expect(
+			await findManagedProviderKey("openai", {
+				variant: "enterprise",
+				pinnedKeyId: "no-ent",
+			}),
+		).toBeUndefined();
+		// The provider stays configured, so its env vars are not read instead.
+		expect(await hasManagedProviderCredential("openai", ORG_ID)).toBe(true);
+	});
+
+	it("fails an excluded organization instead of reading the env vars", async () => {
+		const previous = process.env.LLM_OPENAI_API_KEY;
+		process.env.LLM_OPENAI_API_KEY = "env-superseded";
+		try {
+			await insertManaged({ id: "no-ent", audience: NOT_ENTERPRISE });
+			await expect(
+				resolvePlatformCredential("openai", {
+					selectionScope: "gpt-4o-mini",
+					variant: "enterprise",
+					organizationId: ORG_ID,
+					region: undefined,
+					requiresServiceTier: false,
+				}),
+			).rejects.toThrow(/No managed credential available for provider: openai/);
+		} finally {
+			if (previous === undefined) {
+				Reflect.deleteProperty(process.env, "LLM_OPENAI_API_KEY");
+			} else {
+				process.env.LLM_OPENAI_API_KEY = previous;
+			}
+		}
+	});
+
+	it("leaves the others to the shared credential, for each kind", async () => {
+		await insertManaged({ id: "shared", sortOrder: 1 });
+		await insertManaged({
+			id: "listed",
+			audience: ["enterprise"],
+			variant: "enterprise",
+			sortOrder: 0,
+		});
+		expect(await selected()).toEqual(["shared", "listed", "shared"]);
+		await db
+			.update(providerKey)
+			.set({ audience: ["plans"] })
+			.where(eq(providerKey.id, "listed"));
+		await redisClient.flushdb();
+		expect(await selected()).toEqual(["shared", "shared", "listed"]);
+		await db
+			.update(providerKey)
+			.set({ audience: ["default"] })
+			.where(eq(providerKey.id, "listed"));
+		await redisClient.flushdb();
+		expect(await selected()).toEqual(["listed", "shared", "shared"]);
+	});
+
+	it("counts as the own credential of every kind it lists", async () => {
+		await insertManaged({
+			id: "no-ent",
+			audience: NOT_ENTERPRISE,
+			sortOrder: 0,
+		});
+		await insertManaged({ id: "plans", variant: "plans", sortOrder: 1 });
+		await insertManaged({ id: "ent", variant: "enterprise", sortOrder: 2 });
+		expect(await selected()).toEqual(["no-ent", "ent", "no-ent"]);
+		// Retrying a plans request moves on to the plan's other credential.
+		expect(
+			(
+				await findManagedProviderKey("openai", {
+					variant: "plans",
+					excludedKeyIds: new Set(["no-ent"]),
+				})
+			)?.id,
+		).toBe("plans");
+	});
+
+	it("does not advertise the provider or its regions to an excluded kind", async () => {
+		await insertManaged({ id: "no-ent", audience: NOT_ENTERPRISE });
+		await insertManaged({
+			id: "bedrock-eu",
+			provider: "aws-bedrock",
+			region: "eu-central-1",
+			audience: NOT_ENTERPRISE,
+		});
+		for (const kind of KINDS) {
+			const served = kind !== "enterprise";
+			// As the routing availability, then as the region filter asks.
+			const availability = await findManagedProviderAvailability(kind);
+			expect(availability.configured.has("openai")).toBe(true);
+			expect(availability.usable.has("openai")).toBe(served);
+			const regions = await findManagedProviderAvailability(
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				kind,
+			);
+			expect(regions.usable.has("openai")).toBe(served);
+			expect(regions.pinnedRegions.has("aws-bedrock")).toBe(served);
+		}
+	});
+
+	it("drops a pin to a credential that excludes the organization", async () => {
+		const key = {
+			provider: "openai",
+			dedicatedOrganizationIds: null,
+			trafficScope: "all",
+			audience: NOT_ENTERPRISE,
+		} as const;
+		const serves = async (audience: ProviderKeyVariant[] | null) =>
+			await Promise.all(
+				KINDS.map(
+					async (kind) =>
+						await managedKeyServesOrganization(
+							{ ...key, audience },
+							ORG_ID,
+							kind,
+						),
+				),
+			);
+		expect(await serves(NOT_ENTERPRISE)).toEqual([true, false, true]);
+		expect(await serves(null)).toEqual([true, true, true]);
+	});
+
+	it("keeps internal checks for an excluded organization off the credential", async () => {
+		vi.stubEnv("LLM_OPENAI_API_KEY", "");
+		try {
+			await db.insert(organization).values([
+				{
+					id: "org-ent",
+					name: "Enterprise",
+					billingEmail: "ent@example.com",
+					plan: "enterprise",
+				},
+				{ id: ORG_ID, name: "Payg", billingEmail: "payg@example.com" },
+			]);
+			await insertManaged({ id: "no-ent", audience: NOT_ENTERPRISE });
+			const resolve = async (organizationId: string) =>
+				(
+					await resolveContentFilterCredential(
+						"openai",
+						"/v1/moderations",
+						"omni-moderation-latest",
+						organizationId,
+					)
+				).id;
+			expect(await hasContentFilterCredential("openai", ORG_ID)).toBe(true);
+			expect(await resolve(ORG_ID)).toBe("no-ent");
+			expect(await hasContentFilterCredential("openai", "org-ent")).toBe(false);
+			await expect(resolve("org-ent")).rejects.toThrow("No managed credential");
+
+			await insertManaged({ id: "shared" });
+			await redisClient.flushdb();
+			expect(await hasContentFilterCredential("openai", "org-ent")).toBe(true);
+			expect([await resolve("org-ent"), await resolve("org-ent")]).toEqual([
+				"shared",
+				"shared",
+			]);
+			expect(new Set([await resolve(ORG_ID), await resolve(ORG_ID)])).toEqual(
+				new Set(["no-ent", "shared"]),
+			);
+		} finally {
+			vi.unstubAllEnvs();
+		}
+	});
+});
+
 /**
  * A credential restricted via allowedModels can only serve the models it
  * lists, so routing must not advertise its provider for other models and
@@ -1209,23 +1445,21 @@ describe("organization-dedicated managed credentials", () => {
 			provider: "openai",
 			dedicatedOrganizationIds: null,
 			trafficScope: "all",
+			audience: null,
 		} as const;
 		const dedicated = {
 			provider: "openai",
 			dedicatedOrganizationIds: [DEDICATED_ORG],
 			trafficScope: "all" as const,
+			audience: null,
 		};
+		const serves = async (key: typeof shared | typeof dedicated, org: string) =>
+			await managedKeyServesOrganization(key, org, undefined);
 
-		expect(await managedKeyServesOrganization(shared, OTHER_ORG)).toBe(true);
-		expect(await managedKeyServesOrganization(shared, DEDICATED_ORG)).toBe(
-			false,
-		);
-		expect(await managedKeyServesOrganization(dedicated, DEDICATED_ORG)).toBe(
-			true,
-		);
-		expect(await managedKeyServesOrganization(dedicated, OTHER_ORG)).toBe(
-			false,
-		);
+		expect(await serves(shared, OTHER_ORG)).toBe(true);
+		expect(await serves(shared, DEDICATED_ORG)).toBe(false);
+		expect(await serves(dedicated, DEDICATED_ORG)).toBe(true);
+		expect(await serves(dedicated, OTHER_ORG)).toBe(false);
 	});
 
 	describe("with dedicatedFallback", () => {
@@ -1434,8 +1668,10 @@ describe("organization-dedicated managed credentials", () => {
 						provider: "openai",
 						dedicatedOrganizationIds: null,
 						trafficScope: "all",
+						audience: null,
 					},
 					DEDICATED_ORG,
+					undefined,
 				),
 			).toBe(false);
 		});
@@ -1454,8 +1690,10 @@ describe("organization-dedicated managed credentials", () => {
 						provider: "openai",
 						dedicatedOrganizationIds: null,
 						trafficScope: "all",
+						audience: null,
 					},
 					DEDICATED_ORG,
+					undefined,
 				),
 			).toBe(true);
 		});

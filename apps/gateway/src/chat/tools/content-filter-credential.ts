@@ -6,10 +6,14 @@ import {
 } from "@/lib/api-key-health.js";
 import {
 	findManagedProviderKey,
+	findOrganizationCachedById,
+	hasManagedKeyAudience,
 	hasManagedProviderCredential,
 	isInternalOnlyManagedKey,
 	listManagedProviderKeys,
+	narrowManagedKeysToVariant,
 } from "@/lib/cached-queries.js";
+import { getLicensedOrganizationEnvVariant } from "@/lib/enterprise.js";
 
 import {
 	getProviderDefaultBaseUrl,
@@ -28,6 +32,7 @@ import { getEnvKeyCount, getProviderEnv } from "./get-provider-env.js";
 
 import type { InternalCredentialCallOutcome } from "@llmgateway/actions";
 import type { InferSelectModel, tables } from "@llmgateway/db";
+import type { EnvVarVariant } from "@llmgateway/models";
 
 type ManagedKeyRow = InferSelectModel<typeof tables.providerKey>;
 
@@ -90,16 +95,27 @@ function coolingDownIds(now = Date.now()): Set<string> {
 	return ids;
 }
 
-async function hasInternalOnlyCredential(
+/** The managed credentials a call the gateway makes itself may run on. */
+async function listInternalCallKeys(
 	provider: ProviderId,
-): Promise<boolean> {
-	const keys = await listManagedProviderKeys(
-		provider,
-		undefined,
-		false,
-		"internal",
-	);
-	return keys.some(isInternalOnlyManagedKey);
+): Promise<ManagedKeyRow[]> {
+	return await listManagedProviderKeys(provider, undefined, false, "internal");
+}
+
+/**
+ * The kind of organization an internal call is made for, looked up only when a
+ * credential of the provider names the kinds it serves. Undefined otherwise,
+ * which every credential without an audience treats alike.
+ */
+async function findInternalCallKind(
+	keys: ManagedKeyRow[],
+	organizationId: string,
+): Promise<EnvVarVariant | undefined> {
+	return keys.some(hasManagedKeyAudience)
+		? getLicensedOrganizationEnvVariant(
+				await findOrganizationCachedById(organizationId),
+			)
+		: undefined;
 }
 
 /**
@@ -121,7 +137,8 @@ async function hasInternalOnlyCredential(
  * Customer-only credentials are never used.
  *
  * Always the base credential, never the enterprise-plan env override: this is
- * our own safety filter, not the organization's inference.
+ * our own safety filter, not the organization's inference. A credential whose
+ * `audience` leaves the organization's kind out is still never used for it.
  *
  * `spreadPastIds` (the `spreadModerationKeys` setting) gives the eligible
  * credentials equal turns, passing over these rate-limited ones while a healthy
@@ -131,11 +148,21 @@ export async function resolveContentFilterCredential(
 	provider: ProviderId,
 	path: string,
 	selectionScope: string,
+	organizationId: string,
 	avoidIds: ReadonlySet<string> = new Set(),
 	options: { spreadPastIds?: ReadonlySet<string> } = {},
 ): Promise<ContentFilterCredential> {
 	const defaultBaseUrl = getProviderDefaultBaseUrl(provider) ?? "";
 	const buildUrl = (baseUrl: string) => `${baseUrl.replace(/\/+$/, "")}${path}`;
+	const [hasSharedManaged, internalCallKeys] = await Promise.all([
+		hasManagedProviderCredential(provider, undefined),
+		listInternalCallKeys(provider),
+	]);
+	const hasInternalOnly = internalCallKeys.some(isInternalOnlyManagedKey);
+	const onBehalfOf = await findInternalCallKind(
+		internalCallKeys,
+		organizationId,
+	);
 	const cooling = coolingDownIds();
 	const preferences = [
 		new Set([...avoidIds, ...cooling]),
@@ -152,6 +179,7 @@ export async function resolveContentFilterCredential(
 			rotateEveryCall: true,
 			spreadEvenly: options.spreadPastIds !== undefined,
 			traffic: "internal",
+			onBehalfOf,
 			filter,
 		});
 		return (
@@ -174,10 +202,6 @@ export async function resolveContentFilterCredential(
 		),
 	});
 
-	const [hasSharedManaged, hasInternalOnly] = await Promise.all([
-		hasManagedProviderCredential(provider, undefined),
-		hasInternalOnlyCredential(provider),
-	]);
 	const readsEnvironment = !hasSharedManaged;
 
 	const envCount = readsEnvironment
@@ -365,16 +389,26 @@ export function reportContentFilterCredentialResult(
 /**
  * Whether a moderation call to this provider could be made at all. Lets
  * deployments without the credential skip the filter instead of failing open
- * per request.
+ * per request. False too when every credential's `audience` leaves the
+ * organization's kind out.
  */
 export async function hasContentFilterCredential(
 	provider: ProviderId,
+	organizationId: string,
 ): Promise<boolean> {
-	if (
-		(await hasManagedProviderCredential(provider, undefined)) ||
-		(await hasInternalOnlyCredential(provider))
-	) {
-		return true;
+	const [hasShared, keys] = await Promise.all([
+		hasManagedProviderCredential(provider, undefined),
+		listInternalCallKeys(provider),
+	]);
+	if (hasShared || keys.some(isInternalOnlyManagedKey)) {
+		return (
+			!keys.some(hasManagedKeyAudience) ||
+			narrowManagedKeysToVariant(
+				keys,
+				undefined,
+				await findInternalCallKind(keys, organizationId),
+			).length > 0
+		);
 	}
 	return getEnvKeyCount(getProviderEnvVar(provider)) > 0;
 }

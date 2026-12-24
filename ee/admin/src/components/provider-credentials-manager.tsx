@@ -151,6 +151,29 @@ const VARIANT_ENV_SUFFIXES: Record<Variant, string | null> = {
 
 const VARIANT_ORDER: Variant[] = ["default", "enterprise", "plans"];
 
+/** The same kinds as a pick list, where "default" is not a catch-all. */
+const KIND_LABELS: Record<Variant, string> = {
+	default: "Pay as you go",
+	enterprise: "Enterprise plans",
+	plans: "DevPass / Chat plans",
+};
+
+/** "Applies to" value that opens the pick list of organization kinds. */
+const SELECTED_KINDS = "selected";
+
+/** Kinds a new pick list starts from: everyone the current setting can reach. */
+function reachableKinds(variant: Variant): Variant[] {
+	return variant === "default" ? VARIANT_ORDER : [variant];
+}
+
+function kindList(kinds: Variant[]): string {
+	return kinds.map((kind) => KIND_LABELS[kind]).join(", ");
+}
+
+function excludedKinds(audience: Variant[]): Variant[] {
+	return VARIANT_ORDER.filter((kind) => !audience.includes(kind));
+}
+
 /**
  * Sentinel for "no region pinned". Radix Select cannot hold an empty string as
  * an item value, and the API models an unpinned credential as a null region.
@@ -613,6 +636,18 @@ function ManagedCredentialCells({
 								: "Locked to dedicated"}
 						</div>
 					</>
+				) : credential.audience ? (
+					<div
+						className="flex flex-col items-start gap-1"
+						title="Serves exactly these organizations, never the others, not even as a fallback."
+					>
+						{kindList(credential.audience)}
+						{excludedKinds(credential.audience).map((kind) => (
+							<Badge key={kind} variant="outline" className="text-[11px]">
+								Not {KIND_LABELS[kind]}
+							</Badge>
+						))}
+					</div>
 				) : (
 					(VARIANT_LABELS[credential.variant as Variant] ?? credential.variant)
 				)}
@@ -907,11 +942,11 @@ export function ProviderCredentialsManager({
 				enterprise: 0,
 				plans: 0,
 			};
-			const variant = credential.variant as Variant;
-			counts.set(credential.provider, {
-				...current,
-				[variant]: (current[variant] ?? 0) + 1,
-			});
+			const next = { ...current };
+			for (const kind of credential.audience ?? [credential.variant]) {
+				next[kind] += 1;
+			}
+			counts.set(credential.provider, next);
 		}
 		return counts;
 	}, [liveCredentials]);
@@ -1513,6 +1548,7 @@ export function ProviderCredentialsManager({
 								token: values.token,
 								comment: values.comment || undefined,
 								variant: values.variant,
+								audience: values.audience,
 								selectionStrategy: values.selectionStrategy,
 								region: values.region || undefined,
 								config: values.config,
@@ -1561,6 +1597,7 @@ export function ProviderCredentialsManager({
 								...(values.token ? { token: values.token } : {}),
 								comment: values.comment || null,
 								variant: values.variant,
+								audience: values.audience,
 								selectionStrategy: values.selectionStrategy,
 								region: values.region || null,
 								// A deleted credential keeps its status; the API rejects any.
@@ -1643,6 +1680,8 @@ interface CredentialFormValues {
 	token: string;
 	comment: string;
 	variant: Variant;
+	/** Exactly the organization kinds served; null means `variant` decides. */
+	audience: Variant[] | null;
 	selectionStrategy: "ordered" | "round_robin";
 	region: string;
 	status: "active" | "inactive";
@@ -1874,6 +1913,9 @@ function CredentialDialog({
 	const [comment, setComment] = useState(credential?.comment ?? "");
 	const [variant, setVariant] = useState<Variant>(
 		(credential?.variant as Variant) ?? "default",
+	);
+	const [audience, setAudience] = useState<Variant[] | null>(
+		credential?.audience ?? null,
 	);
 	const [selectionStrategy, setSelectionStrategy] = useState<
 		"ordered" | "round_robin"
@@ -2216,6 +2258,10 @@ function CredentialDialog({
 			setError("Max spend must be a non-negative number.");
 			return;
 		}
+		if (audience?.length === 0) {
+			setError("Select at least one kind of organization.");
+			return;
+		}
 		const parsedRateLimits = parseProviderKeyRateLimitInputs(rateLimits);
 		if ("error" in parsedRateLimits) {
 			setError(parsedRateLimits.error);
@@ -2227,6 +2273,7 @@ function CredentialDialog({
 			token,
 			comment,
 			variant,
+			audience,
 			selectionStrategy,
 			region: effectiveRegion,
 			status,
@@ -2465,6 +2512,7 @@ function CredentialDialog({
 								// The API only accepts internal-only credentials unscoped.
 								if (value === "internal") {
 									setVariant("default");
+									setAudience(null);
 									setDedicatedOrganizations([]);
 								}
 							}}
@@ -2506,8 +2554,15 @@ function CredentialDialog({
 							</Select>
 							<Label htmlFor="variant">Applies to</Label>
 							<Select
-								value={variant}
-								onValueChange={(value) => setVariant(value as Variant)}
+								value={audience ? SELECTED_KINDS : variant}
+								onValueChange={(value) => {
+									if (value === SELECTED_KINDS) {
+										setAudience(reachableKinds(variant));
+										return;
+									}
+									setAudience(null);
+									setVariant(value as Variant);
+								}}
 								disabled={isDedicated || isInternalOnly}
 							>
 								<SelectTrigger id="variant">
@@ -2522,20 +2577,52 @@ function CredentialDialog({
 												: ""}
 										</SelectItem>
 									))}
+									<SelectItem value={SELECTED_KINDS}>Selected kinds</SelectItem>
 								</SelectContent>
 							</Select>
+							{audience
+								? VARIANT_ORDER.map((kind) => (
+										<div key={kind} className="flex items-center gap-2">
+											<Checkbox
+												id={`audience-${kind}`}
+												checked={audience.includes(kind)}
+												onCheckedChange={(checked) =>
+													setAudience(
+														VARIANT_ORDER.filter((entry) =>
+															entry === kind
+																? checked === true
+																: audience.includes(entry),
+														),
+													)
+												}
+											/>
+											<Label
+												htmlFor={`audience-${kind}`}
+												className="font-normal"
+											>
+												{KIND_LABELS[kind]}
+											</Label>
+										</div>
+									))
+								: null}
 							<p className="text-xs text-muted-foreground">
 								{isInternalOnly
 									? "Internal checks belong to no plan, so this stays on all organizations."
 									: isDedicated
 										? "Serves only the dedicated organizations below, whatever their plan."
-										: variant === "default"
-											? "Serves every organization that has no credential for its own audience."
-											: `Serves only these organizations, the way ${
-													selectedEntry?.apiKeyEnvVar
-														? `${selectedEntry.apiKeyEnvVar}${VARIANT_ENV_SUFFIXES[variant]}`
-														: `an ${VARIANT_ENV_SUFFIXES[variant]} env var`
-												} would. They fall back to an "All organizations" credential when none is set here.`}
+										: audience
+											? audience.length === 0
+												? "Select at least one."
+												: excludedKinds(audience).length === 0
+													? "Serves every kind, also those with a credential of their own."
+													: `Never used for ${kindList(excludedKinds(audience))}, not even as a fallback. Without another credential they cannot use this provider.`
+											: variant === "default"
+												? "Serves every organization that has no credential for its own audience."
+												: `Serves only these organizations, the way ${
+														selectedEntry?.apiKeyEnvVar
+															? `${selectedEntry.apiKeyEnvVar}${VARIANT_ENV_SUFFIXES[variant]}`
+															: `an ${VARIANT_ENV_SUFFIXES[variant]} env var`
+													} would. They fall back to an "All organizations" credential when none is set here.`}
 							</p>
 						</div>
 						<div className="flex flex-col gap-2">
@@ -2597,6 +2684,7 @@ function CredentialDialog({
 								// The API only accepts dedicated credentials for every plan.
 								if (next.length > 0) {
 									setVariant("default");
+									setAudience(null);
 								}
 							}}
 						/>

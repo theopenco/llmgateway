@@ -8,7 +8,21 @@ import { getProviderDefinition } from "@llmgateway/models";
 
 import { getContentFilterSettings } from "./content-filter-settings.js";
 
+import type { ProviderKeyVariant } from "@llmgateway/db";
 import type { ContentFilterSettings } from "@llmgateway/shared";
+
+/** The kinds of organizations a credential can serve, in canonical order. */
+export const PROVIDER_KEY_VARIANTS = [
+	"default",
+	"enterprise",
+	"plans",
+] as const satisfies readonly ProviderKeyVariant[];
+
+const KIND_NAMES: Record<ProviderKeyVariant, string> = {
+	default: "pay-as-you-go",
+	enterprise: "enterprise",
+	plans: "DevPass and Chat plan",
+};
 
 export type CoverageKey = Pick<
 	InferSelectModel<typeof tables.providerKey>,
@@ -16,6 +30,7 @@ export type CoverageKey = Pick<
 	| "provider"
 	| "status"
 	| "variant"
+	| "audience"
 	| "trafficScope"
 	| "dedicatedOrganizationIds"
 >;
@@ -54,20 +69,26 @@ export function contentFilterProviders(
 }
 
 /**
- * Whether internal checks have a credential, as `resolveContentFilterCredential`
- * picks one in the gateway: a managed one that is not customer-only, else the
- * env vars while no shared managed credential serves customers.
+ * Whether internal checks on requests of one kind of organization have a
+ * credential, as `resolveContentFilterCredential` picks one in the gateway: a
+ * managed one that is not customer-only and whose audience admits the kind, else
+ * the env vars while no shared managed credential serves customers.
  */
 export function coversInternalChecks(
 	keys: readonly CoverageKey[],
 	hasEnvKey: boolean,
+	kind: ProviderKeyVariant,
 ): boolean {
 	const shared = keys.filter(
 		(key) => key.status === "active" && !key.dedicatedOrganizationIds?.length,
 	);
 	return (
 		shared.some(
-			(key) => key.trafficScope !== "customer" && key.variant === "default",
+			(key) =>
+				key.trafficScope !== "customer" &&
+				(key.audience?.length
+					? key.audience.includes(kind)
+					: key.variant === "default"),
 		) ||
 		(hasEnvKey && shared.every((key) => key.trafficScope === "internal"))
 	);
@@ -105,12 +126,19 @@ export async function findUncheckedRequestsRisk(
 		: collectProviderEnvCredentials(provider);
 	const hasEnvKey = countEnvCredentialsByVariant(envCredentials).default > 0;
 	const others = keys.filter((key) => key.id !== id);
-	if (
-		!coversInternalChecks(keys, hasEnvKey) ||
-		coversInternalChecks(next ? [...others, next] : others, hasEnvKey)
-	) {
+	const after = next ? [...others, next] : others;
+	const uncovered = PROVIDER_KEY_VARIANTS.filter(
+		(kind) =>
+			coversInternalChecks(keys, hasEnvKey, kind) &&
+			!coversInternalChecks(after, hasEnvKey, kind),
+	);
+	if (uncovered.length === 0) {
 		return null;
 	}
 	const name = getProviderDefinition(provider)?.name ?? provider;
-	return `This leaves no ${name} credential for internal checks: the content filter would let requests through unchecked. Keep or add one used for "Everything" or "Internal checks only", or confirm to go ahead anyway.`;
+	const whose =
+		uncovered.length === PROVIDER_KEY_VARIANTS.length
+			? ""
+			: ` of ${uncovered.map((kind) => KIND_NAMES[kind]).join(" and ")} organizations`;
+	return `This leaves no ${name} credential for internal checks${whose}: the content filter would let ${whose && "their "}requests through unchecked. Keep or add one used for "Everything" or "Internal checks only", or confirm to go ahead anyway.`;
 }

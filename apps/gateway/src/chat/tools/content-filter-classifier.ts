@@ -105,14 +105,15 @@ function moderationFailed(result: ContentFilterCheckResult): boolean {
 
 export async function hasClassifierCredential(
 	classifier: ContentFilterClassifier,
+	organizationId: string,
 ): Promise<boolean> {
 	switch (classifier) {
 		case "jev":
-			return await hasJevContentFilterCredential();
+			return await hasJevContentFilterCredential(organizationId);
 		case "internal":
 			return hasInternalContentFilterCredential();
 		case "openai":
-			return await hasOpenAIContentFilterCredential();
+			return await hasOpenAIContentFilterCredential(organizationId);
 	}
 }
 
@@ -120,12 +121,13 @@ export async function hasClassifierCredential(
 async function isClassifierAvailable(
 	classifier: ContentFilterClassifier,
 	options: {
+		context: Pick<GatewayContentFilterContext, "organizationId">;
 		classifierAllowed: (classifier: ContentFilterClassifier) => boolean;
 	},
 ): Promise<boolean> {
 	return (
 		options.classifierAllowed(classifier) &&
-		(await hasClassifierCredential(classifier))
+		(await hasClassifierCredential(classifier, options.context.organizationId))
 	);
 }
 
@@ -135,6 +137,7 @@ async function isClassifierAvailable(
  */
 export async function isDecidingClassifierAvailable(options: {
 	plan: TieredContentFilterPlan;
+	context: Pick<GatewayContentFilterContext, "organizationId">;
 	classifierAllowed: (classifier: ContentFilterClassifier) => boolean;
 	existing?: ContentFilterCheckResult | null;
 }): Promise<boolean> {
@@ -535,7 +538,7 @@ async function runImageCheck(
 	context: GatewayContentFilterContext,
 	requestSignal: AbortSignal | undefined,
 ): Promise<(OpenAIContentFilterCheckResult & { durationMs: number }) | null> {
-	if (!(await hasOpenAIContentFilterCredential())) {
+	if (!(await hasOpenAIContentFilterCredential(context.organizationId))) {
 		return null;
 	}
 	const startTime = performance.now();

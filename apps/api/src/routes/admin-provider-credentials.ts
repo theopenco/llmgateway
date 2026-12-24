@@ -8,7 +8,10 @@ import {
 	listAirsideModelIds,
 	validateAirsideKey,
 } from "@/lib/airside-provider-key.js";
-import { findUncheckedRequestsRisk } from "@/lib/internal-check-coverage.js";
+import {
+	findUncheckedRequestsRisk,
+	PROVIDER_KEY_VARIANTS,
+} from "@/lib/internal-check-coverage.js";
 import {
 	buildErrorTimeline,
 	errorTimelineSchema,
@@ -148,14 +151,12 @@ export const adminProviderCredentials = new OpenAPIHono<ServerTypes>();
 
 adminProviderCredentials.use("/*", adminMiddleware);
 
-// Kept in lockstep with the schema's variant column via `satisfies`.
-const PROVIDER_KEY_VARIANTS = [
-	"default",
-	"enterprise",
-	"plans",
-] as const satisfies readonly ProviderKeyVariant[];
-
 const variantSchema = z.enum(PROVIDER_KEY_VARIANTS);
+/**
+ * Organization kinds the credential serves, exactly. Null = `variant` and its
+ * fallback decide.
+ */
+const audienceInputSchema = z.array(variantSchema).min(1).nullable().optional();
 const statusSchema = z.enum(["active", "inactive"]);
 const trafficScopeSchema = z.enum([
 	"all",
@@ -188,6 +189,11 @@ const credentialSchema = z.object({
 	provider: z.string(),
 	comment: z.string().nullable(),
 	variant: variantSchema,
+	/**
+	 * The organization kinds this credential serves, exactly: it is never used
+	 * for the others, not even as a fallback. Null when `variant` decides.
+	 */
+	audience: z.array(variantSchema).nullable(),
 	selectionStrategy: selectionStrategySchema,
 	region: z.string().nullable(),
 	status: z
@@ -471,15 +477,25 @@ async function normalizeDedicatedOrganizationIds(
 	return unique;
 }
 
+/** Dedupes the submitted kinds into canonical order; null stays null. */
+function normalizeAudience(
+	audience: ProviderKeyVariant[] | null | undefined,
+): ProviderKeyVariant[] | null {
+	return audience
+		? PROVIDER_KEY_VARIANTS.filter((kind) => audience.includes(kind))
+		: null;
+}
+
 /**
  * A dedicated credential serves its organizations whatever their plan, so it
- * cannot also be scoped to a plan variant.
+ * cannot also be scoped to a plan variant or an audience.
  */
 function assertDedicatedVariant(
 	dedicatedOrganizationIds: string[] | null,
 	variant: ProviderKeyVariant,
+	audience: ProviderKeyVariant[] | null,
 ) {
-	if (dedicatedOrganizationIds && variant !== "default") {
+	if (dedicatedOrganizationIds && (variant !== "default" || audience)) {
 		throw new HTTPException(400, {
 			message:
 				'A credential dedicated to organizations must apply to "All organizations".',
@@ -497,6 +513,7 @@ function assertInternalOnlyScope(
 	trafficScope: ProviderKeyTrafficScope,
 	dedicatedOrganizationIds: string[] | null,
 	variant: ProviderKeyVariant,
+	audience: ProviderKeyVariant[] | null,
 ) {
 	if (trafficScope !== "internal") {
 		return;
@@ -506,7 +523,7 @@ function assertInternalOnlyScope(
 			message: "A custom carrier's credential cannot be for internal checks.",
 		});
 	}
-	if (dedicatedOrganizationIds || variant !== "default") {
+	if (dedicatedOrganizationIds || variant !== "default" || audience) {
 		throw new HTTPException(400, {
 			message:
 				'A credential for internal checks only must apply to "All organizations" and cannot be dedicated to organizations.',
@@ -522,6 +539,7 @@ function toCredential(row: CredentialRow, context: CredentialContext) {
 		provider: row.provider,
 		comment: row.comment,
 		variant: row.variant,
+		audience: row.audience,
 		selectionStrategy: row.selectionStrategy,
 		region: row.region,
 		status: row.status,
@@ -2488,6 +2506,7 @@ const createCredential = createRoute({
 						token: z.string().min(1),
 						comment: z.string().max(500).optional(),
 						variant: variantSchema.optional(),
+						audience: audienceInputSchema,
 						selectionStrategy: selectionStrategySchema.optional(),
 						region: z.string().max(64).optional(),
 						config: z.record(z.string(), z.string()).optional(),
@@ -2541,12 +2560,15 @@ adminProviderCredentials.openapi(createCredential, async (c) => {
 	const dedicatedOrganizationIds = await normalizeDedicatedOrganizationIds(
 		body.dedicatedOrganizationIds,
 	);
-	assertDedicatedVariant(dedicatedOrganizationIds, body.variant ?? "default");
+	const audience = normalizeAudience(body.audience);
+	const variant = audience?.[0] ?? body.variant ?? "default";
+	assertDedicatedVariant(dedicatedOrganizationIds, variant, audience);
 	assertInternalOnlyScope(
 		body.provider,
 		body.trafficScope ?? "all",
 		dedicatedOrganizationIds,
-		body.variant ?? "default",
+		variant,
+		audience,
 	);
 
 	await validateConfig(body.provider, config);
@@ -2571,7 +2593,8 @@ adminProviderCredentials.openapi(createCredential, async (c) => {
 		id,
 		provider: body.provider,
 		status: "active",
-		variant: body.variant ?? "default",
+		variant,
+		audience,
 		trafficScope: body.trafficScope ?? "all",
 		dedicatedOrganizationIds,
 	});
@@ -2610,7 +2633,8 @@ adminProviderCredentials.openapi(createCredential, async (c) => {
 				tokenMasked: maskToken(body.token),
 				tokenHash: getApiKeyFingerprint(body.token),
 				comment: body.comment?.trim() || null,
-				variant: body.variant ?? "default",
+				variant,
+				audience,
 				dedicatedOrganizationIds,
 				dedicatedFallback: body.dedicatedFallback ?? false,
 				trafficScope: body.trafficScope ?? "all",
@@ -2645,6 +2669,7 @@ adminProviderCredentials.openapi(createCredential, async (c) => {
 		credentialId: created.id,
 		provider: created.provider,
 		variant: created.variant,
+		audience: created.audience ?? undefined,
 		dedicatedOrganizationIds: created.dedicatedOrganizationIds ?? undefined,
 		dedicatedFallback: created.dedicatedOrganizationIds
 			? created.dedicatedFallback
@@ -2674,7 +2699,9 @@ const updateCredential = createRoute({
 					schema: z.object({
 						token: z.string().min(1).optional(),
 						comment: z.string().max(500).nullable().optional(),
+						/** Ignored while the credential has an `audience`. */
 						variant: variantSchema.optional(),
+						audience: audienceInputSchema,
 						selectionStrategy: selectionStrategySchema.optional(),
 						region: z.string().max(64).nullable().optional(),
 						status: statusSchema.optional(),
@@ -2754,13 +2781,14 @@ adminProviderCredentials.openapi(updateCredential, async (c) => {
 			body.config !== undefined ||
 			body.region !== undefined ||
 			body.variant !== undefined ||
+			body.audience !== undefined ||
 			body.dedicatedOrganizationIds !== undefined ||
 			body.trafficScope !== undefined ||
 			body.allowedModels !== undefined)
 	) {
 		throw new HTTPException(400, {
 			message:
-				"A credential pending deletion cannot change its token, config, region, variant, dedicated organizations, use or allowed models.",
+				"A credential pending deletion cannot change its token, config, region, variant, audience, dedicated organizations, use or allowed models.",
 		});
 	}
 
@@ -2866,8 +2894,16 @@ adminProviderCredentials.openapi(updateCredential, async (c) => {
 	if (body.comment !== undefined) {
 		updates.comment = body.comment?.trim() || null;
 	}
-	if (body.variant !== undefined) {
-		updates.variant = body.variant;
+	const audience =
+		body.audience !== undefined
+			? normalizeAudience(body.audience)
+			: existing.audience;
+	if (body.audience !== undefined) {
+		updates.audience = audience;
+	}
+	const variant = audience?.[0] ?? body.variant ?? existing.variant;
+	if (body.variant !== undefined || body.audience !== undefined) {
+		updates.variant = variant;
 	}
 	if (body.dedicatedOrganizationIds !== undefined) {
 		updates.dedicatedOrganizationIds = await normalizeDedicatedOrganizationIds(
@@ -2877,13 +2913,14 @@ adminProviderCredentials.openapi(updateCredential, async (c) => {
 	}
 	if (
 		body.dedicatedOrganizationIds !== undefined ||
-		body.variant !== undefined
+		updates.variant !== undefined
 	) {
 		assertDedicatedVariant(
 			updates.dedicatedOrganizationIds !== undefined
 				? updates.dedicatedOrganizationIds
 				: existing.dedicatedOrganizationIds,
-			updates.variant ?? existing.variant,
+			variant,
+			audience,
 		);
 	}
 	if (body.dedicatedFallback !== undefined) {
@@ -2895,7 +2932,7 @@ adminProviderCredentials.openapi(updateCredential, async (c) => {
 	if (
 		body.trafficScope !== undefined ||
 		body.dedicatedOrganizationIds !== undefined ||
-		body.variant !== undefined
+		updates.variant !== undefined
 	) {
 		assertInternalOnlyScope(
 			existing.provider,
@@ -2903,7 +2940,8 @@ adminProviderCredentials.openapi(updateCredential, async (c) => {
 			updates.dedicatedOrganizationIds !== undefined
 				? updates.dedicatedOrganizationIds
 				: existing.dedicatedOrganizationIds,
-			updates.variant ?? existing.variant,
+			variant,
+			audience,
 		);
 	}
 	if (body.selectionStrategy !== undefined) {
@@ -2963,27 +3001,33 @@ adminProviderCredentials.openapi(updateCredential, async (c) => {
 		return c.json({ code: "unchecked_requests" as const, message: risk }, 409);
 	}
 
-	// A dedicated credential must keep the default variant. When only one of the
-	// two is written, pin the other to a compatible value so a concurrent
-	// update of it cannot commit the combination validated against above.
+	// A dedicated credential must keep the default variant and no audience. When
+	// only one side is written, pin the other to a compatible value so a
+	// concurrent update of it cannot commit the combination validated above.
+	const limitsKinds =
+		Boolean(updates.audience) ||
+		(updates.variant !== undefined && updates.variant !== "default");
+	const servesAllKinds = and(
+		updates.variant === undefined
+			? eq(tables.providerKey.variant, "default")
+			: undefined,
+		updates.audience === undefined
+			? isNull(tables.providerKey.audience)
+			: undefined,
+	);
 	const dedicationGuard =
-		updates.variant !== undefined &&
-		updates.variant !== "default" &&
-		updates.dedicatedOrganizationIds === undefined
+		limitsKinds && updates.dedicatedOrganizationIds === undefined
 			? isNull(tables.providerKey.dedicatedOrganizationIds)
-			: updates.dedicatedOrganizationIds && updates.variant === undefined
-				? eq(tables.providerKey.variant, "default")
+			: updates.dedicatedOrganizationIds
+				? servesAllKinds
 				: undefined;
 	// The same for an internal-only credential, which allows neither.
 	const narrowsAudience =
-		Boolean(updates.dedicatedOrganizationIds) ||
-		(updates.variant !== undefined && updates.variant !== "default");
+		Boolean(updates.dedicatedOrganizationIds) || limitsKinds;
 	const internalScopeGuard =
 		updates.trafficScope === "internal"
 			? and(
-					updates.variant === undefined
-						? eq(tables.providerKey.variant, "default")
-						: undefined,
+					servesAllKinds,
 					updates.dedicatedOrganizationIds === undefined
 						? isNull(tables.providerKey.dedicatedOrganizationIds)
 						: undefined,
@@ -3030,6 +3074,10 @@ adminProviderCredentials.openapi(updateCredential, async (c) => {
 		provider: updated.provider,
 		fields: Object.keys(updates),
 		trafficScope: updates.trafficScope,
+		...(audience?.join() !== existing.audience?.join() && {
+			audience,
+			previousAudience: existing.audience,
+		}),
 		leavesRequestsUnchecked: risk ? true : undefined,
 		userId: user.id,
 	});
