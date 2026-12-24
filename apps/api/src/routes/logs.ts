@@ -43,6 +43,7 @@ import {
 	rootModelIdSql,
 } from "@llmgateway/db";
 import { LOG_ERROR_TYPES } from "@llmgateway/shared";
+import { toCustomerLog } from "@llmgateway/shared/customer-log";
 import { buildSignedGatewayVideoLogContentUrl } from "@llmgateway/shared/video-access";
 
 import type { ServerTypes } from "@/vars.js";
@@ -922,7 +923,7 @@ logs.openapi(get, async (c) => {
 	}
 
 	const enrichedLogs = await withNames(
-		await enrichLogsWithVideoContentUrls(paginatedLogs),
+		await enrichLogsWithVideoContentUrls(paginatedLogs.map(toCustomerLog)),
 	);
 
 	const logsForResponse = enrichedLogs.map((log) => {
@@ -1125,7 +1126,7 @@ logs.openapi(getById, async (c) => {
 			.where(eq(tables.log.requestId, id))
 			.limit(1);
 	});
-	const [log] = await withNames(found);
+	const [log] = await withNames(found.map(toCustomerLog));
 
 	// An inaccessible log answers exactly like a missing one, so the response
 	// never confirms that an id exists outside the caller's access.

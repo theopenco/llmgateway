@@ -264,6 +264,11 @@
 			"import": "./dist/dynamic-route.js",
 			"default": "./dist/dynamic-route.js"
 		},
+		"./customer-log": {
+			"types": "./dist/customer-log.d.ts",
+			"import": "./dist/customer-log.js",
+			"default": "./dist/customer-log.js"
+		},
 		"./log-retention": {
 			"types": "./dist/log-retention.d.ts",
 			"import": "./dist/log-retention.js",
