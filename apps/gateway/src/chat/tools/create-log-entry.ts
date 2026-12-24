@@ -3,6 +3,8 @@ import { trace } from "@opentelemetry/api";
 import { normalizeLogSource } from "@/lib/normalize-log-source.js";
 import { getClientSafetyIdentifierParams } from "@/lib/safety-identifier.js";
 
+import { canonicalImageSize } from "@llmgateway/actions";
+
 import type { GatewayApiKey } from "@/lib/cached-queries.js";
 import type { RoutingMetadata } from "@llmgateway/actions";
 import type {
@@ -105,7 +107,9 @@ function buildLogEntry(options: CreateLogEntryOptions) {
 		? Object.fromEntries(
 				Object.entries({
 					aspect_ratio: config.aspect_ratio,
-					image_size: config.image_size,
+					image_size:
+						config.image_size &&
+						canonicalImageSize(config.image_size, options.usedProvider),
 					image_quality: config.image_quality,
 					moderation: config.moderation,
 					background: config.background,
