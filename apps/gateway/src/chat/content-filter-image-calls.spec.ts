@@ -237,11 +237,11 @@ describe("content filter image calls", () => {
 		};
 	}
 
-	/** OpenAI moderation's overall timeout, 60 s, cut to 200 ms. */
+	/** OpenAI moderation's overall timeout, 60 s, cut to 500 ms. */
 	function shortenTimeout() {
 		const timeout = AbortSignal.timeout.bind(AbortSignal);
 		vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) =>
-			timeout(ms === 60_000 ? 200 : ms),
+			timeout(ms === 60_000 ? 500 : ms),
 		);
 	}
 
@@ -557,7 +557,7 @@ describe("content filter image calls", () => {
 			await finishReason(await chat("same-budget", [CAT]));
 			const { checks } = await checksOf("same-budget");
 			for (const check of checks) {
-				expect(check.durationMs).toBeGreaterThanOrEqual(190);
+				expect(check.durationMs).toBeGreaterThanOrEqual(480);
 				expect(check.durationMs).toBeLessThan(1_000);
 			}
 		});

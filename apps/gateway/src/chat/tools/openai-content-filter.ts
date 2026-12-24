@@ -29,6 +29,7 @@ import {
 	writeModerationCache,
 	type CachedModerationResult,
 } from "./moderation-cache.js";
+import { SharedImageModeration } from "./shared-image-moderation.js";
 
 import type {
 	ModerationApiPayload,
@@ -56,19 +57,11 @@ interface OpenAIModerationImagePart {
 	};
 }
 
-interface OpenAIModerationTextPart {
-	type: "text";
-	text: string;
-}
-
-type OpenAIModerationInputPart =
-	OpenAIModerationImagePart | OpenAIModerationTextPart;
-
-type OpenAIModerationInput = string | string[] | OpenAIModerationInputPart[];
+type OpenAIModerationImageInput = [OpenAIModerationImagePart];
 
 type OpenAIModerationRequest =
 	| { kind: "text"; input: string[] }
-	| { kind: "image"; input: OpenAIModerationInput };
+	| { kind: "image"; input: OpenAIModerationImageInput };
 
 export interface OpenAIModerationResult {
 	flagged?: boolean;
@@ -109,6 +102,14 @@ export interface OpenAIContentFilterCheckResult {
 interface OpenAIContentFilterRequestResult {
 	success: boolean;
 	response: OpenAIContentFilterCheckResult;
+}
+
+/** One request's OpenAI image moderation, shared by all its checks. */
+export type OpenAIImageModeration =
+	SharedImageModeration<OpenAIContentFilterRequestResult>;
+
+export function createOpenAIImageModeration(): OpenAIImageModeration {
+	return new SharedImageModeration();
 }
 
 type OpenAIModerationAttempt =
@@ -251,8 +252,8 @@ export function buildOpenAIContentFilterTextInput(
 
 export function buildOpenAIContentFilterImageInputs(
 	messages: BaseMessage[],
-): OpenAIModerationInput[] {
-	const inputs: OpenAIModerationInput[] = [];
+): OpenAIModerationImageInput[] {
+	const inputs: OpenAIModerationImageInput[] = [];
 	for (const message of messages) {
 		if (!Array.isArray(message.content)) {
 			continue;
@@ -620,7 +621,7 @@ async function runOpenAIContentFilterRequest(
 	request: OpenAIModerationRequest,
 	context: GatewayContentFilterContext,
 	signal: AbortSignal,
-	deadline: number,
+	remainingMs: () => number,
 ): Promise<OpenAIContentFilterRequestResult> {
 	/** Credentials that answered 429 in this call, by when they may retry. */
 	const retryAt = new Map<string, number>();
@@ -685,7 +686,7 @@ async function runOpenAIContentFilterRequest(
 				const nextRetryAt = retryAt.get(next.id);
 				delayMs = getModerationRetryDelayMs(result.error, attempt, {
 					sameCredential: nextRetryAt !== undefined,
-					remainingMs: deadline - Date.now(),
+					remainingMs: remainingMs(),
 					retryAfterMs:
 						nextRetryAt === undefined
 							? undefined
@@ -779,7 +780,7 @@ async function runCachedTextModeration(
 	context: GatewayContentFilterContext,
 	signal: AbortSignal,
 	requestSignal: AbortSignal | undefined,
-	deadline: number,
+	remainingMs: () => number,
 ): Promise<
 	OpenAIContentFilterRequestResult & { cacheHits: number; cacheMisses: number }
 > {
@@ -799,7 +800,7 @@ async function runCachedTextModeration(
 					{ kind: "text", input: missIndexes.map((index) => chunks[index]!) },
 					context,
 					signal,
-					deadline,
+					remainingMs,
 				).catch((error: unknown) => {
 					// Out of budget with cached verdicts in hand: keep them, a
 					// cached violation still blocks. A caller abort propagates.
@@ -1026,6 +1027,11 @@ export async function checkOpenAIContentFilter(
 		 * when there is no text to read.
 		 */
 		onTextCheck?: (check: ContentFilterTextCheck | null) => void;
+		/**
+		 * The request's image calls, shared with its other checks. Without it
+		 * this check makes its own.
+		 */
+		imageModeration?: OpenAIImageModeration;
 	},
 ): Promise<OpenAIContentFilterCheckResult> {
 	// Last line of defence: request content never leaves the EU.
@@ -1073,6 +1079,8 @@ export async function checkOpenAIContentFilter(
 		: AbortSignal.timeout(OPENAI_MODERATION_TIMEOUT_MS);
 
 	const deadline = startTime + OPENAI_MODERATION_TIMEOUT_MS;
+	const imageModeration =
+		options?.imageModeration ?? createOpenAIImageModeration();
 	let cacheHits = 0;
 	let cacheMisses = 0;
 	let textCheck: ContentFilterTextCheck | undefined;
@@ -1084,11 +1092,16 @@ export async function checkOpenAIContentFilter(
 		const moderationResults = await Promise.all(
 			moderationRequests.map(async (request) => {
 				if (request.kind === "image") {
-					return await runOpenAIContentFilterRequest(
-						request,
-						context,
-						signal,
-						deadline,
+					return await imageModeration.moderate(
+						request.input[0].image_url.url,
+						async (callSignal, remainingMs) =>
+							await runOpenAIContentFilterRequest(
+								request,
+								context,
+								callSignal,
+								remainingMs,
+							),
+						{ signal, deadline },
 					);
 				}
 				const result = await runCachedTextModeration(
@@ -1096,7 +1109,7 @@ export async function checkOpenAIContentFilter(
 					context,
 					signal,
 					requestSignal,
-					deadline,
+					() => deadline - Date.now(),
 				);
 				cacheHits = result.cacheHits;
 				cacheMisses = result.cacheMisses;
