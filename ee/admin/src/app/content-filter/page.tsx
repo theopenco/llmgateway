@@ -467,7 +467,7 @@ export default async function ContentFilterPage({
 										<TableHead className="text-right">Rate</TableHead>
 										<TableHead className="text-right">Blocked</TableHead>
 										<TableHead className="text-right">Failed checks</TableHead>
-										<TableHead>Shadow (not blocking)</TableHead>
+										<TableHead>Shadow (not in Blocked)</TableHead>
 										<TableHead>Top categories</TableHead>
 										<TableHead>Top providers</TableHead>
 										<TableHead>Top categories by provider</TableHead>
@@ -819,7 +819,7 @@ export default async function ContentFilterPage({
 												<TableHead className="text-right">
 													Failed checks
 												</TableHead>
-												<TableHead>Shadow (not blocking)</TableHead>
+												<TableHead>Shadow (not in Blocked)</TableHead>
 											</TableRow>
 										</TableHeader>
 										<TableBody>

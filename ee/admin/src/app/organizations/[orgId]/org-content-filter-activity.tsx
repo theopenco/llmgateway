@@ -175,8 +175,8 @@ export function OrgContentFilterActivity({ orgId }: { orgId: string }) {
 							over the selected window, and how many crossed their tier&apos;s
 							thresholds, broken down by category, by the model the request was
 							routed to and by the API key that sent it. Sampled counts checks
-							with a result; failed checks have no full result and fail open;
-							blocked is the subset rejected before reaching the model.
+							with a result; failed checks have no full result; blocked is the
+							subset rejected before reaching the model.
 						</CardDescription>
 					</div>
 					<div className="flex flex-col items-end gap-1">
@@ -268,11 +268,12 @@ export function OrgContentFilterActivity({ orgId }: { orgId: string }) {
 						{data.shadows.length > 0 ? (
 							<div className="mb-4 rounded-md border border-dashed p-3">
 								<p className="text-sm font-medium">
-									Shadow classifiers (not blocking)
+									Shadow classifiers (not in Blocked)
 								</p>
 								<p className="mb-3 text-xs text-muted-foreground">
-									Scored the same requests in the background. Their verdicts
-									never block and are not part of the other figures.
+									Scored the same requests in the background, apart from the
+									other figures. With the fallback on Enforce they can block;
+									Blocked leaves those blocks out.
 								</p>
 								<ContentFilterShadows shadows={data.shadows} />
 							</div>

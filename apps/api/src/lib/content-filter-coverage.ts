@@ -243,6 +243,8 @@ export async function loadVerdictBreakdown(
 		.where(
 			and(
 				where,
+				// A fallback verdict is already counted under its shadow role.
+				inArray(stats.role, ["deciding", "shadow"]),
 				or(
 					eq(stats.role, "shadow"),
 					ne(stats.category, CONTENT_FILTER_STATS_ALL_CATEGORY),

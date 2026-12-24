@@ -11,7 +11,7 @@ const MODEL = "test-provider/test-model";
 
 interface Verdicts {
 	classifier?: string;
-	role?: "deciding" | "shadow";
+	role?: "deciding" | "shadow" | "fallback";
 	internalScope?: string;
 	hours?: number;
 	projectId?: string;
@@ -20,6 +20,7 @@ interface Verdicts {
 	checked: number;
 	scored: number;
 	violations?: number;
+	blocked?: number;
 	categories?: Record<string, number>;
 }
 
@@ -55,6 +56,7 @@ async function seedVerdicts(organizationId: string, verdicts: Verdicts) {
 			category: "all",
 			sampledCount: verdicts.scored,
 			violationCount: verdicts.violations ?? 0,
+			blockedCount: verdicts.blocked ?? 0,
 			durationCount: verdicts.checked,
 			durationSumMs: verdicts.checked * 10,
 		},
@@ -332,6 +334,41 @@ describe("admin content filter coverage", () => {
 		// The shadow's rules never show up as deciding categories.
 		expect((await card("shadowed")).topCategories).toEqual([]);
 		expect((await ranked()).organizations[0].topCategories).toEqual([]);
+	});
+
+	test("fallback rows repeat a shadow verdict and change no figure", async () => {
+		await createOrg("fallback");
+		await seedVerdicts("fallback", { checked: 40, scored: 25 });
+		await seedErrors("fallback", { errorCount: 15 });
+		const internal = { classifier: "internal", internalScope: "full" };
+		await seedVerdicts("fallback", {
+			...internal,
+			role: "shadow",
+			checked: 40,
+			scored: 40,
+			violations: 12,
+			categories: { "rule-a": 12, "rule-b": 4 },
+		});
+		const read = async () => [
+			await everywhere("fallback"),
+			(await card("fallback")).data,
+			await ranked("failed"),
+			await ranked("shadow"),
+			await focused("shadow"),
+		];
+		const before = await read();
+
+		// As the worker writes them: counts only, no durations.
+		await seedVerdicts("fallback", {
+			...internal,
+			role: "fallback",
+			checked: 0,
+			scored: 15,
+			violations: 5,
+			blocked: 3,
+			categories: { "rule-a": 5 },
+		});
+		expect(await read()).toEqual(before);
 	});
 
 	test("one check with several errors is one failed check", async () => {
