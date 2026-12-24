@@ -9,12 +9,14 @@
 --
 -- Data source:
 -- - content_filter_hourly_stats: category = 'all' rows carry sampled,
---   violation and blocked totals; category rows carry violation counts. Both
---   roles ('deciding', 'shadow') are counted. No `log` scan.
+--   violation and blocked totals; category rows carry violation counts. The
+--   roles 'deciding' and 'shadow' are counted. No `log` scan.
 --
 -- Notes:
 -- - sampled excludes checks whose moderation call failed.
--- - blocked is only ever set on deciding rows.
+-- - role 'fallback' is left out: it repeats a verdict already counted as
+--   'shadow'. Its blocks are therefore not in blocked, which covers the
+--   deciding classifier only.
 -- - internal_scope splits the internal classifier by the input it read.
 -- - hour_timestamp is UTC without a time zone, hence the UTC cutoff.
 --
@@ -34,6 +36,7 @@ select
 	sum(sampled_count) filter (where role = 'shadow')                      as sampled_as_shadow
 from content_filter_hourly_stats
 where category = 'all'
+	and role <> 'fallback'
 	and hour_timestamp >= (now() at time zone 'UTC') - interval '7 days'
 group by 1, classifier, internal_scope
 order by 1, classifier, internal_scope;
@@ -43,6 +46,7 @@ with sampled as (
 	select classifier, internal_scope, sum(sampled_count) as sampled
 	from content_filter_hourly_stats
 	where category = 'all'
+		and role <> 'fallback'
 		and hour_timestamp >= (now() at time zone 'UTC') - interval '7 days'
 	group by classifier, internal_scope
 )
@@ -55,6 +59,7 @@ select
 from content_filter_hourly_stats c
 join sampled s using (classifier, internal_scope)
 where c.category <> 'all'
+	and c.role <> 'fallback'
 	and c.hour_timestamp >= (now() at time zone 'UTC') - interval '7 days'
 group by s.classifier, s.internal_scope, c.category
 order by s.classifier, s.internal_scope, violations desc;

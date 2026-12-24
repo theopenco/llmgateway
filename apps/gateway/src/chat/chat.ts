@@ -589,7 +589,8 @@ import {
 } from "./tools/smart-routing-selection.js";
 import { stripRefusalOrderFlag } from "./tools/strip-refusal-order-flag.js";
 import {
-	getContentFilterBlockMessage,
+	getContentFilterEvaluationMessage,
+	isContentFilterBlocked,
 	resolveTieredContentFilterPlan,
 } from "./tools/tiered-content-filter.js";
 import {
@@ -8823,8 +8824,9 @@ chat.openapi(completions, async (c) => {
 		tieredContentFilter = started.outcome;
 		pendingTieredContentFilter = started.pending;
 	}
-	const tierContentFilterBlocked =
-		tieredContentFilter?.evaluation.action === "blocked";
+	const tierContentFilterBlocked = isContentFilterBlocked(
+		tieredContentFilter?.evaluation,
+	);
 
 	const contentFilterLogFields = (tiered: TieredContentFilterOutcome) => {
 		const evaluation = tiered?.evaluation ?? null;
@@ -8959,10 +8961,9 @@ chat.openapi(completions, async (c) => {
 		const contentFilterMessage = imageSafetyBlocked
 			? GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE
 			: tierContentFilterBlocked && tieredContentFilter
-				? getContentFilterBlockMessage(
+				? getContentFilterEvaluationMessage(
 						tieredContentFilterPlan,
-						tieredContentFilter.evaluation.matchedGroups,
-						tieredContentFilter.evaluation.lowTrustImageBlock,
+						tieredContentFilter.evaluation,
 					)
 				: GATEWAY_CONTENT_FILTER_MESSAGE;
 		const contentFilterResponseId = `chatcmpl-${Date.now()}`;

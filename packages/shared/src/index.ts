@@ -30,6 +30,18 @@ export {
 } from "./csv.js";
 
 export {
+	bodyContainsNul,
+	checkedBodyType,
+	JSON_DEPTH_MESSAGE,
+	jsonContainsNul,
+	jsonExceedsDepth,
+	MAX_JSON_DEPTH,
+	NUL_CHARACTER_MESSAGE,
+	toStorableJson,
+	toStorableRow,
+} from "./storable-text.js";
+
+export {
 	AUTO_TOP_UP_DEFAULT_AMOUNT,
 	AUTO_TOP_UP_DEFAULT_THRESHOLD,
 	calculateFees,
@@ -303,6 +315,7 @@ export {
 	CONTENT_FILTER_BLOCK_GROUPS,
 	CONTENT_FILTER_CLASSIFIERS,
 	CONTENT_FILTER_CSAM_CATEGORY,
+	CONTENT_FILTER_FALLBACK_MODES,
 	CONTENT_FILTER_INTERNAL_SCOPES,
 	CONTENT_FILTER_SETTING_ID,
 	contentFilterSettingsSchema,
@@ -323,6 +336,7 @@ export {
 	toEuContentFilterSettings,
 	type ContentFilterBlockGroup,
 	type ContentFilterClassifier,
+	type ContentFilterFallbackMode,
 	type ContentFilterInternalScope,
 	type ContentFilterSettings,
 	type EuContentFilterSettingsInput,

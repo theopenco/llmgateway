@@ -202,6 +202,7 @@ import {
 	MAX_BULK_BLOCK_ORGANIZATIONS,
 	MIN_BULK_BLOCK_SEARCH_LENGTH,
 	CONTENT_FILTER_CLASSIFIERS,
+	CONTENT_FILTER_FALLBACK_MODES,
 	CONTENT_FILTER_BLOCK_GROUPS,
 	CONTENT_FILTER_INTERNAL_SCOPES,
 	CHILD_SAFETY_MIN_THRESHOLD,
@@ -6706,8 +6707,11 @@ const contentFilterSettingsResponseSchema = z
 		enforceEnterprise: z.boolean(),
 		classifier: z.enum(CONTENT_FILTER_CLASSIFIERS),
 		shadowClassifiers: z.array(z.enum(CONTENT_FILTER_CLASSIFIERS)),
+		decidingFailureFallback: z.enum(CONTENT_FILTER_FALLBACK_MODES),
+		decidingFailureFallbackGroups: z.array(z.enum(CONTENT_FILTER_BLOCK_GROUPS)),
 		internalScope: z.enum(CONTENT_FILTER_INTERNAL_SCOPES),
 		openaiScope: z.enum(CONTENT_FILTER_INTERNAL_SCOPES),
+		spreadModerationKeys: z.boolean(),
 		moderateImages: z.boolean(),
 		moderateEmbeddings: z.boolean(),
 		blockGroups: z.array(z.enum(CONTENT_FILTER_BLOCK_GROUPS)).nullable(),
@@ -6766,6 +6770,13 @@ const updateContentFilterSettingsRoute = createRoute({
 					schema: contentFilterSettingsSchema.extend({
 						devPassEnforceProviderIds: z.array(z.string()).optional(),
 						moderateEmbeddings: z.boolean().optional(),
+						spreadModerationKeys: z.boolean().optional(),
+						decidingFailureFallback: z
+							.enum(CONTENT_FILTER_FALLBACK_MODES)
+							.optional(),
+						decidingFailureFallbackGroups: z
+							.array(z.enum(CONTENT_FILTER_BLOCK_GROUPS))
+							.optional(),
 						preserveFlaggedPayloadsEnterprise: z.boolean().optional(),
 						preserveFlaggedGroups: z
 							.array(z.enum(CONTENT_FILTER_BLOCK_GROUPS))
@@ -6818,8 +6829,11 @@ function contentFilterSettingsResponse(settings: ContentFilterSettings) {
 		enforceEnterprise: settings.enforceEnterprise,
 		classifier: settings.classifier,
 		shadowClassifiers: settings.shadowClassifiers,
+		decidingFailureFallback: settings.decidingFailureFallback,
+		decidingFailureFallbackGroups: settings.decidingFailureFallbackGroups,
 		internalScope: settings.internalScope,
 		openaiScope: settings.openaiScope,
+		spreadModerationKeys: settings.spreadModerationKeys,
 		moderateImages: settings.moderateImages,
 		moderateEmbeddings: settings.moderateEmbeddings,
 		blockGroups: settings.blockGroups,
@@ -6857,6 +6871,13 @@ admin.openapi(updateContentFilterSettingsRoute, async (c) => {
 		devPassEnforceProviderIds:
 			input.devPassEnforceProviderIds ?? stored.devPassEnforceProviderIds,
 		moderateEmbeddings: input.moderateEmbeddings ?? stored.moderateEmbeddings,
+		spreadModerationKeys:
+			input.spreadModerationKeys ?? stored.spreadModerationKeys,
+		decidingFailureFallback:
+			input.decidingFailureFallback ?? stored.decidingFailureFallback,
+		decidingFailureFallbackGroups:
+			input.decidingFailureFallbackGroups ??
+			stored.decidingFailureFallbackGroups,
 		preserveFlaggedPayloadsEnterprise:
 			input.preserveFlaggedPayloadsEnterprise ??
 			stored.preserveFlaggedPayloadsEnterprise,

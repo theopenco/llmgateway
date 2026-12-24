@@ -5,10 +5,8 @@ import { createLogEntry } from "@/chat/tools/create-log-entry.js";
 import { extractCustomHeaders } from "@/chat/tools/extract-custom-headers.js";
 import { getFinishReasonFromError } from "@/chat/tools/get-finish-reason-from-error.js";
 import { getProviderEnv } from "@/chat/tools/get-provider-env.js";
-import {
-	getCredentialSetting,
-	resolvePlatformCredential,
-} from "@/chat/tools/resolve-platform-credential.js";
+import { parseRetryAfterMs } from "@/chat/tools/openai-content-filter.js";
+import { getCredentialSetting } from "@/chat/tools/resolve-platform-credential.js";
 import {
 	buildDevPlanCreditLimitError,
 	getAvailableCredits,
@@ -53,6 +51,14 @@ import { fetchProvider } from "@/lib/fetch-provider.js";
 import { throwIamException, validateRequestModelAccess } from "@/lib/iam.js";
 import { calculateDataStorageCost, insertLog } from "@/lib/logs.js";
 import { formatUsedModelForDisplay } from "@/lib/model-response-id.js";
+import {
+	getExcludedModerationEnvIndices,
+	isModerationKeySpreadEnabled,
+	markModerationKeyRateLimited,
+	moderationEnvKeyId,
+	resolveModerationCredential,
+	resolvePassedOverModerationKey,
+} from "@/lib/moderation-key-spread.js";
 import { assertOrganizationUsable } from "@/lib/organization-access.js";
 import { providerAccountErrorResponse } from "@/lib/provider-account-errors.js";
 import { clientSafetyIdentifierFields } from "@/lib/safety-identifier.js";
@@ -499,6 +505,7 @@ moderations.openapi(createModeration, async (c): Promise<any> => {
 	let usedToken: string | undefined;
 	let configIndex = 0;
 	let envVarName: string | undefined;
+	let spreadKeys = false;
 
 	if (project.mode === "api-keys") {
 		providerKey = await findProviderKey(
@@ -523,7 +530,8 @@ moderations.openapi(createModeration, async (c): Promise<any> => {
 			"",
 		);
 
-		const platformCredential = await resolvePlatformCredential("openai", {
+		spreadKeys = await isModerationKeySpreadEnabled();
+		const platformCredential = await resolveModerationCredential(spreadKeys, {
 			selectionScope: upstreamModel,
 			variant: envVariant,
 			organizationId: project.organizationId,
@@ -552,7 +560,8 @@ moderations.openapi(createModeration, async (c): Promise<any> => {
 				"No API key set for provider. ",
 			);
 
-			const platformCredential = await resolvePlatformCredential("openai", {
+			spreadKeys = await isModerationKeySpreadEnabled();
+			const platformCredential = await resolveModerationCredential(spreadKeys, {
 				selectionScope: upstreamModel,
 				variant: envVariant,
 				organizationId: project.organizationId,
@@ -646,17 +655,28 @@ moderations.openapi(createModeration, async (c): Promise<any> => {
 		// with the failed ones excluded before falling back to env rotation —
 		// mirroring the alternate-key retry in chat, embeddings, speech,
 		// transcriptions and OCR.
+		const managedOptions = {
+			selectionScope: upstreamModel,
+			variant: envVariant,
+			organizationId: project.organizationId,
+			region: undefined,
+			requiresServiceTier: false,
+			excludedProviderKeyIds: triedManagedKeyIds,
+		};
 		if (managedKey) {
 			triedManagedKeyIds.add(managedKey.id);
-			const next = await resolvePlatformCredential("openai", {
-				selectionScope: upstreamModel,
-				variant: envVariant,
-				organizationId: project.organizationId,
-				region: undefined,
-				requiresServiceTier: false,
-				excludedProviderKeyIds: triedManagedKeyIds,
-			}).catch(() => undefined);
-
+			let next = await resolveModerationCredential(
+				spreadKeys,
+				managedOptions,
+			).catch(() => undefined);
+			// Passed-over managed keys come after the env keys: once those were
+			// tried, only another passed-over one is left.
+			if (next && !next.managedKey && triedEnvIndices.has(next.configIndex)) {
+				next = await resolvePassedOverModerationKey(
+					spreadKeys,
+					managedOptions,
+				).catch(() => undefined);
+			}
 			if (!next?.token) {
 				return false;
 			}
@@ -674,7 +694,12 @@ moderations.openapi(createModeration, async (c): Promise<any> => {
 		try {
 			const envResult = getProviderEnv("openai", {
 				selectionScope: upstreamModel,
-				excludedIndices: triedEnvIndices,
+				excludedIndices: getExcludedModerationEnvIndices(
+					spreadKeys,
+					envVarName,
+					upstreamModel,
+					triedEnvIndices,
+				),
 				variant: envVariant,
 			});
 			usedToken = envResult.token;
@@ -682,7 +707,18 @@ moderations.openapi(createModeration, async (c): Promise<any> => {
 			envVarName = envResult.envVarName;
 			return true;
 		} catch {
-			return false;
+			const next = await resolvePassedOverModerationKey(
+				spreadKeys,
+				managedOptions,
+			).catch(() => undefined);
+			if (!next) {
+				return false;
+			}
+			managedKey = next.managedKey;
+			usedToken = next.token;
+			configIndex = next.configIndex;
+			envVarName = next.envVarName;
+			return true;
 		}
 	};
 
@@ -859,6 +895,17 @@ moderations.openapi(createModeration, async (c): Promise<any> => {
 						upstreamResponse.status,
 						upstreamText,
 					);
+				}
+				if (upstreamResponse.status === 429 && !providerKey) {
+					const limitedKeyId =
+						managedKey?.id ??
+						(envVarName && moderationEnvKeyId(envVarName, configIndex));
+					if (limitedKeyId) {
+						markModerationKeyRateLimited(
+							limitedKeyId,
+							parseRetryAfterMs(upstreamResponse.headers),
+						);
+					}
 				}
 
 				const finishReason = getFinishReasonFromError(

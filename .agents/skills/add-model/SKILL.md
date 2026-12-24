@@ -29,6 +29,10 @@ needed. Missing Airside models stop being offered. Keep shared canonical models
 and historical DB rows. Remove provider-specific adapters only when no longer
 needed.
 
+Removing a provider from the catalogue deactivates its catalogue mappings, and
+its database row unless Airside uses it, at the next worker start; nothing has to
+be cleaned up by hand.
+
 Configure new production platform credentials in **Admin → Provider credentials**.
 Use `LLM_*` environment keys for local testing, not production credential setup.
 

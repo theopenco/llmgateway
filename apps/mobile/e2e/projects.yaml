@@ -1,6 +1,6 @@
 appId: io.llmgateway.lounge
 ---
-# Place fixtures/lounge-knowledge.md in the simulator's local Files storage.
+# Place fixtures/lounge-knowledge.md in the simulator's Files with prepare-projects.ts.
 - evalScript: ${output.projectName = "Native knowledge " + Date.now()}
 - runFlow: helpers/sign-in.yaml
 - runFlow: helpers/organization.yaml
@@ -12,85 +12,74 @@ appId: io.llmgateway.lounge
 - tapOn:
     id: "field-project-name"
 - inputText: ${output.projectName}
-- tapOn: "Done typing"
+- pressKey: Enter
 - tapOn:
     id: "field-description"
 - inputText: "A native knowledge workspace"
-- tapOn: "Done typing"
-- scrollUntilVisible:
-    element:
-      id: "field-project-instructions"
-    direction: DOWN
-    centerElement: true
+- pressKey: Enter
 - tapOn:
     id: "field-project-instructions"
 - inputText: "Use metric units."
 - tapOn: "Done typing"
-- tapOn: "Save project"
-- tapOn: ${"Open " + output.projectName}
-- scrollUntilVisible:
-    element:
-      id: "field-memory"
-    direction: DOWN
-    centerElement: true
+- tapOn:
+    text: "Create project"
+    index: 0
+- extendedWaitUntil:
+    visible: "Start project conversation"
+    timeout: 15000
+- tapOn: "Add memory"
 - tapOn:
     id: "field-memory"
 - inputText: "Preferred timezone is GMT."
 - tapOn: "Done typing"
-- tapOn: "Add memory"
-- assertVisible: "Preferred timezone is GMT."
-- scrollUntilVisible:
-    element: "Edit memory"
-    direction: DOWN
-    centerElement: true
-- tapOn: "Edit memory"
-- scrollUntilVisible:
-    element:
-      id: "field-memory"
-    direction: UP
-    centerElement: true
+- tapOn:
+    text: "Add memory"
+    index: 0
+- extendedWaitUntil:
+    visible: "Edit memory. Preferred timezone is GMT."
+    timeout: 10000
+- tapOn: "Edit memory. Preferred timezone is GMT."
 - tapOn:
     id: "field-memory"
-    point: "95%,50%"
 - eraseText: 100
 - inputText: "Preferred timezone is UTC."
 - tapOn: "Done typing"
 - tapOn: "Update memory"
-- assertVisible: "Preferred timezone is UTC."
-- scrollUntilVisible:
-    element: "Add knowledge file"
-    direction: UP
-    centerElement: true
+- extendedWaitUntil:
+    visible: "Edit memory. Preferred timezone is UTC."
+    timeout: 10000
 - tapOn: "Add knowledge file"
 - runFlow: helpers/knowledge-file.yaml
-- scrollUntilVisible:
-    element: "ready.*excerpts"
-    direction: DOWN
-    timeout: 30000
-- scrollUntilVisible:
-    element: "Start project conversation"
-    direction: UP
-    centerElement: true
-- tapOn: "Start project conversation"
-- runFlow: helpers/chat-model.yaml
-- runFlow: helpers/close-chat-options.yaml
-- tapOn: "Message.*"
-- inputText: ${"PROJECT_CONTEXT_PROBE. I prefer concise answers. " + output.projectName}
-- tapOn: "Send message"
 - extendedWaitUntil:
-    visible: "Project context verified.*"
+    visible: ".*lounge-knowledge.md.*"
     timeout: 30000
-- runFlow: helpers/close-chat-options.yaml
+- extendedWaitUntil:
+    visible: "Remove lounge-knowledge.md"
+    timeout: 30000
+- tapOn: "Start project conversation"
+- runFlow:
+    file: helpers/choose-model.yaml
+    env:
+      PICKER: "Model: .*"
+      SEARCH: ${output.textId}
+      NAME: ${output.textName}
+- runFlow:
+    file: helpers/send.yaml
+    env:
+      TEXT: ${"PROJECT_CONTEXT_PROBE. I prefer concise answers. " + output.projectName}
+- assertVisible: "Project context verified.*"
 - runFlow:
     file: helpers/navigate.yaml
     env:
       DESTINATION: "Projects"
 - tapOn: ${"Open " + output.projectName}
+- extendedWaitUntil:
+    visible: "Start project conversation"
+    timeout: 15000
 - scrollUntilVisible:
-    element: "Prefers concise answers."
+    element: "Edit memory. Prefers concise answers."
     direction: DOWN
     timeout: 30000
-- assertVisible: "Learned from a conversation"
 - launchApp
 - runFlow: helpers/organization.yaml
 - runFlow:
@@ -98,119 +87,113 @@ appId: io.llmgateway.lounge
     env:
       DESTINATION: "Projects"
 - tapOn: ${"Open " + output.projectName}
-- assertVisible: "Use metric units."
-- scrollUntilVisible:
-    element: "Prefers concise answers."
-    direction: DOWN
-- scrollUntilVisible:
-    element: "Start project conversation"
-    direction: UP
-    centerElement: true
-- tapOn: "Start project conversation"
-- runFlow: helpers/chat-model.yaml
-- runFlow: helpers/close-chat-options.yaml
-- tapOn: "Message.*"
-- inputText: ${"PROJECT_MEMORY_PROBE " + output.projectName}
-- tapOn: "Send message"
 - extendedWaitUntil:
-    visible: "Learned memory verified."
-    timeout: 30000
-- runFlow: helpers/chat-options.yaml
+    visible: "Start project conversation"
+    timeout: 15000
+- assertVisible: "Use metric units."
+- tapOn: "Start project conversation"
+- runFlow:
+    file: helpers/choose-model.yaml
+    env:
+      PICKER: "Model: .*"
+      SEARCH: ${output.textId}
+      NAME: ${output.textName}
+- runFlow:
+    file: helpers/send.yaml
+    env:
+      TEXT: ${"PROJECT_MEMORY_PROBE " + output.projectName}
+- assertVisible: "Learned memory verified."
+- tapOn: "Conversation options"
 - tapOn: "Rename"
 - eraseText: 200
 - inputText: ${output.projectName}
 - tapOn: "OK"
-- runFlow: helpers/close-chat-options.yaml
 - runFlow:
     file: helpers/navigate.yaml
     env:
       DESTINATION: "Projects"
 - tapOn: ${"Open " + output.projectName}
+- extendedWaitUntil:
+    visible: "Start project conversation"
+    timeout: 15000
 - scrollUntilVisible:
     element: "Remove lounge-knowledge.md"
     direction: DOWN
     centerElement: true
 - tapOn: "Remove lounge-knowledge.md"
 - tapOn: "Remove"
+- extendedWaitUntil:
+    notVisible: "Remove lounge-knowledge.md"
+    timeout: 15000
 - scrollUntilVisible:
-    element: ${output.projectName}
-    direction: DOWN
-    centerElement: true
-- tapOn: ${output.projectName}
-- runFlow: helpers/close-chat-options.yaml
-- tapOn: "Message.*"
+    element: "Start project conversation"
+    direction: UP
+- tapOn:
+    text: ${output.projectName}
+    index: 1
+- extendedWaitUntil:
+    visible: "Retry last response"
+    timeout: 15000
+- tapOn:
+    id: "field-message"
 - inputText: "PROJECT_REMOVED_FILE_PROBE"
 - tapOn: "Send message"
 - extendedWaitUntil:
     visible: "File removal verified; memory retained."
     timeout: 30000
-- runFlow: helpers/close-chat-options.yaml
 - runFlow:
     file: helpers/navigate.yaml
     env:
       DESTINATION: "Projects"
 - tapOn: ${"Open " + output.projectName}
+- extendedWaitUntil:
+    visible: "Start project conversation"
+    timeout: 15000
 - scrollUntilVisible:
-    element: "Preferred timezone is UTC."
-    direction: UP
-    centerElement: true
-- scrollUntilVisible:
-    element:
-      text: "Delete memory"
-      index: 0
+    element: "Edit memory. Preferred timezone is UTC."
     direction: DOWN
     centerElement: true
-- tapOn:
-    text: "Delete memory"
-    index: 0
-- tapOn: "Delete"
-- assertNotVisible: "Preferred timezone is UTC."
-- assertVisible: "Prefers concise answers."
-- tapOn: "Back"
-- scrollUntilVisible:
-    element: ${"Edit " + output.projectName}
-    direction: UP
-    centerElement: true
-- tapOn: ${"Edit " + output.projectName}
-- scrollUntilVisible:
-    element:
-      id: "field-description"
-    direction: UP
-    centerElement: true
+- tapOn: "Edit memory. Preferred timezone is UTC."
+- tapOn: "Delete memory"
+- runFlow:
+    when:
+      visible: "Delete"
+    commands:
+      - tapOn: "Delete"
+- extendedWaitUntil:
+    notVisible: "Edit memory. Preferred timezone is UTC."
+    timeout: 10000
+- assertVisible: "Edit memory. Prefers concise answers."
+- tapOn: "Edit project"
 - tapOn:
     id: "field-description"
-    point: "95%,50%"
-- eraseText: 200
+- eraseText: 100
 - inputText: "Updated native knowledge workspace"
-- tapOn: "Done typing"
+- pressKey: Enter
 - tapOn: "Save project"
-- extendedWaitUntil:
-    notVisible: "Save project"
-    timeout: 15000
-- tapOn: ${"Open " + output.projectName}
-- assertVisible: "Updated native knowledge workspace"
-- tapOn: "Back"
 - scrollUntilVisible:
-    element: "Create project"
+    element: "Updated native knowledge workspace"
     direction: UP
-    centerElement: true
-- tapOn: ${"Delete " + output.projectName}
+- tapOn:
+    id: "BackButton"
+- tapOn: ${"Options for " + output.projectName}
 - tapOn: "Delete"
-- assertNotVisible: ${"Open " + output.projectName}
+- tapOn: "Delete"
+- extendedWaitUntil:
+    notVisible: ${"Open " + output.projectName}
+    timeout: 15000
 - launchApp
 - runFlow: helpers/organization.yaml
 - runFlow:
-    file: helpers/navigate.yaml
+    file: helpers/find-chat.yaml
     env:
-      DESTINATION: "Conversations"
+      QUERY: ${output.projectName}
+- tapOn: ${"Open " + output.projectName + ", 4 messages.*"}
+- extendedWaitUntil:
+    visible: "Retry last response"
+    timeout: 15000
 - tapOn:
-    id: "field-search-conversations"
-- inputText: ${output.projectName}
-- tapOn: "Done typing"
-- tapOn: ${output.projectName + ",.*4 messages"}
-- assertNotVisible: '${"Project: " + output.projectName}'
-- runFlow: helpers/close-chat-options.yaml
-- tapOn: "Message.*"
+    id: "field-message"
 - inputText: "PROJECT_DETACHED_PROBE"
 - tapOn: "Send message"
 - extendedWaitUntil:

@@ -1,0 +1,38 @@
+{
+	"colors": [
+		{
+			"idiom": "universal",
+			"color": {
+				"color-space": "srgb",
+				"components": {
+					"red": "0x86",
+					"green": "0x60",
+					"blue": "0x1B",
+					"alpha": "1.000"
+				}
+			}
+		},
+		{
+			"idiom": "universal",
+			"appearances": [
+				{
+					"appearance": "luminosity",
+					"value": "dark"
+				}
+			],
+			"color": {
+				"color-space": "srgb",
+				"components": {
+					"red": "0xE0",
+					"green": "0xBD",
+					"blue": "0x7A",
+					"alpha": "1.000"
+				}
+			}
+		}
+	],
+	"info": {
+		"author": "xcode",
+		"version": 1
+	}
+}
