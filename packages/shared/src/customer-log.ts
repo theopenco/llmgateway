@@ -7,6 +7,7 @@ import {
 } from "./provider-errors/account.js";
 
 interface CustomerLogRow {
+	id: string;
 	usedMode: string;
 	usedProvider: string;
 	finishReason: string | null;
@@ -20,7 +21,28 @@ interface CustomerLogRow {
 	} | null;
 	rawResponse: unknown;
 	upstreamResponse: unknown;
+	routingMetadata: {
+		providerScores?: { providerId: string; status_code?: number }[];
+		routing?: {
+			provider: string;
+			status_code: number;
+			error_type: string;
+			credentialSource?: "byok" | "platform";
+			logId?: string;
+		}[];
+	} | null;
 }
+
+/** Provider answers about our account, which customers read as a 502. */
+const ACCOUNT_STATUSES = new Set([401, 402, 403, 429]);
+const ACCOUNT_STATUS_PATTERN = /\b(?:401|402|403|429)\b/;
+const BAD_GATEWAY = { status_code: 502, error_type: "upstream_error" };
+/** What the gateway calls such an attempt; its own errors have other types. */
+const ACCOUNT_ERROR_TYPES = new Set([
+	"gateway_error",
+	"rate_limited",
+	"upstream_error",
+]);
 
 const PROVIDER_FAILURES = new Set<string | null>([
 	"gateway_error",
@@ -81,6 +103,9 @@ function unwrapMessage(text: string): string {
 }
 
 function isOwnMessage(statusCode: number, text: string): boolean {
+	if (ACCOUNT_STATUS_PATTERN.test(text)) {
+		return false;
+	}
 	const status = `${statusCode} ${STATUS_CODES[statusCode] ?? ""}`.trim();
 	return (
 		OWN_MESSAGES.has(text) ||
@@ -103,16 +128,60 @@ function holdsProviderFailure(log: CustomerLogRow): boolean {
 }
 
 /**
+ * Attempts on a platform credential that failed with an account status. Whose
+ * key an attempt used can differ from the row; older ones follow the row.
+ */
+function toCustomerRouting<T extends CustomerLogRow>(log: T): T {
+	const { routingMetadata } = log;
+	const rowSource = log.usedMode === "api-keys" ? "byok" : "platform";
+	const hidden = routingMetadata?.routing?.filter(
+		(attempt) =>
+			(attempt.credentialSource ?? rowSource) === "platform" &&
+			ACCOUNT_STATUSES.has(attempt.status_code) &&
+			ACCOUNT_ERROR_TYPES.has(attempt.error_type) &&
+			// A refused request keeps its status, on the row and its attempt.
+			(holdsProviderFailure(log) ||
+				attempt.logId !== log.id ||
+				attempt.provider !== log.usedProvider ||
+				attempt.status_code !== log.errorDetails?.statusCode),
+	);
+	if (!hidden?.length) {
+		return log;
+	}
+	return {
+		...log,
+		routingMetadata: {
+			...routingMetadata,
+			routing: routingMetadata?.routing?.map((attempt) =>
+				hidden.includes(attempt) ? { ...attempt, ...BAD_GATEWAY } : attempt,
+			),
+			providerScores: routingMetadata?.providerScores?.map((score) =>
+				hidden.some(
+					(attempt) =>
+						attempt.provider === score.providerId &&
+						attempt.status_code === score.status_code,
+				)
+					? { ...score, ...BAD_GATEWAY }
+					: score,
+			),
+		},
+	};
+}
+
+/**
  * A `log` row as a customer may read it. EVERY reader that returns `log` rows
  * or their error fields to customers must pass them through here; admin views,
  * the provider portal and the worker read the stored row.
  *
- * On a platform credential the log says what the API said: a provider failure
- * keeps its status code and gets a neutral text, a refused request keeps its
- * reason unless it names our account. Only `api-keys` marks the customer's own
- * key; any other value counts as a platform credential.
+ * On a platform credential a provider failure gets a neutral text, and a 401,
+ * 402, 403 or 429 reads as 502, also on failed attempts: the problem is on our
+ * side, and a customer would take the code for their own key, balance or limit.
+ * Other codes stay. A refused request keeps its code, and its reason unless it
+ * names our account. Only `api-keys` marks the customer's own key; any other
+ * value counts as a platform credential.
  */
-export function toCustomerLog<T extends CustomerLogRow>(log: T): T {
+export function toCustomerLog<T extends CustomerLogRow>(row: T): T {
+	const log = toCustomerRouting(row);
 	const { errorDetails } = log;
 	if (log.usedMode === "api-keys" || log.usedProvider === "llmgateway") {
 		return log;
@@ -145,16 +214,28 @@ export function toCustomerLog<T extends CustomerLogRow>(log: T): T {
 	}
 	return {
 		...log,
-		errorDetails: errorDetails && {
-			statusCode: errorDetails.statusCode,
-			// The stored status text can be the provider's own reason phrase.
-			statusText: STATUS_CODES[errorDetails.statusCode] ?? "Upstream Error",
-			responseText: isProviderFailure
-				? toFailureText(errorDetails)
-				: PLATFORM_PROVIDER_REJECTION_MESSAGE,
-		},
+		errorDetails:
+			errorDetails && toNeutralDetails(errorDetails, isProviderFailure),
 		rawResponse: null,
 		upstreamResponse: null,
+	};
+}
+
+function toNeutralDetails(
+	details: NonNullable<CustomerLogRow["errorDetails"]>,
+	isProviderFailure: boolean,
+) {
+	const statusCode =
+		isProviderFailure && ACCOUNT_STATUSES.has(details.statusCode)
+			? BAD_GATEWAY.status_code
+			: details.statusCode;
+	return {
+		statusCode,
+		// The stored status text can be the provider's own reason phrase.
+		statusText: STATUS_CODES[statusCode] ?? "Upstream Error",
+		responseText: isProviderFailure
+			? toFailureText(details)
+			: PLATFORM_PROVIDER_REJECTION_MESSAGE,
 	};
 }
 

@@ -414,6 +414,286 @@ describe("provider errors on customer log reads", () => {
 		}
 	});
 
+	const BAD_GATEWAY = {
+		statusCode: 502,
+		statusText: "Bad Gateway",
+		responseText: PLATFORM_PROVIDER_ERROR_MESSAGE,
+	};
+	const accountFailures = [401, 402, 403, 429].map((statusCode) => {
+		const reason = statusCode === 429 ? "upstream_error" : "gateway_error";
+		return {
+			statusCode,
+			row: {
+				finishReason: reason,
+				unifiedFinishReason: reason,
+				errorDetails: {
+					statusCode,
+					statusText: STATUS_CODES[statusCode]!,
+					responseText: JSON.stringify({ error: { message: RAW_TEXT } }),
+				},
+				routingMetadata: {
+					providerScores: [
+						{
+							providerId: "openai",
+							score: 1,
+							failed: true,
+							status_code: statusCode,
+							error_type: statusCode === 429 ? "rate_limited" : reason,
+						},
+					],
+					routing: [
+						{
+							provider: "openai",
+							model: "gpt-4o-mini",
+							status_code: statusCode,
+							error_type: statusCode === 429 ? "rate_limited" : reason,
+							succeeded: false,
+							credentialSource: "platform" as "platform" | "byok",
+							logId: "pe-log",
+						},
+					],
+				},
+			} satisfies Partial<LogInsert>,
+		};
+	});
+
+	test.each(accountFailures)(
+		"platform key: a provider's $statusCode reads as 502",
+		async ({ statusCode, row: stored }) => {
+			await seedLog({ ...stored, ...payloads });
+
+			const { texts, rows } = await readAsCustomer();
+			expectNoRawText(texts);
+			for (const row of rows) {
+				expect(row).toMatchObject({
+					errorDetails: BAD_GATEWAY,
+					rawResponse: null,
+					upstreamResponse: null,
+					routingMetadata: {
+						providerScores: [
+							{ failed: true, status_code: 502, error_type: "upstream_error" },
+						],
+						routing: [
+							{
+								succeeded: false,
+								status_code: 502,
+								error_type: "upstream_error",
+								credentialSource: "platform",
+							},
+						],
+					},
+				});
+			}
+
+			const { logs } = JSON.parse(
+				await getText("/admin/organizations/pe-org/logs"),
+			);
+			expect(logs[0].errorDetails).toEqual(stored.errorDetails);
+			const mapping = "model=openai/gpt-4o-mini&provider=openai";
+			const grouped = JSON.parse(
+				await getText(`/admin/unstable-mappings/errors?${mapping}`),
+			);
+			expect(grouped.errors[0]).toMatchObject({ statusCode });
+			const [kept] = await db.select().from(tables.log);
+			expect(kept).toMatchObject({ ...stored, ...payloads });
+		},
+	);
+
+	test.each(accountFailures)(
+		"the customer's own key: a provider's $statusCode stays",
+		async ({ row }) => {
+			const stored = {
+				...row,
+				mode: "api-keys" as const,
+				usedMode: "api-keys" as const,
+				routingMetadata: {
+					...row.routingMetadata,
+					routing: row.routingMetadata.routing.map((attempt) => ({
+						...attempt,
+						credentialSource: "byok" as const,
+					})),
+				},
+			};
+			await seedLog(stored);
+
+			for (const read of (await readAsCustomer()).rows) {
+				expect(read).toMatchObject(stored);
+			}
+		},
+	);
+
+	test("platform key: a canceled row with a provider's 429 reads as 502", async () => {
+		await seedLog({
+			...accountFailures[3].row,
+			finishReason: "canceled",
+			unifiedFinishReason: "canceled",
+			canceled: true,
+		});
+
+		for (const row of (await readAsCustomer()).rows) {
+			expect(row).toMatchObject({
+				finishReason: "canceled",
+				errorDetails: BAD_GATEWAY,
+				routingMetadata: { routing: [{ status_code: 502 }] },
+			});
+		}
+	});
+
+	test.each([
+		[402, "Upstream provider error (402 Payment Required)"],
+		[429, "Upstream provider error (429 Too Many Requests)"],
+		[401, "Audio download failed with status 401"],
+		[403, "Audio download failed with status 403"],
+		[
+			502,
+			'The provider answered 429 but ended the response early with finish_reason "error".',
+		],
+	])(
+		"platform key: %s does not come back through the text %s",
+		async (statusCode, responseText) => {
+			await seedLog({
+				errorDetails: { statusCode, statusText: "no_audio", responseText },
+			});
+
+			for (const row of (await readAsCustomer()).rows) {
+				expect(row.errorDetails).toEqual(BAD_GATEWAY);
+			}
+		},
+	);
+
+	const attempt = {
+		provider: "openai",
+		model: "gpt-4o-mini",
+		succeeded: false,
+		status_code: 403,
+		error_type: "gateway_error",
+		credentialSource: "platform" as const,
+	};
+	const score = { providerId: "openai", score: 1, failed: true };
+	type Routing = NonNullable<LogInsert["routingMetadata"]>;
+	test("attempts on a row that succeeded after a fallback", async () => {
+		const byok = { ...attempt, credentialSource: "byok" as const };
+		const kept = [
+			{ ...byok, status_code: 402 },
+			{ ...attempt, provider: "azure", status_code: 503 },
+			// The gateway's own check, before any request to the provider.
+			{ ...attempt, status_code: 402, error_type: "insufficient_credits" },
+			{ ...attempt, error_type: "client_error" },
+			{ ...attempt, error_type: "content_filter" },
+		];
+		const last = {
+			...attempt,
+			provider: "groq",
+			succeeded: true,
+			status_code: 200,
+			error_type: "none",
+		};
+		const failed = { status_code: 402, error_type: "gateway_error" };
+		const routingMetadata: Routing = {
+			selectedProvider: "groq",
+			providerScores: [
+				{ ...score, ...failed },
+				{ ...score, providerId: "mistral", ...failed, status_code: 429 },
+				{ providerId: "groq", score: 2 },
+			],
+			routing: [
+				...kept,
+				{ ...attempt, provider: "mistral", status_code: 429 },
+				last,
+			],
+		};
+		await seedLog({
+			mode: "hybrid",
+			usedProvider: "groq",
+			finishReason: "stop",
+			unifiedFinishReason: "completed",
+			hasError: false,
+			errorDetails: null,
+			routingMetadata,
+		});
+
+		const hidden = { status_code: 502, error_type: "upstream_error" };
+		for (const row of (await readAsCustomer()).rows) {
+			expect(row.routingMetadata).toEqual({
+				selectedProvider: "groq",
+				providerScores: [
+					{ ...score, ...failed },
+					{ ...score, providerId: "mistral", ...hidden },
+					{ providerId: "groq", score: 2 },
+				],
+				routing: [
+					...kept,
+					{ ...attempt, provider: "mistral", ...hidden },
+					last,
+				],
+			});
+		}
+		const [stored] = await db.select().from(tables.log);
+		expect(stored.routingMetadata).toEqual(routingMetadata);
+	});
+
+	test.each<[string, Partial<LogInsert>, number]>([
+		["a platform row", {}, 502],
+		["an own-key row", { mode: "api-keys", usedMode: "api-keys" }, 403],
+	])(
+		"an attempt without a recorded key follows the row: %s",
+		async (_name, overrides, status_code) => {
+			const { credentialSource: _source, ...older } = attempt;
+			await seedLog({
+				...overrides,
+				routingMetadata: {
+					providerScores: [{ ...score, ...older }],
+					routing: [older],
+				},
+			});
+
+			for (const row of (await readAsCustomer()).rows) {
+				expect(row.routingMetadata).toMatchObject({
+					providerScores: [{ status_code }],
+					routing: [{ status_code }],
+				});
+			}
+		},
+	);
+
+	test.each(["azure", "llmgateway"])(
+		"an earlier model's failure is hidden when the last one refuses (%s)",
+		async (usedProvider) => {
+			// Models of one request share the attempts and the final row's id.
+			await seedLog({
+				...clientError,
+				usedProvider,
+				routingMetadata: {
+					routing: [{ ...attempt, status_code: 429, logId: "pe-log" }],
+				},
+			});
+
+			for (const row of (await readAsCustomer()).rows) {
+				expect(row.routingMetadata).toMatchObject({
+					routing: [{ status_code: 502, error_type: "upstream_error" }],
+				});
+			}
+		},
+	);
+
+	test("a moderation block keeps its code on the row and its attempt", async () => {
+		const stored = {
+			...contentFilter,
+			errorDetails: {
+				statusCode: 403,
+				statusText: "Forbidden",
+				responseText: "Content violates usage guidelines",
+			},
+			// Endpoints other than chat label the attempt by its status alone.
+			routingMetadata: { routing: [{ ...attempt, logId: "pe-log" }] },
+		};
+		await seedLog(stored);
+
+		for (const row of (await readAsCustomer()).rows) {
+			expect(row).toMatchObject(stored);
+		}
+	});
+
 	test("a successful platform row keeps its payloads", async () => {
 		await seedLog({
 			finishReason: "stop",
