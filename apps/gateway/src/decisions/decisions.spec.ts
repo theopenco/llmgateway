@@ -675,55 +675,63 @@ describe("decisions", () => {
 		},
 	);
 
-	test("/v1/decisions calls Clef on the key's own Cloudflare account", async () => {
-		const accountId = "0123456789abcdef".repeat(2);
-		await seedApiKey("decisions-clef-account");
-		await db.insert(tables.providerKey).values({
-			id: "provider-key-decisions-clef-account",
-			...encryptProviderKeyForStorage(
-				"cloudflare-token",
-				"provider-key-decisions-clef-account",
-				"org-id",
-			),
-			provider: "cloudflare",
-			organizationId: "org-id",
-			options: { cloudflare_account_id: accountId },
-		});
-		const originalFetch = globalThis.fetch;
-		const upstreamUrls: string[] = [];
-		const fetch = vi
-			.spyOn(globalThis, "fetch")
-			.mockImplementation(async (input, init) => {
-				const url = input instanceof Request ? input.url : input.toString();
-				if (!url.startsWith("https://api.cloudflare.com/")) {
-					return await originalFetch(input, init);
-				}
-				upstreamUrls.push(url);
-				return Response.json({
-					result: {
-						model: "clef-2",
-						answers: { urgency: { type: "noul", noul: 0.9 } },
-						usage: { input_tokens: 100, output_tokens: 0 },
-					},
-					success: true,
-					errors: [],
-					messages: [],
+	test.each(["own", "managed"])(
+		"/v1/decisions calls Clef on the account of the %s key",
+		async (kind) => {
+			const managed = kind === "managed";
+			const accountId = "0123456789abcdef".repeat(2);
+			const id = `provider-key-decisions-clef-${kind}`;
+			const organizationId = managed ? null : "org-id";
+			await seedApiKey(`decisions-clef-${kind}`);
+			if (managed) {
+				await harness.setProjectMode("credits");
+			}
+			await cdb.insert(tables.providerKey).values({
+				id,
+				...encryptProviderKeyForStorage("cloudflare-token", id, organizationId),
+				provider: "cloudflare",
+				managed,
+				organizationId,
+				...(managed
+					? { config: { accountId } }
+					: { options: { cloudflare_account_id: accountId } }),
+			});
+			const originalFetch = globalThis.fetch;
+			const upstreamUrls: string[] = [];
+			const fetch = vi
+				.spyOn(globalThis, "fetch")
+				.mockImplementation(async (input, init) => {
+					const url = input instanceof Request ? input.url : input.toString();
+					if (!url.startsWith("https://api.cloudflare.com/")) {
+						return await originalFetch(input, init);
+					}
+					upstreamUrls.push(url);
+					return Response.json({
+						result: {
+							model: "clef-2",
+							answers: { urgency: { type: "noul", noul: 0.9 } },
+							usage: { input_tokens: 100, output_tokens: 0 },
+						},
+						success: true,
+						errors: [],
+						messages: [],
+					});
 				});
-			});
-		try {
-			const res = await postDecision("decisions-clef-account", {
-				model: "cloudflare/clef-2",
-				input: "hello",
-				questions: [QUESTIONS[1]],
-			});
-			expect(res.status).toBe(200);
-			expect(upstreamUrls).toEqual([
-				`https://api.cloudflare.com/client/v4/accounts/${accountId}/ai/run/@cf/cloudflare/clef-2`,
-			]);
-		} finally {
-			fetch.mockRestore();
-		}
-	});
+			try {
+				const res = await postDecision(`decisions-clef-${kind}`, {
+					model: "cloudflare/clef-2",
+					input: "hello",
+					questions: [QUESTIONS[1]],
+				});
+				expect(res.status).toBe(200);
+				expect(upstreamUrls).toEqual([
+					`https://api.cloudflare.com/client/v4/accounts/${accountId}/ai/run/@cf/cloudflare/clef-2`,
+				]);
+			} finally {
+				fetch.mockRestore();
+			}
+		},
+	);
 
 	test("/v1/decisions reports a Cloudflare key without an account id as a 400", async () => {
 		await seedApiKey("decisions-clef-no-account");
