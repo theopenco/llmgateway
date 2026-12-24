@@ -732,13 +732,19 @@ describe("admin growth routes", () => {
 			});
 			const refused = await send(created.id);
 			expect(refused.status).toBe(428);
+			const { attemptId } = (await refused.json()) as { attemptId: string };
 			expect(fetchMock).not.toHaveBeenCalled();
 			const forced = await call(
 				cookie,
 				`/growth/prospects/${created.id}/send`,
 				{
 					method: "POST",
-					body: { subject: "hello", body: "Hi Ada", step: 1, force: true },
+					body: {
+						subject: "hello",
+						body: "Hi Ada",
+						step: 1,
+						replacesAttempt: attemptId,
+					},
 				},
 			);
 			expect(forced.status).toBe(200);

@@ -90,6 +90,7 @@ function fakeGmail(
 		answerResend?: () => Response;
 		onSearch?: () => Promise<void>;
 		failMessages?: boolean;
+		goneThreads?: string[];
 	} = {},
 ) {
 	const sent: { raw: string; threadId?: string }[] = [];
@@ -166,6 +167,9 @@ function fakeGmail(
 		}
 		if (path.startsWith("/threads/")) {
 			const id = decodeURIComponent(path.slice("/threads/".length));
+			if (options.goneThreads?.includes(id)) {
+				return Response.json({ error: { code: 404 } }, { status: 404 });
+			}
 			return Response.json({
 				id,
 				messages: messages
@@ -1123,6 +1127,53 @@ describe("outreach send guard", () => {
 		expect(next.status).toBe(409);
 		expect(mail.sent).toHaveLength(1);
 	});
+
+	it("still syncs the other threads when one was deleted in Gmail", async () => {
+		await seedSharedInbox();
+		const targets = [
+			await prospect("cto@initech.dev", "Initech"),
+			await prospect("vp@globex.dev", "Globex"),
+			await prospect("ceo@hooli.dev", "Hooli"),
+		];
+		const lastContactedAt = new Date(Date.now() - SIX_DAYS);
+		const [initech, globex, hooli] = targets;
+		for (const [target, name, email] of [
+			[initech!, "initech", "cto@initech.dev"],
+			[globex!, "globex", "vp@globex.dev"],
+			[hooli!, "hooli", "ceo@hooli.dev"],
+		] as const) {
+			await db
+				.update(tables.growthProspect)
+				.set({ status: "contacted", sequenceStep: 1, lastContactedAt })
+				.where(eq(tables.growthProspect.id, target.id));
+			await db.insert(tables.growthTouch).values({
+				prospectId: target.id,
+				kind: "sent",
+				mailbox: "contact@llmgateway.io",
+				threadId: `t-${name}`,
+				contactEmail: email,
+				createdAt: lastContactedAt,
+			});
+		}
+		// Colleagues answered, so only the threads show it.
+		const answers = ["initech", "globex", "hooli"].map((name) => ({
+			id: `${name}-reply`,
+			threadId: `t-${name}`,
+			from: `bob@${name}.dev`,
+			to: "contact@llmgateway.io",
+			subject: "Re: Routing every model",
+			date: Date.now() - DAY,
+		}));
+		const statusOf = async (id: string) =>
+			(await db.query.growthProspect.findFirst({ where: { id } }))?.status;
+		fakeGmail(answers, { goneThreads: ["t-initech"] });
+		const res = await call(cookie, "/growth/replies/sync", { method: "POST" });
+		expect(await res.json()).toMatchObject({ matched: 2, errors: [] });
+		expect(await statusOf(initech!.id)).toBe("contacted");
+		expect(await statusOf(globex!.id)).toBe("replied");
+		expect(await statusOf(hooli!.id)).toBe("replied");
+	});
+
 	it("lets the Growth panel answer a reply recorded before the address was kept", async () => {
 		fakeGmail([]);
 		const target = await prospect("cto@initech.dev", "Initech");
@@ -2068,6 +2119,27 @@ describe("outreach send guard", () => {
 			await db.execute(sql`DROP FUNCTION IF EXISTS fail_crm_email()`);
 		});
 
+		it("tells the admin Growth outreach was sent and the step moved on", async () => {
+			goLive();
+			await seedSharedInbox();
+			await seedAccount({
+				id: "globex.dev",
+				name: "Globex",
+				stage: "lead",
+				contact: "vp@globex.dev",
+			});
+			const target = await prospect("vp@globex.dev", "Globex");
+			const mail = fakeGmail([]);
+			const res = await growthSend(target.id);
+			expect(res.status).toBe(200);
+			expect(await res.json()).toMatchObject({
+				mode: "gmail",
+				warning: expect.stringContaining("The email was sent"),
+				prospect: { sequenceStep: 1 },
+			});
+			expect(mail.sent).toHaveLength(1);
+		});
+
 		it("tells the admin CRM mail was sent, and a retry sends nothing", async () => {
 			await seedSharedInbox();
 			await seedAccount({
@@ -2162,6 +2234,21 @@ describe("outreach send guard", () => {
 
 		const ledger = async (prospectId: string) =>
 			await db.query.growthSend.findMany({ where: { prospectId } });
+
+		/** The attempt a 428 asks the admin to check. */
+		const openAttempt = async (id: string, step = 1) => {
+			const res = await growthSend(id, { step });
+			expect(res.status).toBe(428);
+			const { attemptId } = (await res.json()) as { attemptId: string };
+			expect(attemptId).toEqual(expect.any(String));
+			return attemptId;
+		};
+
+		const confirmSent = async (id: string, attemptId: string) =>
+			await call(cookie, `/growth/prospects/${id}/touches`, {
+				method: "POST",
+				body: { kind: "sent", confirmsAttempt: attemptId },
+			});
 
 		it.each(unclear)(
 			"keeps the Growth step taken after $name",
@@ -2282,11 +2369,14 @@ describe("outreach send guard", () => {
 			expect(second.status).toBe(428);
 			expect(await messageOf(second)).toContain("Sent folder");
 			expect(mail.resendCalls).toHaveLength(0);
+			const attemptId = await openAttempt(target.id);
 
 			// Checked by hand, once the attempt cannot be in flight any more.
 			vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + 120_000 });
 			try {
-				const forced = await growthSend(target.id, { force: true });
+				const forced = await growthSend(target.id, {
+					replacesAttempt: attemptId,
+				});
 				expect(forced.status).toBe(200);
 			} finally {
 				vi.useRealTimers();
@@ -2315,8 +2405,61 @@ describe("outreach send guard", () => {
 			},
 		);
 
+		describe("answered about an attempt that is no longer the open one", () => {
+			const stepOf = async (id: string) =>
+				(await db.query.growthProspect.findFirst({ where: { id } }))!
+					.sequenceStep;
+
+			/** Two admins saw step 1 unconfirmed; one settled it and moved on. */
+			const secondStepOpen = async () => {
+				vi.stubEnv("OUTREACH_RECENT_CONTACT_DAYS", "0");
+				const target = await seedLead();
+				const mail = fakeGmail([], { answerSend: unclear[0]!.answer });
+				expect((await growthSend(target.id)).status).toBe(502);
+				const first = await openAttempt(target.id);
+				expect((await confirmSent(target.id, first)).status).toBe(200);
+				expect((await growthSend(target.id, { step: 2 })).status).toBe(502);
+				expect(mail.sendCalls).toHaveLength(2);
+				return { target, mail, first };
+			};
+
+			it("does not confirm the next step", async () => {
+				const { target, first } = await secondStepOpen();
+				expect((await confirmSent(target.id, first)).status).toBe(409);
+				expect(await stepOf(target.id)).toBe(1);
+
+				const second = await openAttempt(target.id, 2);
+				expect(second).not.toBe(first);
+				expect((await confirmSent(target.id, second)).status).toBe(200);
+				expect(await stepOf(target.id)).toBe(2);
+			});
+
+			it("does not send the next step a second time", async () => {
+				const { target, mail, first } = await secondStepOpen();
+				vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + 120_000 });
+				try {
+					const stale = await growthSend(target.id, {
+						step: 2,
+						replacesAttempt: first,
+					});
+					expect(stale.status).toBe(428);
+				} finally {
+					vi.useRealTimers();
+				}
+				expect(mail.sendCalls).toHaveLength(2);
+			});
+
+			it("does not confirm an attempt of another target", async () => {
+				const { target } = await secondStepOpen();
+				const attemptId = await openAttempt(target.id, 2);
+				const other = await prospect("cto@initech.dev", "Initech");
+				expect((await confirmSent(other.id, attemptId)).status).toBe(409);
+				expect(await stepOf(other.id)).toBe(0);
+			});
+		});
+
 		describe("marked as sent once the address was replaced", () => {
-			const markSent = async (id: string, confirmsAttempt?: boolean) => {
+			const markSent = async (id: string, confirmsAttempt?: string) => {
 				const res = await call(cookie, `/growth/prospects/${id}/touches`, {
 					method: "POST",
 					body: { kind: "sent", confirmsAttempt },
@@ -2337,8 +2480,9 @@ describe("outreach send guard", () => {
 				const target = await seedLead();
 				fakeGmail([], { answerSend: unclear[0]!.answer });
 				expect((await growthSend(target.id)).status).toBe(502);
+				const attemptId = await openAttempt(target.id);
 				await replaceContact(target.id);
-				expect(await markSent(target.id, true)).toBe("vp@globex.dev");
+				expect(await markSent(target.id, attemptId)).toBe("vp@globex.dev");
 			});
 
 			it("credits a Resend send to the address it went to", async () => {
@@ -2346,9 +2490,10 @@ describe("outreach send guard", () => {
 				const target = await prospect("vp@globex.dev", "Globex");
 				fakeGmail([], { answerResend: unclear[1]!.answer });
 				expect((await growthSend(target.id)).ok).toBe(false);
-				expect(await ledger(target.id)).toMatchObject([{ messageId: null }]);
+				const [open] = await ledger(target.id);
+				expect(open).toMatchObject({ messageId: null });
 				await replaceContact(target.id);
-				expect(await markSent(target.id, true)).toBe("vp@globex.dev");
+				expect(await markSent(target.id, open!.id)).toBe("vp@globex.dev");
 			});
 
 			it("credits the current address for an email written by hand", async () => {
@@ -2361,14 +2506,7 @@ describe("outreach send guard", () => {
 
 			it("has nothing to confirm when no send was left open", async () => {
 				const target = await seedLead();
-				const res = await call(
-					cookie,
-					`/growth/prospects/${target.id}/touches`,
-					{
-						method: "POST",
-						body: { kind: "sent", confirmsAttempt: true },
-					},
-				);
+				const res = await confirmSent(target.id, "never-was");
 				expect(res.status).toBe(409);
 			});
 

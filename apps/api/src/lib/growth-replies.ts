@@ -4,6 +4,7 @@ import {
 	type CrmMailHeaders,
 	GMAIL_INBOUND_REF,
 	getGmailThreadHeaders,
+	GmailNotFoundError,
 	isOwnAddress,
 	searchGmailMessages,
 } from "@/lib/crm-integrations.js";
@@ -321,7 +322,20 @@ export async function syncGrowthReplies(
 				if (t.mailbox !== own) {
 					continue;
 				}
-				const messages = await getGmailThreadHeaders(row, t.threadId);
+				let messages: CrmMailHeaders[];
+				try {
+					messages = await getGmailThreadHeaders(row, t.threadId);
+				} catch (error) {
+					if (!(error instanceof GmailNotFoundError)) {
+						throw error;
+					}
+					// Deleted in Gmail for good: it must not hide the other threads.
+					logger.warn("Growth reply sync skipped a deleted Gmail thread", {
+						integrationId: row.id,
+						prospectId: t.prospectId,
+					});
+					continue;
+				}
 				for (const message of messages) {
 					if (
 						message.from &&

@@ -284,6 +284,9 @@ async function gmailAccessToken(row: CrmIntegrationRow): Promise<string> {
 /** Gmail answered with a 4xx, so it did not do what was asked. */
 class GmailRefusedError extends HTTPException {}
 
+/** Gmail no longer has the message or thread asked for. */
+export class GmailNotFoundError extends GmailRefusedError {}
+
 async function gmailRequest(
 	token: string,
 	path: string,
@@ -313,6 +316,9 @@ async function gmailRequest(
 			status: response.status,
 		});
 		const message = `Gmail request failed (${response.status})`;
+		if (response.status === 404) {
+			throw new GmailNotFoundError(502, { message });
+		}
 		throw response.status >= 400 && response.status < 500
 			? new GmailRefusedError(502, { message })
 			: new HTTPException(502, { message });

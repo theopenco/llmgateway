@@ -45,6 +45,7 @@ import {
 	trackedLink,
 	unfilledVariables,
 } from "@/lib/growth";
+import { mailConfigBlocker } from "@/lib/growth-send-blocker";
 
 import { GrowthLoadError } from "./growth-shell";
 import { StatusPill } from "./growth-status-pill";
@@ -125,30 +126,33 @@ function Composer({
 	const body = draft?.body ?? (step ? renderTemplate(step.body, context) : "");
 	const missing = unfilledVariables(`${subject}\n${body}`);
 	const config = mail.data;
-	// A retry of an unresolved attempt reuses the slot it already holds.
 	const viaCrm = detail.sendsFrom === "crm";
-	const limitReached =
-		config?.mode === "live" &&
-		config.sentToday >= config.dailyLimit &&
-		!detail.pendingSend;
 	const sendBlocker = !prospect.contactEmail
 		? "Add a contact email to send."
 		: CLOSED_STATUSES.has(prospect.status)
 			? `This target is ${prospect.status}.`
 			: missing.length > 0
 				? `Fill in before sending: ${missing.join(", ")}`
-				: config?.problem
-					? config.problem
-					: limitReached
-						? `Today's limit of ${config?.dailyLimit} emails is reached.`
-						: null;
+				: config
+					? mailConfigBlocker(config, {
+							viaCrm,
+							holdsSlot: detail.pendingSend,
+						})
+					: null;
 	const log = $api.useMutation("post", "/admin/growth/prospects/{id}/touches", {
 		meta: { errorMessage: "Could not log the email" },
 		onSuccess: async () => {
 			await invalidate();
 			setPersonalization("");
 			setDraft(null);
+			setOverrideReason(null);
+			send.reset();
 			toast.success("Logged. Next follow-up scheduled.");
+		},
+		// Refused when another admin settled the attempt; show where it is now.
+		onError: async () => {
+			send.reset();
+			await invalidate();
 		},
 	});
 	const send = $api.useMutation("post", "/admin/growth/prospects/{id}/send", {
@@ -158,11 +162,15 @@ function Composer({
 			setPersonalization("");
 			setDraft(null);
 			setOverrideReason(null);
-			toast.success(
-				result.mode === "dry_run"
-					? "Dry run: recorded as sent, no email went out."
-					: `Sent to ${prospect.contactEmail}${result.mode === "gmail" ? " from the CRM inbox" : ""}. Next follow-up scheduled.`,
-			);
+			if (result.warning) {
+				toast.warning(result.warning);
+			} else {
+				toast.success(
+					result.mode === "dry_run"
+						? "Dry run: recorded as sent, no email went out."
+						: `Sent to ${prospect.contactEmail}${result.mode === "gmail" ? " from the CRM inbox" : ""}. Next follow-up scheduled.`,
+				);
+			}
 			if (openNextAfterSend.current) {
 				onNext?.();
 			}
@@ -172,7 +180,7 @@ function Composer({
 			await Promise.all([invalidate(), mail.refetch()]);
 		},
 	});
-	const markSent = (confirmsAttempt: boolean) =>
+	const markSent = (confirmsAttempt?: string) =>
 		log.mutate({
 			params: { path: { id: prospect.id } },
 			body: {
@@ -200,18 +208,21 @@ function Composer({
 			},
 		});
 	};
+	// A refusal is about the step it was sent for; the target may have moved on.
+	const refusal =
+		send.variables?.body.step === prospect.sequenceStep + 1 ? send.error : null;
 	// The send guard refused: it names why, and an admin may override.
-	const blocked = sendBlockedReason(send.error);
+	const blocked = sendBlockedReason(refusal);
 	// Companies already in the CRM hear from the shared Gmail inbox.
 	const sendLabel = viaCrm
 		? "Send from CRM inbox"
 		: config?.mode === "dry_run"
 			? "Send (dry run)"
 			: "Send via Resend";
-	// The API refused to retry an unresolved attempt older than a day; only
-	// the admin can tell whether it went out.
-	const staleAttempt =
-		(send.error as { status?: number } | null)?.status === 428;
+	// The API refused to repeat a send that got no clear answer; only the admin
+	// can tell whether it went out.
+	const unconfirmed =
+		refusal && "attemptId" in refusal && refusal.attemptId ? refusal : null;
 
 	if (!step) {
 		return (
@@ -226,7 +237,7 @@ function Composer({
 					variant="outline"
 					className="self-start"
 					disabled={log.isPending}
-					onClick={() => markSent(false)}
+					onClick={() => markSent()}
 				>
 					<Send className="mr-1.5 h-4 w-4" /> Log outreach
 				</Button>
@@ -304,7 +315,7 @@ function Composer({
 			{config ? (
 				<p className="text-xs text-muted-foreground">
 					{config.mode === "live"
-						? `From ${config.from} · replies to ${config.replyTo ?? "you"} · ${config.sentToday}/${config.dailyLimit} sent today`
+						? `From ${viaCrm ? "the shared CRM inbox" : config.from} · replies to ${config.replyTo ?? "you"} · ${config.sentToday}/${config.dailyLimit} sent today`
 						: "Dry run: GROWTH_RESEND_API_KEY is not set, so sends are recorded but no email goes out."}
 				</p>
 			) : null}
@@ -332,17 +343,14 @@ function Composer({
 					}}
 				/>
 			) : null}
-			{staleAttempt ? (
+			{unconfirmed ? (
 				<div className="flex flex-wrap items-center gap-2 rounded-md border border-amber-500/40 bg-amber-500/5 p-2 text-xs">
-					<span className="min-w-0 flex-1">
-						{(send.error as { message?: string } | null)?.message ??
-							"An earlier attempt at this step may have gone out. Check before sending it again."}
-					</span>
+					<span className="min-w-0 flex-1">{unconfirmed.message}</span>
 					<Button
 						size="sm"
 						variant="outline"
 						disabled={log.isPending || send.isPending}
-						onClick={() => markSent(true)}
+						onClick={() => markSent(unconfirmed.attemptId)}
 					>
 						It went out
 					</Button>
@@ -358,7 +366,7 @@ function Composer({
 									body,
 									step: prospect.sequenceStep + 1,
 									draftToken,
-									force: true,
+									replacesAttempt: unconfirmed.attemptId,
 									override: overrideReason
 										? { reason: overrideReason }
 										: undefined,
@@ -421,7 +429,7 @@ function Composer({
 					size="sm"
 					variant="ghost"
 					disabled={log.isPending}
-					onClick={() => markSent(false)}
+					onClick={() => markSent()}
 				>
 					Mark as sent elsewhere
 				</Button>

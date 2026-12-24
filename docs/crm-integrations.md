@@ -68,11 +68,12 @@ An email that went out but could not be added to the CRM feed returns 200
 with a `warning`, never an error that invites a resend. When Gmail gives no
 clear answer to a send (a 5xx, a timeout, an unreadable success), the error says
 the email may have gone out and to check the Sent folder first; a Growth step
-then stays taken: a second send that passes the guard answers 428 until an
-admin confirms the first never went out. A note on the target keeps the address
-that send went to, so "It went out" on the 428 credits it even after the
-target's address was changed. "Mark as sent elsewhere" is for an email written by
-hand and credits the current address.
+then stays taken: a second send that passes the guard answers 428 with the
+`attemptId` to check. "It went out" (`confirmsAttempt`) and "Send anyway"
+(`replacesAttempt`) name that attempt, so a late answer never settles a newer
+one. A note on the target keeps the address that send went to, so "It went out"
+credits it even after the target's address was changed. "Mark as sent
+elsewhere" is for an email written by hand and credits the current address.
 A 4xx, or a failure before the send call, sent nothing and frees the step.
 Server logs around all of this hold ids and error classes only, never an
 address, a subject, a reason or an error's message (`lib/log-safe.ts`).
@@ -109,7 +110,8 @@ else, in that thread. Our own mail is never a reply.
 An out-of-office without those headers counts as a reply on purpose: it only
 stops the sequence (and makes a cold prospect a CRM lead), and nothing is sent.
 The sync reads up to 1,000 messages per search. Past that it searches each
-address alone, and reports an error for one that is still over the limit.
+address alone, and reports an error for one that is still over the limit. A
+send's thread that was deleted in Gmail is skipped.
 
 ## Google Calendar and call briefings
 
