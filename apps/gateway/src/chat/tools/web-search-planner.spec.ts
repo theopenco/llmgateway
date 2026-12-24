@@ -117,6 +117,7 @@ describe("planWebSearch", () => {
 			[{ role: "user", content: "Use web search. Latest Node.js release?" }],
 			false,
 			"req",
+			"org-id",
 		);
 
 		expect(plan).toEqual({ search: true, queries: ["latest Node.js release"] });
@@ -137,11 +138,11 @@ describe("planWebSearch", () => {
 		credential.has.mockResolvedValueOnce(false);
 		const fetchMock = vi.fn();
 		vi.stubGlobal("fetch", fetchMock);
-		expect(await planWebSearch(messages, true, "req")).toBeNull();
+		expect(await planWebSearch(messages, true, "req", "org-id")).toBeNull();
 		expect(fetchMock).not.toHaveBeenCalled();
 
 		fetchMock.mockResolvedValueOnce(new Response("boom", { status: 500 }));
-		expect(await planWebSearch(messages, true, "req")).toBeNull();
+		expect(await planWebSearch(messages, true, "req", "org-id")).toBeNull();
 		expect(credential.report).toHaveBeenLastCalledWith(
 			expect.objectContaining({ id: "env:0" }),
 			"gemini-3.1-flash-lite",
@@ -152,7 +153,7 @@ describe("planWebSearch", () => {
 		fetchMock
 			.mockRejectedValueOnce(new TypeError("fetch failed"))
 			.mockRejectedValueOnce(new TypeError("fetch failed"));
-		expect(await planWebSearch(messages, true, "req")).toBeNull();
+		expect(await planWebSearch(messages, true, "req", "org-id")).toBeNull();
 	});
 
 	test("retries a network error once", async () => {
@@ -164,7 +165,12 @@ describe("planWebSearch", () => {
 			);
 		vi.stubGlobal("fetch", fetchMock);
 		expect(
-			await planWebSearch([{ role: "user", content: "q" }], false, "req"),
+			await planWebSearch(
+				[{ role: "user", content: "q" }],
+				false,
+				"req",
+				"org-id",
+			),
 		).toEqual({ search: true, queries: ["q"] });
 		expect(fetchMock).toHaveBeenCalledTimes(2);
 	});
@@ -173,7 +179,12 @@ describe("planWebSearch", () => {
 		const fetchMock = vi.fn();
 		vi.stubGlobal("fetch", fetchMock);
 		expect(
-			await planWebSearch([{ role: "system", content: "s" }], false, "req"),
+			await planWebSearch(
+				[{ role: "system", content: "s" }],
+				false,
+				"req",
+				"org-id",
+			),
 		).toBeNull();
 		expect(fetchMock).not.toHaveBeenCalled();
 	});

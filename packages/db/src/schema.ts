@@ -2797,6 +2797,11 @@ export const providerKey = snakeCase.table(
 		// only those for its credits-mode traffic, and a dedicated credential
 		// never serves any other organization. NULL = shared fleet.
 		dedicatedOrganizationIds: text().array(),
+		// Managed only: the organization kinds this credential serves, exactly.
+		// It counts as each listed kind's own credential and never serves the
+		// others, not even as the `default` fallback; `variant` then only holds
+		// the first listed kind. NULL = `variant` and its fallback decide.
+		audience: text({ enum: ["default", "enterprise", "plans"] }).array(),
 		// Dedicated only: when true, its organizations still fall back to the
 		// shared fleet (shared managed credentials, else the `LLM_*` env vars)
 		// for requests no dedicated credential can serve — down, capped, or a
@@ -6001,6 +6006,8 @@ export const dataStream = snakeCase.table(
 export const platformAuditLogActions = [
 	// Daily worker run that enables newly working models on a managed credential.
 	"provider_key.models_synced",
+	// The kinds of organizations a managed credential serves, set by an admin.
+	"provider_key.audience_updated",
 	// Trust & safety access to preserved content filter payloads.
 	"content_filter_flagged_payload.list",
 	"content_filter_flagged_payload.view",
@@ -6040,6 +6047,14 @@ export interface ProviderKeyModelSyncMetadata {
 	/** Models that passed and were appended to `allowedModels`. */
 	added: string[];
 	failed: { model: string; statusCode?: number; error?: string }[];
+}
+
+/** Metadata of a `provider_key.audience_updated` entry; null when unset. */
+export interface ProviderKeyAudienceAuditMetadata {
+	actorEmail: string;
+	provider: string;
+	old: ProviderKeyVariant[] | null;
+	new: ProviderKeyVariant[] | null;
 }
 
 /** Metadata of a `content_filter_flagged_payload.*` entry. */
@@ -6130,6 +6145,7 @@ export const platformAuditLog = snakeCase.table(
 		resourceId: text(),
 		metadata: jsonb().$type<
 			| ProviderKeyModelSyncMetadata
+			| ProviderKeyAudienceAuditMetadata
 			| FlaggedPayloadAuditMetadata
 			| LegalHoldAuditMetadata
 			| OrganizationBlockAuditMetadata
