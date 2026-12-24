@@ -846,6 +846,10 @@ pub fn drop_link(mut r: Reactor, l: u64) needs { std.sys.Net, std.sys.Poll } {
     r.free_links.push(l)
 }
 
+/// Whether flight `f` still is at exchange `exchange` of link `l`. An answer can set off the next call, and that may
+/// well get the same slot or the same connection.
+pub fn is_at(r: Reactor, f: u64, l: u64, exchange: u64) -> bool { r.flights[f].live && r.flights[f].link == l && r.links[l].exchange == exchange }
+
 /// Whether DNS still names the address link `l` was dialed at.
 priv fn is_current(r: Reactor, l: u64) -> bool {
     let addrs = r.origins[r.links[l].origin].addrs

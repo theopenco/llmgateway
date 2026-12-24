@@ -42,7 +42,7 @@ insert into project_hourly_stats (id, project_id, hour_timestamp, credits_cost)
 commit;`);
 }
 
-/** A finished video for each of these tenants, which the provider knows as `upstreamId`. */
+/** A finished video for each of these tenants, which the provider knows as `upstreamId`, `{n}` being the tenant. */
 export function seedVideos(first, count, upstreamId) {
 	psql(`begin;
 delete from video_job where id like 'bench-video-%';
@@ -51,7 +51,7 @@ create temp table bench_video on commit drop as ${tenantsFrom(first, count)};
 insert into log (id, request_id, organization_id, project_id, api_key_id, duration, requested_model, used_model, used_provider, response_size, mode, used_mode)
 	select 'bench-video-log-' || n, 'bench-video-' || n, 'bench-org-' || n, 'bench-project-' || n, 'bench-key-' || n, 1000, 'openai/sora-2', 'openai/sora-2', 'openai', 0, 'credits', 'credits' from bench_video;
 insert into video_job (id, request_id, log_id, organization_id, project_id, api_key_id, mode, used_mode, model, used_provider, used_model, provider_config_index, upstream_id, prompt, status, progress, completed_at)
-	select 'bench-video-' || n, 'bench-video-' || n, 'bench-video-log-' || n, 'bench-org-' || n, 'bench-project-' || n, 'bench-key-' || n, 'credits', 'credits', 'sora-2', 'openai', 'sora-2', 0, '${upstreamId}', 'A cat', 'completed', 100, now() from bench_video;
+	select 'bench-video-' || n, 'bench-video-' || n, 'bench-video-log-' || n, 'bench-org-' || n, 'bench-project-' || n, 'bench-key-' || n, 'credits', 'credits', 'sora-2', 'openai', 'sora-2', 0, replace('${upstreamId}', '{n}', n), 'A cat', 'completed', 100, now() from bench_video;
 commit;`);
 }
 

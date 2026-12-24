@@ -569,9 +569,10 @@ priv fn send(mut r: gateway.server.Reactor, mut d: Download, f: u64, origin: u64
 pub fn on_head(mut r: gateway.server.Reactor, l: u64, f: u64, head: http.ReplyHeadSpan) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     let held = enter(mut r, f)
     if held.is_empty() { return false }
+    let exchange = r.links[l].exchange
     take_head(mut r, mut held[0], l, f, head)
     leave(mut r, f, held)
-    r.flights[f].live && r.flights[f].passes && r.flights[f].link == l
+    r.flights[f].passes && gateway.server.is_at(r, f, l, exchange)
 }
 
 priv fn take_head(mut r: gateway.server.Reactor, mut d: Download, l: u64, f: u64, head: http.ReplyHeadSpan) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Runs one of the checks beside this file against bin/gateway, with a Redis of its own.
 #   check.sh chaos [--seconds 30] [--clients 48] [--seed 1] [--redis-restarts] [--reactors 1]
-#   check.sh broken-stream | client-leaves | connections | downloads | refused-rows | shutdown | tls
+#   check.sh broken-stream | client-leaves | connections | downloads | hand-over | refused-rows | shutdown | tls
 # The isolated Postgres (stack.sh up) and a built apps/gateway have to be there.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"

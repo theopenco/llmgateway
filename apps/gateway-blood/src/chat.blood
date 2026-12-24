@@ -1238,9 +1238,10 @@ pub fn on_address(mut r: gateway.server.Reactor, f: u64, known: bool) needs { st
 pub fn on_head(mut r: gateway.server.Reactor, l: u64, f: u64, head: http.ReplyHeadSpan) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     let held = enter(mut r, f)
     if held.is_empty() { return false }
+    let exchange = r.links[l].exchange
     gateway.attempt.on_head(mut r, mut held[0], l, f, head)
     leave(mut r, f, held)
-    r.flights[f].live && r.flights[f].link == l
+    gateway.server.is_at(r, f, l, exchange)
 }
 
 /// The provider's body as it arrives.

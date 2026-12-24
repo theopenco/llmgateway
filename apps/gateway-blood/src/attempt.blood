@@ -590,8 +590,9 @@ pub fn on_body(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, l: u64, 
             on_broken(mut r, mut c, f, .Garbled)
             return
         }
+        let exchange = r.links[l].exchange
         on_events(mut r, mut c, f, state is .Done)
-        if state is .Done && r.flights[f].link == l && r.links[l].owner == f { gateway.server.release_link(mut r, l) }
+        if state is .Done && gateway.server.is_at(r, f, l, exchange) { gateway.server.release_link(mut r, l) }
         return
     }
     match r.links[l].take_body(mut c.attempt.body) {

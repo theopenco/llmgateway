@@ -68,6 +68,8 @@ pub struct Link {
     pub origin: u64 = 0,
     pub owner: u64 = 0,
     pub owner_gen: u32 = 0,
+    /// Counts the exchanges, on this connection and on those that had the slot before.
+    pub exchange: u64 = 0,
     pub tx: std.bytes.Bytes = std.bytes.Bytes.new(),
     pub sent: u64 = 0,
     pub rx: std.bytes.Bytes = std.bytes.Bytes.new(),
@@ -96,6 +98,7 @@ pub struct Link {
 
 /// Readies a link's buffers and counters for a new exchange.
 pub fn Link.reset(mut l: Link) {
+    l.exchange += 1
     gateway.net.reuse(mut l.tx)
     l.sent = 0
     gateway.net.reuse(mut l.rx)
