@@ -9,7 +9,11 @@ import {
 	vi,
 } from "vitest";
 
-import { holdUnbilledCost, settleWalletSpend } from "@llmgateway/actions";
+import {
+	holdUnbilledCost,
+	holdWalletVideo,
+	settleWalletSpend,
+} from "@llmgateway/actions";
 import { LOG_QUEUE, redisClient } from "@llmgateway/cache";
 import {
 	spendDailyKey,
@@ -39,6 +43,15 @@ import type { HTTPException } from "hono/http-exception";
  */
 
 type LogData = Parameters<typeof insertLog>[0];
+
+// The wallets of these tests have no row: what a read without the longer cache
+// returns, or undefined for the wallet as the request has it.
+let current: { balance: string; updatedAt: Date } | undefined;
+const findWalletByIdFresh = vi.hoisted(() => vi.fn());
+vi.mock("./cached-queries.js", async (importOriginal) => ({
+	...(await importOriginal<object>()),
+	findWalletByIdFresh,
+}));
 
 const MICROS = 1_000_000;
 const ORG = "org-spend-hold-redis";
@@ -365,6 +378,7 @@ describe("assertSpendHold with an end-user wallet", () => {
 
 	beforeEach(async () => {
 		vi.stubEnv("GATEWAY_SPEND_CAPS_ENABLED", "true");
+		current = undefined;
 		await redisClient.del(...keys);
 	});
 
@@ -377,8 +391,23 @@ describe("assertSpendHold with an end-user wallet", () => {
 	async function request(
 		usd: number,
 		balance: string,
-		options: { id?: string; updatedAt?: Date; tier?: number } = {},
+		options: {
+			id?: string;
+			updatedAt?: Date;
+			tier?: number;
+			org?: { kind?: string; plan?: string };
+		} = {},
 	) {
+		const wallet = {
+			id: options.id ?? WALLET,
+			balance,
+			updatedAt: options.updatedAt ?? readAt,
+		};
+		findWalletByIdFresh.mockImplementation(async (id: string) => ({
+			...wallet,
+			id,
+			...current,
+		}));
 		const scope = createInflightScope({
 			organizationId: ORG,
 			endpointKey: "chat_completions",
@@ -412,12 +441,9 @@ describe("assertSpendHold with an end-user wallet", () => {
 							kind: "default",
 							plan: "free",
 							createdAt: new Date(),
+							...options.org,
 						},
-						wallet: {
-							id: options.id ?? WALLET,
-							balance,
-							updatedAt: options.updatedAt ?? readAt,
-						},
+						wallet,
 						estimate: async () => usd,
 					},
 				).then(
@@ -508,12 +534,79 @@ describe("assertSpendHold with an end-user wallet", () => {
 		expect((await request(2, "2", { tier: 3 })).refusal).toBeUndefined();
 	});
 
-	it("lets an organization without caps run every shortfall", async () => {
-		vi.stubEnv("GATEWAY_SPEND_CAPS_ENABLED", "false");
-		const results = await Promise.all(
-			Array.from({ length: 30 }, async () => await request(1, "0")),
+	it.each([
+		["caps switched off", "false", {}],
+		["another kind", "true", { kind: "devpass" }],
+		["an enterprise plan", "true", { plan: "enterprise" }],
+	])(
+		"runs every shortfall without a hold with %s",
+		async (_, capsEnabled, org) => {
+			vi.stubEnv("GATEWAY_SPEND_CAPS_ENABLED", capsEnabled);
+			await redisClient.set(DAILY_KEY, "1000000");
+			const run = vi.spyOn(redisClient, "eval");
+			const get = vi.spyOn(redisClient, "mget");
+			const results = await Promise.all(
+				Array.from({ length: 30 }, async () => await request(1, "0", { org })),
+			);
+			expect(results.filter(({ refusal }) => refusal)).toHaveLength(0);
+			expect(run).not.toHaveBeenCalled();
+			expect(get).not.toHaveBeenCalled();
+			expect(await redisClient.exists(KEY, WALLET_KEY)).toBe(0);
+			run.mockRestore();
+			get.mockRestore();
+		},
+	);
+
+	it.each(["enforce", "shadow"])(
+		"holds nothing for a wallet that was topped up with holds in mode %s",
+		async (mode) => {
+			vi.stubEnv("GATEWAY_SPEND_HOLD_MODE", mode);
+			current = { balance: "50", updatedAt: new Date(readAt.getTime() + 1) };
+			for (let i = 0; i < 3; i++) {
+				expect((await request(1, "0.5")).refusal).toBeUndefined();
+			}
+			expect(await redisClient.exists(KEY)).toBe(0);
+			expect(await heldUsd(WALLET_KEY)).toBe(3);
+		},
+	);
+
+	it.each([
+		["switched off", "off", 0],
+		["above the hold ceiling", "enforce", 3],
+	])(
+		"judges the current balance at a reached cap with holds %s",
+		async (_, mode, tier) => {
+			vi.stubEnv("GATEWAY_SPEND_HOLD_MODE", mode);
+			await redisClient.set(DAILY_KEY, "1000000");
+			expect((await request(2, "2", { tier })).refusal).toBeUndefined();
+			current = { balance: "0", updatedAt: new Date(readAt.getTime() + 1) };
+			expect((await request(2, "2", { tier })).refusal?.status).toBe(429);
+			current = { balance: "5", updatedAt: new Date(readAt.getTime() + 1) };
+			expect((await request(2, "0.5", { tier })).refusal).toBeUndefined();
+			// $4 of the $5 wait for a video.
+			await holdWalletVideo(WALLET, "video-1", 4, 60_000);
+			expect((await request(2, "5", { tier })).refusal?.status).toBe(429);
+			expect((await request(1, "5", { tier })).refusal).toBeUndefined();
+		},
+	);
+
+	it("leaves the estimate of a running video in the wallet", async () => {
+		await holdWalletVideo(WALLET, "video-1", 3.2, 60_000);
+		// $4 less the video leaves $0.80.
+		for (let i = 0; i < 4; i++) {
+			await request(0.96, "4");
+		}
+		expect(await heldUsd(KEY)).toBeCloseTo(3.04, 6);
+
+		await settleWalletSpend(
+			owner,
+			{ logIds: ["log-1"], videoIds: ["video-1"] },
+			new Decimal(0),
+			{ balance: "0.8", updatedAt: new Date(readAt.getTime() + 1) },
 		);
-		expect(results.filter(({ refusal }) => refusal)).toHaveLength(0);
+		expect(await redisClient.hkeys(WALLET_KEY)).not.toContain("video:video-1");
+		expect((await request(0.96, "4")).refusal).toBeUndefined();
+		expect(await heldUsd(KEY)).toBeCloseTo(4, 6);
 	});
 
 	it("keeps one hold per request and raises it on a later hop", async () => {
@@ -615,7 +708,7 @@ describe("assertSpendHold with an end-user wallet", () => {
 		}
 
 		const updatedAt = new Date(readAt.getTime() + 1000);
-		await settleWalletSpend(owner, ["log-1"], new Decimal(1), {
+		await settleWalletSpend(owner, { logIds: ["log-1"] }, new Decimal(1), {
 			balance: "0",
 			updatedAt,
 		});

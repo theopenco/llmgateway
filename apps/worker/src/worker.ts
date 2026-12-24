@@ -63,6 +63,7 @@ import {
 	calculateFees,
 	getRemainingDailyAllowance,
 	getRemainingPremiumWeeklyAllowance,
+	isCappedOrg,
 	isCreditTopUpAmountInRange,
 	isDailyWindowExpired,
 	isLoungeSource,
@@ -1635,9 +1636,15 @@ export async function batchProcessLogs(): Promise<number> {
 			// Every path locks the organization before the wallet. NO KEY UPDATE
 			// lets other transactions insert rows that reference the organization.
 			const debitedWalletIds = Array.from(walletCosts.keys());
+			const cappedOrgIds = new Set<string>();
+			const walletVideoIds = new Map<string | null, string[]>();
 			if (debitedWalletIds.length > 0) {
-				await tx
-					.select({ id: organization.id })
+				const owners = await tx
+					.select({
+						id: organization.id,
+						kind: organization.kind,
+						plan: organization.plan,
+					})
 					.from(organization)
 					.where(
 						inArray(
@@ -1650,15 +1657,28 @@ export async function batchProcessLogs(): Promise<number> {
 					)
 					.orderBy(organization.id)
 					.for("no key update");
+				for (const owner of owners.filter(isCappedOrg)) {
+					cappedOrgIds.add(owner.id);
+				}
 				// The debit below replaces what finished videos still held.
-				await tx
+				const videos = await tx
 					.update(tables.videoJob)
 					.set({
 						upstreamCreateResponse: sql`${tables.videoJob.upstreamCreateResponse} - ${VIDEO_WALLET_DEBIT_PENDING_KEY}::text`,
 					})
 					.where(
 						inArray(tables.videoJob.logId, [...walletLogIds.values()].flat()),
-					);
+					)
+					.returning({
+						id: tables.videoJob.id,
+						walletId: tables.videoJob.endCustomerWalletId,
+					});
+				for (const { id, walletId } of videos) {
+					walletVideoIds.set(walletId, [
+						...(walletVideoIds.get(walletId) ?? []),
+						id,
+					]);
+				}
 			}
 			for (const [walletId, totalCost] of walletCosts.entries()) {
 				if (!totalCost.greaterThan(0)) {
@@ -1690,10 +1710,15 @@ export async function batchProcessLogs(): Promise<number> {
 				}
 				const settlement: Parameters<typeof settleWalletSpend> = [
 					{ walletId, organizationId: lockedWallet.organizationId },
-					walletLogIds.get(walletId) ?? [],
+					{
+						logIds: walletLogIds.get(walletId) ?? [],
+						videoIds: walletVideoIds.get(walletId),
+					},
 					shortfall,
 				];
-				walletSettlements.push(settlement);
+				if (cappedOrgIds.has(lockedWallet.organizationId)) {
+					walletSettlements.push(settlement);
+				}
 				if (!walletCost.greaterThan(0)) {
 					continue;
 				}

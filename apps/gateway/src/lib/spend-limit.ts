@@ -15,6 +15,7 @@ import {
 	type SpendCapOrg,
 } from "@llmgateway/shared";
 
+import { findWalletByIdFresh } from "./cached-queries.js";
 import {
 	getOrganizationLifetimeSpend,
 	getOrgSpendTier,
@@ -71,10 +72,12 @@ export interface SpendLimitResult {
  * Check whether the org may make a spending request. Returns `{ allowed: true }`
  * for exempt orgs (non-default kind, enterprise, disabled) and on Redis error.
  * When a counter is already at/over its tier cap, returns the blocking period,
- * the cap, the current spend, and seconds until the counter resets.
+ * the cap, the current spend, and seconds until the counter resets. With
+ * `record: false` a reached cap is not recorded as a limit hit.
  */
 export async function checkSpendLimit(
 	org: SpendCapOrg,
+	{ record = true } = {},
 ): Promise<SpendLimitResult> {
 	if (!isSpendCapEnabled() || !isCappedOrg(org)) {
 		return { allowed: true };
@@ -93,17 +96,19 @@ export async function checkSpendLimit(
 		const monthly = Number(monthlyRaw ?? 0) || 0;
 
 		if (daily >= tier.dailyCapUsd) {
-			logger.info("Org daily spend cap reached", {
-				organizationId: org.id,
-				tier: tier.tier,
-				current: daily,
-				limit: tier.dailyCapUsd,
-			});
-			await recordLimitHit({
-				organizationId: org.id,
-				limitType: "spend_cap_daily",
-				now,
-			});
+			if (record) {
+				logger.info("Org daily spend cap reached", {
+					organizationId: org.id,
+					tier: tier.tier,
+					current: daily,
+					limit: tier.dailyCapUsd,
+				});
+				await recordLimitHit({
+					organizationId: org.id,
+					limitType: "spend_cap_daily",
+					now,
+				});
+			}
 			return {
 				allowed: false,
 				period: "daily",
@@ -114,17 +119,19 @@ export async function checkSpendLimit(
 		}
 
 		if (monthly >= tier.monthlyCapUsd) {
-			logger.info("Org monthly spend cap reached", {
-				organizationId: org.id,
-				tier: tier.tier,
-				current: monthly,
-				limit: tier.monthlyCapUsd,
-			});
-			await recordLimitHit({
-				organizationId: org.id,
-				limitType: "spend_cap_monthly",
-				now,
-			});
+			if (record) {
+				logger.info("Org monthly spend cap reached", {
+					organizationId: org.id,
+					tier: tier.tier,
+					current: monthly,
+					limit: tier.monthlyCapUsd,
+				});
+				await recordLimitHit({
+					organizationId: org.id,
+					limitType: "spend_cap_monthly",
+					now,
+				});
+			}
 			return {
 				allowed: false,
 				period: "monthly",
@@ -171,20 +178,28 @@ export function endUserLimitError(
  * `HTTPException` and would drop headers attached to the exception itself, but
  * headers set on `c` survive onto the error response.
  *
- * An end-user wallet only needs a balance: endpoints that estimate a request's
- * cost check its part of the cap in `assertSpendHold`.
+ * An end-user wallet only needs a balance, read again once a cap is reached:
+ * endpoints that estimate a request's cost check its part of the cap in
+ * `assertSpendHold`.
  */
 export async function assertSpendLimit(
 	c: Pick<Context, "header">,
-	org: SpendCapOrg & { credits?: string | null; isEndUserWallet?: boolean },
+	org: SpendCapOrg & { credits?: string | null; endUserWalletId?: string },
 	modelIsFree: boolean,
 ): Promise<void> {
 	// Free models never consume credits, so they are exempt from spend caps.
 	if (modelIsFree) {
 		return;
 	}
-	if (org.isEndUserWallet) {
-		if (Number(org.credits ?? 0) > 0) {
+	if (org.endUserWalletId) {
+		let balance = org.credits;
+		if (
+			Number(balance) > 0 &&
+			!(await checkSpendLimit(org, { record: false })).allowed
+		) {
+			balance = (await findWalletByIdFresh(org.endUserWalletId))?.balance;
+		}
+		if (Number(balance) > 0) {
 			return;
 		}
 		throw new HTTPException(402, { message: EMPTY_WALLET_MESSAGE });

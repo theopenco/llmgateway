@@ -180,10 +180,10 @@ export function withCreditsMode(project: Project): Project {
 export function withWalletCredits(
 	organization: Organization,
 	wallet: Wallet,
-): Organization & { isEndUserWallet: true } {
+): Organization & { endUserWalletId: string } {
 	return {
 		...organization,
-		isEndUserWallet: true,
+		endUserWalletId: wallet.id,
 		credits: wallet.balance,
 		devPlan: "none",
 		devPlanCreditsLimit: "0",

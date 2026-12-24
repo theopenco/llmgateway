@@ -13,7 +13,7 @@ import { logger } from "@llmgateway/logger";
  * short-lived so a crashed request cannot hold the payer's balance. The payer
  * is the organization, or the wallet of an end-user session.
  */
-const IN_FLIGHT_TTL_SECONDS = 5 * 60;
+export const VIDEO_SUBMISSION_TTL_SECONDS = 5 * 60;
 
 function inFlightKey(payerId: string): string {
 	return `video:submitting:${payerId}`;
@@ -51,7 +51,7 @@ export async function reserveVideoSubmission(
 		const results = await redisClient
 			.multi()
 			.incrbyfloat(key, estimatedUsd)
-			.expire(key, IN_FLIGHT_TTL_SECONDS)
+			.expire(key, VIDEO_SUBMISSION_TTL_SECONDS)
 			.exec();
 		const total = Number(results?.[0]?.[1]);
 		if (!Number.isFinite(total)) {

@@ -2,7 +2,11 @@ import { randomUUID } from "node:crypto";
 
 import { HTTPException } from "hono/http-exception";
 
-import { calculateCosts, recordLimitHit } from "@llmgateway/actions";
+import {
+	calculateCosts,
+	isWalletVideoHold,
+	recordLimitHit,
+} from "@llmgateway/actions";
 import { redisClient } from "@llmgateway/cache";
 import {
 	gatewaySpendHoldReleasesTotal,
@@ -76,7 +80,8 @@ import type { Context } from "hono";
  * An end-user wallet pays first: its own hash (`walletHoldKey`) holds what its
  * requests may cost, and the org's hash only what the wallet cannot cover. Both
  * keep the real cost of a finished request until the worker has billed it, for
- * at most ten minutes (`holdUnbilledCost`, `settleWalletSpend`).
+ * at most ten minutes (`holdUnbilledCost`, `settleWalletSpend`). The wallet's
+ * hash also has its running videos (`holdWalletVideo`).
  *
  * Every failure path fails open (Redis errors, a slow reservation, a missing
  * price): the request runs without a hold, as before this feature.
@@ -713,12 +718,39 @@ async function assertShortfallAllowed(
 	}
 }
 
-/** A wallet's request that takes no hold is judged on its balance alone. */
+/**
+ * USD that running and not yet billed requests hold of a wallet. A video's own
+ * check reads the other videos from their jobs. Fail-open, like the holds.
+ */
+export async function getWalletHeldUsd(
+	walletId: string,
+	{ videos }: { videos: boolean },
+): Promise<number> {
+	try {
+		const holds = await redisClient.hgetall(walletHoldKey(walletId));
+		return Object.entries(holds).reduce((sum, [field, value]) => {
+			const [micros, expiresAt] = value.split("|").map(Number);
+			const counts =
+				field !== "balance" &&
+				(videos || !isWalletVideoHold(field)) &&
+				expiresAt > Date.now();
+			return counts ? sum + fromMicros(micros) : sum;
+		}, 0);
+	} catch (error) {
+		logger.error("Error reading wallet holds:", error as Error);
+		return 0;
+	}
+}
+
+/**
+ * A wallet's request that takes no hold is judged once a cap is reached, on
+ * what the wallet has left now.
+ */
 async function assertUnheldWallet(
 	c: Pick<Context, "header">,
 	{ org, wallet, estimate }: AssertSpendHoldOptions,
 ): Promise<void> {
-	if (!wallet || !isSpendCapEnabled() || !isCappedOrg(org)) {
+	if (!wallet || (await checkSpendLimit(org, { record: false })).allowed) {
 		return;
 	}
 	let estimateUsd: number | null;
@@ -731,8 +763,10 @@ async function assertUnheldWallet(
 		});
 		return;
 	}
-	const balanceUsd = Math.max(0, Number(wallet.balance));
-	await assertShortfallAllowed(c, org, (estimateUsd ?? 0) - balanceUsd);
+	const heldUsd = await getWalletHeldUsd(wallet.id, { videos: true });
+	const current = await findWalletByIdFresh(wallet.id);
+	const leftUsd = Math.max(0, Number(current?.balance ?? 0) - heldUsd);
+	await assertShortfallAllowed(c, org, (estimateUsd ?? 0) - leftUsd);
 }
 
 /**
@@ -742,33 +776,48 @@ async function assertUnheldWallet(
  * an in-flight scope (the org limiter is off or bypassed), and on any error.
  * With a wallet, only what it cannot cover counts, and a cap that is already
  * reached rejects that in every mode, as it does the org's own requests. The
- * wallet may be cached, so one topped up since then gets a second try.
+ * wallet may be cached, so one that changed since then is judged again.
  */
 export async function assertSpendHold(
 	c: Pick<Context, "header">,
 	options: AssertSpendHoldOptions,
 ): Promise<void> {
-	try {
+	const { org, wallet } = options;
+	if (!wallet) {
 		await holdOrReject(c, options);
-	} catch (error) {
-		const { wallet } = options;
-		const current = wallet && (await findWalletByIdFresh(wallet.id));
-		if (!current || versionOf(current) <= versionOf(wallet)) {
-			throw error;
+		return;
+	}
+	// Only caps limit a wallet's requests.
+	if (!isSpendCapEnabled() || !isCappedOrg(org)) {
+		return;
+	}
+	let refusal: Error | undefined;
+	try {
+		if (!(await holdOrReject(c, options))?.shortfallUsd) {
+			return;
 		}
+	} catch (error) {
+		refusal = error as Error;
+	}
+	const current = await findWalletByIdFresh(wallet.id);
+	if (current && versionOf(current) > versionOf(wallet)) {
 		c.header("Retry-After", undefined);
 		await holdOrReject(c, { ...options, wallet: current });
+	} else if (refusal) {
+		throw refusal;
 	}
 }
 
+/** Resolves to the hold's result, or to nothing without a hold. */
 async function holdOrReject(
 	c: Pick<Context, "header">,
 	options: AssertSpendHoldOptions,
-): Promise<void> {
+): Promise<SpendHoldResult | undefined> {
 	const mode = getSpendHoldMode();
 	const { org, wallet } = options;
 	if (mode === "off" || org.plan === "enterprise") {
-		return await assertUnheldWallet(c, options);
+		await assertUnheldWallet(c, options);
+		return undefined;
 	}
 	const scope = getCurrentInflightScope();
 	const resolveTier = scope?.resolveTier;
@@ -783,7 +832,8 @@ async function holdOrReject(
 		scope.organizationId !== org.id ||
 		scope.spendHold?.state === "released"
 	) {
-		return await assertUnheldWallet(c, options);
+		await assertUnheldWallet(c, options);
+		return undefined;
 	}
 
 	let result: SpendHoldResult | undefined;
@@ -804,7 +854,7 @@ async function holdOrReject(
 			);
 			if (estimateUsd === null) {
 				gatewaySpendHoldsTotal.inc({ result: "skipped", reason: "" });
-				return;
+				return undefined;
 			}
 			// One round trip under a deadline; one that lands after it is still
 			// tracked and released with the scope.
@@ -829,10 +879,11 @@ async function holdOrReject(
 		} else {
 			logger.error("Error reserving in-flight spend:", error as Error);
 		}
-		return;
+		return undefined;
 	}
 	if (!result || estimateUsd === null) {
-		return await assertUnheldWallet(c, options);
+		await assertUnheldWallet(c, options);
+		return undefined;
 	}
 
 	const reason = result.limit ?? "";
@@ -852,7 +903,8 @@ async function holdOrReject(
 		} else {
 			gatewaySpendHoldsTotal.inc({ result: "admitted", reason });
 		}
-		return await assertShortfallAllowed(c, org, result.shortfallUsd);
+		await assertShortfallAllowed(c, org, result.shortfallUsd);
+		return result;
 	}
 
 	gatewaySpendHoldsTotal.inc({ result: "rejected", reason });

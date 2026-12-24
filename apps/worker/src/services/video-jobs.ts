@@ -6,6 +6,7 @@ import { getStopSignal, isStopRequested } from "@/shutdown.js";
 
 import {
 	adjustOrgSpend,
+	endWalletVideoHold,
 	managedCredentialOptions,
 	readProviderKey,
 	resolvePinnedVideoEnvCredential,
@@ -58,8 +59,10 @@ import {
 	buildGatewayVideoLogContentUrl,
 	buildVideoUsage,
 	getVideoProxyRedisKey,
+	isCappedOrg,
 	isContentFilterErrorText,
 	isProviderUrlGuardEnabled,
+	isSpendCapEnabled,
 	VIDEO_PROXY_REDIS_TTL_SECONDS,
 	VIDEO_WALLET_DEBIT_PENDING_KEY,
 } from "@llmgateway/shared";
@@ -1708,6 +1711,7 @@ async function finalizeVideoJob(job: VideoJobRecord): Promise<void> {
 	if (!currentJob.resultLoggedAt) {
 		const now = new Date();
 		const logId = shortid();
+		let organizationIsCapped = false;
 		const claimedJob = await db.transaction(async (tx) => {
 			const jobToLog = await tx
 				.update(tables.videoJob)
@@ -1735,6 +1739,7 @@ async function finalizeVideoJob(job: VideoJobRecord): Promise<void> {
 				.where(eq(tables.organization.id, jobToLog.organizationId))
 				.limit(1)
 				.then((rows) => rows[0]);
+			organizationIsCapped = !!organization && isCappedOrg(organization);
 			const videoOutputCost =
 				jobToLog.status === "completed" ? getVideoOutputCost(jobToLog) : 0;
 			const imageInputCost =
@@ -1925,6 +1930,15 @@ async function finalizeVideoJob(job: VideoJobRecord): Promise<void> {
 		}
 		if (claimedJob) {
 			currentJob = claimedJob;
+			// What a wallet still owes stays held until its log is billed.
+			if (
+				claimedJob.endCustomerWalletId &&
+				organizationIsCapped &&
+				isSpendCapEnabled() &&
+				!(getVideoBilledCost(claimedJob) > 0)
+			) {
+				await endWalletVideoHold(claimedJob.endCustomerWalletId, claimedJob.id);
+			}
 			// Video jobs finalize here, never through the gateway's insertLog
 			// chokepoint. The gateway already advanced the spend-cap counters by
 			// its submission-time estimate, so settle the difference to the

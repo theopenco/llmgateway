@@ -394,6 +394,25 @@ describe("Log Processing", () => {
 					).toEqual([expect.stringMatching(/^3000000[|]/)]);
 				});
 
+				test.each(["caps switched off", "an enterprise plan"])(
+					"nothing is counted or kept with %s",
+					async (reason) => {
+						if (reason === "caps switched off") {
+							vi.stubEnv("GATEWAY_SPEND_CAPS_ENABLED", "false");
+						} else {
+							await db
+								.update(organization)
+								.set({ plan: "enterprise" })
+								.where(eq(organization.id, testOrg.id));
+						}
+						const before = await read();
+						const wallet = await addUsage("1", [3]);
+						await batchProcessLogs();
+						expect(await read()).toEqual(before);
+						expect(await redisClient.exists(walletHoldKey(wallet.id))).toBe(0);
+					},
+				);
+
 				test("a batch that fails and runs again counts it once", async () => {
 					const before = await read();
 					const wallet = await addUsage("1", [4]);

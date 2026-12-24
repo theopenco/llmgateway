@@ -84,6 +84,16 @@ function unbilledField(logId: string): string {
 	return `log:${logId}`;
 }
 
+const VIDEO_FIELD_PREFIX = "video:";
+
+function videoField(videoId: string): string {
+	return VIDEO_FIELD_PREFIX + videoId;
+}
+
+export function isWalletVideoHold(field: string): boolean {
+	return field.startsWith(VIDEO_FIELD_PREFIX);
+}
+
 interface WalletOwner {
 	walletId: string;
 	organizationId: string;
@@ -120,16 +130,60 @@ export async function holdUnbilledCost(
 }
 
 /**
+ * Keeps the estimate of a video in the holds of its wallet until it is billed
+ * or fails, `keepMs` at most. Fail-open, like the counters.
+ */
+export async function holdWalletVideo(
+	walletId: string,
+	videoId: string,
+	estimateUsd: number,
+	keepMs: number,
+): Promise<void> {
+	const key = walletHoldKey(walletId);
+	try {
+		await redisClient.eval(
+			WRITE_HOLDS,
+			2,
+			key,
+			key,
+			keepMs,
+			videoField(videoId),
+			toMicros(estimateUsd),
+			"",
+			"",
+			"",
+		);
+	} catch (error) {
+		logger.error("Error holding a wallet's video:", error as Error);
+	}
+}
+
+/** Ends the hold of a video that costs nothing. */
+export async function endWalletVideoHold(
+	walletId: string,
+	videoId: string,
+): Promise<void> {
+	try {
+		await redisClient.hdel(walletHoldKey(walletId), videoField(videoId));
+	} catch (error) {
+		logger.error("Error ending a wallet's video hold:", error as Error);
+	}
+}
+
+/**
  * Call once per wallet after its debit has committed: counts what the
- * organization paid as its spend, ends the holds of the billed logs and leaves
- * the new balance for requests that still read a cached one.
+ * organization paid as its spend, ends the holds of the billed logs and videos
+ * and leaves the new balance for requests that still read a cached one.
  */
 export async function settleWalletSpend(
 	{ walletId, organizationId }: WalletOwner,
-	logIds: string[],
+	{ logIds, videoIds = [] }: { logIds: string[]; videoIds?: string[] },
 	shortfallUsd: Decimal,
 	debited?: { balance: string; updatedAt: Date },
 ): Promise<void> {
+	if (!isSpendCapEnabled()) {
+		return;
+	}
 	const walletKey = walletHoldKey(walletId);
 	const organizationKey = spendHoldKey(organizationId);
 	const fields = logIds.map(unbilledField);
@@ -149,9 +203,9 @@ export async function settleWalletSpend(
 				`|${debited.updatedAt.getTime()}`,
 			);
 		}
-		settle.hdel(walletKey, ...fields);
+		settle.hdel(walletKey, ...fields, ...videoIds.map(videoField));
 		settle.hdel(organizationKey, ...fields);
-		if (isSpendCapEnabled() && shortfallUsd.greaterThan(0)) {
+		if (shortfallUsd.greaterThan(0)) {
 			addSpend(settle, organizationId, shortfallUsd.toNumber());
 		}
 		await settle.exec();

@@ -17,7 +17,13 @@ import { inferencePaths } from "@/test-utils/gateway-security-paths.js";
 import { encryptProviderKeyForStorage } from "@llmgateway/actions";
 import { redisClient } from "@llmgateway/cache";
 import { cdb, db, eq, tables } from "@llmgateway/db";
-import { spendDailyKey, spendHoldKey, walletHoldKey } from "@llmgateway/shared";
+import {
+	limitHitsKey,
+	spendDailyKey,
+	spendHoldKey,
+	spendUtcDateKey,
+	walletHoldKey,
+} from "@llmgateway/shared";
 
 import type { AddressInfo } from "node:net";
 
@@ -396,6 +402,35 @@ describe("spend of end-user wallets", () => {
 			expect(res.headers.get("RateLimit-Limit")).not.toBe("25");
 		},
 	);
+
+	test.each([
+		["embeddings", 0],
+		["chat above the hold ceiling", 3],
+	])("%s follow the wallet's balance at a reached cap", async (_, tier) => {
+		const hits = limitHitsKey(spendUtcDateKey(Date.now()));
+		await redisClient.del(hits);
+		await harness.setTrustTierOverride(tier);
+		await redisClient.set(spendDailyKey("org-id", Date.now()), "1000000");
+		await setWallet("5");
+		const send =
+			tier === 3
+				? chat
+				: async () =>
+						await post(
+							billedPaths.find(({ path }) => path.endsWith("/embeddings"))!,
+						);
+		expect([402, 429]).not.toContain((await send()).status);
+		expect(await redisClient.exists(hits)).toBe(0);
+		await setWallet("0");
+		await vi.waitFor(
+			async () => {
+				const res = await send();
+				expect([402, 429]).toContain(res.status);
+				expect(await res.text()).not.toMatch(/org-id|organization/i);
+			},
+			{ timeout: 5_000, interval: 500 },
+		);
+	});
 
 	test("counts the shortfall of a request without a hold", async () => {
 		await harness.setTrustTierOverride(3);
