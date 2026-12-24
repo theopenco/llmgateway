@@ -23,6 +23,9 @@ appId: io.llmgateway.lounge
     text: "Cancel"
     repeat: 1
 - stopApp: com.apple.SafariViewService
+- extendedWaitUntil:
+    visible: "Sign-in cancelled"
+    timeout: 10000
 - tapOn: "Connect Gmail"
 - runFlow: helpers/connector-browser.yaml
 - tapOn:
@@ -68,6 +71,9 @@ appId: io.llmgateway.lounge
     text: "Decline access"
     repeat: 1
 - stopApp: com.apple.SafariViewService
+- extendedWaitUntil:
+    visible: "Sign-in cancelled"
+    timeout: 10000
 - assertVisible: "Reconnect Gmail"
 - tapOn: "Disconnect Gmail"
 - tapOn: "Disconnect"
