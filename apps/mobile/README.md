@@ -122,7 +122,7 @@ two C++ calls to Worklets 0.12's `runSync` API.
 
 ## Redesign validation (1.1 build 19)
 
-- Jest: 81 suites, 516 tests. ESLint, Prettier and TypeScript are clean.
+- Jest: 81 suites, 518 tests. ESLint, Prettier and TypeScript are clean.
 - Maestro, on iOS 26 simulators (iPhone 17 Pro, iPhone 17 Pro Max, iPad mini)
   against the isolated stack and its mocks: the 50 flows without sound or a
   microphone pass on build 19. The other 13 play sound or record, and passed on
