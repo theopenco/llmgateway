@@ -1,4 +1,5 @@
 // mode/*, iam/* and limits/*: whose key pays, who may call what, and who has had enough.
+import { completion, reply, usageOf } from "../lib/answers.mjs";
 import { casesWith } from "../lib/cases.mjs";
 import { fail, speak } from "../lib/formats.mjs";
 import { FOUR, FOUR_PROVIDERS, textRoutes } from "../lib/providers.mjs";
@@ -108,3 +109,20 @@ for (const tenant of Object.keys(LIMIT_TENANTS)) {
 	);
 }
 both("limits/shared/reached", { model: SHARED_LIMIT }, { warmUp: 1 });
+// What counts against a limit for tokens is the total the provider names, or the prompt a filter refused.
+chat(
+	"limits/tokens/larger-total",
+	{ model: FIRST },
+	{
+		tenant: "limit_tokens",
+		upstream: reply(completion({ usage: usageOf(16, { total_tokens: 4000 }) })),
+	},
+);
+both(
+	"limits/tokens/filtered",
+	{ model: FIRST },
+	{
+		tenant: "limit_tokens",
+		upstream: fail(400, "rejected: content_policy_violation"),
+	},
+);

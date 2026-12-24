@@ -843,7 +843,7 @@ export function speak(options = {}, { breakWith, ...delivery } = {}) {
 		}
 		return stream(join(list), {
 			...delivery,
-			headers: streamHeaders(request.format),
+			headers: { ...streamHeaders(request.format), ...delivery.headers },
 		})(call);
 	};
 }

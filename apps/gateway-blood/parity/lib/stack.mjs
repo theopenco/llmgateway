@@ -1,5 +1,6 @@
 // Starts and stops everything a run needs, and gives access to the workspace's own ioredis and pg.
-import { execFile, spawn } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
 	chmodSync,
 	copyFileSync,
@@ -273,9 +274,12 @@ const LOCALHOST_ONLY = `(version 1)
 const BLOOD_BINARY =
 	process.env.GATEWAY_BLOOD_BIN ??
 	path.join(WORKTREE, "apps/gateway-blood/bin/gateway");
+/** The catalogue copied beside the binary, or else the exported one. */
 const BLOOD_CATALOGUE =
 	process.env.GATEWAY_CATALOGUE ??
-	path.join(WORKTREE, "apps/gateway-blood/bin/catalogue.json");
+	["bin/catalogue.json", "catalogue.json"]
+		.map((file) => path.join(WORKTREE, "apps/gateway-blood", file))
+		.find((file, index) => index === 1 || existsSync(file));
 let copies;
 
 /** One copy per run, so a rebuild while the cases run does not change what they test. */
@@ -294,6 +298,23 @@ function bloodCopy(shard) {
 		copyFileSync(BLOOD_CATALOGUE, copies.GATEWAY_CATALOGUE);
 	}
 	return copies;
+}
+
+const git = (...args) =>
+	execFileSync("git", args, { cwd: WORKTREE, encoding: "utf8" }).trim();
+const commit = git("rev-parse", "HEAD");
+const dirty = git("status", "--short") !== "";
+
+/** What a run compared. The hashes are null when it did not start a Blood gateway itself. */
+export function versionsUnderTest() {
+	const sha1 = (file) =>
+		file ? createHash("sha1").update(readFileSync(file)).digest("hex") : null;
+	return {
+		commit,
+		dirty,
+		binary_sha1: sha1(copies?.GATEWAY_BLOOD_BIN),
+		catalogue_sha1: sha1(copies?.GATEWAY_CATALOGUE),
+	};
 }
 
 export async function startGateway(

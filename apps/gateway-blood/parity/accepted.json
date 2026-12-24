@@ -5,14 +5,14 @@
 		"path": "(#\\d+ |token )?header\\.accept-encoding",
 		"a": "(br, )?gzip, deflate",
 		"b": "identity",
-		"reason": "Blood cannot decompress a response, so it asks the provider for an uncompressed one. Decided by the lead."
+		"reason": "Blood cannot decompress a response, so it asks the provider for an uncompressed one."
 	},
 	{
 		"case": ".*",
 		"area": "mirror",
 		"path": "mirror (commands|command order|entries)",
 		"served": "blood",
-		"reason": "Blood keeps its own stale copies under swr:v2:*:blood1:* because it stores rows, not decoded objects. That every marker has a 4 hour copy and that the same tables are indexed is still compared (shape). Decided by the lead."
+		"reason": "Blood keeps its own stale copies under swr:v2:*:blood1:* because it stores rows, not decoded objects. That every marker has a 4 hour copy and that the same tables are indexed is still compared (shape)."
 	},
 	{
 		"case": ".*",
@@ -20,7 +20,7 @@
 		"path": "mirror (commands|command order|entries)",
 		"served": "deferred",
 		"b": ".*swr:v2:(throttle:)?blood1:.*",
-		"reason": "The same for a request Blood began and then handed to TypeScript: it has already stored copies of its own. Decided by the lead."
+		"reason": "The same for a request Blood began and then handed to TypeScript: it has already stored copies of its own."
 	},
 	{
 		"case": ".*",
@@ -28,14 +28,14 @@
 		"path": "mirror (commands|command order|entries)",
 		"served": "deferred",
 		"a": ".*swr:v2:(throttle:)?blood1:.*",
-		"reason": "The same in a cross run, where TypeScript starts from the caches Blood left behind. Decided by the lead."
+		"reason": "The same in a cross run, where TypeScript starts from the caches Blood left behind."
 	},
 	{
 		"case": ".*",
 		"area": "redis",
 		"path": "main commands",
 		"served": "deferred",
-		"reason": "Blood had begun the request when it found something only TypeScript handles. It gave back what it had reserved, and TypeScript started over, so the reads and the counting are there twice. The response, the provider's request and the log row are still compared. Decided by the lead."
+		"reason": "Blood had begun the request when it found something only TypeScript handles. It gave back what it had reserved, and TypeScript started over, so the reads and the counting are there twice. The response, the provider's request and the log row are still compared."
 	},
 	{
 		"case": ".*",
@@ -44,7 +44,7 @@
 		"served": "deferred",
 		"a": "\"<now>:<uuid-\\d+>\"",
 		"b": "\"<now>:<uuid-\\d+>\"",
-		"reason": "The same: the entry in the request window is the one TypeScript made. Decided by the lead."
+		"reason": "The same: the entry in the request window is the one TypeScript made."
 	},
 	{
 		"case": "mode/(byok|hybrid)_baseurl/bare.*",
@@ -53,75 +53,91 @@
 		"served": "deferred",
 		"a": "\"price-only-no-metrics\"",
 		"b": "\"stable-preferred\"",
-		"reason": "The same: Blood had already noted the provider it chose as the one to stay with. TypeScript finds the note and stays with it. Decided by the lead."
+		"reason": "The same: Blood had already noted the provider it chose as the one to stay with. TypeScript finds the note and stays with it."
 	},
 	{
-		"case": "upstream/(usage-strings|gzip-json)",
+		"case": "upstream/(usage-strings|gzip-json|unknown-field-too-deep)",
 		"area": "upstream",
 		"path": "requests|header\\..*",
 		"served": "deferred",
-		"reason": "The same after the provider had answered, in a way only TypeScript reads: it is asked twice. Decided by the lead."
+		"reason": "The same after the provider had answered, in a way only TypeScript reads: it is asked twice."
 	},
 	{
 		"case": "upstream/stream-(gzip|odd-index)",
 		"area": "upstream",
 		"path": "requests|header\\.X-Client-Request-Id",
 		"served": "blood",
-		"reason": "The same for a stream. Its head has been sent, so it still says Blood; the events, the ids and the log row are TypeScript's. Decided by the lead."
+		"reason": "The same for a stream. Its head has been sent, so it still says Blood; the events, the ids and the log row are TypeScript's."
 	},
 	{
 		"case": "upstream/stream-(gzip|odd-index)",
 		"area": "redis",
 		"path": "main commands",
 		"served": "blood",
-		"reason": "The same for a stream. Its head has been sent, so it still says Blood; the events, the ids and the log row are TypeScript's. Decided by the lead."
+		"reason": "The same for a stream. Its head has been sent, so it still says Blood; the events, the ids and the log row are TypeScript's."
 	},
 	{
 		"case": "upstream/stream-(gzip|odd-index)",
 		"area": "state",
 		"path": "rate_limit:org_path:.*",
 		"served": "blood",
-		"reason": "The same for a stream. Its head has been sent, so it still says Blood; the events, the ids and the log row are TypeScript's. Decided by the lead."
+		"reason": "The same for a stream. Its head has been sent, so it still says Blood; the events, the ids and the log row are TypeScript's."
 	},
 	{
 		"case": "disconnect/json-waiting",
 		"area": "mirror",
 		"path": "mirror (commands|entries)",
-		"reason": "Blood's stale copies again. The client is gone before it hears who served it. Decided by the lead."
+		"reason": "Blood's stale copies again. The client is gone before it hears who served it."
 	},
 	{
 		"case": "auto/many-tokens-wanted",
 		"area": "redis",
 		"path": "main commands",
 		"served": "blood",
-		"reason": "TypeScript prices the model it settled on for the log and for the ranking at the same time. When Postgres is slower than Redis, as on a cold cache, it asks for the discount twice; Blood asks once. Decided by the lead."
+		"reason": "TypeScript prices the model it settled on for the log and for the ranking at the same time. When Postgres is slower than Redis, as on a cold cache, it asks for the discount twice; Blood asks once."
+	},
+	{
+		"case": "limits/tokens/filtered-stream",
+		"area": "redis",
+		"path": "main commands",
+		"served": "blood",
+		"reason": "TypeScript prices a prompt that a filter refused once more for the client of a stream, and asks for the discount again. Blood uses the price it has."
 	},
 	{
 		"case": "startup/env-inventory-.*",
 		"area": "state",
 		"path": "provider-env-inventory",
 		"b": "null|undefined",
-		"reason": "Only the TypeScript gateway publishes which provider keys it holds; the Blood gateway always runs next to one. Decided by the lead."
+		"reason": "Only the TypeScript gateway publishes which provider keys it holds; the Blood gateway always runs next to one."
+	},
+	{
+		"case": "format/.*/half-characters.*",
+		"area": "log",
+		"path": "row\\.content",
+		"served": "blood",
+		"a": ".*\\\\ud83d.*",
+		"b": ".*\ufffd.*",
+		"reason": "Half a character cannot be stored. TypeScript leaves it to the worker to write U+FFFD for it, Blood does so itself."
 	},
 	{
 		"case": "http/body-shorter-than-length",
 		"area": "redis",
 		"path": ".*",
 		"b": "\\(absent\\)",
-		"reason": "TypeScript counts a request against the rate limit as soon as its head is there. Blood begins once the body is complete, so a request that never arrives costs nothing. The client gets the same 400. Decided by the lead."
+		"reason": "TypeScript counts a request against the rate limit as soon as its head is there. Blood begins once the body is complete, so a request that never arrives costs nothing. The client gets the same 400."
 	},
 	{
 		"case": "http/body-shorter-than-length",
 		"area": "state",
 		"path": ".*",
 		"b": "\\(absent\\)",
-		"reason": "TypeScript counts a request against the rate limit as soon as its head is there. Blood begins once the body is complete, so a request that never arrives costs nothing. The client gets the same 400. Decided by the lead."
+		"reason": "TypeScript counts a request against the rate limit as soon as its head is there. Blood begins once the body is complete, so a request that never arrives costs nothing. The client gets the same 400."
 	},
 	{
 		"case": "http/body-shorter-than-length",
 		"area": "mirror",
 		"path": ".*",
 		"b": "\\(absent\\)",
-		"reason": "TypeScript counts a request against the rate limit as soon as its head is there. Blood begins once the body is complete, so a request that never arrives costs nothing. The client gets the same 400. Decided by the lead."
+		"reason": "TypeScript counts a request against the rate limit as soon as its head is there. Blood begins once the body is complete, so a request that never arrives costs nothing. The client gets the same 400."
 	}
 ]

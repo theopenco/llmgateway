@@ -35,6 +35,7 @@ import {
 	sleep,
 	startGateway,
 	startRedis,
+	versionsUnderTest,
 } from "./lib/stack.mjs";
 import { Stores } from "./lib/state.mjs";
 import { Upstream } from "./lib/upstream.mjs";
@@ -601,7 +602,7 @@ async function openDatabase() {
 }
 
 /** Prints and writes what a run found; true when nothing differs. */
-function conclude(results, { startedAt, unused }) {
+function conclude(results, { startedAt, unused, versions }) {
 	printFailures(results);
 	const groups = groupFailures(results);
 	printGroups(groups);
@@ -634,6 +635,7 @@ function conclude(results, { startedAt, unused }) {
 	writeReport(options.report, {
 		startedAt: startedAt.toISOString(),
 		sides: options.start ? options.sides.split(",") : [options.a, options.b],
+		versions,
 		environment,
 		summary,
 		byGroup,
@@ -662,6 +664,7 @@ async function compareGateways(processes) {
 		const results = await runCases(bench, selected, accepted);
 		return conclude(results, {
 			startedAt,
+			versions: versionsUnderTest(),
 			unused: accepted
 				.filter(({ used }) => used === 0)
 				.map(({ matches, used, ...rule }) => rule),
@@ -720,10 +723,17 @@ async function runShards(processes) {
 		({ unusedAcceptedRules }) => unusedAcceptedRules,
 	);
 	const same = (a) => (b) => JSON.stringify(a) === JSON.stringify(b);
+	const [versions, ...otherVersions] = reports.map((report) => report.versions);
+	if (!otherVersions.every(same(versions))) {
+		console.log("the shards did not all run the same binary and catalogue");
+	}
 	return conclude(
 		reports.flatMap(({ results }) => results),
 		{
 			startedAt,
+			versions: otherVersions.every(same(versions))
+				? versions
+				: { shards: [versions, ...otherVersions] },
 			unused: first.filter((rule) =>
 				others.every((list) => list.some(same(rule))),
 			),

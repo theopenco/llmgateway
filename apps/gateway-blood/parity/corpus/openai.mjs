@@ -1,4 +1,5 @@
 // Everything a request and an answer can look like, with OpenAI as the only provider.
+import { createHash } from "node:crypto";
 import { gzipSync, brotliCompressSync, deflateSync } from "node:zlib";
 
 import {
@@ -266,6 +267,13 @@ requestId("request-id", "caller-request-1");
 requestId("request-id-forty-chars", "abcdefghijABCDEFGHIJ0123456789abcdefghij");
 requestId("request-id-padded", "  padded id  ");
 requestId("request-id-long", "r".repeat(300));
+const TOO_LONG = "r".repeat(600);
+const digest = createHash("sha256").update(TOO_LONG).digest("hex");
+withHeaders(
+	"request-id-too-long",
+	{ "x-request-id": TOO_LONG },
+	{ callerIds: [`${TOO_LONG.slice(0, 447)}:${digest}`] },
+);
 withHeaders("request-id-empty", { "x-request-id": "" });
 withHeaders(
 	"request-id-latin1",
@@ -284,6 +292,16 @@ withHeaders(
 	{
 		"x-cloud-trace-context": "105445aa7843bc8bf206b12000100000/123456789;o=1",
 	},
+	{ callerIds: ["105445aa7843bc8bf206b12000100000"] },
+);
+withHeaders(
+	"traceparent-not-sampled",
+	{ traceparent: "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-00" },
+	{ callerIds: ["0af7651916cd43dd8448eb211c80319c"] },
+);
+withHeaders(
+	"cloud-trace-not-sampled",
+	{ "x-cloud-trace-context": "105445aa7843bc8bf206b12000100000/12;o=0" },
 	{ callerIds: ["105445aa7843bc8bf206b12000100000"] },
 );
 withHeaders("client-ip", { "x-forwarded-for": "203.0.113.7, 10.0.0.1" });
@@ -327,6 +345,10 @@ withHeaders("custom-metadata-order", {
 });
 withHeaders("custom-metadata", {
 	"X-LLMGateway-Team": "core",
+	"X-LLMGateway-Run": "42",
+});
+withHeaders("custom-metadata-prototype", {
+	"X-LLMGateway-__proto__": "nobody",
 	"X-LLMGateway-Run": "42",
 });
 withHeaders("origin", { Origin: "https://example.com" });
@@ -469,6 +491,15 @@ jsonText("gzip-json", gzipSync(JSON.stringify(completion())), {
 	headers: { "content-encoding": "gzip" },
 });
 jsonText("slow-first-byte", completion(), { delayMs: 300 });
+/** `1` in `depth` lists. */
+const nested = (depth) => `${"[".repeat(depth)}1${"]".repeat(depth)}`;
+jsonText(
+	"unknown-field-too-deep",
+	JSON.stringify({ ...completion(), details: 0 }).replace(
+		'"details":0',
+		`"details":${nested(300)}`,
+	),
+);
 // The head of a stream is sent before the provider answers. What only TypeScript reads goes on under it.
 chat(
 	"upstream/stream-gzip",
@@ -583,6 +614,42 @@ streamed(
 );
 streamed("empty-data-line", `data: \n\n${plainEvents}`);
 streamed(
+	"wide-spaces",
+	plainEvents
+		.replaceAll("data: {", "data:\u00a0{")
+		.replaceAll("}\n\n", "}\u3000\n\n"),
+);
+// U+10D800 is what stands for half a character inside of the Blood gateway.
+streamed(
+	"private-characters",
+	events(chunks({ tokens: ["\u{10d800}", "<1>", "<2>", "\u{10dbff}", "."] }))
+		.replace("<1>", String.raw`\ud83d`)
+		.replace("<2>", String.raw`\ude00`),
+);
+streamed(
+	"call-with-an-object",
+	events([
+		...chunks({ tokens: ["Hi"], finish: null, usage: null }),
+		...chunks({
+			tokens: [null],
+			finish: "tool_calls",
+			delta: {
+				tool_calls: [
+					{
+						index: 0,
+						id: "call_1",
+						type: "function",
+						function: {
+							name: "get_weather",
+							arguments: { city: "Rabat", 1: 2 },
+						},
+					},
+				],
+			},
+		}),
+	]),
+);
+streamed(
 	"long-output",
 	events(chunks({ tokens: Array.from({ length: 1500 }, (_, i) => ` w${i}`) })),
 );
@@ -597,6 +664,12 @@ chat(
 chat("upstream/stream-for-json", {}, { upstream: stream(plainEvents) });
 
 // Refusals -------------------------------------------------------------------------------------
+
+chat("refuse/identifier-too-deep", {
+	temperature: "hot",
+	user: "customer-1",
+	safety_identifier: JSON.parse(nested(300)),
+});
 
 const refused = (name, options) =>
 	call(`refuse/${name}`, {
@@ -1159,16 +1232,29 @@ const chunkedBody = (text, size) => {
 	}
 	return Buffer.concat([...parts, Buffer.from("0\r\n\r\n")]);
 };
-raw("body-chunked", ["POST"], (tenant) => {
-	const head = encodeRequest({
-		path: CHAT,
-		headers: headersFor(tenant, plainBody, { "Transfer-Encoding": "chunked" }),
+for (const [name, body, size] of [
+	["body-chunked", plainBody, 20],
+	["body-chunked-stream", streamBody, 1],
+	["body-chunked-refused", plainBody.replace("{", '{"temperature":9,'), 64],
+	["body-chunked-not-json", plainBody.slice(1), 64],
+	["body-chunked-handed-over", plainBody.replace("{", '{"n":2,'), 64],
+]) {
+	raw(name, ["POST", "POST"], (tenant) => {
+		const head = encodeRequest({
+			path: CHAT,
+			headers: headersFor(tenant, body, { "Transfer-Encoding": "chunked" }),
+		});
+		const bytes = Buffer.concat([head, chunkedBody(body, size)]);
+		return [
+			{ write: bytes.subarray(0, head.length + 30) },
+			{ sleep: 30 },
+			{ write: bytes.subarray(head.length + 30) },
+			{ expect: 1 },
+			{ write: encode(tenant, plainBody) },
+			{ expect: 2 },
+		];
 	});
-	return [
-		{ write: Buffer.concat([head, chunkedBody(plainBody, 20)]) },
-		{ expect: 1 },
-	];
-});
+}
 raw("body-in-two-writes", ["POST"], (tenant) => {
 	const bytes = encode(tenant, plainBody);
 	return [
@@ -1202,6 +1288,12 @@ raw("keep-alive-reuse", ["POST", "POST", "GET"], (tenant) => [
 		write: encode(tenant, undefined, { Authorization: null }, "GET", "/livez"),
 	},
 	{ expect: 3 },
+]);
+raw("blank-line-between", ["POST", "POST"], (tenant) => [
+	{ write: encode(tenant, plainBody) },
+	{ expect: 1 },
+	{ write: Buffer.concat([Buffer.from("\r\n"), encode(tenant, plainBody)]) },
+	{ expect: 2 },
 ]);
 raw("keep-alive-after-refusal", ["POST", "POST"], (tenant) => [
 	{ write: encode(tenant, plainBody, { "Content-Type": "text/plain" }) },

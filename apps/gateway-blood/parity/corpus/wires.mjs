@@ -1,6 +1,6 @@
 // format/*, params/* and tools/*: what a request can ask and how a provider can answer, over every API
 // the providers speak.
-import { stream } from "../lib/answers.mjs";
+import { completion, reply, stream } from "../lib/answers.mjs";
 import {
 	casesWith,
 	CLOCK,
@@ -84,6 +84,10 @@ const ANSWERS = {
 	filtered: speak({ finish: "filter" }),
 	"no-usage": speak({ usage: null }),
 	silent: sayNothing(),
+	// Half a surrogate pair, as a provider sends that cuts its text by UTF-16 units.
+	"half-characters": speak({
+		text: ["cut \ud83d", "\ude00 and \ud83d", "off"],
+	}),
 };
 for (const [api, model] of Object.entries({ ...APIS, ...DIALECTS })) {
 	for (const [name, upstream] of Object.entries(ANSWERS)) {
@@ -127,6 +131,105 @@ for (const [api, model] of Object.entries(APIS)) {
 		`format/${api}/error-in-200`,
 		{ model },
 		{ upstream: failInside(500, "Internal error encountered.") },
+	);
+}
+
+// A provider whose name is kept: nothing it says about itself may reach the client.
+const hidden = routeOf("quartz");
+for (const [name, upstream] of Object.entries({
+	"cut-mid-event": speak({ text: TEXT }, { cutAfter: 900 }),
+	"error-in-the-middle": speak(
+		{ text: TEXT },
+		{ breakWith: { after: 5, status: 529, message: "Quartz is overloaded" } },
+	),
+	"nothing-at-all": stream(""),
+})) {
+	chat(`hidden/stream-${name}`, { model: hidden, stream: true }, { upstream });
+}
+both(
+	"hidden/error-500",
+	{ model: hidden },
+	{ upstream: fail(500, "Quartz says 500.") },
+);
+both(
+	"hidden/error-in-200",
+	{ model: hidden },
+	{ upstream: failInside(500, "Quartz broke down.") },
+);
+
+// Sources nobody asked for: they are billed as one search, at the price of the model.
+for (const provider of ["zai", "deepseek", "alibaba", "groq"]) {
+	const cited = completion({
+		message: {
+			annotations: ["https://a.example/", "https://b.example/"].map((url) => ({
+				type: "url_citation",
+				url_citation: { url, title: "A source", start_index: 0, end_index: 5 },
+			})),
+		},
+	});
+	chat(
+		`cited/${provider}`,
+		{ model: DIALECTS[provider] },
+		{ upstream: reply(cited) },
+	);
+}
+
+// What only some answers have ------------------------------------------------------------------
+
+both(
+	"format/google/tier-in-a-header",
+	{ model: APIS.google },
+	{ upstream: speak({}, { headers: { "x-gemini-service-tier": "priority" } }) },
+);
+
+const sse = (list) =>
+	stream(list.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""));
+const candidate = (text, more = {}) => ({
+	candidates: [
+		{ index: 0, content: { role: "model", parts: [{ text }] }, ...more },
+	],
+});
+chat(
+	"format/google/stream-without-sources",
+	{ model: APIS.google, stream: true },
+	{
+		upstream: sse([
+			candidate("Hello"),
+			{
+				...candidate(" world", { finishReason: "STOP", groundingMetadata: {} }),
+				usageMetadata: {
+					promptTokenCount: 13,
+					candidatesTokenCount: 5,
+					totalTokenCount: 18,
+				},
+			},
+		]),
+	},
+);
+chat(
+	"format/responses/stream-usage-beside",
+	{ model: APIS.responses, stream: true },
+	{
+		upstream: sse([
+			{ type: "response.output_text.delta", delta: "Hello" },
+			{
+				type: "response.completed",
+				response: { status: "completed", output: [] },
+				usage: { input_tokens: 11, output_tokens: 4, total_tokens: 15 },
+			},
+		]),
+	},
+);
+for (const depth of [129, 300]) {
+	const text = `${"[".repeat(depth)}1${"]".repeat(depth)}`;
+	chat(
+		`format/anthropic/json-${depth}-deep`,
+		{
+			model: APIS.anthropic,
+			...say("Answer in JSON."),
+			response_format: { type: "json_object" },
+		},
+		{ upstream: speak({ text: [text] }) },
 	);
 }
 

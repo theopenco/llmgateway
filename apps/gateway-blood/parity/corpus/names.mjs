@@ -125,6 +125,11 @@ for (const [provider, { model, regions }] of regional) {
 chat("name/region/bare-model", {
 	model: `${MANY.id}:${regional.get("alibaba").regions[0].id}`,
 });
+// Other providers of this model can answer in JSON, but the one in this region cannot.
+chat("name/region/bare-model-cannot", {
+	model: "gpt-oss-120b:us-east-1",
+	response_format: { type: "json_object" },
+});
 chat("name/region/provider-without-regions", {
 	model: `${FOUR.providers[0].providerId}/${FOUR.id}:eu`,
 });
