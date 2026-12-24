@@ -160,6 +160,11 @@ under their own keys (`additionalBlockGroups`, `matchedAdditionalGroups`),
 because older pods reject an unknown value in the original ones. They never
 feed payload preservation, the fallback or the customer message.
 
+The three provider lists match by plain id, so ids outside the catalogue work.
+A stored id leaves a list only through `providerEdits.<list>.remove`; without
+`providerEdits`, a whole list that lacks a stored id answers 409. Every save writes a
+`content_filter_settings.update` entry to `platform_audit_log`.
+
 Shadow classifiers (`shadowClassifiers` setting) score the same requests
 detached from the client and, the fallback below aside, never block or delay a
 request; the log row waits for them. Their verdicts land in the evaluation's `shadows` and in the hourly

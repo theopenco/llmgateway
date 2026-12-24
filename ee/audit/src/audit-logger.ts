@@ -6,6 +6,7 @@ import {
 	type AuditLogAction,
 	type AuditLogMetadata,
 	type AuditLogResourceType,
+	type ContentFilterSettingsAuditMetadata,
 	type FlaggedPayloadAuditMetadata,
 	type LegalHoldAuditMetadata,
 	type PlatformAuditLogAction,
@@ -52,18 +53,21 @@ export interface LogPlatformAuditEventParams {
 	metadata:
 		| FlaggedPayloadAuditMetadata
 		| LegalHoldAuditMetadata
-		| AbuseReportAuditMetadata;
+		| AbuseReportAuditMetadata
+		| ContentFilterSettingsAuditMetadata;
 }
 
 /**
  * Logs a staff action on a platform-owned resource to `platform_audit_log`,
  * which customers never read. Throws on failure: callers record the access
- * before revealing the resource, so a failed write denies the access.
+ * before revealing the resource, so a failed write denies the access. Pass the
+ * transaction of a change so both commit or neither.
  */
 export async function logPlatformAuditEvent(
 	params: LogPlatformAuditEventParams,
+	executor: Pick<typeof db, "insert"> = db,
 ): Promise<void> {
-	await db.insert(platformAuditLog).values({
+	await executor.insert(platformAuditLog).values({
 		userId: params.userId,
 		action: params.action,
 		resourceType: params.resourceType,

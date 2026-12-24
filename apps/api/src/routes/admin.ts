@@ -32,6 +32,7 @@ import {
 } from "@/lib/admin-refund.js";
 import { effectiveClaimKind } from "@/lib/airside-profile.js";
 import {
+	contentFilterProviderEditsSchema,
 	getContentFilterSettings,
 	getEuContentFilterSettings,
 	listContentFilterProviders,
@@ -6760,6 +6761,13 @@ const contentFilterSettingsResponseSchema = z
 				id: z.string(),
 				name: z.string(),
 				color: z.string().nullable(),
+				status: z.enum(["active", "inactive"]),
+				// `unknown`: a stored id that is neither in the catalogue nor a
+				// database row.
+				source: z.enum(["catalogue", "database", "unknown"]),
+				// Share of the last hour's requests on platform keys, every
+				// endpoint included. Null while inactive or without a count.
+				recentRequestShare: z.number().nullable(),
 				enabled: z.boolean(),
 				enforced: z.boolean(),
 				devPassEnforced: z.boolean(),
@@ -6792,6 +6800,9 @@ const updateContentFilterSettingsRoute = createRoute({
 				"application/json": {
 					// Optional so a save from an older admin build keeps the stored value.
 					schema: contentFilterSettingsSchema.extend({
+						providerEdits: contentFilterProviderEditsSchema.optional(),
+						providerIds: z.array(z.string()).optional(),
+						enforceProviderIds: z.array(z.string()).optional(),
 						devPassEnforceProviderIds: z.array(z.string()).optional(),
 						moderateEmbeddings: z.boolean().optional(),
 						spreadModerationKeys: z.boolean().optional(),
@@ -6847,7 +6858,7 @@ function keepOrClear(
 	return input === undefined ? stored : (input ?? undefined);
 }
 
-function contentFilterSettingsResponse(settings: ContentFilterSettings) {
+async function contentFilterSettingsResponse(settings: ContentFilterSettings) {
 	return {
 		enabled: settings.enabled,
 		sampleRatePercent: settings.sampleRatePercent,
@@ -6881,21 +6892,23 @@ function contentFilterSettingsResponse(settings: ContentFilterSettings) {
 		imageSafety: settings.imageSafety,
 		videoSafety: settings.videoSafety,
 		lowTrustSexualImages: settings.lowTrustSexualImages,
-		providers: listContentFilterProviders(settings),
+		providers: await listContentFilterProviders(settings),
 	};
 }
 
 admin.openapi(getContentFilterSettingsRoute, async (c) => {
 	return c.json(
-		contentFilterSettingsResponse(await getContentFilterSettings()),
+		await contentFilterSettingsResponse(await getContentFilterSettings()),
 	);
 });
 
 admin.openapi(updateContentFilterSettingsRoute, async (c) => {
-	const input = c.req.valid("json");
-	const stored = await getContentFilterSettings();
-	const settings = await setContentFilterSettings({
+	const { providerEdits, ...input } = c.req.valid("json");
+	const save = { actor: c.get("user")!, providerEdits };
+	const settings = await setContentFilterSettings(save, (stored) => ({
 		...input,
+		providerIds: input.providerIds ?? stored.providerIds,
+		enforceProviderIds: input.enforceProviderIds ?? stored.enforceProviderIds,
 		devPassEnforceProviderIds:
 			input.devPassEnforceProviderIds ?? stored.devPassEnforceProviderIds,
 		moderateEmbeddings: input.moderateEmbeddings ?? stored.moderateEmbeddings,
@@ -6935,8 +6948,8 @@ admin.openapi(updateContentFilterSettingsRoute, async (c) => {
 			input.lowTrustImageMinorsThreshold,
 			stored.lowTrustImageMinorsThreshold,
 		),
-	});
-	return c.json(contentFilterSettingsResponse(settings));
+	}));
+	return c.json(await contentFilterSettingsResponse(settings));
 });
 
 // The EU gateway's settings (`content_filter_eu`): internal classifier only,
@@ -6964,7 +6977,11 @@ const updateEuContentFilterSettingsRoute = createRoute({
 		body: {
 			content: {
 				// Omitted fields keep the stored value.
-				"application/json": { schema: euContentFilterSettingsInputSchema },
+				"application/json": {
+					schema: euContentFilterSettingsInputSchema.extend({
+						providerEdits: contentFilterProviderEditsSchema.optional(),
+					}),
+				},
 			},
 		},
 	},
@@ -6980,13 +6997,15 @@ const updateEuContentFilterSettingsRoute = createRoute({
 
 admin.openapi(getEuContentFilterSettingsRoute, async (c) => {
 	return c.json(
-		contentFilterSettingsResponse(await getEuContentFilterSettings()),
+		await contentFilterSettingsResponse(await getEuContentFilterSettings()),
 	);
 });
 
 admin.openapi(updateEuContentFilterSettingsRoute, async (c) => {
-	const settings = await setEuContentFilterSettings(c.req.valid("json"));
-	return c.json(contentFilterSettingsResponse(settings));
+	const { providerEdits, ...input } = c.req.valid("json");
+	const save = { actor: c.get("user")!, providerEdits };
+	const settings = await setEuContentFilterSettings(save, input);
+	return c.json(await contentFilterSettingsResponse(settings));
 });
 
 // --- Signup Country Blocking ---
