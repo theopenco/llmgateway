@@ -263,7 +263,6 @@ export async function deliverDataStreamBatch(
 			res.status,
 		);
 	}
-	await res.body?.cancel();
 }
 
 /** A synthetic event used by the dashboard's "Send test event" action. */

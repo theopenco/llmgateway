@@ -60,8 +60,10 @@ function boundBody(
 					controller.close();
 					return;
 				}
-				if (value.byteLength <= room) {
-					room -= value.byteLength;
+				// A cut body ends once it is full, a limited one fails on the next byte.
+				const rest = room - value.byteLength;
+				if (rest > 0 || (rest === 0 && failWhenLarger)) {
+					room = rest;
 					controller.enqueue(value);
 					return;
 				}

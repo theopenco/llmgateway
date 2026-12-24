@@ -111,7 +111,8 @@ const VIDEO_JOB_PUBLIC_ERROR_STATUS_CODE = 502;
 const VIDEO_JOB_PUBLIC_ERROR_STATUS_TEXT = "Bad Gateway";
 const VIDEO_JOB_PUBLIC_ERROR_TEXT = `Upstream provider error (${VIDEO_JOB_PUBLIC_ERROR_STATUS_CODE} ${VIDEO_JOB_PUBLIC_ERROR_STATUS_TEXT})`;
 
-const MAX_TENANT_RESPONSE_BYTES = 50 * 1024 * 1024;
+// A finished job can hold its video, as base64.
+const MAX_TENANT_RESPONSE_BYTES = 128 * 1024 * 1024;
 // Room for the characters kept of a webhook response, at four bytes each.
 const MAX_WEBHOOK_RESPONSE_CHARS = 4000;
 const MAX_WEBHOOK_RESPONSE_BYTES = 4 * MAX_WEBHOOK_RESPONSE_CHARS;

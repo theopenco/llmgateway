@@ -157,4 +157,13 @@ describe("cutResponseBody", () => {
 		expect(await response.text()).toBe("a".repeat(100));
 		await server.closed();
 	});
+
+	it("does not wait for more once it is full", async () => {
+		const server = await serve((_request, response) => {
+			response.write("a".repeat(100));
+		});
+		const response = cutResponseBody(await server.fetch(), 100);
+		expect(await response.text()).toBe("a".repeat(100));
+		await server.closed();
+	});
 });
