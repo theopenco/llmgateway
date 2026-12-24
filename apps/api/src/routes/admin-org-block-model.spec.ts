@@ -96,9 +96,6 @@ const MARKER = "INTERNAL-ONLY-model-5e1d";
 const UNBLOCK_MARKER = "INTERNAL-ONLY-model-unblock-8a0c";
 const DISPUTE = "A payment dispute on this account";
 const REASONS: readonly string[] = ACCOUNT_BLOCK_REASONS;
-// Members deactivated by hand show DISPUTE. A block with the same reason could
-// not be told apart from it, so blocks here use the others.
-const BLOCK_REASONS = REASONS.filter((reason) => reason !== DISPUTE);
 
 type OrgKey = "A" | "B" | "S";
 type UserKey = "O" | "M" | "Q" | "N";
@@ -321,7 +318,7 @@ async function requestBlock(ctx: Ctx, org: OrgKey, reason: string) {
 }
 
 async function block(ctx: Ctx, org: OrgKey) {
-	const status = await requestBlock(ctx, org, pick(ctx, BLOCK_REASONS));
+	const status = await requestBlock(ctx, org, pick(ctx, REASONS));
 	if (status === 200) {
 		ctx.tokens[org].add("own");
 		ctx.auditSaysBlocked.delete(org);
@@ -562,16 +559,28 @@ async function reenableBeforeRecords(
 	return `${audited ? "audited" : "no audit entry"}${membersByHand ? ", members by hand" : ""}`;
 }
 
+async function changeReason(ctx: Ctx, org: OrgKey, reason: string) {
+	const { status } = await adminRequest(ctx, org, "/block-reason", "PATCH", {
+		reason,
+	});
+	return status;
+}
+
 /**
  * Staff deactivate a member by hand, for another reason: an active one, or one
- * a block had already deactivated.
+ * a block had already deactivated. The block may then get the same reason. Not
+ * one who already shows it: that would write nothing, so no trace is left.
  */
 async function deactivateByHand(ctx: Ctx) {
 	const users = await db.query.user.findMany({
 		where: { id: { in: USER_KEYS.map((k) => userId(ctx, k)) } },
-		columns: { id: true, status: true },
+		columns: { id: true, status: true, blockReason: true },
 	});
-	const candidates = USER_KEYS.filter((k) => !ctx.manual.has(k));
+	const candidates = USER_KEYS.filter(
+		(k) =>
+			!ctx.manual.has(k) &&
+			users.find((u) => u.id === userId(ctx, k))?.blockReason !== DISPUTE,
+	);
 	if (candidates.length === 0) {
 		return "by hand: nobody left";
 	}
@@ -584,7 +593,18 @@ async function deactivateByHand(ctx: Ctx) {
 		.where(eq(tables.user.id, userId(ctx, key)));
 	ctx.manual.add(key);
 	ctx.unaccounted.delete(key);
-	return `deactivate ${key} by hand${active ? "" : " over a block"}`;
+	if (active) {
+		return `deactivate ${key} by hand`;
+	}
+	const log = `deactivate ${key} by hand over a block`;
+	const blocks = ORG_KEYS.filter(
+		(org) => membersOf(ctx, org).includes(key) && recorded(ctx, org),
+	);
+	if (blocks.length === 0 || ctx.rand() < 0.3) {
+		return log;
+	}
+	const org = pick(ctx, blocks);
+	return `${log}, then the reason of ${org}: ${await changeReason(ctx, org, DISPUTE)}`;
 }
 
 /** The owner deletes the organization through the customer route. */
@@ -1093,15 +1113,7 @@ const OPS: Op[] = [
 		2,
 		async (ctx) => {
 			const org = pick(ctx, ORG_KEYS);
-			const reason = pick(ctx, BLOCK_REASONS);
-			const { status } = await adminRequest(
-				ctx,
-				org,
-				"/block-reason",
-				"PATCH",
-				{ reason },
-			);
-			return `reason ${org}: ${status}`;
+			return `reason ${org}: ${await changeReason(ctx, org, pick(ctx, REASONS))}`;
 		},
 	],
 	[
@@ -1247,6 +1259,7 @@ const COVERED: [string, RegExp][] = [
 	["restore", /^restore \w: decided/],
 	["deactivation by hand", /^deactivate \w by hand$/],
 	["deactivation by hand over a block", /^deactivate \w by hand over a block/],
+	["block given the same reason", /over a block, then the reason of \w: 200/],
 	["owner deletion", /^customer delete \w: 200/],
 	["decision race", /^race \w+ \w \(decided\) with (un|re-en).*: 200/],
 	["admin race", /^concurrently .*: 200 and .*: 200/],
