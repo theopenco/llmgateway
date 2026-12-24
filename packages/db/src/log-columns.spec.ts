@@ -85,10 +85,7 @@ describe("fitLogColumns", () => {
 		expect(stored.errorDetails?.cause).toHaveLength(10_000);
 		expect(stored.errorDetails).toHaveProperty("message.length", 10_000);
 		expect(stored.errorDetails).toHaveProperty("nested.length", 10_000);
-		expect(stored.internalErrorDetails).toHaveProperty(
-			"responseText.length",
-			10_000,
-		);
+		expect(stored.internalErrorDetails?.responseText).toHaveLength(10_000);
 	});
 
 	it.each(["stop", "client_error"])(

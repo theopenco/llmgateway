@@ -2985,7 +2985,11 @@ export const log = snakeCase.table(
 		// own key. Internal only: must never be exposed through public API routes
 		// or the UI. Kept by the retention cleanup.
 		internalErrorDetails: json().$type<
-			z.infer<typeof errorDetails> | { failedKeyAttempts: FailedKeyAttempt[] }
+			| z.infer<typeof errorDetails>
+			// The absent fields stay readable without narrowing.
+			| ({ failedKeyAttempts: FailedKeyAttempt[] } & Partial<
+					Record<keyof z.infer<typeof errorDetails>, undefined>
+			  >)
 		>(),
 		cost: real(),
 		inputCost: real(),
