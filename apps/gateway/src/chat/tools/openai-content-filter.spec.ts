@@ -1,15 +1,32 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+	afterEach,
+	beforeEach,
+	describe,
+	expect,
+	it,
+	vi,
+	type MockInstance,
+} from "vitest";
 
 import {
 	findManagedProviderKey,
+	getContentFilterSettings,
 	hasManagedProviderCredential,
 } from "@/lib/cached-queries.js";
+import { resetModerationSettingsWarning } from "@/lib/moderation-settings.js";
+import { requestLogContext } from "@/lib/request-log-context.js";
 
 import { encryptProviderKeyForStorage } from "@llmgateway/actions";
 import { redisClient } from "@llmgateway/cache";
 import { logger } from "@llmgateway/logger";
+import {
+	DEFAULT_CONTENT_FILTER_SETTINGS,
+	type ContentFilterSettings,
+} from "@llmgateway/shared";
 
 import { resetContentFilterCredentialCooldowns } from "./content-filter-credential.js";
+import { classifyContentFilterError } from "./content-filter-error.js";
+import { ContentFilterRequestState } from "./content-filter-request-state.js";
 import {
 	MODERATION_CACHE_TTL_SECONDS,
 	moderationCacheKey,
@@ -26,6 +43,7 @@ import {
 
 import type * as CachedQueries from "@/lib/cached-queries.js";
 import type { InferSelectModel, providerKey } from "@llmgateway/db";
+import type { BaseMessage } from "@llmgateway/models";
 
 // These cases cover the env credential path. Without this, a managed key left
 // in the worker's DB or Redis cache by another spec file silently wins.
@@ -33,6 +51,7 @@ vi.mock("@/lib/cached-queries.js", async (importOriginal) => ({
 	...(await importOriginal<typeof CachedQueries>()),
 	hasManagedProviderCredential: vi.fn(async () => false),
 	findManagedProviderKey: vi.fn(async () => undefined),
+	getContentFilterSettings: vi.fn(async () => DEFAULT_CONTENT_FILTER_SETTINGS),
 }));
 
 describe("buildOpenAIContentFilterTextInput", () => {
@@ -958,10 +977,14 @@ describe("checkOpenAIContentFilter", () => {
 					status: 503,
 					errorKind: "upstream_5xx",
 					error: ENVOY_RESET,
-					attempt: 1,
-					retrying: true,
+					outcome: { openai: "recovered" },
+					failedCalls: 0,
+					failedAttempts: 1,
+					errorCounts: { "upstream_5xx:503": 1 },
+					keysTried: ["env:0"],
 				}),
 			);
+			expect(warnSpy).toHaveBeenCalledTimes(1);
 		});
 
 		it("retries a thrown connection reset once", async () => {
@@ -1013,14 +1036,16 @@ describe("checkOpenAIContentFilter", () => {
 					message: ENVOY_RESET,
 				},
 			]);
-			expect(warnSpy).toHaveBeenCalledTimes(1);
+			expect(warnSpy).not.toHaveBeenCalled();
 			expect(errorSpy).toHaveBeenCalledTimes(1);
 			expect(errorSpy).toHaveBeenCalledWith(
 				"gateway_content_filter_error",
 				expect.objectContaining({
 					errorKind: "upstream_5xx",
-					attempt: 2,
-					retrying: false,
+					outcome: { openai: "failed" },
+					failedCalls: 1,
+					failedAttempts: 2,
+					errorCounts: { "upstream_5xx:503": 2 },
 				}),
 			);
 		});
@@ -1373,6 +1398,9 @@ describe("moderation throughput", () => {
 			async () => false,
 		);
 		vi.mocked(findManagedProviderKey).mockImplementation(async () => undefined);
+		vi.mocked(getContentFilterSettings).mockImplementation(
+			async () => DEFAULT_CONTENT_FILTER_SETTINGS,
+		);
 		if (originalOpenAIKey === undefined) {
 			delete process.env.LLM_OPENAI_API_KEY;
 		} else {
@@ -1411,13 +1439,13 @@ describe("moderation throughput", () => {
 			expect(result.errors).toEqual([]);
 			expect(result.results).toHaveLength(1);
 			expect(errorSpy).not.toHaveBeenCalled();
+			expect(warnSpy).toHaveBeenCalledTimes(1);
 			expect(warnSpy).toHaveBeenCalledWith(
 				"gateway_content_filter_error",
 				expect.objectContaining({
 					status: 429,
-					attempt: 1,
-					retrying: true,
-					switchingCredential: true,
+					outcome: { openai: "recovered" },
+					keysTried: ["key-a", "key-b"],
 				}),
 			);
 			expect(
@@ -1482,19 +1510,16 @@ describe("moderation throughput", () => {
 				}),
 			]);
 			expect(errorSpy).not.toHaveBeenCalled();
-			expect(
-				warnSpy.mock.calls
-					.filter(([event]) => event === "gateway_content_filter_error")
-					.map(([, payload]) => {
-						const { attempt, retrying, switchingCredential } =
-							payload as Record<string, unknown>;
-						return { attempt, retrying, switchingCredential };
-					}),
-			).toEqual([
-				{ attempt: 1, retrying: true, switchingCredential: false },
-				{ attempt: 2, retrying: true, switchingCredential: false },
-				{ attempt: 3, retrying: false, switchingCredential: undefined },
-			]);
+			expect(warnSpy).toHaveBeenCalledTimes(1);
+			expect(warnSpy).toHaveBeenCalledWith(
+				"gateway_content_filter_error",
+				expect.objectContaining({
+					outcome: { openai: "failed" },
+					failedCalls: 1,
+					failedAttempts: 3,
+					errorCounts: { "upstream_4xx:429": 3 },
+				}),
+			);
 		});
 
 		it("still retries a 5xx from the key it switched to", async () => {
@@ -1574,6 +1599,505 @@ describe("moderation throughput", () => {
 			expect(result.errors).toEqual([
 				expect.objectContaining({ kind: "upstream_4xx", status: 429 }),
 			]);
+		});
+	});
+
+	describe("rate limits shared by one request", () => {
+		const IMAGES = 12;
+		const MANY_IMAGES: BaseMessage[] = [
+			{
+				role: "user",
+				content: [
+					{ type: "text", text: "look at these" },
+					...Array.from({ length: IMAGES }, (_, index) => ({
+						type: "image_url" as const,
+						image_url: { url: `https://example.com/${index}.png` },
+					})),
+				],
+			},
+		];
+		const RATE_LIMIT_HEADERS = {
+			"x-ratelimit-limit-requests": "500",
+			"x-ratelimit-remaining-requests": "0",
+			"x-ratelimit-reset-requests": "30s",
+			"x-ratelimit-limit-tokens": "10000",
+			"x-ratelimit-remaining-tokens": "9000",
+			"x-ratelimit-reset-tokens": "6ms",
+		};
+		let warnSpy: MockInstance<typeof logger.warn>;
+		let errorSpy: MockInstance<typeof logger.error>;
+
+		function saveStopRule(stopRateLimitedModeration: boolean | undefined) {
+			vi.mocked(getContentFilterSettings).mockResolvedValue({
+				...DEFAULT_CONTENT_FILTER_SETTINGS,
+				stopRateLimitedModeration,
+			} as ContentFilterSettings);
+		}
+
+		beforeEach(() => {
+			resetModerationSettingsWarning();
+			saveStopRule(true);
+			warnSpy = vi.spyOn(logger, "warn").mockImplementation(() => {});
+			errorSpy = vi.spyOn(logger, "error").mockImplementation(() => {});
+			vi.mocked(hasManagedProviderCredential).mockResolvedValue(true);
+			vi.mocked(findManagedProviderKey).mockImplementation(
+				async (_provider, options) => {
+					const excluded = options?.excludedKeyIds ?? new Set();
+					const id = ["key-a", "key-b"].find((key) => !excluded.has(key));
+					return id ? managedKey(id) : undefined;
+				},
+			);
+		});
+
+		function isText(init: RequestInit | undefined): boolean {
+			return typeof bodyInput(init)[0] === "string";
+		}
+
+		/** `reply` answers; image calls wait until the text call has ended. */
+		function imagesAfterText(
+			reply: (key: string, init: RequestInit | undefined) => Response,
+		) {
+			let textEnded: () => void = () => {};
+			const afterText = new Promise<void>((resolve) => {
+				textEnded = resolve;
+			});
+			const fetchSpy = vi
+				.spyOn(globalThis, "fetch")
+				.mockImplementation(async (_input, init) => {
+					if (!isText(init)) {
+						await afterText;
+					}
+					return reply(bearer(init)!.slice("Bearer token-".length), init);
+				});
+			return {
+				fetchSpy,
+				onTextCheck: () => textEnded(),
+				keys: () =>
+					fetchSpy.mock.calls.map(([, init]) =>
+						bearer(init)!.slice("Bearer token-".length),
+					),
+			};
+		}
+
+		it("stops retrying the other images once every key is rate limited", async () => {
+			const { keys, onTextCheck } = imagesAfterText((key) =>
+				rateLimited({
+					...RATE_LIMIT_HEADERS,
+					"retry-after": "30",
+					"x-request-id": `req-${key}`,
+					"x-ratelimit-reset-requests": key === "key-a" ? "30s" : "31s",
+				}),
+			);
+
+			const result = await checkOpenAIContentFilter(
+				MANY_IMAGES,
+				CONTEXT,
+				undefined,
+				{ onTextCheck },
+			);
+
+			// Every image keeps its first attempt; only the text call found a
+			// second key to try.
+			expect(keys()).toHaveLength(IMAGES + 2);
+			expect(keys().filter((key) => key === "key-b")).toHaveLength(1);
+			expect(result.flagged).toBe(false);
+			expect(result.errors).toHaveLength(IMAGES + 1);
+			expect(
+				result.errors.every(
+					({ kind, status }) => kind === "upstream_4xx" && status === 429,
+				),
+			).toBe(true);
+
+			expect(errorSpy).not.toHaveBeenCalled();
+			expect(warnSpy).toHaveBeenCalledTimes(1);
+			const [event, payload] = warnSpy.mock.calls[0]!;
+			expect(event).toBe("gateway_content_filter_error");
+			expect(payload).toMatchObject({
+				...CONTEXT,
+				provider: "openai",
+				mode: "openai",
+				status: 429,
+				upstreamRequestId: "req-key-a",
+				errorKind: "upstream_4xx",
+				errorCode: "rate_limit_exceeded",
+				outcome: { openai: "failed" },
+				failedCalls: IMAGES + 1,
+				failedAttempts: IMAGES + 2,
+				stoppedCalls: IMAGES,
+				inputType: "image",
+				errorCounts: { "upstream_4xx:429": IMAGES + 2 },
+				keysTried: ["key-a", "key-b"],
+				rateLimits: {
+					"key-a": {
+						limitRequests: "500",
+						remainingRequests: "0",
+						resetRequests: "30s",
+						limitTokens: "10000",
+						remainingTokens: "9000",
+						resetTokens: "6ms",
+					},
+					"key-b": expect.objectContaining({ resetRequests: "31s" }),
+				},
+			});
+			expect(JSON.stringify(payload)).not.toContain("token-key");
+		});
+
+		it.each([
+			["off", () => saveStopRule(false)],
+			["missing from an older cached value", () => saveStopRule(undefined)],
+			[
+				"unreadable",
+				() =>
+					vi
+						.mocked(getContentFilterSettings)
+						.mockRejectedValue(new Error("settings down")),
+			],
+			[
+				"not read in time",
+				() =>
+					vi
+						.mocked(getContentFilterSettings)
+						.mockImplementation(async () => await new Promise(() => {})),
+			],
+		])(
+			"tries both keys for every call while the setting is %s",
+			async (_name, set) => {
+				set();
+				// The second key takes images again before its retry-after is over.
+				let textEnded = false;
+				const { keys, onTextCheck } = imagesAfterText((key, init) => {
+					textEnded ||= !isText(init);
+					return key === "key-b" && textEnded
+						? moderationResponse([{ violence: 0.9 }])
+						: rateLimited({ "retry-after": "30" });
+				});
+
+				const result = await checkOpenAIContentFilter(
+					MANY_IMAGES,
+					CONTEXT,
+					undefined,
+					{ onTextCheck },
+				);
+
+				expect(keys()).toHaveLength(2 * (IMAGES + 1));
+				expect(result.results).toHaveLength(IMAGES);
+				expect(result.errors).toHaveLength(1);
+				expect(result.flagged).toBe(true);
+				expect(
+					warnSpy.mock.calls.find(
+						([event]) => event === "gateway_content_filter_error",
+					)![1],
+				).not.toHaveProperty("stoppedCalls");
+			},
+		);
+
+		it("still moves every image to a key that is free", async () => {
+			const { keys, onTextCheck } = imagesAfterText((key, init) =>
+				key === "key-a"
+					? rateLimited({ "retry-after": "30" })
+					: moderationResponse(isText(init) ? [{}] : [{ violence: 0.9 }]),
+			);
+
+			const result = await checkOpenAIContentFilter(
+				MANY_IMAGES,
+				CONTEXT,
+				undefined,
+				{ onTextCheck },
+			);
+
+			expect(keys()).toHaveLength(2 * (IMAGES + 1));
+			expect(result.errors).toEqual([]);
+			expect(result.results).toHaveLength(IMAGES + 1);
+			expect(result.flagged).toBe(true);
+			expect(warnSpy).toHaveBeenCalledTimes(1);
+			expect(warnSpy.mock.calls[0]![1]).toMatchObject({
+				outcome: { openai: "recovered" },
+				failedCalls: 0,
+				failedAttempts: IMAGES + 1,
+			});
+		});
+
+		it("still waits for a key that is free again within the longest pause", async () => {
+			// Every call meets a 429 on both keys, then waits and gets its verdict.
+			const tries = new Map<string, number>();
+			const fetchSpy = vi
+				.spyOn(globalThis, "fetch")
+				.mockImplementation(async (_input, init) => {
+					const input = JSON.stringify(bodyInput(init));
+					const count = (tries.get(input) ?? 0) + 1;
+					tries.set(input, count);
+					return count < 3
+						? rateLimited({ "retry-after-ms": "300" })
+						: moderationResponse([isText(init) ? {} : { violence: 0.9 }]);
+				});
+
+			const result = await checkOpenAIContentFilter(MANY_IMAGES, CONTEXT);
+
+			expect(fetchSpy).toHaveBeenCalledTimes(3 * (IMAGES + 1));
+			expect(result.errors).toEqual([]);
+			expect(result.flagged).toBe(true);
+		});
+
+		it("still retries a 429 without a retry-after", async () => {
+			const { keys, onTextCheck } = imagesAfterText(() => rateLimited());
+
+			await checkOpenAIContentFilter(MANY_IMAGES, CONTEXT, undefined, {
+				onTextCheck,
+			});
+
+			expect(keys()).toHaveLength(3 * (IMAGES + 1));
+		});
+
+		it("skips first attempts only when the request already knows every key is limited", async () => {
+			const fetchSpy = vi
+				.spyOn(globalThis, "fetch")
+				.mockImplementation(async () => rateLimited({ "retry-after": "30" }));
+			const contentFilter = new ContentFilterRequestState();
+			const release = contentFilter.hold();
+			const check = async (kind: "text" | "image") =>
+				await checkOpenAIContentFilter(MANY_IMAGES, CONTEXT, undefined, {
+					kinds: [kind],
+				});
+
+			await requestLogContext.run(
+				{ logged: false, contentFilter },
+				async () => {
+					await check("text");
+					expect(fetchSpy).toHaveBeenCalledTimes(2);
+					const images = await check("image");
+					expect(fetchSpy).toHaveBeenCalledTimes(2);
+					expect(images.errors).toHaveLength(IMAGES);
+					expect(images.errors[0]).toMatchObject({
+						kind: "upstream_4xx",
+						status: 429,
+						inputType: "image",
+					});
+				},
+			);
+			expect(warnSpy).not.toHaveBeenCalled();
+			release();
+			expect(warnSpy).toHaveBeenCalledTimes(1);
+			expect(warnSpy.mock.calls[0]![1]).toMatchObject({
+				inputType: "image",
+				failedCalls: IMAGES + 1,
+				stoppedCalls: IMAGES,
+			});
+
+			// Another request asks the keys again.
+			await check("text");
+			expect(fetchSpy.mock.calls.length).toBeGreaterThan(2);
+		});
+
+		it("takes no turn for a retry it stops", async () => {
+			let turns = 0;
+			vi.mocked(findManagedProviderKey).mockImplementation(
+				async (_provider, options) => {
+					const id = ["key-a", "key-b"].find(
+						(key) => !options?.excludedKeyIds?.has(key),
+					);
+					if (id && options?.advanceRoundRobin !== false) {
+						turns++;
+					}
+					return id ? managedKey(id) : undefined;
+				},
+			);
+			const { keys, onTextCheck } = imagesAfterText(() =>
+				rateLimited({ "retry-after": "30" }),
+			);
+
+			await checkOpenAIContentFilter(MANY_IMAGES, CONTEXT, undefined, {
+				onTextCheck,
+			});
+
+			expect(keys()).toHaveLength(IMAGES + 2);
+			expect(turns).toBe(IMAGES + 2);
+		});
+
+		/** A request that already met a 429 on both keys. */
+		function limitedRequest() {
+			const contentFilter = new ContentFilterRequestState();
+			const { rateLimits, errors } = contentFilter;
+			for (const key of ["key-a", "key-b"]) {
+				rateLimits.record(key, 30_000, {
+					context: CONTEXT,
+					error: classifyContentFilterError({ source: "openai", status: 429 }),
+					payload: { status: 429 },
+				});
+			}
+			return {
+				rateLimits,
+				stopped: vi.spyOn(errors, "callStopped"),
+				check: async (content: string) =>
+					await requestLogContext.run(
+						{ logged: false, contentFilter },
+						async () =>
+							await checkOpenAIContentFilter(
+								[{ role: "user", content }],
+								CONTEXT,
+							),
+					),
+			};
+		}
+
+		it("does not stop when a key came free during the lookup", async () => {
+			const { rateLimits, stopped, check } = limitedRequest();
+			vi.mocked(findManagedProviderKey).mockImplementation(async () => {
+				// The verdict of another call of the same request.
+				rateLimits.callSent("key-a")(true);
+				return managedKey("key-a");
+			});
+			const fetchSpy = vi
+				.spyOn(globalThis, "fetch")
+				.mockImplementation(async () => moderationResponse([{}]));
+
+			const result = await check("came free");
+
+			expect(stopped).not.toHaveBeenCalled();
+			expect(fetchSpy).toHaveBeenCalledTimes(1);
+			expect(result.errors).toEqual([]);
+		});
+
+		it("never stops on a key that came free at any step up to the stop", async () => {
+			vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+				moderationResponse([{}]),
+			);
+			let stops = 0;
+			let calls = 0;
+			for (let steps = 0; steps < 40; steps++) {
+				const { rateLimits, stopped, check } = limitedRequest();
+				let isFree = false;
+				let wasFreeAtStop = false;
+				stopped.mockImplementation(() => {
+					wasFreeAtStop = isFree;
+				});
+				let armed = false;
+				vi.mocked(findManagedProviderKey).mockImplementation(async () => {
+					if (!armed) {
+						armed = true;
+						// The verdict arrives this many microtasks after the lookup.
+						void (async () => {
+							for (let step = 0; step < steps; step++) {
+								await Promise.resolve();
+							}
+							rateLimits.callSent("key-a")(true);
+							isFree = true;
+						})();
+					}
+					return managedKey("key-a");
+				});
+
+				const result = await check(`step ${steps}`);
+
+				expect(wasFreeAtStop, `after ${steps} steps`).toBe(false);
+				if (result.errors.length > 0) {
+					stops++;
+				} else {
+					calls++;
+				}
+			}
+			// The verdict came before the stop in some runs and after it in others.
+			expect(stops).toBeGreaterThan(0);
+			expect(calls).toBeGreaterThan(0);
+		});
+
+		it("does not stop while another call on a rate-limited key is underway", async () => {
+			const { rateLimits, stopped, check } = limitedRequest();
+			let answer: (response: Response) => void = () => {};
+			const fetchSpy = vi
+				.spyOn(globalThis, "fetch")
+				.mockImplementationOnce(
+					async () =>
+						await new Promise<Response>((resolve) => {
+							answer = resolve;
+						}),
+				)
+				.mockImplementation(async () => moderationResponse([{}]));
+			// It was let through while a key was free, which then answered 429 too.
+			rateLimits.callSent("key-a")(true);
+			vi.mocked(findManagedProviderKey).mockImplementationOnce(async () => {
+				rateLimits.record("key-a", 30_000, {
+					context: CONTEXT,
+					error: classifyContentFilterError({ source: "openai", status: 429 }),
+					payload: { status: 429 },
+				});
+				return managedKey("key-a");
+			});
+			const first = check("first");
+			await vi.waitFor(() => expect(fetchSpy).toHaveBeenCalledTimes(1));
+
+			const second = await check("second");
+			expect(fetchSpy).toHaveBeenCalledTimes(2);
+			expect(second.errors).toEqual([]);
+
+			answer(moderationResponse([{}]));
+			expect((await first).errors).toEqual([]);
+			expect(stopped).not.toHaveBeenCalled();
+		});
+
+		it("does not wait for a key that refused the call", async () => {
+			vi.mocked(findManagedProviderKey).mockImplementation(
+				async (_provider, options) => {
+					const excluded = options?.excludedKeyIds ?? new Set();
+					const id = ["key-a", "key-b"].find((key) => !excluded.has(key));
+					return id
+						? {
+								...managedKey(id),
+								trafficScope: id === "key-a" ? "internal" : "all",
+							}
+						: undefined;
+				},
+			);
+			const { keys, onTextCheck } = imagesAfterText((key, init) =>
+				key === "key-b"
+					? rateLimited({ "retry-after": "30" })
+					: Response.json(
+							{ error: { message: "refused", input: isText(init) } },
+							{ status: 402 },
+						),
+			);
+
+			await checkOpenAIContentFilter(MANY_IMAGES, CONTEXT, undefined, {
+				onTextCheck,
+			});
+
+			expect(keys().filter((key) => key === "key-b")).toHaveLength(1);
+		});
+
+		it("accepts a 429 without rate-limit headers", async () => {
+			vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+				rateLimited({ "retry-after": "30", "x-ratelimit-limit-tokens": "" }),
+			);
+
+			await checkOpenAIContentFilter(
+				[{ role: "user", content: "no headers" }],
+				CONTEXT,
+			);
+
+			expect(warnSpy).toHaveBeenCalledTimes(1);
+			expect(warnSpy.mock.calls[0]![1]).not.toHaveProperty("rateLimits");
+		});
+
+		it("logs an error when one of several calls ends in an error", async () => {
+			const { onTextCheck } = imagesAfterText((_key, init) => {
+				if (isText(init)) {
+					return moderationResponse([{}]);
+				}
+				return String(init?.body).includes("/0.png")
+					? new Response("unavailable", { status: 503 })
+					: rateLimited({ "retry-after": "30" });
+			});
+
+			await checkOpenAIContentFilter(MANY_IMAGES, CONTEXT, undefined, {
+				onTextCheck,
+			});
+
+			expect(warnSpy).not.toHaveBeenCalled();
+			expect(errorSpy).toHaveBeenCalledTimes(1);
+			expect(errorSpy.mock.calls[0]![1]).toMatchObject({
+				errorKind: "upstream_5xx",
+				outcome: { openai: "partial" },
+				failedCalls: IMAGES,
+			});
 		});
 	});
 

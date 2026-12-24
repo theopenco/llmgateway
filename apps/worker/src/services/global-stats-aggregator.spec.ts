@@ -54,6 +54,8 @@ describe("global stats aggregation", () => {
 		providerMarginPercent?: number;
 		cached?: boolean;
 		providerKeyId?: string;
+		apiOrigin?: "moderations";
+		internalErrorDetails?: (typeof log.$inferInsert)["internalErrorDetails"];
 	}) =>
 		db.insert(log).values({
 			requestId: `global-stats-request-${randomUUID()}`,
@@ -66,6 +68,8 @@ describe("global stats aggregation", () => {
 			providerMarginPercent: values.providerMarginPercent,
 			cached: values.cached ?? false,
 			providerKeyId: values.providerKeyId,
+			apiOrigin: values.apiOrigin,
+			internalErrorDetails: values.internalErrorDetails,
 			promptTokens: "10",
 			completionTokens: "20",
 			totalTokens: values.totalTokens ?? "30",
@@ -480,5 +484,66 @@ describe("global stats aggregation", () => {
 		expect(
 			(await readModelStats()).reduce((sum, row) => sum + row.requestCount, 0),
 		).toBe(3);
+	});
+
+	test("books a moderation request's failed attempts on the keys that failed", async () => {
+		const failedKeyId = `global-stats-failed-key-${suffix}`;
+		const lastKeyId = `global-stats-last-key-${suffix}`;
+		await insertLog({
+			organizationId: ids.paygOrgId,
+			projectId: ids.paygProjectId,
+			usedMode: "credits",
+			cost: 0.01,
+			providerKeyId: lastKeyId,
+			apiOrigin: "moderations",
+			internalErrorDetails: {
+				failedKeyAttempts: [
+					{ providerKeyId: failedKeyId, finishReason: "upstream_error" },
+				],
+			},
+		});
+		// The failed key also served a request of its own.
+		await insertLog({
+			organizationId: ids.paygOrgId,
+			projectId: ids.paygProjectId,
+			usedMode: "credits",
+			cost: 0.02,
+			providerKeyId: failedKeyId,
+			apiOrigin: "moderations",
+		});
+
+		await aggregate();
+		await db.transaction((tx) =>
+			aggregateProviderKeyWindowIntoStats(tx, WINDOW_START, HOUR_MS, true),
+		);
+
+		for (const table of [
+			globalProviderKeyModelStats,
+			globalHourlyProviderKeyModelStats,
+		]) {
+			const rows = await db
+				.select()
+				.from(table)
+				.where(eq(table.usedModel, ids.model));
+			expect(rows).toHaveLength(2);
+			expect(
+				rows.find((row) => row.providerKeyId === failedKeyId),
+			).toMatchObject({
+				requestCount: 2,
+				nonStreamedCount: 2,
+				completedCount: 1,
+				errorCount: 1,
+				upstreamErrorCount: 1,
+				gatewayErrorCount: 0,
+				cost: 0.02,
+			});
+			expect(rows.find((row) => row.providerKeyId === lastKeyId)).toMatchObject(
+				{ requestCount: 1, errorCount: 0, cost: 0.01 },
+			);
+		}
+		// The totals still count requests, not attempts.
+		expect(
+			(await readModelStats()).reduce((sum, row) => sum + row.requestCount, 0),
+		).toBe(2);
 	});
 });

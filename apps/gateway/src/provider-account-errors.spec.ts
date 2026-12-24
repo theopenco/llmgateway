@@ -289,6 +289,11 @@ describe("provider account errors on non-chat endpoints", () => {
 		return last;
 	}
 
+	/** Moderations keep a request's attempts in one row, the others in one each. */
+	function rowsForTwoKeys(endpoint: EndpointCase) {
+		return endpoint.name === "moderations" ? 1 : 2;
+	}
+
 	it("keeps the 403 for a requested voice the platform key cannot use", async () => {
 		await seedPlatformKeys("elevenlabs");
 
@@ -383,7 +388,7 @@ describe("provider account errors on non-chat endpoints", () => {
 			expect(res.retryAfter).toBe("17");
 			expect(res.shouldRetry).toBeNull();
 
-			const log = await finalLog(2);
+			const log = await finalLog(rowsForTwoKeys(endpoint));
 			expect(log.hasError).toBe(true);
 			expect(log.finishReason).toBe("upstream_error");
 			expect(log.errorDetails?.statusCode).toBe(429);
@@ -404,7 +409,7 @@ describe("provider account errors on non-chat endpoints", () => {
 			expect(res.shouldRetry).toBe("false");
 			expect(res.retryAfter).toBeNull();
 
-			const log = await finalLog(2);
+			const log = await finalLog(rowsForTwoKeys(endpoint));
 			expect(log.finishReason).toBe("gateway_error");
 			expect(log.errorDetails?.statusCode).toBe(401);
 		});
@@ -443,7 +448,7 @@ describe("provider account errors on non-chat endpoints", () => {
 				expect(res.retryAfter).toBe(retryAfter);
 				expect(res.shouldRetry).toBe(shouldRetry);
 
-				const log = await finalLog(2);
+				const log = await finalLog(rowsForTwoKeys(endpoint));
 				expect(log.errorDetails?.statusCode).toBe(reply.status);
 				expect(log.errorDetails?.responseText).toContain(reply.message);
 			},
@@ -504,7 +509,7 @@ describe("provider account errors on non-chat endpoints", () => {
 			expect(attempts).toEqual(tokens);
 			expect(res.status, res.text).toBe(400);
 			expect(res.text).toContain(BAD_REQUEST_TEXT);
-			const log = await finalLog(2);
+			const log = await finalLog(rowsForTwoKeys(endpoint));
 			expect(log.finishReason).toBe("client_error");
 		});
 

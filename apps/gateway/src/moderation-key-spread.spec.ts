@@ -603,6 +603,32 @@ describe("spreading OpenAI moderation over the managed keys", () => {
 			expect(getContentFilterSettings).toHaveBeenCalledOnce();
 		});
 
+		it("spreads and stops together once both settings are on", async () => {
+			await storeSetting({
+				spreadModerationKeys: true,
+				stopRateLimitedModeration: true,
+			});
+			await seedKey("first", 0);
+			await seedKey("second", 1);
+			await seedKey("third", 2);
+			const failing: Record<string, Answer> = {
+				first: { status: 429, retryAfter: 60 },
+			};
+			const attempts = observeUpstream(failing);
+			// A free key is left, so nothing stops and the turns stay even.
+			expect(await filter(7)).toEqual(Array(7).fill(true));
+			expect(countOf(attempts, "first")).toBe(1);
+			expect(
+				Math.abs(countOf(attempts, "second") - countOf(attempts, "third")),
+			).toBeLessThanOrEqual(1);
+
+			failing.second = { status: 429, retryAfter: 60 };
+			failing.third = { status: 429, retryAfter: 60 };
+			attempts.length = 0;
+			expect(await filter()).toEqual([false]);
+			expect([...attempts].sort()).toEqual(["first", "second", "third"]);
+		});
+
 		it("learns a rate limit from /v1/moderations", async () => {
 			await spreadOn();
 			await seedKey("first", 0);

@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
 
-import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+
+import { cleanupExpiredLogData, resetLogRetentionCursor } from "@/worker.js";
 
 import {
 	and,
@@ -15,7 +17,13 @@ import {
 	user,
 } from "@llmgateway/db";
 
-import { refreshCurrentHourStats } from "./project-stats-aggregator.js";
+import {
+	formatUTCTimestamp,
+	recalculateBucket,
+	refreshCurrentHourStats,
+} from "./project-stats-aggregator.js";
+
+import type { FailedKeyAttempt } from "@llmgateway/db";
 
 describe("provider key hourly stats aggregation", () => {
 	// Fresh ids per test: the shared test database is not reset between runs, so
@@ -36,9 +44,17 @@ describe("provider key hourly stats aggregation", () => {
 		cached?: boolean;
 		hasError?: boolean;
 		unifiedFinishReason?: string;
+		createdAt?: Date;
+		failedKeyAttempts?: FailedKeyAttempt[];
+		apiOrigin?: "moderations" | "chat-completions";
 	}) =>
 		db.insert(log).values({
 			requestId: `pk-stats-request-${randomUUID()}`,
+			createdAt: values.createdAt,
+			apiOrigin: values.apiOrigin ?? "chat-completions",
+			internalErrorDetails: values.failedKeyAttempts && {
+				failedKeyAttempts: values.failedKeyAttempts,
+			},
 			organizationId: ids.orgId,
 			projectId: ids.projectId,
 			apiKeyId: ids.apiKeyId,
@@ -208,6 +224,121 @@ describe("provider key hourly stats aggregation", () => {
 		const stats = await readStats();
 		expect(stats!.requestCount).toBe(1);
 		expect(Number(stats!.cost)).toBeCloseTo(0.04, 6);
+	});
+
+	describe("moderation requests that tried several keys", () => {
+		const keyId = (name: string) => `pk-stats-${name}-${suffix}`;
+
+		const readKey = async (name: string) => {
+			const row = await db.query.providerKeyHourlyStats.findFirst({
+				where: { providerKeyId: { eq: keyId(name) } },
+			});
+			return (
+				row && {
+					requests: row.requestCount,
+					errors: row.errorCount,
+					gateway: row.gatewayErrorCount,
+					upstream: row.upstreamErrorCount,
+					cost: Number(row.cost),
+				}
+			);
+		};
+
+		const failed = (
+			name: string,
+			finishReason: FailedKeyAttempt["finishReason"] = "upstream_error",
+		) => ({ providerKeyId: keyId(name), finishReason });
+
+		afterEach(async () => {
+			vi.unstubAllEnvs();
+			for (const name of ["first", "second", "third"]) {
+				await db
+					.delete(providerKeyHourlyStats)
+					.where(eq(providerKeyHourlyStats.providerKeyId, keyId(name)));
+			}
+		});
+
+		test("books each failed attempt on the key that failed", async () => {
+			// Recovered on the third key.
+			await insertLog({
+				apiOrigin: "moderations",
+				providerKeyId: keyId("third"),
+				cost: 0.01,
+				failedKeyAttempts: [failed("first"), failed("second", "gateway_error")],
+			});
+			// Failed on both keys: the row stands for the second one.
+			await insertLog({
+				apiOrigin: "moderations",
+				providerKeyId: keyId("second"),
+				cost: 0,
+				hasError: true,
+				unifiedFinishReason: "upstream_error",
+				failedKeyAttempts: [failed("first")],
+			});
+
+			// Twice: a bucket is replaced, never added to itself.
+			await refreshCurrentHourStats();
+			await refreshCurrentHourStats();
+
+			expect(await readKey("first")).toEqual({
+				requests: 2,
+				errors: 2,
+				gateway: 0,
+				upstream: 2,
+				cost: 0,
+			});
+			expect(await readKey("second")).toEqual({
+				requests: 2,
+				errors: 2,
+				gateway: 1,
+				upstream: 1,
+				cost: 0,
+			});
+			expect(await readKey("third")).toEqual({
+				requests: 1,
+				errors: 0,
+				gateway: 0,
+				upstream: 0,
+				cost: 0.01,
+			});
+		});
+
+		test("still counts them once the retention cleanup has been over the row", async () => {
+			const hour = new Date("2020-01-01T05:00:00Z");
+			await insertLog({
+				apiOrigin: "moderations",
+				providerKeyId: keyId("second"),
+				cost: 0,
+				createdAt: hour,
+				failedKeyAttempts: [failed("first")],
+			});
+			vi.stubEnv("ENABLE_DATA_RETENTION_CLEANUP", "true");
+			resetLogRetentionCursor();
+			await cleanupExpiredLogData();
+			const [row] = await db
+				.select()
+				.from(log)
+				.where(eq(log.projectId, ids.projectId));
+			expect(row.dataRetentionCleanedUp).toBe(true);
+
+			await recalculateBucket([ids.projectId], formatUTCTimestamp(hour));
+
+			expect(await readKey("first")).toMatchObject({ requests: 1, errors: 1 });
+			expect(await readKey("second")).toMatchObject({ requests: 1, errors: 0 });
+		});
+
+		test("leaves the other endpoints alone: they have a row per attempt", async () => {
+			await insertLog({
+				providerKeyId: keyId("second"),
+				cost: 0,
+				failedKeyAttempts: [failed("first")],
+			});
+
+			await refreshCurrentHourStats();
+
+			expect(await readKey("first")).toBeUndefined();
+			expect(await readKey("second")).toMatchObject({ requests: 1, errors: 0 });
+		});
 	});
 
 	test("keeps per-project rows separate for a shared credential", async () => {

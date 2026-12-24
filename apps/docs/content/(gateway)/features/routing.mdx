@@ -202,6 +202,11 @@ serve a call, and other endpoints keep their order. OpenAI's limits apply to
 each organization and project, so spreading helps only when the keys belong to
 different ones.
 
+A second setting on that page, also off by default, ends the content filter's
+OpenAI calls for a request once every key has answered it with a `429` and none
+is free again within two seconds. It saves calls but can cost a verdict that a
+further try would still have got. It does not apply to `/v1/moderations`.
+
 ### Dedicated credentials
 
 A platform-managed key can be dedicated to specific organizations. Those
@@ -961,6 +966,8 @@ Each provider attempt creates its own log entry. Failed attempts that were retri
 - **`retriedByLogId`** — the ID of the final successful log entry
 
 This allows you to distinguish between unrecovered failures and failures that were transparently recovered via retry. In the dashboard, retried logs display a "Retried" badge with a link to the successful log.
+
+[`/v1/moderations`](/features/moderations) is different: a request writes one log entry. When an attempt failed, the entry lists the failed attempts and the one that succeeded under `routingMetadata.routing`.
 
 ### Impact on Provider Health
 

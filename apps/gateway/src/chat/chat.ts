@@ -407,6 +407,7 @@ import {
 	runContentFilterClassifier,
 	type ContentFilterCheckResult,
 } from "./tools/content-filter-classifier.js";
+import { getContentFilterRequestState } from "./tools/content-filter-request-state.js";
 import { convertImagesToBase64 } from "./tools/convert-images-to-base64.js";
 import { countInputImages } from "./tools/count-input-images.js";
 import { createLogEntry } from "./tools/create-log-entry.js";
@@ -619,6 +620,7 @@ import {
 import {
 	type AnthropicThinkingTextState,
 	type AnthropicToolSearchState,
+	type StreamNoticeState,
 	transformStreamingToOpenai,
 } from "./tools/transform-streaming-to-openai.js";
 import { validateFreeModelUsage } from "./tools/validate-free-model-usage.js";
@@ -10320,9 +10322,12 @@ chat.openapi(completions, async (c) => {
 				streamResponse: (pipe) =>
 					streamSSE(c, async (sseStream) => {
 						let eventId = 0;
-						await pipe(async (data) => {
-							await sseStream.writeSSE({ data, id: String(eventId++) });
-						});
+						// Later rounds start after this handler has returned.
+						await getContentFilterRequestState({}).holdWhile(
+							pipe(async (data) => {
+								await sseStream.writeSSE({ data, id: String(eventId++) });
+							}),
+						);
 					}),
 			});
 			if (loopResponse) {
@@ -13123,6 +13128,7 @@ chat.openapi(completions, async (c) => {
 					GoogleThoughtSignatureState
 				>();
 				const anthropicThinkingText: AnthropicThinkingTextState = new Map();
+				const streamNotices: StreamNoticeState = {};
 				let sawUpstreamDoneSentinel = false;
 				let sawProviderTerminalEvent = false;
 				let sawOpenAiResponsesDoneEvent = false;
@@ -13912,6 +13918,7 @@ chat.openapi(completions, async (c) => {
 										googleToolCallIndices,
 										anthropicThinkingText,
 										thinkingProvider: thinkingProvider(),
+										streamNotices,
 									},
 								);
 

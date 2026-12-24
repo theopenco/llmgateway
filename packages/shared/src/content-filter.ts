@@ -359,6 +359,9 @@ export const contentFilterSettingsSchema = z.object({
 	// Whether OpenAI moderation calls, `/v1/moderations` included, start at a
 	// different eligible platform key each time and skip a rate-limited one.
 	spreadModerationKeys: z.boolean().default(false),
+	// Whether the filter stops calling OpenAI for a request once every key has
+	// answered it with a 429 whose `retry-after` outlasts the longest pause.
+	stopRateLimitedModeration: z.boolean().default(false),
 	// Whether a text-only classifier (jev, internal) hands image parts to
 	// OpenAI moderation. Off leaves images unmoderated.
 	moderateImages: z.boolean().default(true),
@@ -523,6 +526,7 @@ export function toEuContentFilterSettings(
 		shadowClassifiers: [],
 		decidingFailureFallback: "off",
 		spreadModerationKeys: false,
+		stopRateLimitedModeration: false,
 		moderateImages: false,
 		preserveFlaggedPayloads: false,
 		preserveFlaggedPayloadsEnterprise: false,

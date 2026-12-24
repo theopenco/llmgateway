@@ -33,6 +33,7 @@ const LATEST_HOUR = new Date("2026-06-15T11:00:00Z");
 const insertLog = (
 	createdAt: Date,
 	providerKeyId: string | null = "backfill-key",
+	values: Partial<typeof log.$inferInsert> = {},
 ) =>
 	db.insert(log).values({
 		requestId: randomUUID(),
@@ -55,6 +56,7 @@ const insertLog = (
 		dataRetentionCleanedUp: true,
 		messages: null,
 		content: null,
+		...values,
 	});
 
 const readProviderStats = () =>
@@ -274,6 +276,61 @@ describe("provider-key global stats backfill", () => {
 		expect((await readProviderStats())[0].requestCount).toBe(2);
 		await processClosedHours();
 		expect((await readProviderStats())[0].requestCount).toBe(2);
+	});
+
+	test("rebuilds a day whose moderation rows were written in both ways", async () => {
+		const failed = {
+			apiOrigin: "moderations",
+			hasError: true,
+			unifiedFinishReason: "upstream_error",
+			cost: 0,
+		} as const;
+		// Before: a row per attempt, each on the first key the request tried.
+		await insertLog(new Date("2026-06-14T10:30:00Z"), "first-key", failed);
+		await insertLog(new Date("2026-06-14T10:30:00Z"), "first-key", {
+			apiOrigin: "moderations",
+		});
+		// Since: one row on the last key, first counted without its earlier key.
+		const requestId = randomUUID();
+		await insertLog(new Date("2026-06-14T12:30:00Z"), "last-key", {
+			apiOrigin: "moderations",
+			requestId,
+		});
+		await processClosedHours();
+		await db
+			.update(log)
+			.set({
+				internalErrorDetails: {
+					failedKeyAttempts: [
+						{ providerKeyId: "first-key", finishReason: "upstream_error" },
+					],
+				},
+			})
+			.where(eq(log.requestId, requestId));
+		const counts = async () =>
+			Object.fromEntries(
+				(await readProviderStats()).map((row) => [
+					row.providerKeyId,
+					[row.requestCount, row.errorCount, row.cost],
+				]),
+			);
+		expect(await counts()).toEqual({
+			"first-key": [2, 1, 0.25],
+			"last-key": [1, 0, 0.25],
+		});
+
+		// The next day's rebuild, once and only once per row.
+		await db
+			.update(globalAggregationState)
+			.set({ lastSafetyNetDay: null })
+			.where(eq(globalAggregationState.id, "provider-key-model"));
+		await processClosedHours();
+		await processClosedHours();
+
+		expect(await counts()).toEqual({
+			"first-key": [3, 2, 0.25],
+			"last-key": [1, 0, 0.25],
+		});
 	});
 
 	test("waits for attributed traffic and skips earlier unattributed history", async () => {

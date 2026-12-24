@@ -136,6 +136,26 @@ describe("insertLog in EU mode", () => {
 		expect(published.internalErrorDetails).toBeUndefined();
 	});
 
+	it("keeps the platform keys that failed before the row's own", async () => {
+		const internalErrorDetails = {
+			failedKeyAttempts: [
+				{ providerKeyId: "key-a", finishReason: "upstream_error" as const },
+			],
+		};
+		await insertLog(
+			baseLogData({
+				usedProvider: "openai",
+				errorDetails: { ...promptEcho },
+				internalErrorDetails,
+			}),
+			{ retentionLevel: "retain" },
+		);
+
+		const published = publishToQueue.mock.calls[0][1] as LogInsertData;
+		expect(published.errorDetails).toEqual(statusOnly);
+		expect(published.internalErrorDetails).toEqual(internalErrorDetails);
+	});
+
 	it("keeps only the status in a stealth provider's internal details", async () => {
 		await insertLog(
 			baseLogData({ usedProvider: "quartz", errorDetails: { ...promptEcho } }),

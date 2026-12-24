@@ -7,9 +7,10 @@ import {
 } from "@/lib/content-filter-settings.js";
 import { createTestUser, deleteAll } from "@/testing.js";
 
-import { db } from "@llmgateway/db";
+import { db, eq, sql, tables } from "@llmgateway/db";
 import { providers } from "@llmgateway/models";
 import {
+	CONTENT_FILTER_SETTING_ID,
 	DEFAULT_IMAGE_SAFETY_SETTINGS,
 	DEFAULT_VIDEO_SAFETY_SETTINGS,
 	defaultChildSafetyReviewSettings,
@@ -117,6 +118,7 @@ describe("admin content filter settings", () => {
 			internalScope: "full",
 			openaiScope: "full",
 			spreadModerationKeys: false,
+			stopRateLimitedModeration: false,
 			moderateImages: true,
 			moderateEmbeddings: false,
 			blockGroups: null,
@@ -248,6 +250,77 @@ describe("admin content filter settings", () => {
 		await save({ spreadModerationKeys: false });
 		expect((await getContentFilterSettings()).spreadModerationKeys).toBe(false);
 		expect((await save({ spreadModerationKeys: "on" })).status).toBe(400);
+	});
+
+	test("stops rate-limited moderation only once saved, and keeps it when a save omits it", async () => {
+		const save = (extra: Record<string, unknown>) =>
+			app.request("/admin/settings/content-filter", {
+				method: "PUT",
+				headers: { Cookie: cookie, "Content-Type": "application/json" },
+				body: JSON.stringify({
+					enabled: true,
+					providerIds: [],
+					sampleRatePercent: 100,
+					enforce: false,
+					enforceEnterprise: false,
+					...extra,
+				}),
+			});
+		const stored = async () =>
+			(await getContentFilterSettings()).stopRateLimitedModeration;
+
+		expect((await (await save({})).json()).stopRateLimitedModeration).toBe(
+			false,
+		);
+		const saved = await save({ stopRateLimitedModeration: true });
+		expect(saved.status).toBe(200);
+		expect((await saved.json()).stopRateLimitedModeration).toBe(true);
+		expect((await save({})).status).toBe(200);
+		expect(await stored()).toBe(true);
+		await save({ stopRateLimitedModeration: false });
+		expect(await stored()).toBe(false);
+		expect((await save({ stopRateLimitedModeration: "on" })).status).toBe(400);
+	});
+
+	test("a save waits for the one before it, so it cannot revert its fields", async () => {
+		const save = (extra: Record<string, unknown>) =>
+			app.request("/admin/settings/content-filter", {
+				method: "PUT",
+				headers: { Cookie: cookie, "Content-Type": "application/json" },
+				body: JSON.stringify({
+					enabled: true,
+					providerIds: [],
+					sampleRatePercent: 100,
+					enforce: false,
+					enforceEnterprise: false,
+					...extra,
+				}),
+			});
+		expect((await save({})).status).toBe(200);
+
+		// Another save, written but not committed while this one arrives.
+		const pending = await db.transaction(async (tx) => {
+			await tx.execute(
+				sql`SELECT pg_advisory_xact_lock(hashtext(${`system-setting:${CONTENT_FILTER_SETTING_ID}`}))`,
+			);
+			const value = {
+				...(await getContentFilterSettings()),
+				stopRateLimitedModeration: true,
+			};
+			await tx
+				.update(tables.systemSetting)
+				.set({ value: JSON.stringify(value) })
+				.where(eq(tables.systemSetting.id, CONTENT_FILTER_SETTING_ID));
+			const saving = Promise.resolve(save({ spreadModerationKeys: true }));
+			await new Promise((resolve) => setTimeout(resolve, 300));
+			return { saving };
+		});
+		expect((await pending.saving).status).toBe(200);
+
+		expect(await getContentFilterSettings()).toMatchObject({
+			stopRateLimitedModeration: true,
+			spreadModerationKeys: true,
+		});
 	});
 
 	test("sets, keeps and clears the child-safety block and image gate bars", async () => {

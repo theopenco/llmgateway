@@ -1,3 +1,4 @@
+import { ContentFilterRequestState } from "@/chat/tools/content-filter-request-state.js";
 import {
 	isDetachedInternalRequest,
 	isInternalApiOrigin,
@@ -72,8 +73,14 @@ export const rejectionLogMiddleware: MiddlewareHandler<ServerTypes> = async (
 		return await next();
 	}
 
-	await requestLogContext.run({ logged: false }, async () => {
-		await next();
+	const contentFilter = new ContentFilterRequestState();
+	const releaseContentFilter = contentFilter.hold();
+	await requestLogContext.run({ logged: false, contentFilter }, async () => {
+		try {
+			await next();
+		} finally {
+			releaseContentFilter();
+		}
 		if (
 			requestLogContext.getStore()?.logged ||
 			c.res.status < 400 ||

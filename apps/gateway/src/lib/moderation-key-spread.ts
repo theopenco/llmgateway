@@ -10,18 +10,12 @@ import {
 	type ResolvePlatformCredentialOptions,
 } from "@/chat/tools/resolve-platform-credential.js";
 
-import { logger } from "@llmgateway/logger";
 import { getProviderEnvVar } from "@llmgateway/models";
 
 import { isKeyHealthy, isTrackedKeyHealthy } from "./api-key-health.js";
-import { getContentFilterSettings } from "./cached-queries.js";
 
 /** Longest a `retry-after` keeps a key out of its turn, against a bogus header. */
 const MAX_SKIP_MS = 24 * 60 * 60 * 1000;
-
-/** A moderation call never waits longer than this for the setting. */
-const SETTING_TIMEOUT_MS = 100;
-const SETTING_WARNING_INTERVAL_MS = 60_000;
 
 /**
  * OpenAI keys whose moderation 429 named a `retry-after`, by when it ends
@@ -31,49 +25,11 @@ const SETTING_WARNING_INTERVAL_MS = 60_000;
 const rateLimitedUntil = new Map<string, number>();
 /** Next turn per env var, as each variant's keys are a pool of their own. */
 const envTurns = new Map<string, number>();
-let lastSettingWarningAt: number | undefined;
 
 /** Test hook: forget every rate limit and turn. */
 export function resetModerationKeySpread(): void {
 	rateLimitedUntil.clear();
 	envTurns.clear();
-	lastSettingWarningAt = undefined;
-}
-
-/**
- * The `spreadModerationKeys` admin setting. A cached value from before it
- * existed is off, and so is a setting that cannot be read in time: moderation
- * then keeps the usual key order instead of failing or waiting. Read it once per
- * moderation call and pass the answer to the helpers below, retries included.
- */
-export async function isModerationKeySpreadEnabled(): Promise<boolean> {
-	let timer: ReturnType<typeof setTimeout> | undefined;
-	try {
-		const settings = await Promise.race([
-			getContentFilterSettings(),
-			new Promise<never>((_, reject) => {
-				timer = setTimeout(
-					() => reject(new Error("Content filter settings timed out")),
-					SETTING_TIMEOUT_MS,
-				);
-			}),
-		]);
-		return settings.spreadModerationKeys === true;
-	} catch (error) {
-		const now = Date.now();
-		if (
-			lastSettingWarningAt === undefined ||
-			now - lastSettingWarningAt >= SETTING_WARNING_INTERVAL_MS
-		) {
-			lastSettingWarningAt = now;
-			logger.warn("Moderation key spread setting unavailable; treated as off", {
-				error,
-			});
-		}
-		return false;
-	} finally {
-		clearTimeout(timer);
-	}
 }
 
 /** Id the content filter also gives an env key; a variant's keys are others. */

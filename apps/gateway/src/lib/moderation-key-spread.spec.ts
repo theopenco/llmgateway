@@ -1,62 +1,15 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 
-import { logger } from "@llmgateway/logger";
-import { DEFAULT_CONTENT_FILTER_SETTINGS } from "@llmgateway/shared";
-
-import { getContentFilterSettings } from "./cached-queries.js";
 import {
 	getRateLimitedModerationKeyIds,
-	isModerationKeySpreadEnabled,
 	markModerationKeyRateLimited,
 	resetModerationKeySpread,
 } from "./moderation-key-spread.js";
-
-import type * as CachedQueries from "./cached-queries.js";
-
-vi.mock("./cached-queries.js", async (importOriginal) => ({
-	...(await importOriginal<typeof CachedQueries>()),
-	getContentFilterSettings: vi.fn(),
-}));
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 afterEach(() => {
 	resetModerationKeySpread();
-	vi.useRealTimers();
-	vi.restoreAllMocks();
-});
-
-describe("isModerationKeySpreadEnabled", () => {
-	it("is off by default and for a cached value without the field", async () => {
-		const settings = vi.mocked(getContentFilterSettings);
-		settings.mockResolvedValue(DEFAULT_CONTENT_FILTER_SETTINGS);
-		expect(await isModerationKeySpreadEnabled()).toBe(false);
-
-		const old: Partial<typeof DEFAULT_CONTENT_FILTER_SETTINGS> = {
-			...DEFAULT_CONTENT_FILTER_SETTINGS,
-		};
-		delete old.spreadModerationKeys;
-		settings.mockResolvedValue(old as typeof DEFAULT_CONTENT_FILTER_SETTINGS);
-		expect(await isModerationKeySpreadEnabled()).toBe(false);
-	});
-
-	it("is off, with a warning, when the setting cannot be read", async () => {
-		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
-		vi.mocked(getContentFilterSettings).mockRejectedValue(new Error("down"));
-		expect(await isModerationKeySpreadEnabled()).toBe(false);
-		expect(await isModerationKeySpreadEnabled()).toBe(false);
-		expect(warn).toHaveBeenCalledOnce();
-	});
-
-	it("is off when the setting does not answer in time", async () => {
-		vi.useFakeTimers();
-		vi.spyOn(logger, "warn").mockImplementation(() => {});
-		vi.mocked(getContentFilterSettings).mockReturnValue(new Promise(() => {}));
-		const settled = vi.fn();
-		void isModerationKeySpreadEnabled().then(settled);
-		await vi.advanceTimersByTimeAsync(100);
-		expect(settled).toHaveBeenCalledExactlyOnceWith(false);
-	});
 });
 
 describe("rate-limited moderation keys", () => {

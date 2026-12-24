@@ -201,9 +201,19 @@ the verdict, and `applyLowTrustImageGate` marks the deciding evaluation blocked
 (`lowTrustImageBlock`). Callers with image inputs pass the `imageRequest` argument.
 
 Every classifier fails open. OpenAI moderation retries a network error or 5xx
-once, and a 429 twice on another key when one exists, logging retried attempts
-at `warn`; a rejected internal-only key is swapped once. Final failures log at `contentFilterErrorLogLevel`: `warn` for a 4xx
-other than 401/403, else `error`. Each moderation call rotates over every
+once, and a 429 twice on another key when one exists; a rejected internal-only
+key is swapped once. With `stopRateLimitedModeration` (admin content filter
+setting, off by default: it can cost a verdict), no attempt starts while every
+key has answered 429 in this request and none is free again within the longest
+retry pause; await nothing between that check and the stop, or a key can come
+free unseen. A shadow keeps rate limits of its own, so it never stops the
+deciding check. That decision and the one `gateway_content_filter_error` line per
+request live in
+`ContentFilterRequestState` (`chat/tools/content-filter-request-state.ts`):
+classifier code records failures there, holds it while calls run, and never logs
+them itself. The line is an `error` when a final failure is one by
+`contentFilterErrorLogLevel` (all but a 4xx other than 401/403), else `warn`.
+Each moderation call rotates over every
 managed OpenAI key (`rotateEveryCall`), whatever its selection strategy; text
 verdicts are cached per chunk in Redis
 (`apps/gateway/src/chat/tools/moderation-cache.ts`),
@@ -211,6 +221,8 @@ keyed by an org-scoped HMAC, never the text.
 
 ## Logging, streaming, shutdown
 
+- `/v1/moderations` writes one log row per request, with its attempts in `routingMetadata.routing`; other endpoints write one per attempt, linked by `retriedByLogId`. The row is booked on the last key; the worker adds the earlier failed attempts to the per-key rollups (`apps/worker/src/services/retried-moderation-attempts.ts`) from `internalErrorDetails.failedKeyAttempts`, which is internal and survives the retention cleanup; attempts on env keys stay uncounted. The `gateway_moderations_error` line names every failed key.
+- OpenAI's rate-limit headers are our own limits: only in log lines (`gateway_content_filter_error`, `gateway_moderations_error`), never in a response or a `log` row.
 - Pass `{ retentionLevel }` to every `insertLog` call; the one-argument form drops payloads for retaining orgs.
 - Log a pre-provider rejection in `chat.ts` with `logGatewayRejection` before throwing; `app.onError` writes no log.
 - Import `streamSSE` from `apps/gateway/src/lib/pending-work.ts`, not `hono/streaming`, so graceful shutdown waits for the billing tail.

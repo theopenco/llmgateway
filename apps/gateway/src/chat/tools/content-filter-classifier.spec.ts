@@ -7,6 +7,7 @@ import {
 	runShadowContentFilters,
 	withShadowVerdicts,
 } from "./content-filter-classifier.js";
+import { ModerationRateLimits } from "./content-filter-request-state.js";
 
 import type * as OpenAIContentFilter from "./openai-content-filter.js";
 import type { TieredContentFilterPlan } from "./tiered-content-filter.js";
@@ -660,9 +661,14 @@ describe("shadow classifiers", () => {
 			"openai",
 			"internal",
 		]);
+		// Each with rate limits of its own.
+		const shadowContext = {
+			...CONTEXT,
+			rateLimits: expect.any(ModerationRateLimits),
+		};
 		expect(checkOpenAI).toHaveBeenCalledWith(
 			TEXT_MESSAGES,
-			CONTEXT,
+			shadowContext,
 			undefined,
 			{
 				scope: "full",
@@ -670,9 +676,12 @@ describe("shadow classifiers", () => {
 		);
 		expect(checkInternal).toHaveBeenCalledWith(
 			TEXT_MESSAGES,
-			CONTEXT,
+			shadowContext,
 			undefined,
 			"latest_turn",
+		);
+		expect(checkOpenAI.mock.calls[0]![1].rateLimits).not.toBe(
+			checkInternal.mock.calls[0]![1].rateLimits,
 		);
 		expect(checkJev).not.toHaveBeenCalled();
 	});

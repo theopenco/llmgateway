@@ -2886,6 +2886,14 @@ export const LOG_ERROR_CATEGORIES = [
 
 export type LogErrorCategory = (typeof LOG_ERROR_CATEGORIES)[number];
 
+/** A failed attempt that has no log row of its own. */
+export interface FailedKeyAttempt {
+	/** `provider_key.id`, which outlives a change of the token. */
+	providerKeyId: string;
+	/** As `unified_finish_reason` would have it. */
+	finishReason: "upstream_error" | "gateway_error";
+}
+
 export interface RoutingMetadataBase {
 	availableProviders?: string[];
 	selectedProvider?: string;
@@ -3013,9 +3021,17 @@ export const log = snakeCase.table(
 		errorCategory: text().$type<LogErrorCategory>(),
 		errorDetails: json().$type<z.infer<typeof errorDetails>>(),
 		// Raw upstream error for stealth providers, whose public-facing
-		// errorDetails are redacted to hide the underlying platform. Internal
-		// only: must never be exposed through public API routes or the UI.
-		internalErrorDetails: json().$type<z.infer<typeof errorDetails>>(),
+		// errorDetails are redacted to hide the underlying platform; or the
+		// platform keys that failed a `/v1/moderations` request before the row's
+		// own key. Internal only: must never be exposed through public API routes
+		// or the UI. Kept by the retention cleanup.
+		internalErrorDetails: json().$type<
+			| z.infer<typeof errorDetails>
+			// The absent fields stay readable without narrowing.
+			| ({ failedKeyAttempts: FailedKeyAttempt[] } & Partial<
+					Record<keyof z.infer<typeof errorDetails>, undefined>
+			  >)
+		>(),
 		cost: real(),
 		inputCost: real(),
 		outputCost: real(),

@@ -126,13 +126,18 @@ async function hasInternalOnlyCredential(
  * `spreadPastIds` (the `spreadModerationKeys` setting) gives the eligible
  * credentials equal turns, passing over these rate-limited ones while a healthy
  * one is free.
+ *
+ * Pass `advanceRoundRobin: false` to only ask which credential is available.
  */
 export async function resolveContentFilterCredential(
 	provider: ProviderId,
 	path: string,
 	selectionScope: string,
 	avoidIds: ReadonlySet<string> = new Set(),
-	options: { spreadPastIds?: ReadonlySet<string> } = {},
+	options: {
+		spreadPastIds?: ReadonlySet<string>;
+		advanceRoundRobin?: boolean;
+	} = {},
 ): Promise<ContentFilterCredential> {
 	const defaultBaseUrl = getProviderDefaultBaseUrl(provider) ?? "";
 	const buildUrl = (baseUrl: string) => `${baseUrl.replace(/\/+$/, "")}${path}`;
@@ -151,6 +156,7 @@ export async function resolveContentFilterCredential(
 			excludedKeyIds,
 			rotateEveryCall: true,
 			spreadEvenly: options.spreadPastIds !== undefined,
+			advanceRoundRobin: options.advanceRoundRobin,
 			traffic: "internal",
 			filter,
 		});
@@ -183,7 +189,10 @@ export async function resolveContentFilterCredential(
 	const envCount = readsEnvironment
 		? getEnvKeyCount(getProviderEnvVar(provider))
 		: 0;
-	const envStart = readsEnvironment ? envRotation++ : 0;
+	const envStart = envRotation;
+	if (readsEnvironment && options.advanceRoundRobin !== false) {
+		envRotation++;
+	}
 	const findFreeEnv = (
 		excluded: ReadonlySet<string>,
 	): ContentFilterCredential | undefined => {

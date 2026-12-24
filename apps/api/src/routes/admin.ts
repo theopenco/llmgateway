@@ -35,8 +35,8 @@ import {
 	getContentFilterSettings,
 	getEuContentFilterSettings,
 	listContentFilterProviders,
-	setContentFilterSettings,
 	setEuContentFilterSettings,
+	updateContentFilterSettings,
 } from "@/lib/content-filter-settings.js";
 import { resetLowBalanceBaseline } from "@/lib/credit-alerts.js";
 import {
@@ -6733,6 +6733,7 @@ const contentFilterSettingsResponseSchema = z
 		internalScope: z.enum(CONTENT_FILTER_INTERNAL_SCOPES),
 		openaiScope: z.enum(CONTENT_FILTER_INTERNAL_SCOPES),
 		spreadModerationKeys: z.boolean(),
+		stopRateLimitedModeration: z.boolean(),
 		moderateImages: z.boolean(),
 		moderateEmbeddings: z.boolean(),
 		blockGroups: z.array(z.enum(CONTENT_FILTER_BLOCK_GROUPS)).nullable(),
@@ -6795,6 +6796,7 @@ const updateContentFilterSettingsRoute = createRoute({
 						devPassEnforceProviderIds: z.array(z.string()).optional(),
 						moderateEmbeddings: z.boolean().optional(),
 						spreadModerationKeys: z.boolean().optional(),
+						stopRateLimitedModeration: z.boolean().optional(),
 						decidingFailureFallback: z
 							.enum(CONTENT_FILTER_FALLBACK_MODES)
 							.optional(),
@@ -6861,6 +6863,7 @@ function contentFilterSettingsResponse(settings: ContentFilterSettings) {
 		internalScope: settings.internalScope,
 		openaiScope: settings.openaiScope,
 		spreadModerationKeys: settings.spreadModerationKeys,
+		stopRateLimitedModeration: settings.stopRateLimitedModeration,
 		moderateImages: settings.moderateImages,
 		moderateEmbeddings: settings.moderateEmbeddings,
 		blockGroups: settings.blockGroups,
@@ -6893,14 +6896,15 @@ admin.openapi(getContentFilterSettingsRoute, async (c) => {
 
 admin.openapi(updateContentFilterSettingsRoute, async (c) => {
 	const input = c.req.valid("json");
-	const stored = await getContentFilterSettings();
-	const settings = await setContentFilterSettings({
+	const settings = await updateContentFilterSettings((stored) => ({
 		...input,
 		devPassEnforceProviderIds:
 			input.devPassEnforceProviderIds ?? stored.devPassEnforceProviderIds,
 		moderateEmbeddings: input.moderateEmbeddings ?? stored.moderateEmbeddings,
 		spreadModerationKeys:
 			input.spreadModerationKeys ?? stored.spreadModerationKeys,
+		stopRateLimitedModeration:
+			input.stopRateLimitedModeration ?? stored.stopRateLimitedModeration,
 		decidingFailureFallback:
 			input.decidingFailureFallback ?? stored.decidingFailureFallback,
 		decidingFailureFallbackGroups:
@@ -6935,7 +6939,7 @@ admin.openapi(updateContentFilterSettingsRoute, async (c) => {
 			input.lowTrustImageMinorsThreshold,
 			stored.lowTrustImageMinorsThreshold,
 		),
-	});
+	}));
 	return c.json(contentFilterSettingsResponse(settings));
 });
 

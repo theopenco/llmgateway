@@ -147,6 +147,11 @@ function takeThinkingText(
 	return text;
 }
 
+export interface StreamNoticeState {
+	/** The unknown-provider fallback was logged for this stream. */
+	unknownProvider?: boolean;
+}
+
 export function transformStreamingToOpenai(
 	usedProvider: Provider,
 	usedModel: string,
@@ -166,6 +171,8 @@ export function transformStreamingToOpenai(
 		 * differs from the response format (Claude on AWS Bedrock).
 		 */
 		thinkingProvider?: Provider;
+		/** One object per stream: keeps its notices to one log line each. */
+		streamNotices?: StreamNoticeState;
 	},
 ): any {
 	const thinkingText = options?.anthropicThinkingText;
@@ -2023,11 +2030,16 @@ export function transformStreamingToOpenai(
 		}
 
 		default: {
-			logger.warn("[streaming] Unknown provider using OpenAI fallback", {
-				provider: usedProvider,
-				model: usedModel,
-				dataKeys: Object.keys(data),
-			});
+			if (!options?.streamNotices?.unknownProvider) {
+				logger.warn("[streaming] Unknown provider using OpenAI fallback", {
+					provider: usedProvider,
+					model: usedModel,
+					dataKeys: Object.keys(data),
+				});
+				if (options?.streamNotices) {
+					options.streamNotices.unknownProvider = true;
+				}
+			}
 			transformedData = transformOpenaiStreaming(
 				data,
 				usedModel,

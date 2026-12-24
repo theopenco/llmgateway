@@ -72,6 +72,7 @@ export interface ContentFilterSettingsInput {
 	internalScope: "full" | "latest_turn";
 	openaiScope: "full" | "latest_turn";
 	spreadModerationKeys?: boolean;
+	stopRateLimitedModeration?: boolean;
 	moderateImages: boolean;
 	moderateEmbeddings: boolean;
 	blockGroups: ("csam" | "sexual" | "cyber")[] | null;

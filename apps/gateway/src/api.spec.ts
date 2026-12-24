@@ -5252,23 +5252,19 @@ describe("api", () => {
 				"Bearer sk-good-key",
 			]);
 
-			const logs = await waitForLogs(2);
-			const moderationLogs = logs.filter((log) => log.requestId === requestId);
-			expect(moderationLogs).toHaveLength(2);
-
-			const failedAttempt = moderationLogs.find((log) => log.hasError);
-			const successAttempt = moderationLogs.find((log) => !log.hasError);
-
-			expect(failedAttempt).toBeTruthy();
-			expect(failedAttempt?.finishReason).toBe("gateway_error");
-			expect(failedAttempt?.retried).toBe(true);
-			expect(failedAttempt?.retriedByLogId).toBe(successAttempt?.id);
-			expect(failedAttempt?.cost).toBe(0);
-
-			expect(successAttempt).toBeTruthy();
-			expect(successAttempt?.finishReason).toBe("stop");
-			expect(successAttempt?.content).toContain('"flagged":false');
-			expect(Number(successAttempt?.cost)).toBeCloseTo(0.00001, 8);
+			const logs = await waitForLogs(1);
+			expect(logs).toHaveLength(1);
+			const [log] = logs;
+			expect(log.requestId).toBe(requestId);
+			expect(log.hasError).toBe(false);
+			expect(log.retried).toBe(false);
+			expect(log.finishReason).toBe("stop");
+			expect(log.content).toContain('"flagged":false');
+			expect(Number(log.cost)).toBeCloseTo(0.00001, 8);
+			expect(log.routingMetadata?.routing).toMatchObject([
+				{ status_code: 401, succeeded: false },
+				{ status_code: 200, error_type: "none", succeeded: true },
+			]);
 		} finally {
 			fetchSpy.mockRestore();
 			resetKeyHealth();

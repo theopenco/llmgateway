@@ -1,6 +1,7 @@
 import { createRoute, OpenAPIHono, z } from "@hono/zod-openapi";
 import { HTTPException } from "hono/http-exception";
 
+import { buildRoutingAttempt } from "@/chat/tools/build-routing-attempt.js";
 import { createLogEntry } from "@/chat/tools/create-log-entry.js";
 import { extractCustomHeaders } from "@/chat/tools/extract-custom-headers.js";
 import { getFinishReasonFromError } from "@/chat/tools/get-finish-reason-from-error.js";
@@ -11,8 +12,13 @@ import {
 	buildDevPlanCreditLimitError,
 	getAvailableCredits,
 } from "@/chat/tools/resolve-provider-context.js";
-import { shouldRetryAlternateKey } from "@/chat/tools/retry-with-fallback.js";
+import {
+	getErrorType,
+	type RoutingAttempt,
+	shouldRetryAlternateKey,
+} from "@/chat/tools/retry-with-fallback.js";
 import { validateSource } from "@/chat/tools/validate-source.js";
+import { getApiKeyFingerprint } from "@/lib/api-key-fingerprint.js";
 import {
 	reportKeyError,
 	reportKeySuccess,
@@ -49,16 +55,24 @@ import { assertEuResidentCandidate } from "@/lib/eu-mode.js";
 import { extractApiToken } from "@/lib/extract-api-token.js";
 import { fetchProvider } from "@/lib/fetch-provider.js";
 import { throwIamException, validateRequestModelAccess } from "@/lib/iam.js";
-import { calculateDataStorageCost, insertLog } from "@/lib/logs.js";
+import {
+	calculateDataStorageCost,
+	insertLog,
+	recordProviderKeyUsageById,
+} from "@/lib/logs.js";
 import { formatUsedModelForDisplay } from "@/lib/model-response-id.js";
 import {
 	getExcludedModerationEnvIndices,
-	isModerationKeySpreadEnabled,
 	markModerationKeyRateLimited,
 	moderationEnvKeyId,
 	resolveModerationCredential,
 	resolvePassedOverModerationKey,
 } from "@/lib/moderation-key-spread.js";
+import { readModerationSettings } from "@/lib/moderation-settings.js";
+import {
+	type OpenAIRateLimitSnapshot,
+	readOpenAIRateLimitHeaders,
+} from "@/lib/openai-rate-limit-headers.js";
 import { assertOrganizationUsable } from "@/lib/organization-access.js";
 import { providerAccountErrorResponse } from "@/lib/provider-account-errors.js";
 import { clientSafetyIdentifierFields } from "@/lib/safety-identifier.js";
@@ -71,9 +85,11 @@ import {
 	getProviderHeaders,
 	getUpstreamRequestId,
 	createUpstreamClientRequestId,
+	providerKeyLabel,
 	readProviderKey,
 } from "@llmgateway/actions";
 import { shortid } from "@llmgateway/db";
+import { logger } from "@llmgateway/logger";
 import { models } from "@llmgateway/models";
 import { MODERATION_MODEL_ID } from "@llmgateway/shared";
 import { getClientIpFromRequest } from "@llmgateway/shared/client-ip";
@@ -84,7 +100,11 @@ import {
 } from "./rate-limit.js";
 
 import type { ServerTypes } from "@/vars.js";
-import type { InferSelectModel, tables } from "@llmgateway/db";
+import type {
+	FailedKeyAttempt,
+	InferSelectModel,
+	tables,
+} from "@llmgateway/db";
 import type { Context } from "hono";
 
 /**
@@ -283,6 +303,40 @@ async function assertCreditsAvailableForModeration(
 	}
 
 	throw new HTTPException(402, { message: insufficientCreditsMessage });
+}
+
+interface FailedModerationAttempt {
+	/** Provider key id, or `env:<index>`; never the key. */
+	keyId: string;
+	/** 0 when no response came back. */
+	status: number;
+	errorType: string;
+	upstreamClientRequestId?: string | null;
+	upstreamRequestId?: string | null;
+	/** Our limits at OpenAI: they stay on the log line, out of the log row. */
+	rateLimit?: OpenAIRateLimitSnapshot;
+}
+
+/**
+ * One line for a request whose failed attempts say more than its log row: a 429
+ * or a change of key. A single other failure is in the row already.
+ */
+function logFailedModerationAttempts(
+	ids: Record<
+		"requestId" | "organizationId" | "projectId" | "apiKeyId",
+		string
+	>,
+	attempts: FailedModerationAttempt[],
+	outcome: "recovered" | "failed" | "canceled",
+) {
+	const first = attempts[0];
+	if (
+		!first ||
+		(attempts.length === 1 && outcome === "failed" && first.status !== 429)
+	) {
+		return;
+	}
+	logger.warn("gateway_moderations_error", { ...ids, outcome, attempts });
 }
 
 export const moderations = new OpenAPIHono<ServerTypes>();
@@ -540,7 +594,7 @@ moderations.openapi(createModeration, async (c): Promise<any> => {
 			"",
 		);
 
-		spreadKeys = await isModerationKeySpreadEnabled();
+		({ spreadKeys } = await readModerationSettings());
 		const platformCredential = await resolveModerationCredential(spreadKeys, {
 			selectionScope: upstreamModel,
 			variant: envVariant,
@@ -571,7 +625,7 @@ moderations.openapi(createModeration, async (c): Promise<any> => {
 				"No API key set for provider. ",
 			);
 
-			spreadKeys = await isModerationKeySpreadEnabled();
+			({ spreadKeys } = await readModerationSettings());
 			const platformCredential = await resolveModerationCredential(spreadKeys, {
 				selectionScope: upstreamModel,
 				variant: envVariant,
@@ -661,7 +715,83 @@ moderations.openapi(createModeration, async (c): Promise<any> => {
 	// failing the request on the first bad key — mirroring the alternate-key
 	// retry in the chat completions route. Bounded by the number of configured
 	// keys: every tried index is excluded from re-selection.
-	const finalLogId = shortid();
+	//
+	// Unlike the other endpoints, a request writes one log row however many keys
+	// it tried; the attempts are in `routingMetadata.routing`.
+	const attempts: RoutingAttempt[] = [];
+	const failedAttempts: FailedModerationAttempt[] = [];
+	const recordAttempt = (
+		status: number,
+		errorType: string,
+		succeeded: boolean,
+	) => {
+		attempts.push(
+			buildRoutingAttempt(
+				"openai",
+				MODERATION_MODEL_ID,
+				status,
+				errorType,
+				succeeded,
+				{
+					apiKeyHash: usedToken ? getApiKeyFingerprint(usedToken) : undefined,
+					credentialSource: providerKey ? "byok" : "platform",
+					providerKeyId: providerKey?.id,
+					providerKeyLabel: providerKeyLabel(providerKey),
+				},
+			),
+		);
+	};
+	const currentKeyId = () =>
+		providerKey?.id ??
+		managedKey?.id ??
+		(envVarName
+			? moderationEnvKeyId(envVarName, configIndex)
+			: `env:${configIndex}`);
+	const recordFailedAttempt = (
+		status: number,
+		errorType: string,
+		details: Omit<FailedModerationAttempt, "keyId" | "status" | "errorType">,
+	) => {
+		recordAttempt(status, errorType, false);
+		failedAttempts.push({
+			keyId: currentKeyId(),
+			status,
+			errorType,
+			...details,
+		});
+	};
+	// A retried attempt has no row. Its use of the key's own caps is counted here,
+	// as `insertLog` does for a row; its failure goes to the worker's per-key
+	// stats through the row's internal details.
+	const failedKeyAttempts: FailedKeyAttempt[] = [];
+	const countRetriedAttempt = async (
+		providerKeyId: string | undefined,
+		finishReason: FailedKeyAttempt["finishReason"],
+	) => {
+		if (providerKeyId) {
+			failedKeyAttempts.push({ providerKeyId, finishReason });
+			await recordProviderKeyUsageById(providerKeyId, 0, MODERATION_MODEL_ID);
+		}
+	};
+	// The key and attempts of the row, read once the last attempt has ended.
+	const attemptLogFields = () => ({
+		providerKeyId: providerKey?.id ?? managedKey?.id ?? null,
+		routingMetadata: attempts.length > 0 ? { routing: attempts } : null,
+		internalErrorDetails:
+			failedKeyAttempts.length > 0 ? { failedKeyAttempts } : null,
+	});
+	const logFailedAttempts = (outcome: "recovered" | "failed" | "canceled") => {
+		logFailedModerationAttempts(
+			{
+				requestId,
+				organizationId: project.organizationId,
+				projectId: apiKey.projectId,
+				apiKeyId: apiKey.id,
+			},
+			failedAttempts,
+			outcome,
+		);
+	};
 	const triedEnvIndices = new Set<number>();
 	const triedManagedKeyIds = new Set<string>();
 	const rotateToNextCredential = async (): Promise<boolean> => {
@@ -787,12 +917,23 @@ moderations.openapi(createModeration, async (c): Promise<any> => {
 				const isCanceled =
 					error instanceof Error && error.name === "AbortError";
 				const isTimeout = isTimeoutError(error);
-				const willRetry = !isCanceled && (await rotateToNextCredential());
+				if (!isCanceled) {
+					recordFailedAttempt(
+						0,
+						isTimeout ? "upstream_timeout" : "network_error",
+						{ upstreamClientRequestId },
+					);
+				}
+				if (!isCanceled && (await rotateToNextCredential())) {
+					await countRetriedAttempt(failedKeyId, "upstream_error");
+					continue;
+				}
 
+				logFailedAttempts(isCanceled ? "canceled" : "failed");
 				await insertLog(
 					{
 						...baseLogEntry,
-						id: willRetry ? shortid() : finalLogId,
+						...attemptLogFields(),
 						upstreamClientRequestId,
 						duration,
 						timeToFirstToken: null,
@@ -840,15 +981,9 @@ moderations.openapi(createModeration, async (c): Promise<any> => {
 						),
 						cached: false,
 						toolResults: null,
-						retried: willRetry,
-						retriedByLogId: willRetry ? finalLogId : null,
 					},
 					{ retentionLevel },
 				);
-
-				if (willRetry) {
-					continue;
-				}
 
 				if (isCanceled) {
 					return c.json(
@@ -917,32 +1052,48 @@ moderations.openapi(createModeration, async (c): Promise<any> => {
 					);
 				}
 				if (upstreamResponse.status === 429 && !providerKey) {
-					const limitedKeyId =
-						managedKey?.id ??
-						(envVarName && moderationEnvKeyId(envVarName, configIndex));
-					if (limitedKeyId) {
-						markModerationKeyRateLimited(
-							limitedKeyId,
-							parseRetryAfterMs(upstreamResponse.headers),
-						);
-					}
+					markModerationKeyRateLimited(
+						currentKeyId(),
+						parseRetryAfterMs(upstreamResponse.headers),
+					);
 				}
 
 				const finishReason = getFinishReasonFromError(
 					upstreamResponse.status,
 					upstreamText,
 				);
-				const willRetry =
+				recordFailedAttempt(
+					upstreamResponse.status,
+					getErrorType(upstreamResponse.status),
+					{
+						upstreamClientRequestId,
+						upstreamRequestId,
+						rateLimit:
+							upstreamResponse.status === 429
+								? readOpenAIRateLimitHeaders(upstreamResponse.headers)
+								: undefined,
+					},
+				);
+				if (
 					shouldRetryAlternateKey(
 						finishReason,
 						upstreamResponse.status,
 						upstreamText,
-					) && (await rotateToNextCredential());
+					) &&
+					(await rotateToNextCredential())
+				) {
+					await countRetriedAttempt(
+						failedKeyId,
+						finishReason === "gateway_error" ? finishReason : "upstream_error",
+					);
+					continue;
+				}
 
+				logFailedAttempts("failed");
 				await insertLog(
 					{
 						...baseLogEntry,
-						id: willRetry ? shortid() : finalLogId,
+						...attemptLogFields(),
 						upstreamClientRequestId,
 						upstreamRequestId,
 						duration,
@@ -987,15 +1138,9 @@ moderations.openapi(createModeration, async (c): Promise<any> => {
 						),
 						cached: false,
 						toolResults: null,
-						retried: willRetry,
-						retriedByLogId: willRetry ? finalLogId : null,
 					},
 					{ retentionLevel },
 				);
-
-				if (willRetry) {
-					continue;
-				}
 
 				const accountError = providerAccountErrorResponse({
 					provider: "openai",
@@ -1038,10 +1183,15 @@ moderations.openapi(createModeration, async (c): Promise<any> => {
 				reportTrackedKeySuccess(succeededKeyId);
 			}
 
+			// A first try that works leaves the row as it is.
+			if (attempts.length > 0) {
+				recordAttempt(upstreamResponse.status, "none", true);
+				logFailedAttempts("recovered");
+			}
 			await insertLog(
 				{
 					...baseLogEntry,
-					id: finalLogId,
+					...attemptLogFields(),
 					upstreamClientRequestId,
 					upstreamRequestId,
 					duration,

@@ -4,10 +4,11 @@ import { isCancellationError, isTimeoutError } from "@/lib/timeout-config.js";
 import { logger } from "@llmgateway/logger";
 import { INTERNAL_CLASSIFIER_MODEL } from "@llmgateway/shared";
 
+import { classifyContentFilterError } from "./content-filter-error.js";
 import {
-	classifyContentFilterError,
-	logContentFilterError,
-} from "./content-filter-error.js";
+	getContentFilterRequestState,
+	type ContentFilterRequestState,
+} from "./content-filter-request-state.js";
 import {
 	buildLatestTurnModerationText,
 	buildOpenAIContentFilterTextInput,
@@ -90,27 +91,22 @@ export function toInternalModerationResult(
 	};
 }
 
-function logInternalError(
+function recordInternalError(
+	state: ContentFilterRequestState,
 	context: GatewayContentFilterContext,
 	error: ContentFilterModerationError,
 	payload: Record<string, unknown>,
 	thrown?: unknown,
 	level?: "error" | "warn",
 ) {
-	logContentFilterError(
-		"internal",
-		"internal",
-		context,
-		error,
-		payload,
-		thrown,
-		level,
-	);
+	const failure = { context, error, payload, thrown };
+	state.errors.attemptFailed(failure);
+	state.errors.callFailed(failure, level);
 }
 
 /**
  * One classify call. Null when the shared time budget ran out: the caller
- * logs that once for the whole check.
+ * records that once for the whole check.
  */
 async function classifyPrompt(
 	url: string,
@@ -118,6 +114,7 @@ async function classifyPrompt(
 	context: GatewayContentFilterContext,
 	signal: AbortSignal,
 	requestSignal: AbortSignal | undefined,
+	state: ContentFilterRequestState,
 ): Promise<
 	| { verdict: InternalClassifyResponse }
 	| { error: ContentFilterModerationError }
@@ -152,7 +149,7 @@ async function classifyPrompt(
 				response: json,
 				badResponse: response.ok,
 			});
-			logInternalError(context, error, {
+			recordInternalError(state, context, error, {
 				durationMs: Date.now() - startTime,
 				status: response.status,
 				statusText: response.statusText,
@@ -171,7 +168,7 @@ async function classifyPrompt(
 				badResponse: true,
 				message: "classifier truncated the prompt",
 			});
-			logInternalError(context, error, {
+			recordInternalError(state, context, error, {
 				durationMs: Date.now() - startTime,
 				status: response.status,
 				truncated: true,
@@ -183,7 +180,7 @@ async function classifyPrompt(
 		if (requestSignal?.aborted || isCancellationError(thrown)) {
 			throw thrown;
 		}
-		// The budget is shared across chunks; the caller logs it once.
+		// The budget is shared across chunks; the caller records it once.
 		if (isTimeoutError(thrown)) {
 			return null;
 		}
@@ -192,7 +189,8 @@ async function classifyPrompt(
 			inputType: "text",
 			error: thrown,
 		});
-		logInternalError(
+		recordInternalError(
+			state,
 			context,
 			error,
 			{ durationMs: Date.now() - startTime, timeout: false },
@@ -229,6 +227,19 @@ export async function checkInternalContentFilter(
 	context: GatewayContentFilterContext,
 	requestSignal?: AbortSignal,
 	scope: ContentFilterInternalScope = "full",
+): Promise<InternalContentFilterCheckResult> {
+	const state = getContentFilterRequestState(context);
+	return await state.holdWhile(
+		classifyMessages(messages, context, requestSignal, scope, state),
+	);
+}
+
+async function classifyMessages(
+	messages: BaseMessage[],
+	context: GatewayContentFilterContext,
+	requestSignal: AbortSignal | undefined,
+	scope: ContentFilterInternalScope,
+	state: ContentFilterRequestState,
 ): Promise<InternalContentFilterCheckResult> {
 	const startTime = Date.now();
 	const baseUrl = getInternalContentFilterUrl();
@@ -267,7 +278,7 @@ export async function checkInternalContentFilter(
 				prompts
 					.slice(i, i + INTERNAL_MODERATION_CONCURRENCY)
 					.map((prompt) =>
-						classifyPrompt(url, prompt, context, signal, requestSignal),
+						classifyPrompt(url, prompt, context, signal, requestSignal, state),
 					),
 			)),
 		);
@@ -288,7 +299,8 @@ export async function checkInternalContentFilter(
 			timeout: true,
 		});
 		errors.push(timeoutError);
-		logInternalError(
+		recordInternalError(
+			state,
 			context,
 			timeoutError,
 			{
@@ -303,6 +315,7 @@ export async function checkInternalContentFilter(
 			succeeded.length > 0 ? "warn" : "error",
 		);
 	}
+	state.errors.verdicts("internal", succeeded.length);
 	const results = succeeded.map(toInternalModerationResult);
 	const textCheck = {
 		expected: prompts.length,
