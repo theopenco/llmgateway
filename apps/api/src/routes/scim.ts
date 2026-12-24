@@ -235,15 +235,14 @@ async function rejectFailedJoin(
 
 // The directory agrees that someone removed on the Team page is out, so its next
 // activation is a new decision and adds them again. Repeats the revocation of
-// their API keys in case an earlier one was interrupted, and keeps what the
-// directory sent for them.
+// their API keys and the eviction in case an earlier one was interrupted, and
+// keeps what the directory sent for them.
 async function confirmRemovedMember(
 	organizationId: string,
 	user: Account,
 ): Promise<void> {
-	if (await revokeMemberApiKeys(db, user.id, organizationId)) {
-		await evictMemberAccess();
-	}
+	await revokeMemberApiKeys(db, user.id, organizationId);
+	await evictMemberAccess();
 	const history = await readAuditedHistory(organizationId, user);
 	await db.transaction(async (tx) => {
 		// An invitation may let them back in at the same time.

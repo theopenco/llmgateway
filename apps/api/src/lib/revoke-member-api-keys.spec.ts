@@ -166,7 +166,7 @@ describe("ending a member's access", () => {
 		},
 	);
 
-	test("a directory push about a former member evicts nothing", async () => {
+	test("a repeated removal by the directory evicts again", async () => {
 		const push = () =>
 			app.request(`/scim/v2/Users/${MEMBER_ID}`, {
 				method: "DELETE",
@@ -175,7 +175,8 @@ describe("ending a member's access", () => {
 		expect((await push()).ok).toBe(true);
 		const evicted = watchEvictions(async () => true);
 		expect((await push()).ok).toBe(true);
-		expect(evicted.has(getTableName(tables.userOrganization))).toBe(false);
+		expect(evicted.has(getTableName(tables.apiKey))).toBe(true);
+		expect(evicted.has(getTableName(tables.userOrganization))).toBe(true);
 	});
 
 	test.each([
