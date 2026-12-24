@@ -13,7 +13,11 @@ import {
 	providers,
 } from "@llmgateway/models";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
-import { PLATFORM_PROVIDER_ERROR_MESSAGE } from "@llmgateway/shared/provider-errors";
+import { toCustomerLog } from "@llmgateway/shared/customer-log";
+import {
+	PLATFORM_PROVIDER_ERROR_MESSAGE,
+	PLATFORM_PROVIDER_REJECTION_MESSAGE,
+} from "@llmgateway/shared/provider-errors";
 import {
 	estimateVideoCostUsd,
 	estimateVideoInputDurationSeconds,
@@ -1566,7 +1570,24 @@ describe("error of a failed video job", () => {
 		expect(callback).toMatchObject({ status: "failed" });
 		// The API answers with the same stored error.
 		expect(callback?.error).toEqual(job?.error);
-		return { job: job!, log: logs[0], polls };
+		// So does the log, on our key without the provider's own answer.
+		const log = logs[0];
+		const shown = toCustomerLog(log);
+		expect(shown.errorDetails?.responseText).toBe(job?.error?.message);
+		expect(shown).toEqual(
+			log.usedMode === "api-keys"
+				? log
+				: {
+						...log,
+						errorDetails: {
+							statusCode: 502,
+							statusText: log.errorDetails?.statusText,
+							responseText: job?.error?.message,
+						},
+						upstreamResponse: null,
+					},
+		);
+		return { job: job!, log, polls };
 	}
 
 	test("our key: polling errors about our account stay out of the job error and the callback", async () => {
@@ -1693,6 +1714,66 @@ describe("error of a failed video job", () => {
 		},
 	);
 
+	test("our key: a refused request keeps its reason without stored payloads", async () => {
+		await createFailingJob({
+			usedMode: "credits",
+			provider: "minimax",
+			model: "minimax-hailuo-2-3",
+		});
+		await db
+			.update(tables.organization)
+			.set({ retentionLevel: "none" })
+			.where(eq(tables.organization.id, organizationId));
+		const base_resp = { status_code: 2013, status_msg: "invalid params" };
+		const { log } = await failJob([
+			() => Response.json({ status: "Fail", base_resp }),
+		]);
+
+		expect(log).toMatchObject({
+			rawResponse: null,
+			upstreamResponse: null,
+			unifiedFinishReason: "upstream_error",
+		});
+		expect(toCustomerLog(log).errorDetails?.responseText).toBe(
+			"invalid params",
+		);
+	});
+
+	test.each([
+		{
+			code: "InvalidParameter",
+			message: "The duration exceeds your plan quota",
+			shown: PLATFORM_PROVIDER_REJECTION_MESSAGE,
+			reason: "upstream_error",
+		},
+		{
+			code: "Throttling",
+			message: "Too many requests, flagged as content_policy_violation",
+			shown: PLATFORM_PROVIDER_ERROR_MESSAGE,
+			reason: "content_filter",
+		},
+	])(
+		"our key: the log hides what the API hides, $code",
+		async ({ code, message, shown, reason }) => {
+			await createFailingJob({
+				usedMode: "credits",
+				provider: "atlascloud",
+				model: "kling-v3-0",
+			});
+			const { log } = await failJob([
+				() =>
+					Response.json({
+						code: 200,
+						data: { status: "failed", error: { code, message } },
+					}),
+			]);
+
+			expect(log.unifiedFinishReason).toBe(reason);
+			expect(log.errorDetails?.responseText).toBe(message);
+			expect(toCustomerLog(log).errorDetails?.responseText).toBe(shown);
+		},
+	);
+
 	test.each([
 		{ loc: ["body", "duration"], type: "literal_error", kept: true },
 		{ loc: ["body", "prompt"], type: "downstream_service_error", kept: false },
@@ -1778,8 +1859,9 @@ describe("error of a failed video job", () => {
 	test("our key: a completed job shows no error object", async () => {
 		await createFailingJob({ usedMode: "credits" });
 		respond({ status: "completed", error: { code: "", message: "" } });
-		const { job } = await pollAndRead();
+		const { job, logs } = await pollAndRead();
 		expect(job).toMatchObject({ status: "completed", error: null });
+		expect(toCustomerLog(logs[0])).toEqual(logs[0]);
 	});
 });
 

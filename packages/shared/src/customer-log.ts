@@ -1,6 +1,10 @@
 import { STATUS_CODES } from "node:http";
 
-import { PLATFORM_PROVIDER_ERROR_MESSAGE } from "./provider-errors/account.js";
+import {
+	ACCOUNT_WORDING_PATTERN,
+	PLATFORM_PROVIDER_ERROR_MESSAGE,
+	PLATFORM_PROVIDER_REJECTION_MESSAGE,
+} from "./provider-errors/account.js";
 
 interface CustomerLogRow {
 	usedMode: string;
@@ -12,6 +16,7 @@ interface CustomerLogRow {
 		statusText: string;
 		responseText: string;
 		cause?: string;
+		customerText?: "stored" | "rejection" | "neutral";
 	} | null;
 	rawResponse: unknown;
 	upstreamResponse: unknown;
@@ -20,6 +25,14 @@ interface CustomerLogRow {
 const PROVIDER_FAILURES = new Set<string | null>([
 	"gateway_error",
 	"upstream_error",
+]);
+
+/** Texts of an ordinary cancel, which holds no provider error. */
+const CANCEL_MESSAGES = new Set([
+	"This operation was aborted",
+	"The operation was aborted due to timeout",
+	"Speech request canceled",
+	"Speech response exceeded the downstream buffer limit",
 ]);
 
 // Texts the gateway and worker write themselves on a provider's row. Matched in
@@ -77,45 +90,80 @@ function isOwnMessage(statusCode: number, text: string): boolean {
 	);
 }
 
+function holdsProviderFailure(log: CustomerLogRow): boolean {
+	if (log.finishReason === "canceled") {
+		return (
+			!!log.errorDetails && !CANCEL_MESSAGES.has(log.errorDetails.responseText)
+		);
+	}
+	return (
+		PROVIDER_FAILURES.has(log.finishReason) ||
+		PROVIDER_FAILURES.has(log.unifiedFinishReason)
+	);
+}
+
 /**
  * A `log` row as a customer may read it. EVERY reader that returns `log` rows
  * or their error fields to customers must pass them through here; admin views,
  * the provider portal and the worker read the stored row.
  *
- * A customer cannot act on what a provider answers on a platform credential, so
- * such a failure keeps its status code and gets a neutral text. Only `api-keys`
- * marks the customer's own key; any other value counts as a platform credential.
+ * On a platform credential the log says what the API said: a provider failure
+ * keeps its status code and gets a neutral text, a refused request keeps its
+ * reason unless it names our account. Only `api-keys` marks the customer's own
+ * key; any other value counts as a platform credential.
  */
 export function toCustomerLog<T extends CustomerLogRow>(log: T): T {
-	if (
-		log.usedMode === "api-keys" ||
-		log.usedProvider === "llmgateway" ||
-		!(
-			PROVIDER_FAILURES.has(log.finishReason) ||
-			PROVIDER_FAILURES.has(log.unifiedFinishReason)
-		)
-	) {
+	const { errorDetails } = log;
+	if (log.usedMode === "api-keys" || log.usedProvider === "llmgateway") {
+		return log;
+	}
+	if (errorDetails?.customerText) {
+		const { statusCode, statusText, responseText, customerText } = errorDetails;
+		return {
+			...log,
+			errorDetails: {
+				statusCode,
+				statusText,
+				responseText: {
+					stored: responseText,
+					rejection: PLATFORM_PROVIDER_REJECTION_MESSAGE,
+					neutral: PLATFORM_PROVIDER_ERROR_MESSAGE,
+				}[customerText],
+			},
+			// `rawResponse` is the job as the API returns it.
+			upstreamResponse: null,
+		};
+	}
+	const isProviderFailure = holdsProviderFailure(log);
+	const namesAccount =
+		!!errorDetails &&
+		[errorDetails.responseText, errorDetails.cause ?? ""].some((text) =>
+			ACCOUNT_WORDING_PATTERN.test(text),
+		);
+	if (!isProviderFailure && !namesAccount) {
 		return log;
 	}
 	return {
 		...log,
-		errorDetails: log.errorDetails && toCustomerErrorDetails(log.errorDetails),
+		errorDetails: errorDetails && {
+			statusCode: errorDetails.statusCode,
+			// The stored status text can be the provider's own reason phrase.
+			statusText: STATUS_CODES[errorDetails.statusCode] ?? "Upstream Error",
+			responseText: isProviderFailure
+				? toFailureText(errorDetails)
+				: PLATFORM_PROVIDER_REJECTION_MESSAGE,
+		},
 		rawResponse: null,
 		upstreamResponse: null,
 	};
 }
 
-function toCustomerErrorDetails({
+function toFailureText({
 	statusCode,
 	responseText,
-}: NonNullable<CustomerLogRow["errorDetails"]>) {
+}: NonNullable<CustomerLogRow["errorDetails"]>): string {
 	const message = unwrapMessage(responseText);
-	return {
-		statusCode,
-		// The stored status text can be the provider's own reason phrase.
-		statusText: STATUS_CODES[statusCode] ?? "Upstream Error",
-		responseText: isOwnMessage(statusCode, message)
-			? message
-			: PLATFORM_PROVIDER_ERROR_MESSAGE,
-	};
+	return isOwnMessage(statusCode, message)
+		? message
+		: PLATFORM_PROVIDER_ERROR_MESSAGE;
 }

@@ -53,6 +53,7 @@ import {
 	hashApiKeyForStorage,
 	getApiKeyHashSecret,
 } from "@llmgateway/shared/api-key-hash";
+import { toCustomerLog } from "@llmgateway/shared/customer-log";
 import {
 	buildSignedGatewayVideoJobContentUrl,
 	createVideoJobContentAccessToken,
@@ -5636,6 +5637,10 @@ describe("videos", () => {
 				for (const log of logs) {
 					expect(log.errorDetails?.statusCode).toBe(status);
 					expect(log.errorDetails?.responseText).toContain(text);
+					// The customer's log says what the API said.
+					expect(toCustomerLog(log).errorDetails?.responseText).toBe(
+						JSON.parse(body).error.message,
+					);
 				}
 			},
 		);

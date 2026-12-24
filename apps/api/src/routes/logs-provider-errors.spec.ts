@@ -1,3 +1,5 @@
+import { STATUS_CODES } from "node:http";
+
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 
 import { app } from "@/index.js";
@@ -5,7 +7,10 @@ import { createTestUser, deleteAll } from "@/testing.js";
 
 import { db, eq, shortLogColumns, tables } from "@llmgateway/db";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
-import { PLATFORM_PROVIDER_ERROR_MESSAGE } from "@llmgateway/shared/provider-errors";
+import {
+	PLATFORM_PROVIDER_ERROR_MESSAGE,
+	PLATFORM_PROVIDER_REJECTION_MESSAGE,
+} from "@llmgateway/shared/provider-errors";
 
 type LogInsert = typeof tables.log.$inferInsert;
 
@@ -18,6 +23,11 @@ const RAW_DETAILS = {
 	statusText: `Rejected by ${HOST}`,
 	responseText: RAW_TEXT,
 	cause: `Error: getaddrinfo ENOTFOUND ${HOST} (code: ENOTFOUND)`,
+};
+const VIDEO_ERROR = {
+	statusCode: 502,
+	statusText: "failed",
+	responseText: RAW_TEXT,
 };
 const NEUTRAL_DETAILS = {
 	statusCode: 503,
@@ -168,10 +178,56 @@ describe("provider errors on customer log reads", () => {
 		}
 	});
 
-	test("platform key: a failed video job has no provider payloads", async () => {
+	// `customerText` is what the worker stores on a failed video job.
+	test.each<[string, NonNullable<LogInsert["errorDetails"]>, string]>([
+		[
+			"a refused request",
+			{
+				...VIDEO_ERROR,
+				responseText: "invalid params",
+				customerText: "stored",
+			},
+			"invalid params",
+		],
+		[
+			"a refused request that names the account",
+			{ ...VIDEO_ERROR, customerText: "rejection" },
+			PLATFORM_PROVIDER_REJECTION_MESSAGE,
+		],
+		[
+			"a provider failure",
+			{ ...VIDEO_ERROR, customerText: "neutral" },
+			PLATFORM_PROVIDER_ERROR_MESSAGE,
+		],
+	])(
+		"platform key: a failed video job reads like the API, %s",
+		async (_name, errorDetails, shown) => {
+			const job = { status: "failed", error: { message: shown } };
+			await seedLog({
+				apiOrigin: "videos",
+				errorDetails,
+				rawResponse: job,
+				upstreamResponse: { status: "Fail", message: RAW_TEXT },
+			});
+
+			const { texts, rows } = await readAsCustomer();
+			expectNoRawText(texts);
+			for (const row of rows) {
+				expect(row.errorDetails).toEqual({
+					statusCode: 502,
+					statusText: "failed",
+					responseText: shown,
+				});
+				expect(row.rawResponse).toEqual(job);
+				expect(row.upstreamResponse).toBeNull();
+			}
+		},
+	);
+
+	test("platform key: an older failed video job is neutral", async () => {
 		await seedLog({
 			apiOrigin: "videos",
-			errorDetails: { ...RAW_DETAILS, statusCode: 502, statusText: "failed" },
+			errorDetails: VIDEO_ERROR,
 			rawRequest: { prompt: "a boat" },
 			rawResponse: { status: "failed", error: { message: RAW_TEXT } },
 			upstreamResponse: { status: "failed", error: { message: RAW_TEXT } },
@@ -228,6 +284,133 @@ describe("provider errors on customer log reads", () => {
 			expect(row.errorDetails).toEqual(RAW_DETAILS);
 			expect(row.rawResponse).toEqual(payloads.rawResponse);
 			expect(row.upstreamResponse).toEqual(payloads.upstreamResponse);
+		}
+	});
+
+	const clientError = {
+		finishReason: "client_error",
+		unifiedFinishReason: "client_error",
+	};
+	const contentFilter = {
+		finishReason: "SAFETY",
+		unifiedFinishReason: "content_filter",
+	};
+	const billingText = "Check your billing plan";
+	const projectText = "Quota exceeded for projects/our-cloud-project";
+	test.each<[string, Partial<LogInsert>, number, string, string?]>([
+		["billing", clientError, 422, billingText],
+		["project", clientError, 400, projectText],
+		["cause", clientError, 400, "Refused", projectText],
+		["content filter", contentFilter, 400, billingText],
+	])(
+		"platform key: account wording is replaced, %s",
+		async (_name, reason, statusCode, responseText, cause) => {
+			await seedLog({
+				...reason,
+				errorDetails: {
+					statusCode,
+					statusText: billingText,
+					responseText,
+					cause,
+				},
+				rawResponse: { error: responseText },
+				upstreamResponse: { error: responseText },
+			});
+
+			const { texts, rows } = await readAsCustomer();
+			for (const text of texts) {
+				expect(text).not.toMatch(/billing plan|our-cloud-project/);
+			}
+			for (const row of rows) {
+				expect(row.errorDetails).toEqual({
+					statusCode,
+					statusText: STATUS_CODES[statusCode],
+					responseText: PLATFORM_PROVIDER_REJECTION_MESSAGE,
+				});
+				expect(row.rawResponse).toBeNull();
+				expect(row.upstreamResponse).toBeNull();
+			}
+		},
+	);
+
+	test.each<[string, Partial<LogInsert>, string]>([
+		["an ordinary request error", clientError, "The duration must be 5 or 10"],
+		[
+			"account wording on the customer's own key",
+			{ ...clientError, mode: "api-keys", usedMode: "api-keys" },
+			billingText,
+		],
+	])("%s stays unchanged", async (_name, overrides, responseText) => {
+		const errorDetails = {
+			statusCode: 400,
+			statusText: "Bad Request",
+			responseText,
+			cause: "ValidationError",
+		};
+		const stored = { errorDetails, rawResponse: { error: responseText } };
+		await seedLog({ ...overrides, ...stored });
+
+		for (const row of (await readAsCustomer()).rows) {
+			expect(row).toMatchObject(stored);
+		}
+	});
+
+	const canceled = {
+		finishReason: "canceled",
+		unifiedFinishReason: "canceled",
+		canceled: true,
+		...payloads,
+	};
+	test("platform key: a canceled row with a provider error is neutral", async () => {
+		await seedLog(canceled);
+
+		const { texts, rows } = await readAsCustomer();
+		expectNoRawText(texts);
+		for (const row of rows) {
+			expect(row).toMatchObject({
+				finishReason: "canceled",
+				errorDetails: NEUTRAL_DETAILS,
+				rawResponse: null,
+				upstreamResponse: null,
+			});
+		}
+	});
+
+	test.each([
+		["without details", null],
+		[
+			"with the gateway's own text",
+			{
+				statusCode: 499,
+				statusText: "canceled",
+				responseText: "This operation was aborted",
+			},
+		],
+	])("an ordinary cancel stays as it is, %s", async (_name, errorDetails) => {
+		const stored = {
+			...canceled,
+			errorDetails,
+			rawResponse: { id: "partial" },
+			upstreamResponse: { id: "partial" },
+		};
+		await seedLog(stored);
+
+		for (const row of (await readAsCustomer()).rows) {
+			expect(row).toMatchObject(stored);
+		}
+	});
+
+	test("a canceled row on the customer's own key stays as it is", async () => {
+		const stored = {
+			...canceled,
+			errorDetails: RAW_DETAILS,
+			mode: "api-keys" as const,
+			usedMode: "api-keys" as const,
+		};
+		await seedLog(stored);
+
+		for (const row of (await readAsCustomer()).rows) {
+			expect(row).toMatchObject(stored);
 		}
 	});
 

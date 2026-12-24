@@ -212,7 +212,7 @@ const logSchema = z.object({
 	toolChoice: toolChoice.nullable(),
 	toolResults: toolResults.nullable(),
 	hasError: z.boolean().nullable(),
-	errorDetails: errorDetails.nullable(),
+	errorDetails: errorDetails.omit({ customerText: true }).nullable(),
 	errorCategory: z.enum(LOG_ERROR_CATEGORIES).nullable(),
 	cost: z.number().nullable(),
 	inputCost: z.number().nullable(),
