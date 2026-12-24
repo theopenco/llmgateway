@@ -1,3 +1,5 @@
+import { errorForLog } from "@/utils/error-for-log.js";
+
 import { logger } from "@llmgateway/logger";
 import { postDiscordWebhook } from "@llmgateway/shared";
 
@@ -10,6 +12,8 @@ async function sendDiscordNotification(
 	payload: DiscordWebhookPayload,
 	webhookUrl: string | undefined = discordWebhookUrl,
 	timeoutMs?: number,
+	// The answer of a refused webhook can quote the payload.
+	logSafe = false,
 ): Promise<void> {
 	if (!webhookUrl) {
 		logger.debug(
@@ -24,7 +28,11 @@ async function sendDiscordNotification(
 	} catch (error) {
 		logger.error(
 			"Failed to send Discord notification",
-			error instanceof Error ? error : new Error(String(error)),
+			logSafe
+				? errorForLog(error)
+				: error instanceof Error
+					? error
+					: new Error(String(error)),
 		);
 	}
 }
@@ -536,6 +544,8 @@ export async function notifyEnterpriseContact(args: {
 		},
 		process.env.DISCORD_ENTERPRISE_NOTIFICATION_URL ??
 			process.env.DISCORD_NOTIFICATION_URL,
+		undefined,
+		true,
 	);
 }
 
