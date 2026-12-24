@@ -49,7 +49,11 @@ describe("admin content filter settings", () => {
 			enforce: false,
 			enforceEnterprise: false,
 		});
-		expect(body.providers).toHaveLength(providers.length);
+		expect(
+			body.providers.filter(
+				(p: { source: string }) => p.source === "catalogue",
+			),
+		).toHaveLength(providers.length);
 		expect(body.providers.every((p: { enabled: boolean }) => !p.enabled)).toBe(
 			true,
 		);
@@ -349,7 +353,15 @@ describe("admin content filter settings", () => {
 		expect(
 			(await getContentFilterSettings()).devPassEnforceProviderIds,
 		).toEqual(["anthropic"]);
-		expect((await save({ devPassEnforceProviderIds: [] })).status).toBe(200);
+		expect(
+			(
+				await save({
+					providerEdits: {
+						devPassEnforceProviderIds: { remove: ["anthropic"] },
+					},
+				})
+			).status,
+		).toBe(200);
 		expect(
 			(await getContentFilterSettings()).devPassEnforceProviderIds,
 		).toEqual([]);
@@ -534,7 +546,11 @@ describe("admin content filter settings", () => {
 				preserveFlaggedPayloads: false,
 				preserveFlaggedPayloadsEnterprise: false,
 			});
-			expect(body.providers).toHaveLength(providers.length);
+			expect(
+				body.providers.filter(
+					(p: { source: string }) => p.source === "catalogue",
+				),
+			).toHaveLength(providers.length);
 		});
 
 		test("requires authentication", async () => {

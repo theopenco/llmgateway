@@ -1,3 +1,5 @@
+import { HTTPException } from "hono/http-exception";
+
 import {
 	assertApiKeyWithinUsageLimits,
 	assertMemberProjectAccess,
@@ -50,6 +52,17 @@ export interface AuthorizeAccountInput {
 	match: RealtimeMappingMatch;
 }
 
+function gateUnavailable(error: unknown): AuthorizeAccountResult {
+	logger.error("Realtime authorization lookup failed", error as Error);
+	return {
+		ok: false,
+		code: "gate_unavailable",
+		message:
+			"Unable to verify account state; generation is temporarily unavailable.",
+		severity: "transient",
+	};
+}
+
 /**
  * Account-level authorization for one billable unit of work against `match`:
  * fresh key/org/project state, per-key usage limits, IAM access to the model,
@@ -75,14 +88,7 @@ export async function authorizeAccount(
 			findProjectById(preflight.project.id),
 		]);
 	} catch (error) {
-		logger.error("Realtime authorization lookup failed", error as Error);
-		return {
-			ok: false,
-			code: "gate_unavailable",
-			message:
-				"Unable to verify account state; generation is temporarily unavailable.",
-			severity: "transient",
-		};
+		return gateUnavailable(error);
 	}
 
 	if (!freshKey || freshKey.status !== "active") {
@@ -105,15 +111,13 @@ export async function authorizeAccount(
 		};
 	}
 
-	const organizationBlock = freshOrg
-		? getOrganizationBlockReason(freshOrg)
-		: null;
-	if (!freshOrg || organizationBlock) {
+	const blocked = freshOrg ? getOrganizationBlockReason(freshOrg) : null;
+	if (!freshOrg || blocked) {
 		return {
 			ok: false,
 			code: "organization_unavailable",
 			message:
-				organizationBlock?.message ??
+				blocked?.message ??
 				"The organization for this session is no longer active.",
 			severity: "close",
 		};
@@ -180,13 +184,13 @@ export async function authorizeAccount(
 	try {
 		await assertMemberProjectAccess(freshKey, preflight.project.organizationId);
 	} catch (error) {
+		if (!(error instanceof HTTPException) || error.status !== 403) {
+			return gateUnavailable(error);
+		}
 		return {
 			ok: false,
 			code: "project_access_revoked",
-			message:
-				error instanceof Error
-					? error.message
-					: "Project access has been revoked.",
+			message: error.message,
 			severity: "close",
 		};
 	}

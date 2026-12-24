@@ -113,7 +113,7 @@ export async function openVideo(
 		}
 	} else {
 		await abortable(assertSafeUserContentUrl(video.url), signal);
-		response = await fetchProviderIssuedUrl(video.url, { signal });
+		response = await fetchProviderIssuedUrl(video.url, { signal }, "unlimited");
 	}
 	if (!response.ok) {
 		await response.body?.cancel();

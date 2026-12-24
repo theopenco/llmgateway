@@ -30,10 +30,16 @@ link-local, metadata, and IPv4-mapped IPv6 addresses, and refuses redirects.
 When the guard rejects a URL, fail the request; forwarding it upstream lets the
 provider fetch what we refused. Download URLs in a provider response (video,
 audio) are tenant-controlled under BYOK: fetch them with
-`fetchProviderIssuedUrl` from `apps/gateway/src/lib/fetch-provider.ts`.
+`fetchProviderIssuedUrl` from `apps/gateway/src/lib/fetch-provider.ts`. It and
+`fetchProvider` with a tenant base URL bound the body: say `long` for a
+stream or audio, and `unlimited` only for one passed on or bounded by the
+caller.
 Worker requests to a BYOK base URL or webhook target pass `tenantControlled`
 to `fetchWithSignals` in `apps/worker/src/services/video-jobs.ts`. Route every non-`data:` URL through the guard
 wherever remote content is inlined (e.g. `requiresBase64Images` mappings).
+Read the images of a provider answer with `readResponseImages`, which bounds how
+many of them are downloaded, and give `convertImagesToBase64` a byte limit when
+a tenant runs the server.
 
 Start content-download deadlines before URL/DNS validation and keep them through
 body consumption. Race unabortable validation awaits; late completion must never
@@ -178,6 +184,11 @@ block. Add new groups only to `CONTENT_FILTER_ADDITIONAL_BLOCK_GROUPS`, stored
 under their own keys (`additionalBlockGroups`, `matchedAdditionalGroups`),
 because older pods reject an unknown value in the original ones. They never
 feed payload preservation, the fallback or the customer message.
+
+The three provider lists match by plain id, so ids outside the catalogue work.
+A stored id leaves a list only through `providerEdits.<list>.remove`; without
+`providerEdits`, a whole list that lacks a stored id answers 409. Every save writes a
+`content_filter_settings.update` entry to `platform_audit_log`.
 
 Shadow classifiers (`shadowClassifiers` setting) score the same requests
 detached from the client and, the fallback below aside, never block or delay a

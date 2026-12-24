@@ -1,8 +1,8 @@
 "use client";
 
 import { Loader2, GitFork } from "lucide-react";
-import { usePathname, useRouter, useSearchParams } from "next/navigation";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useSearchParams } from "next/navigation";
+import { useCallback, useEffect, useState } from "react";
 import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
@@ -15,23 +15,36 @@ interface ForkChatButtonProps {
 	contained?: boolean;
 }
 
+/**
+ * Tells the link that brings a reader back from signing in, and then forks the
+ * chat, from a link that somebody else made.
+ */
+const FORK_TOKEN_KEY = "lounge:fork-token";
+
+/**
+ * Loads the page anew: a client navigation would keep the content policy of a
+ * public share (next.config.ts).
+ */
+function leave(path: string) {
+	window.location.assign(path);
+}
+
 export function ForkChatButton({
 	shareId,
 	contained = false,
 }: ForkChatButtonProps) {
-	const router = useRouter();
-	const pathname = usePathname();
-	const searchParams = useSearchParams();
+	const forkToken = useSearchParams().get("fork");
 	const { user, isLoading } = useUser();
 	const forkChat = useForkSharedChat();
-	const didAutoForkRef = useRef(false);
 	const [isNavigating, setIsNavigating] = useState(false);
 
 	const fork = useCallback(async () => {
 		if (!user) {
 			setIsNavigating(true);
-			const returnUrl = `/share/${shareId}?fork=1`;
-			router.push(`/login?returnUrl=${encodeURIComponent(returnUrl)}`);
+			const token = crypto.randomUUID();
+			sessionStorage.setItem(FORK_TOKEN_KEY, token);
+			const returnUrl = `/share/${shareId}?fork=${token}`;
+			leave(`/login?returnUrl=${encodeURIComponent(returnUrl)}`);
 			return;
 		}
 
@@ -39,34 +52,35 @@ export function ForkChatButton({
 			const data = await forkChat.mutateAsync({
 				params: { path: { shareId } },
 			});
-			toast.success("Chat forked");
 			setIsNavigating(true);
-			router.push(`/?chat=${data.chat.id}`);
+			leave(`/?id=${data.chat.id}`);
 		} catch (error) {
 			setIsNavigating(false);
 			toast.error(getErrorMessage(error));
 		}
-	}, [user, shareId, router, forkChat]);
+	}, [user, shareId, forkChat]);
 
 	useEffect(() => {
 		if (
-			didAutoForkRef.current ||
-			isLoading ||
-			!user ||
-			searchParams.get("fork") !== "1"
+			user &&
+			forkToken &&
+			sessionStorage.getItem(FORK_TOKEN_KEY) === forkToken
 		) {
-			return;
+			sessionStorage.removeItem(FORK_TOKEN_KEY);
+			void fork();
 		}
+	}, [fork, forkToken, user]);
 
-		didAutoForkRef.current = true;
-		const nextParams = new URLSearchParams(searchParams.toString());
-		nextParams.delete("fork");
-		const nextQuery = nextParams.toString();
-		router.replace(`${pathname}${nextQuery ? `?${nextQuery}` : ""}`, {
-			scroll: false,
-		});
-		void fork();
-	}, [fork, isLoading, pathname, router, searchParams, user]);
+	// The Back button can show this page again as it was left.
+	useEffect(() => {
+		const reset = (event: PageTransitionEvent) => {
+			if (event.persisted) {
+				setIsNavigating(false);
+			}
+		};
+		window.addEventListener("pageshow", reset);
+		return () => window.removeEventListener("pageshow", reset);
+	}, []);
 
 	const isBusy = isLoading || forkChat.isPending || isNavigating;
 	const buttonLabel = isLoading

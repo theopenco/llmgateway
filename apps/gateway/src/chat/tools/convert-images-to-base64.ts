@@ -1,5 +1,7 @@
 import { raceClientAbort } from "@/lib/client-abort.js";
 
+// Not the package root, which also connects to the database.
+import { sniffRasterImageMimeType } from "@llmgateway/actions/image-format";
 import { logger } from "@llmgateway/logger";
 import { isProviderUrlGuardEnabled } from "@llmgateway/shared";
 import {
@@ -28,9 +30,26 @@ export function resolveImageFetchTimeoutMs(): number {
 
 const MAX_RETRIES = 3;
 const RETRY_DELAY_MS = 1000;
+const PARALLEL_DOWNLOADS = 8;
+
+/** An image this gateway does not take, however often it asks. */
+class RefusedImageError extends Error {}
+
+/** The declared type, or the one of the bytes when a host declares no image. */
+function readImageType(declared: string | null, bytes: Buffer): string {
+	const type = declared?.split(";", 1)[0].trim().toLowerCase();
+	const imageType = type?.startsWith("image/")
+		? type
+		: sniffRasterImageMimeType(bytes);
+	if (!imageType) {
+		throw new RefusedImageError(`Not an image: ${type ?? "no type"}`);
+	}
+	return imageType;
+}
 
 async function fetchImageWithRetry(
 	url: string,
+	budget: { remaining: number },
 ): Promise<{ contentType: string; base64: string } | null> {
 	let urlValidated = false;
 	for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
@@ -71,10 +90,7 @@ async function fetchImageWithRetry(
 					? await fetchSafeUserUrl(url, init)
 					: await fetch(url, init);
 			if (response.ok) {
-				const contentType = response.headers.get("content-type") ?? "image/png";
-				const buffer = await readImageResponse(response, controller.signal);
-				const base64 = buffer.toString("base64");
-				return { contentType, base64 };
+				return await readImageResponse(response, controller.signal, budget);
 			}
 
 			await response.body?.cancel();
@@ -99,7 +115,7 @@ async function fetchImageWithRetry(
 			});
 			return null;
 		} catch (error) {
-			if (attempt < MAX_RETRIES - 1) {
+			if (attempt < MAX_RETRIES - 1 && !(error instanceof RefusedImageError)) {
 				await new Promise((resolve) => setTimeout(resolve, RETRY_DELAY_MS));
 				continue;
 			}
@@ -120,40 +136,58 @@ async function fetchImageWithRetry(
  * Converts external image URLs to base64 data URLs
  * Used for providers like Alibaba that return external URLs instead of base64
  * Retries on 404/5xx to handle CDN propagation delays
+ *
+ * An image that cannot be read keeps its URL, as does one that does not fit
+ * `maxBytes` together with the others. A customer's own server picks the URLs of
+ * its answer, and with them how much lands in memory that all requests share.
  */
 export async function convertImagesToBase64(
 	images: ImageObject[],
+	maxBytes = Infinity,
 ): Promise<ImageObject[]> {
-	return await Promise.all(
-		images.map(async (image): Promise<ImageObject> => {
-			const url = image.image_url.url;
+	const converted = [...images];
+	const budget = { remaining: maxBytes };
+	let next = 0;
+	const convertRemaining = async () => {
+		while (next < images.length) {
+			const index = next++;
+			const { url } = images[index].image_url;
 			// Skip if already a data URL
-			if (url.startsWith("data:")) {
-				return image;
+			if (url.startsWith("data:") || budget.remaining <= 0) {
+				continue;
 			}
-
-			const result = await fetchImageWithRetry(url);
+			const result = await fetchImageWithRetry(url, budget);
 			if (result) {
-				return {
+				converted[index] = {
 					type: "image_url",
 					image_url: {
 						url: `data:${result.contentType};base64,${result.base64}`,
 					},
 				};
 			}
-			return image;
-		}),
+		}
+	};
+	await Promise.all(
+		Array.from({ length: PARALLEL_DOWNLOADS }, convertRemaining),
 	);
+	return converted;
 }
+
 async function readImageResponse(
 	response: Response,
 	signal: AbortSignal,
-): Promise<Buffer> {
+	budget: { remaining: number },
+): Promise<{ contentType: string; base64: string }> {
+	const declaredType = response.headers.get("content-type");
 	const reader = response.body?.getReader();
 	if (!reader) {
-		return Buffer.alloc(0);
+		return {
+			contentType: readImageType(declaredType, Buffer.alloc(0)),
+			base64: "",
+		};
 	}
 	const chunks: Uint8Array[] = [];
+	let size = 0;
 	// Older fetch implementations can lose body aborts during garbage collection.
 	const cancel = () => {
 		void reader.cancel(signal.reason).catch((error: unknown) => {
@@ -170,14 +204,33 @@ async function readImageResponse(
 			cancel();
 		}
 		signal.throwIfAborted();
+		const declaredSize = Number(response.headers.get("content-length"));
+		if (declaredSize > budget.remaining) {
+			cancel();
+			throw new RefusedImageError("Too large");
+		}
 		while (true) {
 			const { done, value } = await reader.read();
 			signal.throwIfAborted();
 			if (done) {
-				return Buffer.concat(chunks);
+				const bytes = Buffer.concat(chunks);
+				return {
+					contentType: readImageType(declaredType, bytes),
+					base64: bytes.toString("base64"),
+				};
+			}
+			size += value.byteLength;
+			budget.remaining -= value.byteLength;
+			if (budget.remaining < 0) {
+				cancel();
+				throw new RefusedImageError("Too large");
 			}
 			chunks.push(value);
 		}
+	} catch (error) {
+		// A download that is not kept gives its bytes back.
+		budget.remaining += size;
+		throw error;
 	} finally {
 		signal.removeEventListener("abort", cancel);
 		reader.releaseLock();

@@ -10,12 +10,15 @@ import { Streamdown } from "streamdown";
 
 import { lazyMermaid } from "@/components/ai-elements/lazy-mermaid";
 import { normalizeMathDelimiters } from "@/lib/math-delimiters";
+import { publicRehypePlugins } from "@/lib/public-markdown";
 import { cn } from "@/lib/utils";
 
 import type { BundledTheme } from "shiki";
 
 type ResponseProps = ComponentProps<typeof Streamdown> & {
 	isStreaming?: boolean;
+	/** Anyone may have published it, see `publicRehypePlugins`. */
+	isPublic?: boolean;
 };
 
 const shikiTheme: [BundledTheme, BundledTheme] = [
@@ -50,7 +53,13 @@ const isTrustedLink = (url: string): boolean => {
 };
 
 export const Response = memo(
-	({ className, isStreaming = false, children, ...props }: ResponseProps) => (
+	({
+		className,
+		isStreaming = false,
+		isPublic,
+		children,
+		...props
+	}: ResponseProps) => (
 		<Streamdown
 			className={cn(
 				"size-full wrap-break-word [&>*:first-child]:mt-0 [&>*:last-child]:mb-0 [&_ul]:pl-5 [&_ol]:pl-5",
@@ -60,6 +69,7 @@ export const Response = memo(
 			plugins={{ code, mermaid: lazyMermaid, math, cjk }}
 			shikiTheme={shikiTheme}
 			linkSafety={{ enabled: true, onLinkCheck: isTrustedLink }}
+			rehypePlugins={isPublic ? publicRehypePlugins : undefined}
 			{...props}
 		>
 			{children && normalizeMathDelimiters(children, isStreaming)}

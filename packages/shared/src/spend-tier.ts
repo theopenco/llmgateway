@@ -999,3 +999,13 @@ export function spendDailyKey(organizationId: string, now: number): string {
 export function spendMonthlyKey(organizationId: string, now: number): string {
 	return `spend_cap:monthly:${organizationId}:${spendUtcMonthKey(now)}`;
 }
+
+/** What the running requests of an organization may still cost it. */
+export function spendHoldKey(organizationId: string): string {
+	return `spend_hold:${organizationId}`;
+}
+
+/** The same for an end-user wallet, plus what the worker has not debited. */
+export function walletHoldKey(walletId: string): string {
+	return `spend_hold:wallet:${walletId}`;
+}

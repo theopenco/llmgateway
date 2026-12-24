@@ -75,6 +75,16 @@ describe("data streams", () => {
 					authorization: req.headers.authorization,
 				});
 				res.statusCode = status;
+				if (status === 507) {
+					const send = () => {
+						while (!res.destroyed && res.write("x".repeat(65_536))) {
+							// Fills the socket buffer.
+						}
+					};
+					res.on("drain", send);
+					send();
+					return;
+				}
 				res.end(status === 200 ? "ok" : "bo\0om");
 			});
 		});
@@ -213,6 +223,28 @@ describe("data streams", () => {
 		const second = await runDataStream(advanced);
 		expect(second).toEqual({ delivered: 0 });
 		expect(received).toHaveLength(1);
+	});
+
+	test("sends the general reason for old free text on a block", async () => {
+		await db.insert(tables.auditLog).values({
+			id: "old-block",
+			createdAt: new Date(Date.now() - 60_000),
+			organizationId: ORG_ID,
+			userId: USER_ID,
+			action: "organization.block",
+			resourceType: "organization",
+			resourceId: ORG_ID,
+			metadata: { blockReason: "internal free text", source: "admin" },
+		});
+		const stream = await seedStream(new Date(Date.now() - TEN_MINUTES_MS));
+		expect(await runDataStream(stream)).toEqual({ delivered: 1 });
+		expect(received[0]?.raw).not.toContain("internal free text");
+		expect(received[0]?.body.events[0]).toMatchObject({
+			metadata: {
+				blockReason: "Activity that violates our Terms of Use",
+				source: "admin",
+			},
+		});
 	});
 
 	test("does not redeliver rows whose created_at has microseconds", async () => {
@@ -405,6 +437,15 @@ describe("data streams", () => {
 		const recovered = await reload();
 		expect(recovered.lastError).toBeNull();
 		expect(recovered.failureCount).toBe(0);
+	});
+
+	test("keeps the start of an error that never ends", async () => {
+		const old = new Date(Date.now() - TEN_MINUTES_MS);
+		await seedAudit(["e1"], old);
+		const stream = await seedStream(new Date(old.getTime() - 1000));
+		status = 507;
+		const { error } = await runDataStream(stream);
+		expect(error).toBe(`Destination responded 507: ${"x".repeat(300)}`);
 	});
 
 	test("retry delay doubles per failure and is capped", () => {
