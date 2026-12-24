@@ -21,7 +21,10 @@ import {
 	type Person,
 } from "@/lib/member-removals.js";
 import { licenseSeatDetail, notifyOrgLimit } from "@/lib/org-limit-alerts.js";
-import { revokeMemberApiKeys } from "@/lib/revoke-member-api-keys.js";
+import {
+	evictMemberAccess,
+	revokeMemberApiKeys,
+} from "@/lib/revoke-member-api-keys.js";
 import { resolveDefaultProjectIds } from "@/lib/sso-default-projects.js";
 import { isEmailOnOrganizationDomains } from "@/lib/sso-domains.js";
 import { recomputeUserRole as applyUserRole } from "@/lib/sso-roles.js";
@@ -238,7 +241,9 @@ async function confirmRemovedMember(
 	organizationId: string,
 	user: Account,
 ): Promise<void> {
-	await revokeMemberApiKeys(user.id, organizationId);
+	if (await revokeMemberApiKeys(db, user.id, organizationId)) {
+		await evictMemberAccess();
+	}
 	const history = await readAuditedHistory(organizationId, user);
 	await db.transaction(async (tx) => {
 		// An invitation may let them back in at the same time.
@@ -906,10 +911,9 @@ async function removeMembership(
 					eq(tables.userOrganization.organizationId, organizationId),
 				),
 			);
+		await revokeMemberApiKeys(tx, userId, organizationId);
 	});
-	// Revoke the deprovisioned member's API keys so access actually stops; the
-	// gateway does not re-check org membership on each request.
-	await revokeMemberApiKeys(userId, organizationId);
+	await evictMemberAccess();
 	return true;
 }
 
