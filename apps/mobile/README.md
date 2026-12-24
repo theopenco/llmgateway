@@ -10,9 +10,15 @@ by `src/components/ui`. `pnpm --filter mobile marks` redraws the model marks fro
 the shared web icons.
 
 Before anything reaches a model, `AIConsentGate` names what is shared and with
-whom, and asks. People can report any reply, picture, video, recording, shared
-conversation or public profile, hide it, and block profiles; reports go to the
-public abuse endpoint.
+whom, and asks. People can report any reply, picture, video, recording, call,
+canvas, decision, Escape run, skill draft, shared conversation or public profile,
+hide it, and block profiles; reports go to the public abuse endpoint. Models changed
+to stop declining requests are left to the web app.
+
+`starters` in `src/lib/models.ts` names the model each screen begins with. The
+catalogue lists the newest model first, and that one can be there before its company
+lets us use it. When a starter retires, `models.test.ts` fails: choose another one
+that answers.
 
 From the repository root:
 
@@ -114,11 +120,14 @@ Audio playback uses Audio API with FFmpeg for the studio's encoded formats.
 Its controls import Reanimated and Gesture Handler. The Audio API patch updates
 two C++ calls to Worklets 0.12's `runSync` API.
 
-## Redesign validation (1.1 build 16)
+## Redesign validation (1.1 build 19)
 
-- Jest: 76 suites, 464 tests. ESLint, Prettier and TypeScript are clean.
-- Maestro: all 62 flows in `e2e/` pass on iOS 26 simulators (iPhone 17 Pro,
-  iPhone 17 Pro Max, iPad mini) against the isolated stack and its mocks.
+- Jest: 81 suites, 518 tests. ESLint, Prettier and TypeScript are clean.
+- Maestro, on iOS 26 simulators (iPhone 17 Pro, iPhone 17 Pro Max, iPad mini)
+  against the isolated stack and its mocks: the 50 flows without sound or a
+  microphone pass on build 19. The other 13 play sound or record, and passed on
+  build 16. Six of them (audio, videos and reporting) also passed on build 19 with
+  the steps left out that play or record.
 
 The flows cover:
 
@@ -128,7 +137,7 @@ The flows cover:
   project that is gone.
 - **Chat:** streaming, stopping, retrying, editing, forking, settings, temporary
   chats, attachments, sources, search, archive, sharing, pinned providers,
-  favorites and dictation.
+  favorites, dictation, and touches on the left edge that open the sidebar or not.
 - **Projects and skills:** files, memories, generated and edited skills, and what
   reaches the model after each change.
 - **Connected apps:** sign-in, pausing, approving, declining, never repeating a
@@ -152,7 +161,11 @@ production, with OpenAI and Gemini voices and recorded speech. Connected chats o
 build 16 ran against a stack that replaced the gateway key before every request, as a
 second device signing in would.
 
-Not checked: iPhone and iPad hardware, and iOS versions before 26.
+With live models, builds 17 and 18 made a video, speech, a decision, canvases, a
+group discussion, a comparison, a project with a file, a skill and an Escape run.
+
+Not checked: iPhone and iPad hardware, iOS versions before 26, and whether music from
+another app resumes after a call or a recording.
 
 ## Running the flows
 
@@ -217,7 +230,9 @@ run; it verifies shared-link input and rejects links from other websites.
 
 Additional chat flows cover controls, streaming, sources, and sharing in
 `e2e/chat-*.yaml`. Run `e2e/images.yaml` right before `e2e/chat-attachments.yaml`,
-which takes the newest file in Files.
+which takes the first file in Files, and
+`e2e/video-comparison.yaml` before `e2e/video-history.yaml`, which renames and
+deletes its videos.
 
 Run `workspace-offline.yaml` after `workspace-persistence.yaml` with the isolated
 API stopped; restart it before `workspace-retry.yaml`. For
@@ -269,7 +284,7 @@ would need a French encryption declaration, because the listing includes France.
 ## Delivery checklist
 
 A checkbox requires observed behavior, not just a screen or passing type check.
-Checked items were seen working in the redesign, 1.1 build 16.
+Checked items were seen working in the redesign, 1.1 builds 16 to 19.
 
 - [x] Sign-in, secure session restoration, sign-out, signup/reset, account deletion
 - [x] Chat: streaming, model selection/favorites, search, reasoning, attachments, web search, stop/retry/edit/fork, settings
@@ -291,8 +306,8 @@ Checked items were seen working in the redesign, 1.1 build 16.
 - [x] Production JavaScript bundle and signed simulator build
 - [x] Signed device archive
 - [x] Recorded simulator demo
-- [x] TestFlight upload, processing and export compliance: 1.1 build 16, confirmed in App Store Connect
-- [x] Beta App Review: 1.1 build 16, approved for the public link
+- [x] TestFlight upload, processing and export compliance: 1.1 build 19, confirmed in App Store Connect
+- [x] Beta App Review: 1.1 build 19, approved for the public link
 
 Production configuration lives in `src/config.ts`. Do not publish credentials or
 local test recordings containing personal accounts. Test against seeded local data.

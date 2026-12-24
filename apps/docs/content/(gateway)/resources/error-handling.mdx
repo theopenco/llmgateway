@@ -76,7 +76,7 @@ Request bodies may be compressed with `Content-Encoding: gzip` (or `x-gzip`), `d
 
 A JSON body that nests objects and arrays more than 256 levels deep returns `400`.
 
-A request whose URL or JSON body contains a NUL character (`\u0000` in JSON, `%00` in a URL) returns `400`, on every endpoint. So does one in a form field that the endpoint uses. File contents are not affected. Tool output that includes binary data is a common source; remove the character before sending it.
+A request whose URL or JSON body contains a NUL character (`\u0000` in JSON, `%00` in a URL) returns `400`, on every endpoint. So does one in a text form field that the endpoint uses. File contents are not affected. Tool output that includes binary data is a common source; remove the character before sending it.
 
 ## Upstream Provider Errors
 
@@ -88,6 +88,7 @@ Errors from the upstream provider follow different rules on the chat completions
   - On an LLM Gateway key, every provider-side failure (any of the upstream statuses above, or a credential or funding problem on another 4xx) returns **HTTP 502**, and an upstream 5xx keeps its status. The message is generic; `type` and `code` are `upstream_error`.
   - On your own [provider key](/learn/provider-keys), the same 4xx failures except an upstream 404 or 405 return **HTTP 502** with `code` `provider_key_error` and the provider's error, so you can fix your account. An upstream 404, 405 or 5xx keeps its status.
   - A provider rate limit or an account out of funds adds `Retry-After` (at most 55 seconds). `x-should-retry: false` marks failures an immediate retry cannot fix, such as a rejected key; OpenAI and Anthropic SDKs honor it.
+  - A video job that was accepted and fails later reports the failure in the job's [`error`](/features/video-generation#failed-jobs).
   - Client errors keep their status, as does a 403 for an ElevenLabs voice id your request named but cannot use.
 - **Connection failures and upstream timeouts** return **HTTP 502** (`upstream_error`/`fetch_failed`) or **HTTP 504** (`upstream_timeout`/`timeout`).
 - **Provider content-moderation blocks** (a recognized safety rejection, such as Azure's `ResponsibleAIPolicyViolation` or a provider's content-policy `403`) are not returned as errors at all: the gateway returns **HTTP 200** with a normal `chat.completion` whose message `content` is `null` and whose `finish_reason` is `"content_filter"` (on streaming, a chunk carrying that finish reason). Usage covers the prompt tokens, and the request is not logged as an error. A provider's explicit guardrail-violation rejection follows this rule even when its upstream status is `403`; unrelated authentication and permission failures remain errors.

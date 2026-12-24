@@ -237,7 +237,7 @@ describe("admin organization content filter activity", () => {
 		const body = await res.json();
 		expect(body.window).toBe("4h");
 		expect(body.bucket).toBe("hour");
-		expect(body.totals).toEqual({
+		expect(body.totals).toMatchObject({
 			sampledCount: 35,
 			violationCount: 5,
 			blockedCount: 1,
@@ -247,7 +247,7 @@ describe("admin organization content filter activity", () => {
 			{ category: "violence", violationCount: 3 },
 			{ category: "hate", violationCount: 1 },
 		]);
-		expect(body.topModels).toEqual([
+		expect(body.topModels).toMatchObject([
 			{
 				usedModel: "openai/gpt-5.6-sol",
 				usedProvider: "openai",

@@ -58,6 +58,11 @@ const contentFilterBlockGroupsSchema = z.array(
 	z.enum(["csam", "sexual", "cyber"]),
 );
 
+// Further groups a verdict matched (CONTENT_FILTER_ADDITIONAL_BLOCK_GROUPS),
+// absent when none. A key of its own, and plain strings, so that a release that
+// does not know a group still parses the evaluation.
+const additionalGroupsSchema = z.array(z.string()).optional();
+
 export const contentFilterShadowVerdictSchema = z.object({
 	classifier: contentFilterClassifierSchema,
 	violation: z.boolean(),
@@ -65,6 +70,7 @@ export const contentFilterShadowVerdictSchema = z.object({
 	matchedCategories: z.array(z.string()),
 	categoryScores: z.record(z.string(), z.number()),
 	matchedGroups: contentFilterBlockGroupsSchema.optional(),
+	matchedAdditionalGroups: additionalGroupsSchema,
 	moderationFailed: z.boolean(),
 	durationMs: z.number().nonnegative(),
 	classifierDurationMs: z.number().nonnegative().optional(),
@@ -122,8 +128,10 @@ export const gatewayContentFilterEvaluationSchema = z.object({
 	// Highest score per category across every moderation result.
 	categoryScores: z.record(z.string(), z.number()),
 	// Policy groups the matched categories belong to; absent on older
-	// evaluations. With `blockGroups` set, only these decide `action`.
+	// evaluations. With `blockGroups` set, only these and
+	// `matchedAdditionalGroups` decide `action`.
 	matchedGroups: contentFilterBlockGroupsSchema.optional(),
+	matchedAdditionalGroups: additionalGroupsSchema,
 	// Inputs whose moderation results matched, overall and per matched
 	// category. Set on violations only; absent on older evaluations.
 	matchedInputTypes: z.array(contentFilterInputTypeSchema).optional(),

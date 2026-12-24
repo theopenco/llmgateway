@@ -50,11 +50,10 @@ appId: io.llmgateway.lounge
 - assertVisible: "Current streak: .*"
 - assertVisible: "Longest streak: .*"
 - takeScreenshot: artifacts/profile-progress
+# The heading under the switches, so they do not stop behind the title bar.
 - scrollUntilVisible:
-    element:
-      id: "profile-picture-switch"
+    element: "How to earn points"
     direction: DOWN
-    centerElement: true
 - assertVisible:
     id: "profile-picture-switch"
     checked: true

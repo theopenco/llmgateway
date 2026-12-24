@@ -34,6 +34,22 @@ import { isUpstreamFailure } from "./upstream-finish-reason.js";
 
 import type { InferInsertModel, log } from "@llmgateway/db";
 
+const MAX_FINISH_REASON_LENGTH = 512;
+
+/** The finish reason to store: a custom provider can send any value. */
+export function toStoredFinishReason(
+	finishReason: unknown,
+): string | null | undefined {
+	if (finishReason === null || finishReason === undefined) {
+		return finishReason;
+	}
+	const text =
+		typeof finishReason === "string"
+			? finishReason
+			: JSON.stringify(finishReason);
+	return text.slice(0, MAX_FINISH_REASON_LENGTH);
+}
+
 /**
  * Check if a finish reason is expected to map to UNKNOWN
  * (i.e., it's a known finish reason that intentionally maps to unknown)
@@ -519,6 +535,7 @@ export async function insertLog(
 		}
 	}
 
+	logData.finishReason = toStoredFinishReason(logData.finishReason);
 	if (logData.unifiedFinishReason === undefined) {
 		if (logData.canceled) {
 			logData.unifiedFinishReason = UnifiedFinishReason.CANCELED;

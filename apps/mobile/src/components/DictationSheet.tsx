@@ -1,4 +1,5 @@
 import { useIsFocused } from "@react-navigation/native";
+import { useMutation } from "@tanstack/react-query";
 import {
 	useEffect,
 	useMemo,
@@ -22,7 +23,7 @@ import { useModels } from "@/hooks/use-models";
 import { haptic } from "@/lib/haptics";
 import { eligibleModels, starterFirst } from "@/lib/models";
 import { playbackTime } from "@/lib/playback-time";
-import { recordedTurns } from "@/lib/recorded-turns";
+import { recordedTurns, transcriptionPatience } from "@/lib/recorded-turns";
 import { TranscriptionSession } from "@/lib/transcription-session";
 
 import type { TranscriptionStatus } from "@/lib/transcription-session";
@@ -59,33 +60,57 @@ export function DictationSheet({
 		"transcription",
 	);
 	const model = selectedModel || first?.id || "";
-	const session = useMemo(
-		() => new TranscriptionSession(recordedTurns(projectId)),
-		[projectId],
-	);
+	const turns = useMemo(() => recordedTurns(projectId), [projectId]);
+	const session = useMemo(() => new TranscriptionSession(turns), [turns]);
 	const state = useSyncExternalStore(session.subscribe, session.getSnapshot);
 	const transcript = state.segments
 		.map((segment) => segment.text.trim())
 		.filter(Boolean)
 		.join(" ");
-	const error =
-		state.error || state.segments.find((segment) => segment.error)?.error;
-	const busy = state.status !== "idle";
-	const live = state.status === "live";
+	const insert = (text: string) => {
+		if (dismissedRef.current || !text) {
+			return;
+		}
+		dismissedRef.current = true;
+		callbacksRef.current.onInsert(text);
+		callbacksRef.current.onClose();
+	};
+	const resendAbortRef = useRef<AbortController>(null);
+	const resend = useMutation({
+		mutationFn: () =>
+			new Promise<string>((resolve, reject) => {
+				const abort = new AbortController();
+				resendAbortRef.current = abort;
+				const deadline = setTimeout(() => {
+					abort.abort();
+					reject(
+						new Error(
+							"This took too long. Try again, or choose another model.",
+						),
+					);
+				}, transcriptionPatience);
+				void turns
+					.resend(model, abort.signal)
+					.then(resolve, reject)
+					.finally(() => clearTimeout(deadline));
+			}),
+		onSuccess: insert,
+	});
+	/** The recording is there, but could not be turned into text. */
+	const unsent =
+		!resend.data && state.segments.some(({ status }) => status !== "complete");
+	const error = resend.isIdle
+		? state.error || state.segments.find((segment) => segment.error)?.error
+		: resend.error?.message;
+	const status = resend.isPending ? "ending" : state.status;
+	const busy = status !== "idle";
+	const live = status === "live";
 	const cancel = () => {
 		if (dismissedRef.current) {
 			return;
 		}
 		dismissedRef.current = true;
 		void session.finish();
-		callbacksRef.current.onClose();
-	};
-	const insert = () => {
-		if (dismissedRef.current || !transcript) {
-			return;
-		}
-		dismissedRef.current = true;
-		callbacksRef.current.onInsert(transcript);
 		callbacksRef.current.onClose();
 	};
 	useEffect(() => {
@@ -105,6 +130,7 @@ export function DictationSheet({
 		return () => {
 			dismissedRef.current = true;
 			subscription.remove();
+			resendAbortRef.current?.abort();
 			void session.finish();
 		};
 	}, [session]);
@@ -146,14 +172,22 @@ export function DictationSheet({
 				) : !busy && model ? (
 					<>
 						{!!transcript && (
-							<Button title="Add to message" gold onPress={insert} />
+							<Button
+								title="Add to message"
+								gold
+								onPress={() => insert(transcript)}
+							/>
+						)}
+						{unsent && (
+							<Button title="Try again" gold onPress={() => resend.mutate()} />
 						)}
 						<Button
-							title={transcript ? "Record again" : "Start recording"}
+							title={transcript || unsent ? "Record again" : "Start recording"}
 							icon="mic"
-							secondary={!!transcript}
+							secondary={!!transcript || unsent}
 							onPress={() => {
 								setInsertWhenReady(false);
+								resend.reset();
 								void session.start(model, true);
 							}}
 						/>
@@ -179,12 +213,14 @@ export function DictationSheet({
 					style={[styles.title, { textAlign: "center" }]}
 					accessibilityLiveRegion="polite"
 				>
-					{models.isPending ? "Getting ready…" : statusLabels[state.status]}
+					{models.isPending ? "Getting ready…" : statusLabels[status]}
 				</Text>
 				<Text style={[styles.muted, { textAlign: "center" }]}>
 					{live
 						? "Speak naturally, then tap Done."
-						: "Your words will be added to the message box."}
+						: unsent && !busy
+							? "Your recording is kept until you close this."
+							: "Your words will be added to the message box."}
 				</Text>
 				{busy && (
 					<View style={[styles.row, { gap: 4 }]}>

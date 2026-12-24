@@ -16,6 +16,7 @@ import {
 	getBillingPageUrl,
 	type BillingOrganizationKind,
 } from "./billing-url.js";
+import { errorForLog } from "./error-for-log.js";
 
 import type { EmailCategory } from "@llmgateway/shared/email-unsubscribe";
 
@@ -48,6 +49,12 @@ export interface TransactionalEmailOptions {
 	 * keys so they can be filtered or audited.
 	 */
 	logSafe?: boolean;
+	/**
+	 * For mail to people without an account: every log line carries these fields
+	 * and an error's class, code and status, never the recipient, the subject,
+	 * the body or an error's message.
+	 */
+	logAs?: { kind: string } & Record<string, string>;
 	/**
 	 * When set, the email is only sent if the organization's owner has a
 	 * verified account email. If the owner is unverified the send is skipped
@@ -85,6 +92,18 @@ function withTimeout<T>(
 	return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
 
+/** The provider refused the email. Leaves out its text, which can quote it. */
+export class EmailRejectedError extends Error {
+	public readonly code: string;
+	public readonly status: number | null;
+
+	public constructor(error: { name: string; statusCode: number | null }) {
+		super("The mail service refused the email");
+		this.code = error.name;
+		this.status = error.statusCode;
+	}
+}
+
 export function isReservedEmailAddress(email: string): boolean {
 	const separatorIndex = email.lastIndexOf("@");
 	if (separatorIndex === -1) {
@@ -119,16 +138,15 @@ export async function sendTransactionalEmail({
 	attachments,
 	strict = false,
 	logSafe = false,
+	logAs,
 	organizationId,
 	timeoutMs,
 	category = "transactional",
 }: TransactionalEmailOptions): Promise<boolean> {
 	const subject = sanitizeEmailSubject(rawSubject);
+	const logFields = logAs ?? { to, subject };
 	if (process.env.NODE_ENV === "production" && isReservedEmailAddress(to)) {
-		logger.info("Skipping transactional email to reserved domain", {
-			to,
-			subject,
-		});
+		logger.info("Skipping transactional email to reserved domain", logFields);
 		return false;
 	}
 
@@ -137,7 +155,7 @@ export async function sendTransactionalEmail({
 	if (organizationId && !(await isOrgOwnerEmailVerified(organizationId))) {
 		logger.warn(
 			"Skipping transactional email: organization owner email not verified",
-			{ to, subject, organizationId },
+			{ ...logFields, organizationId },
 		);
 		return false;
 	}
@@ -151,7 +169,7 @@ export async function sendTransactionalEmail({
 
 	if (category !== "transactional" && (await isEmailSuppressed(to, category))) {
 		logger.info("Skipping email: recipient opted out of category", {
-			subject,
+			...(logAs ?? { subject }),
 			category,
 		});
 		return false;
@@ -160,9 +178,8 @@ export async function sendTransactionalEmail({
 	// In non-production environments, just log the email content
 	if (process.env.NODE_ENV !== "production") {
 		logger.info("Email content (not sent in non-production)", {
-			to,
-			subject,
-			...(logSafe ? {} : { html, text }),
+			...logFields,
+			...(logSafe || logAs ? {} : { html, text }),
 			attachments: attachments?.map((a) => ({
 				filename: a.filename,
 				size: a.content.length,
@@ -176,7 +193,9 @@ export async function sendTransactionalEmail({
 	const client = getResendClient();
 	if (!client) {
 		const err = new Error(
-			`Resend not configured for email to ${to} with subject: ${subject}`,
+			logAs
+				? "Resend not configured"
+				: `Resend not configured for email to ${to} with subject: ${subject}`,
 		);
 		logger.error(
 			"RESEND_API_KEY is not configured. Transactional email will not be sent.",
@@ -216,12 +235,13 @@ export async function sendTransactionalEmail({
 			: send);
 
 		if (error) {
-			throw new Error(`Resend API error: ${error.message}`);
+			throw logAs
+				? new EmailRejectedError(error)
+				: new Error(`Resend API error: ${error.message}`);
 		}
 
 		logger.info("Transactional email sent successfully", {
-			to,
-			subject,
+			...logFields,
 			hasAttachments: !!attachments?.length,
 			messageId: data?.id,
 		});
@@ -229,7 +249,11 @@ export async function sendTransactionalEmail({
 	} catch (error) {
 		logger.error(
 			"Failed to send transactional email",
-			error instanceof Error ? error : new Error(String(error)),
+			logAs
+				? { ...logAs, ...errorForLog(error) }
+				: error instanceof Error
+					? error
+					: new Error(String(error)),
 		);
 		if (strict) {
 			throw error instanceof Error ? error : new Error(String(error));

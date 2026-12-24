@@ -28,6 +28,7 @@ import {
 	orgDefaultsFrom,
 	saveMemberBudget,
 } from "@/lib/member-budgets.js";
+import { recordMemberRemoval } from "@/lib/member-removals.js";
 import { revokeMemberApiKeys } from "@/lib/revoke-member-api-keys.js";
 import { resolveSeatLimit } from "@/lib/seat-limit.js";
 import { recomputeUserTeam } from "@/lib/sso-teams.js";
@@ -1437,9 +1438,20 @@ team.openapi(removeMember, async (c) => {
 		}
 	}
 
-	await db
-		.delete(tables.userOrganization)
-		.where(eq(tables.userOrganization.id, memberId));
+	await db.transaction(async (tx) => {
+		// Members who remove themselves leave; they may join again.
+		if (targetMember.userId !== authUser.id) {
+			await recordMemberRemoval(
+				tx,
+				organizationId,
+				targetMember.userId,
+				"team",
+			);
+		}
+		await tx
+			.delete(tables.userOrganization)
+			.where(eq(tables.userOrganization.id, memberId));
+	});
 
 	// Revoke the removed member's API keys so their access actually stops; the
 	// gateway does not re-check org membership on each request.

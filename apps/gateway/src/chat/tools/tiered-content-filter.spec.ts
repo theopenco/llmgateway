@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test, vi } from "vitest";
 
+import { providers } from "@llmgateway/models";
 import {
 	defaultChildSafetyReviewSettings,
 	DEFAULT_CONTENT_FILTER_SETTINGS,
@@ -7,6 +8,7 @@ import {
 	parseEuContentFilterSettings,
 	GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE,
 	GATEWAY_CONTENT_FILTER_MESSAGE,
+	type ContentFilterSettings,
 } from "@llmgateway/shared";
 
 import {
@@ -94,6 +96,49 @@ describe("resolveTieredContentFilterPlan", () => {
 				() => 0.7,
 			),
 		).toBeNull();
+	});
+
+	test("checks exactly the stored providers, in the catalogue or not", async () => {
+		const stored = {
+			enabled: true,
+			sampleRatePercent: 100,
+			providerIds: ["openai", "example-gone"],
+			enforceProviderIds: ["anthropic", "example-carrier"],
+			devPassEnforceProviderIds: ["mistral"],
+		};
+		const ids = [
+			...providers.map((provider) => provider.id),
+			"example-gone",
+			"example-carrier",
+			"example-unlisted",
+		];
+		const checkedIds = async (
+			settings: ContentFilterSettings,
+			kind: "default" | "devpass",
+		) => {
+			const checked: string[] = [];
+			for (const id of ids) {
+				if (await resolveTieredContentFilterPlan(org({ kind }), id, settings)) {
+					checked.push(id);
+				}
+			}
+			return checked.sort();
+		};
+		const general = ["anthropic", "example-carrier", "example-gone", "openai"];
+
+		const settings = parseContentFilterSettings(JSON.stringify(stored));
+		expect(await checkedIds(settings, "default")).toEqual(general);
+		expect(await checkedIds(settings, "devpass")).toEqual(
+			[...general, "mistral"].sort(),
+		);
+
+		vi.stubEnv("GATEWAY_REGION", "eu");
+		try {
+			const euSettings = parseEuContentFilterSettings(JSON.stringify(stored));
+			expect(await checkedIds(euSettings, "default")).toEqual(general);
+		} finally {
+			vi.unstubAllEnvs();
+		}
 	});
 
 	test("EU mode plans only the internal classifier, whatever the settings say", async () => {
@@ -459,6 +504,7 @@ describe("evaluateTieredContentFilter", () => {
 			flagged: false,
 			matchedCategories: ["violence", "harassment"],
 			matchedGroups: [],
+			matchedAdditionalGroups: ["violence", "hate_harassment"],
 			categoryScores: { violence: 0.6, hate: 0.1, harassment: 0.55 },
 			matchedInputTypes: ["text"],
 			categoryInputTypes: { violence: ["text"], harassment: ["text"] },

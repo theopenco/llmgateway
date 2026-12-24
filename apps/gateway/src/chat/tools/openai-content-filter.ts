@@ -1,6 +1,11 @@
 import { setTimeout as sleep } from "node:timers/promises";
 
 import { isEuGatewayMode } from "@/lib/eu-mode.js";
+import {
+	getRateLimitedModerationKeyIds,
+	isModerationKeySpreadEnabled,
+	markModerationKeyRateLimited,
+} from "@/lib/moderation-key-spread.js";
 import { isCancellationError, isTimeoutError } from "@/lib/timeout-config.js";
 
 import { getProviderHeaders } from "@llmgateway/actions";
@@ -622,7 +627,11 @@ async function runOpenAIContentFilterRequest(
 	/** Internal-only credentials the provider refused in this call. */
 	const rejectedIds = new Set<string>();
 	const retriesLeft = { rateLimit: 2, transient: 1 };
-	let credential = await resolveOpenAIModerationCredential(new Set());
+	const spreadKeys = await isModerationKeySpreadEnabled();
+	let credential = await resolveOpenAIModerationCredential(
+		spreadKeys,
+		new Set(),
+	);
 	for (let attempt = 1; ; attempt++) {
 		const result = await attemptOpenAIContentFilterRequest(
 			request,
@@ -649,6 +658,7 @@ async function runOpenAIContentFilterRequest(
 				credential.id,
 				result.retryAfterMs,
 			);
+			markModerationKeyRateLimited(credential.id, result.retryAfterMs);
 			retryAt.set(credential.id, Date.now() + (result.retryAfterMs ?? 0));
 		}
 		let next: ContentFilterCredential | undefined;
@@ -661,6 +671,7 @@ async function runOpenAIContentFilterRequest(
 			next =
 				rateLimited || rejected
 					? await resolveRetryCredential(
+							spreadKeys,
 							new Set([...retryAt.keys(), ...rejectedIds]),
 							context,
 							signal,
@@ -719,12 +730,13 @@ async function runOpenAIContentFilterRequest(
  * call then ends with its 429 instead of failing its sibling calls.
  */
 async function resolveRetryCredential(
+	spreadKeys: boolean,
 	avoidIds: ReadonlySet<string>,
 	context: GatewayContentFilterContext,
 	signal: AbortSignal,
 ): Promise<ContentFilterCredential | undefined> {
 	try {
-		return await resolveOpenAIModerationCredential(avoidIds);
+		return await resolveOpenAIModerationCredential(spreadKeys, avoidIds);
 	} catch (error) {
 		if (signal.aborted || isCancellationError(error)) {
 			throw error;
@@ -745,6 +757,7 @@ async function resolveRetryCredential(
  * filter fails open.
  */
 async function resolveOpenAIModerationCredential(
+	spreadKeys: boolean,
 	avoidIds: ReadonlySet<string>,
 ): Promise<ContentFilterCredential> {
 	return await resolveContentFilterCredential(
@@ -752,6 +765,7 @@ async function resolveOpenAIModerationCredential(
 		OPENAI_MODERATION_PATH,
 		OPENAI_MODERATION_MODEL,
 		avoidIds,
+		spreadKeys ? { spreadPastIds: getRateLimitedModerationKeyIds() } : {},
 	);
 }
 
@@ -903,7 +917,11 @@ async function attemptOpenAIContentFilterRequest(
 		upstreamText = await upstreamResponse.text();
 	} catch (error) {
 		if (!isCancellationError(error)) {
-			reportContentFilterCredentialResult(credential, 0);
+			reportContentFilterCredentialResult(
+				credential,
+				OPENAI_MODERATION_MODEL,
+				0,
+			);
 		}
 		if (signal.aborted || isCancellationError(error)) {
 			throw error;
@@ -928,6 +946,7 @@ async function attemptOpenAIContentFilterRequest(
 
 	reportContentFilterCredentialResult(
 		credential,
+		OPENAI_MODERATION_MODEL,
 		upstreamResponse.status,
 		upstreamText,
 	);

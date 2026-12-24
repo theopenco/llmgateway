@@ -33,7 +33,9 @@ Use [Projects](https://lounge.llmgateway.io/projects) when several chats need th
 | Knowledge base | Lounge retrieves relevant passages rather than attaching every file to every message. | 20 files per project               |
 | Memory         | Short facts shared across chats in the project.                                       | 50 memories, 1,000 characters each |
 
-PDF and Excel (`.xlsx`) files can be up to 10 MB each. Text files, including Markdown, CSV, JSON, and source code, can be up to 500 KB each. Each file must contain readable text and yield at most 500,000 characters. If indexing fails, check the message beside the file and try a smaller or text-based version.
+PDF files can be up to 5 MB and 2,000 pages each. Spreadsheets are not supported: export the sheet as CSV first. Text files, including Markdown, CSV, JSON, and source code, can be up to 500 KB each. Each file must contain readable text and yield at most 500,000 characters. If indexing fails, check the message beside the file and try a smaller or text-based version.
+
+You can make 20 uploads in 10 minutes, and 60 in 10 minutes from one IP address. Failed uploads count too.
 
 File indexing, retrieval, and automatic memory updates use the supplied workspace gateway key. Without one, they use your personal Lounge workspace.
 

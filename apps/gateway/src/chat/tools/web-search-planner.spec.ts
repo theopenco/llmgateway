@@ -17,6 +17,7 @@ const credential = vi.hoisted(() => ({
 }));
 
 vi.mock("./content-filter-credential.js", () => ({
+	countInternalCall: vi.fn(),
 	hasContentFilterCredential: credential.has,
 	reportContentFilterCredentialResult: credential.report,
 	resolveContentFilterCredential: credential.resolve,
@@ -143,6 +144,7 @@ describe("planWebSearch", () => {
 		expect(await planWebSearch(messages, true, "req")).toBeNull();
 		expect(credential.report).toHaveBeenLastCalledWith(
 			expect.objectContaining({ id: "env:0" }),
+			"gemini-3.1-flash-lite",
 			500,
 			"boom",
 		);
