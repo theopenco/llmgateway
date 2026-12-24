@@ -831,6 +831,7 @@ async function handleAirsideInference(c: Context<ServerTypes>) {
 						signal,
 					},
 					payload.endpoint,
+					"long",
 				),
 				dispatchSignal,
 				controller,

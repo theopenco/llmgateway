@@ -3709,10 +3709,11 @@ async function streamVideoFromUrl(
 	signal?: AbortSignal,
 ): Promise<Response> {
 	const upstreamResponse = await fetchVideoContent(() =>
-		fetchProviderIssuedUrl(contentUrl, {
-			headers: videoRangeHeaders(requestHeaders),
-			signal,
-		}),
+		fetchProviderIssuedUrl(
+			contentUrl,
+			{ headers: videoRangeHeaders(requestHeaders), signal },
+			"unlimited",
+		),
 	);
 	return videoProxyResponse(upstreamResponse, contentType);
 }
@@ -4093,6 +4094,7 @@ async function streamDirectUpstreamVideoContent(
 					signal,
 				},
 				providerContext.tenantBaseUrl,
+				"unlimited",
 			),
 		);
 		return videoProxyResponse(downloadResponse, job.contentType);
@@ -4135,6 +4137,7 @@ async function streamDirectUpstreamVideoContent(
 			),
 		);
 		if (!retrieveResponse.ok) {
+			await retrieveResponse.body?.cancel();
 			throw new HTTPException(502, {
 				message: "Failed to retrieve MiniMax video download URL",
 			});
@@ -4151,10 +4154,11 @@ async function streamDirectUpstreamVideoContent(
 		}
 		const downloadResponse = await fetchVideoContent(() =>
 			// Presigned URL on another host: never forward the provider credential.
-			fetchProviderIssuedUrl(downloadUrl, {
-				headers: videoRangeHeaders(requestHeaders),
-				signal,
-			}),
+			fetchProviderIssuedUrl(
+				downloadUrl,
+				{ headers: videoRangeHeaders(requestHeaders), signal },
+				"unlimited",
+			),
 		);
 		return videoProxyResponse(downloadResponse, job.contentType);
 	}
@@ -4168,6 +4172,7 @@ async function streamDirectUpstreamVideoContent(
 			contentUrl,
 			{ headers, signal },
 			providerContext.tenantBaseUrl,
+			"unlimited",
 		),
 	);
 	return videoProxyResponse(upstreamResponse, job.contentType);

@@ -37,6 +37,7 @@ import {
 import { hasFeatureAccessDeniedError } from "./provider-key/feature-access.js";
 import { describeNetworkFailure } from "./provider-key/network-error.js";
 import { redactToken } from "./provider-key/redact.js";
+import { readProbeText } from "./read-probe-text.js";
 
 import type { ProviderKeyOptions } from "@llmgateway/db";
 import type { ProviderModelKind } from "@llmgateway/shared";
@@ -752,7 +753,7 @@ export async function validateProviderKey(
 		});
 
 		if (!response.ok) {
-			const errorText = await response.text();
+			const errorText = await readProbeText(response);
 			let errorMessage = `${response.status} ${response.statusText}`;
 
 			try {
@@ -1003,7 +1004,7 @@ async function probeWebSearchAccess(
 
 	let upstreamMessage = `${response.status} ${response.statusText}`;
 	try {
-		const errorJson = JSON.parse(await response.text());
+		const errorJson = JSON.parse(await readProbeText(response));
 		upstreamMessage =
 			errorJson.error?.message ?? errorJson.message ?? upstreamMessage;
 	} catch {}

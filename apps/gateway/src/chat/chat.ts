@@ -106,7 +106,7 @@ import {
 } from "@/lib/eu-mode.js";
 import { extractApiToken } from "@/lib/extract-api-token.js";
 import { createFailedKeyTracker } from "@/lib/failed-key-tracker.js";
-import { fetchProvider } from "@/lib/fetch-provider.js";
+import { fetchProvider, getMaxBufferedBytes } from "@/lib/fetch-provider.js";
 import {
 	getVertexAnthropicProjectId,
 	usesServiceAccountAccessToken,
@@ -2777,8 +2777,7 @@ chat.openapi(completions, async (c) => {
 	// Constants for raw data logging
 	const MAX_RAW_DATA_SIZE = 1 * 1024 * 1024; // 1MB limit for raw logging data
 	// Maximum buffer size for streaming responses (configurable via env var, default 50MB)
-	const MAX_BUFFER_SIZE =
-		(Number(process.env.MAX_STREAMING_BUFFER_MB) || 50) * 1024 * 1024;
+	const MAX_BUFFER_SIZE = getMaxBufferedBytes();
 	// Only skip buffer rescans once the buffer is large enough for the rescan
 	// cost to matter; below this the O(n²) accumulation cost is negligible
 	const SSE_SCAN_SKIP_MIN_BUFFER = 64 * 1024;
@@ -3251,21 +3250,28 @@ chat.openapi(completions, async (c) => {
 	// - hybrid mode: providers with a DB key keep all regions (user chose their region);
 	//   providers without a DB key are filtered like credits mode
 	// - api-keys mode: no filtering (all regions available, user picks via DB key)
+	const initialOrganizationLookup = findOrganizationById(
+		project.organizationId,
+	);
 	const [managedRegionAvailability, dbProviderKeys, initialOrganization] =
 		await Promise.all([
 			project.mode === "api-keys"
 				? EMPTY_MANAGED_PROVIDER_AVAILABILITY
-				: findManagedProviderAvailability(
-						undefined,
-						undefined,
-						undefined,
-						undefined,
-						project.organizationId,
+				: initialOrganizationLookup.then(
+						async (org) =>
+							await findManagedProviderAvailability(
+								undefined,
+								undefined,
+								undefined,
+								undefined,
+								project.organizationId,
+								getLicensedOrganizationEnvVariant(org),
+							),
 					),
 			project.mode === "hybrid"
 				? findActiveProviderKeys(project.organizationId)
 				: [],
-			findOrganizationById(project.organizationId),
+			initialOrganizationLookup,
 		]);
 	if (project.mode === "credits") {
 		modelInfo = {
@@ -8229,6 +8235,7 @@ chat.openapi(completions, async (c) => {
 	const pinnedCredential = usedProviderEncryptsReasoning()
 		? await resolveReasoningCredentialPin({
 				organizationId: project.organizationId,
+				variant: envVariant,
 				projectMode: project.mode,
 				provider: usedProvider,
 				model: usedInternalModel,
@@ -10316,6 +10323,7 @@ chat.openapi(completions, async (c) => {
 						[query],
 						webSearchTool!,
 						requestId,
+						project.organizationId,
 					),
 				streamResponse: (pipe) =>
 					streamSSE(c, async (sseStream) => {
@@ -10345,6 +10353,7 @@ chat.openapi(completions, async (c) => {
 						messages as BaseMessage[],
 						webSearchTool.forced === true,
 						requestId,
+						project.organizationId,
 					)
 				: null;
 		const queries =
@@ -10354,7 +10363,13 @@ chat.openapi(completions, async (c) => {
 					? plan.queries
 					: [fallbackQuery];
 		const search = queries
-			? await runInternalWebSearch(engine, queries, webSearchTool, requestId)
+			? await runInternalWebSearch(
+					engine,
+					queries,
+					webSearchTool,
+					requestId,
+					project.organizationId,
+				)
 			: null;
 		// `tool_choice: {type: "web_search"}` demands a search: answering
 		// without one would hide that it never ran.
@@ -11773,6 +11788,7 @@ chat.openapi(completions, async (c) => {
 									: fetchSignal,
 							},
 							providerKey?.baseUrl ?? airsideCustomBaseUrl,
+							"long",
 						);
 						upstreamRequestId = getUpstreamRequestId(
 							transportProvider,
@@ -17766,7 +17782,12 @@ chat.openapi(completions, async (c) => {
 	// The conversion function checks if already in data: format and skips if so
 	let convertedImages = images;
 	if (images && images.length > 0) {
-		convertedImages = await convertImagesToBase64(images);
+		convertedImages = await convertImagesToBase64(
+			images,
+			(providerKey?.baseUrl ?? airsideCustomBaseUrl)
+				? MAX_BUFFER_SIZE
+				: undefined,
+		);
 		logger.debug("Gateway - Converted images to base64", {
 			provider: usedProvider,
 			originalCount: images.length,
