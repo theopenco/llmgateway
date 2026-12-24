@@ -24,8 +24,10 @@ import {
 	type EuContentFilterSettingsInput,
 } from "@llmgateway/shared";
 
-export async function getContentFilterSettings(): Promise<ContentFilterSettings> {
-	const setting = await db.query.systemSetting.findFirst({
+export async function getContentFilterSettings(
+	executor: Pick<typeof db, "query"> = db,
+): Promise<ContentFilterSettings> {
+	const setting = await executor.query.systemSetting.findFirst({
 		where: { id: CONTENT_FILTER_SETTING_ID },
 	});
 	return parseContentFilterSettings(setting?.value);

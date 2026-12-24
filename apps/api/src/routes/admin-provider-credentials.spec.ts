@@ -522,6 +522,22 @@ describe("admin provider credentials", () => {
 			}
 		});
 
+		test("asks for confirmation when two removals together take the last one", async () => {
+			for (let round = 0; round < 3; round++) {
+				await db.delete(tables.providerKey);
+				const [first, second] = [await add("all"), await add("all")];
+				const responses = await Promise.all([
+					send("DELETE", first),
+					send("PATCH", second, { status: "inactive" }),
+				]);
+				const refused = responses.filter(({ status }) => status === 409);
+				expect(refused).toHaveLength(1);
+				expect(await refused[0].json()).toMatchObject({
+					code: "unchecked_requests",
+				});
+			}
+		});
+
 		test("refuses a first credential that covers only some kinds", async () => {
 			const res = await create({
 				provider: "openai",

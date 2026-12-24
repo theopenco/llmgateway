@@ -494,23 +494,26 @@ async function writeCredential<T>(
 	write: (tx: Transaction) => Promise<T>,
 ): Promise<T> {
 	const result = await db.transaction(write);
-	await drizzleCache.onMutate({ tables: [getTableName(tables.providerKey)] });
+	await drizzleCache.onMutate({
+		tables: [
+			getTableName(tables.providerKey),
+			getTableName(tables.providerClaim),
+		],
+	});
 	return result;
 }
 
-/**
- * Judge the change again with other saves held off, right before the write.
- * Throws when only some kinds of organizations would stay checked.
- */
-async function refuseKindGap(
-	tx: Pick<Transaction, "execute">,
+/** `findUncheckedRequestsRisk` with other saves held off until the write. */
+async function findRiskBeforeWrite(
+	tx: Transaction,
 	provider: string,
 	id: string,
 	next: CoverageKey | null,
-) {
+): Promise<string | null> {
 	await lockCheckCoverage(tx, provider);
-	await findUncheckedRequestsRisk(
-		await getContentFilterSettings(),
+	return await findUncheckedRequestsRisk(
+		tx,
+		await getContentFilterSettings(tx),
 		provider,
 		id,
 		next,
@@ -2668,14 +2671,18 @@ adminProviderCredentials.openapi(createCredential, async (c) => {
 		trafficScope: body.trafficScope ?? "all",
 		dedicatedOrganizationIds,
 	};
-	const risk = await findUncheckedRequestsRisk(
+	const earlyRisk = await findUncheckedRequestsRisk(
+		db,
 		await getContentFilterSettings(),
 		body.provider,
 		id,
 		next,
 	);
-	if (risk && !body.allowUncheckedRequests) {
-		return c.json({ code: "unchecked_requests" as const, message: risk }, 409);
+	if (earlyRisk && !body.allowUncheckedRequests) {
+		return c.json(
+			{ code: "unchecked_requests" as const, message: earlyRisk },
+			409,
+		);
 	}
 
 	if (!body.skipValidation) {
@@ -2693,8 +2700,11 @@ adminProviderCredentials.openapi(createCredential, async (c) => {
 		body.provider === "custom"
 			? undefined
 			: await findActiveCustomCarrier(body.provider);
-	const created = await cdb.transaction(async (tx) => {
-		await refuseKindGap(tx, body.provider, id, next);
+	const result = await writeCredential(async (tx) => {
+		const risk = await findRiskBeforeWrite(tx, body.provider, id, next);
+		if (risk && !body.allowUncheckedRequests) {
+			return { refused: risk };
+		}
 		const [row] = await tx
 			.insert(tables.providerKey)
 			.values({
@@ -2740,8 +2750,15 @@ adminProviderCredentials.openapi(createCredential, async (c) => {
 			}
 		}
 		await auditAudienceChange(user, row, null, tx);
-		return row;
+		return { created: row, risk };
 	});
+	if (result.refused !== undefined) {
+		return c.json(
+			{ code: "unchecked_requests" as const, message: result.refused },
+			409,
+		);
+	}
+	const { created, risk } = result;
 
 	logger.info("Managed provider credential created", {
 		credentialId: created.id,
@@ -3071,16 +3088,6 @@ adminProviderCredentials.openapi(updateCredential, async (c) => {
 		);
 	}
 
-	const risk = await findUncheckedRequestsRisk(
-		await getContentFilterSettings(),
-		existing.provider,
-		id,
-		{ ...existing, ...updates },
-	);
-	if (risk && !body.allowUncheckedRequests) {
-		return c.json({ code: "unchecked_requests" as const, message: risk }, 409);
-	}
-
 	// A dedicated credential must keep the default variant and no audience. When
 	// only one side is written, pin the other to a compatible value so a
 	// concurrent update of it cannot commit the combination validated above.
@@ -3120,14 +3127,20 @@ adminProviderCredentials.openapi(updateCredential, async (c) => {
 	// The status predicate pins the deleted-or-not state the read saw, so a
 	// concurrent delete cannot have this write resurrect (or rotate the token
 	// of) a row soft-deleted between the read above and this statement.
-	const { updated, previousAudience } = await writeCredential(async (tx) => {
+	const result = await writeCredential(async (tx) => {
 		await lockCheckCoverage(tx, existing.provider);
 		const [current = existing] = await tx
 			.select()
 			.from(tables.providerKey)
 			.where(eq(tables.providerKey.id, id))
 			.for("update");
-		await refuseKindGap(tx, existing.provider, id, { ...current, ...updates });
+		const risk = await findRiskBeforeWrite(tx, existing.provider, id, {
+			...current,
+			...updates,
+		});
+		if (risk && !body.allowUncheckedRequests) {
+			return { refused: risk };
+		}
 		const [row] = await tx
 			.update(tables.providerKey)
 			.set(updates)
@@ -3149,8 +3162,15 @@ adminProviderCredentials.openapi(updateCredential, async (c) => {
 		if (row) {
 			await auditAudienceChange(user, row, current.audience, tx);
 		}
-		return { updated: row, previousAudience: current.audience };
+		return { updated: row, previousAudience: current.audience, risk };
 	});
+	if (result.refused !== undefined) {
+		return c.json(
+			{ code: "unchecked_requests" as const, message: result.refused },
+			409,
+		);
+	}
+	const { updated, previousAudience, risk } = result;
 
 	if (!updated) {
 		if (scopeGuard) {
@@ -3687,19 +3707,14 @@ adminProviderCredentials.openapi(deleteCredential, async (c) => {
 	if (!existing) {
 		throw new HTTPException(404, { message: "Credential not found" });
 	}
-	const risk = await findUncheckedRequestsRisk(
-		await getContentFilterSettings(),
-		existing.provider,
-		id,
-		null,
-	);
-	if (risk && c.req.valid("query").allowUncheckedRequests !== "true") {
-		return c.json({ code: "unchecked_requests" as const, message: risk }, 409);
-	}
+	const confirmed = c.req.valid("query").allowUncheckedRequests === "true";
 	const status = deletedProviderKeyStatus(existing);
-	const [deleted] = await writeCredential(async (tx) => {
-		await refuseKindGap(tx, existing.provider, id, null);
-		return await tx
+	const result = await writeCredential(async (tx) => {
+		const risk = await findRiskBeforeWrite(tx, existing.provider, id, null);
+		if (risk && !confirmed) {
+			return { refused: risk };
+		}
+		const [row] = await tx
 			.update(tables.providerKey)
 			.set({
 				status,
@@ -3715,7 +3730,15 @@ adminProviderCredentials.openapi(deleteCredential, async (c) => {
 				),
 			)
 			.returning({ id: tables.providerKey.id });
+		return { deleted: row, risk };
 	});
+	if (result.refused !== undefined) {
+		return c.json(
+			{ code: "unchecked_requests" as const, message: result.refused },
+			409,
+		);
+	}
+	const { deleted, risk } = result;
 
 	if (!deleted) {
 		throw new HTTPException(404, { message: "Credential not found" });

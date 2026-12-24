@@ -7,10 +7,10 @@ import {
 	countEnvCredentialsByVariant,
 	readProviderEnvInventory,
 } from "@llmgateway/actions";
-import { db, type InferSelectModel, sql, type tables } from "@llmgateway/db";
+import { type InferSelectModel, sql, type tables } from "@llmgateway/db";
 import { getProviderDefinition } from "@llmgateway/models";
 
-import type { ProviderKeyVariant } from "@llmgateway/db";
+import type { ProviderKeyVariant, db } from "@llmgateway/db";
 import type { ContentFilterSettings } from "@llmgateway/shared";
 
 /** The kinds of organizations a credential can serve, in canonical order. */
@@ -132,10 +132,11 @@ export function judgeCoverageChange(
 }
 
 async function loadCoverage(
+	executor: Pick<typeof db, "query">,
 	provider: string,
 ): Promise<{ keys: CoverageKey[]; hasEnvKey: boolean }> {
 	const [keys, inventory] = await Promise.all([
-		db.query.providerKey.findMany({
+		executor.query.providerKey.findMany({
 			where: {
 				managed: { eq: true },
 				provider: { eq: provider },
@@ -193,6 +194,7 @@ export async function lockCheckCoverage(
  * some kinds of organizations unchecked: that one cannot be confirmed.
  */
 export async function findUncheckedRequestsRisk(
+	executor: Pick<typeof db, "query">,
 	settings: ContentFilterSettings,
 	provider: string,
 	id: string,
@@ -202,7 +204,7 @@ export async function findUncheckedRequestsRisk(
 	if (!used.includes(provider)) {
 		return null;
 	}
-	const { keys, hasEnvKey } = await loadCoverage(provider);
+	const { keys, hasEnvKey } = await loadCoverage(executor, provider);
 	const others = keys.filter((key) => key.id !== id);
 	const { gap, losesAll } = judgeCoverageChange(
 		keys,
@@ -237,7 +239,7 @@ function checkedRequests(settings: ContentFilterSettings) {
  * the others. A save that leaves the checked requests as they are goes through.
  */
 export async function assertSettingsCoverEveryKind(
-	tx: Pick<typeof db, "execute">,
+	tx: Pick<typeof db, "execute" | "query">,
 	stored: ContentFilterSettings,
 	next: ContentFilterSettings,
 ): Promise<void> {
@@ -246,7 +248,7 @@ export async function assertSettingsCoverEveryKind(
 	}
 	await lockCheckCoverage(tx);
 	for (const provider of contentFilterProviders(next)) {
-		const { keys, hasEnvKey } = await loadCoverage(provider);
+		const { keys, hasEnvKey } = await loadCoverage(tx, provider);
 		const gap = findKindGap(keys, hasEnvKey);
 		if (gap.length > 0) {
 			refuseKindGap(provider, gap);
