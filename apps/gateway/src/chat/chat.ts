@@ -228,6 +228,7 @@ import {
 	getDynamicRouteBaselineCandidates,
 	isRoutedRequestedModel,
 	prefetchRoutingBaselineDiscounts,
+	resolveByResolution,
 	type RoutingBaselineCandidate,
 	isBilledFailureFinishReason,
 	isRefusalFinishReason,
@@ -382,6 +383,14 @@ import {
 	mappingSupportsAnthropicSafeguards,
 } from "./tools/anthropic-safeguards.js";
 import { buildRoutingAttempt } from "./tools/build-routing-attempt.js";
+import {
+	canceledStreamOutputTokens,
+	type ImageReport,
+	measureStreamedOutput,
+	nextImageReport,
+	nextStreamedOutputCount,
+	type StreamedOutputCount,
+} from "./tools/canceled-stream-output-tokens.js";
 import {
 	checkContentFilter,
 	getContentFilterMethod,
@@ -1877,6 +1886,7 @@ function replayProviderResponse(
 	replayChunks: Uint8Array[],
 	timing?: ProviderStreamTiming,
 ) {
+	let failure: { error: unknown } | null = null;
 	const replayStream = new ReadableStream<Uint8Array>({
 		async start(controller) {
 			try {
@@ -1898,7 +1908,14 @@ function replayProviderResponse(
 
 				controller.close();
 			} catch (error) {
-				controller.error(error);
+				failure = { error };
+			}
+		},
+		// Runs once the queue is empty: erroring earlier would drop events already
+		// received, such as the final usage.
+		pull(controller) {
+			if (failure) {
+				controller.error(failure.error);
 			}
 		},
 		async cancel(reason) {
@@ -13043,6 +13060,23 @@ chat.openapi(completions, async (c) => {
 				let finishReason: string | null = null;
 				let promptTokens = null;
 				let completionTokens: number | null = null;
+				let lastOutputCount: StreamedOutputCount | null = null;
+				let imageReport: ImageReport | null = null;
+				const tokensPerImage = () =>
+					resolveByResolution(
+						getUsedProviderMapping()?.imageOutputTokensByResolution,
+						image_config?.image_size,
+					);
+				const streamedOutput = () =>
+					measureStreamedOutput({
+						text: fullContent + fullRefusal,
+						reasoning: fullReasoningContent,
+						toolCalls: streamingToolCalls,
+						imageCount: outputImageCount,
+						imageByteSize,
+						tokensPerImage: tokensPerImage(),
+						imageReport,
+					});
 				let totalTokens = null;
 				let reasoningTokens: number | null = null;
 				let cachedTokens: number | null = null;
@@ -14521,6 +14555,36 @@ chat.openapi(completions, async (c) => {
 								if (usage.completionTokens !== null) {
 									completionTokens = usage.completionTokens;
 								}
+								if (usage.imageOutputTokens !== null) {
+									imageOutputTokens = usage.imageOutputTokens;
+									imageReport = nextImageReport(
+										imageReport,
+										usage.imageOutputTokens,
+										outputImageCount,
+										tokensPerImage(),
+										Object.values(
+											getUsedProviderMapping()?.imageOutputTokensByResolution ??
+												{},
+										),
+									);
+								}
+								if (usage.reportedCompletionTokens !== null) {
+									// The event's own output was added above, so it is covered,
+									// except images beyond the image tokens it reports.
+									const covered = streamedOutput();
+									if (usage.imageOutputTokens !== null) {
+										covered.imageTokens = usage.imageOutputTokens;
+									}
+									lastOutputCount = nextStreamedOutputCount(
+										lastOutputCount,
+										{
+											tokens: usage.reportedCompletionTokens,
+											reasoningTokens: usage.reasoningTokens,
+											isOpening: data.type === "message_start",
+										},
+										covered,
+									);
+								}
 								if (usage.totalTokens !== null) {
 									totalTokens = usage.totalTokens;
 								}
@@ -14548,11 +14612,10 @@ chat.openapi(completions, async (c) => {
 								if (usage.imageInputTokens !== null) {
 									imageInputTokens = usage.imageInputTokens;
 								}
-								if (usage.imageOutputTokens !== null) {
-									imageOutputTokens = usage.imageOutputTokens;
-								}
 								if (
 									usage.totalTokens === null &&
+									(usage.promptTokens !== null ||
+										usage.completionTokens !== null) &&
 									promptTokens !== null &&
 									completionTokens !== null
 								) {
@@ -14862,6 +14925,32 @@ chat.openapi(completions, async (c) => {
 
 						calculatedTotalTokens =
 							(calculatedPromptTokens ?? 0) + (calculatedCompletionTokens ?? 0);
+					}
+
+					if (canceled) {
+						const delivered = streamedOutput();
+						if (imageReport) {
+							imageOutputTokens = delivered.imageTokens;
+						}
+						const outputTokens = canceledStreamOutputTokens({
+							lastCount: lastOutputCount,
+							delivered,
+							maxOutput:
+								Math.min(
+									preparedMaxOutputTokens(requestBody) ?? Infinity,
+									getUsedProviderMapping()?.maxOutput ?? Infinity,
+								) * (n ?? 1),
+						});
+						if (outputTokens !== completionTokens) {
+							calculatedCompletionTokens = outputTokens;
+							// A reported total can hold tokens that are in neither count, such
+							// as Gemini's tool-use prompt.
+							calculatedTotalTokens =
+								Math.max(
+									(totalTokens ?? 0) - (completionTokens ?? 0),
+									calculatedPromptTokens ?? 0,
+								) + (outputTokens ?? 0);
+						}
 					}
 
 					// Approximate reasoning tokens when the provider streamed reasoning
