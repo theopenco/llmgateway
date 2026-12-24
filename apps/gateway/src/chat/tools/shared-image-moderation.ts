@@ -3,6 +3,8 @@ import { isTimeoutError } from "@/lib/timeout-config.js";
 /** One upstream call and the checks waiting for its result. */
 interface SharedCall<T> {
 	result: Promise<T>;
+	/** The result once it is in. */
+	settled?: T;
 	controller: AbortController;
 	/** One entry per waiting check: when its own budget ends (epoch ms). */
 	waiting: Set<{ deadline: number }>;
@@ -16,6 +18,20 @@ interface SharedCall<T> {
  */
 export class SharedImageModeration<T> {
 	private readonly calls = new Map<string, SharedCall<T>>();
+
+	/**
+	 * A new object that knows only the images whose result is in and passes
+	 * `keep`. Checks that use it send any other image again, once for all.
+	 */
+	public keeping(keep: (result: T) => boolean): SharedImageModeration<T> {
+		const next = new SharedImageModeration<T>();
+		for (const [imageUrl, call] of this.calls) {
+			if (call.settled !== undefined && keep(call.settled)) {
+				next.calls.set(imageUrl, call);
+			}
+		}
+		return next;
+	}
 
 	/**
 	 * The caller's own copy of the image's result. The first caller starts the
@@ -41,18 +57,24 @@ export class SharedImageModeration<T> {
 			const waiting = new Set([waiter]);
 			const remainingMs = () =>
 				Math.min(...[...waiting].map((entry) => entry.deadline)) - Date.now();
-			call = {
+			const started: SharedCall<T> = {
 				controller,
 				waiting,
 				result: start(controller.signal, remainingMs),
 			};
-			this.calls.set(imageUrl, call);
-			call.result.catch(() => {
-				// Rejected by itself: no credential was found and nothing was sent.
-				if (!controller.signal.aborted) {
-					this.calls.delete(imageUrl);
-				}
-			});
+			call = started;
+			this.calls.set(imageUrl, started);
+			started.result.then(
+				(result) => {
+					started.settled = result;
+				},
+				() => {
+					// Rejected by itself: no credential was found and nothing was sent.
+					if (!controller.signal.aborted) {
+						this.calls.delete(imageUrl);
+					}
+				},
+			);
 		}
 		const { result, controller, waiting } = call;
 

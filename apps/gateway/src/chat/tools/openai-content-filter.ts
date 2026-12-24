@@ -112,6 +112,18 @@ export function createOpenAIImageModeration(): OpenAIImageModeration {
 	return new SharedImageModeration();
 }
 
+/**
+ * The image calls for the checks that run after the env filter: an image it
+ * scored is not sent again, one it failed on is, whatever the reason.
+ */
+export function withoutFailedImages(
+	imageModeration: OpenAIImageModeration,
+): OpenAIImageModeration {
+	return imageModeration.keeping(
+		({ response }) => countScoredResults(response.results) > 0,
+	);
+}
+
 type OpenAIModerationAttempt =
 	| { success: true; response: OpenAIContentFilterCheckResult }
 	| {

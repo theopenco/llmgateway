@@ -97,7 +97,6 @@ describe("content filter image calls", () => {
 	let imageCalls: ImageCall[];
 	let textCalls: number;
 	let images: Record<string, Respond>;
-	let textScores: Record<string, number>;
 
 	const sent = () => imageCalls.map((call) => call.url).sort();
 
@@ -112,7 +111,6 @@ describe("content filter image calls", () => {
 		imageCalls = [];
 		textCalls = 0;
 		images = {};
-		textScores = { hate: 0.02 };
 
 		await db.insert(tables.apiKey).values({
 			id: "token-id",
@@ -139,13 +137,15 @@ describe("content filter image calls", () => {
 				typeof input === "string" || input instanceof URL ? input : input.url,
 			);
 			if (target.href === MODERATION_URL) {
+				// As `fetch`: nothing goes out once the caller gave up.
+				init?.signal?.throwIfAborted();
 				const { input: parts } = JSON.parse(String(init?.body)) as {
 					input: (string | { image_url: { url: string } })[];
 				};
 				const [first] = parts;
 				if (typeof first !== "object") {
 					textCalls += 1;
-					return answer("modr-text", textScores);
+					return answer("modr-text", { hate: 0.02 });
 				}
 				const imageUrl = first.image_url.url;
 				const call: ImageCall = {
@@ -338,26 +338,6 @@ describe("content filter image calls", () => {
 			expect(sent()).toEqual([CAT]);
 		});
 
-		test("when the env filter ran out of time on it, and still blocks the text", async () => {
-			vi.stubEnv("LLM_CONTENT_FILTER_MODE", "monitor");
-			vi.stubEnv("LLM_CONTENT_FILTER_METHOD", "internal");
-			shortenTimeout();
-			images[CAT] = hanging;
-			textScores = { violence: 0.95 };
-			await configure({ classifier: "openai", shadowClassifiers: [] });
-			const res = await chat("once-env-timeout", [CAT]);
-			expect(await finishReason(res)).toBe("content_filter");
-			const { checks } = await checksOf("once-env-timeout");
-			expect(checks).toMatchObject([
-				{
-					violation: true,
-					moderationFailed: true,
-					moderationErrors: [{ source: "openai", kind: "timeout" }],
-				},
-			]);
-			expect(sent()).toEqual([CAT]);
-		});
-
 		test("and counts that one call for the key", async () => {
 			await seedManagedKey();
 			await configure(SETUPS[0][1]);
@@ -365,6 +345,105 @@ describe("content filter image calls", () => {
 			await checksOf("once-counted");
 			// One text call and one image call.
 			await vi.waitFor(async () => expect(await countedCalls()).toBe(2));
+		});
+	});
+
+	describe("sends an image the env filter failed on once more", () => {
+		/** Each failure and the calls it takes, retries included. */
+		const FAILURES: [string, Respond, number][] = [
+			["refused", refused(400), 1],
+			["unavailable", refused(503), 2],
+			["rate-limited", refused(429), 3],
+			["timed-out", hanging, 1],
+			["unscored", () => Response.json({ results: [] }), 1],
+		];
+		const failsFirst =
+			(failure: Respond, calls: number, then: Respond): Respond =>
+			(call) =>
+				call.attempt <= calls ? failure(call) : then(call);
+
+		beforeEach(() => {
+			vi.stubEnv("LLM_CONTENT_FILTER_MODE", "monitor");
+			vi.stubEnv("LLM_CONTENT_FILTER_METHOD", "openai");
+		});
+
+		test.each(FAILURES)(
+			"%s image, then flagged: blocks",
+			async (name, failure, calls) => {
+				if (failure === hanging) {
+					shortenTimeout();
+				}
+				images[CAT] = failsFirst(failure, calls, scored(VIOLENT_IMAGE));
+				await configure(SETUPS[2][1]);
+				const res = await chat(`env flagged ${name}`, [CAT]);
+				expect(await finishReason(res)).toBe("content_filter");
+				const { checks } = await checksOf(`env flagged ${name}`);
+				expect(checks).toMatchObject([
+					{ classifier: "internal", violation: true, moderationFailed: false },
+					{ classifier: "jev", violation: true, moderationFailed: false },
+				]);
+				expect(imageCalls).toHaveLength(calls + 1);
+			},
+		);
+
+		test("then clean: passes", async () => {
+			images[CAT] = failsFirst(refused(400), 1, scored(CLEAN_IMAGE));
+			await configure(SETUPS[2][1]);
+			const res = await chat("env-clean", [CAT]);
+			expect(await finishReason(res)).toBe("stop");
+			const { checks } = await checksOf("env-clean");
+			expect(checks).toMatchObject([
+				{ violation: false, moderationFailed: false },
+				{ violation: false, moderationFailed: false },
+			]);
+			expect(imageCalls).toHaveLength(2);
+		});
+
+		test("then failed again: fails every check, and nobody asks a third time", async () => {
+			images[CAT] = refused(400);
+			await configure(SETUPS[2][1]);
+			const res = await chat("env-failed", [CAT]);
+			expect(await finishReason(res)).toBe("stop");
+			const { checks } = await checksOf("env-failed");
+			const failed = {
+				violation: false,
+				moderationFailed: true,
+				moderationErrors: [{ status: 400, message: "refused 400" }],
+			};
+			expect(checks).toMatchObject([failed, failed]);
+			expect(imageCalls).toHaveLength(2);
+		});
+
+		test.each([
+			["refused", refused(400)],
+			["timed-out", hanging],
+		])("but not the scored one next to a %s one", async (name, failure) => {
+			if (failure === hanging) {
+				shortenTimeout();
+			}
+			images[CAT] = failsFirst(failure, 1, scored(VIOLENT_IMAGE));
+			await configure(SETUPS[2][1]);
+			const res = await chat(`env mixed ${name}`, [CAT, DOG]);
+			expect(await finishReason(res)).toBe("content_filter");
+			const { checks } = await checksOf(`env mixed ${name}`);
+			expect(checks).toMatchObject([
+				{ violation: true, moderationFailed: false },
+				{ violation: true, moderationFailed: false },
+			]);
+			expect(sent()).toEqual([CAT, CAT, DOG].sort());
+		});
+
+		test("for the shadow, when the deciding check reuses the env filter's result", async () => {
+			images[CAT] = failsFirst(refused(400), 1, scored(VIOLENT_IMAGE));
+			await configure(SETUPS[0][1]);
+			const res = await chat("env-reused", [CAT]);
+			expect(await finishReason(res)).toBe("stop");
+			const { checks } = await checksOf("env-reused");
+			expect(checks).toMatchObject([
+				{ classifier: "openai", violation: false, moderationFailed: true },
+				{ classifier: "internal", violation: true, moderationFailed: false },
+			]);
+			expect(imageCalls).toHaveLength(2);
 		});
 	});
 

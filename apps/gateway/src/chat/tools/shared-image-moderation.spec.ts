@@ -12,6 +12,13 @@ import {
 
 import type { BaseMessage } from "@llmgateway/models";
 
+// Without this, a managed key left in the database by another file decides.
+vi.mock("@/lib/cached-queries.js", async (importOriginal) => ({
+	...(await importOriginal<object>()),
+	hasManagedProviderCredential: vi.fn(async () => false),
+	findManagedProviderKey: vi.fn(async () => undefined),
+}));
+
 const CONTEXT = {
 	requestId: "request-id",
 	organizationId: "org-id",

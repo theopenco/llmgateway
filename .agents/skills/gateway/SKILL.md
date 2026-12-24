@@ -215,11 +215,13 @@ verdicts are cached per chunk in Redis
 keyed by an org-scoped HMAC, never the text.
 
 The env filter, the deciding check and the shadows of a request share one OpenAI
-call per image and its result, failures included
-(`chat/tools/shared-image-moderation.ts`), each on its own signal and budget. Pass
-the request's `imageModeration` to a new check that reads images; never keep it
-past the request. A model fallback hop or follow-up search round is its own chat
-request and moderates again.
+call per image and its result (`chat/tools/shared-image-moderation.ts`), each on
+its own signal and budget. The deciding check and the shadows share a failure
+too. An image the env filter failed on goes out once more for the checks after
+it: they get `withoutFailedImages(imageModeration)`. Pass the request's
+`imageModeration` to a new check that reads images; never keep it past the
+request. A model fallback hop or follow-up search round is its own chat request
+and moderates again.
 
 ## Logging, streaming, shutdown
 
