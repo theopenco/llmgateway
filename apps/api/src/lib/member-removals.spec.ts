@@ -585,6 +585,12 @@ describe("return of a removed member", () => {
 				path: 'emails[type eq "work"].value',
 				value: identity,
 			}),
+		"PATCH of the primary email": async () =>
+			await patchJane({
+				op: "replace",
+				path: "emails[primary eq true].value",
+				value: identity,
+			}),
 		"PATCH with a value": async () =>
 			await patchJane({
 				op: "replace",
@@ -962,6 +968,233 @@ describe("return of a removed member", () => {
 		identity = email;
 		await signIns.SSO();
 		expect(await membership()).toBeUndefined();
+	});
+
+	// The directory had `newEmail` for Jane before; now a colleague has it.
+	const joinWithFormerMain = async () => {
+		await configure("SSO");
+		await createAccount();
+		identity = newEmail;
+		await pushJane();
+		identity = email;
+		await pushJane();
+	};
+	const asColleague = async (step: () => Promise<unknown>) => {
+		identity = newEmail;
+		await step();
+		identity = email;
+	};
+	const pushAs = async (id?: string | null) =>
+		await scim("POST", "", { ...payload(), externalId: id, active: true });
+	const colleagueSyncs = {
+		SSO: signIns.SSO,
+		"push without an id": async () => await pushAs(),
+		"push with an empty id": async () => await pushAs(""),
+		"push with a null id": async () => await pushAs(null),
+	};
+
+	test.each(
+		Object.entries(colleagueSyncs).flatMap(([name, join]) => [
+			[name, "at once", join] as const,
+			[name, "on the second try", join] as const,
+		]),
+	)(
+		"a colleague who joins with a former main address (%s, %s) ends no removal but their own",
+		async (_name, joined, join) => {
+			await joinWithFormerMain();
+			await removeOnTeamPage();
+			await asColleague(async () => {
+				await db
+					.insert(tables.user)
+					.values({ id: "john", email: newEmail, emailVerified: true });
+				if (joined === "on the second try") {
+					await join();
+					expect(await membership()).toBeUndefined();
+				}
+				await invite();
+				// Not an invitation for her.
+				expect((await syncs.PATCH()).status).toBe(409);
+				await join();
+				expect((await membership())?.role).toBe("admin");
+			});
+			for (const push of [pushJane, renamed.PUT, syncs.POST]) {
+				expect((await push()).ok).toBe(false);
+			}
+			await deleteAccount(email);
+			expect((await pushJane()).status).toBe(409);
+			expect(await signedUp()).toBe(0);
+		},
+	);
+
+	test("an open invitation to a former address is for its new owner", async () => {
+		await joinWithFormerMain();
+		await scim("PUT", "/jane", {
+			userName: personalEmail,
+			emails: [{ value: john, primary: true }],
+			active: true,
+		});
+		for (identity of [newEmail, personalEmail, john]) {
+			await invite();
+		}
+		identity = email;
+		await removeOnTeamPage();
+		// Neither this nor a later deactivation concerns the new owner.
+		await scim("PUT", "/jane", { active: false });
+		const invites = await db.query.organizationInvite.findMany({
+			where: { status: { eq: "pending" } },
+		});
+		expect(invites.map((entry) => entry.email)).toEqual([newEmail]);
+		await signIns.SSO();
+		expect(await membership()).toBeUndefined();
+		identity = newEmail;
+		await signIns.SSO();
+		expect((await membership())?.role).toBe("admin");
+	});
+
+	// Runs the same random events of Jane with and without a colleague who has a
+	// former main address of hers.
+	test.each(Array.from({ length: 12 }, (_, seed) => seed))(
+		"a removed person gets the same result with and without a colleague (order %i)",
+		async (seed) => {
+			const modulus = 2 ** 31;
+			let state = seed;
+			const pick = <T>(list: T[]) => {
+				const next = state * 1103515245;
+				state = (next + 12345) % modulus;
+				return list[Math.floor((state * list.length) / modulus)];
+			};
+			const accountPath = async () => {
+				const user = await db.query.user.findFirst({
+					where: { email: { eq: identity } },
+				});
+				return `/${user?.id ?? "nobody"}`;
+			};
+			const remove = async () => {
+				const member = await membership();
+				if (member) {
+					await recordAndDelete(member.userId);
+				}
+			};
+			const update = async (active: boolean) =>
+				await scim("PUT", await accountPath(), {
+					...payload(),
+					externalId: identity === email ? externalId : "",
+					active,
+				});
+			// Answers with an error while an earlier invitation is open.
+			const inviteAgain = async () =>
+				await post(
+					`/team/${ORG_ID}/members`,
+					{ email: identity, role: "admin" },
+					ownerCookie,
+				);
+			const both = [
+				["remove", remove],
+				["activate", async () => await update(true)],
+				["deactivate", async () => await update(false)],
+				["delete account", async () => await deleteAccount(identity)],
+				["SSO", signIns.SSO],
+			] as const;
+			const janes = [...both, ["push", pushJane] as const];
+			const colleagues = [
+				...both,
+				...Object.entries(colleagueSyncs),
+				["invite", inviteAgain] as const,
+				["invite", inviteAgain] as const,
+			];
+			const first = Array.from({ length: 8 }, () =>
+				pick([false, true])
+					? { by: "Jane", event: pick(janes) }
+					: { by: "colleague", event: pick(colleagues) },
+			);
+			const order = [
+				...first.slice(0, 2),
+				{ by: "Jane", event: ["remove", remove] as const },
+				...first.slice(2),
+				...janes.slice(-2).map((event) => ({ by: "Jane", event })),
+			];
+
+			await configure("SSO");
+			const play = async (withColleague: boolean) => {
+				await createAccount();
+				identity = newEmail;
+				await pushJane();
+				identity = email;
+				await pushJane();
+				const results: string[] = [];
+				for (const { by, event } of order) {
+					const [name, run] = event;
+					if (by === "Jane") {
+						await run();
+						results.push(`${name}: ${(await membership())?.role ?? "out"}`);
+					} else if (withColleague) {
+						await asColleague(run);
+					}
+				}
+				return results;
+			};
+			const alone = await play(false);
+			for (identity of [newEmail, email]) {
+				await deleteAccount(identity);
+			}
+			await db.delete(tables.organizationMemberHistory);
+			await db.delete(tables.auditLog);
+			expect(
+				await play(true),
+				order.map(({ by, event }) => `${by}: ${event[0]}`).join(", "),
+			).toEqual(alone);
+		},
+	);
+
+	test.each([
+		["POST", ""],
+		["POST", null],
+		["PUT", ""],
+		["PATCH", ""],
+		["PATCH", null],
+	])("an empty id is the same as none (%s, %j)", async (method, empty) => {
+		await configure("SSO");
+		await createAccount();
+		await createJohn();
+		const push = async (who: string, address: string, active = true) => {
+			const user = { userName: address, externalId: empty, active };
+			return method === "POST" && active
+				? await scim("POST", "", user)
+				: await scim(method === "PATCH" ? method : "PUT", `/${who}`, {
+						...user,
+						Operations: [{ op: "replace", value: user }],
+					});
+		};
+		expect((await push("jane", email)).ok).toBe(true);
+		// What an earlier release stored.
+		await db.update(tables.userOrganization).set({ scimExternalId: "" });
+		await removeOnTeamPage();
+		expect((await push("jane", email)).status).toBe(409);
+		const hashes = (await removals()).map((row) => row.externalIdHash);
+		expect(hashes).toEqual([null]);
+
+		for (const active of [true, false, true]) {
+			await push("john", john, active);
+			expect(await isMember("john")).toBe(active);
+		}
+		expect((await push("jane", email)).status).toBe(409);
+
+		// Neither does it replace the id that is known.
+		await pushJohn({ method: "PUT" });
+		await push("john", john);
+		identity = john;
+		expect((await membership())?.scimExternalId).toBe("directory-john");
+	});
+
+	test("a return ends no other removal with the same address", async () => {
+		await joinWithFormerMain();
+		await removeOnTeamPage();
+		await asColleague(async () => {
+			await invite();
+			await pushAs();
+		});
+		const [jane] = (await removals()).filter((row) => row.userId === "jane");
+		expect(jane).toMatchObject({ source: "team", endedAt: null });
 	});
 
 	test("only the removed address counts, not the one without its tag", async () => {

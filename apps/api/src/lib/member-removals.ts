@@ -42,7 +42,7 @@ export interface Person {
 	loginEmail?: string;
 	/** The main addresses in the directory's push; empty when it names none. */
 	pushedEmails?: string[];
-	/** The id the directory (SCIM) has for them. */
+	/** The id the directory (SCIM) has for them, never an empty one. */
 	externalId?: string;
 }
 
@@ -84,14 +84,19 @@ function getAddresses({ email, loginEmail, pushedEmails = [] }: Person) {
 	return [email, ...(loginEmail ? [loginEmail] : []), ...pushedEmails];
 }
 
+/** Their directory id, hashed with each secret; empty when none was sent. */
+function getOwnIdHashes({ externalId }: Pick<Person, "externalId">): string[] {
+	return externalId === undefined ? [] : getExternalIdHashes(externalId);
+}
+
 /** What to store of a person's addresses, hashed with the current secret. */
 function getStoredAddresses(person: Person) {
-	const pushed = person.pushedEmails?.at(-1);
+	const toHash = (email: string) => getMailboxHashes(email)[0];
 	return {
-		mailboxHashes: getAddresses(person).map(
-			(email) => getMailboxHashes(email)[0],
-		),
-		...(pushed && { pushedMailboxHash: getMailboxHashes(pushed)[0] }),
+		mailboxHashes: getAddresses(person).map(toHash),
+		...(person.pushedEmails?.length && {
+			pushedMailboxHashes: person.pushedEmails.map(toHash),
+		}),
 	};
 }
 
@@ -114,7 +119,8 @@ async function lockOpenOrganization(
 }
 
 /**
- * Records that a member was removed and revokes their pending invitations. Call
+ * Records that a member was removed and revokes the pending invitations to their
+ * current addresses: that of the account and those the directory sent last. Call
  * in the transaction that deletes the membership, before the delete. `pushed` is
  * what the directory sent for them now.
  */
@@ -144,14 +150,19 @@ export async function recordMemberRemoval(
 		columns: { scimExternalId: true },
 	});
 	const externalId = pushed?.externalId ?? membership?.scimExternalId;
-	const mailboxHashes = await saveMemberHistory(tx, {
+	const addresses = getStoredAddresses({ ...pushed, email: user.email });
+	const known = await saveMemberHistory(tx, {
 		organizationId,
 		userId,
-		...getStoredAddresses({ ...pushed, email: user.email }),
+		...addresses,
 		externalIdHash: externalId ? getExternalIdHashes(externalId)[0] : null,
 		source,
 		removedAt: databaseNow,
 	});
+	const current = [
+		...addresses.mailboxHashes,
+		...(known.pushedMailboxHashes ?? []),
+	];
 
 	const invites = await tx.query.organizationInvite.findMany({
 		where: {
@@ -160,21 +171,22 @@ export async function recordMemberRemoval(
 		},
 		columns: { id: true, email: true },
 	});
-	const own = invites.filter((invite) =>
-		getMailboxLookupHashes(invite.email).some((hash) =>
-			mailboxHashes.includes(hash),
-		),
-	);
-	if (own.length > 0) {
-		await tx
-			.update(tables.organizationInvite)
-			.set({ status: "revoked" })
-			.where(
-				inArray(
-					tables.organizationInvite.id,
-					own.map((invite) => invite.id),
-				),
-			);
+	for (const { id, email } of invites) {
+		const isTo = (hashes: string[]) =>
+			getMailboxLookupHashes(email).some((hash) => hashes.includes(hash));
+		const isCurrent = isTo(current);
+		if (isCurrent || isTo(known.mailboxHashes)) {
+			await tx
+				.update(tables.organizationInvite)
+				.set(
+					isCurrent
+						? { status: "revoked" }
+						: // To who has a former address of theirs now. It stays open, so it
+							// counts as one from after the removal.
+							{ createdAt: databaseNow },
+				)
+				.where(eq(tables.organizationInvite.id, id));
+		}
 	}
 }
 
@@ -189,10 +201,7 @@ export async function getMemberRemoval(
 	database: Database = db,
 ): Promise<MemberRemoval | null> {
 	const { organizationMemberHistory: row } = tables;
-	const externalIds =
-		person.externalId === undefined
-			? []
-			: getExternalIdHashes(person.externalId);
+	const externalIds = getOwnIdHashes(person);
 	const rows = await database
 		.select({
 			userId: row.userId,
@@ -294,9 +303,9 @@ export async function findInvites(
 				organizationId: { eq: organizationId },
 				userId: { eq: person.id },
 			},
-			columns: { pushedMailboxHash: true },
+			columns: { pushedMailboxHashes: true },
 		});
-		hashes.push(history?.pushedMailboxHash ?? "");
+		hashes.push(...(history?.pushedMailboxHashes ?? []));
 	}
 	const invites = await database.query.organizationInvite.findMany({
 		where: {
@@ -336,7 +345,9 @@ export async function endMemberRemoval(
 	}
 	const { organizationMemberHistory: row } = tables;
 	await saveMemberHistory(tx, {
-		...removal,
+		// Not its directory id, which can be somebody else's.
+		source: removal.source,
+		removedAt: removal.removedAt,
 		organizationId,
 		userId: person.id,
 		...getStoredAddresses(person),
@@ -376,12 +387,9 @@ export async function keepMemberRemoval(
 	person: Person,
 	removal: MemberRemoval,
 ): Promise<void> {
-	const externalIds =
-		person.externalId === undefined
-			? []
-			: getExternalIdHashes(person.externalId);
 	const isSame =
-		!!person.id || externalIds.includes(removal.externalIdHash ?? "");
+		!!person.id ||
+		getOwnIdHashes(person).includes(removal.externalIdHash ?? "");
 	await db.transaction(async (tx) => {
 		if (!(await lockOpenOrganization(tx, organizationId))) {
 			return;
@@ -390,8 +398,12 @@ export async function keepMemberRemoval(
 			...removal,
 			organizationId,
 			userId: person.id ?? removal.userId,
-			...(isSame ? getStoredAddresses(person) : { mailboxHashes: [] }),
-			externalIdHash: (isSame && externalIds[0]) || removal.externalIdHash,
+			...(isSame
+				? {
+						...getStoredAddresses(person),
+						externalIdHash: getOwnIdHashes(person)[0],
+					}
+				: { mailboxHashes: [] }),
 		});
 	});
 }

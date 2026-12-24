@@ -56,7 +56,7 @@ Pending invitations reserve a seat. The Members card shows the current seat coun
 
 ### Remove a member
 
-Removing a member ends their access and deactivates their personal API keys. Pending invitations for the person are revoked. Signing in with SSO or Google does not add them again, and neither does a directory sync that still lists them; [Audit logs](/features/audit-logs) show when that happened, at most once a week per person. Members who remove themselves can join again.
+Removing a member ends their access and deactivates their personal API keys. Pending invitations to their current addresses are revoked. Signing in with SSO or Google does not add them again, and neither does a directory sync that still lists them; [Audit logs](/features/audit-logs) show when that happened, at most once a week per person. Members who remove themselves can join again.
 
 LLM Gateway recognizes a removed person by three things: their account, the ID your directory (SCIM) has for them if it was recorded, and their main address, which is that of the account or the `userName` or primary email the directory sent for it, now or earlier. Removing `jane@acme.com` also covers `jane+tag@acme.com`. Other addresses in a directory profile, such as a shared mailbox, do not count, and what happens to other people does not change someone's removal. A removed person whom the directory sends as a new person, with a new ID and a new main address, cannot be recognized, so also end their access in your identity provider.
 

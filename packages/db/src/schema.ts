@@ -1812,8 +1812,8 @@ export const organizationMemberHistory = snakeCase.table(
 		// `getMailboxHashes` of the account's address, of its earlier ones and of
 		// the main addresses the directory (SCIM) sent for it.
 		mailboxHashes: text().array().notNull(),
-		// The main address the directory sent last.
-		pushedMailboxHash: text(),
+		// The main addresses the directory sent last.
+		pushedMailboxHashes: text().array(),
 		// `getExternalIdHashes` of the id the directory had for a removed member.
 		externalIdHash: text(),
 		// "directory" removals end when the directory activates the person.

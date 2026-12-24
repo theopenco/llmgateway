@@ -27,7 +27,7 @@ export const MEMBER_RETURN_ACTIONS = [
 /**
  * Adds to what an organization knows about an account: hashes of its addresses
  * and, with `removedAt`, a removal. A stored removal or return that is newer
- * stays. Returns all hashes of the account.
+ * stays. Returns all hashes, and those of what the directory sent last.
  */
 export async function saveMemberHistory(
 	database: Pick<typeof db, "insert">,
@@ -35,7 +35,9 @@ export async function saveMemberHistory(
 		typeof row.$inferInsert,
 		"id" | "createdAt" | "updatedAt" | "endedAt" | "removedAt"
 	> & { removedAt?: Date | SQL },
-): Promise<string[]> {
+): Promise<
+	Pick<typeof row.$inferSelect, "mailboxHashes" | "pushedMailboxHashes">
+> {
 	const ifNewer = (next: SQL, stored: SQLWrapper) =>
 		sql`CASE WHEN excluded.removed_at > coalesce(${row.endedAt}, ${row.removedAt}, '-infinity') THEN ${next} ELSE ${stored} END`;
 	const [saved] = await database
@@ -45,7 +47,7 @@ export async function saveMemberHistory(
 			target: [row.organizationId, row.userId],
 			set: {
 				mailboxHashes: sql`ARRAY(SELECT DISTINCT unnest(${row.mailboxHashes} || excluded.mailbox_hashes))`,
-				pushedMailboxHash: sql`coalesce(excluded.pushed_mailbox_hash, ${row.pushedMailboxHash})`,
+				pushedMailboxHashes: sql`coalesce(excluded.pushed_mailbox_hashes, ${row.pushedMailboxHashes})`,
 				externalIdHash: sql`coalesce(excluded.external_id_hash, ${row.externalIdHash})`,
 				source: ifNewer(sql`excluded.source`, row.source),
 				removedAt: ifNewer(sql`excluded.removed_at`, row.removedAt),
@@ -54,6 +56,9 @@ export async function saveMemberHistory(
 				updatedAt: new Date(),
 			},
 		})
-		.returning({ mailboxHashes: row.mailboxHashes });
-	return saved.mailboxHashes;
+		.returning({
+			mailboxHashes: row.mailboxHashes,
+			pushedMailboxHashes: row.pushedMailboxHashes,
+		});
+	return saved;
 }

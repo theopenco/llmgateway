@@ -2,7 +2,7 @@
   "type": "diff",
   "version": "9",
   "dialect": "postgres",
-  "id": "9c788628-2f75-452c-9b17-74491def7220",
+  "id": "ba3a6997-e38a-4cd8-a414-d9ae518b4d71",
   "prevIds": [
     "e49fe5b9-bbcd-4291-abe0-0de3e411f3c9",
     "344a226d-f8ea-4bbb-b293-19117f0ff488"
@@ -183,11 +183,11 @@
       "row": {
         "schema": "public",
         "table": "organization_member_history",
-        "name": "pushed_mailbox_hash",
+        "name": "pushed_mailbox_hashes",
         "type": "text",
         "typeSchema": null,
         "notNull": false,
-        "dimensions": 0,
+        "dimensions": 1,
         "default": null,
         "generated": null,
         "identity": null,

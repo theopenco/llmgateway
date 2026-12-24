@@ -5,7 +5,7 @@ CREATE TABLE "organization_member_history" (
 	"organization_id" text NOT NULL,
 	"user_id" text NOT NULL,
 	"mailbox_hashes" text[] NOT NULL,
-	"pushed_mailbox_hash" text,
+	"pushed_mailbox_hashes" text[],
 	"external_id_hash" text,
 	"source" text,
 	"removed_at" timestamp,

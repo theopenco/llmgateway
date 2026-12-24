@@ -625,7 +625,7 @@ scim.get("/Users/:id", async (c) => {
 
 interface ScimUserPayload {
 	userName?: string;
-	externalId?: string;
+	externalId?: string | null;
 	active?: boolean | string;
 	name?: { formatted?: string; givenName?: string; familyName?: string };
 	emails?: { value?: string; primary?: boolean }[];
@@ -651,10 +651,15 @@ function cleanEmail(value: unknown): string[] {
 		: [];
 }
 
+/** Some directories send an empty id for people who have none. */
+function cleanExternalId(value: unknown): string | undefined {
+	return typeof value === "string" && value.trim() ? value : undefined;
+}
+
 /** Who a push is about: the directory's id and the main addresses. */
 function resolveIdentity({ externalId, userName, emails }: ScimUserPayload) {
 	return {
-		externalId,
+		externalId: cleanExternalId(externalId),
 		pushedEmails: [...cleanEmail(userName), ...findMainEmail(emails, true)],
 	};
 }
@@ -670,8 +675,8 @@ function resolvePatchedIdentity(operations: ScimPatchOp[]) {
 			: Object.entries(value ?? {});
 		for (const [name, content] of attributes) {
 			const attribute = name.toLowerCase().replace(/^urn:.*:user:/, "");
-			if (attribute === "externalid" && typeof content === "string") {
-				externalId = content;
+			if (attribute === "externalid") {
+				externalId = cleanExternalId(content);
 			} else if (attribute === "username") {
 				pushedEmails.push(...cleanEmail(content));
 			} else if (attribute === "emails") {
@@ -833,7 +838,7 @@ scim.post("/Users", async (c) => {
 		await acceptPendingInvitesForUser(user);
 	}
 
-	return scimJson(toScimUser(user, active, payload.externalId), 201);
+	return scimJson(toScimUser(user, active, identity.externalId), 201);
 });
 
 // Grant a freshly-created membership the org's default project access. Owners/

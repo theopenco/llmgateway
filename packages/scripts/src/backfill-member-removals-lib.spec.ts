@@ -83,6 +83,8 @@ describe("backfillMemberRemovals", () => {
 		// Another account came back with that address: it does not count any more.
 		await audit(2, "team_member.remove", "reused");
 		await audit(3, "scim.user.provision", "reused", { id: "colleague" });
+		// A current member has the address that this person had.
+		await audit(2, "team_member.remove", "back", { id: "former" });
 		// Not removed any more, not removed by someone else, or closed.
 		await audit(2, "team_member.remove", "returned");
 		await audit(3, "team_member.invite_accept", "returned");
