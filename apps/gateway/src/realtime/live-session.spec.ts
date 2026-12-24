@@ -391,6 +391,34 @@ describe("LiveProxySession", () => {
 		expect(client.closed).toEqual([{ code: 1000, reason: "client_closed" }]);
 	});
 
+	it("reports no refusal once the client has closed the session", async () => {
+		const { clientSends, upstreamSends, errorCodes, client } =
+			await startedSession();
+		let refuse: () => void;
+		vi.mocked(authorizeAccount).mockImplementationOnce(
+			async () =>
+				await new Promise((resolve) => {
+					refuse = () =>
+						resolve({
+							ok: false,
+							code: "api_key_revoked",
+							message: "revoked",
+							severity: "close",
+						});
+				}),
+		);
+		upstreamSends({ type: "session.usage.updated", usage: { seconds: 14 } });
+		await flush();
+		clientSends({ type: "session.close" });
+		await flush();
+		refuse!();
+		await flush();
+		expect(errorCodes()).toEqual([]);
+		upstreamSends({ type: "session.closed", usage: { seconds: 15 } });
+		await flush();
+		expect(client.closed).toEqual([{ code: 1000, reason: "client_closed" }]);
+	});
+
 	it("bills the unreported tail from the wall clock when the upstream drops", async () => {
 		vi.useFakeTimers({ toFake: ["Date"] });
 		vi.setSystemTime(new Date("2026-12-18T10:00:00Z"));

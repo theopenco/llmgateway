@@ -170,13 +170,14 @@ export async function authorizeAccount(
 			freshKey,
 		);
 	} catch (error) {
+		// Only a refusal carries a status; anything else is a failed read.
+		if (!(error instanceof HTTPException)) {
+			return gateUnavailable(error);
+		}
 		return {
 			ok: false,
 			code: "compliance_blocked",
-			message:
-				error instanceof Error
-					? error.message
-					: "This provider is blocked by the organization's compliance policy.",
+			message: error.message,
 			severity: "close",
 		};
 	}

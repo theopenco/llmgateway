@@ -496,6 +496,9 @@ each one, closing the session with an `error` event when a check fails. Send
 connection drops first, time since the last usage report is billed from the
 gateway's clock.
 
+Between two reports, the gateway re-checks credits, API key status and budgets
+every five seconds, also while you send nothing.
+
 Live sessions through the gateway support client delegation only: handle
 delegated tasks in your application and report back with
 `session.thinking.append` or `session.commentary.append`. Responses and

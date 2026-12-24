@@ -45,6 +45,8 @@ const backpressureTimeoutMs = () =>
 	Number(process.env.REALTIME_BACKPRESSURE_TIMEOUT_MS) || 30_000;
 const pingIntervalMs = () =>
 	Number(process.env.REALTIME_PING_INTERVAL_MS) || 15_000;
+/** The gates run on their own too: usage reports come at the provider's pace. */
+const GATE_INTERVAL_MS = 5000;
 
 /**
  * Client events the gateway forwards once the session has started. Anything
@@ -147,6 +149,8 @@ export class LiveProxySession {
 	private bytesIn = 0;
 	private bytesOut = 0;
 	private sessionSpend = new Decimal(0);
+	/** Whether usage was charged since the gates last began to run. */
+	private chargeUnchecked = false;
 
 	private startSent = false;
 	/** Wall-clock time of session.started; null until the session runs. */
@@ -275,6 +279,7 @@ export class LiveProxySession {
 				void renewRealtimeLease(this.lease);
 			}, LEASE_HEARTBEAT_INTERVAL_MS),
 		);
+		this.timers.push(setInterval(() => this.runGates(), GATE_INTERVAL_MS));
 	}
 
 	// --- Client → upstream ---
@@ -495,21 +500,34 @@ export class LiveProxySession {
 			this.shutdown(pending.code, pending.reason);
 			return;
 		}
-		if (event.type === "session.usage.updated" && !this.gateRunning) {
-			// Off the upstream queue, so the account reads never stall audio.
-			this.gateRunning = true;
-			void this.enforceLimits()
-				.catch((error: unknown) => {
-					logger.error(
-						"Live post-billing gate failed; closing session",
-						error as Error,
-					);
-					this.endSession(1011, "internal_error");
-				})
-				.finally(() => {
-					this.gateRunning = false;
-				});
+		if (event.type === "session.usage.updated") {
+			this.chargeUnchecked = true;
+			this.runGates();
 		}
+	}
+
+	/** Off the upstream queue, so the account reads never stall audio. */
+	private runGates(): void {
+		if (this.gateRunning) {
+			return;
+		}
+		this.gateRunning = true;
+		const afterCharge = this.chargeUnchecked;
+		this.chargeUnchecked = false;
+		void this.enforceLimits(afterCharge)
+			.catch((error: unknown) => {
+				logger.error("Live account gate failed", error as Error);
+				// Between charges, a failed read ends nothing.
+				if (afterCharge) {
+					this.endSession(1011, "internal_error");
+				}
+			})
+			.finally(() => {
+				this.gateRunning = false;
+				if (this.chargeUnchecked) {
+					this.runGates();
+				}
+			});
 	}
 
 	/**
@@ -581,9 +599,9 @@ export class LiveProxySession {
 
 	/**
 	 * Re-run the account gates after each charge. Live bills for as long as
-	 * the session is open, so every failure ends it.
+	 * the session is open, so every failure ends it. A timer runs them too.
 	 */
-	private async enforceLimits(): Promise<void> {
+	private async enforceLimits(afterCharge: boolean): Promise<void> {
 		if (this.finalized || this.pendingClose) {
 			return;
 		}
@@ -619,6 +637,10 @@ export class LiveProxySession {
 				return;
 			}
 		}
+		// Counts a charge as one request. Between charges a session makes none.
+		if (!afterCharge) {
+			return;
+		}
 		const rateLimit = await checkProviderRateLimit(
 			this.preflight.project.organizationId,
 			this.preflight.match.mapping.providerId,
@@ -633,6 +655,9 @@ export class LiveProxySession {
 	}
 
 	private refuse(code: string, message: string): void {
+		if (this.finalized || this.pendingClose) {
+			return;
+		}
 		this.sendError(code, message);
 		void logRealtimeTurnDenial({
 			gatewayToken: this.gatewayToken,
