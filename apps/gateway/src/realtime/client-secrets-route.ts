@@ -2,6 +2,7 @@ import { OpenAPIHono, z } from "@hono/zod-openapi";
 
 import { validateSource } from "@/chat/tools/validate-source.js";
 import { isZeroDataRetentionEnabled } from "@/lib/compliance.js";
+import { setRetryAfter } from "@/lib/error-response.js";
 import { openAIErrorSchema } from "@/lib/error-schemas.js";
 import { extractApiToken } from "@/lib/extract-api-token.js";
 import { formatUsedModelForDisplay } from "@/lib/model-response-id.js";
@@ -164,7 +165,7 @@ function errorResponse(
 		{
 			error: {
 				message,
-				type: "invalid_request_error",
+				type: status >= 500 ? "api_error" : "invalid_request_error",
 				param: null,
 				code,
 			},
@@ -234,6 +235,7 @@ realtimeClientSecretsRoute.post("/client_secrets", async (c) => {
 		});
 	} catch (error) {
 		if (error instanceof RealtimeConnectError) {
+			setRetryAfter(c, error.cause);
 			return errorResponse(c, error.status, error.code, error.message);
 		}
 		throw error;
