@@ -12,14 +12,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9]
     steps:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup
       - run: pnpm run setup
-      - run: node scratch/mutants.mjs ${{ matrix.shard }}/7
+      - run: node scratch/mutants.mjs ${{ matrix.shard }}/9
       - uses: actions/upload-artifact@v7
         if: always()
         with:
