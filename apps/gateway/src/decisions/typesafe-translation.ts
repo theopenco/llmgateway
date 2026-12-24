@@ -565,13 +565,27 @@ export async function loadClefImages(
 	urls: string[],
 	loadImage: DecisionImageLoader,
 ): Promise<{ content_type: string; base64: string }[]> {
+	// Clef limits decoded bytes, so the total is counted without base64 padding.
+	let remainingBytes = MAX_CLEF_TOTAL_IMAGE_MB * BYTES_PER_MB;
 	const images = await loadDecisionImages(
 		urls,
-		loadImage,
+		async (url, maxSizeMB) => {
+			if (remainingBytes <= 0) {
+				throw badRequest(
+					`Images in one request may total at most ${MAX_CLEF_TOTAL_IMAGE_MB}MB.`,
+				);
+			}
+			const image = await loadImage(
+				url,
+				Math.min(maxSizeMB, remainingBytes / BYTES_PER_MB),
+			);
+			remainingBytes -= Buffer.byteLength(image.data, "base64");
+			return image;
+		},
 		PERPLEXITY_IMAGE_FORMATS,
 		0,
 		MAX_CLEF_IMAGE_MB,
-		MAX_CLEF_TOTAL_IMAGE_MB * BASE64_PER_DECODED_BYTE,
+		Infinity,
 	);
 	return images.map(({ data, mimeType }) => ({
 		content_type: canonicalImageType(mimeType),

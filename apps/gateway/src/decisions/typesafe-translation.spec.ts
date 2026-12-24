@@ -1,6 +1,7 @@
 import { HTTPException } from "hono/http-exception";
 import { describe, expect, it } from "vitest";
 
+import { loadDecisionImage } from "./load-decision-image.js";
 import {
 	fromTypeSafeResponse,
 	loadClefImages,
@@ -442,5 +443,29 @@ describe("clef translation", () => {
 		// Four images leave 1 MB of the total for the fifth.
 		expect(limits[4]).toBeLessThanOrEqual(1);
 		await expect(load(6)).rejects.toThrow("at most 16MB");
+	});
+
+	it("accepts exactly 16 MiB of images and refuses one byte more", async () => {
+		const MiB = 1024 * 1024;
+		const load = (sizes: number[]) =>
+			loadClefImages(
+				sizes.map(
+					(size) =>
+						`data:image/png;base64,${Buffer.alloc(size).toString("base64")}`,
+				),
+				(url, maxSizeMB) =>
+					loadDecisionImage(url, maxSizeMB, new AbortController().signal),
+			);
+
+		await expect(load([4, 4, 4, 4].map((n) => n * MiB))).resolves.toHaveLength(
+			4,
+		);
+		const rest = MiB - 1000;
+		const full = 4 * MiB;
+		const four = [full, full, full, full - rest];
+		await expect(load([...four, rest])).resolves.toHaveLength(5);
+		await expect(load([...four, rest + 1])).rejects.toThrow(
+			"exceeds the 0.9MB limit",
+		);
 	});
 });

@@ -71,12 +71,13 @@ function getImageSizeErrorMessage(
 	// Round the reported size up: `toFixed` alone rounds a 1,048,577-byte image
 	// down onto its own 1MB limit, printing "1.0MB exceeds your limit of 1MB".
 	const reportedSizeMB = (Math.ceil(actualSizeMB * 10) / 10).toFixed(1);
+	const reportedLimitMB = Math.floor(maxSizeMB * 10) / 10;
 
 	// Callers without plan context (the fixed per-endpoint caps on image/video
 	// inputs) must not claim the cap is the org's plan limit, or upsell a plan
 	// the org may already be on.
 	if (!userPlan) {
-		return `Image size (${reportedSizeMB}MB) exceeds the ${maxSizeMB}MB limit for image inputs.`;
+		return `Image size (${reportedSizeMB}MB) exceeds the ${reportedLimitMB}MB limit for image inputs.`;
 	}
 
 	let message = `Image size (${reportedSizeMB}MB) exceeds your current limit of ${maxSizeMB}MB.`;
