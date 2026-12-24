@@ -35,7 +35,8 @@ const FLUSH_DELAY_MS = 2_000;
 
 const DATA_URL = /^\s*data:/i;
 
-type Row = typeof tables.imageHashRecord.$inferInsert;
+export type MediaHashRow = typeof tables.imageHashRecord.$inferInsert;
+type Row = MediaHashRow;
 type Skipped =
 	"remote" | "too_large" | "skipped_busy" | "pdq_busy" | "decode_failed";
 
@@ -69,7 +70,16 @@ export function isImageHashStoreActive(
 	>,
 ): boolean {
 	return (
-		options.settings?.storeImageHashes === true &&
+		options.settings?.storeImageHashes === true && mayStoreMediaHashes(options)
+	);
+}
+
+/** Whether no promise keeps this request's media hashes from being stored. */
+export function mayStoreMediaHashes(options: {
+	organization: { plan: string };
+	zeroDataRetention: boolean;
+}): boolean {
+	return (
 		!isEuGatewayMode() &&
 		!options.zeroDataRetention &&
 		options.organization.plan !== "enterprise"
@@ -271,7 +281,8 @@ async function hashImage(
 	}
 }
 
-function enqueueRow(row: Row): void {
+/** Queues a row (image or video) for the next batched write. */
+export function enqueueRow(row: Row): void {
 	if (buffer.length >= MAX_BUFFERED_ROWS) {
 		imageHashRowsTotal.inc({ result: "dropped" });
 		return;

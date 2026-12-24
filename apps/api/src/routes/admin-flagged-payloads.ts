@@ -27,6 +27,7 @@ import { CONTENT_FILTER_BLOCK_GROUPS } from "@llmgateway/shared";
 import {
 	getReportedFlaggedPayloadExpiry,
 	getReportedLegalHoldUntil,
+	parsePayloadClassifier,
 } from "@llmgateway/shared/flagged-payload";
 import {
 	decryptFlaggedPayload,
@@ -73,6 +74,8 @@ const flaggedPayloadSchema = z.object({
 	provider: z.string(),
 	model: z.string().nullable(),
 	classifier: z.string(),
+	// A shadow classifier's verdict, standing in for the deciding one's.
+	decidedByFallback: z.boolean(),
 	tier: z.number(),
 	level: z.string(),
 	action: z.string(),
@@ -93,6 +96,7 @@ const flaggedPayloadSchema = z.object({
 		.array(
 			z.object({
 				index: z.number(),
+				media: z.literal("video").optional(),
 				sha256: z.string().optional(),
 				md5: z.string().optional(),
 				urlSha256: z.string().optional(),
@@ -106,7 +110,7 @@ const flaggedPayloadSchema = z.object({
 		)
 		.nullable(),
 	// The image bytes are kept, encrypted (OpenAI scored a minor signal, or
-	// image screening flagged an image).
+	// image or video screening flagged one).
 	imagesStored: z.boolean(),
 	expiresAt: z.string(),
 	reportedAt: z.string().nullable(),
@@ -185,6 +189,7 @@ type MetadataRow = Awaited<ReturnType<typeof findMetadata>>;
 function serialize(row: MetadataRow): z.infer<typeof flaggedPayloadSchema> {
 	return {
 		...row,
+		...parsePayloadClassifier(row.classifier),
 		createdAt: row.createdAt.toISOString(),
 		expiresAt: row.expiresAt.toISOString(),
 		reportedAt: row.reportedAt?.toISOString() ?? null,

@@ -26,6 +26,7 @@ import {
 	type ProviderCacheControlMode,
 	type ProviderRequestBody,
 	type ReasoningDetail,
+	REASONING_EFFORTS,
 	type ResponsesToolChoice,
 	supportsOpenAIExplicitPromptCache,
 	supportsOpenAIExtendedPromptCache,
@@ -63,6 +64,7 @@ import { liftToolResultImages } from "./lift-tool-result-images.js";
 import { orderToolResultReminders } from "./order-tool-result-reminders.js";
 import { parseDataUrl } from "./parse-data-url.js";
 import { parseToolCallArguments } from "./parse-tool-call-arguments.js";
+import { prepareSvgOnlyInput } from "./prepare-svg-only-input.js";
 import { processImageUrl } from "./process-image-url.js";
 import { usesAwsBedrockConverse } from "./provider-api-format.js";
 import { RequestError } from "./request-error.js";
@@ -1231,6 +1233,76 @@ function getGoogleThinkingLevel(
 	);
 }
 
+/**
+ * Whether the upstream answers 400 to an effort its mapping does not declare.
+ * Only refusals seen from the provider or documented by it belong here: other
+ * upstreams accept undeclared tiers, and moving those would change requests
+ * that work.
+ */
+function refusesUndeclaredEffort(
+	provider: ProviderId,
+	family: string | undefined,
+	effort: ReasoningEffort,
+	declared: readonly ReasoningEffort[],
+): boolean {
+	switch (provider) {
+		case "openai":
+		case "azure":
+		case "mistral":
+			return true;
+		case "zai":
+			// Models that can turn thinking off get a toggle, never an effort.
+			return !declared.includes("none");
+		case "inference.net":
+			// Its DeepSeek chat template takes low, high, xhigh and max.
+			return (
+				family === "deepseek" && (effort === "minimal" || effort === "medium")
+			);
+		default:
+			return false;
+	}
+}
+
+/**
+ * The declared effort closest to `effort`: the next one up, capped at the
+ * highest declared, like `getGoogleThinkingLevel`.
+ */
+function nearestDeclaredEffort(
+	effort: ReasoningEffort,
+	declared: readonly ReasoningEffort[],
+): ReasoningEffort {
+	const supported = REASONING_EFFORTS.filter((e) => declared.includes(e));
+	const index = REASONING_EFFORTS.indexOf(effort);
+	return (
+		supported.find((e) => REASONING_EFFORTS.indexOf(e) >= index) ??
+		supported[supported.length - 1] ??
+		effort
+	);
+}
+
+/**
+ * A caller who asks for less reasoning than the model can do is raised to its
+ * lowest effort only up to this one. Above it the request is refused, so nobody
+ * pays for `medium` or `high` reasoning after switching it off.
+ */
+const HIGHEST_RAISED_TO: ReasoningEffort = "low";
+
+/** Whether `effort` is below a lowest declared effort it may not be raised to. */
+function isRefusedRaise(
+	effort: ReasoningEffort,
+	declared: readonly ReasoningEffort[],
+): boolean {
+	const rank = (e: ReasoningEffort) => REASONING_EFFORTS.indexOf(e);
+	const lowest = REASONING_EFFORTS.find(
+		(e) => e !== "none" && declared.includes(e),
+	);
+	return (
+		lowest !== undefined &&
+		rank(effort) < rank(lowest) &&
+		rank(lowest) > rank(HIGHEST_RAISED_TO)
+	);
+}
+
 function mapGoogleImageSize(imageSize: string): string {
 	if (imageSize === "0.5K") {
 		return "512";
@@ -2369,6 +2441,34 @@ export async function prepareRequestBody(
 		usedProvider === "azure-anthropic" ||
 		usesBedrockClaudeConverse ||
 		(providerMappingForOptions?.reasoningEfforts?.includes("none") ?? false);
+	// Automatic routing skips mappings that do not declare the requested effort,
+	// but a request that names the provider still arrives here. Where the
+	// upstream is known to answer 400 to an undeclared tier, send the nearest
+	// declared one instead; everywhere else tiers are forwarded as-is. Providers
+	// that take a thinking budget instead of an effort enum (Anthropic, Google)
+	// translate each tier to a budget below. Runs before `none` is dropped: a
+	// model that always reasons would then use its default, often its highest.
+	const declaredEfforts = providerMappingForOptions?.reasoningEfforts;
+	if (
+		reasoning_effort !== undefined &&
+		declaredEfforts?.length &&
+		!declaredEfforts.includes(reasoning_effort) &&
+		// The provider serving the request, not the transport it is shaped for:
+		// Meta Muse on Vertex arrives here as "openai".
+		refusesUndeclaredEffort(
+			optionsProvider,
+			modelDef?.family,
+			reasoning_effort,
+			declaredEfforts,
+		)
+	) {
+		if (isRefusedRaise(reasoning_effort, declaredEfforts)) {
+			throw new RequestError(
+				`Model ${usedInternalModel} on ${optionsProvider} does not support reasoning_effort "${reasoning_effort}". Supported values are: ${declaredEfforts.join(", ")}.`,
+			);
+		}
+		reasoning_effort = nearestDeclaredEffort(reasoning_effort, declaredEfforts);
+	}
 	if (reasoning_effort === "none" && !handlesNoneNatively) {
 		reasoning_effort = undefined;
 	}
@@ -2383,13 +2483,6 @@ export async function prepareRequestBody(
 	) {
 		verbosity = undefined;
 	}
-
-	// Effort tiers are forwarded to the provider as-is — there is no
-	// downgrading of unsupported values (e.g. `max` on a model that tops out
-	// at `xhigh`). Providers reject unsupported values with a 4xx, and the
-	// values each mapping accepts are published as `reasoningEfforts` in the
-	// model catalog. Providers that take a thinking budget instead of an
-	// effort enum (Anthropic, Google) translate each tier to a budget below.
 
 	// Handle OpenAI / Azure image generation models (e.g. gpt-image-2)
 	if (
@@ -3133,7 +3226,6 @@ export async function prepareRequestBody(
 		(usedProvider === "novita" && usedInternalModel === "glm-5.3-flash") ||
 		(usedProvider === "baidu" && usedInternalModel === "kimi-k3") ||
 		(usedProvider === "sakana" && usedInternalModel === "sakana-namazu") ||
-		usedProvider === "runpod" ||
 		(usedProvider === "tencent" &&
 			["kimi-k2.8-preview", "glm-5.3-flash", "glm-5.3-flashx"].includes(
 				usedInternalModel,
@@ -3495,10 +3587,14 @@ export async function prepareRequestBody(
 									: [rest];
 							})
 						: messagesWithReasoningDetails;
-				const transformedMessages = transformMessagesForResponsesApi(
+				const responsesInput = transformMessagesForResponsesApi(
 					responsesMessages,
 					isDeepseekV4,
 				);
+				const transformedMessages =
+					usedProvider === "quiver"
+						? prepareSvgOnlyInput(responsesInput, image_config)
+						: responsesInput;
 
 				// Bedrock Mantle only accepts `data:` (or `s3://`) image URLs and
 				// rejects remote http(s) references outright, so fetch user-supplied
@@ -3621,6 +3717,16 @@ export async function prepareRequestBody(
 
 				if (usedProvider === "quiver") {
 					responsesBody.store = false;
+					// Effort is Arrow's quality control.
+					const quality = providerMappingForOptions?.reasoningEfforts?.find(
+						(effort) => effort === image_config?.image_quality,
+					);
+					if (quality && reasoning_effort === undefined) {
+						responsesBody.reasoning = {
+							...responsesBody.reasoning,
+							effort: quality,
+						};
+					}
 				}
 
 				if (usedProvider === "openai" || usedProvider === "azure") {
@@ -4019,18 +4125,14 @@ export async function prepareRequestBody(
 				// selected via the native `reasoning_effort` field (low/high/max,
 				// default max). A zai mapping whose declared reasoningEfforts
 				// exclude "none" is such an always-on model: keep thinking
-				// enabled, forward the effort tier as-is, and collapse disable
-				// requests (none/minimal) onto the provider default.
+				// enabled and forward the effort tier, which was raised to a
+				// declared one above (none/minimal become low).
 				const declaredEfforts = providerMappingForOptions?.reasoningEfforts;
 				const alwaysThinks =
 					declaredEfforts !== undefined && !declaredEfforts.includes("none");
 				if (alwaysThinks) {
 					requestBody.thinking = { type: "enabled" };
-					if (
-						reasoning_effort !== undefined &&
-						reasoning_effort !== "none" &&
-						reasoning_effort !== "minimal"
-					) {
+					if (reasoning_effort !== undefined) {
 						requestBody.reasoning_effort = reasoning_effort;
 					}
 				} else if (reasoning_effort === "none") {
@@ -5828,7 +5930,7 @@ export async function prepareRequestBody(
 
 			// Together AI is OpenAI-compatible on `reasoning_effort`, so graded
 			// tiers are forwarded verbatim (unsupported ones surface the provider's
-			// 4xx per the no-downgrade rule). Turning thinking *off* is not uniform:
+			// 4xx). Turning thinking *off* is not uniform:
 			// Together runs reasoning models on two serving stacks, each with its
 			// own switch (verified live against the API). The gpt-oss and Gemma
 			// deployments validate `reasoning_effort` — they name their accepted
@@ -6051,7 +6153,7 @@ export async function prepareRequestBody(
 			// live: high consistently thinks longer than low) but rejects every
 			// other tier with a 400, and thinking models think by default. Forward
 			// the native tiers verbatim (unsupported ones surface the provider's
-			// 4xx per the no-downgrade rule) and translate `none` to the documented
+			// 4xx) and translate `none` to the documented
 			// binary disable (`thinking: { type: "disabled" }`, verified to zero
 			// out reasoning tokens).
 			applyBinaryThinkingDisable(requestBody);

@@ -6,11 +6,14 @@ import {
 	provider,
 	model,
 	modelProviderMapping,
+	providerClaim,
 	providerDraftModel,
 	eq,
 	and,
 	sql,
+	inArray,
 	isNull,
+	notExists,
 	notInArray,
 } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
@@ -28,6 +31,7 @@ export async function syncProvidersAndModels() {
 
 	try {
 		const database = db;
+		const catalogueProviderIds = providers.map((entry) => entry.id);
 		// Keep historical rows, but stop advertising the removed catalogue's models.
 		await cdb
 			.update(modelProviderMapping)
@@ -36,12 +40,51 @@ export async function syncProvidersAndModels() {
 				and(
 					eq(modelProviderMapping.source, "catalogue"),
 					eq(modelProviderMapping.status, "active"),
-					notInArray(
-						modelProviderMapping.providerId,
-						providers.map((entry) => entry.id),
-					),
+					notInArray(modelProviderMapping.providerId, catalogueProviderIds),
 				),
 			);
+
+		// Airside carriers exist only as database rows, so a provider with a live
+		// claim or listing stays active. Never delete the row: its mappings
+		// cascade.
+		const deactivated = await database
+			.update(provider)
+			.set({ status: "inactive" })
+			.where(
+				and(
+					eq(provider.status, "active"),
+					notInArray(provider.id, catalogueProviderIds),
+					notExists(
+						database
+							.select({ id: providerClaim.id })
+							.from(providerClaim)
+							.where(
+								and(
+									eq(providerClaim.providerId, provider.id),
+									inArray(providerClaim.status, ["pending", "active"]),
+								),
+							),
+					),
+					notExists(
+						database
+							.select({ id: modelProviderMapping.id })
+							.from(modelProviderMapping)
+							.where(
+								and(
+									eq(modelProviderMapping.providerId, provider.id),
+									eq(modelProviderMapping.source, "airside"),
+									eq(modelProviderMapping.status, "active"),
+								),
+							),
+					),
+				),
+			)
+			.returning({ id: provider.id });
+		if (deactivated.length > 0) {
+			logger.info("Deactivated providers that left the catalogue", {
+				providerIds: deactivated.map((row) => row.id).sort(),
+			});
+		}
 
 		for (const providerDef of providers) {
 			await database
@@ -65,6 +108,7 @@ export async function syncProvidersAndModels() {
 						color: providerDef.color,
 						website: providerDef.website,
 						announcement: providerDef.announcement,
+						status: "active",
 						updatedAt: new Date(),
 					},
 				});
@@ -134,9 +178,13 @@ export async function syncProvidersAndModels() {
 					continue;
 				}
 				const catalogueMetadata = catalogueMetadataFromMapping(mapping);
+				// Admins can set an image limit on the listing; it stays unless the
+				// catalogue declares one.
 				await cdb
 					.update(providerDraftModel)
-					.set({ catalogueMetadata })
+					.set({
+						catalogueMetadata: sql`jsonb_strip_nulls(jsonb_build_object('maxChatInputImages', ${providerDraftModel.catalogueMetadata} -> 'maxChatInputImages')) || ${JSON.stringify(catalogueMetadata)}::jsonb`,
+					})
 					.where(
 						and(
 							eq(providerDraftModel.providerId, mapping.providerId),
@@ -145,7 +193,10 @@ export async function syncProvidersAndModels() {
 					);
 				await cdb
 					.update(modelProviderMapping)
-					.set(catalogueMetadataColumns(catalogueMetadata))
+					.set({
+						...catalogueMetadataColumns(catalogueMetadata),
+						maxChatInputImages: catalogueMetadata.maxChatInputImages,
+					})
 					.where(
 						and(
 							eq(modelProviderMapping.modelId, modelDef.id),

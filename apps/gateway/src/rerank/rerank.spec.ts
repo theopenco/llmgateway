@@ -1,4 +1,4 @@
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, vi } from "vitest";
 
 import { app } from "@/app.js";
 import { countRerankSearchUnits } from "@/rerank/rerank.js";
@@ -66,6 +66,41 @@ describe("rerank", () => {
 		expect(log?.hasError).toBe(false);
 		// The org retains payloads, so the response content survives insertLog.
 		expect(log?.content).toBeTruthy();
+	});
+
+	test("/v1/rerank maps logit scores to 0-1 and bills reported tokens", async () => {
+		await seedKeys("real-token-rerank-logit", "token-id-rerank-logit");
+		const spy = vi
+			.spyOn(globalThis, "fetch")
+			.mockResolvedValueOnce(
+				Response.json({ scores: [-3, -1, 2], input_tokens: 57 }),
+			);
+		try {
+			const res = await app.request("/v1/rerank", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Authorization: `Bearer ${"real-token-rerank-logit"}`,
+				},
+				body: JSON.stringify({
+					model: "nemotron-3.5-rerank-8b",
+					query: "query",
+					documents: ["a", "b", "c"],
+					top_n: 2,
+				}),
+			});
+
+			expect(res.status).toBe(200);
+			const { results } = await res.json();
+			expect(results.map((r: { index: number }) => r.index)).toEqual([2, 1]);
+			expect(results[0].relevance_score).toBeCloseTo(0.880797, 6);
+			expect(results[1].relevance_score).toBeCloseTo(0.268941, 6);
+
+			const [log] = await waitForLogs(1);
+			expect(Number(log.cost)).toBeCloseTo(57 * 0.05e-6, 14);
+		} finally {
+			spy.mockRestore();
+		}
 	});
 
 	test("/v1/rerank does not persist payload when retention is disabled", async () => {

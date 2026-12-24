@@ -60,6 +60,7 @@ import { throwIamException, validateRequestModelAccess } from "@/lib/iam.js";
 import { calculateDataStorageCost, insertLog } from "@/lib/logs.js";
 import { formatUsedModelForDisplay } from "@/lib/model-response-id.js";
 import { assertOrganizationUsable } from "@/lib/organization-access.js";
+import { providerAccountErrorResponse } from "@/lib/provider-account-errors.js";
 import {
 	getClientSafetyIdentifierParams,
 	clientSafetyIdentifierFields,
@@ -81,6 +82,7 @@ import {
 import { shortid } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 import { models as modelDefinitions } from "@llmgateway/models";
+import { NUL_CHARACTER_MESSAGE } from "@llmgateway/shared";
 import { getClientIpFromRequest } from "@llmgateway/shared/client-ip";
 import {
 	assertSafeUserContentUrl,
@@ -352,6 +354,14 @@ transcriptions.openapi(createTranscription, async (c): Promise<any> => {
 			} satisfies TranscriptionErrorBody,
 			400,
 		);
+	}
+
+	if (
+		Object.values(formBody)
+			.flat()
+			.some((value) => typeof value === "string" && value.includes("\0"))
+	) {
+		throw new HTTPException(400, { message: NUL_CHARACTER_MESSAGE });
 	}
 
 	const firstString = (value: unknown): string | undefined => {
@@ -1173,6 +1183,23 @@ transcriptions.openapi(createTranscription, async (c): Promise<any> => {
 				if (willRetry && nextAttempt) {
 					attempt = nextAttempt;
 					continue;
+				}
+
+				const accountError = providerAccountErrorResponse({
+					provider: providerId,
+					status,
+					statusText: upstreamResponse.statusText,
+					responseText: upstreamText,
+					upstreamHeaders: upstreamResponse.headers,
+					finishReason,
+					credentialSource,
+				});
+				if (accountError) {
+					return c.json(
+						accountError.body,
+						accountError.status,
+						accountError.headers,
+					);
 				}
 
 				const normalizedUpstreamError: TranscriptionErrorBody = {

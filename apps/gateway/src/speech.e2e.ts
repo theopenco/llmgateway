@@ -96,7 +96,10 @@ describe("e2e speech", getConcurrentTestOptions(), () => {
 					Number(provider.outputAudioPrice ?? provider.outputPrice);
 				expect(Number(log.cost)).toBeCloseTo(inputCost + outputCost, 12);
 			}
-			if (provider.providerId === "mistral") {
+			if (
+				provider.providerId === "mistral" ||
+				provider.providerId === "deepinfra"
+			) {
 				// Billed per input character; the input is ASCII.
 				const log = await waitForLogByRequestId(requestId);
 				expect(log.hasError).toBe(false);
@@ -162,6 +165,29 @@ const speechCapabilityCases =
 								capability: response_format,
 								params: { response_format },
 							})),
+						]),
+				)
+				.concat(
+					speechModels
+						.filter(({ provider }) => provider.providerId === "deepinfra")
+						.flatMap((entry) => [
+							...(entry.provider.supportedVoices ?? []).map((voice) => ({
+								...entry,
+								capability: voice,
+								params: { voice, response_format: "wav" },
+							})),
+							...["mp3", "opus", "flac", "pcm"].map((response_format) => ({
+								...entry,
+								capability: response_format,
+								params: { response_format },
+							})),
+							...(entry.provider.supportedSpeechLanguages ?? []).map(
+								(language) => ({
+									...entry,
+									capability: "language " + language,
+									params: { language, response_format: "wav" },
+								}),
+							),
 						]),
 				)
 				.concat(

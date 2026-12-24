@@ -449,7 +449,7 @@ describe("ordered chat model fallback", () => {
 			mode: "lax",
 		});
 		const res = await request({ models: [primary, backup, "glm-4.7"] });
-		expect(res.status).toBe(429);
+		expect(res.status).toBe(503);
 		expect(calls).toHaveLength(1);
 	});
 

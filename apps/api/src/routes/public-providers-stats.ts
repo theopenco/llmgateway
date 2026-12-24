@@ -135,7 +135,13 @@ async function loadProviderStats(window: string) {
 			updatedAt: sql<Date | null>`MAX(${mphTs})`,
 		})
 		.from(mph)
-		.innerJoin(tables.provider, eq(mph.providerId, tables.provider.id))
+		.innerJoin(
+			tables.provider,
+			and(
+				eq(mph.providerId, tables.provider.id),
+				eq(tables.provider.status, "active"),
+			),
+		)
 		// Grouped per provider, so each request must be counted once.
 		// Platform-credential traffic only; BYOK failures reflect the customer's
 		// key, not the provider.

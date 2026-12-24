@@ -1,7 +1,10 @@
 import { apiErrorMessage, isSessionRejected } from "./api-error";
 import { createServerApiClient } from "./server-api";
 
-import type { SystemBannerSeverity } from "@llmgateway/shared";
+import type {
+	ContentFilterAdditionalBlockGroup,
+	SystemBannerSeverity,
+} from "@llmgateway/shared";
 
 export async function getCreditPurchaseBlock() {
 	const $api = await createServerApiClient();
@@ -64,11 +67,15 @@ export interface ContentFilterSettingsInput {
 	enforceEnterprise: boolean;
 	classifier: "openai" | "jev" | "internal";
 	shadowClassifiers: ("openai" | "jev" | "internal")[];
+	decidingFailureFallback?: "off" | "monitor" | "enforce";
+	decidingFailureFallbackGroups?: ("csam" | "sexual" | "cyber")[];
 	internalScope: "full" | "latest_turn";
 	openaiScope: "full" | "latest_turn";
+	spreadModerationKeys?: boolean;
 	moderateImages: boolean;
 	moderateEmbeddings: boolean;
 	blockGroups: ("csam" | "sexual" | "cyber")[] | null;
+	additionalBlockGroups?: ContentFilterAdditionalBlockGroup[];
 	csamScoreThreshold: number;
 	csamBlockScoreThreshold?: number | null;
 	lowTrustImageMinorsThreshold?: number | null;
@@ -79,6 +86,7 @@ export interface ContentFilterSettingsInput {
 	preserveImagesMinorsThreshold: number;
 	hashFlaggedPayloadImages: boolean;
 	storeImageHashes?: boolean;
+	storeVideoHashes?: boolean;
 	imageSafety: {
 		enabled: boolean;
 		enforce: boolean;
@@ -90,6 +98,7 @@ export interface ContentFilterSettingsInput {
 	videoSafety: {
 		enabled: boolean;
 		enforce: boolean;
+		sendVideos: boolean;
 		timeoutMs: number;
 		failMode: "open" | "closed_low_trust" | "closed";
 		allowInEu: boolean;

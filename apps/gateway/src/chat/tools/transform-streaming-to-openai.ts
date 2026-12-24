@@ -15,6 +15,7 @@ import { getProviderDefinition } from "@llmgateway/models";
 import { extractBedrockSafeguardResults } from "./anthropic-safeguards.js";
 import { calculatePromptTokensFromMessages } from "./calculate-prompt-tokens.js";
 import { extractImages, isGoogleOutputImagePart } from "./extract-images.js";
+import { extractSvgImages } from "./extract-svg-images.js";
 import {
 	adjustGoogleCandidateTokens,
 	extractBedrockCacheCreationDetails,
@@ -1245,6 +1246,16 @@ export function transformStreamingToOpenai(
 								}
 							}
 						}
+						const svgImages =
+							usedProvider === "quiver" &&
+							data.type === "response.output_item.done" &&
+							doneItem?.type === "message"
+								? extractSvgImages(
+										doneItem.content
+											?.map((part: { text?: string }) => part?.text ?? "")
+											.join(""),
+									)
+								: [];
 						const encryptedReasoning =
 							data.type === "response.output_item.done" &&
 							doneItem?.type === "reasoning" &&
@@ -1282,6 +1293,7 @@ export function transformStreamingToOpenai(
 											doneItem.phase === "commentary" && {
 												content: "\n\n",
 											}),
+										...(svgImages.length > 0 && { images: svgImages }),
 										...(data.type === "response.output_item.done" &&
 											doneItem?.type === "message" &&
 											typeof doneItem.phase === "string" && {
@@ -1872,14 +1884,6 @@ export function transformStreamingToOpenai(
 			break;
 		}
 
-		case "runpod":
-			transformedData = transformOpenaiStreaming(
-				{ ...data, usage: data.usage ?? data.choices?.[0]?.usage },
-				usedModel,
-				supportsReasoning,
-			);
-			break;
-
 		case "mistral":
 		case "novita":
 		case "zai":
@@ -1905,6 +1909,7 @@ export function transformStreamingToOpenai(
 		case "hetzner":
 		case "prime-intellect":
 		case "xiaomi":
+		case "tencent":
 		case "vertex-openai":
 		case "llmgateway": {
 			// Mistral streams thinking models' content as typed chunks; flatten

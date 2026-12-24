@@ -274,6 +274,23 @@ function resolveServedServiceTier(
 }
 
 /**
+ * Resolve the reasoning effort to report on a response: the one the gateway
+ * sent upstream (null when the provider default holds), or the requested one
+ * when the chat response does not say.
+ */
+export function resolveReasoningEffort(
+	metadata: Record<string, unknown> | undefined,
+	requested: string | null | undefined,
+): string | null {
+	if (metadata?.used_reasoning_effort === undefined) {
+		return requested ?? null;
+	}
+	return typeof metadata.used_reasoning_effort === "string"
+		? metadata.used_reasoning_effort
+		: null;
+}
+
+/**
  * Resolve the reasoning context to report on a response. The field is defined
  * as the mode the model actually used, so it is only emitted from a validated
  * upstream effective value — never echoed from the request (a provider may
@@ -387,6 +404,18 @@ export function getDataImageBase64(url: string): string | null {
 	}
 	const base64 = url.slice(comma + 1);
 	return base64.length > 0 ? base64 : null;
+}
+
+/** Arrow's drawing is already in the text as code. */
+export function isSvgInText(
+	url: string,
+	base64: string,
+	text: string | null | undefined,
+): boolean {
+	return (
+		url.startsWith("data:image/svg+xml") &&
+		!!text?.includes(Buffer.from(base64, "base64").toString("utf8"))
+	);
 }
 
 /**
@@ -575,7 +604,7 @@ export function convertChatResponseToResponses(
 			continue;
 		}
 		const base64 = getDataImageBase64(url);
-		if (!base64) {
+		if (!base64 || isSvgInText(url, base64, message?.content)) {
 			continue;
 		}
 		output.push({
@@ -655,7 +684,10 @@ export function convertChatResponseToResponses(
 		top_logprobs: request?.top_logprobs ?? 0,
 		temperature: request?.temperature ?? 1,
 		reasoning: {
-			effort: request?.reasoning?.effort ?? null,
+			effort: resolveReasoningEffort(
+				chatResponse.metadata,
+				request?.reasoning?.effort,
+			),
 			summary: request?.reasoning?.summary ?? null,
 			...(request?.reasoning?.mode && { mode: request.reasoning.mode }),
 			// Only the validated effective context the provider applied is

@@ -13,6 +13,8 @@
 -- Notes:
 -- - Counts are exact and sum across hours and orgs.
 -- - Deciding and shadow runs both count: a verdict is the same either way.
+--   role 'fallback' is left out: it repeats a verdict already counted as
+--   'shadow'. Requests the fallback blocked are therefore not in blocked.
 -- - sampled excludes checks whose moderation call failed.
 -- - Rows written before the scope was recorded have internal_scope = ''.
 -- - hour_timestamp is UTC without a time zone, hence the UTC cutoff.
@@ -35,6 +37,7 @@ select
 from content_filter_hourly_stats
 where classifier = 'internal'
 	and category = 'all'
+	and role <> 'fallback'
 	and hour_timestamp >= (now() at time zone 'UTC') - interval '48 hours'
 group by internal_scope
 order by internal_scope;

@@ -4,11 +4,25 @@ import { z } from "zod";
 
 import { ApiError, client, queryClient } from "@/api/client";
 
+import { findFallbackOrganization } from "@llmgateway/shared/organization-fallback";
+
+import type { paths } from "@/lib/api/v1";
+
 const schema = z.object({
 	organizationId: z.string().min(1),
 	projectId: z.string().min(1),
 });
-export type Workspace = z.infer<typeof schema> & { name: string };
+interface Start {
+	organizationId: string;
+	projectId?: string;
+}
+type Place = z.infer<typeof schema> & { name: string };
+export type Workspace = Place & {
+	/** Where calls and live transcription run. */
+	voice: Place;
+};
+type Organization =
+	paths["/orgs"]["get"]["responses"][200]["content"]["application/json"]["organizations"][number];
 const service = "io.llmgateway.lounge.workspace";
 const queryKey = ["native-workspace"];
 let version = 0;
@@ -32,6 +46,48 @@ export class WorkspaceUnavailableError extends Error {
 		);
 	}
 }
+
+/** The project asked for, or the first active one. */
+async function activeProject(
+	organizationId: string,
+	projectId?: string,
+	signal?: AbortSignal,
+) {
+	const projects = await client.GET("/orgs/{id}/projects", {
+		params: { path: { id: organizationId } },
+		signal,
+	});
+	if (!projects.data) {
+		throw new Error("Your projects could not be loaded. Please try again.");
+	}
+	const project = projects.data.projects.find(
+		(item) => item.status === "active" && (!projectId || item.id === projectId),
+	);
+	if (!project) {
+		throw new WorkspaceUnavailableError();
+	}
+	return project.id;
+}
+
+/**
+ * The gateway refuses live sessions in the personal workspace, so like the web
+ * app they run in a regular one.
+ */
+async function voiceWorkspace(
+	organizations: Organization[],
+	signal?: AbortSignal,
+): Promise<Place | undefined> {
+	const regular = organizations.filter((item) => item.kind === "default");
+	const organization = findFallbackOrganization(regular) ?? regular.at(0);
+	return (
+		organization && {
+			organizationId: organization.id,
+			projectId: await activeProject(organization.id, undefined, signal),
+			name: organization.name,
+		}
+	);
+}
+
 async function resolveWorkspace(
 	organizationId: string,
 	projectId?: string,
@@ -51,26 +107,22 @@ async function resolveWorkspace(
 		if (!organization) {
 			throw new WorkspaceUnavailableError();
 		}
-		const projects = await client.GET("/orgs/{id}/projects", {
-			params: { path: { id: organizationId } },
-			signal,
-		});
-		if (!projects.data) {
-			throw new Error("Your projects could not be loaded. Please try again.");
-		}
-		const project = projects.data.projects.find(
-			(item) =>
-				item.status === "active" && (!projectId || item.id === projectId),
-		);
-		if (!project) {
-			throw new WorkspaceUnavailableError();
-		}
-		return {
+		const personal = organization.kind === "chat";
+		const [project, voice] = await Promise.all([
+			activeProject(organizationId, projectId, signal),
+			// Chats still open when the workspace for calls does not answer.
+			personal
+				? voiceWorkspace(result.data.organizations, signal).catch(
+						() => undefined,
+					)
+				: undefined,
+		]);
+		const place = {
 			organizationId,
-			projectId: project.id,
-			name:
-				organization.kind === "chat" ? "Personal Lounge" : organization.name,
+			projectId: project,
+			name: personal ? "Personal Lounge" : organization.name,
 		};
+		return { ...place, voice: voice ?? place };
 	} catch (error) {
 		if (error instanceof ApiError && [403, 404].includes(error.status)) {
 			throw new WorkspaceUnavailableError();
@@ -79,12 +131,38 @@ async function resolveWorkspace(
 	}
 }
 
+/**
+ * Where a new installation begins: the personal workspace, or like the web
+ * app an organization that can pay for replies when the personal one cannot.
+ */
+async function startingWorkspace(signal?: AbortSignal): Promise<Start> {
+	const personal = await client.GET("/playground/chat-org", { signal });
+	if (!personal.data) {
+		throw new Error(
+			"Your personal workspace could not be loaded. Please try again.",
+		);
+	}
+	const plan = await client.GET("/chat-plans/status", { signal });
+	if (
+		!plan.data ||
+		plan.data.chatPlan !== "none" ||
+		Number(plan.data.regularCredits) > 0
+	) {
+		return personal.data;
+	}
+	const { data } = await client.GET("/orgs", { signal });
+	const fallback = findFallbackOrganization(
+		(data?.organizations ?? []).filter((item) => item.kind === "default"),
+	);
+	return fallback ? { organizationId: fallback.id } : personal.data;
+}
+
 export async function restoreWorkspace(
 	signal?: AbortSignal,
 ): Promise<Workspace> {
 	const expected = version;
 	const saved = await Keychain.getGenericPassword({ service });
-	let ids: z.infer<typeof schema>;
+	let ids: Start;
 	if (saved) {
 		try {
 			ids = schema.parse(JSON.parse(saved.password));
@@ -95,13 +173,7 @@ export async function restoreWorkspace(
 			);
 		}
 	} else {
-		const result = await client.GET("/playground/chat-org", { signal });
-		if (!result.data) {
-			throw new Error(
-				"Your personal workspace could not be loaded. Please try again.",
-			);
-		}
-		ids = result.data;
+		ids = await startingWorkspace(signal);
 	}
 	const workspace = await resolveWorkspace(
 		ids.organizationId,

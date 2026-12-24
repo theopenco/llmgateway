@@ -185,6 +185,7 @@ import {
 	REFUND_TRANSACTION_TYPES,
 	DISCOUNT_EXCLUDABLE_COST_TYPES,
 	type DiscountExcludableCostType,
+	isHeldByChildSafetyReview,
 } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 import {
@@ -201,10 +202,11 @@ import {
 	MAX_BULK_BLOCK_ORGANIZATIONS,
 	MIN_BULK_BLOCK_SEARCH_LENGTH,
 	CONTENT_FILTER_CLASSIFIERS,
+	CONTENT_FILTER_FALLBACK_MODES,
+	CONTENT_FILTER_ADDITIONAL_BLOCK_GROUPS,
 	CONTENT_FILTER_BLOCK_GROUPS,
 	CONTENT_FILTER_INTERNAL_SCOPES,
 	CHILD_SAFETY_MIN_THRESHOLD,
-	CHILD_SAFETY_REVIEW_BLOCK_REASON,
 	childSafetyReviewSettingsSchema,
 	contentFilterSettingsSchema,
 	lowTrustSexualImagesSettingsSchema,
@@ -218,6 +220,8 @@ import {
 	isValidSystemBannerLink,
 	LOG_ERROR_TYPES,
 	modelErrorRateAlertsSettingsSchema,
+	MODERATION_MODEL_ID,
+	MODERATION_PROVIDER_ID,
 	parseUsedModel,
 	resolveTrustTierOverride,
 	SYSTEM_BANNER_SEVERITIES,
@@ -3375,23 +3379,23 @@ admin.openapi(getOrganizationMetrics, async (c) => {
 					),
 				...modeSplitFields(projectHourlyStats),
 				inputTokens:
-					sql<number>`COALESCE(SUM(CAST(${projectHourlyStats.inputTokens} AS INTEGER)), 0)`.as(
+					sql<string>`COALESCE(SUM(CAST(${projectHourlyStats.inputTokens} AS NUMERIC)), 0)`.as(
 						"inputTokens",
 					),
 				outputTokens:
-					sql<number>`COALESCE(SUM(CAST(${projectHourlyStats.outputTokens} AS INTEGER)), 0)`.as(
+					sql<string>`COALESCE(SUM(CAST(${projectHourlyStats.outputTokens} AS NUMERIC)), 0)`.as(
 						"outputTokens",
 					),
 				cachedTokens:
-					sql<number>`COALESCE(SUM(CAST(${projectHourlyStats.cachedTokens} AS INTEGER)), 0)`.as(
+					sql<string>`COALESCE(SUM(CAST(${projectHourlyStats.cachedTokens} AS NUMERIC)), 0)`.as(
 						"cachedTokens",
 					),
 				cacheWriteTokens:
-					sql<number>`COALESCE(SUM(CAST(${projectHourlyStats.cacheWriteTokens} AS INTEGER)), 0)`.as(
+					sql<string>`COALESCE(SUM(CAST(${projectHourlyStats.cacheWriteTokens} AS NUMERIC)), 0)`.as(
 						"cacheWriteTokens",
 					),
 				totalTokens:
-					sql<number>`COALESCE(SUM(CAST(${projectHourlyStats.totalTokens} AS INTEGER)), 0)`.as(
+					sql<string>`COALESCE(SUM(CAST(${projectHourlyStats.totalTokens} AS NUMERIC)), 0)`.as(
 						"totalTokens",
 					),
 				totalCost:
@@ -4255,23 +4259,23 @@ admin.openapi(getProjectMetrics, async (c) => {
 				),
 			...modeSplitFields(projectHourlyStats),
 			inputTokens:
-				sql<number>`COALESCE(SUM(CAST(${projectHourlyStats.inputTokens} AS INTEGER)), 0)`.as(
+				sql<string>`COALESCE(SUM(CAST(${projectHourlyStats.inputTokens} AS NUMERIC)), 0)`.as(
 					"inputTokens",
 				),
 			outputTokens:
-				sql<number>`COALESCE(SUM(CAST(${projectHourlyStats.outputTokens} AS INTEGER)), 0)`.as(
+				sql<string>`COALESCE(SUM(CAST(${projectHourlyStats.outputTokens} AS NUMERIC)), 0)`.as(
 					"outputTokens",
 				),
 			cachedTokens:
-				sql<number>`COALESCE(SUM(CAST(${projectHourlyStats.cachedTokens} AS INTEGER)), 0)`.as(
+				sql<string>`COALESCE(SUM(CAST(${projectHourlyStats.cachedTokens} AS NUMERIC)), 0)`.as(
 					"cachedTokens",
 				),
 			cacheWriteTokens:
-				sql<number>`COALESCE(SUM(CAST(${projectHourlyStats.cacheWriteTokens} AS INTEGER)), 0)`.as(
+				sql<string>`COALESCE(SUM(CAST(${projectHourlyStats.cacheWriteTokens} AS NUMERIC)), 0)`.as(
 					"cacheWriteTokens",
 				),
 			totalTokens:
-				sql<number>`COALESCE(SUM(CAST(${projectHourlyStats.totalTokens} AS INTEGER)), 0)`.as(
+				sql<string>`COALESCE(SUM(CAST(${projectHourlyStats.totalTokens} AS NUMERIC)), 0)`.as(
 					"totalTokens",
 				),
 			totalCost:
@@ -6356,6 +6360,23 @@ const deleteOrganizationRateLimit = createRoute({
 	},
 });
 
+/**
+ * {@link validateProviderAndModel}, plus the moderation model: it is outside
+ * the catalogue, but `/v1/moderations` is rate limited under its id.
+ */
+async function validateRateLimitTarget(
+	provider: string | null,
+	model: string | null,
+): Promise<{ error?: string }> {
+	if (
+		model === MODERATION_MODEL_ID &&
+		(provider === null || provider === MODERATION_PROVIDER_ID)
+	) {
+		return {};
+	}
+	return await validateProviderAndModel(provider, model);
+}
+
 type RateLimitType = z.infer<typeof rateLimitSchema>["limitType"];
 
 // Each row carries one window; the others stay null.
@@ -6435,7 +6456,7 @@ async function updateRateLimit(
 
 			const provider = body.provider ?? null;
 			const model = body.model ?? null;
-			const validation = await validateProviderAndModel(provider, model);
+			const validation = await validateRateLimitTarget(provider, model);
 			if (validation.error) {
 				throw new HTTPException(400, { message: validation.error });
 			}
@@ -6486,7 +6507,7 @@ admin.openapi(createGlobalRateLimit, async (c) => {
 	const model = body.model ?? null;
 
 	// Validate provider/model
-	const validation = await validateProviderAndModel(provider, model);
+	const validation = await validateRateLimitTarget(provider, model);
 	if (validation.error) {
 		throw new HTTPException(400, { message: validation.error });
 	}
@@ -6706,11 +6727,17 @@ const contentFilterSettingsResponseSchema = z
 		enforceEnterprise: z.boolean(),
 		classifier: z.enum(CONTENT_FILTER_CLASSIFIERS),
 		shadowClassifiers: z.array(z.enum(CONTENT_FILTER_CLASSIFIERS)),
+		decidingFailureFallback: z.enum(CONTENT_FILTER_FALLBACK_MODES),
+		decidingFailureFallbackGroups: z.array(z.enum(CONTENT_FILTER_BLOCK_GROUPS)),
 		internalScope: z.enum(CONTENT_FILTER_INTERNAL_SCOPES),
 		openaiScope: z.enum(CONTENT_FILTER_INTERNAL_SCOPES),
+		spreadModerationKeys: z.boolean(),
 		moderateImages: z.boolean(),
 		moderateEmbeddings: z.boolean(),
 		blockGroups: z.array(z.enum(CONTENT_FILTER_BLOCK_GROUPS)).nullable(),
+		additionalBlockGroups: z.array(
+			z.enum(CONTENT_FILTER_ADDITIONAL_BLOCK_GROUPS),
+		),
 		csamScoreThreshold: z.number(),
 		// Null: same as `csamScoreThreshold`.
 		csamBlockScoreThreshold: z.number().nullable(),
@@ -6722,6 +6749,7 @@ const contentFilterSettingsResponseSchema = z
 		preserveImagesMinorsThreshold: z.number(),
 		hashFlaggedPayloadImages: z.boolean(),
 		storeImageHashes: z.boolean(),
+		storeVideoHashes: z.boolean(),
 		childSafetyReview: childSafetyReviewSettingsSchema,
 		imageSafety: imageSafetySettingsSchema,
 		videoSafety: videoSafetySettingsSchema,
@@ -6765,6 +6793,16 @@ const updateContentFilterSettingsRoute = createRoute({
 					schema: contentFilterSettingsSchema.extend({
 						devPassEnforceProviderIds: z.array(z.string()).optional(),
 						moderateEmbeddings: z.boolean().optional(),
+						spreadModerationKeys: z.boolean().optional(),
+						decidingFailureFallback: z
+							.enum(CONTENT_FILTER_FALLBACK_MODES)
+							.optional(),
+						decidingFailureFallbackGroups: z
+							.array(z.enum(CONTENT_FILTER_BLOCK_GROUPS))
+							.optional(),
+						additionalBlockGroups: z
+							.array(z.enum(CONTENT_FILTER_ADDITIONAL_BLOCK_GROUPS))
+							.optional(),
 						preserveFlaggedPayloadsEnterprise: z.boolean().optional(),
 						preserveFlaggedGroups: z
 							.array(z.enum(CONTENT_FILTER_BLOCK_GROUPS))
@@ -6772,6 +6810,7 @@ const updateContentFilterSettingsRoute = createRoute({
 						preserveFlaggedImages: z.boolean().optional(),
 						hashFlaggedPayloadImages: z.boolean().optional(),
 						storeImageHashes: z.boolean().optional(),
+						storeVideoHashes: z.boolean().optional(),
 						preserveImagesMinorsThreshold: z
 							.number()
 							.min(CHILD_SAFETY_MIN_THRESHOLD)
@@ -6816,11 +6855,15 @@ function contentFilterSettingsResponse(settings: ContentFilterSettings) {
 		enforceEnterprise: settings.enforceEnterprise,
 		classifier: settings.classifier,
 		shadowClassifiers: settings.shadowClassifiers,
+		decidingFailureFallback: settings.decidingFailureFallback,
+		decidingFailureFallbackGroups: settings.decidingFailureFallbackGroups,
 		internalScope: settings.internalScope,
 		openaiScope: settings.openaiScope,
+		spreadModerationKeys: settings.spreadModerationKeys,
 		moderateImages: settings.moderateImages,
 		moderateEmbeddings: settings.moderateEmbeddings,
 		blockGroups: settings.blockGroups,
+		additionalBlockGroups: settings.additionalBlockGroups,
 		csamScoreThreshold: settings.csamScoreThreshold,
 		csamBlockScoreThreshold: settings.csamBlockScoreThreshold ?? null,
 		lowTrustImageMinorsThreshold: settings.lowTrustImageMinorsThreshold ?? null,
@@ -6832,6 +6875,7 @@ function contentFilterSettingsResponse(settings: ContentFilterSettings) {
 		preserveImagesMinorsThreshold: settings.preserveImagesMinorsThreshold,
 		hashFlaggedPayloadImages: settings.hashFlaggedPayloadImages,
 		storeImageHashes: settings.storeImageHashes,
+		storeVideoHashes: settings.storeVideoHashes,
 		childSafetyReview: settings.childSafetyReview,
 		imageSafety: settings.imageSafety,
 		videoSafety: settings.videoSafety,
@@ -6854,6 +6898,15 @@ admin.openapi(updateContentFilterSettingsRoute, async (c) => {
 		devPassEnforceProviderIds:
 			input.devPassEnforceProviderIds ?? stored.devPassEnforceProviderIds,
 		moderateEmbeddings: input.moderateEmbeddings ?? stored.moderateEmbeddings,
+		spreadModerationKeys:
+			input.spreadModerationKeys ?? stored.spreadModerationKeys,
+		decidingFailureFallback:
+			input.decidingFailureFallback ?? stored.decidingFailureFallback,
+		decidingFailureFallbackGroups:
+			input.decidingFailureFallbackGroups ??
+			stored.decidingFailureFallbackGroups,
+		additionalBlockGroups:
+			input.additionalBlockGroups ?? stored.additionalBlockGroups,
 		preserveFlaggedPayloadsEnterprise:
 			input.preserveFlaggedPayloadsEnterprise ??
 			stored.preserveFlaggedPayloadsEnterprise,
@@ -6867,6 +6920,7 @@ admin.openapi(updateContentFilterSettingsRoute, async (c) => {
 		hashFlaggedPayloadImages:
 			input.hashFlaggedPayloadImages ?? stored.hashFlaggedPayloadImages,
 		storeImageHashes: input.storeImageHashes ?? stored.storeImageHashes,
+		storeVideoHashes: input.storeVideoHashes ?? stored.storeVideoHashes,
 		childSafetyReview: input.childSafetyReview ?? stored.childSafetyReview,
 		imageSafety: input.imageSafety ?? stored.imageSafety,
 		videoSafety: input.videoSafety ?? stored.videoSafety,
@@ -7684,7 +7738,7 @@ admin.openapi(createOrganizationRateLimit, async (c) => {
 	}
 
 	// Validate provider/model
-	const validation = await validateProviderAndModel(provider, model);
+	const validation = await validateRateLimitTarget(provider, model);
 	if (validation.error) {
 		throw new HTTPException(400, { message: validation.error });
 	}
@@ -7831,7 +7885,21 @@ const getAvailableRateLimitOptions = createRoute({
 });
 
 admin.openapi(getAvailableRateLimitOptions, async (c) => {
-	return c.json(await getProviderModelOptions());
+	const options = await getProviderModelOptions();
+	return c.json({
+		...options,
+		mappings: [
+			...options.mappings,
+			{
+				providerId: MODERATION_PROVIDER_ID,
+				providerName: "OpenAI",
+				modelId: MODERATION_MODEL_ID,
+				modelName: "OpenAI Moderation",
+				family: "openai",
+				source: "catalogue" as const,
+			},
+		],
+	});
 });
 
 // ==================== Provider & Model Stats ====================
@@ -10520,23 +10588,25 @@ admin.openapi(setOrganizationStatusRoute, async (c) => {
 	if (status === "deleted") {
 		assertOrganizationDeletable(org);
 	}
-	// Lifted only through the review queue, which audits the decision.
-	if (
-		status === "active" &&
-		org.blockReason === CHILD_SAFETY_REVIEW_BLOCK_REASON
-	) {
-		throw new HTTPException(409, {
-			message:
-				"Organization is suspended pending child-safety review; restore it from the review queue",
-		});
-	}
 
 	const cancelledSubscriptionIds =
 		status === "deleted" ? await cancelOrganizationSubscriptions(org) : [];
 
 	const updateOrganization = async (
-		executor: Pick<typeof db, "update">,
+		executor: Pick<typeof db, "insert" | "select" | "update">,
 	): Promise<void> => {
+		// Lifted only through the review queue, which audits the decision. The
+		// case decides, not the stored reason: a block overwrites that, and it
+		// outlives the case when the organization was disabled.
+		if (
+			status === "active" &&
+			(await isHeldByChildSafetyReview(executor, orgId))
+		) {
+			throw new HTTPException(409, {
+				message:
+					"A child-safety review case holds this organization suspended, so it cannot be re-enabled here. Restore or dismiss the case in the child-safety review queue first.",
+			});
+		}
 		await executor
 			.update(tables.organization)
 			.set({
@@ -10551,7 +10621,7 @@ admin.openapi(setOrganizationStatusRoute, async (c) => {
 		if (status === "active" && org.status !== "active") {
 			await withEnterpriseSeatsForActivation(orgId, updateOrganization);
 		} else {
-			await updateOrganization(db);
+			await db.transaction(updateOrganization);
 		}
 	} catch (error) {
 		if (error instanceof EnterpriseSeatLimitError) {

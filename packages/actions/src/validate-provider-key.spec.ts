@@ -642,6 +642,30 @@ describe("validateProviderKey model-specific probes", () => {
 		expect(body.parameters.size).toBe("1024*1024");
 	});
 
+	it.each([undefined, "global", "eu"] as const)(
+		"probes Titan embeddings in the model's region for a key in region %s",
+		async (region) => {
+			const fetchMock = mockSuccess();
+
+			const result = await validateProviderKey(
+				"aws-bedrock",
+				"test-token",
+				undefined,
+				false,
+				region ? { aws_bedrock_region: region } : undefined,
+				"titan-embed-text-v2",
+			);
+
+			expect(result.valid).toBe(true);
+			expect(fetchMock.mock.calls[0][0]).toBe(
+				"https://bedrock-runtime.us-east-1.amazonaws.com/model/amazon.titan-embed-text-v2:0/invoke",
+			);
+			expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toEqual({
+				inputText: "Hello",
+			});
+		},
+	);
+
 	it("constructs probes for every active image, OCR, embedding, and decision mapping", async () => {
 		const fetchMock = mockSuccess();
 		const supportedKinds = new Set(["image", "ocr", "embedding", "decision"]);

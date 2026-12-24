@@ -3,7 +3,17 @@ import { redirect } from "next/navigation";
 import { getLastUsedProjectId } from "@/lib/last-used-project-server";
 import { getOrganizations, getOrgProjects, getUserMe } from "@/lib/server-api";
 
-export default async function DashboardPage() {
+import { carrySignupMethod } from "@llmgateway/shared/signup-method";
+
+interface DashboardPageProps {
+	searchParams: Promise<{ signup_method?: string | string[] }>;
+}
+
+export default async function DashboardPage({
+	searchParams,
+}: DashboardPageProps) {
+	const { signup_method: signupMethod } = await searchParams;
+
 	// Fetch user and organization data server-side in parallel, through the
 	// request-deduped helpers shared with the dashboard layouts.
 	const initialUserDataPromise = getUserMe();
@@ -21,7 +31,7 @@ export default async function DashboardPage() {
 	// Check if organizations data is null (API error)
 	if (!initialOrganizationsData) {
 		// Show error page or redirect to onboarding
-		redirect("/onboarding");
+		redirect(carrySignupMethod("/onboarding", signupMethod));
 	}
 
 	// Determine default organization and project for redirect
@@ -36,7 +46,7 @@ export default async function DashboardPage() {
 
 		// Check if projects data is null (API error)
 		if (!projectsData) {
-			redirect(`/dashboard/${defaultOrgId}`);
+			redirect(carrySignupMethod(`/dashboard/${defaultOrgId}`, signupMethod));
 		}
 
 		if (projectsData.projects && projectsData.projects.length > 0) {
@@ -49,13 +59,18 @@ export default async function DashboardPage() {
 					: projectsData.projects[0].id;
 
 			// Redirect to the proper route structure
-			redirect(`/dashboard/${defaultOrgId}/${defaultProjectId}`);
+			redirect(
+				carrySignupMethod(
+					`/dashboard/${defaultOrgId}/${defaultProjectId}`,
+					signupMethod,
+				),
+			);
 		}
 
 		// If no projects found, redirect to organization level
-		redirect(`/dashboard/${defaultOrgId}`);
+		redirect(carrySignupMethod(`/dashboard/${defaultOrgId}`, signupMethod));
 	}
 
 	// If no organizations found, redirect to onboarding
-	redirect("/onboarding");
+	redirect(carrySignupMethod("/onboarding", signupMethod));
 }

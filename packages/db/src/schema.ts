@@ -4264,6 +4264,8 @@ export const modelProviderMapping = snakeCase.table(
 		maxTemperature: real(),
 		supportsDeveloperRole: boolean(),
 		supportsAssistantPrefill: boolean(),
+		// Most images a chat request may carry; null means no known limit.
+		maxChatInputImages: integer(),
 		streaming: boolean().notNull().default(false),
 		vision: boolean(),
 		audio: boolean(),
@@ -4941,7 +4943,14 @@ export const CONTENT_FILTER_STATS_ALL_CATEGORY = "all";
 // Whose verdict a content filter stats row counts: the classifier that decided
 // the request, or a shadow classifier that scored it in the background and
 // never blocked. Compare classifiers by grouping on classifier, not role.
-export const contentFilterStatsRoles = ["deciding", "shadow"] as const;
+// "fallback" counts requests a shadow verdict decided because the deciding
+// classifier had none; the same verdict is in the "shadow" rows, so leave the
+// fallback rows out when summing across roles.
+export const contentFilterStatsRoles = [
+	"deciding",
+	"shadow",
+	"fallback",
+] as const;
 
 // Hourly rollup of log.gatewayContentFilterEvaluation, so abuse rates can be
 // read per organization without scanning `log`. The "all" category row carries
@@ -5261,6 +5270,8 @@ export const contentFilterFlaggedPayload = snakeCase.table(
 		endpoint: text().notNull(),
 		provider: text().notNull(),
 		model: text(),
+		// Prefixed "fallback:" when a fallback verdict flagged it; read it with
+		// parsePayloadClassifier.
 		classifier: text().notNull(),
 		tier: integer().notNull(),
 		level: text().notNull(),
@@ -5313,16 +5324,20 @@ export const imageHashRecord = snakeCase.table(
 		organizationId: text().notNull(),
 		projectId: text().notNull(),
 		apiKeyId: text().notNull(),
-		// Gateway endpoint family: chat or videos.
+		// Gateway endpoint family: chat, videos or decisions.
 		endpoint: text().notNull(),
 		// "input" or "output" (generated).
 		direction: text().notNull(),
-		// Position among the request's images, in message order.
+		// "image" or "video". A video has no PDQ; its hashes are of the file.
+		media: text().notNull().default("image"),
+		// Position among the request's images (or videos), in message order.
 		imageIndex: integer().notNull(),
-		// SHA-256 and MD5 of the image bytes; null without bytes (a remote
-		// image, which is never fetched for this).
+		// SHA-256 and MD5 of the bytes; null without bytes (a remote image,
+		// which is never fetched for this, unlike a remote video).
 		sha256: text(),
 		md5: text(),
+		// Videos only.
+		sha1: text(),
 		// PDQ (64 hex digits) and its quality (0-100); null when not computed.
 		pdq: text(),
 		pdqQuality: integer(),
@@ -5331,7 +5346,7 @@ export const imageHashRecord = snakeCase.table(
 		mimeType: text(),
 		bytes: integer(),
 		// Why a hash is missing: "remote", "too_large", "skipped_busy",
-		// "pdq_busy" or "decode_failed".
+		// "pdq_busy", "decode_failed" or "fetch_failed".
 		skipped: text(),
 	},
 	(table) => [index("image_hash_record_created_at_idx").on(table.createdAt)],
@@ -6653,9 +6668,9 @@ export const airsideInviteCode = snakeCase.table(
 	(table) => [uniqueIndex("airside_invite_code_code_uidx").on(table.code)],
 );
 
-// A crew invite: an owner invites a teammate by email. If no account with
-// that email exists yet, the row waits; the invitee is attached as a member
-// the first time they open the portal with that (verified) email.
+// A crew invite: an owner invites a teammate by email. Without an account whose
+// email is confirmed, the row waits; the invitee is attached as a member the
+// first time they open the portal with that email confirmed.
 export const providerCompanyInvite = snakeCase.table(
 	"provider_company_invite",
 	{
@@ -6976,6 +6991,16 @@ export const providerDraftModel = snakeCase.table(
 		// that the listing form does not manage. Materialized with the listing
 		// so it keeps serving the same way once the static entry is removed.
 		catalogueMetadata: jsonb().$type<AirsideCatalogueMetadata>(),
+		// The carrier's own cap on images per chat request, written only once a
+		// test request with that many images passed. A cap in
+		// `catalogueMetadata` (model catalogue or admin) takes precedence.
+		carrierMaxChatInputImages: integer(),
+		// The run testing, or that last tested, the carrier's image cap. No FK:
+		// the run already references this row.
+		imageLimitVerificationId: text(),
+		// Fingerprint of the key and endpoint `carrierMaxChatInputImages` was
+		// last tested on. The worker tests again when the current one differs.
+		imageLimitFingerprint: text(),
 		// Set while the carrier has taken an active listing out of service; its
 		// catalogue mappings are inactive until resumed. No review involved.
 		pausedAt: timestamp(),
@@ -7066,6 +7091,13 @@ export interface ProviderModelVerificationTarget {
 	maxOutput?: number | null;
 	/** The listing declares a cached input price, so repeats must report cache hits. */
 	promptCaching?: boolean;
+	/** Images one chat request may carry; tested with exactly that many. */
+	maxChatInputImages?: number | null;
+	/**
+	 * Set on a run that sends only these checks. It proves nothing else about
+	 * the listing, so it never counts as a preflight.
+	 */
+	onlyChecks?: string[];
 	/** Proposed prices before a new listing has a filing. */
 	pricing?: {
 		inputPrice: string;
@@ -7200,6 +7232,7 @@ export const providerInferenceProof = snakeCase.table(
 export interface AirsideCatalogueMetadata {
 	supportsDeveloperRole?: boolean;
 	supportsAssistantPrefill?: boolean;
+	maxChatInputImages?: number;
 	maxTemperature?: number;
 	minCacheableTokens?: number;
 	supportedParameters?: string[];
@@ -8002,6 +8035,39 @@ export const providerKeyHourlyStats = snakeCase.table(
 		),
 		index("provider_key_hourly_stats_hour_timestamp_idx").on(
 			table.hourTimestamp,
+		),
+	],
+);
+
+// Calls the gateway makes for itself (content filter, request classifier, web
+// search) per credential, hour and model. They write no `log` row with a
+// providerKeyId, so providerKeyHourlyStats never includes them. Counted in Redis
+// and added here by the worker (`flushInternalCredentialCalls`). Cost is
+// not attributed to the credential here.
+export const providerKeyInternalHourlyStats = snakeCase.table(
+	"provider_key_internal_hourly_stats",
+	{
+		id: text().primaryKey().notNull().$defaultFn(shortid),
+		createdAt: timestamp().notNull().defaultNow(),
+		updatedAt: timestamp()
+			.notNull()
+			.defaultNow()
+			.$onUpdate(() => new Date()),
+		providerKeyId: text().notNull(),
+		hourTimestamp: timestamp().notNull(),
+		// Upstream model without the provider, which is the credential's.
+		model: text().notNull(),
+		requestCount: integer().notNull().default(0),
+		clientErrorCount: integer().notNull().default(0),
+		gatewayErrorCount: integer().notNull().default(0),
+		upstreamErrorCount: integer().notNull().default(0),
+	},
+	(table) => [
+		// Also serves the per-credential window reads.
+		unique("provider_key_internal_hourly_stats_key_hour_model_unique").on(
+			table.providerKeyId,
+			table.hourTimestamp,
+			table.model,
 		),
 	],
 );

@@ -631,6 +631,31 @@ export const mistralModels = [
 		],
 	},
 	{
+		id: "voxtral-mini-tts-3-0",
+		name: "Voxtral Mini TTS 3.0",
+		description:
+			"Mistral's expressive text-to-speech model across more than 35 languages, with preset voices including emotional variants. Generates speech via the /v1/audio/speech endpoint.",
+		family: "mistral",
+		output: ["audio"],
+		releasedAt: new Date("2026-10-20"),
+		providers: [
+			{
+				providerId: "mistral",
+				externalId: "voxtral-mini-tts-3-0",
+				inputPrice: "0",
+				outputPrice: "0",
+				inputCharacterPrice: "13e-6",
+				requestPrice: "0",
+				contextSize: 10000,
+				streaming: false,
+				tools: false,
+				jsonOutput: false,
+				speechGenerations: true,
+				supportedVoices: VOXTRAL_TTS_VOICES,
+			},
+		],
+	},
+	{
 		id: "voxtral-mini-tts-3-1",
 		name: "Voxtral Mini TTS 3.1",
 		description:

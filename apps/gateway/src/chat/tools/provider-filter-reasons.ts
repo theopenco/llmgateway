@@ -28,6 +28,8 @@ export interface ProviderFilterOptions {
 	webSearchForced?: boolean;
 	responseFormatType?: string;
 	hasImages?: boolean;
+	/** Image parts across every message, checked against `maxChatInputImages`. */
+	inputImageCount?: number;
 	hasAudio?: boolean;
 	audioFormats?: string[];
 	hasDocuments?: boolean;
@@ -325,6 +327,13 @@ export function getProviderFilterReasons(
 	}
 	if (options.hasImages && provider.vision !== true) {
 		reasons.push(exclusionReason("vision"));
+	}
+	if (
+		options.inputImageCount !== undefined &&
+		provider.maxChatInputImages !== undefined &&
+		options.inputImageCount > provider.maxChatInputImages
+	) {
+		reasons.push(exclusionReason("image_count"));
 	}
 	if (options.hasAudio && provider.audio !== true) {
 		reasons.push(exclusionReason("audio"));

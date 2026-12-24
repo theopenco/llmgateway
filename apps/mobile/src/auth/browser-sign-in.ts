@@ -49,10 +49,14 @@ export async function startBrowserSignIn(
 		throw new Error("The sign-in address is invalid. Please try again.");
 	}
 	const lifetimeMs = code.expires_in * 1000;
+	// Single sign-on only: the general page also offers Google and GitHub, which
+	// the App Store allows only next to an equivalent private login.
+	const signIn = new URL("/sso", account);
+	signIn.searchParams.set("redirect", `${url.pathname}${url.search}`);
 	return {
 		deviceCode: code.device_code,
 		userCode: code.user_code,
-		verificationUrl: url.toString(),
+		verificationUrl: signIn.toString(),
 		expiresAt: Date.now() + lifetimeMs,
 		intervalMs: code.interval * 1000,
 	};

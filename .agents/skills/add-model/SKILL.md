@@ -36,6 +36,10 @@ Providers → the provider → Airside listings**; there is no scheduled delist.
 Deactivating a static mapping does not stop an Airside listing under the same
 model id, so list the active ones in the PR.
 
+Removing a provider from the catalogue deactivates its catalogue mappings, and
+its database row unless Airside uses it, at the next worker start; nothing has to
+be cleaned up by hand.
+
 Configure new production platform credentials in **Admin → Provider credentials**.
 Use `LLM_*` environment keys for local testing, not production credential setup.
 
@@ -131,6 +135,8 @@ Probe the deployment. The same model differs between providers, and an
 - `vision` / `audio` / `document` — routing skips mappings lacking them. A
   deployment that 400s on images gets `vision: false`, never an error-text
   classification rule. `audio.e2e.ts` covers audio input.
+- `maxChatInputImages` — set it when the upstream caps images per chat request
+  (counted across every message), so routing skips the mapping above the cap.
 - `supportedToolChoices` — probe `auto`, `none`, `required`, named function.
   Unlisted modes are downgraded to `auto`. Some deployments accept `required`
   only with thinking off.
@@ -210,11 +216,18 @@ newly priced knob isn't forwarded by
 `prepare-request-body.ts`, you price tiers you never serve. Cover it in
 `image-gen.spec.ts` and `costs.spec.ts`.
 
+These fields also build the price tables on model pages and cards
+(`getMediaPricing` in `packages/shared/src/media-pricing.ts`); its spec fails an
+image or video mapping without a price, except `svgOnly` ones, which bill text
+tokens. When a provider meters image tokens by quality, set
+`imageOutputTokenEstimates` from its published figures; the tables ignore it on
+a mapping that has `imageOutputTokensByResolution`.
+
 | Flag                | Prices                                                       | e2e                     |
 | ------------------- | ------------------------------------------------------------ | ----------------------- |
 | `imageGenerations`  | above                                                        | `images.e2e.ts`         |
 | `embeddings`        | input tokens only                                            | `embeddings.e2e.ts`     |
-| `speechGenerations` | `outputAudioPrice`, `inputCharacterPrice`, `supportedVoices` | `speech.e2e.ts`         |
+| `speechGenerations` | `outputAudioPrice`, `inputCharacterPrice`, `supportedVoices`, `supportedSpeechLanguages` | `speech.e2e.ts`         |
 | `transcriptions`    | `inputAudioHourPrice`                                        | `transcriptions.e2e.ts` |
 | `ocr`               | `ocrPagePrice`                                               | `ocr.e2e.ts`            |
 | `rerank`            | token prices                                                 | `rerank.e2e.ts`         |

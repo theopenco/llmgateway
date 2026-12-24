@@ -48,6 +48,8 @@ You can find the current list of video-capable models on our [models page with t
 
 When job creation fails on a provider key with an auth error (`401`/`403`) or a retryable error, the gateway retries on the next eligible key for the same provider before [falling back](/features/routing#automatic-retry--fallback) to another provider. For fal.ai and Kling 4.5 Preview, the gateway only retries a submitted render on another key after an authentication rejection. A lost response can mean the provider already accepted and charged for the render.
 
+If every attempt fails for a reason that is not about your request, no job is created and nothing is charged. For the status and text you get, see [Upstream Provider Errors](/resources/error-handling#upstream-provider-errors).
+
 ## Request Format
 
 LLMGateway currently supports a focused subset of the OpenAI video API.
@@ -73,8 +75,8 @@ LLMGateway currently supports a focused subset of the OpenAI video API.
 | `video_task`       | string           | no                   | LLMGateway extension: `edit` (default) or `extend` for `video`                                                                                              |
 | `draft`            | boolean          | no                   | Render a 480p draft (Kling 4.5 Preview and Seedance 2.5)                                                                                                    |
 | `draft_id`         | string           | no                   | Complete a draft at 1080p (Kling 4.5 Preview) or 1080p or 4K (Seedance 2.5)                                                                                 |
-| `callback_url`     | string           | no                   | LLMGateway extension for completion webhooks                                                                                                                |
-| `callback_secret`  | string           | no                   | LLMGateway extension used to sign webhook deliveries                                                                                                        |
+| `callback_url`     | string           | no                   | LLMGateway extension for completion webhooks, at most 8,192 characters                                                                                      |
+| `callback_secret`  | string           | no                   | LLMGateway extension used to sign webhook deliveries, at most 8,192 characters                                                                              |
 
 ### Sizes and durations by model
 
@@ -395,7 +397,7 @@ curl -X POST "https://api.llmgateway.io/v1/videos" \
 
 Credits-billed video jobs are gated on their estimated cost before anything is submitted upstream. The estimate is the model's per-second rate for the requested resolution (the audio-inclusive rate when the model prices audio separately) times the duration, plus any input-image price. Your organization must hold at least that amount, and never less than `$1.00`, beyond what its still-running video jobs already reserve; otherwise the request fails with `402`. The estimate is reserved when the job is created and settled to the actual cost when the job finishes, so a burst of submissions cannot spend more than the balance covers. Seedance requests with reference videos reserve the output duration plus the maximum total input-video duration: 30 seconds for Seedance 2.6 and the 2.5 series or 15 seconds for the 2.0 series. This conservative estimate uses the undiscounted per-second equivalent; final billing uses actual provider tokens and the video-input tier.
 
-Video pricing is per generated second or per reported video token, depending on the model. Audio changes the price only on models with separate audio and silent rates.
+Video pricing is per generated second or per reported video token, depending on the model. Audio changes the price only on models with separate audio and silent rates. Open a model from the [models page](https://llmgateway.io/models?filters=1&videoGeneration=true): its Pricing tab has the rate at every resolution, with or without audio and a reference video, and a cost estimator.
 
 Veo 3.1:
 
@@ -559,6 +561,21 @@ With your own `google-vertex` provider key, the job runs in the GCP project set 
 `atlascloud` uses `/api/v1/model/generateVideo` and polls `/api/v1/model/prediction/{id}` for status. The gateway selects the upstream model and task from the request and streams the result through the content endpoint.
 
 **Self-hosted credential rotation:** The gateway and worker use `GATEWAY_API_KEY_HASH_SECRET` to verify the credential that created a Kling 4.5 Preview job or a video draft. When rotating the comma-separated keyring, prepend the new secret and keep the previous one on both services for at least 14 days after the last draft signed with it, and until all jobs using it have finished, whichever is later. Other uses of the same keyring may require longer retention. Keep the original provider key and endpoint available throughout that period.
+
+### Failed jobs
+
+A failed job reports why in `error`, in this response and in the callback. It is `null` when the provider gives no reason.
+
+```json
+"error": {
+	"code": "upstream_error",
+	"message": "The upstream provider could not complete this request. Please retry later."
+}
+```
+
+- **On an LLM Gateway key**, `message` has the provider's reason only when the provider reports the failure as caused by your request, such as an invalid parameter or a content policy block. If that reason would expose details of our provider account, `code` is `invalid_request_error` and `message` is generic. Every other failure (an outage, a rate limit, a problem with the provider account, or a failure without a clear cause) has the generic error above.
+- **On your own [provider key](/learn/provider-keys)**, `error` carries the provider's text and its raw error object in `details`.
+- A job that does not finish in time has `code` `timeout`.
 
 ## Download the Video
 

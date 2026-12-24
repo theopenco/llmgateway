@@ -73,6 +73,7 @@ const nextConfig: NextConfig = {
 			nanogpt: "/providers",
 			ranoai: "/providers",
 			reve: "/providers",
+			runpod: "/providers",
 		};
 		// REST-style gateway paths that crawlers resolve against this domain.
 		const apiPathReferenceSlugs: Record<string, string> = {

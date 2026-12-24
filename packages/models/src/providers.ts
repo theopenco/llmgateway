@@ -339,6 +339,11 @@ export interface ProviderDefinition {
 	headquarters?: string | null;
 	/** Data usage and privacy policy details */
 	dataPolicy?: ProviderDataPolicy | null;
+	/**
+	 * Overrides for requests on a customer's own key, where `dataPolicy` holds
+	 * only because of a setting in LLM Gateway's account.
+	 */
+	ownKeyDataPolicy?: MappingDataPolicy;
 	/** Additional provider policy links shown in the Data & Privacy card */
 	additionalLinks?: ProviderAdditionalLink[];
 }
@@ -946,44 +951,6 @@ export const providers: ProviderDefinition[] = [
 			retentionPeriod: null,
 			iso27001: true,
 		},
-	},
-	{
-		id: "runpod",
-		name: "Runpod",
-		forwardsSafetyIdentifier: false,
-		description: "Runpod's serverless public inference endpoints",
-		env: {
-			required: {
-				apiKey: "LLM_RUNPOD_KEY",
-			},
-			optional: {
-				baseUrl: "LLM_RUNPOD_BASE_URL",
-			},
-		},
-		website: "https://www.runpod.io",
-		termsUrl: "https://www.runpod.io/legal/terms-of-service",
-		privacyPolicyUrl: "https://www.runpod.io/legal/privacy-policy",
-		usagePolicyUrl: "https://www.runpod.io/legal/terms-of-service",
-		legalEntity: "Runpod, Inc.",
-		headquarters: "US",
-		dataPolicy: {
-			apiTraining: null,
-			promptLogging: null,
-			retentionPeriod: null,
-			soc2: 2,
-			iso27001: true,
-			gdpr: true,
-		},
-		additionalLinks: [
-			{
-				desc: "Compliance",
-				link: "https://www.runpod.io/legal/compliance",
-			},
-			{
-				desc: "Trust Center",
-				link: "https://trust.runpod.io/",
-			},
-		],
 	},
 	{
 		id: "novita",
@@ -2200,14 +2167,18 @@ export const providers: ProviderDefinition[] = [
 		usagePolicyUrl: "https://quiver.ai/legal/acceptable-use",
 		legalEntity: "QuiverAI, Inc.",
 		headquarters: "CA",
+		// Quiver trains on an organization's traffic until it turns that off, which
+		// LLM Gateway has: https://docs.quiver.ai/developers/platform/data-controls.
+		// Content may still be stored, and Quiver states no period.
 		dataPolicy: {
-			apiTraining: true,
+			apiTraining: false,
 			promptLogging: true,
 			retentionPeriod: null,
 			soc2: null,
 			iso27001: false,
 			gdpr: null,
 		},
+		ownKeyDataPolicy: { apiTraining: true },
 		additionalLinks: [
 			{
 				desc: "Security and data handling",
@@ -2612,6 +2583,19 @@ export function withMappingDataPolicy(
 		return provider;
 	}
 	return { ...provider, dataPolicy: { ...provider.dataPolicy, ...override } };
+}
+
+/**
+ * Public one-liner for a provider that lets each account decide about training
+ * and does not train on LLM Gateway's. Undefined for all others.
+ */
+export function getOwnKeyTrainingNote(
+	provider: ProviderDefinition | undefined,
+): string | undefined {
+	return provider?.dataPolicy?.apiTraining === false &&
+		provider.ownKeyDataPolicy?.apiTraining
+		? `No training on LLM Gateway's key. With your own ${provider.name} key, your ${provider.name} account's setting applies.`
+		: undefined;
 }
 
 export interface ModelMappingAvailability {

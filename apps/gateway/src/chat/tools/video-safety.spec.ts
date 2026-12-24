@@ -1,20 +1,26 @@
+import { createHash } from "node:crypto";
+
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { waitForPendingWork } from "@/lib/pending-work.js";
+import { MAX_CONCURRENT_VIDEO_DOWNLOADS } from "@/lib/video-hash.js";
 
 import { db, eq, tables } from "@llmgateway/db";
 import { DEFAULT_CONTENT_FILTER_SETTINGS } from "@llmgateway/shared";
+import { MAX_FLAGGED_PAYLOAD_VIDEO_BYTES } from "@llmgateway/shared/flagged-payload";
+import { decryptFlaggedPayloadImages } from "@llmgateway/shared/flagged-payload-crypto";
 
 import { redactImages } from "./image-safety.js";
 import {
 	isVideoSafetyActive,
 	listRequestVideos,
 	loadVideoBytes,
+	MAX_SENT_VIDEO_BYTES,
 	startVideoSafetyScan,
-	type RequestVideo,
 } from "./video-safety.js";
 
 import type { TieredContentFilterOrg } from "./tiered-content-filter.js";
+import type { RequestVideo } from "@/lib/video-hash.js";
 import type { BaseMessage } from "@llmgateway/models";
 import type { ContentFilterSettings } from "@llmgateway/shared";
 
@@ -56,6 +62,7 @@ function settings(
 			...DEFAULT_CONTENT_FILTER_SETTINGS.videoSafety,
 			enabled: true,
 			enforce: true,
+			sendVideos: true,
 			...videoSafety,
 		},
 	};
@@ -68,6 +75,7 @@ function start(
 ) {
 	return startVideoSafetyScan({
 		videos,
+		preserveMessages: [{ role: "user", content: "animate this" }],
 		direction,
 		settings: contentFilterSettings,
 		organization: ORGANIZATION,
@@ -120,6 +128,9 @@ describe("video safety", () => {
 		vi.unstubAllEnvs();
 		await waitForPendingWork(10_000);
 		await db
+			.delete(tables.contentFilterFlaggedPayload)
+			.where(eq(tables.contentFilterFlaggedPayload.organizationId, ORG_ID));
+		await db
 			.delete(tables.childSafetyReviewHit)
 			.where(eq(tables.childSafetyReviewHit.organizationId, ORG_ID));
 		await db
@@ -153,6 +164,218 @@ describe("video safety", () => {
 		expect(start(settings())).toBeNull();
 	});
 
+	test("sends only the hashes unless files are switched on", async () => {
+		expect(DEFAULT_CONTENT_FILTER_SETTINGS.videoSafety.sendVideos).toBe(false);
+		const calls = mockService(() => verdict("allow", { verdict: "clear" }));
+		const outcome = await start(settings({ sendVideos: false }))!.outcome;
+		expect(outcome).toMatchObject({ action: "passed" });
+		expect(calls).toHaveLength(1);
+		expect(calls[0]!.url).toBe(`${SERVICE_URL}/v1/videos/match`);
+		expect(calls[0]!.body.videos).toEqual([
+			{
+				index: 0,
+				mimeType: "video/mp4",
+				bytes: VIDEO_BYTES.length,
+				sha256: createHash("sha256").update(VIDEO_BYTES).digest("hex"),
+				md5: createHash("md5").update(VIDEO_BYTES).digest("hex"),
+			},
+		]);
+	});
+
+	test("slow links in the background never hold up a blocking scan", async () => {
+		mockService(() => verdict("allow", { verdict: "clear" }));
+		const stalled = Array.from(
+			{ length: MAX_CONCURRENT_VIDEO_DOWNLOADS + 1 },
+			() =>
+				start(
+					settings({ sendVideos: false, enforce: false, timeoutMs: 1500 }),
+					[{ index: 0, open: async () => await new Promise(() => {}) }],
+				)!.outcome,
+		);
+		const startedAt = performance.now();
+		const outcome = await start(settings({ sendVideos: false }), [
+			{
+				index: 0,
+				open: async () => await Promise.resolve(new Response(VIDEO_BYTES)),
+			},
+		])!.outcome;
+		expect(outcome.action).toBe("passed");
+		expect(performance.now() - startedAt).toBeLessThan(1000);
+		for (const { action } of await Promise.all(stalled)) {
+			expect(action).toBe("failed_open");
+		}
+	});
+
+	test("slow blocking scans never hold up each other", async () => {
+		mockService(() => verdict("allow", { verdict: "clear" }));
+		const enforced = settings({ sendVideos: false, timeoutMs: 1500 });
+		const stalled = Array.from(
+			{ length: MAX_CONCURRENT_VIDEO_DOWNLOADS },
+			() =>
+				start(enforced, [
+					{ index: 0, open: async () => await new Promise(() => {}) },
+				])!.outcome,
+		);
+		const startedAt = performance.now();
+		const outcome = await start(enforced, [
+			{
+				index: 0,
+				open: async () => await Promise.resolve(new Response(VIDEO_BYTES)),
+			},
+		])!.outcome;
+		expect(outcome.action).toBe("passed");
+		expect(performance.now() - startedAt).toBeLessThan(1000);
+		await Promise.all(stalled);
+	});
+
+	test.each([
+		[true, 0],
+		[false, 1],
+	])(
+		"hashing pauses only when no request waits (blocking %s)",
+		async (enforce, minimum) => {
+			mockService(() => verdict("allow", { verdict: "clear" }));
+			// Every hashed slice seems to take 5 ms.
+			let clock = 0;
+			const now = vi
+				.spyOn(performance, "now")
+				.mockImplementation(() => (clock += 5));
+			const timers = vi.spyOn(globalThis, "setTimeout");
+			try {
+				await start(settings({ sendVideos: false, enforce }), [
+					{
+						index: 0,
+						open: async () => await Promise.resolve(new Response(VIDEO_BYTES)),
+					},
+				])!.outcome;
+			} finally {
+				now.mockRestore();
+			}
+			const pauses = timers.mock.calls.filter(([, ms]) => ms === 20);
+			timers.mockRestore();
+			expect(pauses).toHaveLength(minimum);
+		},
+	);
+
+	test("a match keeps the request and the video, encrypted, like an image", async () => {
+		const big = Buffer.alloc(MAX_FLAGGED_PAYLOAD_VIDEO_BYTES + 1);
+		mockService(() =>
+			Response.json({
+				decision: "block",
+				videos: [0, 1, 2].map((index) => ({
+					index,
+					verdict: index === 2 ? "clear" : "match",
+					category: "csam",
+					confirmedCsam: true,
+				})),
+				incomplete: false,
+			}),
+		);
+		await start(
+			{ ...settings({ sendVideos: false }), preserveFlaggedImages: true },
+			[
+				{ index: 0, url: VIDEO_URL },
+				{
+					index: 1,
+					open: async () => await Promise.resolve(new Response(big)),
+				},
+				{ index: 2, url: VIDEO_URL },
+			],
+		)!.outcome;
+		await waitForPendingWork(10_000);
+		const payloads = await db.query.contentFilterFlaggedPayload.findMany({
+			where: { organizationId: { eq: ORG_ID } },
+		});
+		expect(payloads).toHaveLength(1);
+		const [payload] = payloads;
+		expect(payload).toMatchObject({
+			classifier: "video_safety",
+			matchedGroups: ["csam"],
+			action: "blocked",
+			imageHashes: [
+				{
+					index: 0,
+					media: "video",
+					stored: true,
+					sha256: createHash("sha256").update(VIDEO_BYTES).digest("hex"),
+				},
+				{
+					index: 1,
+					media: "video",
+					stored: false,
+					error: "over_size_cap",
+					sha256: createHash("sha256").update(big).digest("hex"),
+				},
+			],
+		});
+		expect(
+			JSON.parse(
+				decryptFlaggedPayloadImages(
+					payload!.imagesCiphertext!,
+					payload!.id,
+					ORG_ID,
+				),
+			).images,
+		).toEqual([
+			{ index: 0, mimeType: "video/mp4", data: VIDEO_BYTES.toString("base64") },
+		]);
+		const hits = await db.query.childSafetyReviewHit.findMany({
+			where: { organizationId: { eq: ORG_ID } },
+		});
+		expect(hits[0]).toMatchObject({ trigger: "video_csam_match" });
+	});
+
+	test("a suspected video that changed since the scan is not kept", async () => {
+		mockService(() =>
+			Response.json({
+				decision: "allow",
+				videos: [
+					{ index: 0, verdict: "clear" },
+					{ index: 1, verdict: "suspected", score: 0.5 },
+				],
+				incomplete: false,
+			}),
+		);
+		let opened = 0;
+		await start({ ...settings(), preserveFlaggedImages: true }, [
+			{ index: 0, url: VIDEO_URL },
+			{
+				index: 1,
+				open: async () => await Promise.resolve(new Response(`v${opened++}`)),
+			},
+		])!.outcome;
+		await waitForPendingWork(10_000);
+		const [payload] = await db.query.contentFilterFlaggedPayload.findMany({
+			where: { organizationId: { eq: ORG_ID } },
+		});
+		expect(opened).toBe(2);
+		// The clear first video keeps its place: this one is video 1.
+		expect(payload).toMatchObject({
+			matchedCategories: ["video_csam/1/suspected"],
+			imagesCiphertext: null,
+			imageHashes: [
+				{
+					index: 1,
+					media: "video",
+					stored: false,
+					error: "fetch_failed",
+					sha256: createHash("sha256").update("v0").digest("hex"),
+				},
+			],
+		});
+	});
+
+	test("nothing is kept while image keeping is off", async () => {
+		mockService(() => verdict("block", { verdict: "match" }));
+		await start(settings())!.outcome;
+		await waitForPendingWork(10_000);
+		expect(
+			await db.query.contentFilterFlaggedPayload.findMany({
+				where: { organizationId: { eq: ORG_ID } },
+			}),
+		).toEqual([]);
+	});
+
 	test("sends the video bytes to the video endpoint", async () => {
 		const calls = mockService(() => verdict("allow", { verdict: "clear" }));
 		const outcome = await start(settings())!.outcome;
@@ -173,7 +396,7 @@ describe("video safety", () => {
 		});
 	});
 
-	test("a match blocks and opens a review case without suspension", async () => {
+	test("an unconfirmed match blocks and opens a review case only", async () => {
 		mockService(() =>
 			verdict("block", {
 				verdict: "match",
@@ -193,14 +416,13 @@ describe("video safety", () => {
 			where: { organizationId: { eq: ORG_ID } },
 		});
 		expect(cases).toHaveLength(1);
-		// Video findings never suspend, even where image findings would.
 		expect(cases[0]!.autoSuspended).toBe(false);
 		const hits = await db.query.childSafetyReviewHit.findMany({
 			where: { organizationId: { eq: ORG_ID } },
 		});
 		expect(hits[0]).toMatchObject({
 			source: "video_safety_output",
-			// Video results carry no confirmation: review only.
+			// The service did not confirm it: review only.
 			trigger: "video_unconfirmed_match",
 		});
 	});
@@ -223,11 +445,10 @@ describe("video safety", () => {
 		const outcome = await start(settings({ failMode: "closed" }), [
 			{
 				index: 0,
-				load: async (maxBytes) =>
-					await Promise.resolve({
-						bytes: Buffer.alloc(maxBytes + 1),
-						mimeType: "video/mp4",
-					}),
+				open: async () =>
+					await Promise.resolve(
+						new Response(Buffer.alloc(MAX_SENT_VIDEO_BYTES + 1)),
+					),
 			},
 		])!.outcome;
 		expect(outcome.action).toBe("failed_closed");
