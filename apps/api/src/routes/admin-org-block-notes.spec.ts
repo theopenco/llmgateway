@@ -235,6 +235,40 @@ describe("organization block notes", () => {
 		});
 	});
 
+	it("a second block leaves a member to the block that lists them", async () => {
+		await insertOrg("twice-org");
+		await insertOrg("twice-other-org");
+		await insertMember("twice-member", "twice-org");
+		await insertMember("twice-other-member", "twice-other-org");
+		await db.insert(tables.userOrganization).values({
+			userId: "twice-member",
+			organizationId: "twice-other-org",
+		});
+		const other = { reason: "Activity that violates our Terms of Use" };
+		expect((await block("twice-org")).status).toBe(200);
+		expect((await block("twice-org", other)).status).toBe(200);
+		expect((await block("twice-other-org", other)).status).toBe(200);
+
+		// An unblock restores a listed member whose reason is still the block's.
+		expect(await user("twice-member")).toMatchObject({
+			status: "deactivated",
+			blockReason: "Content that violates our Terms of Use",
+		});
+		const lists = (await blocksOf("twice-org")).map((row) => [
+			row.customerReason,
+			row.deactivatedUserIds,
+		]);
+		expect(lists).toHaveLength(2);
+		expect(lists).toContainEqual([
+			"Content that violates our Terms of Use",
+			["twice-member"],
+		]);
+		expect(lists).toContainEqual([other.reason, []]);
+		expect(await blocksOf("twice-other-org")).toEqual([
+			expect.objectContaining({ deactivatedUserIds: ["twice-other-member"] }),
+		]);
+	});
+
 	it("re-enabling is an unblock: members and the cascade come back", async () => {
 		await insertOrg("lift-org");
 		await insertOrg("lift-solo-org");
