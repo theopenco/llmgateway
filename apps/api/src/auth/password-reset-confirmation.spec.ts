@@ -19,9 +19,11 @@ import { sendTransactionalEmail } from "@/utils/email.js";
 import { db, eq, sql, tables } from "@llmgateway/db";
 import { getApiKeyFingerprint } from "@llmgateway/shared/api-key-hash";
 
-// Hoisted above the imports: the auth config reads it at module load.
+// Hoisted above the imports: the auth config reads them at module load.
 vi.hoisted(() => {
 	process.env.HOSTED = "true";
+	process.env.GITHUB_CLIENT_ID ??= "test-github-client";
+	process.env.GITHUB_CLIENT_SECRET ??= "test-github-secret";
 });
 
 vi.mock(import("@/utils/email.js"), async (importOriginal) => ({
@@ -425,18 +427,21 @@ async function signInWithSso(id = providerId) {
 const passkeyId = Buffer.from("erin-passkey").toString("base64url");
 const passkeyPair = generateKeyPairSync("ec", { namedCurve: "P-256" });
 
-async function insertPasskey() {
+/** COSE: { kty: EC2, alg: ES256, crv: P-256, x, y } */
+function passkeyPublicKey() {
 	const { x, y } = passkeyPair.publicKey.export({ format: "jwk" });
-	// COSE: { kty: EC2, alg: ES256, crv: P-256, x, y }
-	const publicKey = Buffer.concat([
+	return Buffer.concat([
 		Buffer.from("a5010203262001215820", "hex"),
 		Buffer.from(x!, "base64url"),
 		Buffer.from("225820", "hex"),
 		Buffer.from(y!, "base64url"),
-	]).toString("base64");
+	]);
+}
+
+async function insertPasskey() {
 	await db.insert(tables.passkey).values({
 		userId,
-		publicKey,
+		publicKey: passkeyPublicKey().toString("base64"),
 		credentialID: passkeyId,
 		counter: 0,
 		deviceType: "singleDevice",
@@ -485,6 +490,88 @@ async function signInWithPasskey() {
 		},
 		{ Cookie: cookies(started), Origin: origin },
 	);
+}
+
+/** Registers another passkey with the signed-in browser. */
+async function registerPasskey(cookie: string) {
+	const started = await app.request("/auth/passkey/generate-register-options", {
+		headers: { Cookie: cookie },
+	});
+	expect(started.status).toBe(200);
+	const { challenge, rp } = (await started.json()) as {
+		challenge: string;
+		rp: { id: string };
+	};
+	const id = Buffer.from("erin-second-passkey");
+	const origin = "http://localhost:3002";
+	const authData = Buffer.concat([
+		createHash("sha256").update(rp.id).digest(),
+		Buffer.from("4500000000", "hex"), // user verified, new credential, counter 0
+		Buffer.alloc(16),
+		Buffer.from([0, id.length]),
+		id,
+		passkeyPublicKey(),
+	]);
+	// CBOR: { fmt: "none", attStmt: {}, authData }
+	const attestation = Buffer.concat([
+		Buffer.from("a363666d74646e6f6e656761747453746d74a0", "hex"),
+		Buffer.from("686175746844617461", "hex"),
+		Buffer.from([0x58, authData.length]),
+		authData,
+	]);
+	return await post(
+		"/auth/passkey/verify-registration",
+		{
+			response: {
+				id: id.toString("base64url"),
+				rawId: id.toString("base64url"),
+				type: "public-key",
+				clientExtensionResults: {},
+				response: {
+					clientDataJSON: Buffer.from(
+						JSON.stringify({ type: "webauthn.create", challenge, origin }),
+					).toString("base64url"),
+					attestationObject: attestation.toString("base64url"),
+					transports: ["internal"],
+				},
+			},
+		},
+		{ Cookie: `${cookie}; ${cookies(started)}`, Origin: origin },
+	);
+}
+
+/** Signs in through GitHub, whose token and profile endpoints are stubbed. */
+async function signInWithGitHub() {
+	const fetchMock = vi
+		.spyOn(globalThis, "fetch")
+		.mockImplementation(async (input) => {
+			const url = input instanceof Request ? input.url : String(input);
+			switch (url) {
+				case "https://github.com/login/oauth/access_token":
+					return Response.json({ access_token: "test", token_type: "bearer" });
+				case "https://api.github.com/user":
+					return Response.json({ id: "github-erin", login: "erin" });
+				case "https://api.github.com/user/emails":
+					return Response.json([
+						{ email: "erin@example.net", primary: true, verified: true },
+					]);
+				default:
+					throw new Error(`Unexpected request to ${url}`);
+			}
+		});
+	try {
+		const started = await post("/auth/sign-in/social", {
+			provider: "github",
+			callbackURL: "http://localhost:3002/dashboard",
+		});
+		const { url } = (await started.json()) as { url: string };
+		const state = new URL(url).searchParams.get("state");
+		return await app.request(`/auth/callback/github?code=test&state=${state}`, {
+			headers: { Cookie: cookies(started) },
+		});
+	} finally {
+		fetchMock.mockRestore();
+	}
 }
 
 /** Approves a device in the browser and returns the code it signs in with. */
@@ -664,13 +751,216 @@ describe("sign-in methods after a password reset", () => {
 		expect((await signIn(oldPassword)).status).toBe(200);
 	});
 
+	const sessionCount = async () =>
+		await db.$count(tables.session, eq(tables.session.userId, userId));
+
+	/** Resolves once this many requests wait for a database lock. */
+	async function waitForLocks(count: number) {
+		await vi.waitFor(
+			async () => {
+				const { rows } = await db.execute<{ waiting: number }>(
+					sql`select count(*)::int as waiting from pg_stat_activity
+						where datname = current_database() and wait_event_type = 'Lock'`,
+				);
+				expect(rows[0].waiting).toBeGreaterThanOrEqual(count);
+			},
+			{ timeout: 10_000, interval: 20 },
+		);
+	}
+
+	/** Sends the request together with a reset; the reset completes first. */
+	async function sendWithReset(request: () => Promise<Response>) {
+		const token = await requestLink();
+		await db.execute(sql`create or replace function hold_reset() returns trigger
+			language plpgsql as $$ begin
+				perform pg_advisory_xact_lock(5748);
+				return new;
+			end $$`);
+		await db.execute(sql`create trigger hold_reset
+			before update of password on account
+			for each row execute function hold_reset()`);
+		try {
+			const [resetting, sent] = await db.transaction(async (tx) => {
+				await tx.execute(sql`select pg_advisory_xact_lock(5748)`);
+				const resetRequest = reset(token);
+				await waitForLocks(1);
+				const otherRequest = request();
+				await waitForLocks(2);
+				// In arrays, so that they are awaited only after the release.
+				return [[resetRequest], [otherRequest]];
+			});
+			expect((await resetting[0]).status).toBe(200);
+			return await sent[0];
+		} finally {
+			await db.execute(sql`drop function if exists hold_reset cascade`);
+		}
+	}
+
+	const requests: [string, () => Promise<Response>, number][] = [
+		["a passkey sign-in", signInWithPasskey, 401],
+		["an approved device code", () => signInDevice(deviceCode), 400],
+		["a GitHub sign-in", signInWithGitHub, 302],
+		["an SSO sign-in", () => signInWithSso(otherProviderId), 302],
+		["a new passkey", () => registerPasskey(sessionCookie), 401],
+		["a password sign-in", () => signIn(oldPassword), 401],
+	];
+
+	test.each(requests)(
+		"only the new password remains when %s arrives together with the reset",
+		async (_name, request, status) => {
+			await invite();
+
+			const response = await sendWithReset(request);
+
+			expect(response.status).toBe(status);
+			expect(await isConfirmed()).toBe(true);
+			expect(await signInMethods()).toEqual(["credential"]);
+			expect(await sessionCount()).toBe(0);
+			const me = await app.request("/user/me", {
+				headers: { Cookie: cookies(response) },
+			});
+			expect(me.status).toBe(401);
+			expect((await signIn(newPassword)).status).toBe(200);
+		},
+	);
+
+	test.each(requests.slice(0, 4))(
+		"%s starts a session and keeps the others",
+		async (_name, request) => {
+			expect(await sessionCount()).toBe(1);
+
+			const response = await request();
+
+			expect(response.status).toBeLessThan(400);
+			expect(response.headers.get("location") ?? "").not.toContain("error=");
+			expect(await sessionCount()).toBe(2);
+			expect(await sessionUser()).toMatchObject({ user: { id: userId } });
+		},
+	);
+
+	test("a signed-in member adds a passkey", async () => {
+		expect((await registerPasskey(sessionCookie)).status).toBe(200);
+
+		expect(await signInMethods()).toEqual([
+			...allMethods.slice(0, 5),
+			"passkey",
+			"device",
+		]);
+		expect(await sessionUser()).toMatchObject({ user: { id: userId } });
+	});
+
+	test.each([
+		[
+			"passkey",
+			signInWithPasskey,
+			() => vi.spyOn(db.query.passkey, "findFirst"),
+		],
+		["GitHub", signInWithGitHub, () => vi.spyOn(db.query.account, "findFirst")],
+		[
+			"SSO",
+			() => signInWithSso(otherProviderId),
+			() => vi.spyOn(db.query.account, "findFirst"),
+		],
+	] as const)(
+		"no %s session starts when the check fails",
+		async (_name, request, spyOnCheck) => {
+			const check = spyOnCheck().mockRejectedValue(new Error("unavailable"));
+			let response: Response;
+			try {
+				response = await request();
+				expect(check).toHaveBeenCalled();
+			} finally {
+				check.mockRestore();
+			}
+
+			expect(response.status).toBe(500);
+			expect(cookies(response)).not.toContain("session_token");
+			expect(await sessionCount()).toBe(1);
+		},
+	);
+
+	test.each([
+		["passkey is added", () => registerPasskey(sessionCookie)],
+		["device signs in", () => signInDevice(deviceCode)],
+	])("no %s when the account cannot be locked", async (_name, request) => {
+		const transaction = vi
+			.spyOn(db, "transaction")
+			.mockRejectedValueOnce(new Error("unavailable"));
+		try {
+			expect((await request()).status).toBe(500);
+		} finally {
+			transaction.mockRestore();
+		}
+
+		expect(await signInMethods()).toEqual(allMethods);
+		expect(await sessionCount()).toBe(1);
+	});
+
+	test("a device is approved only while the session exists", async () => {
+		const started = await post("/auth/device/code", {
+			client_id: deviceClientId,
+		});
+		const { user_code: userCode } = (await started.json()) as {
+			user_code: string;
+		};
+		await app.request(`/auth/device?user_code=${userCode}`, {
+			headers: { Cookie: sessionCookie },
+		});
+
+		const approval = await db.transaction(async (tx) => {
+			await tx.execute(
+				sql`select id from "user" where id = ${userId} for update`,
+			);
+			await tx.execute(sql`lock table device_code in access exclusive mode`);
+			const request = post(
+				"/auth/device/approve",
+				{ userCode },
+				{ Cookie: sessionCookie, Origin: "http://localhost:3002" },
+			);
+			await waitForLocks(1);
+			await tx.delete(tables.session).where(eq(tables.session.userId, userId));
+			return [request];
+		});
+
+		expect((await approval[0]).status).toBe(401);
+		const code = await db.query.deviceCode.findFirst({ where: { userCode } });
+		expect(code?.status).toBe("pending");
+	});
+
+	test("a device that waits for approval is told to keep polling", async () => {
+		const started = await post("/auth/device/code", {
+			client_id: deviceClientId,
+		});
+		const { device_code: waiting, user_code: userCode } =
+			(await started.json()) as { device_code: string; user_code: string };
+		const unclaimed = await signInDevice(waiting);
+		expect(await unclaimed.json()).toMatchObject({
+			error: "authorization_pending",
+		});
+		await app.request(`/auth/device?user_code=${userCode}`, {
+			headers: { Cookie: sessionCookie },
+		});
+		await db
+			.update(tables.deviceCode)
+			.set({ lastPolledAt: null })
+			.where(eq(tables.deviceCode.userCode, userCode));
+		const claimed = await signInDevice(waiting);
+		expect(await claimed.json()).toMatchObject({
+			error: "authorization_pending",
+		});
+		// The refused poll still counts towards the polling interval.
+		const early = await signInDevice(waiting);
+		expect(await early.json()).toMatchObject({ error: "slow_down" });
+	});
+
 	const removalNotice = "add them again";
 
 	test("the mail says so when the reset confirms the address", async () => {
 		await requestLink();
-		expect(vi.mocked(sendTransactionalEmail).mock.lastCall?.[0].text).toContain(
-			removalNotice,
-		);
+		const text = vi.mocked(sendTransactionalEmail).mock.lastCall?.[0].text;
+		expect(text).toContain(removalNotice);
+		expect(text).toContain("add and verify its domain on the SSO connection");
+		expect(text).toContain("Your API keys stay active. Review them");
 	});
 
 	test.each([{ emailVerified: true }, { status: "deactivated" as const }])(

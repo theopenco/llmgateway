@@ -23,7 +23,8 @@ import { getApiKeyHashSecrets } from "@llmgateway/shared/api-key-hash";
 
 import type { Account, AuthContext, BetterAuthPlugin, User } from "better-auth";
 
-async function withUserTransaction<T>(
+/** Runs the callback in a transaction that holds the account's lock. */
+export async function withUserTransaction<T>(
 	userId: string | undefined,
 	context: AuthContext,
 	callback: (database: AuthDatabase) => Promise<T>,
@@ -206,7 +207,7 @@ function capturingHash(
 	};
 }
 
-function forwardHeaders(target: Headers, source: Headers) {
+export function forwardHeaders(target: Headers, source: Headers) {
 	for (const [name, value] of source) {
 		if (name !== "set-cookie") {
 			target.set(name, value);

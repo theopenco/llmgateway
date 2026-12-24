@@ -16,6 +16,11 @@ import {
 import { serializedPasswordReset } from "@/auth/password-reset.js";
 import { getAuthSecret } from "@/auth/secret.js";
 import {
+	requireSignInMethod,
+	serializedDeviceAuthorization,
+	serializedPasskey,
+} from "@/auth/sign-in-methods.js";
+import {
 	signInProtection,
 	signUpHidesExistingAccounts,
 } from "@/auth/sign-in-protection.js";
@@ -992,28 +997,32 @@ export const apiAuth: ReturnType<typeof instrumentBetterAuth> =
 					consumeEmailQuota: consumePasswordResetEmailQuota,
 				}),
 				bearer(),
-				deviceAuthorization({
-					verificationUri: `${uiUrl}/connect/device`,
-					expiresIn: "10m",
-					interval: "5s",
-					validateClient: (clientId) =>
-						["llmgateway-cli", "llmgateway-lounge-ios"].includes(clientId),
-					onDeviceAuthRequest: async () => {
-						await db
-							.delete(tables.deviceCode)
-							.where(lt(tables.deviceCode.expiresAt, new Date()));
-					},
-				}),
-				passkey({
-					rpID: process.env.PASSKEY_RP_ID ?? "localhost",
-					rpName: process.env.PASSKEY_RP_NAME ?? "LLMGateway",
-					// Accept passkey ceremonies from the main dashboard, the DevPass
-					// (code) app, the admin dashboard and the Airside provider portal,
-					// which all share the same registrable rpID. Passkeys are
-					// registered on the main dashboard; listing the other origins lets
-					// users reuse them to sign in there.
-					origin: [uiUrl, codeUrl, adminUrl, airsideUrl],
-				}),
+				serializedDeviceAuthorization(
+					deviceAuthorization({
+						verificationUri: `${uiUrl}/connect/device`,
+						expiresIn: "10m",
+						interval: "5s",
+						validateClient: (clientId) =>
+							["llmgateway-cli", "llmgateway-lounge-ios"].includes(clientId),
+						onDeviceAuthRequest: async () => {
+							await db
+								.delete(tables.deviceCode)
+								.where(lt(tables.deviceCode.expiresAt, new Date()));
+						},
+					}),
+				),
+				serializedPasskey(
+					passkey({
+						rpID: process.env.PASSKEY_RP_ID ?? "localhost",
+						rpName: process.env.PASSKEY_RP_NAME ?? "LLMGateway",
+						// Accept passkey ceremonies from the main dashboard, the DevPass
+						// (code) app, the admin dashboard and the Airside provider portal,
+						// which all share the same registrable rpID. Passkeys are
+						// registered on the main dashboard; listing the other origins lets
+						// users reuse them to sign in there.
+						origin: [uiUrl, codeUrl, adminUrl, airsideUrl],
+					}),
+				),
 				sso({
 					// This app uses a custom organization model (userOrganization),
 					// not Better Auth's organization plugin, so SSO login must not
@@ -1069,7 +1078,9 @@ export const apiAuth: ReturnType<typeof instrumentBetterAuth> =
 						account && isConfirmedByPasswordReset(account)
 							? `
 
-Setting a new password also confirms this email address. It signs out every device and removes the other sign-in methods of the account: passkeys and linked logins such as Google, GitHub or SSO. You have to add them again afterwards.`
+Setting a new password also confirms this email address. It signs out every device and removes the other sign-in methods of the account: passkeys and linked logins such as Google, GitHub or SSO. You have to add them again afterwards: passkeys in the dashboard, linked logins by signing in with one that uses this email address. If your company's SSO does not accept this email address, an administrator first has to add and verify its domain on the SSO connection.
+
+Your API keys stay active. Review them in the dashboard after you sign in.`
 							: "";
 					const text = `Hey${user.name ? ` ${user.name}` : ""},
 
@@ -1588,6 +1599,7 @@ The LLM Gateway Team`.trim();
 					if (!newSession?.user) {
 						return;
 					}
+					await requireSignInMethod(ctx, newSession);
 
 					const userId = newSession.user.id;
 
