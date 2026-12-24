@@ -8,11 +8,10 @@ appId: io.llmgateway.lounge
       visible: "Continue"
     commands:
       # Looking at the screen while iOS opens the browser hangs the test driver.
-      # One tap with a delay waits without looking.
+      # A tap with "repeat" does not look.
       - tapOn:
           text: "Continue"
           repeat: 1
-          delay: 15000
 - extendedWaitUntil:
     visible: "Demo mailbox"
     timeout: 20000

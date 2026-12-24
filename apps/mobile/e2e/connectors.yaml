@@ -17,18 +17,18 @@ appId: io.llmgateway.lounge
       - tapOn: "Disconnect"
 - tapOn: "Connect Gmail"
 - runFlow: helpers/connector-browser.yaml
-# Looking at the screen while iOS closes the browser hangs the test driver.
-# One tap with a delay waits without looking.
+# Looking at the screen while iOS closes the browser hangs the test driver. A tap
+# with "repeat" does not look, and ending the browser keeps later looks short.
 - tapOn:
     text: "Cancel"
     repeat: 1
-    delay: 15000
+- stopApp: com.apple.SafariViewService
 - tapOn: "Connect Gmail"
 - runFlow: helpers/connector-browser.yaml
 - tapOn:
     text: "Allow access"
     repeat: 1
-    delay: 15000
+- stopApp: com.apple.SafariViewService
 - extendedWaitUntil:
     visible: "Reconnect Gmail"
     timeout: 20000
@@ -67,7 +67,7 @@ appId: io.llmgateway.lounge
 - tapOn:
     text: "Decline access"
     repeat: 1
-    delay: 15000
+- stopApp: com.apple.SafariViewService
 - assertVisible: "Reconnect Gmail"
 - tapOn: "Disconnect Gmail"
 - tapOn: "Disconnect"
