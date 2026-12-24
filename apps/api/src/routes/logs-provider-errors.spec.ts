@@ -249,63 +249,51 @@ describe("provider errors on customer log reads", () => {
 		}
 	});
 
-	test.each([
+	const timeoutMessage = "The operation was aborted due to timeout";
+	test.each<[string, string?]>([
+		["Response finished successfully but returned no content or tool calls"],
+		["Stream ended before a terminal finish reason or [DONE] event"],
+		["Upstream sent a malformed AWS EventStream frame"],
+		["Provider response body must be a JSON object"],
+		[timeoutMessage],
 		[
-			"Empty Response",
-			"Response finished successfully but returned no content or tool calls",
-		],
-		[
-			"Upstream Stream Terminated",
-			"Stream ended before a terminal finish reason or [DONE] event",
-		],
-		[
-			"Malformed Event Stream",
-			"Upstream sent a malformed AWS EventStream frame",
-		],
-		["TimeoutError", "The operation was aborted due to timeout"],
-		[
-			"finish_reason: abort",
 			'The provider answered 200 but ended the response early with finish_reason "abort".',
 		],
+		["The model did not return any audio. The content may have been filtered."],
+		["Audio download failed with status 404"],
 		[
-			"failed",
 			"Video generation timed out after 7200 seconds without reaching a terminal state",
 		],
-		["", "Upstream provider error (503 Service Unavailable)"],
-		["Streaming Error", "Malformed data in provider stream"],
+		["fal result did not include a video"],
+		["Upstream provider error (503 Service Unavailable)"],
+		// Stream errors without a response text are stored as JSON.
 		[
-			"Streaming Error",
+			JSON.stringify({
+				message: timeoutMessage,
+				type: "upstream_timeout",
+				details: { provider: HOST },
+			}),
+			timeoutMessage,
+		],
+		[
 			JSON.stringify({
 				message: "Streaming buffer exceeded 50MB limit",
 				type: "buffer_overflow",
-				code: "buffer_overflow",
-				details: {
-					bufferSize: 52428801,
-					maxBufferSize: 52428800,
-					provider: "openai",
-					model: "gpt-4o-mini",
-				},
+				details: { bufferSize: 52428801, provider: HOST },
 			}),
+			"Streaming buffer exceeded 50MB limit",
 		],
 	])(
-		"platform key: the gateway's own message stays: %s %s",
-		async (statusText, responseText) => {
-			await seedLog({
-				errorDetails: {
-					statusCode: 503,
-					statusText,
-					responseText,
-					cause: RAW_DETAILS.cause,
-				},
-			});
+		"platform key: the gateway's own message stays: %s",
+		async (stored, shown = stored) => {
+			await seedLog({ errorDetails: { ...RAW_DETAILS, responseText: stored } });
 
 			const { texts, rows } = await readAsCustomer();
 			expectNoRawText(texts);
 			for (const row of rows) {
 				expect(row.errorDetails).toEqual({
-					statusCode: 503,
-					statusText,
-					responseText,
+					...NEUTRAL_DETAILS,
+					responseText: shown,
 				});
 			}
 		},
