@@ -472,6 +472,17 @@ describe("what the server logs", () => {
 		},
 	);
 
+	test("keeps the status of a refused Discord message", async () => {
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async () => new Response(quoted, { status: 400 })),
+		);
+		await confirmLead();
+		expect(said("Failed to send Discord notification")).toEqual([
+			{ error: "Error", status: 400 },
+		]);
+	});
+
 	test("keeps what a failure is traced by", async () => {
 		await post("", lead);
 		const { id: submissionId } = await stored();
