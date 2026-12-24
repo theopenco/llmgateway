@@ -21,7 +21,7 @@ This installs the latest published version. To pin to a specific release, append
 
 ## Local development
 
-To install directly from a checkout of this repository:
+To install directly from a checkout of this repository, put the secrets above in a [`values.yaml`](https://docs.llmgateway.io/self-host/kubernetes#configure-with-values) of your own:
 
 ```bash
 helm install llmgateway ./infra/helm/llmgateway -f values.yaml

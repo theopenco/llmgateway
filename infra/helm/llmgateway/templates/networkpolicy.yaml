@@ -1,6 +1,6 @@
-{{- /* An upgrade with --reuse-values knows no networkPolicy. */}}
-{{- $policy := .Values.networkPolicy | default (dict "enabled" true) }}
-{{- if and $policy.enabled (or .Values.postgresql.enabled .Values.redis.enabled .Values.storageRedis.enabled) }}
+{{- /* An upgrade with --reuse-values lacks the chart's own networkPolicy. */}}
+{{- $policy := .Values.networkPolicy | default dict }}
+{{- if and (dig "enabled" true $policy) (or .Values.postgresql.enabled .Values.redis.enabled .Values.storageRedis.enabled) }}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:

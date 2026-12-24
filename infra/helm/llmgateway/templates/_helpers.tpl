@@ -119,7 +119,7 @@ empty, as they do for the services.
 {{- end -}}
 {{- $unsafe := list -}}
 {{- range $name, $value := $secrets -}}
-{{- if regexMatch "(?i)^[\\s,]*($|change[-_ ]?me|your[-_ ]|((llmgateway|redis)[-_])?dev[-_]|(llmgateway|pw)$)" ($value | default "" | toString) -}}
+{{- if regexMatch "(?i)^[\\s,]*($|change[-_ ]?(me|this)|your[-_ ]|((llmgateway|redis)[-_])?dev[-_]|(llmgateway|pw)$)" ($value | default "" | toString) -}}
 {{- $unsafe = append $unsafe $name -}}
 {{- end -}}
 {{- end -}}

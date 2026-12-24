@@ -74,7 +74,7 @@ To make this a one-step install, we publish an official **Helm chart**. It deplo
 helm install llmgateway oci://ghcr.io/theopenco/charts/llmgateway -f values.yaml
 ```
 
-Point the chart at your managed database and cache, set your secrets, and you have a production deployment on any Kubernetes cluster.
+Your [`values.yaml`](https://docs.llmgateway.io/self-host/kubernetes#configure-with-values) points the chart at your managed database and cache and holds your secrets. That gives you a production deployment on any Kubernetes cluster.
 
 ## Configure it for your cloud
 

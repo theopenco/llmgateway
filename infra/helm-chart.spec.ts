@@ -54,6 +54,7 @@ describe.skipIf(!hasHelm && !process.env.CI)("Helm chart defaults", () => {
 				"changeme",
 				"change-me-to-a-random-secret,old",
 				",change-me-to-a-random-secret",
+				"change_this_secure_password",
 				"your-secret-key-here",
 				"redis_dev_password",
 				"llmgateway",
@@ -122,20 +123,31 @@ describe.skipIf(!hasHelm && !process.env.CI)("Helm chart defaults", () => {
 		);
 	});
 
-	test("an upgrade that reuses the values of an older chart is protected too", () => {
-		const { stdout } = spawnSync(
+	// An upgrade that reuses the values of an older chart has no `enabled`.
+	test.each([
+		{ values: ["networkPolicy=null"], isProtected: true },
+		{
+			values: [
+				"networkPolicy.enabled=null",
+				"networkPolicy.extraFrom[0].podSelector.matchLabels.app=backup",
+			],
+			isProtected: true,
+		},
+		{ values: ["networkPolicy.enabled=false"], isProtected: false },
+	])("$values keeps the policy: $isProtected", ({ values, isProtected }) => {
+		const { status, stdout } = spawnSync(
 			"helm",
 			[
 				"template",
 				"test",
 				CHART,
-				"--set",
-				"networkPolicy=null",
+				...values.flatMap((value) => ["--set", value]),
 				...settings(SECRETS),
 			],
 			{ encoding: "utf8" },
 		);
-		expect(stdout).toContain("kind: NetworkPolicy");
+		expect(status).toBe(0);
+		expect(stdout.includes("kind: NetworkPolicy")).toBe(isProtected);
 	});
 
 	test.each(["ui", "playground", "code", "airside", "admin", "docs"])(
