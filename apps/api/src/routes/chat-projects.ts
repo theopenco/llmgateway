@@ -2,6 +2,7 @@ import { OpenAPIHono, z } from "@hono/zod-openapi";
 import { generateText, tool } from "ai";
 import { HTTPException } from "hono/http-exception";
 
+import { FileExtractError } from "@/lib/file-extract-error.js";
 import { extractFileText } from "@/lib/file-extract.js";
 import { chunkText, cosineSimilarity, embedTexts } from "@/lib/rag.js";
 import { createRoute } from "@/utils/create-route.js";
@@ -13,6 +14,7 @@ import {
 
 import { createLLMGateway } from "@llmgateway/ai-sdk-provider";
 import { db, tables, eq, and, count, desc, asc, inArray } from "@llmgateway/db";
+import { logger } from "@llmgateway/logger";
 import { deferDownloadsToGateway } from "@llmgateway/shared/ai-sdk-download";
 import { forwardedIpHeaders } from "@llmgateway/shared/client-ip";
 import { knowledgeFileRefusal } from "@llmgateway/shared/knowledge-file";
@@ -541,13 +543,25 @@ chatProjects.openapi(uploadFile, async (c) => {
 		const buffer = Buffer.from(body.contentBase64, "base64");
 		assertSupportedFile(body, buffer);
 		fileSize = buffer.length;
+		const startedAt = performance.now();
 		try {
-			const extracted = await extractFileText(body.name, body.mimeType, buffer);
+			const extracted = await extractFileText(
+				body.name,
+				body.mimeType,
+				buffer,
+				MAX_FILE_CONTENT_CHARS,
+			);
 			// PDF text can hold NUL characters, which text columns refuse.
 			textContent = extracted.replaceAll("\0", "");
-		} catch {
+		} catch (error) {
+			const refusal = error instanceof FileExtractError ? error : undefined;
+			// The file name and parser messages are customer content.
+			logger.warn("Could not index an uploaded file", {
+				reason: refusal?.code ?? "unreadable",
+				durationMs: Math.round(performance.now() - startedAt),
+			});
 			throw new HTTPException(400, {
-				message: `Could not extract text from ${body.name}`,
+				message: refusal?.message ?? `Could not extract text from ${body.name}`,
 			});
 		}
 		if (textContent.length > MAX_FILE_CONTENT_CHARS) {

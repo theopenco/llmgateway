@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 
 import {
+	isPdfFile,
 	knowledgeFileRefusal,
+	pdfTooLargeMessage,
 	SPREADSHEET_REFUSAL,
 	UNSUPPORTED_FILE_REFUSAL,
 } from "./knowledge-file.js";
@@ -77,5 +79,21 @@ describe("knowledgeFileRefusal", () => {
 		expect(
 			knowledgeFileRefusal("a.txt", "text/plain", new Uint8Array()),
 		).toBeUndefined();
+	});
+});
+
+describe("PDF limits", () => {
+	it.each([
+		["report.PDF", undefined, true],
+		["report", "application/pdf", true],
+		["report.pdf.txt", "text/plain", false],
+	])("tells whether %s sent as %s is a PDF", (name, mimeType, expected) => {
+		expect(isPdfFile(name, mimeType)).toBe(expected);
+	});
+
+	it("names the size limit", () => {
+		expect(pdfTooLargeMessage("report.pdf")).toBe(
+			"report.pdf is too large. PDFs can be up to 5 MB. Split it or upload the text.",
+		);
 	});
 });

@@ -72,7 +72,7 @@ You stay in control: edit any memory, delete it, or add your own by hand ("alway
 
 Indexing and retrieval run through the same gateway and the same balance as the chat itself. Embedding a 500 KB file costs fractions of a cent with `text-embedding-3-small`; there's no vector-database add-on, no per-seat knowledge fee, and no plan gate. Projects are available to every LLM Gateway Chat user today — on the Chat plan context or under a dashboard organization.
 
-Current limits: 20 files per project, up to 500 KB of extracted text per file (binary uploads up to 10 MB). PDF files are converted to text automatically on upload.
+Current limits: 20 files per project, up to 500 KB of extracted text per file (PDFs up to 5 MB). PDF files are converted to text automatically on upload.
 
 ## Get started in three steps
 

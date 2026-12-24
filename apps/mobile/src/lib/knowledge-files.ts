@@ -2,13 +2,16 @@ import { types } from "@react-native-documents/picker";
 
 import { pickFile } from "@/lib/files";
 
-import { knowledgeFileRefusal } from "@llmgateway/shared/knowledge-file";
+import {
+	knowledgeFileRefusal,
+	MAX_KNOWLEDGE_PDF_BYTES,
+} from "@llmgateway/shared/knowledge-file";
 
 const supportedExtension =
 	/\.(txt|md|markdown|mdx|csv|tsv|json|yaml|yml|xml|html|log|js|jsx|ts|tsx|py|rb|go|rs|java|c|cpp|h|css|pdf)$/i;
 
 export async function pickKnowledgeFile() {
-	const file = await pickFile([types.allFiles]);
+	const file = await pickFile([types.allFiles], MAX_KNOWLEDGE_PDF_BYTES);
 	if (!file) {
 		return file;
 	}

@@ -37,7 +37,6 @@ import { Separator } from "@/components/ui/separator";
 import { SidebarProvider, SidebarTrigger } from "@/components/ui/sidebar";
 import { Textarea } from "@/components/ui/textarea";
 import {
-	PROJECT_BINARY_FILE_MAX_BYTES,
 	PROJECT_DESCRIPTION_MAX,
 	PROJECT_FILE_MAX_BYTES,
 	PROJECT_MEMORY_MAX,
@@ -57,7 +56,12 @@ import {
 import { useOrganization } from "@/hooks/useOrganization";
 import { cn, withOrgParam } from "@/lib/utils";
 
-import { knowledgeFileRefusal } from "@llmgateway/shared/knowledge-file";
+import {
+	isPdfFile,
+	knowledgeFileRefusal,
+	MAX_KNOWLEDGE_PDF_BYTES,
+	pdfTooLargeMessage,
+} from "@llmgateway/shared/knowledge-file";
 
 import type {
 	ChatProject,
@@ -335,13 +339,19 @@ function ProjectPanel({ project, onDelete, withOrg }: ProjectPanelProps) {
 				toast.error(refusal);
 				continue;
 			}
+			if (
+				isPdfFile(file.name, file.type) &&
+				file.size > MAX_KNOWLEDGE_PDF_BYTES
+			) {
+				toast.error(pdfTooLargeMessage(file.name));
+				continue;
+			}
 
 			const isBinary = isBinaryKnowledgeFile(file.name);
-			const maxBytes = isBinary
-				? PROJECT_BINARY_FILE_MAX_BYTES
-				: PROJECT_FILE_MAX_BYTES;
-			if (file.size > maxBytes) {
-				toast.error(`${file.name} is larger than ${formatBytes(maxBytes)}`);
+			if (!isBinary && file.size > PROJECT_FILE_MAX_BYTES) {
+				toast.error(
+					`${file.name} is larger than ${formatBytes(PROJECT_FILE_MAX_BYTES)}`,
+				);
 				continue;
 			}
 

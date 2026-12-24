@@ -8,7 +8,7 @@ import { expect, test } from "@playwright/test";
 const SPREADSHEET_MESSAGE =
 	"Spreadsheets are not supported. Export the sheet as CSV and upload that.";
 
-test("a spreadsheet is refused before it is sent, a CSV file is not", async ({
+test("spreadsheets and PDFs over 5 MB are refused before they are sent", async ({
 	page,
 	baseURL,
 }) => {
@@ -100,4 +100,21 @@ test("a spreadsheet is refused before it is sent, a CSV file is not", async ({
 		page.getByText("budget.csv added to the knowledge base"),
 	).toBeVisible();
 	expect(uploads).toEqual(["budget.csv"]);
+
+	const pdf = (name: string, size: number) => ({
+		name,
+		mimeType: "application/pdf",
+		buffer: Buffer.alloc(size, "%PDF-1.4\n"),
+	});
+	await input.setInputFiles(pdf("large.pdf", 5_000_001));
+	await expect(
+		page.getByText(
+			"large.pdf is too large. PDFs can be up to 5 MB. Split it or upload the text.",
+		),
+	).toBeVisible();
+	await input.setInputFiles(pdf("report.pdf", 5_000_000));
+	await expect(
+		page.getByText("report.pdf added to the knowledge base"),
+	).toBeVisible();
+	expect(uploads).toEqual(["budget.csv", "report.pdf"]);
 });
