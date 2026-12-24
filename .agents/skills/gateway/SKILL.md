@@ -55,7 +55,11 @@ gateway's own calls. `listManagedProviderKeys` hides internal-only rows unless
 internal-only credentials first, then the shared ones, because an unchecked
 request is worse than sharing. A caller reports the upstream answer with
 `reportContentFilterCredentialResult`, because no customer traffic tracks the
-health of an internal-only credential.
+health of an internal-only credential. The same call (or `countInternalCall`, for
+an attempt that must not affect health) counts it per
+credential and model (`provider_key_internal_hourly_stats`, flushed from Redis by
+the worker): these calls carry no `log.provider_key_id`, so without it the
+credential dashboard misses them.
 
 `spreadModerationKeys` (admin content filter setting, off by default) spreads
 OpenAI moderation, `/v1/moderations` included, over the eligible managed keys

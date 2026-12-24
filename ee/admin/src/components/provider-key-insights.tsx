@@ -803,7 +803,7 @@ export function ProviderKeyInsights({
 
 				<BreakdownCard
 					title="By model"
-					description={`From the daily per-model rollup: whole UTC days since ${format(bucketDate(data.modelsSince, "day"), "MMM d")}, and it can lag the totals above.`}
+					description={`From the daily per-model rollup: whole UTC days since ${format(bucketDate(data.modelsSince, "day"), "MMM d")}, and it can lag the totals above. Rows marked internal are calls the gateway made for itself, such as the content filter's; they carry no tokens or cost here.`}
 					empty={data.models.length === 0}
 				>
 					<TableHeader>
@@ -824,15 +824,24 @@ export function ProviderKeyInsights({
 					</TableHeader>
 					<TableBody>
 						{sortBreakdown(data.models, sort).map((model) => (
-							<TableRow key={`${model.usedProvider}:${model.usedModel}`}>
+							<TableRow
+								key={`${model.usedProvider}:${model.usedModel}:${model.internal}`}
+							>
 								<TableCell className="max-w-[320px] truncate font-mono text-xs">
-									<Link
-										href={`/providers/${encodeURIComponent(model.usedProvider)}/incidents?mapping=${encodeURIComponent(model.usedModel)}`}
-										className="hover:underline"
-										title="Open this mapping's incidents"
-									>
-										{model.usedModel}
-									</Link>
+									{model.internal ? (
+										<span className="inline-flex items-center gap-2">
+											{model.usedModel}
+											<Badge variant="secondary">internal</Badge>
+										</span>
+									) : (
+										<Link
+											href={`/providers/${encodeURIComponent(model.usedProvider)}/incidents?mapping=${encodeURIComponent(model.usedModel)}`}
+											className="hover:underline"
+											title="Open this mapping's incidents"
+										>
+											{model.usedModel}
+										</Link>
+									)}
 								</TableCell>
 								<NumberCell value={model.requestCount} />
 								<TableCell className="text-right">
@@ -858,7 +867,7 @@ export function ProviderKeyInsights({
 					title="By organization"
 					description={
 						key.managed
-							? "Shared credential: the organizations whose traffic it served."
+							? "Shared credential: the organizations whose traffic it served, without the gateway's own calls."
 							: undefined
 					}
 					empty={data.organizations.length === 0}
@@ -991,7 +1000,13 @@ function ProviderKeyErrorTypes({
 					<div>
 						<CardTitle>Error details</CardTitle>
 						<CardDescription className="mt-1 max-w-3xl">
-							{INCIDENT_BREAKDOWN_DESCRIPTION}
+							{INCIDENT_BREAKDOWN_DESCRIPTION} The gateway&apos;s own calls are
+							not listed here; content filter calls that failed after retries
+							are under{" "}
+							<Link href="/content-filter/errors" className="underline">
+								content filter errors
+							</Link>
+							.
 						</CardDescription>
 					</div>
 					<div className="flex flex-wrap items-center gap-2">
