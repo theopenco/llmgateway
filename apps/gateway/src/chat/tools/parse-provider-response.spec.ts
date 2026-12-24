@@ -113,6 +113,11 @@ describe("parseProviderResponse", () => {
 			]);
 		});
 
+		it("types an image, so that image safety finds it", () => {
+			const { image_url } = image(0);
+			expect(parse([{ image_url }])).toEqual([image(0)]);
+		});
+
 		it.each([{ length: 100 }, "https://cdn.example.com/a.png", 7])(
 			"takes none from %j",
 			(images) => {

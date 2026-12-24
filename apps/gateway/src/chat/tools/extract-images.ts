@@ -12,7 +12,7 @@ function isImageObject(value: unknown): value is ImageObject {
 /**
  * The usable images of a provider answer. A customer's own server writes the
  * list itself and every remote image in it is downloaded and screened, so only
- * the first ones count.
+ * the first ones count, and each gets the type by which image safety finds it.
  */
 export function readResponseImages(images: unknown): ImageObject[] {
 	if (!Array.isArray(images)) {
@@ -24,7 +24,8 @@ export function readResponseImages(images: unknown): ImageObject[] {
 		.filter(
 			({ image_url }) =>
 				image_url.url.startsWith("data:") || ++remote <= MAX_REMOTE_IMAGES,
-		);
+		)
+		.map((image) => ({ ...image, type: "image_url" }));
 }
 
 /**

@@ -145,11 +145,13 @@ describe("convertImagesToBase64 limits", () => {
 		["application/octet-stream", PNG, "image/png"],
 		["text/plain", JPEG, "image/jpeg"],
 		["text/html", Buffer.from("<html></html>"), null],
+		[null, JPEG, "image/jpeg"],
+		[null, Buffer.from("<html></html>"), null],
 	])(
 		"reads %s as an image only when it is one",
 		async (type, body, expected) => {
 			answer = (_request, response) => {
-				response.writeHead(200, { "content-type": type });
+				response.writeHead(200, type ? { "content-type": type } : {});
 				response.end(body);
 			};
 			const [result] = await convertImagesToBase64(at("image"));
@@ -416,7 +418,11 @@ it("clears the deadline timer after a successful download", async () => {
 	let signal: AbortSignal | null | undefined;
 	vi.spyOn(globalThis, "fetch").mockImplementation((_url, init) => {
 		signal = init?.signal;
-		return Promise.resolve(new Response(new Uint8Array([1, 2, 3])));
+		return Promise.resolve(
+			new Response(new Uint8Array([1, 2, 3]), {
+				headers: { "content-type": "image/png" },
+			}),
+		);
 	});
 	try {
 		const result = await convertImagesToBase64([

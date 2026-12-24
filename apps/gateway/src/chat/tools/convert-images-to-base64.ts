@@ -37,15 +37,12 @@ class RefusedImageError extends Error {}
 
 /** The declared type, or the one of the bytes when a host declares no image. */
 function readImageType(declared: string | null, bytes: Buffer): string {
-	if (!declared) {
-		return sniffRasterImageMimeType(bytes) ?? "image/png";
-	}
-	const type = declared.split(";", 1)[0].trim().toLowerCase();
-	const imageType = type.startsWith("image/")
+	const type = declared?.split(";", 1)[0].trim().toLowerCase();
+	const imageType = type?.startsWith("image/")
 		? type
 		: sniffRasterImageMimeType(bytes);
 	if (!imageType) {
-		throw new RefusedImageError(`Not an image: ${type}`);
+		throw new RefusedImageError(`Not an image: ${type ?? "no type"}`);
 	}
 	return imageType;
 }
