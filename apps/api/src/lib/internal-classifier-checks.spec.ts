@@ -29,6 +29,46 @@ describe("internalClassifierChecksFromLog", () => {
 		).toEqual([]);
 	});
 
+	it("reports a request the fallback verdict blocked as blocked", () => {
+		const check = (action: "blocked" | "logged") =>
+			internalClassifierChecksFromLog({
+				...baseLog,
+				evaluation: {
+					sampled: true,
+					provider: "openai",
+					tier: 2,
+					overridden: false,
+					level: "strict",
+					violation: false,
+					action: "passed",
+					enforced: true,
+					flagged: false,
+					matchedCategories: [],
+					categoryScores: {},
+					moderationFailed: true,
+					classifier: "openai",
+					fallback: {
+						mode: "enforce",
+						moderationFailed: false,
+						classifier: "internal",
+						violation: true,
+						action,
+						matchedCategories: ["blocked"],
+						matchedGroups: ["cyber"],
+						categoryScores: { blocked: 1 },
+						internalScope: "full",
+						waitMs: 0,
+					},
+				},
+				response: [
+					{ model: "internal-classifier", results: [{ block: true }] },
+				],
+			}).map((row) => row.action);
+		expect(check("blocked")).toEqual(["blocked"]);
+		// The deciding classifier's own action otherwise.
+		expect(check("logged")).toEqual(["passed"]);
+	});
+
 	it("derives decision and rule for verdicts without them, like the audit CSV", () => {
 		const rows = internalClassifierChecksFromLog({
 			...baseLog,

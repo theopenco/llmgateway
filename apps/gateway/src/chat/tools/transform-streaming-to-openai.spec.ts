@@ -105,6 +105,24 @@ describe("transformStreamingToOpenai", () => {
 		expect(result.choices[0].finish_reason).toBe("content_filter");
 	});
 
+	it("treats Tencent Cloud as OpenAI-compatible without warning", () => {
+		warn.mockClear();
+		const result = transformStreamingToOpenai(
+			"tencent",
+			"tencent/hy4",
+			{
+				id: "chatcmpl-123",
+				object: "chat.completion.chunk",
+				created: 1234567890,
+				choices: [{ index: 0, delta: {}, finish_reason: "sensitive" }],
+			},
+			[],
+		);
+
+		expect(result.choices[0].finish_reason).toBe("content_filter");
+		expect(warn).not.toHaveBeenCalled();
+	});
+
 	it("normalizes Novita tool-call finishes across streaming chunks", () => {
 		const toolCallChoiceIndices = new Set<number>();
 

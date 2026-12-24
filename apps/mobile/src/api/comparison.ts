@@ -12,9 +12,10 @@ import { rememberProjectExchange } from "@/api/project-memory";
 import { generateReply, saveReply } from "@/api/reply";
 import { pendingTool } from "@/api/tool-parts";
 
+import type { ActiveSkill } from "@/api/chat-context";
 import type { Attachment } from "@/api/chat-messages";
 import type { Message } from "@/api/completion";
-import type { Reply } from "@/api/reply";
+import type { Reply, TurnOptions } from "@/api/reply";
 import type { ChatSettings } from "@/lib/preferences";
 
 export interface ComparisonPanel {
@@ -86,7 +87,10 @@ export async function completeComparisonPanel({
 	prompt,
 	attachments,
 	settings,
+	options,
+	skills,
 	signal,
+	onAsked,
 	onReply,
 	onSaved,
 	retry = false,
@@ -98,7 +102,11 @@ export async function completeComparisonPanel({
 	prompt: string;
 	attachments: Attachment[];
 	settings: ChatSettings;
+	options?: TurnOptions;
+	skills?: readonly ActiveSkill[];
 	signal: AbortSignal;
+	/** The question is in this model's conversation. */
+	onAsked: () => void;
 	onReply: (reply: Reply) => void;
 	onSaved: () => void;
 	retry?: boolean;
@@ -139,6 +147,7 @@ export async function completeComparisonPanel({
 		content,
 		projectId,
 		history.chat.projectId ?? undefined,
+		skills,
 	);
 	if (signal.aborted) {
 		return;
@@ -164,6 +173,7 @@ export async function completeComparisonPanel({
 			"Could not save this prompt. Reload the comparison and try again.",
 		);
 	}
+	onAsked();
 	const system = [settings.systemPrompt, context].filter(Boolean).join("\n\n");
 	const previous = retry
 		? history.messages.slice(0, userIndex)
@@ -179,10 +189,17 @@ export async function completeComparisonPanel({
 		),
 		completionMessage("user", content, files),
 	];
-	const options = { projectId, model: panel.model, settings, signal, onReply };
+	const turn = {
+		projectId,
+		model: panel.model,
+		settings,
+		options,
+		signal,
+		onReply,
+	};
 	const reply = primary
 		? await generateLoungeReply({
-				...options,
+				...turn,
 				plainMessages,
 				messages: [
 					...(system
@@ -205,7 +222,7 @@ export async function completeComparisonPanel({
 					}),
 				],
 			})
-		: await generateReply({ ...options, messages: plainMessages });
+		: await generateReply({ ...turn, messages: plainMessages });
 	if (reply.empty) {
 		if (signal.aborted) {
 			return;

@@ -22,6 +22,7 @@ import {
 } from "@/lib/airside-metadata.js";
 import { effectiveClaimKind } from "@/lib/airside-profile.js";
 import { relistAirsideListing } from "@/lib/airside-relist.js";
+import { isEmailConfirmed } from "@/lib/email-confirmed.js";
 import {
 	buildErrorMessageMatchExpr,
 	buildIgnoredErrorsClause,
@@ -57,6 +58,7 @@ import { adminMiddleware } from "@/middleware/admin.js";
 import { createRoute } from "@/utils/create-route.js";
 
 import {
+	activateAirsideProvider,
 	dematerializeAirsideModel,
 	materializeAirsideModel,
 	syncAirsideModelMetadata,
@@ -1221,14 +1223,14 @@ adminAirside.openapi(approveClaim, async (c) => {
 		if (effectiveClaimKind(claim) === "custom") {
 			// A custom carrier only exists in the DB catalogue: create its
 			// provider row so /providers and /internal/providers list it.
-			await tx
-				.insert(tables.provider)
-				.values({
+			await activateAirsideProvider(
+				{
 					id: claim.providerId,
 					name: claim.customName ?? claim.providerId,
 					description: claim.customDescription ?? "",
-				})
-				.onConflictDoNothing();
+				},
+				tx,
+			);
 		}
 		const [settings] = await tx
 			.select()
@@ -2877,12 +2879,18 @@ adminAirside.openapi(transferCompanyOwnership, async (c) => {
 	}
 	const nextOwner = await db.query.user.findFirst({
 		where: { email: { eq: email } },
-		columns: { id: true },
+		columns: { id: true, email: true, emailVerified: true },
 	});
 	if (!nextOwner) {
 		throw new HTTPException(404, {
 			message:
 				"No account exists for that email. The person must sign up first.",
+		});
+	}
+	if (!isEmailConfirmed(nextOwner)) {
+		throw new HTTPException(409, {
+			message:
+				"The email address of that account is not verified. The person must verify it first; anyone who does not remember the account resets its password before that.",
 		});
 	}
 	await db.transaction(async (tx) => {

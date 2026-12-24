@@ -20,20 +20,19 @@ jest.mock("@/api/client", () => ({
 	queryClient: { invalidateQueries: jest.fn() },
 }));
 jest.mock("@/api/images", () => ({
-	defaultImageSettings: () => ({
-		model: "auto",
-		size: "1K",
-		quality: "low",
-		moderation: "auto",
-		aspectRatio: "auto",
-		format: "image",
-	}),
+	...jest.requireActual("@/api/images"),
 	generateImages: jest.fn(),
 }));
-jest.mock("@/components/ImageOptions", () => ({ ImageOptions: () => null }));
-jest.mock("@/lib/files", () => ({ pickFile: jest.fn() }));
-jest.mock("@/lib/export-image", () => ({ exportImage: jest.fn() }));
-jest.mock("react-native-webview", () => ({ WebView: () => null }));
+jest.mock("@/api/gateway", () => ({ gatewayClient: jest.fn() }));
+jest.mock("@/components/ImageOptions", () => ({
+	ImageOptionChips: () => null,
+}));
+jest.mock("@/lib/chat-files", () => ({ pickAttachments: jest.fn() }));
+jest.mock("@/lib/export-image", () => ({
+	exportImage: jest.fn(),
+	isSvg: ({ mediaType }: { mediaType: string }) =>
+		mediaType === "image/svg+xml",
+}));
 jest.useFakeTimers();
 
 beforeEach(() => jest.clearAllMocks());
@@ -69,21 +68,22 @@ test("keeps generated images when history fails and retries saving without regen
 		.mockResolvedValueOnce({ data: undefined, response: new Response() });
 	await renderStudio();
 	const user = userEvent.setup();
-	await user.type(screen.getByLabelText("Image prompt"), "A tree");
-	await user.press(screen.getByRole("button", { name: "Generate image" }));
+	await user.type(screen.getByLabelText("Describe your picture"), "A tree");
+	await user.press(screen.getByRole("button", { name: "Create picture" }));
 	expect(await screen.findByRole("alert")).toHaveTextContent(
 		"History unavailable",
 	);
-	expect(screen.getByLabelText("Generated image 1.1")).toBeOnTheScreen();
-	expect(screen.getByRole("button", { name: "Generate image" })).toBeDisabled();
+	expect(screen.getByLabelText("Picture 1.1")).toBeOnTheScreen();
+	expect(screen.getByRole("button", { name: "Create picture" })).toBeDisabled();
 	await user.press(
-		screen.getByRole("button", { name: "Retry saving history" }),
+		screen.getByRole("button", { name: "Retry saving to history" }),
 	);
-	await waitFor(() =>
-		expect(
-			screen.getByRole("button", { name: "Generate image" }),
-		).toBeEnabled(),
+	await waitFor(() => expect(client.POST).toHaveBeenCalledTimes(2));
+	await user.type(
+		screen.getByLabelText("Describe your picture"),
+		"Another tree",
 	);
+	expect(screen.getByRole("button", { name: "Create picture" })).toBeEnabled();
 	expect(generateImages).toHaveBeenCalledTimes(1);
 	expect(client.POST).toHaveBeenCalledTimes(2);
 });
@@ -99,16 +99,17 @@ test("shows SVG results as vectors without offering them as references", async (
 		.mockResolvedValue({ data: undefined, response: new Response() });
 	await renderStudio();
 	const user = userEvent.setup();
-	await user.type(screen.getByLabelText("Image prompt"), "A cactus");
-	await user.press(screen.getByRole("button", { name: "Generate image" }));
+	await user.type(screen.getByLabelText("Describe your picture"), "A cactus");
+	await user.press(screen.getByRole("button", { name: "Create picture" }));
+	expect(await screen.findByLabelText("Picture 1.1, SVG")).toBeOnTheScreen();
 	expect(
-		await screen.findByLabelText("Generated image 1.1, SVG"),
-	).toBeOnTheScreen();
-	expect(
-		screen.queryByRole("button", { name: "Edit image 1.1" }),
+		screen.queryByRole("button", { name: "Edit this picture" }),
 	).not.toBeOnTheScreen();
 	expect(
-		screen.getByRole("button", { name: "Save image 1.1" }),
+		screen.queryByRole("button", { name: "Save to Photos" }),
+	).not.toBeOnTheScreen();
+	expect(
+		screen.getByRole("button", { name: "Open picture 1.1" }),
 	).toBeOnTheScreen();
 });
 
@@ -129,11 +130,12 @@ test("preserves successful comparison images when another model fails", async ()
 	await user.press(
 		screen.getByRole("button", { name: "Compare another model" }),
 	);
-	await user.type(screen.getByLabelText("Image prompt"), "A tree");
-	await user.press(screen.getByRole("button", { name: "Generate image" }));
+	await user.press(screen.getByRole("button", { name: "Auto route" }));
+	await user.type(screen.getByLabelText("Describe your picture"), "A tree");
+	await user.press(screen.getByRole("button", { name: "Create picture" }));
 	expect(await screen.findByRole("alert")).toHaveTextContent(
 		"Model unavailable",
 	);
-	expect(screen.getByLabelText("Generated image 1.1")).toBeOnTheScreen();
+	expect(screen.getByLabelText("Picture 1.1")).toBeOnTheScreen();
 	await waitFor(() => expect(client.POST).toHaveBeenCalledTimes(1));
 });

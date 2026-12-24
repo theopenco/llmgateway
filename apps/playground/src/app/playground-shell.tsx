@@ -10,8 +10,10 @@ import { CHAT_CONTEXT_COOKIE } from "@/lib/constants";
 import { fetchModels, fetchProviders } from "@/lib/fetch-models";
 import { getRandomHeroSuggestionGroups } from "@/lib/hero-suggestions";
 import { isChatPickerModel } from "@/lib/model-studio";
-import { findFallbackOrganization } from "@/lib/organization-fallback";
 import { fetchServerData } from "@/lib/server-api";
+
+import { findFallbackOrganization } from "@llmgateway/shared/organization-fallback";
+import { carrySignupMethod } from "@llmgateway/shared/signup-method";
 
 import type { Organization, Project } from "@/lib/types";
 
@@ -26,6 +28,7 @@ export interface PlaygroundSearchParams {
 	projectId?: string;
 	q?: string;
 	hints?: string;
+	signup_method?: string | string[];
 	model?: string | string[];
 	compare?: string | string[];
 }
@@ -66,7 +69,12 @@ export async function renderPlaygroundShell({
 			newParams.set("hints", hints);
 		}
 		newParams.set("model", model);
-		redirect(`/?${newParams.toString()}`);
+		redirect(
+			carrySignupMethod(
+				`/?${newParams.toString()}`,
+				searchParams.signup_method,
+			),
+		);
 	}
 
 	// Start the model catalogue fetches immediately — they don't depend on any

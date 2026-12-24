@@ -1,17 +1,16 @@
 appId: io.llmgateway.lounge
 ---
+- runFlow: models.yaml
 - launchApp:
     clearState: true
     clearKeychain: true
+- extendedWaitUntil:
+    visible: "Enter the Lounge"
+    timeout: 20000
 - tapOn:
     id: "field-email"
 - inputText: "admin@example.com"
-- tapOn: "Done typing"
-- tapOn:
-    id: "field-password"
+- pressKey: Enter
 - inputText: "admin@example.com"
-- tapOn: "Done typing"
-- tapOn: "Enter the Lounge"
-- extendedWaitUntil:
-    visible: "New conversation"
-    timeout: 20000
+- pressKey: Enter
+- runFlow: consent.yaml

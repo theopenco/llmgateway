@@ -27,6 +27,7 @@ import { CONTENT_FILTER_BLOCK_GROUPS } from "@llmgateway/shared";
 import {
 	getReportedFlaggedPayloadExpiry,
 	getReportedLegalHoldUntil,
+	parsePayloadClassifier,
 } from "@llmgateway/shared/flagged-payload";
 import {
 	decryptFlaggedPayload,
@@ -73,6 +74,8 @@ const flaggedPayloadSchema = z.object({
 	provider: z.string(),
 	model: z.string().nullable(),
 	classifier: z.string(),
+	// A shadow classifier's verdict, standing in for the deciding one's.
+	decidedByFallback: z.boolean(),
 	tier: z.number(),
 	level: z.string(),
 	action: z.string(),
@@ -186,6 +189,7 @@ type MetadataRow = Awaited<ReturnType<typeof findMetadata>>;
 function serialize(row: MetadataRow): z.infer<typeof flaggedPayloadSchema> {
 	return {
 		...row,
+		...parsePayloadClassifier(row.classifier),
 		createdAt: row.createdAt.toISOString(),
 		expiresAt: row.expiresAt.toISOString(),
 		reportedAt: row.reportedAt?.toISOString() ?? null,

@@ -6,18 +6,13 @@ appId: io.llmgateway.lounge
     file: helpers/navigate.yaml
     env:
       DESTINATION: "Sandbox Escape"
-- scrollUntilVisible:
-    element: "Start run"
-    direction: DOWN
 - tapOn: "Start run"
 - extendedWaitUntil:
-    notVisible: "Pause run"
-    timeout: 90000
-- scrollUntilVisible:
-    element: "Replay and share"
-    direction: DOWN
-    timeout: 90000
-- assertVisible: "Compute budget exhausted|Terminated"
+    visible: "Replay and share"
+    timeout: 120000
+- assertVisible: "Out of steps|Caught"
 - takeScreenshot: artifacts/escape-loss
 - tapOn: "Replay and share"
-- assertVisible: "Hello, World · timeout|Hello, World · terminated"
+- extendedWaitUntil:
+    visible: "(Out of steps|Caught) · Score .*"
+    timeout: 15000

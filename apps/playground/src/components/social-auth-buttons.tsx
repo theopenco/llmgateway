@@ -20,6 +20,8 @@ import { Button } from "@/components/ui/button";
 import { useAuth } from "@/lib/auth-client";
 import { useAppConfig } from "@/lib/config";
 
+import { withSignupMethod } from "@llmgateway/shared/signup-method";
+
 type SocialProvider = "github" | "google";
 
 const PROVIDER_LABELS: Record<SocialProvider, string> = {
@@ -36,6 +38,7 @@ interface SocialAuthButtonsProps {
 	setIsLoading: (loading: boolean) => void;
 	callbackPath: string;
 	errorCallbackPath: string;
+	newUserCallbackPath?: string;
 	/**
 	 * Explicitly allow creating a new account (signup pages). Without it, social
 	 * sign-in only signs in existing users: when no account matches, the OAuth
@@ -52,6 +55,7 @@ export function SocialAuthButtons({
 	setIsLoading,
 	callbackPath,
 	errorCallbackPath,
+	newUserCallbackPath,
 	requestSignUp,
 	dividerAfter,
 }: SocialAuthButtonsProps) {
@@ -107,12 +111,17 @@ export function SocialAuthButtons({
 		WebAuthnAbortService.cancelCeremony();
 		try {
 			sessionStorage.setItem(PENDING_PROVIDER_KEY, provider);
+			const origin = location.protocol + "//" + location.host;
 			const res = await signIn.social({
 				provider,
 				requestSignUp: requestSignUp || options?.requestSignUp,
-				callbackURL: location.protocol + "//" + location.host + callbackPath,
-				errorCallbackURL:
-					location.protocol + "//" + location.host + errorCallbackPath,
+				callbackURL: origin + callbackPath,
+				errorCallbackURL: origin + errorCallbackPath,
+				// OAuth redirects away before this page could capture the sign-up;
+				// SignupMethodTracker reports it where the new account lands.
+				newUserCallbackURL: newUserCallbackPath
+					? origin + withSignupMethod(newUserCallbackPath, provider)
+					: undefined,
 			});
 			if (res?.error) {
 				toast.error(res.error.message ?? `Failed to sign in with ${provider}`, {

@@ -1,4 +1,5 @@
 import {
+	isKeyHealthy,
 	isTrackedKeyHealthy,
 	reportTrackedKeyError,
 	reportTrackedKeySuccess,
@@ -116,12 +117,17 @@ async function hasInternalOnlyCredential(
  *
  * Always the base credential, never the enterprise-plan env override: this is
  * our own safety filter, not the organization's inference.
+ *
+ * `spreadPastIds` (the `spreadModerationKeys` setting) gives the eligible
+ * credentials equal turns, passing over these rate-limited ones while a healthy
+ * one is free.
  */
 export async function resolveContentFilterCredential(
 	provider: ProviderId,
 	path: string,
 	selectionScope: string,
 	avoidIds: ReadonlySet<string> = new Set(),
+	options: { spreadPastIds?: ReadonlySet<string> } = {},
 ): Promise<ContentFilterCredential> {
 	const defaultBaseUrl = getProviderDefaultBaseUrl(provider) ?? "";
 	const buildUrl = (baseUrl: string) => `${baseUrl.replace(/\/+$/, "")}${path}`;
@@ -139,6 +145,7 @@ export async function resolveContentFilterCredential(
 			selectionScope,
 			excludedKeyIds,
 			rotateEveryCall: true,
+			spreadEvenly: options.spreadPastIds !== undefined,
 			traffic: "internal",
 			filter,
 		});
@@ -172,6 +179,24 @@ export async function resolveContentFilterCredential(
 		? getEnvKeyCount(getProviderEnvVar(provider))
 		: 0;
 	const envStart = readsEnvironment ? envRotation++ : 0;
+	const findFreeEnv = (
+		excluded: ReadonlySet<string>,
+	): ContentFilterCredential | undefined => {
+		const envVarName = getProviderEnvVar(provider);
+		const free = Array.from({ length: envCount }, (_, index) => index).filter(
+			(index) =>
+				!excluded.has(`env:${index}`) &&
+				envVarName !== undefined &&
+				isKeyHealthy(envVarName, index, selectionScope),
+		);
+		return free.length > 0
+			? envCredential(
+					getProviderEnv(provider, {
+						configIndex: free[envStart % free.length],
+					}),
+				)
+			: undefined;
+	};
 	const findEnv = (
 		excluded: ReadonlySet<string>,
 	): ContentFilterCredential | undefined => {
@@ -183,6 +208,29 @@ export async function resolveContentFilterCredential(
 		}
 		return undefined;
 	};
+
+	if (options.spreadPastIds?.size) {
+		const limited = new Set([
+			...avoidIds,
+			...cooling,
+			...options.spreadPastIds,
+		]);
+		const free =
+			(await findManaged(
+				limited,
+				(key) => isInternalOnlyManagedKey(key) && isTrackedKeyHealthy(key.id),
+			)) ??
+			(await findManaged(
+				limited,
+				(key) =>
+					!isInternalOnlyManagedKey(key) &&
+					isTrackedKeyHealthy(key.id, selectionScope),
+			)) ??
+			findFreeEnv(limited);
+		if (free) {
+			return free;
+		}
+	}
 
 	if (hasInternalOnly) {
 		for (const healthyOnly of [true, false]) {
