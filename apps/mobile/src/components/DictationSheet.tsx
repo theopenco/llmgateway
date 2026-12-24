@@ -23,7 +23,7 @@ import { useModels } from "@/hooks/use-models";
 import { haptic } from "@/lib/haptics";
 import { eligibleModels, starterFirst } from "@/lib/models";
 import { playbackTime } from "@/lib/playback-time";
-import { recordedTurns } from "@/lib/recorded-turns";
+import { recordedTurns, transcriptionPatience } from "@/lib/recorded-turns";
 import { TranscriptionSession } from "@/lib/transcription-session";
 
 import type { TranscriptionStatus } from "@/lib/transcription-session";
@@ -77,16 +77,28 @@ export function DictationSheet({
 	};
 	const resendAbortRef = useRef<AbortController>(null);
 	const resend = useMutation({
-		mutationFn: () => {
-			resendAbortRef.current = new AbortController();
-			return turns.resend(model, resendAbortRef.current.signal);
-		},
+		mutationFn: () =>
+			new Promise<string>((resolve, reject) => {
+				const abort = new AbortController();
+				resendAbortRef.current = abort;
+				const deadline = setTimeout(() => {
+					abort.abort();
+					reject(
+						new Error(
+							"This took too long. Try again, or choose another model.",
+						),
+					);
+				}, transcriptionPatience);
+				void turns
+					.resend(model, abort.signal)
+					.then(resolve, reject)
+					.finally(() => clearTimeout(deadline));
+			}),
 		onSuccess: insert,
 	});
 	/** The recording is there, but could not be turned into text. */
 	const unsent =
-		!resend.isSuccess &&
-		state.segments.some(({ status }) => status !== "complete");
+		!resend.data && state.segments.some(({ status }) => status !== "complete");
 	const error = resend.isIdle
 		? state.error || state.segments.find((segment) => segment.error)?.error
 		: resend.error?.message;

@@ -11,6 +11,9 @@ import type {
 /** Speech models listen at this rate, and it keeps the upload small. */
 const sampleRate = 16_000;
 
+/** How long the words of a recording may take to arrive, in milliseconds. */
+export const transcriptionPatience = 60_000;
+
 /**
  * Answers a transcription session the way a live one does, but sends each turn
  * as one recording. Recordings work in every workspace, live sessions do not.
@@ -30,7 +33,7 @@ export function recordedTurns(projectId: string): SessionDependencies & {
 		);
 	return {
 		resend: transcribe,
-		patience: 60_000,
+		patience: transcriptionPatience,
 		microphone: () => createMicrophone(sampleRate),
 		mint: async (selection) => {
 			model = selection;

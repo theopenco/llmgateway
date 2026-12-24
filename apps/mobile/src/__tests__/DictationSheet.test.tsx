@@ -245,6 +245,43 @@ test("a recording whose words never came can go again", async () => {
 	expect(onInsert).toHaveBeenCalledWith("Better late.");
 });
 
+test("a second try that never ends is stopped, and the recording stays", async () => {
+	jest
+		.mocked(transcribeRecording)
+		.mockRejectedValueOnce(new Error("You are offline."))
+		.mockReturnValueOnce(new Promise(() => {}))
+		.mockResolvedValueOnce("Third time lucky.");
+	const { user } = await setup();
+	await act(() => audio("AQACAA==", 0.7));
+	await user.press(screen.getByRole("button", { name: "Done" }));
+	await user.press(await screen.findByRole("button", { name: "Try again" }));
+	const signal = jest.mocked(transcribeRecording).mock.lastCall![3];
+	await act(() => jest.advanceTimersByTime(60_000));
+	expect(signal.aborted).toBe(true);
+	expect(await screen.findByRole("alert")).toHaveTextContent(
+		"This took too long. Try again, or choose another model.",
+	);
+	await user.press(screen.getByRole("button", { name: "Try again" }));
+	expect(onInsert).toHaveBeenCalledWith("Third time lucky.");
+});
+
+test("a second try without words leaves the recording there", async () => {
+	jest
+		.mocked(transcribeRecording)
+		.mockRejectedValueOnce(new Error("You are offline."))
+		.mockResolvedValueOnce("")
+		.mockResolvedValueOnce("Heard this time.");
+	const { user } = await setup();
+	await act(() => audio("AQACAA==", 0.7));
+	await user.press(screen.getByRole("button", { name: "Done" }));
+	await user.press(await screen.findByRole("button", { name: "Try again" }));
+	expect(await screen.findByText(/^No speech was detected/)).toBeOnTheScreen();
+	expect(screen.queryByRole("alert")).toBeNull();
+	expect(onClose).not.toHaveBeenCalled();
+	await user.press(screen.getByRole("button", { name: "Try again" }));
+	expect(onInsert).toHaveBeenCalledWith("Heard this time.");
+});
+
 test("a new recording takes the place of the one that could not be sent", async () => {
 	jest
 		.mocked(transcribeRecording)
