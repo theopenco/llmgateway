@@ -91,16 +91,6 @@ describe("extractFileText", () => {
 			warn.mockRestore();
 		}
 	});
-
-	it("rejects invalid PDF data", async () => {
-		await expect(
-			extractFileText(
-				"broken.pdf",
-				"application/pdf",
-				Buffer.from("not a real pdf"),
-			),
-		).rejects.toThrow();
-	});
 });
 
 describe("extractFileText PDF limits", () => {
@@ -136,6 +126,24 @@ describe("extractFileText PDF limits", () => {
 			expect(pdfCalls.open).toBe(0);
 		},
 	);
+
+	it.each([
+		["no PDF header", "not a real pdf"],
+		["a header past the first 1,024 bytes", `${" ".repeat(1020)}%PDF-1.4`],
+	])("refuses %s without opening it", async (_label, content) => {
+		await expect(extractPdf(Buffer.from(content))).rejects.toMatchObject({
+			code: "invalid_pdf",
+			message: "report.pdf is not a valid PDF file",
+		});
+		expect(pdfCalls.open).toBe(0);
+	});
+
+	it("opens a PDF whose header ends at byte 1,024", async () => {
+		const pdf = Buffer.from(`${" ".repeat(1019)}%PDF-1.4`);
+
+		await expect(extractPdf(pdf)).rejects.not.toHaveProperty("code");
+		expect(pdfCalls.open).toBe(1);
+	});
 
 	it("keeps the general size limit for a text file", async () => {
 		const text = "a".repeat(6_000_000);
