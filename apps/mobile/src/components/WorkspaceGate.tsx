@@ -1,8 +1,10 @@
 import { useMutation } from "@tanstack/react-query";
 import { useState } from "react";
+import { View } from "react-native";
 
 import { clearSession } from "@/auth/session";
-import { Button, ErrorNotice, Loading, Screen } from "@/components/ui";
+import { Thinking } from "@/components/Thinking";
+import { Button, ErrorNotice, LoungeMark, Screen } from "@/components/ui";
 import { useWorkspace } from "@/lib/workspace";
 import { Workspaces } from "@/screens/Workspaces";
 
@@ -36,13 +38,24 @@ export function WorkspaceGate({
 	}
 	if (workspace.isPending) {
 		return (
-			<Screen fullScreen>
-				<Loading />
+			<Screen
+				fullScreen
+				contentStyle={{ alignItems: "center", justifyContent: "center" }}
+			>
+				<LoungeMark size={52} />
+				<Thinking label="Loading" />
 			</Screen>
 		);
 	}
 	return (
-		<Screen fullScreen>
+		<Screen
+			fullScreen
+			width={480}
+			contentStyle={{ justifyContent: "center", gap: 16 }}
+		>
+			<View style={{ alignItems: "center" }}>
+				<LoungeMark size={52} />
+			</View>
 			<ErrorNotice error={workspace.error} />
 			<Button
 				title="Try again"
@@ -58,7 +71,7 @@ export function WorkspaceGate({
 			<ErrorNotice error={reset.error} />
 			<Button
 				title="Sign in again"
-				secondary
+				quiet
 				onPress={() => reset.mutate()}
 				busy={reset.isPending}
 			/>

@@ -1,5 +1,7 @@
+import { createEmailVerificationToken } from "better-auth/api";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { apiAuth } from "@/auth/config.js";
 import { app } from "@/index.js";
 import { resolveVerificationCredential } from "@/lib/model-verification.js";
 import { resetModelSearchRowsMemo } from "@/routes/internal-models.js";
@@ -6809,6 +6811,34 @@ describe("airside provider portal", () => {
 		expect(dupe.status).toBe(409);
 	});
 
+	it("reactivates an inactive provider row when its claim is approved", async () => {
+		process.env.ADMIN_FULL_ACCESS_EMAILS = "ops@acme-sky.ai";
+		await setUserEmail("ops@acme-sky.ai");
+		const company = await createCompany(cookie, "Acme Sky");
+		const { claim } = await (await registerCarrier(cookie, company.id)).json();
+		await db.insert(tables.provider).values({
+			id: "acme-sky",
+			name: "Old Acme",
+			description: "Kept",
+			color: "#123456",
+			status: "inactive",
+		});
+		const read = async () =>
+			await db.query.provider.findFirst({ where: { id: { eq: "acme-sky" } } });
+		const before = await read();
+
+		const approved = await app.request(
+			`/admin/airside/claims/${claim.id}/approve`,
+			json(cookie),
+		);
+		expect(approved.status).toBe(200);
+		expect(await read()).toEqual({
+			...before,
+			status: "active",
+			updatedAt: expect.any(Date),
+		});
+	});
+
 	// Upstream for custom-carrier smoke tests: answers a basic completion for
 	// the keys in `workingKeys`, 401 for anything else.
 	function stubCarrierUpstream(workingKeys: Set<string>) {
@@ -7638,6 +7668,105 @@ describe("airside provider portal", () => {
 			expect(emailUtils.sendTransactionalEmail).toHaveBeenCalledTimes(2);
 		},
 	);
+
+	it("adds an existing account to the crew once its email is verified", async () => {
+		vi.stubEnv("HOSTED", "true");
+		await setUserEmail("ops@mistral.ai");
+		const company = await createCompany(cookie);
+		const teammateCookie = await createSecondUser("pilot@mistral.ai");
+		const teammateCompanies = async () => {
+			const response = await app.request("/airside/companies", {
+				headers: { Cookie: teammateCookie },
+			});
+			return ((await response.json()) as { companies: unknown[] }).companies;
+		};
+		await db
+			.update(tables.user)
+			.set({ emailVerified: false })
+			.where(eq(tables.user.email, "pilot@mistral.ai"));
+
+		const invited = await app.request(
+			`/airside/companies/${company.id}/members`,
+			json(cookie, { email: "pilot@mistral.ai" }),
+		);
+
+		expect(invited.status).toBe(201);
+		expect(await invited.json()).toMatchObject({
+			member: null,
+			invite: { email: "pilot@mistral.ai" },
+		});
+		expect(emailUtils.sendTransactionalEmail).toHaveBeenCalledWith(
+			expect.objectContaining({
+				to: "pilot@mistral.ai",
+				text: expect.stringMatching(
+					/Sign in and verify your email[^]*\/login[^]*Reset its password first[^]*\/forgot-password/,
+				),
+			}),
+		);
+		expect(await teammateCompanies()).toHaveLength(0);
+
+		const { secret } = await apiAuth.$context;
+		const token = await createEmailVerificationToken(
+			secret,
+			"pilot@mistral.ai",
+		);
+		const confirmed = await app.request(`/auth/verify-email?token=${token}`);
+		expect(confirmed.status).toBe(200);
+		expect(await teammateCompanies()).toHaveLength(1);
+	});
+
+	describe("crew invites on a self-hosted install", () => {
+		beforeEach(async () => {
+			vi.stubEnv("HOSTED", undefined);
+			vi.stubEnv("ADMIN_VIEWER_EMAILS", "tower@mistral.ai");
+			await setUserEmail("ops@mistral.ai");
+		});
+
+		const createUnverifiedUser = async (email: string) => {
+			const teammateCookie = await createSecondUser(email);
+			await db
+				.update(tables.user)
+				.set({ emailVerified: false })
+				.where(eq(tables.user.email, email));
+			return teammateCookie;
+		};
+
+		it.each([
+			["pilot@mistral.ai", true],
+			["tower@mistral.ai", false],
+		])("adds the account of %s at once: %s", async (email, joins) => {
+			const company = await createCompany(cookie);
+			await createUnverifiedUser(email);
+
+			const invited = await app.request(
+				`/airside/companies/${company.id}/members`,
+				json(cookie, { email }),
+			);
+
+			expect(invited.status).toBe(201);
+			const { member, invite } = await invited.json();
+			expect(member?.email).toBe(joins ? email : undefined);
+			expect(invite?.email).toBe(joins ? undefined : email);
+		});
+
+		it.each([
+			["pilot@mistral.ai", 1],
+			["tower@mistral.ai", 0],
+		])("settles an earlier invite of %s: %i", async (email, count) => {
+			const company = await createCompany(cookie);
+			await app.request(
+				`/airside/companies/${company.id}/members`,
+				json(cookie, { email }),
+			);
+			const teammateCookie = await createUnverifiedUser(email);
+
+			const response = await app.request("/airside/companies", {
+				headers: { Cookie: teammateCookie },
+			});
+
+			expect((await response.json()).companies).toHaveLength(count);
+		});
+	});
 
 	it("manages the crew: invites, cap, domain rule, removal", async () => {
 		await setUserEmail("ops@mistral.ai");

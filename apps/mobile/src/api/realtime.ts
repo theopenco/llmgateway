@@ -3,8 +3,8 @@ import { config } from "@/config";
 
 import { models as catalogue } from "@llmgateway/models";
 
-import type { CatalogModel } from "@/components/ProviderOptions";
 import type { paths } from "@/lib/api/gateway";
+import type { CatalogModel } from "@/lib/models";
 import type { ProviderModelMapping } from "@llmgateway/models";
 
 type SessionRequest = NonNullable<

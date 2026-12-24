@@ -130,12 +130,21 @@ export async function getContentFilterFocusOrganizations(
 	window: ContentFilterViolationsWindow,
 	usedProvider: string,
 	usedModel?: string,
+	sort: ContentFilterViolationsSort = "rate",
 ) {
 	const $api = await createServerApiClient();
 	const { data, error, response } = await $api.GET(
 		"/admin/content-filter/violations/organizations",
 		{
-			params: { query: { window, usedProvider, usedModel } },
+			params: {
+				query: {
+					window,
+					usedProvider,
+					usedModel,
+					// This table has no ranking by violation count.
+					sort: sort === "violations" ? "rate" : sort,
+				},
+			},
 		},
 	);
 	if (isSessionRejected(response)) {

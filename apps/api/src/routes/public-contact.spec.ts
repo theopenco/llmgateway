@@ -1,12 +1,17 @@
-import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
+import { redisClient } from "@/auth/config.js";
 import { app } from "@/index.js";
-import { signEnterpriseContactToken } from "@/lib/enterprise-contact.js";
+import {
+	ENTERPRISE_CONTACT_CONFIRM_SUBJECT,
+	signEnterpriseContactToken,
+} from "@/lib/enterprise-contact.js";
 import * as discord from "@/utils/discord.js";
 import * as emailUtils from "@/utils/email.js";
 import * as rateLimit from "@/utils/public-rate-limit.js";
 
-import { db, eq, tables } from "@llmgateway/db";
+import { db, eq, sql, tables } from "@llmgateway/db";
+import { logger } from "@llmgateway/logger";
 
 import type * as sharedEmail from "@llmgateway/shared/email";
 import type { MockInstance } from "vitest";
@@ -263,4 +268,240 @@ test("a forged, expired or rejected link cannot book a call", async () => {
 	expect((await confirm(signEnterpriseContactToken(row!.id))).status).toBe(400);
 
 	expect(send).not.toHaveBeenCalled();
+});
+
+describe("what the server logs", () => {
+	// A deliverable domain, so production mode really hands the mail over.
+	const lead = {
+		name: "Leadname Probe",
+		email: "lead.probe@acme-inquiry.dev",
+		country: "DE",
+		size: "51-200",
+		message: "Privatemessage about our rollout",
+	};
+	const quoted = `${lead.name} <${lead.email}>: ${lead.message}`;
+	const rejection = {
+		data: null,
+		error: { name: "validation_error", statusCode: 422, message: quoted },
+	};
+
+	/** Everything an argument carries, error messages and causes included. */
+	const flatten = (value: unknown): unknown =>
+		value && typeof value === "object"
+			? Object.fromEntries(
+					Object.getOwnPropertyNames(value).map((key) => [
+						key,
+						flatten((value as Record<string, unknown>)[key]),
+					]),
+				)
+			: value;
+	let lines: unknown[][];
+	const said = (message: string) =>
+		lines.filter(([text]) => text === message).map(([, detail]) => detail);
+
+	beforeEach(() => {
+		vi.mocked(rateLimit.consumeRateLimit).mockRestore();
+		vi.mocked(discord.notifyEnterpriseContact).mockRestore();
+		sendTransactionalEmail.mockRestore();
+		vi.stubEnv("NODE_ENV", "production");
+		vi.stubEnv("GATEWAY_API_KEY_HASH_SECRET", "contact-log-test-secret");
+		vi.stubEnv(
+			"DISCORD_ENTERPRISE_NOTIFICATION_URL",
+			"https://discord.invalid",
+		);
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async () => new Response(null, { status: 204 })),
+		);
+		lines = [];
+		for (const level of ["debug", "info", "warn", "error"] as const) {
+			vi.spyOn(logger, level).mockImplementation((...args: unknown[]) => {
+				lines.push(args);
+			});
+		}
+	});
+
+	afterEach(async () => {
+		vi.unstubAllEnvs();
+		vi.unstubAllGlobals();
+		await db.execute(sql`DROP FUNCTION IF EXISTS refuse_inquiry() CASCADE`);
+		await db
+			.delete(tables.enterpriseContactSubmission)
+			.where(eq(tables.enterpriseContactSubmission.email, lead.email));
+		const keys = await redisClient.keys("*contact_*rate_limit:*");
+		keys.push(...(await redisClient.keys("enterprise_contact_confirmation:*")));
+		if (keys.length > 0) {
+			await redisClient.del(...keys);
+		}
+	});
+
+	const post = async (path: string, body: object) =>
+		await app.request(`/public/contact/enterprise${path}`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify(body),
+		});
+	const stored = async () =>
+		(await db.query.enterpriseContactSubmission.findFirst({
+			where: { email: lead.email },
+		}))!;
+	const confirmLead = async () => {
+		await post("", lead);
+		const { id } = await stored();
+		await post("/confirm", { token: signEnterpriseContactToken(id) });
+		// The Discord message is not awaited by the request.
+		await vi.waitFor(() => expect(fetch).toHaveBeenCalled());
+		await new Promise((resolve) => setTimeout(resolve, 20));
+	};
+
+	const cases: [string, string, () => Promise<unknown>][] = [
+		["success", "Transactional email sent successfully", confirmLead],
+		[
+			"success outside production",
+			"Email content (not sent in non-production)",
+			async () => {
+				vi.stubEnv("NODE_ENV", "development");
+				await post("", lead);
+			},
+		],
+		[
+			"an address on a reserved domain",
+			"Skipping transactional email to reserved domain",
+			async () => {
+				const email = "lead.probe@acme.example";
+				await post("", { ...lead, email });
+				await db
+					.delete(tables.enterpriseContactSubmission)
+					.where(eq(tables.enterpriseContactSubmission.email, email));
+			},
+		],
+		[
+			"an inquiry that cannot be stored",
+			"Failed to persist enterprise contact submission",
+			async () => {
+				await db.execute(
+					sql.raw(`CREATE FUNCTION refuse_inquiry() RETURNS trigger AS $$
+						BEGIN RAISE EXCEPTION 'refused %', NEW; END $$ LANGUAGE plpgsql`),
+				);
+				await db.execute(
+					sql.raw(`CREATE TRIGGER refuse_inquiry
+						BEFORE INSERT ON enterprise_contact_submission
+						FOR EACH ROW EXECUTE FUNCTION refuse_inquiry()`),
+				);
+				expect((await post("", lead)).status).toBe(500);
+			},
+		],
+		[
+			"a confirmation the mail service refuses",
+			"Failed to send enterprise contact confirmation",
+			async () => {
+				send.mockResolvedValue(rejection);
+				expect((await post("", lead)).status).toBe(500);
+			},
+		],
+		[
+			"a confirmation that cannot be sent",
+			"Failed to send transactional email",
+			async () => {
+				send.mockRejectedValue(new Error(quoted));
+				expect((await post("", lead)).status).toBe(500);
+			},
+		],
+		[
+			"a sales email the mail service refuses",
+			"Failed to send enterprise contact email",
+			async () => {
+				await post("", lead);
+				const { id } = await stored();
+				send.mockResolvedValue(rejection);
+				await post("/confirm", { token: signEnterpriseContactToken(id) });
+				expect((await stored()).spamFilterStatus).toBe("delivery_failed");
+			},
+		],
+		[
+			"a sales email that cannot be sent",
+			"Failed to send enterprise contact email",
+			async () => {
+				await post("", lead);
+				const { id } = await stored();
+				send.mockRejectedValue(new Error(quoted));
+				await post("/confirm", { token: signEnterpriseContactToken(id) });
+				expect((await stored()).spamFilterStatus).toBe("delivery_failed");
+			},
+		],
+		[
+			"a Discord message that is refused",
+			"Failed to send Discord notification",
+			async () => {
+				vi.stubGlobal(
+					"fetch",
+					vi.fn(async () => new Response(quoted, { status: 400 })),
+				);
+				await confirmLead();
+			},
+		],
+		[
+			"a rate limit check that fails",
+			"Public rate limit check failed",
+			async () => {
+				// Redis errors carry the command and its arguments.
+				vi.spyOn(redisClient, "eval").mockImplementation(async (...args) => {
+					throw Object.assign(new Error("OOM"), {
+						command: { name: "eval", args },
+					});
+				});
+				await post("", lead);
+			},
+		],
+	];
+
+	test.each(cases)(
+		"holds nothing the visitor typed: %s",
+		async (_name, message, run) => {
+			await run();
+			expect(said(message).length).toBeGreaterThan(0);
+			const text = JSON.stringify(lines.map(flatten)).toLowerCase();
+			for (const typed of [
+				"lead.probe",
+				lead.name,
+				lead.message,
+				ENTERPRISE_CONTACT_CONFIRM_SUBJECT,
+			]) {
+				expect(text).not.toContain(typed.toLowerCase());
+			}
+		},
+	);
+
+	test("keeps the status of a refused Discord message", async () => {
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async () => new Response(quoted, { status: 400 })),
+		);
+		await confirmLead();
+		expect(said("Failed to send Discord notification")).toEqual([
+			{ error: "Error", status: 400 },
+		]);
+	});
+
+	test("keeps what a failure is traced by", async () => {
+		await post("", lead);
+		const { id: submissionId } = await stored();
+		expect(said("Transactional email sent successfully")).toEqual([
+			expect.objectContaining({
+				kind: "enterprise_contact_confirmation",
+				submissionId,
+				messageId: "email-id",
+			}),
+		]);
+		send.mockResolvedValue(rejection);
+		await post("/confirm", { token: signEnterpriseContactToken(submissionId) });
+		expect(said("Failed to send enterprise contact email")).toEqual([
+			{
+				submissionId,
+				error: "EmailRejectedError",
+				code: "validation_error",
+				status: 422,
+			},
+		]);
+	});
 });

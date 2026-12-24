@@ -61,6 +61,30 @@ export function staticCatalogueHasActiveMapping(
 	return staticCatalogueMapsModel(providerId, modelName, { activeOnly: true });
 }
 
+/**
+ * Create a carrier's provider row, or bring back one the catalogue sync
+ * deactivated. An existing row keeps its other fields. The separate UPDATE
+ * leaves an active row unlocked, which ON CONFLICT DO UPDATE would not.
+ */
+export async function activateAirsideProvider(
+	values: Pick<
+		typeof tables.provider.$inferInsert,
+		"id" | "name" | "description"
+	>,
+	tx: CatalogueTransaction,
+): Promise<void> {
+	await tx.insert(tables.provider).values(values).onConflictDoNothing();
+	await tx
+		.update(tables.provider)
+		.set({ status: "active" })
+		.where(
+			and(
+				eq(tables.provider.id, values.id),
+				eq(tables.provider.status, "inactive"),
+			),
+		);
+}
+
 export async function materializeAirsideModel(
 	model: DraftModelRow,
 	filing: FilingPrices,
@@ -69,14 +93,10 @@ export async function materializeAirsideModel(
 	const upsert = async (tx: CatalogueTransaction) => {
 		// The worker sync normally creates provider rows at boot; make the
 		// materialization self-sufficient for fresh installs and tests.
-		await tx
-			.insert(tables.provider)
-			.values({
-				id: model.providerId,
-				name: model.providerId,
-				description: "",
-			})
-			.onConflictDoNothing();
+		await activateAirsideProvider(
+			{ id: model.providerId, name: model.providerId, description: "" },
+			tx,
+		);
 		// Existence reads gate FK-dependent writes: a cached answer (cdb caches
 		// select-builder queries) can outlive an uncached delete and skip the
 		// insert the mapping rows depend on.

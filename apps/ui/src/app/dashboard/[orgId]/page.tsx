@@ -3,12 +3,16 @@ import { redirect } from "next/navigation";
 import { getLastUsedProjectId } from "@/lib/last-used-project-server";
 import { getOrgProjects } from "@/lib/server-api";
 
+import { carrySignupMethod } from "@llmgateway/shared/signup-method";
+
 interface OrgPageProps {
 	params: Promise<{ orgId: string }>;
+	searchParams: Promise<{ signup_method?: string | string[] }>;
 }
 
-export default async function OrgPage({ params }: OrgPageProps) {
+export default async function OrgPage({ params, searchParams }: OrgPageProps) {
 	const { orgId } = await params;
+	const { signup_method: signupMethod } = await searchParams;
 
 	// Fetch projects for this organization
 	const projectsData = await getOrgProjects(orgId);
@@ -37,7 +41,12 @@ export default async function OrgPage({ params }: OrgPageProps) {
 				: projects[0].id;
 
 		// Redirect to the selected project
-		redirect(`/dashboard/${orgId}/${defaultProjectId}`);
+		redirect(
+			carrySignupMethod(
+				`/dashboard/${orgId}/${defaultProjectId}`,
+				signupMethod,
+			),
+		);
 	}
 
 	// If no projects found, show a message or redirect to create project

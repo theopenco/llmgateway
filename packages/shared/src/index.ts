@@ -30,6 +30,18 @@ export {
 } from "./csv.js";
 
 export {
+	bodyContainsNul,
+	checkedBodyType,
+	JSON_DEPTH_MESSAGE,
+	jsonContainsNul,
+	jsonExceedsDepth,
+	MAX_JSON_DEPTH,
+	NUL_CHARACTER_MESSAGE,
+	toStorableJson,
+	toStorableRow,
+} from "./storable-text.js";
+
+export {
 	AUTO_TOP_UP_DEFAULT_AMOUNT,
 	AUTO_TOP_UP_DEFAULT_THRESHOLD,
 	calculateFees,
@@ -298,9 +310,14 @@ export {
 } from "./onboarding.js";
 
 export {
+	ADDITIONAL_BLOCK_GROUP_NAMES,
+	BLOCK_GROUP_CATEGORIES,
+	BLOCK_GROUP_RULE_PREFIXES,
+	CONTENT_FILTER_ADDITIONAL_BLOCK_GROUPS,
 	CONTENT_FILTER_BLOCK_GROUPS,
 	CONTENT_FILTER_CLASSIFIERS,
 	CONTENT_FILTER_CSAM_CATEGORY,
+	CONTENT_FILTER_FALLBACK_MODES,
 	CONTENT_FILTER_INTERNAL_SCOPES,
 	CONTENT_FILTER_SETTING_ID,
 	contentFilterSettingsSchema,
@@ -311,7 +328,10 @@ export {
 	euContentFilterSettingsInputSchema,
 	GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE,
 	GATEWAY_CONTENT_FILTER_MESSAGE,
+	getContentFilterCategoryAdditionalGroup,
 	getContentFilterCategoryGroup,
+	getContentFilterGroupCoverage,
+	getContentFilterRuleAdditionalGroup,
 	getContentFilterRuleGroup,
 	getGatewayContentFilterMessage,
 	INTERNAL_CLASSIFIER_MODEL,
@@ -319,8 +339,10 @@ export {
 	parseContentFilterSettings,
 	parseEuContentFilterSettings,
 	toEuContentFilterSettings,
+	type ContentFilterAdditionalBlockGroup,
 	type ContentFilterBlockGroup,
 	type ContentFilterClassifier,
+	type ContentFilterFallbackMode,
 	type ContentFilterInternalScope,
 	type ContentFilterSettings,
 	type EuContentFilterSettingsInput,

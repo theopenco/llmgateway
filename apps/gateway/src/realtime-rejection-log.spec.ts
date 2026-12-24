@@ -129,6 +129,13 @@ describe("realtime rejection logs", () => {
 		expect(response.requestId).toBe(log.requestId);
 	});
 
+	test("refuses a NUL character in the query", async () => {
+		const response = await upgrade("test-token", `model=${model}%00`);
+		expect(response.status).toBe(400);
+		expect(response.body).toContain("NUL character");
+		await readLog();
+	});
+
 	test("logs an upgrade from an account under review", async () => {
 		await db
 			.update(tables.organization)
