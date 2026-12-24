@@ -41,6 +41,11 @@
 			"import": "./dist/image-generation-config.js",
 			"default": "./dist/image-generation-config.js"
 		},
+		"./knowledge-file": {
+			"types": "./dist/knowledge-file.d.ts",
+			"import": "./dist/knowledge-file.js",
+			"default": "./dist/knowledge-file.js"
+		},
 		"./image-dimensions": {
 			"types": "./dist/image-dimensions.d.ts",
 			"import": "./dist/image-dimensions.js",
@@ -149,6 +154,11 @@
 			"types": "./dist/api-key-hash.d.ts",
 			"import": "./dist/api-key-hash.js",
 			"default": "./dist/api-key-hash.js"
+		},
+		"./email-comparison": {
+			"types": "./dist/email-comparison.d.ts",
+			"import": "./dist/email-comparison.js",
+			"default": "./dist/email-comparison.js"
 		},
 		"./parse-env-list": {
 			"types": "./dist/parse-env-list.d.ts",

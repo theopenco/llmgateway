@@ -8,7 +8,6 @@ import {
 	checkReferralAllowed,
 	checkReferrerEligibility,
 	clawBackReferralEarnings,
-	normalizeEmailForComparison,
 } from "./referral-eligibility.js";
 
 const REFERRER_ORG = "ref-elig-referrer";
@@ -74,20 +73,6 @@ async function seedReferrer(opts: {
 }
 
 const newUser = (email: string) => ({ id: NEW_USER_ID, email });
-
-describe("normalizeEmailForComparison", () => {
-	test("collapses gmail dots, plus tags and googlemail", () => {
-		expect(normalizeEmailForComparison("Jo.Hn+abuse@GoogleMail.com")).toBe(
-			"john@gmail.com",
-		);
-	});
-
-	test("keeps dots for other domains but drops plus tags", () => {
-		expect(normalizeEmailForComparison("jo.hn+x@acme.test")).toBe(
-			"jo.hn@acme.test",
-		);
-	});
-});
 
 describe("referral eligibility", () => {
 	beforeEach(async () => {
