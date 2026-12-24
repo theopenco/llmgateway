@@ -52,6 +52,7 @@ interface MemberRemoval {
 	userId: string;
 	source: RemovalSource;
 	removedAt: Date;
+	/** Not set for a removal that only the audit log has. */
 	externalIdHash?: string | null;
 	reportedAt?: Date | null;
 }
@@ -172,19 +173,10 @@ export async function recordMemberRemoval(
 		columns: { id: true, email: true },
 	});
 	for (const { id, email } of invites) {
-		const isTo = (hashes: string[]) =>
-			getMailboxLookupHashes(email).some((hash) => hashes.includes(hash));
-		const isCurrent = isTo(current);
-		if (isCurrent || isTo(known.mailboxHashes)) {
+		if (getMailboxLookupHashes(email).some((hash) => current.includes(hash))) {
 			await tx
 				.update(tables.organizationInvite)
-				.set(
-					isCurrent
-						? { status: "revoked" }
-						: // To who has a former address of theirs now. It stays open, so it
-							// counts as one from after the removal.
-							{ createdAt: databaseNow },
-				)
+				.set({ status: "revoked" })
 				.where(eq(tables.organizationInvite.id, id));
 		}
 	}
@@ -282,9 +274,27 @@ export async function findMemberRemoval(
 		return null;
 	}
 	const invites = await findInvites(organizationId, person, database);
-	return invites.some((invite) => invite.createdAt >= removal.removedAt)
+	return invites.some((invite) => letsReturn(invite, person, removal))
 		? null
 		: removal;
+}
+
+/**
+ * Whether an invitation to an address of the person lets them in despite the
+ * removal. One from before it does not for the removed person, but it does for
+ * somebody else who has the address now. A removal that only the audit log has
+ * revoked no invitation, so then only a later one does.
+ */
+export function letsReturn(
+	invite: { createdAt: Date },
+	person: Person,
+	removal: MemberRemoval,
+): boolean {
+	const isOwn =
+		removal.userId === person.id ||
+		removal.externalIdHash === undefined ||
+		getOwnIdHashes(person).includes(removal.externalIdHash ?? "");
+	return !isOwn || invite.createdAt >= removal.removedAt;
 }
 
 /**
@@ -345,12 +355,13 @@ export async function endMemberRemoval(
 	}
 	const { organizationMemberHistory: row } = tables;
 	await saveMemberHistory(tx, {
-		// Not its directory id, which can be somebody else's.
 		source: removal.source,
 		removedAt: removal.removedAt,
 		organizationId,
 		userId: person.id,
 		...getStoredAddresses(person),
+		// What they came with; that of the removal can be somebody else's.
+		externalIdHash: getOwnIdHashes(person)[0],
 	});
 	await tx
 		.update(row)
@@ -453,7 +464,10 @@ export async function savePushedIdentity(
 		const [member] = await tx
 			.select({ externalId: membership.scimExternalId })
 			.from(membership)
-			.where(isMembership);
+			.innerJoin(tables.user, eq(tables.user.id, membership.userId))
+			.where(isMembership)
+			// Deleting the account waits, or has ended the membership.
+			.for("key share", { of: tables.user });
 		if (!member) {
 			return false;
 		}

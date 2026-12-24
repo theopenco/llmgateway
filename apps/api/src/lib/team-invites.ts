@@ -7,6 +7,7 @@ import {
 	endMemberRemoval,
 	findInvites,
 	getMemberRemoval,
+	letsReturn,
 	MemberRemovedError,
 	readAuditedHistory,
 	type Account,
@@ -144,7 +145,7 @@ export async function acceptPendingInvitesForUser(
 					user,
 					history,
 				);
-				if (removal && invite.createdAt < removal.removedAt) {
+				if (removal && !letsReturn(invite, user, removal)) {
 					continue;
 				}
 

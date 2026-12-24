@@ -1051,6 +1051,104 @@ describe("return of a removed member", () => {
 		expect((await membership())?.role).toBe("admin");
 	});
 
+	// Each way an address of Jane's login becomes a former one of the directory.
+	const outdated = {
+		"PUT of a new address": async () => {
+			identity = newEmail;
+			await syncs.PUT();
+			await invite();
+			identity = email;
+			await syncs.PUT();
+		},
+		"PATCH of userName": async () => {
+			identity = newEmail;
+			await scim("PUT", "/jane", { ...payload(), userName: email });
+			await invite();
+			await patchJane({
+				op: "replace",
+				path: "userName",
+				value: personalEmail,
+			});
+			identity = email;
+		},
+	};
+
+	test.each(
+		(Object.keys(outdated) as (keyof typeof outdated)[]).flatMap((way) => [
+			[way, "is removed"] as const,
+			[way, "is removed and then deactivated"] as const,
+		]),
+	)(
+		"an earlier invitation is not for who had the address (%s, %s)",
+		async (way, then) => {
+			await configure("SSO");
+			await createAccount();
+			await signIns.SSO();
+			await outdated[way]();
+			await removeOnTeamPage();
+			if (then !== "is removed") {
+				await scim("PUT", "/jane", { active: false });
+			}
+
+			identity = newEmail;
+			await returns["SSO login"]();
+			expect(await isMember("jane")).toBe(false);
+
+			lastingId = "";
+			await db
+				.insert(tables.user)
+				.values({ id: "john", email: newEmail, emailVerified: true });
+			await signIns.SSO();
+			expect((await membership())?.role).toBe("admin");
+			expect(await isMember("jane")).toBe(false);
+		},
+	);
+
+	test.each([
+		["Team page", true],
+		["Team page", false],
+		["directory", true],
+		["directory", false],
+	])(
+		"an earlier invitation is not for the directory's id of a removed person (%s, active: %s)",
+		async (removedBy, active) => {
+			await configure("SSO");
+			await createAccount();
+			await outdated["PUT of a new address"]();
+			await pushJane();
+			if (removedBy === "directory") {
+				await scim("PUT", "/jane", { active: false });
+			} else {
+				await removeOnTeamPage();
+			}
+			await deleteAccount(email);
+			identity = newEmail;
+			const push = await scim("POST", "", { ...payload(), externalId, active });
+			const isRejected = active && removedBy === "Team page";
+			expect(push.status).toBe(isRejected ? 409 : 201);
+			// The directory may add again whom it removed, without the invitation.
+			expect((await membership())?.role).toBe(
+				active && !isRejected ? "developer" : undefined,
+			);
+		},
+	);
+
+	test("an earlier invitation does not count without a stored removal", async () => {
+		await configure("SSO");
+		await createAccount();
+		await signIns.SSO();
+		await removeOnTeamPage();
+		// An earlier release left the invitation open and stored no removal.
+		await db.delete(tables.organizationMemberHistory);
+		await invite();
+		await db
+			.update(tables.organizationInvite)
+			.set({ createdAt: new Date(Date.now() - EIGHT_DAYS_MS) });
+		await deleteAccount(email);
+		await signIns.SSO();
+		await expectOutside();
+	});
+
 	// Runs the same random events of Jane with and without a colleague who has a
 	// former main address of hers.
 	test.each(Array.from({ length: 12 }, (_, seed) => seed))(
@@ -1531,6 +1629,27 @@ describe("return of a removed member", () => {
 		},
 	);
 
+	test.each(["is a member", "left"])(
+		"a return with a new account counts for the directory's id when the person %s",
+		async (now) => {
+			await configure("SSO");
+			await createAccount();
+			await renamed.POST();
+			await removeOnTeamPage();
+			identity = newEmail;
+			await invite();
+			expect((await renamed.POST()).status).toBe(201);
+			if (now === "left") {
+				const member = await membership();
+				await db
+					.delete(tables.userOrganization)
+					.where(eq(tables.userOrganization.id, member!.id));
+			}
+			identity = `jane.third@${DOMAIN}`;
+			expect((await renamed.POST()).status).toBe(201);
+		},
+	);
+
 	test("a return with a new account counts for the next one, too", async () => {
 		await removeMember("Google");
 		for (const invited of [true, false]) {
@@ -1953,6 +2072,25 @@ describe("return of a removed member", () => {
 		expect(await deleting).toBe(true);
 		expect(await signedUp()).toBe(0);
 		expect(await removals()).toHaveLength(1);
+	});
+
+	test("a push does not add to the history of an account that is being deleted", async () => {
+		await createAccount();
+		await syncs.POST();
+		let pushing: Promise<Response> | undefined;
+		await db.transaction(async (tx) => {
+			await tx
+				.select({ id: tables.user.id })
+				.from(tables.user)
+				.where(eq(tables.user.id, "jane"))
+				.for("update");
+			await tx.delete(tables.organizationMemberHistory);
+			pushing = Promise.resolve(syncs.POST());
+			await waitForBlockedQuery();
+			await tx.delete(tables.user).where(eq(tables.user.id, "jane"));
+		});
+		await pushing;
+		expect(await removals()).toEqual([]);
 	});
 
 	test("only the history of a removed member outlives the account", async () => {
