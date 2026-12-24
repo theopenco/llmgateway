@@ -3,11 +3,7 @@ import { generateText, tool } from "ai";
 import { bodyLimit } from "hono/body-limit";
 import { HTTPException } from "hono/http-exception";
 
-import {
-	ExtractedTextTooLongError,
-	extractFileText,
-	InvalidPdfError,
-} from "@/lib/file-extract.js";
+import { extractFileText, InvalidPdfError } from "@/lib/file-extract.js";
 import { chunkText, cosineSimilarity, embedTexts } from "@/lib/rag.js";
 import { createRoute } from "@/utils/create-route.js";
 import { buildOrgHistoryFilter } from "@/utils/org-history-filter.js";
@@ -25,6 +21,7 @@ import {
 	getClientIpFromContext,
 	getIpRateLimitBucket,
 } from "@llmgateway/shared/client-ip";
+import { knowledgeFileRefusal } from "@llmgateway/shared/knowledge-file";
 import { LOUNGE_SOURCE } from "@llmgateway/shared/lounge-source";
 
 import type { ServerTypes } from "@/vars.js";
@@ -96,8 +93,7 @@ const uploadFileSchema = z
 		mimeType: z.string().trim().min(1).max(255),
 		// Plain text content, for text-based files read client-side.
 		content: z.string().min(1).max(MAX_FILE_CONTENT_CHARS).optional(),
-		// Raw file bytes for binary formats (PDF, Excel); text is extracted
-		// server-side.
+		// Raw file bytes for binary formats (PDF); text is extracted server-side.
 		contentBase64: z.string().min(1).max(MAX_UPLOAD_BASE64_CHARS).optional(),
 	})
 	.refine(
@@ -127,6 +123,16 @@ const retrieveSchema = z.object({
 	query: z.string().trim().min(1).max(10_000),
 	topK: z.number().int().min(1).max(MAX_TOP_K).optional(),
 });
+
+function assertSupportedFile(
+	file: { name: string; mimeType: string },
+	bytes?: Buffer,
+) {
+	const message = knowledgeFileRefusal(file.name, file.mimeType, bytes);
+	if (message) {
+		throw new HTTPException(400, { message });
+	}
+}
 
 function formatProject(
 	project: {
@@ -589,24 +595,21 @@ chatProjects.openapi(uploadFile, async (c) => {
 	// Again: the project can change while the body is read.
 	await assertProjectTakesFile(id, user.id);
 
+	assertSupportedFile(body);
+
 	let textContent: string;
 	let fileSize: number;
 	if (body.contentBase64 !== undefined) {
 		const buffer = Buffer.from(body.contentBase64, "base64");
+		assertSupportedFile(body, buffer);
 		fileSize = buffer.length;
 		try {
-			const extracted = await extractFileText(
-				body.name,
-				body.mimeType,
-				buffer,
-				MAX_FILE_CONTENT_CHARS,
-			);
+			const extracted = await extractFileText(body.name, body.mimeType, buffer);
 			// PDF text can hold NUL characters, which text columns refuse.
 			textContent = extracted.replaceAll("\0", "");
 		} catch (error) {
 			throw new HTTPException(400, {
 				message:
-					error instanceof ExtractedTextTooLongError ||
 					error instanceof InvalidPdfError
 						? error.message
 						: `Could not extract text from ${body.name}`,
@@ -619,7 +622,9 @@ chatProjects.openapi(uploadFile, async (c) => {
 		}
 	} else {
 		textContent = body.content!;
-		fileSize = Buffer.byteLength(textContent, "utf8");
+		const buffer = Buffer.from(textContent, "utf8");
+		assertSupportedFile(body, buffer);
+		fileSize = buffer.length;
 	}
 
 	const chunks = chunkText(textContent);
