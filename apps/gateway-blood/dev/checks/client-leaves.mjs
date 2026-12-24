@@ -144,6 +144,7 @@ const shapes = {
 			res.end(first + chunk({}, "stop") + usage + "data: [DONE]\n\n");
 		},
 	],
+	"stream, a choice that failed": say(first, chunk({}, "error")),
 	"stream, counts in between": say(
 		chunk({ content: "hi" }, null, {
 			usage: { prompt_tokens: 9, completion_tokens: 7, total_tokens: 16 },

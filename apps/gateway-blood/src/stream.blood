@@ -262,6 +262,9 @@ pub fn Stream.for_route(req: gateway.types.ChatRequest, route: gateway.types.Rou
 /// Whether the answer has begun: something came that is more than a greeting.
 pub fn Stream.has_begun(s: Stream) -> bool { s.opened }
 
+/// Whether a choice has ended in failure.
+pub fn Stream.has_failed(s: Stream) -> bool { s.failed_reason is .Some(_) }
+
 /// Whether the upstream ended its stream with `[DONE]`.
 pub fn Stream.is_done(s: Stream) -> bool { s.saw_done }
 

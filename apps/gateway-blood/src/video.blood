@@ -866,7 +866,7 @@ pub fn sweep(mut r: gateway.server.Reactor, f: u64) needs { std.sys.Net, std.sys
         read_failed(mut r, f)
     } else if is_connecting && waited > r.cfg.connect_timeout_ms.to_i64() {
         on_address(mut r, f, false)
-    } else if is_counting && waited > PATIENCE_MS {
+    } else if is_counting && !r.flights[f].is_over && waited > PATIENCE_MS {
         on_counted(mut r, f, false)
     }
 }

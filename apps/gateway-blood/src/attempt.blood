@@ -1161,7 +1161,14 @@ priv fn cancel(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) 
 pub fn client_gone(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     gateway.ending.release(mut r, mut c)
     if c.step is .HandOver { return false }
-    if c.step is .Upstream { cancel(mut r, mut c, f) }
+    if c.step is .Upstream && c.attempt.stream.has_failed() {
+        // A choice that failed makes a failure of the stream, also when its client leaves before the end.
+        let l = r.flights[f].link
+        if l != gateway.server.NONE { gateway.server.drop_link(mut r, l) }
+        on_events_end(mut r, mut c, f)
+    } else if c.step is .Upstream {
+        cancel(mut r, mut c, f)
+    }
     true
 }
 

@@ -174,6 +174,10 @@ WORKDIR /app/apps/gateway-blood
 RUN node scripts/export-catalogue.mjs
 RUN blood pkg fetch && blood build gateway.main -o bin/gateway
 
+# Its tests, which no image needs
+FROM gateway-blood-builder AS gateway-blood-test
+RUN blood test
+
 FROM debian:12-slim AS runtime
 
 # Install base runtime dependencies

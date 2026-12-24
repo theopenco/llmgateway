@@ -61,8 +61,8 @@ new catalogue field turns a model off here instead of breaking it.
 
 ## Run it
 
-Needs macOS or Linux, Blood 0.0.22, and `apps/gateway` built. The target `gateway-blood` of `infra/split.dockerfile`
-builds an image.
+Needs macOS or Linux (there with Clang 16 or newer), Blood 0.0.22, and `apps/gateway` built. The target
+`gateway-blood` of `infra/split.dockerfile` builds an image.
 
 ```sh
 node scripts/export-catalogue.mjs              # writes catalogue.json from packages/models
