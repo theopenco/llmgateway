@@ -3,8 +3,18 @@ import {
 	EnterpriseSeatLimitError,
 	withEnterpriseSeatForOrganization,
 } from "@/lib/enterprise-seats.js";
+import {
+	endMemberRemoval,
+	findInvites,
+	getMemberRemoval,
+	letsReturn,
+	MemberRemovedError,
+	readAuditedHistory,
+	type Account,
+} from "@/lib/member-removals.js";
 import { licenseSeatDetail, notifyOrgLimit } from "@/lib/org-limit-alerts.js";
 import { resolveSeatLimit } from "@/lib/seat-limit.js";
+import { isEmailOnOrganizationDomains } from "@/lib/sso-domains.js";
 import { recomputeUserTeam } from "@/lib/sso-teams.js";
 
 import { logAuditEvent } from "@llmgateway/audit";
@@ -20,6 +30,33 @@ import { hasOrganizationEnterpriseFeature } from "@llmgateway/shared/enterprise-
 import { isProjectScopedRole } from "@llmgateway/shared/organization-roles";
 
 /**
+ * Accepts the organization's invites to a confirmed address of the person: that
+ * of their account, of the login they use now, or one their directory has for
+ * them on the organization's verified domains.
+ */
+export async function acceptOrganizationInvites(
+	organizationId: string,
+	person: Account,
+): Promise<void> {
+	const account = await db.query.user.findFirst({
+		where: { id: { eq: person.id } },
+		columns: { emailVerified: true },
+	});
+	const confirmed = [
+		person.loginEmail,
+		...(account?.emailVerified ? [person.email.toLowerCase()] : []),
+	];
+	for (const { email } of await findInvites(organizationId, person)) {
+		if (
+			confirmed.includes(email) ||
+			(await isEmailOnOrganizationDomains(email, organizationId))
+		) {
+			await acceptPendingInvitesForUser(person, { organizationId, email });
+		}
+	}
+}
+
+/**
  * Accept every pending, non-expired organization invite matching the user's
  * email: create the org membership (and project grants for developer invites)
  * and mark the invite accepted.
@@ -32,12 +69,14 @@ import { isProjectScopedRole } from "@llmgateway/shared/organization-roles";
  *
  * Errors are logged per invite instead of propagating — invite acceptance must
  * never break sign-in or provisioning.
+ *
+ * With a `target`, only that organization's invites to that address are.
  */
-export async function acceptPendingInvitesForUser(user: {
-	id: string;
-	email: string;
-}): Promise<void> {
-	const email = user.email.trim().toLowerCase();
+export async function acceptPendingInvitesForUser(
+	user: Account,
+	target?: { organizationId: string; email: string },
+): Promise<void> {
+	const email = target?.email ?? user.email.trim().toLowerCase();
 	if (!email) {
 		return;
 	}
@@ -46,6 +85,7 @@ export async function acceptPendingInvitesForUser(user: {
 		where: {
 			email: { eq: email },
 			status: { eq: "pending" },
+			...(target ? { organizationId: { eq: target.organizationId } } : {}),
 		},
 		with: {
 			organization: true,
@@ -99,6 +139,16 @@ export async function acceptPendingInvitesForUser(user: {
 			}
 
 			if (!existingMembership) {
+				const history = await readAuditedHistory(invite.organizationId, user);
+				const removal = await getMemberRemoval(
+					invite.organizationId,
+					user,
+					history,
+				);
+				if (removal && !letsReturn(invite, user, removal)) {
+					continue;
+				}
+
 				const currentMembers = await db.query.userOrganization.findMany({
 					where: { organizationId: { eq: invite.organizationId } },
 					columns: { id: true },
@@ -126,15 +176,17 @@ export async function acceptPendingInvitesForUser(user: {
 				const [membership] = await withEnterpriseSeatForOrganization(
 					invite.organizationId,
 					user.id,
-					async (tx) =>
-						await tx
+					async (tx) => {
+						await endMemberRemoval(tx, invite.organizationId, user, history);
+						return await tx
 							.insert(tables.userOrganization)
 							.values({
 								userId: user.id,
 								organizationId: invite.organizationId,
 								role: invite.role,
 							})
-							.returning({ id: tables.userOrganization.id }),
+							.returning({ id: tables.userOrganization.id });
+					},
 				);
 
 				if (isProjectScopedRole(invite.role) && invite.projectIds?.length) {
@@ -188,8 +240,11 @@ export async function acceptPendingInvitesForUser(user: {
 				},
 			});
 		} catch (error) {
-			// The organization was torn down while this invite waited on it.
-			if (error instanceof DeletedOrganizationError) {
+			// The organization was torn down, or the person removed, meanwhile.
+			if (
+				error instanceof DeletedOrganizationError ||
+				error instanceof MemberRemovedError
+			) {
 				continue;
 			}
 			if (error instanceof EnterpriseSeatLimitError) {

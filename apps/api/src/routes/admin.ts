@@ -70,6 +70,7 @@ import {
 	errorTimelineSchema,
 	resolveMappingErrorWindow,
 } from "@/lib/mapping-error-shapes.js";
+import { deleteMemberRemovals } from "@/lib/member-removals.js";
 import { modeSplitFields } from "@/lib/mode-split.js";
 import {
 	getModelErrorRateAlertsSettings,
@@ -10593,7 +10594,7 @@ admin.openapi(setOrganizationStatusRoute, async (c) => {
 		status === "deleted" ? await cancelOrganizationSubscriptions(org) : [];
 
 	const updateOrganization = async (
-		executor: Pick<typeof db, "insert" | "select" | "update">,
+		executor: Pick<typeof db, "insert" | "select" | "update" | "delete">,
 	): Promise<void> => {
 		// Lifted only through the review queue, which audits the decision. The
 		// case decides, not the stored reason: a block overwrites that, and it
@@ -10615,6 +10616,9 @@ admin.openapi(setOrganizationStatusRoute, async (c) => {
 				...(status === "deleted" ? getCancelledOrganizationPlanState() : {}),
 			})
 			.where(eq(tables.organization.id, orgId));
+		if (status === "deleted") {
+			await deleteMemberRemovals(executor, orgId);
+		}
 	};
 
 	try {
@@ -10792,14 +10796,17 @@ async function blockSoleMemberOrganizations(
 
 		const cancelledSubscriptionIds = await cancelOrganizationSubscriptions(org);
 
-		await db
-			.update(tables.organization)
-			.set({
-				status: "deleted",
-				blockReason,
-				...getCancelledOrganizationPlanState(),
-			})
-			.where(eq(tables.organization.id, org.id));
+		await db.transaction(async (tx) => {
+			await tx
+				.update(tables.organization)
+				.set({
+					status: "deleted",
+					blockReason,
+					...getCancelledOrganizationPlanState(),
+				})
+				.where(eq(tables.organization.id, org.id));
+			await deleteMemberRemovals(tx, org.id);
+		});
 
 		await invalidateOrganizationsCache([org.id]);
 
@@ -10901,6 +10908,8 @@ async function blockOrganizationById(
 				.delete(tables.session)
 				.where(inArray(tables.session.userId, memberUserIds));
 		}
+		// Address changes lock the user before the removals, too.
+		await deleteMemberRemovals(tx, orgId);
 
 		return blocked?.credits ?? org.credits;
 	});
