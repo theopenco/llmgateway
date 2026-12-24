@@ -385,9 +385,10 @@ import {
 import { buildRoutingAttempt } from "./tools/build-routing-attempt.js";
 import {
 	canceledStreamOutputTokens,
+	type ImageReport,
 	measureStreamedOutput,
+	nextImageReport,
 	nextStreamedOutputCount,
-	outputCoveredByReport,
 	type StreamedOutputCount,
 } from "./tools/canceled-stream-output-tokens.js";
 import {
@@ -13074,6 +13075,7 @@ chat.openapi(completions, async (c) => {
 				let promptTokens = null;
 				let completionTokens: number | null = null;
 				let lastOutputCount: StreamedOutputCount | null = null;
+				let imageReport: ImageReport | null = null;
 				const tokensPerImage = () =>
 					resolveByResolution(
 						getUsedProviderMapping()?.imageOutputTokensByResolution,
@@ -13087,6 +13089,7 @@ chat.openapi(completions, async (c) => {
 						imageCount: outputImageCount,
 						imageByteSize,
 						tokensPerImage: tokensPerImage(),
+						imageReport,
 					});
 				let totalTokens = null;
 				let reasoningTokens: number | null = null;
@@ -13098,8 +13101,6 @@ chat.openapi(completions, async (c) => {
 				let cachedAudioInputTokens: number | null = null;
 				let imageInputTokens: number | null = null;
 				let imageOutputTokens: number | null = null;
-				// The delivered image tokens that imageOutputTokens covers.
-				let countedImageTokens = 0;
 				let streamingToolCalls:
 					| (ToolCall & { index?: number; _contentBlockIndex?: number })[]
 					| null = null;
@@ -14568,13 +14569,26 @@ chat.openapi(completions, async (c) => {
 								if (usage.completionTokens !== null) {
 									completionTokens = usage.completionTokens;
 								}
-								// The event's own output was added above, so it is covered.
-								const covered = outputCoveredByReport(
-									streamedOutput(),
-									usage.imageOutputTokens,
-									tokensPerImage(),
-								);
+								if (usage.imageOutputTokens !== null) {
+									imageOutputTokens = usage.imageOutputTokens;
+									imageReport = nextImageReport(
+										imageReport,
+										usage.imageOutputTokens,
+										outputImageCount,
+										tokensPerImage(),
+										Object.values(
+											getUsedProviderMapping()?.imageOutputTokensByResolution ??
+												{},
+										),
+									);
+								}
 								if (usage.reportedCompletionTokens !== null) {
+									// The event's own output was added above, so it is covered,
+									// except images beyond the image tokens it reports.
+									const covered = streamedOutput();
+									if (usage.imageOutputTokens !== null) {
+										covered.imageTokens = usage.imageOutputTokens;
+									}
 									lastOutputCount = nextStreamedOutputCount(
 										lastOutputCount,
 										{
@@ -14611,10 +14625,6 @@ chat.openapi(completions, async (c) => {
 								}
 								if (usage.imageInputTokens !== null) {
 									imageInputTokens = usage.imageInputTokens;
-								}
-								if (usage.imageOutputTokens !== null) {
-									imageOutputTokens = usage.imageOutputTokens;
-									countedImageTokens = covered.imageTokens;
 								}
 								if (
 									usage.totalTokens === null &&
@@ -14933,8 +14943,8 @@ chat.openapi(completions, async (c) => {
 
 					if (canceled) {
 						const delivered = streamedOutput();
-						if (imageOutputTokens !== null) {
-							imageOutputTokens += delivered.imageTokens - countedImageTokens;
+						if (imageReport) {
+							imageOutputTokens = delivered.imageTokens;
 						}
 						const outputTokens = canceledStreamOutputTokens({
 							lastCount: lastOutputCount,
