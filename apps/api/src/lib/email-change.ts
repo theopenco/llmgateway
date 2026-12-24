@@ -13,6 +13,7 @@ import {
 	isReservedDomain,
 } from "@/auth/signup-domain-guard.js";
 import { flagUserIfAbusiveIp } from "@/lib/account-risk.js";
+import { recordEmailChange } from "@/lib/member-removals.js";
 import {
 	hasRecentProviderSignIn,
 	PROVIDER_SIGN_IN_PROOF_MINUTES,
@@ -412,6 +413,7 @@ export async function confirmEmailChange(
 				.update(tables.user)
 				.set({ email: change.newEmail, emailVerified: true })
 				.where(eq(tables.user.id, change.userId));
+			await recordEmailChange(tx, user, change.newEmail);
 			await tx
 				.delete(tables.session)
 				.where(eq(tables.session.userId, change.userId));

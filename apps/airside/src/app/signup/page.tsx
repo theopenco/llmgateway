@@ -5,6 +5,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { Loader2 } from "lucide-react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
+import posthog from "posthog-js";
 import { useState } from "react";
 import { useForm, useWatch } from "react-hook-form";
 import { toast } from "sonner";
@@ -25,6 +26,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { useUser } from "@/hooks/useUser";
 import { useAuth } from "@/lib/auth-client";
+import { useAppConfig } from "@/lib/config";
 
 const formSchema = z.object({
 	name: z.string().min(2, { message: "Please enter your name" }),
@@ -42,6 +44,7 @@ function SignupForm() {
 	const router = useRouter();
 	const [isLoading, setIsLoading] = useState(false);
 	const { signUp } = useAuth();
+	const { posthogKey } = useAppConfig();
 
 	useUser({ redirectTo: "/onboarding", redirectWhen: "authenticated" });
 
@@ -68,6 +71,9 @@ function SignupForm() {
 				return;
 			}
 			queryClient.clear();
+			if (posthogKey) {
+				posthog.capture("signup_completed", { method: "email" });
+			}
 			toast.success(
 				"Welcome aboard. Check your inbox to verify your email — claiming a carrier requires it.",
 			);

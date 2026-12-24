@@ -160,6 +160,11 @@
 			"import": "./dist/api-key-hash.js",
 			"default": "./dist/api-key-hash.js"
 		},
+		"./email-comparison": {
+			"types": "./dist/email-comparison.d.ts",
+			"import": "./dist/email-comparison.js",
+			"default": "./dist/email-comparison.js"
+		},
 		"./parse-env-list": {
 			"types": "./dist/parse-env-list.d.ts",
 			"import": "./dist/parse-env-list.js",
@@ -273,6 +278,11 @@
 			"types": "./dist/log-retention.d.ts",
 			"import": "./dist/log-retention.js",
 			"default": "./dist/log-retention.js"
+		},
+		"./provider-errors": {
+			"types": "./dist/provider-errors/index.d.ts",
+			"import": "./dist/provider-errors/index.js",
+			"default": "./dist/provider-errors/index.js"
 		},
 		"./routing-telemetry": {
 			"types": "./dist/routing-telemetry.d.ts",
@@ -438,6 +448,16 @@
 			"types": "./dist/posthog-lazy.d.ts",
 			"import": "./dist/posthog-lazy.js",
 			"default": "./dist/posthog-lazy.js"
+		},
+		"./signup-method": {
+			"types": "./dist/signup-method.d.ts",
+			"import": "./dist/signup-method.js",
+			"default": "./dist/signup-method.js"
+		},
+		"./use-signup-method": {
+			"types": "./dist/use-signup-method.d.ts",
+			"import": "./dist/use-signup-method.js",
+			"default": "./dist/use-signup-method.js"
 		}
 	},
 	"module": "./dist/index.js",

@@ -23,7 +23,11 @@ import {
 } from "@/hooks/useStudioModelUrl";
 import { useUser } from "@/hooks/useUser";
 import { getModelAudioConfig } from "@/lib/audio-gen";
-import { initialAudioModels, voiceForModel } from "@/lib/audio-models";
+import {
+	initialAudioModels,
+	matchVoice,
+	voiceForModel,
+} from "@/lib/audio-models";
 import { playgroundProjectHeaders } from "@/lib/constants";
 import {
 	chatPlanCreditErrorMessage,
@@ -316,12 +320,12 @@ export default function AudioPageClient({
 			const savedVoice =
 				item.models.find((m) => m.modelId === selection[0])?.voice ??
 				item.voice;
-			if (
+			const restoredVoice =
 				savedVoice &&
 				selection[0] &&
-				configFor(selection[0]).voices.includes(savedVoice)
-			) {
-				setVoice(savedVoice);
+				matchVoice(savedVoice, configFor(selection[0]).voices);
+			if (restoredVoice) {
+				setVoice(restoredVoice);
 			}
 		},
 		[availableModels, selectedModels, configFor, restoreModels],
@@ -331,9 +335,7 @@ export default function AudioPageClient({
 	// deps would clobber the user's explicit selection on every re-render.
 	useEffect(() => {
 		const config = primaryConfig;
-		if (!config.voices.includes(voice)) {
-			setVoice(config.defaultVoice);
-		}
+		setVoice((current) => voiceForModel(current, config));
 		if (!config.availableFormats.includes(audioFormat)) {
 			setAudioFormat(config.defaultFormat);
 		}

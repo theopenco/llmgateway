@@ -1,4 +1,5 @@
 import {
+	isKeyHealthy,
 	isTrackedKeyHealthy,
 	reportTrackedKeyError,
 	reportTrackedKeySuccess,
@@ -13,6 +14,7 @@ import {
 import {
 	getProviderDefaultBaseUrl,
 	readProviderKey,
+	recordInternalCredentialCall,
 } from "@llmgateway/actions";
 import { logger } from "@llmgateway/logger";
 import {
@@ -21,11 +23,15 @@ import {
 	type ProviderId,
 } from "@llmgateway/models";
 
+import { getFinishReasonFromError } from "./get-finish-reason-from-error.js";
 import { getEnvKeyCount, getProviderEnv } from "./get-provider-env.js";
 
+import type { InternalCredentialCallOutcome } from "@llmgateway/actions";
 import type { InferSelectModel, tables } from "@llmgateway/db";
 
 type ManagedKeyRow = InferSelectModel<typeof tables.providerKey>;
+
+const ENV_CREDENTIAL_ID_PREFIX = "env:";
 
 export interface ContentFilterCredential {
 	/**
@@ -116,12 +122,17 @@ async function hasInternalOnlyCredential(
  *
  * Always the base credential, never the enterprise-plan env override: this is
  * our own safety filter, not the organization's inference.
+ *
+ * `spreadPastIds` (the `spreadModerationKeys` setting) gives the eligible
+ * credentials equal turns, passing over these rate-limited ones while a healthy
+ * one is free.
  */
 export async function resolveContentFilterCredential(
 	provider: ProviderId,
 	path: string,
 	selectionScope: string,
 	avoidIds: ReadonlySet<string> = new Set(),
+	options: { spreadPastIds?: ReadonlySet<string> } = {},
 ): Promise<ContentFilterCredential> {
 	const defaultBaseUrl = getProviderDefaultBaseUrl(provider) ?? "";
 	const buildUrl = (baseUrl: string) => `${baseUrl.replace(/\/+$/, "")}${path}`;
@@ -139,6 +150,7 @@ export async function resolveContentFilterCredential(
 			selectionScope,
 			excludedKeyIds,
 			rotateEveryCall: true,
+			spreadEvenly: options.spreadPastIds !== undefined,
 			traffic: "internal",
 			filter,
 		});
@@ -154,7 +166,7 @@ export async function resolveContentFilterCredential(
 	const envCredential = (
 		env: ReturnType<typeof getProviderEnv>,
 	): ContentFilterCredential => ({
-		id: `env:${env.configIndex}`,
+		id: `${ENV_CREDENTIAL_ID_PREFIX}${env.configIndex}`,
 		providerToken: env.token,
 		url: buildUrl(
 			getProviderEnvValue(provider, "baseUrl", env.configIndex) ??
@@ -172,17 +184,58 @@ export async function resolveContentFilterCredential(
 		? getEnvKeyCount(getProviderEnvVar(provider))
 		: 0;
 	const envStart = readsEnvironment ? envRotation++ : 0;
+	const findFreeEnv = (
+		excluded: ReadonlySet<string>,
+	): ContentFilterCredential | undefined => {
+		const envVarName = getProviderEnvVar(provider);
+		const free = Array.from({ length: envCount }, (_, index) => index).filter(
+			(index) =>
+				!excluded.has(`env:${index}`) &&
+				envVarName !== undefined &&
+				isKeyHealthy(envVarName, index, selectionScope),
+		);
+		return free.length > 0
+			? envCredential(
+					getProviderEnv(provider, {
+						configIndex: free[envStart % free.length],
+					}),
+				)
+			: undefined;
+	};
 	const findEnv = (
 		excluded: ReadonlySet<string>,
 	): ContentFilterCredential | undefined => {
 		for (let offset = 0; offset < envCount; offset++) {
 			const configIndex = (envStart + offset) % envCount;
-			if (!excluded.has(`env:${configIndex}`)) {
+			if (!excluded.has(`${ENV_CREDENTIAL_ID_PREFIX}${configIndex}`)) {
 				return envCredential(getProviderEnv(provider, { configIndex }));
 			}
 		}
 		return undefined;
 	};
+
+	if (options.spreadPastIds?.size) {
+		const limited = new Set([
+			...avoidIds,
+			...cooling,
+			...options.spreadPastIds,
+		]);
+		const free =
+			(await findManaged(
+				limited,
+				(key) => isInternalOnlyManagedKey(key) && isTrackedKeyHealthy(key.id),
+			)) ??
+			(await findManaged(
+				limited,
+				(key) =>
+					!isInternalOnlyManagedKey(key) &&
+					isTrackedKeyHealthy(key.id, selectionScope),
+			)) ??
+			findFreeEnv(limited);
+		if (free) {
+			return free;
+		}
+	}
 
 	if (hasInternalOnly) {
 		for (const healthyOnly of [true, false]) {
@@ -226,18 +279,68 @@ export async function resolveContentFilterCredential(
 	);
 }
 
+/** The outcome of a call, split like the finish reason of a customer request. */
+function internalCallOutcome(
+	status: number,
+	errorText?: string,
+): InternalCredentialCallOutcome {
+	if (status >= 200 && status < 300) {
+		return "ok";
+	}
+	if (status === 0) {
+		return "upstream_error";
+	}
+	switch (getFinishReasonFromError(status, errorText)) {
+		case "client_error":
+			return "client_error";
+		case "upstream_error":
+			return "upstream_error";
+		// The provider refused the content, which is an answer, not a failure.
+		case "content_filter":
+			return "ok";
+		default:
+			return "gateway_error";
+	}
+}
+
 /**
- * Track the health of an internal-only credential from the calls it serves.
- * Customer traffic does this for a shared one; without it a revoked
- * internal-only credential would keep being picked and every check would fail.
- * A 429 only starts a cooldown. `status` 0 is a network error or timeout.
+ * Count one upstream attempt of a call the gateway made for itself, for the
+ * credential dashboard. `status` 0 is a network error or timeout. Call it
+ * directly for an attempt that must not affect the credential's health.
+ */
+export function countInternalCall(
+	{ id }: Pick<ContentFilterCredential, "id">,
+	model: string,
+	status: number,
+	errorText?: string,
+): void {
+	if (id.startsWith(ENV_CREDENTIAL_ID_PREFIX)) {
+		return;
+	}
+	void recordInternalCredentialCall({
+		providerKeyId: id,
+		model,
+		outcome: internalCallOutcome(status, errorText),
+	});
+}
+
+/**
+ * Report the upstream answer to a call the gateway made for itself. `status` 0
+ * is a network error or timeout.
+ *
+ * Every managed credential gets the call counted under `model`. An internal-only one also has its
+ * health tracked: customer traffic does that for a shared one, and without it
+ * a revoked internal-only credential would keep being picked and every check
+ * would fail. A 429 only starts a cooldown.
  */
 export function reportContentFilterCredentialResult(
 	credential: Pick<ContentFilterCredential, "id" | "internalOnly">,
+	model: string,
 	status: number,
 	errorText?: string,
 ): void {
 	const { id, internalOnly } = credential;
+	countInternalCall(credential, model, status, errorText);
 	if (!internalOnly) {
 		return;
 	}

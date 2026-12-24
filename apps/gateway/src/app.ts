@@ -45,6 +45,7 @@ import { imagesRoute } from "./images/route.js";
 import { airsideInference } from "./internal/airside-inference.js";
 import { keyRoute } from "./key/route.js";
 import { backpressureMiddleware } from "./lib/backpressure.js";
+import { isRequestBodyAbort } from "./lib/client-abort.js";
 import {
 	CodedHTTPException,
 	renderGatewayError,
@@ -297,9 +298,12 @@ app.onError((error, c) => {
 		return renderGatewayError(c, 504, "Gateway Timeout");
 	}
 
-	// Handle client disconnection (AbortError) - the client closed the
-	// connection before the response was sent. Not an application error.
-	if (error instanceof Error && error.name === "AbortError") {
+	// Handle client disconnection - the client closed the connection before the
+	// response was sent, or before its body was read. Not an application error.
+	if (
+		(error instanceof Error && error.name === "AbortError") ||
+		isRequestBodyAbort(error, c.req.raw.signal)
+	) {
 		logger.info("Request aborted by client", {
 			message: error.message,
 			path: c.req.path,

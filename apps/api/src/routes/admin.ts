@@ -70,6 +70,7 @@ import {
 	errorTimelineSchema,
 	resolveMappingErrorWindow,
 } from "@/lib/mapping-error-shapes.js";
+import { deleteMemberRemovals } from "@/lib/member-removals.js";
 import { modeSplitFields } from "@/lib/mode-split.js";
 import {
 	getModelErrorRateAlertsSettings,
@@ -204,6 +205,7 @@ import {
 	MIN_BULK_BLOCK_SEARCH_LENGTH,
 	CONTENT_FILTER_CLASSIFIERS,
 	CONTENT_FILTER_FALLBACK_MODES,
+	CONTENT_FILTER_ADDITIONAL_BLOCK_GROUPS,
 	CONTENT_FILTER_BLOCK_GROUPS,
 	CONTENT_FILTER_INTERNAL_SCOPES,
 	CHILD_SAFETY_MIN_THRESHOLD,
@@ -220,6 +222,8 @@ import {
 	isValidSystemBannerLink,
 	LOG_ERROR_TYPES,
 	modelErrorRateAlertsSettingsSchema,
+	MODERATION_MODEL_ID,
+	MODERATION_PROVIDER_ID,
 	parseUsedModel,
 	resolveTrustTierOverride,
 	SYSTEM_BANNER_SEVERITIES,
@@ -6362,6 +6366,23 @@ const deleteOrganizationRateLimit = createRoute({
 	},
 });
 
+/**
+ * {@link validateProviderAndModel}, plus the moderation model: it is outside
+ * the catalogue, but `/v1/moderations` is rate limited under its id.
+ */
+async function validateRateLimitTarget(
+	provider: string | null,
+	model: string | null,
+): Promise<{ error?: string }> {
+	if (
+		model === MODERATION_MODEL_ID &&
+		(provider === null || provider === MODERATION_PROVIDER_ID)
+	) {
+		return {};
+	}
+	return await validateProviderAndModel(provider, model);
+}
+
 type RateLimitType = z.infer<typeof rateLimitSchema>["limitType"];
 
 // Each row carries one window; the others stay null.
@@ -6441,7 +6462,7 @@ async function updateRateLimit(
 
 			const provider = body.provider ?? null;
 			const model = body.model ?? null;
-			const validation = await validateProviderAndModel(provider, model);
+			const validation = await validateRateLimitTarget(provider, model);
 			if (validation.error) {
 				throw new HTTPException(400, { message: validation.error });
 			}
@@ -6492,7 +6513,7 @@ admin.openapi(createGlobalRateLimit, async (c) => {
 	const model = body.model ?? null;
 
 	// Validate provider/model
-	const validation = await validateProviderAndModel(provider, model);
+	const validation = await validateRateLimitTarget(provider, model);
 	if (validation.error) {
 		throw new HTTPException(400, { message: validation.error });
 	}
@@ -6716,9 +6737,13 @@ const contentFilterSettingsResponseSchema = z
 		decidingFailureFallbackGroups: z.array(z.enum(CONTENT_FILTER_BLOCK_GROUPS)),
 		internalScope: z.enum(CONTENT_FILTER_INTERNAL_SCOPES),
 		openaiScope: z.enum(CONTENT_FILTER_INTERNAL_SCOPES),
+		spreadModerationKeys: z.boolean(),
 		moderateImages: z.boolean(),
 		moderateEmbeddings: z.boolean(),
 		blockGroups: z.array(z.enum(CONTENT_FILTER_BLOCK_GROUPS)).nullable(),
+		additionalBlockGroups: z.array(
+			z.enum(CONTENT_FILTER_ADDITIONAL_BLOCK_GROUPS),
+		),
 		csamScoreThreshold: z.number(),
 		// Null: same as `csamScoreThreshold`.
 		csamBlockScoreThreshold: z.number().nullable(),
@@ -6774,11 +6799,15 @@ const updateContentFilterSettingsRoute = createRoute({
 					schema: contentFilterSettingsSchema.extend({
 						devPassEnforceProviderIds: z.array(z.string()).optional(),
 						moderateEmbeddings: z.boolean().optional(),
+						spreadModerationKeys: z.boolean().optional(),
 						decidingFailureFallback: z
 							.enum(CONTENT_FILTER_FALLBACK_MODES)
 							.optional(),
 						decidingFailureFallbackGroups: z
 							.array(z.enum(CONTENT_FILTER_BLOCK_GROUPS))
+							.optional(),
+						additionalBlockGroups: z
+							.array(z.enum(CONTENT_FILTER_ADDITIONAL_BLOCK_GROUPS))
 							.optional(),
 						preserveFlaggedPayloadsEnterprise: z.boolean().optional(),
 						preserveFlaggedGroups: z
@@ -6836,9 +6865,11 @@ function contentFilterSettingsResponse(settings: ContentFilterSettings) {
 		decidingFailureFallbackGroups: settings.decidingFailureFallbackGroups,
 		internalScope: settings.internalScope,
 		openaiScope: settings.openaiScope,
+		spreadModerationKeys: settings.spreadModerationKeys,
 		moderateImages: settings.moderateImages,
 		moderateEmbeddings: settings.moderateEmbeddings,
 		blockGroups: settings.blockGroups,
+		additionalBlockGroups: settings.additionalBlockGroups,
 		csamScoreThreshold: settings.csamScoreThreshold,
 		csamBlockScoreThreshold: settings.csamBlockScoreThreshold ?? null,
 		lowTrustImageMinorsThreshold: settings.lowTrustImageMinorsThreshold ?? null,
@@ -6873,11 +6904,15 @@ admin.openapi(updateContentFilterSettingsRoute, async (c) => {
 		devPassEnforceProviderIds:
 			input.devPassEnforceProviderIds ?? stored.devPassEnforceProviderIds,
 		moderateEmbeddings: input.moderateEmbeddings ?? stored.moderateEmbeddings,
+		spreadModerationKeys:
+			input.spreadModerationKeys ?? stored.spreadModerationKeys,
 		decidingFailureFallback:
 			input.decidingFailureFallback ?? stored.decidingFailureFallback,
 		decidingFailureFallbackGroups:
 			input.decidingFailureFallbackGroups ??
 			stored.decidingFailureFallbackGroups,
+		additionalBlockGroups:
+			input.additionalBlockGroups ?? stored.additionalBlockGroups,
 		preserveFlaggedPayloadsEnterprise:
 			input.preserveFlaggedPayloadsEnterprise ??
 			stored.preserveFlaggedPayloadsEnterprise,
@@ -7730,7 +7765,7 @@ admin.openapi(createOrganizationRateLimit, async (c) => {
 	}
 
 	// Validate provider/model
-	const validation = await validateProviderAndModel(provider, model);
+	const validation = await validateRateLimitTarget(provider, model);
 	if (validation.error) {
 		throw new HTTPException(400, { message: validation.error });
 	}
@@ -7877,7 +7912,21 @@ const getAvailableRateLimitOptions = createRoute({
 });
 
 admin.openapi(getAvailableRateLimitOptions, async (c) => {
-	return c.json(await getProviderModelOptions());
+	const options = await getProviderModelOptions();
+	return c.json({
+		...options,
+		mappings: [
+			...options.mappings,
+			{
+				providerId: MODERATION_PROVIDER_ID,
+				providerName: "OpenAI",
+				modelId: MODERATION_MODEL_ID,
+				modelName: "OpenAI Moderation",
+				family: "openai",
+				source: "catalogue" as const,
+			},
+		],
+	});
 });
 
 // ==================== Provider & Model Stats ====================
@@ -10571,7 +10620,7 @@ admin.openapi(setOrganizationStatusRoute, async (c) => {
 		status === "deleted" ? await cancelOrganizationSubscriptions(org) : [];
 
 	const updateOrganization = async (
-		executor: Pick<typeof db, "insert" | "select" | "update">,
+		executor: Pick<typeof db, "insert" | "select" | "update" | "delete">,
 	): Promise<void> => {
 		// Lifted only through the review queue, which audits the decision. The
 		// case decides, not the stored reason: a block overwrites that, and it
@@ -10593,6 +10642,9 @@ admin.openapi(setOrganizationStatusRoute, async (c) => {
 				...(status === "deleted" ? getCancelledOrganizationPlanState() : {}),
 			})
 			.where(eq(tables.organization.id, orgId));
+		if (status === "deleted") {
+			await deleteMemberRemovals(executor, orgId);
+		}
 	};
 
 	try {
@@ -10770,14 +10822,17 @@ async function blockSoleMemberOrganizations(
 
 		const cancelledSubscriptionIds = await cancelOrganizationSubscriptions(org);
 
-		await db
-			.update(tables.organization)
-			.set({
-				status: "deleted",
-				blockReason,
-				...getCancelledOrganizationPlanState(),
-			})
-			.where(eq(tables.organization.id, org.id));
+		await db.transaction(async (tx) => {
+			await tx
+				.update(tables.organization)
+				.set({
+					status: "deleted",
+					blockReason,
+					...getCancelledOrganizationPlanState(),
+				})
+				.where(eq(tables.organization.id, org.id));
+			await deleteMemberRemovals(tx, org.id);
+		});
 
 		await invalidateOrganizationsCache([org.id]);
 
@@ -10879,6 +10934,8 @@ async function blockOrganizationById(
 				.delete(tables.session)
 				.where(inArray(tables.session.userId, memberUserIds));
 		}
+		// Address changes lock the user before the removals, too.
+		await deleteMemberRemovals(tx, orgId);
 
 		return blocked?.credits ?? org.credits;
 	});

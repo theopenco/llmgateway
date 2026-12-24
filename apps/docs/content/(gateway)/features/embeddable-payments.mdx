@@ -105,6 +105,15 @@ already spent is not clawed back, and the margin claw-back stops at your unpaid
 margin balance, which never goes below zero. Each partial refund is booked on
 its own.
 
+### Disputes and fraud
+
+You carry the losses from end-user payments that are disputed or fraudulent: the
+payment amount and the dispute fee, not only your margin on that payment. We stay
+the merchant of record and can refund a problem payment early, to reduce the risk
+of a dispute. If an end-user is unhappy or a payment looks wrong to you, email
+[contact@llmgateway.io](mailto:contact@llmgateway.io) right away. See section 4 of
+the [Terms of Use](https://llmgateway.io/legal/terms).
+
 <Callout type="warn">
 	We can only send a receipt to an address we have. Mint sessions with
 	`customer: { externalId: "user_123", email: "user@example.com" }` — a bare
@@ -361,6 +370,10 @@ const { url } = await lg.connect.createOnboardingLink({
 const status = await lg.connect.status(); // { onboarded, payoutsEnabled, marginBalance }
 const payout = await lg.connect.payout(); // transfer the accrued margin out
 ```
+
+Payouts, automatic ones included, are made only while the organization is active and not under review. During a review the margin stays on its balance. Pay out the remaining margin before deleting the organization; afterwards it can no longer be paid out.
+
+If Stripe does not confirm a transfer, `payout()` fails with `502` and the amount stays reserved. The payout is then retried for up to 23 hours while payouts are allowed. After about a day it is checked with Stripe: if the transfer was made, the payout is completed, otherwise the amount returns to the margin balance.
 
 ## Security model
 

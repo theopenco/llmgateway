@@ -10,6 +10,7 @@
 		"api-ping": "tsx src/api-ping.ts",
 		"benchmark-model": "pnpm --filter @llmgateway/benchmarks benchmark",
 		"backfill-child-safety-stats": "tsx src/backfill-child-safety-stats.ts",
+		"backfill-member-removals": "tsx src/backfill-member-removals.ts",
 		"backfill-refund-descriptions": "tsx src/backfill-refund-descriptions.ts",
 		"backfill-stripe-refunds": "tsx src/backfill-stripe-refunds.ts",
 		"backfill-subscription-refunds": "tsx src/backfill-subscription-refunds.ts",

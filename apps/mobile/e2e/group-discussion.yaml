@@ -26,6 +26,7 @@ appId: io.llmgateway.lounge
 - tapOn:
     point: 50%, 12%
 - tapOn: "New discussion"
+- tapOn: "Start over"
 - tapOn:
     id: "field-discussion-topic"
 - inputText: ${output.stopTopic}
