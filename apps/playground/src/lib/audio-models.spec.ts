@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import {
 	initialAudioModels,
+	matchVoice,
 	speechModels,
 	voiceForModel,
 } from "./audio-models";
@@ -101,5 +102,16 @@ describe("voiceForModel", () => {
 		const config = { voices: ["alloy", "nova"], defaultVoice: "alloy" };
 		expect(voiceForModel("Serena", config)).toBe("alloy");
 		expect(voiceForModel("Serena", { voices: [], defaultVoice: "" })).toBe("");
+	});
+});
+
+describe("matchVoice", () => {
+	it("returns the model's own spelling, preferring an exact match", () => {
+		expect(matchVoice("serena", ["Vivian", "Serena"])).toBe("Serena");
+		expect(matchVoice("serena", ["Serena", "serena"])).toBe("serena");
+	});
+
+	it("returns nothing for a voice the model lacks", () => {
+		expect(matchVoice("alloy", ["Vivian", "Serena"])).toBeUndefined();
 	});
 });
