@@ -526,4 +526,35 @@ describe("provider errors on customer log reads", () => {
 			.where(eq(tables.log.id, "pe-log"));
 		expect(stored).toMatchObject({ errorDetails: RAW_DETAILS, ...payloads });
 	});
+
+	test.each(["neutral", "customerText"])(
+		"admin search and expected errors do not match the video marker: %s",
+		async (word) => {
+			const responseText = `Quoted ,"customerText":"stored" by ${ACCOUNT}`;
+			await seedLog({
+				errorDetails: {
+					...VIDEO_ERROR,
+					responseText,
+					customerText: "neutral",
+				},
+			});
+			const mapping = "model=openai/gpt-4o-mini&provider=openai";
+			const sampled = async (query = "") =>
+				JSON.parse(
+					await getText(`/admin/unstable-mappings/errors?${mapping}${query}`),
+				).sampledErrors;
+			const matches = word === "customerText" ? 1 : 0;
+
+			// The provider's own text still matches, also when it holds the word.
+			expect(await sampled(`&errorMessage=${ACCOUNT}`)).toBe(1);
+			expect(await sampled("&errorMessage=stored")).toBe(1);
+			expect(await sampled(`&errorMessage=${word}`)).toBe(matches);
+			await db.insert(tables.ignoredErrorMatcher).values({ pattern: word });
+			try {
+				expect(await sampled()).toBe(1 - matches);
+			} finally {
+				await db.delete(tables.ignoredErrorMatcher);
+			}
+		},
+	);
 });
