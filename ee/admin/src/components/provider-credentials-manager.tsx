@@ -186,9 +186,11 @@ const ANY_REGION = "__any__";
  */
 const ALL_PROVIDERS = "__all__";
 
-type VariantCounts = Record<Variant, number>;
+/** Credentials covering each kind, and how many there are: one can cover several. */
+type VariantCounts = Record<Variant | "total", number>;
 
 const NO_CREDENTIALS: VariantCounts = {
+	total: 0,
 	default: 0,
 	enterprise: 0,
 	plans: 0,
@@ -213,10 +215,6 @@ const MODEL_KIND_LABELS: Record<ProviderModelKind, string> = {
 	video: "Video models",
 	decision: "Decision models",
 };
-
-function totalOf(counts: VariantCounts): number {
-	return counts.default + counts.enterprise + counts.plans;
-}
 
 interface ProviderCredentialsManagerProps {
 	credentials: ProviderCredential[];
@@ -937,12 +935,10 @@ export function ProviderCredentialsManager({
 			) {
 				continue;
 			}
-			const current = counts.get(credential.provider) ?? {
-				default: 0,
-				enterprise: 0,
-				plans: 0,
+			const next = {
+				...(counts.get(credential.provider) ?? NO_CREDENTIALS),
 			};
-			const next = { ...current };
+			next.total += 1;
 			for (const kind of credential.audience ?? [credential.variant]) {
 				next[kind] += 1;
 			}
@@ -2217,7 +2213,7 @@ function CredentialDialog({
 	const providerOptions = useMemo(
 		() =>
 			catalog.map((entry) => {
-				const count = totalOf(credentialCounts.get(entry.id) ?? NO_CREDENTIALS);
+				const count = credentialCounts.get(entry.id)?.total ?? 0;
 				return {
 					value: entry.id,
 					label: entry.name,
@@ -2260,6 +2256,7 @@ function CredentialDialog({
 		}
 		if (audience?.length === 0) {
 			setError("Select at least one kind of organization.");
+			document.getElementById(`audience-${VARIANT_ORDER[0]}`)?.focus();
 			return;
 		}
 		const parsedRateLimits = parseProviderKeyRateLimitInputs(rateLimits);
@@ -2586,6 +2583,8 @@ function CredentialDialog({
 											<Checkbox
 												id={`audience-${kind}`}
 												checked={audience.includes(kind)}
+												aria-invalid={audience.length === 0}
+												aria-describedby="audience-hint"
 												onCheckedChange={(checked) =>
 													setAudience(
 														VARIANT_ORDER.filter((entry) =>
@@ -2605,7 +2604,7 @@ function CredentialDialog({
 										</div>
 									))
 								: null}
-							<p className="text-xs text-muted-foreground">
+							<p id="audience-hint" className="text-xs text-muted-foreground">
 								{isInternalOnly
 									? "Internal checks belong to no plan, so this stays on all organizations."
 									: isDedicated
@@ -3032,7 +3031,9 @@ function CredentialDialog({
 					</div>
 
 					{shownError ? (
-						<p className="text-sm text-destructive">{shownError}</p>
+						<p role="alert" className="text-sm text-destructive">
+							{shownError}
+						</p>
 					) : null}
 				</div>
 

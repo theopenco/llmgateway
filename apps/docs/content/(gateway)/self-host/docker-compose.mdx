@@ -198,7 +198,9 @@ Managed credentials cover the same axes as the environment variables they replac
   as you go, enterprise plans and DevPass and Chat plans: the credential then
   serves exactly those, next to their other credentials, and is never a fallback
   for the rest. A kind left without a credential cannot use the provider, and its
-  environment variables stay unused.
+  environment variables stay unused. Set it once every gateway runs a release
+  that has the setting; older releases ignore it, so deactivate such a credential
+  before rolling back to one.
 - A region, mirroring the `{ENV_VAR}__{REGION}` overrides. Required for
   providers with no global region, optional otherwise.
 - An optional list of allowed models, for accounts that only have part of the

@@ -63,8 +63,9 @@ credential dashboard misses them.
 
 `provider_key.audience` lists the organization kinds a managed credential serves,
 exactly (NULL: `variant` and its fallback decide). Every selection goes through
-`narrowManagedKeysToVariant`; a path that takes a credential by id checks
-`managedKeyAdmitsKind`. Internal calls pass the organization's id to
+`narrowManagedKeysToVariant`; a path that starts new work on a credential by
+id checks `managedKeyAdmitsKind` (polling a submitted video job does not: it stays
+on the key that created it). Internal calls pass the organization's id to
 `resolveContentFilterCredential` and `hasContentFilterCredential` for it.
 
 `spreadModerationKeys` (admin content filter setting, off by default) spreads

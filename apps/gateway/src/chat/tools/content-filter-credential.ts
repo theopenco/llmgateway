@@ -159,6 +159,7 @@ export async function resolveContentFilterCredential(
 		listInternalCallKeys(provider),
 	]);
 	const hasInternalOnly = internalCallKeys.some(isInternalOnlyManagedKey);
+	const knowsKind = internalCallKeys.some(hasManagedKeyAudience);
 	const onBehalfOf = await findInternalCallKind(
 		internalCallKeys,
 		organizationId,
@@ -180,7 +181,10 @@ export async function resolveContentFilterCredential(
 			spreadEvenly: options.spreadPastIds !== undefined,
 			traffic: "internal",
 			onBehalfOf,
-			filter,
+			// The keys are read again here: one that gained an audience since the
+			// kind was looked up cannot be judged, so it waits for the next call.
+			filter: (key) =>
+				(knowsKind || !hasManagedKeyAudience(key)) && (filter?.(key) ?? true),
 		});
 		return (
 			managedKey && {
