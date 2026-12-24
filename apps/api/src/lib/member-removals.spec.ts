@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { redisClient } from "@/auth/config.js";
 import { app } from "@/index.js";
+import { deleteUserUnlessLegalHold } from "@/lib/account-deletion.js";
 import {
 	getEmailChangeConfirmationRateLimitKey,
 	getEmailChangeProofRateLimitKeys,
@@ -996,6 +997,8 @@ describe("return of a removed member", () => {
 		["Jane@REMOVAL-spec.dev", `jane+new@${DOMAIN}`, 409],
 		[`jane+old@${DOMAIN}`, `jane+old@${DOMAIN}`, 409],
 		[`jane+old@${DOMAIN}`, email, 201],
+		["J.Ane@GoogleMail.com", "ja.ne@gmail.com", 409],
+		["jane+old@gmail.com", "jane@gmail.com", 201],
 	])(
 		"an entry of the audit log about %s counts for a push of %s (%i)",
 		async (removed, address, status) => {
@@ -1701,6 +1704,23 @@ describe("return of a removed member", () => {
 			headers: { "Content-Type": "application/json", cookie: ownerCookie },
 			body: body && JSON.stringify(body),
 		});
+
+	test("an account can be deleted while the member is removed", async () => {
+		await createAccount();
+		await syncs.POST();
+		let deleting: Promise<boolean> | undefined;
+		await db.transaction(async (tx) => {
+			await recordMemberRemoval(tx, ORG_ID, "jane", "team");
+			deleting = deleteUserUnlessLegalHold("jane");
+			await waitForBlockedQuery();
+			await tx
+				.delete(tables.userOrganization)
+				.where(eq(tables.userOrganization.userId, "jane"));
+		});
+		expect(await deleting).toBe(true);
+		expect(await signedUp()).toBe(0);
+		expect(await removals()).toHaveLength(1);
+	});
 
 	test("only the history of a removed member outlives the account", async () => {
 		await createAccount();

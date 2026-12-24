@@ -30,21 +30,29 @@ function getKeyedHashes(value: string): string[] {
 	);
 }
 
+/** No mail server accepts a longer address (64 + "@" + 255 characters). */
+const MAX_EMAIL_LENGTH = 320;
+
 /**
  * The addresses that a mail to `email` can belong to: itself and, for
  * `jane+tag@`, `jane@`. Someone removed as `jane@` is also held as `jane+tag@`,
- * not the other way round.
+ * not the other way round. A longer text than an address can be counts without
+ * its tag.
  */
 export function getMailboxAliases(email: string): string[] {
 	const mailbox = normalizeEmailForComparison(email);
+	if (email.length > MAX_EMAIL_LENGTH) {
+		return [mailbox];
+	}
+	const address = email.trim().toLowerCase();
+	const tagStart = address.indexOf("+");
+	const tagEnd = address.lastIndexOf("@");
+	if (tagStart < 0 || tagStart > tagEnd) {
+		return [mailbox];
+	}
+	const tag = address.slice(tagStart, tagEnd);
 	const at = mailbox.lastIndexOf("@");
-	const tag = email
-		.trim()
-		.toLowerCase()
-		.match(/\+.*(?=@)/)?.[0];
-	return tag
-		? [`${mailbox.slice(0, at)}${tag}${mailbox.slice(at)}`, mailbox]
-		: [mailbox];
+	return [`${mailbox.slice(0, at)}${tag}${mailbox.slice(at)}`, mailbox];
 }
 
 /**

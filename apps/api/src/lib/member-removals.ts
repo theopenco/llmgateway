@@ -583,10 +583,14 @@ async function findAuditedChange(
 	const { auditLog: entry } = tables;
 	const targetId = sql<string>`${entry.metadata}->>'targetUserId'`;
 	const isOwn = sql`(${targetId} = ${person.id ?? null})`;
-	const aliases = getAddresses(person).flatMap((email) => [
-		email.toLowerCase(),
-		...getMailboxAliases(email),
-	]);
+	// As `getMailboxAliases`, but all dots of a Gmail address are dropped.
+	const aliases = getAddresses(person)
+		.flatMap(getMailboxAliases)
+		.map((email) =>
+			email.endsWith("@gmail.com") ? email.replaceAll(".", "") : email,
+		);
+	const target = sql`lower(${entry.metadata}->>'targetUserEmail')`;
+	const targetAlias = sql`CASE WHEN ${target} ~ '@(gmail|googlemail)[.]com$' THEN replace(replace(${target}, '@googlemail.', '@gmail.'), '.', '') ELSE ${target} END`;
 	const elapsedMs = since === undefined ? null : performance.now() - since;
 	const [found] = await database
 		.select({
@@ -604,7 +608,7 @@ async function findAuditedChange(
 					...MEMBER_RETURN_ACTIONS,
 				]),
 				sql`${targetId} IS NOT NULL`,
-				sql`(${isOwn} OR lower(${entry.metadata}->>'targetUserEmail') IN ${aliases})`,
+				sql`(${isOwn} OR ${targetAlias} IN ${aliases})`,
 				elapsedMs === null
 					? undefined
 					: sql`${entry.createdAt} >= ${databaseNow} - make_interval(secs => ${(elapsedMs + AUDIT_OVERLAP_MS) / 1000})`,

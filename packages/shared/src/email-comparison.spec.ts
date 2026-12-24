@@ -40,6 +40,24 @@ describe("getMailboxHashes", () => {
 		);
 	});
 
+	it("reads a very long run of plus signs quickly and without a tag", () => {
+		const plus = "+".repeat(100_000);
+		const start = performance.now();
+		getMailboxLookupHashes(plus);
+		expect(performance.now() - start).toBeLessThan(1000);
+		expect(getMailboxLookupHashes(`jane${plus}@acme.test`)).toEqual(
+			getMailboxHashes("jane@acme.test"),
+		);
+	});
+
+	it("knows a tag in an address of the full length only", () => {
+		const longest = `jane${"+".repeat(306)}@acme.test`;
+		expect(longest).toHaveLength(320);
+		expect(getMailboxLookupHashes(longest)).toHaveLength(2);
+		expect(getMailboxLookupHashes(`+${longest}`)).toHaveLength(1);
+		expect(getMailboxLookupHashes("jane@acme+x.test")).toHaveLength(1);
+	});
+
 	it("still finds a hash made with a previous secret", () => {
 		vi.stubEnv("GATEWAY_API_KEY_HASH_SECRET", "old");
 		const [stored] = getMailboxHashes("jane@acme.test");

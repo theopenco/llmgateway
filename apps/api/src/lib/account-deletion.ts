@@ -185,8 +185,8 @@ export async function deleteUserUnlessLegalHold(
 		if (await hasLegalHoldMembership(userId, new Date(), tx, true)) {
 			return false;
 		}
-		await tx.delete(tables.user).where(eq(tables.user.id, userId));
-		// Only a removal outlives the account.
+		// Only a removal outlives the account. Before the memberships, which a
+		// removal deletes after its history, too.
 		await tx
 			.delete(tables.organizationMemberHistory)
 			.where(
@@ -195,6 +195,7 @@ export async function deleteUserUnlessLegalHold(
 					isNull(tables.organizationMemberHistory.removedAt),
 				),
 			);
+		await tx.delete(tables.user).where(eq(tables.user.id, userId));
 		return true;
 	});
 }
