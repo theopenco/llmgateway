@@ -1231,6 +1231,8 @@ chatProjects.openapi(extractMemories, async (c) => {
 	);
 	const parsed = extractedMemoriesSchema.safeParse(saveCall?.input);
 	if (!parsed.success || !parsed.data.memories.length) {
+		// Again: the project can change during the model call.
+		await getOwnedProject(id, user.id);
 		return c.json({ memories: [] });
 	}
 

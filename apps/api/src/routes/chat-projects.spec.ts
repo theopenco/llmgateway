@@ -1463,7 +1463,7 @@ describe("project memories that overlap", () => {
 	}
 
 	/** Holds the next model calls, which follow the early read. */
-	function holdModel(calls: number) {
+	function holdModel(calls: number, findsFacts = true) {
 		const model = vi.mocked(generateText);
 		const answer = model.getMockImplementation()!;
 		let release = () => {};
@@ -1479,7 +1479,8 @@ describe("project memories that overlap", () => {
 						resolve();
 					}
 					await released;
-					return await answer(options);
+					const result = await answer(options);
+					return findsFacts ? result : { ...result, toolCalls: [] };
 				});
 			}
 		});
@@ -1591,20 +1592,25 @@ describe("project memories that overlap", () => {
 		expect((await storedMemories(project.id)).sort()).toEqual(found);
 	});
 
+	const deleted = {
+		change: "deleted",
+		refusal: { status: 404, message: "Project not found" },
+	};
+	const givenAway = {
+		change: "given to another user",
+		refusal: { status: 403, message: "Forbidden" },
+	};
+
 	test.each([
-		{
-			change: "deleted",
-			refusal: { status: 404, message: "Project not found" },
-		},
-		{
-			change: "given to another user",
-			refusal: { status: 403, message: "Forbidden" },
-		},
+		{ ...deleted, findsFacts: true },
+		{ ...givenAway, findsFacts: true },
+		{ ...deleted, findsFacts: false },
+		{ ...givenAway, findsFacts: false },
 	])(
-		"a project $change during the model call saves nothing",
-		async ({ change, refusal }) => {
+		"a project $change during the model call is refused (finds facts: $findsFacts)",
+		async ({ change, refusal, findsFacts }) => {
 			const project = await createProject(token);
-			const { arrived, release } = holdModel(1);
+			const { arrived, release } = holdModel(1, findsFacts);
 
 			const extraction = extract(project.id);
 			await arrived;
