@@ -55,7 +55,11 @@ gateway's own calls. `listManagedProviderKeys` hides internal-only rows unless
 internal-only credentials first, then the shared ones, because an unchecked
 request is worse than sharing. A caller reports the upstream answer with
 `reportContentFilterCredentialResult`, because no customer traffic tracks the
-health of an internal-only credential.
+health of an internal-only credential. The same call (or `countInternalCall`, for
+an attempt that must not affect health) counts it per
+credential and model (`provider_key_internal_hourly_stats`, flushed from Redis by
+the worker): these calls carry no `log.provider_key_id`, so without it the
+credential dashboard misses them.
 
 `spreadModerationKeys` (admin content filter setting, off by default) spreads
 OpenAI moderation, `/v1/moderations` included, over the eligible managed keys
@@ -145,6 +149,16 @@ The EU gateway (`GATEWAY_REGION=eu`) reads `content_filter_eu` instead,
 normalized by `toEuContentFilterSettings`: only the in-cluster internal
 classifier runs, with no shadows, image moderation, flagged payload copies or
 stored fingerprints; the OpenAI and Jev call sites refuse in EU mode.
+
+`blockGroups` (`csam`, `sexual`, `cyber`; null blocks every violation) and
+`additionalBlockGroups` select what blocks. Names and groups map in
+`packages/shared/src/content-filter.ts`; the admin form builds its hints from
+it. Internal rule names stay in that mapping, never in the form, tests or docs.
+Never move a name into another group: that changes what stored settings
+block. Add new groups only to `CONTENT_FILTER_ADDITIONAL_BLOCK_GROUPS`, stored
+under their own keys (`additionalBlockGroups`, `matchedAdditionalGroups`),
+because older pods reject an unknown value in the original ones. They never
+feed payload preservation, the fallback or the customer message.
 
 Shadow classifiers (`shadowClassifiers` setting) score the same requests
 detached from the client and, the fallback below aside, never block or delay a

@@ -10,12 +10,13 @@ import {
 } from "@/lib/enterprise-contact.js";
 import { createRoute } from "@/utils/create-route.js";
 import { notifyEnterpriseContact } from "@/utils/discord.js";
-import { sendTransactionalEmail } from "@/utils/email.js";
+import { EmailRejectedError, sendTransactionalEmail } from "@/utils/email.js";
+import { errorForLog } from "@/utils/error-for-log.js";
 import { consumeRateLimit } from "@/utils/public-rate-limit.js";
 import { getCountryFromHeaders } from "@/utils/request-country.js";
 
 import { and, db, eq, inArray, tables } from "@llmgateway/db";
-import { logger, toError } from "@llmgateway/logger";
+import { logger } from "@llmgateway/logger";
 import { getClientIpFromContext } from "@llmgateway/shared/client-ip";
 import {
 	fromEmail,
@@ -199,6 +200,17 @@ async function updateSubmissionStatus(
 		.where(eq(tables.enterpriseContactSubmission.id, submissionId));
 }
 
+/** The five-character SQLSTATE of a database error, wrapped or not. */
+function databaseErrorCode(error: unknown): string | undefined {
+	for (let e = error; e instanceof Error; e = e.cause) {
+		const { code } = e as Error & { code?: unknown };
+		if (typeof code === "string" && /^[0-9A-Z]{5}$/.test(code)) {
+			return code;
+		}
+	}
+	return undefined;
+}
+
 publicContact.openapi(submitEnterpriseContact, async (c) => {
 	const body = c.req.valid("json");
 	const validatedData = {
@@ -258,7 +270,8 @@ publicContact.openapi(submitEnterpriseContact, async (c) => {
 		submission = inserted;
 	} catch (error) {
 		logger.error("Failed to persist enterprise contact submission", {
-			error,
+			error: errorForLog(error).error,
+			code: databaseErrorCode(error),
 		});
 		return c.json(
 			{
@@ -376,12 +389,16 @@ publicContact.openapi(submitEnterpriseContact, async (c) => {
 			),
 			strict: true,
 			timeoutMs: SEND_TIMEOUT_MS,
+			logAs: {
+				kind: "enterprise_contact_confirmation",
+				submissionId: submission.id,
+			},
 		});
 	} catch (error) {
-		logger.error(
-			"Failed to send enterprise contact confirmation",
-			toError(error),
-		);
+		logger.error("Failed to send enterprise contact confirmation", {
+			submissionId: submission.id,
+			...errorForLog(error),
+		});
 		// Stays unconfirmed, so it never reaches sales or the CRM.
 		await updateSubmissionStatus(
 			submission.id,
@@ -503,18 +520,22 @@ async function deliverToSales(submission: Submission): Promise<void> {
 		return;
 	}
 
-	const { error } = await resend.emails.send({
-		from: fromEmail,
-		to: [replyToEmail],
-		replyTo: submission.email,
-		subject: `Enterprise Contact Request from ${submission.name}`,
-		html: buildSalesEmailHtml(submission),
-	});
-	if (error) {
-		logger.error(
-			"Failed to send enterprise contact email",
-			new Error(error.message),
-		);
+	try {
+		const { error } = await resend.emails.send({
+			from: fromEmail,
+			to: [replyToEmail],
+			replyTo: submission.email,
+			subject: `Enterprise Contact Request from ${submission.name}`,
+			html: buildSalesEmailHtml(submission),
+		});
+		if (error) {
+			throw new EmailRejectedError(error);
+		}
+	} catch (error) {
+		logger.error("Failed to send enterprise contact email", {
+			submissionId: submission.id,
+			...errorForLog(error),
+		});
 		await updateSubmissionStatus(
 			submission.id,
 			"delivery_failed",
@@ -537,10 +558,10 @@ async function deliverToSales(submission: Submission): Promise<void> {
 		message: submission.message,
 		ipAddress: submission.ipAddress,
 	}).catch((err) => {
-		logger.error(
-			"Failed to send enterprise Discord notification",
-			err instanceof Error ? err : new Error(String(err)),
-		);
+		logger.error("Failed to send enterprise Discord notification", {
+			submissionId: submission.id,
+			...errorForLog(err),
+		});
 	});
 }
 

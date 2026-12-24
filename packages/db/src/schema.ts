@@ -8039,6 +8039,39 @@ export const providerKeyHourlyStats = snakeCase.table(
 	],
 );
 
+// Calls the gateway makes for itself (content filter, request classifier, web
+// search) per credential, hour and model. They write no `log` row with a
+// providerKeyId, so providerKeyHourlyStats never includes them. Counted in Redis
+// and added here by the worker (`flushInternalCredentialCalls`). Cost is
+// not attributed to the credential here.
+export const providerKeyInternalHourlyStats = snakeCase.table(
+	"provider_key_internal_hourly_stats",
+	{
+		id: text().primaryKey().notNull().$defaultFn(shortid),
+		createdAt: timestamp().notNull().defaultNow(),
+		updatedAt: timestamp()
+			.notNull()
+			.defaultNow()
+			.$onUpdate(() => new Date()),
+		providerKeyId: text().notNull(),
+		hourTimestamp: timestamp().notNull(),
+		// Upstream model without the provider, which is the credential's.
+		model: text().notNull(),
+		requestCount: integer().notNull().default(0),
+		clientErrorCount: integer().notNull().default(0),
+		gatewayErrorCount: integer().notNull().default(0),
+		upstreamErrorCount: integer().notNull().default(0),
+	},
+	(table) => [
+		// Also serves the per-credential window reads.
+		unique("provider_key_internal_hourly_stats_key_hour_model_unique").on(
+			table.providerKeyId,
+			table.hourTimestamp,
+			table.model,
+		),
+	],
+);
+
 // API key hourly model statistics aggregation - model breakdown per API key per hour
 export const apiKeyHourlyModelStats = snakeCase.table(
 	"api_key_hourly_model_stats",

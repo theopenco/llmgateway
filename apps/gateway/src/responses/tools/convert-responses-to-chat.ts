@@ -2,7 +2,11 @@ import { HTTPException } from "hono/http-exception";
 
 import { UNREPLAYABLE_ITEM_TYPES } from "@/responses/schemas.js";
 
-import { isGoogleReasoningDetail } from "@llmgateway/actions";
+import {
+	imageFormatFromBase64,
+	imageMimeType,
+	isGoogleReasoningDetail,
+} from "@llmgateway/actions";
 
 import { GATEWAY_COMPACTION_ID_PREFIX } from "./convert-chat-to-compaction.js";
 import { flattenToolName } from "./tool-registry.js";
@@ -263,7 +267,7 @@ export function convertResponsesInputToMessages(
 			pendingGeneratedImages.push({
 				type: "image_url",
 				image_url: {
-					url: `data:image/webp;base64,${item.result}`,
+					url: `data:${imageMimeType(imageFormatFromBase64(item.result) ?? "webp")};base64,${item.result}`,
 				},
 			});
 			i++;

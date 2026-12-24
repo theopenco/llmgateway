@@ -251,6 +251,7 @@ export async function checkJevContentFilter(
 		const upstreamText = await upstreamResponse.text();
 		reportContentFilterCredentialResult(
 			credential,
+			JEV_MODERATION_MODEL,
 			upstreamResponse.status,
 			upstreamText,
 		);
@@ -340,7 +341,7 @@ export async function checkJevContentFilter(
 			throw error;
 		}
 		if (credential) {
-			reportContentFilterCredentialResult(credential, 0);
+			reportContentFilterCredentialResult(credential, JEV_MODERATION_MODEL, 0);
 		}
 
 		// Fail open, like the OpenAI filter: a moderation outage must not fail
