@@ -54,7 +54,7 @@ describe("content filter provider lists", () => {
 			null,
 			"Not in catalogue",
 			"Inactive",
-			"Unknown provider",
+			"No longer exists",
 		]);
 	});
 

@@ -83,7 +83,7 @@ export function providerListsBody(
 
 export function providerMarker(provider: ContentFilterProvider): string | null {
 	if (provider.source === "unknown") {
-		return "Unknown provider";
+		return "No longer exists";
 	}
 	if (provider.status === "inactive") {
 		return "Inactive";
@@ -116,8 +116,8 @@ export function allActiveSelected(
 }
 
 /**
- * Select every active provider, or none of them. Inactive and unknown ids
- * stay: they leave a list one by one.
+ * Select every active provider, or none of them. Inactive providers and
+ * ids that no longer exist stay: they leave a list one by one.
  */
 export function toggleAllProviders(
 	providers: ContentFilterProvider[],

@@ -90,7 +90,7 @@ export function ContentFilterProviderLists({
 						{selectedActive.length} of {active.length} active providers
 						selected.
 						{!readOnly &&
-							" Select all covers active providers; an inactive or unknown id stays until you remove it."}
+							" Select all covers active providers; an inactive provider or one that no longer exists stays until you remove it."}
 					</>
 				}
 			>

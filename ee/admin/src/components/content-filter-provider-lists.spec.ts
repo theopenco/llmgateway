@@ -74,7 +74,8 @@ describe("content filter provider lists", () => {
 			expect(html).toContain("Example Carrier");
 			expect(html.match(/Not in catalogue/g)?.length).toBeGreaterThanOrEqual(1);
 			expect(html).toContain("example-gone");
-			expect(html).toContain("Unknown provider");
+			expect(html).toContain("No longer exists");
+			expect(html).not.toMatch(/unknown/i);
 		},
 	);
 
