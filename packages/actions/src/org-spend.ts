@@ -5,10 +5,16 @@ import { logger } from "@llmgateway/logger";
 import {
 	isSpendCapEnabled,
 	spendDailyKey,
-	spendHoldKey,
 	spendMonthlyKey,
-	walletHoldKey,
 } from "@llmgateway/shared";
+
+import {
+	unbilledField,
+	videoField,
+	walletHoldArgs,
+	type WalletBalance,
+	type WalletOwner,
+} from "./wallet-holds.js";
 
 // Comfortably outlive their UTC buckets so a counter never vanishes mid-period.
 const DAILY_TTL_SECONDS = 2 * 24 * 60 * 60;
@@ -52,163 +58,32 @@ export async function recordOrgSpend(
 	}
 }
 
-/** How long a finished request's cost waits for the worker at most. */
-const UNBILLED_COST_MS = 10 * 60 * 1000;
-/** Longer than the gateway caches a wallet. */
-const DEBITED_BALANCE_MS = 2 * 60 * 1000;
-
-// KEYS: wallet and organization hold hashes. ARGV: ms to keep, then a field
-// and a micro-USD amount for each hash ('' = nothing to write), and what to
-// append to the wallet's value.
-const WRITE_HOLDS = `
-if redis.replicate_commands then redis.replicate_commands() end
-local t = redis.call('TIME')
-local now = tonumber(t[1]) * 1000.0 + math.floor(tonumber(t[2]) / 1000)
-local keep = tonumber(ARGV[1])
-for i = 1, 2 do
-  if ARGV[2 * i + 1] ~= '' then
-    redis.call('HSET', KEYS[i], ARGV[2 * i], ARGV[2 * i + 1] .. '|' .. tostring(math.floor(now + keep)) .. (i == 1 and ARGV[6] or ''))
-    if redis.call('PTTL', KEYS[i]) < keep then
-      redis.call('PEXPIRE', KEYS[i], keep)
-    end
-  end
-end
-return 1
-`;
-
-function toMicros(usd: Decimal.Value): string {
-	return new Decimal(usd).times(1_000_000).toFixed(0);
-}
-
-function unbilledField(logId: string): string {
-	return `log:${logId}`;
-}
-
-const VIDEO_FIELD_PREFIX = "video:";
-
-function videoField(videoId: string): string {
-	return VIDEO_FIELD_PREFIX + videoId;
-}
-
-export function isWalletVideoHold(field: string): boolean {
-	return field.startsWith(VIDEO_FIELD_PREFIX);
-}
-
-interface WalletOwner {
-	walletId: string;
-	organizationId: string;
-}
-
-/**
- * Keeps the cost of a finished request in the holds of its wallet, and what
- * that wallet cannot cover in those of its organization, until
- * `settleWalletSpend`. Fail-open, like the counters.
- */
-export async function holdUnbilledCost(
-	{ walletId, organizationId }: WalletOwner,
-	logId: string,
-	costUsd: number,
-	shortfallUsd: number,
-): Promise<void> {
-	const field = unbilledField(logId);
-	try {
-		await redisClient.eval(
-			WRITE_HOLDS,
-			2,
-			walletHoldKey(walletId),
-			spendHoldKey(organizationId),
-			UNBILLED_COST_MS,
-			field,
-			toMicros(costUsd),
-			field,
-			shortfallUsd > 0 ? toMicros(shortfallUsd) : "",
-			"",
-		);
-	} catch (error) {
-		logger.error("Error holding unbilled wallet cost:", error as Error);
-	}
-}
-
-/**
- * Keeps the estimate of a video in the holds of its wallet until it is billed
- * or fails, `keepMs` at most. Fail-open, like the counters.
- */
-export async function holdWalletVideo(
-	walletId: string,
-	videoId: string,
-	estimateUsd: number,
-	keepMs: number,
-): Promise<void> {
-	const key = walletHoldKey(walletId);
-	try {
-		await redisClient.eval(
-			WRITE_HOLDS,
-			2,
-			key,
-			key,
-			keepMs,
-			videoField(videoId),
-			toMicros(estimateUsd),
-			"",
-			"",
-			"",
-		);
-	} catch (error) {
-		logger.error("Error holding a wallet's video:", error as Error);
-	}
-}
-
-/** Ends the hold of a video that costs nothing. */
-export async function endWalletVideoHold(
-	walletId: string,
-	videoId: string,
-): Promise<void> {
-	try {
-		await redisClient.hdel(walletHoldKey(walletId), videoField(videoId));
-	} catch (error) {
-		logger.error("Error ending a wallet's video hold:", error as Error);
-	}
-}
-
 /**
  * Call once per wallet after its debit has committed: counts what the
  * organization paid as its spend, ends the holds of the billed logs and videos
  * and leaves the new balance for requests that still read a cached one.
  */
 export async function settleWalletSpend(
-	{ walletId, organizationId }: WalletOwner,
+	owner: WalletOwner,
 	{ logIds, videoIds = [] }: { logIds: string[]; videoIds?: string[] },
 	shortfallUsd: Decimal,
-	debited?: { balance: string; updatedAt: Date },
+	wallet: WalletBalance,
 ): Promise<void> {
 	if (!isSpendCapEnabled()) {
 		return;
 	}
-	const walletKey = walletHoldKey(walletId);
-	const organizationKey = spendHoldKey(organizationId);
-	const fields = logIds.map(unbilledField);
+	const end = [...logIds.map(unbilledField), ...videoIds.map(videoField)];
 	try {
 		const settle = redisClient.multi();
-		if (debited) {
-			settle.eval(
-				WRITE_HOLDS,
-				2,
-				walletKey,
-				organizationKey,
-				DEBITED_BALANCE_MS,
-				"balance",
-				toMicros(debited.balance),
-				"",
-				"",
-				`|${debited.updatedAt.getTime()}`,
-			);
-		}
-		settle.hdel(walletKey, ...fields, ...videoIds.map(videoField));
-		settle.hdel(organizationKey, ...fields);
+		settle.eval(...walletHoldArgs(owner, { wallet, end }));
 		if (shortfallUsd.greaterThan(0)) {
-			addSpend(settle, organizationId, shortfallUsd.toNumber());
+			addSpend(settle, owner.organizationId, shortfallUsd.toNumber());
 		}
-		await settle.exec();
+		const results = await settle.exec();
+		const failure = results?.find(([error]) => error)?.[0];
+		if (failure) {
+			throw failure;
+		}
 	} catch (error) {
 		logger.error("Error settling wallet spend:", error as Error);
 	}

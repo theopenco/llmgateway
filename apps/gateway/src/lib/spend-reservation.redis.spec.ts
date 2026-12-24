@@ -10,6 +10,8 @@ import {
 } from "vitest";
 
 import {
+	changeWalletHolds,
+	finishWalletVideo,
 	holdUnbilledCost,
 	holdWalletVideo,
 	settleWalletSpend,
@@ -27,7 +29,7 @@ import {
 	releaseInflightScope,
 	runInInflightScope,
 } from "./inflight-scope.js";
-import { insertLog } from "./logs.js";
+import { holdWalletCost, insertLog } from "./logs.js";
 import {
 	assertSpendHold,
 	renewSpendHoldsForTests,
@@ -458,7 +460,9 @@ describe("assertSpendHold with an end-user wallet", () => {
 		const entries = Object.entries(await redisClient.hgetall(key));
 		return entries
 			.filter(([field]) => field !== "balance")
-			.map(([, value]) => Number(value.split("|")[0]) / MICROS)
+			.flatMap(([, value]) => value.split(",").map((part) => part.split("|")))
+			.filter(([, expiresAt]) => Number(expiresAt) > Date.now())
+			.map(([micros]) => Number(micros) / MICROS)
 			.reduce((sum, amount) => sum + amount, 0);
 	}
 
@@ -485,8 +489,12 @@ describe("assertSpendHold with an end-user wallet", () => {
 
 		scopes.splice(0).forEach(releaseInflightScope);
 		await vi.waitFor(async () => {
-			const holds = [KEY, ...WALLETS.map(walletHoldKey)];
-			expect(await redisClient.exists(...holds)).toBe(0);
+			expect(await redisClient.exists(KEY)).toBe(0);
+			for (const id of WALLETS.slice(0, 2)) {
+				const key = walletHoldKey(id);
+				expect(await redisClient.hkeys(key)).toEqual(["balance"]);
+				expect(await redisClient.pttl(key)).toBeGreaterThan(0);
+			}
 		});
 	});
 
@@ -570,6 +578,23 @@ describe("assertSpendHold with an end-user wallet", () => {
 		},
 	);
 
+	it.each(["enforce", "shadow"])(
+		"judges a covered request by the current balance at a reached cap (%s)",
+		async (mode) => {
+			vi.stubEnv("GATEWAY_SPEND_HOLD_MODE", mode);
+			current = { balance: "1", updatedAt: new Date(readAt.getTime() + 1) };
+			// Below the cap the organization may pay what is missing.
+			expect((await request(3, "5")).refusal).toBeUndefined();
+			await redisClient.set(DAILY_KEY, "25");
+			const { refusal } = await request(3, "5", { id: WALLETS[1] });
+			expect(refusal?.status).toBe(429);
+			current = { balance: "3", updatedAt: new Date(readAt.getTime() + 1) };
+			expect(
+				(await request(3, "5", { id: WALLETS[2] })).refusal,
+			).toBeUndefined();
+		},
+	);
+
 	it.each([
 		["switched off", "off", 0],
 		["above the hold ceiling", "enforce", 3],
@@ -584,14 +609,20 @@ describe("assertSpendHold with an end-user wallet", () => {
 			current = { balance: "5", updatedAt: new Date(readAt.getTime() + 1) };
 			expect((await request(2, "0.5", { tier })).refusal).toBeUndefined();
 			// $4 of the $5 wait for a video.
-			await holdWalletVideo(WALLET, "video-1", 4, 60_000);
+			await holdWalletVideo(owner, current, "video-1", 4, 60_000);
 			expect((await request(2, "5", { tier })).refusal?.status).toBe(429);
 			expect((await request(1, "5", { tier })).refusal).toBeUndefined();
 		},
 	);
 
 	it("leaves the estimate of a running video in the wallet", async () => {
-		await holdWalletVideo(WALLET, "video-1", 3.2, 60_000);
+		await holdWalletVideo(
+			owner,
+			{ balance: "4", updatedAt: readAt },
+			"video-1",
+			3.2,
+			60_000,
+		);
 		// $4 less the video leaves $0.80.
 		for (let i = 0; i < 4; i++) {
 			await request(0.96, "4");
@@ -625,7 +656,7 @@ describe("assertSpendHold with an end-user wallet", () => {
 					),
 			);
 		await hop("3", readAt);
-		expect(await redisClient.hlen(WALLET_KEY)).toBe(1);
+		expect(await redisClient.hlen(WALLET_KEY)).toBe(2);
 		expect(await heldUsd(WALLET_KEY)).toBe(5);
 		expect(await heldUsd(KEY)).toBe(2);
 		// Topped up in between: the wallet covers it all again.
@@ -634,7 +665,7 @@ describe("assertSpendHold with an end-user wallet", () => {
 		expect(await redisClient.exists(KEY)).toBe(0);
 	});
 
-	it("does not count an expired balance as an expired hold", async () => {
+	it("takes any balance once the stored one is old", async () => {
 		await redisClient.hset(WALLET_KEY, { balance: "0|1|1", gone: "1|1" });
 		const result = (await redisClient.eval(
 			spendHoldScripts.reserve,
@@ -642,9 +673,13 @@ describe("assertSpendHold with an end-user wallet", () => {
 			...[KEY, DAILY_KEY, MONTHLY_KEY, WALLET_KEY],
 			...["a", "1", "90000", "", "", "", "1", "0", "5", "0"],
 		)) as unknown[];
-		// Pruned, written, not covered, left in the wallet.
-		expect(result.slice(4).map(Number)).toEqual([1, 1, 0, 5]);
-		expect(await redisClient.hkeys(WALLET_KEY)).toEqual(["a"]);
+		// Pruned (the hold, not the balance), written, not covered.
+		expect(result.slice(4).map(Number)).toEqual([1, 1, 0]);
+		expect((await redisClient.hkeys(WALLET_KEY)).sort()).toEqual([
+			"a",
+			"balance",
+		]);
+		expect(await redisClient.hget(WALLET_KEY, "balance")).toMatch(/^5\|.*\|0$/);
 	});
 
 	it("uses the balance once for several logs", async () => {
@@ -668,15 +703,72 @@ describe("assertSpendHold with an end-user wallet", () => {
 			Number((await redisClient.hget(key, `log:${id}`))?.split("|")[0]);
 		expect(await micros(WALLET_KEY, "log-1")).toBe(2 * MICROS);
 		expect(await micros(WALLET_KEY, "log-2")).toBe(2 * MICROS);
-		expect(await redisClient.hexists(KEY, "log:log-1")).toBe(0);
-		expect(await micros(KEY, "log-2")).toBe(MICROS);
+		expect(await heldUsd(KEY)).toBe(1);
+	});
+
+	it("counts a finished log and its running request once", async () => {
+		const { scope } = await request(5, "3");
+		const write = async (id: string, cost: number) =>
+			await runInInflightScope(scope, async () => {
+				const row = {
+					id,
+					organizationId: ORG,
+					endCustomerWalletId: WALLET,
+					usedMode: "credits",
+					cost,
+				} as LogData;
+				await holdWalletCost(row, id);
+				// The row itself follows later.
+				await insertLog(row);
+			});
+		await write("log-1", 4);
+		await redisClient.ltrim(LOG_QUEUE, 1, -1);
+		expect(await heldUsd(WALLET_KEY)).toBe(5);
+		expect(await heldUsd(KEY)).toBe(2);
+		expect(await redisClient.hlen(WALLET_KEY)).toBe(3);
+		renewSpendHoldsForTests();
+		// More than estimated.
+		await write("log-2", 3);
+		await redisClient.ltrim(LOG_QUEUE, 1, -1);
+		expect(await heldUsd(WALLET_KEY)).toBe(7);
+		expect(await heldUsd(KEY)).toBe(4);
+
+		releaseInflightScope(scope);
+		await vi.waitFor(async () => {
+			expect((await redisClient.hkeys(WALLET_KEY)).sort()).toEqual([
+				"balance",
+				"log:log-1",
+				"log:log-2",
+			]);
+		});
+		expect(await heldUsd(WALLET_KEY)).toBe(7);
+		expect(await heldUsd(KEY)).toBe(4);
+	});
+
+	it("holds the cost of a finished video in place of its estimate", async () => {
+		const wallet = { balance: "4", updatedAt: readAt };
+		await holdWalletVideo(owner, wallet, "video-1", 4, 60_000);
+		const read = async () =>
+			await redisClient.hget(WALLET_KEY, "video:video-1");
+		const [, expiresAt] = String(await read()).split("|");
+		await finishWalletVideo(owner, "video-1", 2.5);
+		expect(await read()).toBe(`2500000|${expiresAt}`);
+		// Nothing comes back once it is billed.
+		await finishWalletVideo(owner, "video-2", 2.5);
+		expect(await heldUsd(WALLET_KEY)).toBe(2.5);
+		await finishWalletVideo(owner, "video-1", 0);
+		expect(await redisClient.hkeys(WALLET_KEY)).toEqual(["balance"]);
 	});
 
 	it("renews both holds, and both expire when nobody does", async () => {
 		await request(2, "1");
+		const holds = async (key: string) => {
+			const { balance: _, ...fields } = await redisClient.hgetall(key);
+			return Object.values(fields);
+		};
 		const read = async () => [
-			...(await redisClient.hvals(KEY)),
-			...(await redisClient.hvals(WALLET_KEY)),
+			...(await holds(KEY)),
+			...(await holds(WALLET_KEY)),
 		];
 		const before = await read();
 		await sleep(5);
@@ -687,7 +779,7 @@ describe("assertSpendHold with an end-user wallet", () => {
 			expect(after.some((value) => before.includes(value))).toBe(false);
 		});
 		for (const key of [KEY, WALLET_KEY]) {
-			const [value] = await redisClient.hvals(key);
+			const [value] = await holds(key);
 			const left = Number(value.split("|")[1]) - Date.now();
 			expect(left).toBeGreaterThan(80_000);
 			expect(left).toBeLessThanOrEqual(90_000);
@@ -696,12 +788,18 @@ describe("assertSpendHold with an end-user wallet", () => {
 	});
 
 	it("keeps a finished request's cost until the worker has billed it", async () => {
-		await holdUnbilledCost(owner, "log-1", 4, 1);
+		await changeWalletHolds(owner, {
+			wallet: { balance: "3", updatedAt: readAt },
+		});
+		await holdUnbilledCost(owner, "log-1", 4);
 		// $3 was in the wallet, so nothing is left for the next request.
 		await request(2, "3");
 		expect(await heldUsd(KEY)).toBe(3);
-		for (const key of [KEY, WALLET_KEY]) {
-			const value = await redisClient.hget(key, "log:log-1");
+		const held = await redisClient.hget(WALLET_KEY, "log:log-1");
+		// The next request's hold ends before the log's.
+		const covered = (await redisClient.hget(KEY, WALLET_KEY))?.split(",");
+		expect(covered).toHaveLength(2);
+		for (const value of [held, covered?.[1]]) {
 			const left = Number(value?.split("|")[1]) - Date.now();
 			expect(left).toBeGreaterThan(590_000);
 			expect(left).toBeLessThanOrEqual(600_000);
@@ -720,6 +818,341 @@ describe("assertSpendHold with an end-user wallet", () => {
 		await request(1, "3");
 		expect(await heldUsd(KEY)).toBe(3);
 		await request(1, "10", { updatedAt: new Date(updatedAt.getTime() + 1) });
-		expect(await heldUsd(KEY)).toBe(3);
+		expect(await redisClient.exists(KEY)).toBe(0);
+	});
+
+	describe("the part of the organization", () => {
+		type Scope = ReturnType<typeof createInflightScope>;
+		const ownerOf = (walletId: string) => ({ walletId, organizationId: ORG });
+		/** Ends a request, with the log of its cost if it has one. */
+		const finish = async (scope: Scope, id: string, log?: string, cost = 0) => {
+			await runInInflightScope(
+				scope,
+				async () =>
+					await holdWalletCost(
+						{
+							organizationId: ORG,
+							endCustomerWalletId: id,
+							usedMode: "credits",
+							cost,
+						} as LogData,
+						log ?? "",
+					),
+			);
+			releaseInflightScope(scope);
+			const { field } = scope.spendHold!;
+			await vi.waitFor(
+				async () =>
+					expect(await redisClient.hexists(walletHoldKey(id), field)).toBe(0),
+				{ interval: 1 },
+			);
+		};
+		const spent = async () => Number(await redisClient.get(DAILY_KEY));
+
+		it.each([
+			["2 wallets, a video each", 2, 20, true],
+			["4 wallets, a video each", 4, 20, true],
+			["4 wallets, a long request each", 4, 24, false],
+			["1 wallet, a video", 1, 24, true],
+		])(
+			"stays below the cap with requests in turn: %s",
+			async (_, count, start, withVideo) => {
+				await redisClient.set(DAILY_KEY, String(start));
+				const wallets = WALLETS.slice(0, count).map((id) => ({
+					id,
+					usd: 4,
+					updatedAt: readAt,
+					long: undefined as Scope | undefined,
+				}));
+				const bill = async (
+					wallet: (typeof wallets)[number],
+					cost: number,
+					billed: { logIds: string[]; videoIds?: string[] },
+				) => {
+					const paid = Math.min(cost, wallet.usd);
+					wallet.usd -= paid;
+					wallet.updatedAt = new Date(wallet.updatedAt.getTime() + 1);
+					await settleWalletSpend(
+						ownerOf(wallet.id),
+						billed,
+						new Decimal(cost).minus(paid),
+						{ balance: String(wallet.usd), updatedAt: wallet.updatedAt },
+					);
+				};
+				for (const wallet of wallets) {
+					if (withVideo) {
+						const row = { balance: "4", updatedAt: readAt };
+						await holdWalletVideo(
+							ownerOf(wallet.id),
+							row,
+							wallet.id,
+							3.2,
+							60_000,
+						);
+					} else {
+						const { scope, refusal } = await request(3.2, "4", wallet);
+						expect(refusal).toBeUndefined();
+						wallet.long = scope;
+					}
+				}
+				for (let n = 0, refused = 0; refused < count; n++) {
+					refused = 0;
+					for (const wallet of wallets) {
+						const { scope, refusal } = await request(
+							0.96,
+							String(wallet.usd),
+							wallet,
+						);
+						if (refusal) {
+							refused++;
+							continue;
+						}
+						const id = `log-${n}-${wallet.id}`;
+						await finish(scope, wallet.id, id, 0.96);
+						await bill(wallet, 0.96, { logIds: [id] });
+					}
+				}
+				for (const wallet of wallets) {
+					if (wallet.long) {
+						await finish(wallet.long, wallet.id, "long", 3.2);
+					}
+					await bill(wallet, 3.2, {
+						logIds: ["long"],
+						videoIds: [wallet.id],
+					});
+				}
+				expect(await spent()).toBeGreaterThan(24);
+				expect(await spent()).toBeLessThanOrEqual(25);
+				expect(await redisClient.exists(KEY)).toBe(0);
+			},
+		);
+
+		it("follows a top-up, a refund and a video that costs nothing", async () => {
+			const change = async (balance: string, ms: number) =>
+				await changeWalletHolds(owner, {
+					wallet: { balance, updatedAt: new Date(readAt.getTime() + ms) },
+				});
+			await change("4", 0);
+			await holdWalletVideo(
+				owner,
+				{ balance: "4", updatedAt: readAt },
+				"video-1",
+				3.2,
+				60_000,
+			);
+			const { scope } = await request(2, "4");
+			expect(await heldUsd(KEY)).toBeCloseTo(1.2, 6);
+			await change("5", 1);
+			expect(await heldUsd(KEY)).toBeCloseTo(0.2, 6);
+			await change("1", 2);
+			expect(await heldUsd(KEY)).toBeCloseTo(4.2, 6);
+			// Without a cost.
+			await finish(scope, WALLET);
+			expect(await heldUsd(KEY)).toBeCloseTo(2.2, 6);
+			await finishWalletVideo(owner, "video-1", 0);
+			expect(await redisClient.exists(KEY)).toBe(0);
+		});
+
+		it("ends with the hold of a video that nobody bills", async () => {
+			const wallet = { balance: "1", updatedAt: readAt };
+			await holdWalletVideo(owner, wallet, "video-1", 3, 60_000);
+			await holdWalletVideo(owner, wallet, "video-2", 2, 100);
+			// What ends first is what the balance does not cover first.
+			const end = async (id: string) =>
+				(await redisClient.hget(WALLET_KEY, `video:${id}`))?.split("|")[1];
+			expect(await redisClient.hgetall(KEY)).toEqual({
+				[WALLET_KEY]: [
+					`${2 * MICROS}|${await end("video-2")}`,
+					`${2 * MICROS}|${await end("video-1")}`,
+				].join(),
+			});
+			await sleep(120);
+			// Another wallet's request finds only what is still owed.
+			await redisClient.set(DAILY_KEY, "20");
+			const { refusal } = await request(3, "0", { id: WALLETS[1] });
+			expect(refusal).toBeUndefined();
+			expect(await heldUsd(KEY)).toBe(5);
+		});
+
+		it.each([1, 2, 3, 4])(
+			"is what the wallets cannot cover, in any order (%s)",
+			async (seed) => {
+				let state = seed;
+				const random = (limit: number) => {
+					state = (state * 48_271) % 2_147_483_647;
+					return state % limit;
+				};
+				const pick = <T>(list: T[]) => list[random(list.length)];
+				interface Row {
+					balance: string;
+					updatedAt: Date;
+				}
+				// The model, in cents.
+				const cap = 2_500;
+				let counter = 0;
+				let overrun = 0;
+				let version = readAt.getTime();
+				const wallets = WALLETS.map((id) => ({
+					id,
+					cents: 500,
+					row: { balance: "5", updatedAt: readAt } as Row,
+					cached: { balance: "5", updatedAt: readAt } as Row,
+					chats: new Map<Scope, number>(),
+					logs: new Map<string, number>(),
+					videos: new Map<string, { cents: number; done: boolean }>(),
+				}));
+				type Wallet = (typeof wallets)[number];
+				const sum = (list: Iterable<number>) =>
+					[...list].reduce((total, cents) => total + cents, 0);
+				const held = ({ chats, logs, videos }: Wallet) =>
+					sum(chats.values()) +
+					sum(logs.values()) +
+					sum([...videos.values()].map(({ cents }) => cents));
+				const owed = (wallet: Wallet) =>
+					Math.max(0, held(wallet) - wallet.cents);
+				const setBalance = (wallet: Wallet, cents: number) => {
+					wallet.cents = cents;
+					wallet.cached = wallet.row;
+					wallet.row = {
+						balance: String(cents / 100),
+						updatedAt: new Date(++version),
+					};
+				};
+				const refusals = { yes: 0, no: 0 };
+
+				const actions: Record<
+					string,
+					(wallet: Wallet, id: string) => Promise<void>
+				> = {
+					start: async (wallet) => {
+						const cents = 20 + random(300);
+						const others = sum(wallets.map(owed));
+						const part =
+							Math.max(0, held(wallet) + cents - wallet.cents) - owed(wallet);
+						// The first one is only judged by what is spent already.
+						const alone = others === 0 && counter < cap;
+						const fits = alone || counter + others + part <= cap;
+						current = wallet.row;
+						const { balance, updatedAt } = pick([wallet.row, wallet.cached]);
+						const { scope, refusal } = await request(cents / 100, balance, {
+							id: wallet.id,
+							updatedAt,
+						});
+						expect(refusal?.status).toBe(part === 0 || fits ? undefined : 429);
+						if (refusal) {
+							refusals.yes++;
+							return;
+						}
+						refusals.no++;
+						overrun = Math.max(overrun, counter + others + part - cap);
+						wallet.chats.set(scope, cents);
+					},
+					finish: async (wallet, id) => {
+						const [scope, cents] = pick([...wallet.chats]) ?? [];
+						if (!scope || cents === undefined) {
+							return;
+						}
+						// Some end without a cost.
+						const cost = pick([0, cents, random(cents) + 1]);
+						await finish(scope, wallet.id, id, cost / 100);
+						wallet.chats.delete(scope);
+						if (cost > 0) {
+							wallet.logs.set(id, cost);
+						}
+					},
+					video: async (wallet, id) => {
+						// Only what the wallet covers is accepted.
+						const left = wallet.cents - held(wallet);
+						if (left > 0) {
+							const cents = 1 + random(left);
+							wallet.videos.set(id, { cents, done: false });
+							await holdWalletVideo(
+								ownerOf(wallet.id),
+								wallet.row,
+								id,
+								cents / 100,
+								60_000,
+							);
+						}
+					},
+					videoEnds: async (wallet) => {
+						const [id, video] =
+							pick([...wallet.videos].filter(([, { done }]) => !done)) ?? [];
+						if (!id || !video) {
+							return;
+						}
+						const cost = pick([0, video.cents, random(video.cents) + 1]);
+						await finishWalletVideo(ownerOf(wallet.id), id, cost / 100);
+						if (cost > 0) {
+							wallet.videos.set(id, { cents: cost, done: true });
+						} else {
+							wallet.videos.delete(id);
+						}
+					},
+					bill: async (wallet) => {
+						const logIds = [...wallet.logs.keys()].filter(() => random(3) > 0);
+						const videoIds = [...wallet.videos]
+							.filter(([, { done }]) => done)
+							.map(([id]) => id);
+						const cost =
+							sum(logIds.map((id) => wallet.logs.get(id) ?? 0)) +
+							sum(videoIds.map((id) => wallet.videos.get(id)?.cents ?? 0));
+						if (cost === 0) {
+							return;
+						}
+						const paid = Math.min(cost, wallet.cents);
+						setBalance(wallet, wallet.cents - paid);
+						counter += cost - paid;
+						await settleWalletSpend(
+							ownerOf(wallet.id),
+							{ logIds, videoIds },
+							new Decimal(cost - paid).div(100),
+							wallet.row,
+						);
+						logIds.forEach((id) => wallet.logs.delete(id));
+						videoIds.forEach((id) => wallet.videos.delete(id));
+					},
+					balance: async (wallet) => {
+						const taken = random(wallet.cents + 1);
+						setBalance(
+							wallet,
+							random(3) === 0 ? wallet.cents - taken : wallet.cents + 100,
+						);
+						await changeWalletHolds(ownerOf(wallet.id), { wallet: wallet.row });
+						overrun = Math.max(overrun, counter + sum(wallets.map(owed)) - cap);
+					},
+				};
+				const check = async () => {
+					expect(Math.round((await heldUsd(KEY)) * 100)).toBe(
+						sum(wallets.map(owed)),
+					);
+					for (const wallet of wallets) {
+						const key = walletHoldKey(wallet.id);
+						expect(Math.round((await heldUsd(key)) * 100)).toBe(held(wallet));
+					}
+					expect(Math.round((await spent()) * 100)).toBe(counter);
+				};
+				const names = Object.keys(actions);
+				for (let step = 0; step < 400; step++) {
+					const name = pick([...names, "start", "start", "finish", "bill"]);
+					await actions[name](pick(wallets), `id-${step}`);
+					await check();
+				}
+				expect(refusals.yes).toBeGreaterThan(10);
+				expect(refusals.no).toBeGreaterThan(10);
+
+				for (const wallet of wallets) {
+					while (held(wallet) > 0) {
+						for (const name of ["finish", "videoEnds", "bill"]) {
+							await actions[name](wallet, `end-${random(1_000_000)}`);
+							await check();
+						}
+					}
+				}
+				expect(counter).toBeLessThanOrEqual(cap + Math.max(0, overrun));
+				expect(await redisClient.exists(KEY)).toBe(0);
+			},
+			30_000,
+		);
 	});
 });

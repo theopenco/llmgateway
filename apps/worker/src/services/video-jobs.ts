@@ -6,7 +6,7 @@ import { getStopSignal, isStopRequested } from "@/shutdown.js";
 
 import {
 	adjustOrgSpend,
-	endWalletVideoHold,
+	finishWalletVideo,
 	managedCredentialOptions,
 	readProviderKey,
 	resolvePinnedVideoEnvCredential,
@@ -1963,10 +1963,16 @@ async function finalizeVideoJob(job: VideoJobRecord): Promise<void> {
 			if (
 				claimedJob.endCustomerWalletId &&
 				organizationIsCapped &&
-				isSpendCapEnabled() &&
-				!(getVideoBilledCost(claimedJob) > 0)
+				isSpendCapEnabled()
 			) {
-				await endWalletVideoHold(claimedJob.endCustomerWalletId, claimedJob.id);
+				await finishWalletVideo(
+					{
+						walletId: claimedJob.endCustomerWalletId,
+						organizationId: claimedJob.organizationId,
+					},
+					claimedJob.id,
+					getVideoBilledCost(claimedJob),
+				);
 			}
 			// Video jobs finalize here, never through the gateway's insertLog
 			// chokepoint. The gateway already advanced the spend-cap counters by

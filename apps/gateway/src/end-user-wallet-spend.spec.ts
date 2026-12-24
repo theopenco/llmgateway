@@ -15,7 +15,7 @@ import {
 import { inferencePaths } from "@/test-utils/gateway-security-paths.js";
 
 import { encryptProviderKeyForStorage } from "@llmgateway/actions";
-import { redisClient } from "@llmgateway/cache";
+import { LOG_QUEUE, redisClient } from "@llmgateway/cache";
 import { cdb, db, eq, tables } from "@llmgateway/db";
 import {
 	limitHitsKey,
@@ -166,19 +166,24 @@ describe("spend of end-user wallets", () => {
 		await app.request(PATH, { ...request(), signal });
 
 	/** The running requests' holds; the costs that wait for the worker. */
-	async function entries(key: string) {
-		const fields = await redisClient.hkeys(key);
+	async function entries() {
+		const fields = await redisClient.hkeys(WALLET_KEY);
 		return {
 			running: fields.filter((field) => !/^log:|^balance$/.test(field)).length,
 			unbilled: fields.filter((field) => field.startsWith("log:")).length,
 		};
 	}
 
+	/** What the organization covers of them, in USD. */
+	async function orgPart() {
+		const part = await redisClient.hget(ORG_KEY, WALLET_KEY);
+		return Number(part?.split("|")[0] ?? 0) / 1_000_000;
+	}
+
 	async function expectNothingHeld() {
 		await vi.waitFor(async () => {
-			for (const key of [WALLET_KEY, ORG_KEY]) {
-				expect(await entries(key)).toEqual({ running: 0, unbilled: 0 });
-			}
+			expect(await entries()).toEqual({ running: 0, unbilled: 0 });
+			expect(await redisClient.exists(ORG_KEY)).toBe(0);
 		});
 	}
 
@@ -196,8 +201,8 @@ describe("spend of end-user wallets", () => {
 	async function untilHeld() {
 		await vi.waitFor(async () => {
 			expect(upstreamCalls).toBe(1);
-			expect((await entries(WALLET_KEY)).running).toBe(1);
-			expect((await entries(ORG_KEY)).running).toBe(1);
+			expect((await entries()).running).toBe(1);
+			expect(await orgPart()).toBeGreaterThan(0);
 		});
 	}
 
@@ -217,23 +222,14 @@ describe("spend of end-user wallets", () => {
 			promptTokens: 10,
 			maxOutputTokens: MAX_TOKENS,
 		});
-		const [held] = await redisClient.hvals(ORG_KEY);
-		expect(Number(held.split("|")[0]) / 1_000_000).toBeCloseTo(
-			estimate! - 0.05,
-			3,
-		);
+		expect(await orgPart()).toBeCloseTo(estimate! - 0.05, 3);
 
 		openGate();
 		expect((await running).status).toBe(200);
 		await vi.waitFor(async () => {
-			expect(await entries(WALLET_KEY)).toEqual({ running: 0, unbilled: 1 });
-			expect(await entries(ORG_KEY)).toEqual({ running: 0, unbilled: 1 });
+			expect(await entries()).toEqual({ running: 0, unbilled: 1 });
 		});
-		const [waiting] = await redisClient.hvals(ORG_KEY);
-		expect(Number(waiting.split("|")[0]) / 1_000_000).toBeCloseTo(
-			COST - 0.05,
-			6,
-		);
+		expect(await orgPart()).toBeCloseTo(COST - 0.05, 6);
 		const before = await recordedSpend();
 
 		await bill();
@@ -241,6 +237,46 @@ describe("spend of end-user wallets", () => {
 		expect((await recordedSpend()) - before).toBeCloseTo(COST - 0.05, 6);
 		await batchProcessLogs();
 		expect((await recordedSpend()) - before).toBeCloseTo(COST - 0.05, 6);
+	});
+
+	test("holds the cost while the row waits for a background check", async () => {
+		let settle: () => void = () => undefined;
+		const settled = new Promise<void>((resolve) => {
+			settle = resolve;
+		});
+		vi.stubEnv("LLM_OPENAI_API_KEY", "sk-openai");
+		await harness.setContentFilterSettings({ providerIds: ["anthropic"] });
+		const provider = vi.mocked(globalThis.fetch).getMockImplementation()!;
+		let checks = 0;
+		vi.mocked(globalThis.fetch).mockImplementation(async (url, init) => {
+			if (!String(url).endsWith("/moderations")) {
+				return await provider(url, init);
+			}
+			checks++;
+			await settled;
+			return Response.json({
+				id: "modr",
+				model: "omni-moderation-latest",
+				results: [{ flagged: false, category_scores: {} }],
+			});
+		});
+		try {
+			await setWallet("0.05");
+			expect((await chat()).status).toBe(200);
+			await vi.waitFor(async () => {
+				expect(checks).toBe(1);
+				expect(await entries()).toEqual({ running: 0, unbilled: 1 });
+			});
+			expect(await orgPart()).toBeCloseTo(COST - 0.05, 3);
+			expect(await redisClient.llen(LOG_QUEUE)).toBe(0);
+		} finally {
+			settle();
+		}
+		const before = await recordedSpend();
+		await bill();
+		await expectNothingHeld();
+		// The storage of the row counts, too.
+		expect((await recordedSpend()) - before).toBeCloseTo(COST - 0.05, 3);
 	});
 
 	test("returns the hold of a request whose upstream fails", async () => {
@@ -319,8 +355,7 @@ describe("spend of end-user wallets", () => {
 			}
 		}
 		await vi.waitFor(async () => {
-			expect((await entries(WALLET_KEY)).running).toBe(0);
-			expect((await entries(ORG_KEY)).running).toBe(0);
+			expect((await entries()).running).toBe(0);
 		});
 		await bill();
 		await expectNothingHeld();

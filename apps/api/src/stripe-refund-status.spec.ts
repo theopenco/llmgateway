@@ -10,7 +10,11 @@ import {
 	handleEndUserTopUpSucceeded,
 	stripeRoutes,
 } from "./stripe.js";
-import { createTestUser, deleteAll } from "./testing.js";
+import {
+	createTestUser,
+	deleteAll,
+	holdWalletVideoForTests,
+} from "./testing.js";
 import { buildInvoiceDataForTransaction } from "./utils/invoice.js";
 
 import type * as PaymentsModule from "./routes/payments.js";
@@ -595,6 +599,11 @@ describe("credit top-up refund status", () => {
 			"a failed %s wallet refund is undone exactly once",
 			async (mode) => {
 				await seedWalletTopUp(mode);
+				vi.stubEnv("GATEWAY_SPEND_CAPS_ENABLED", "true");
+				const orgPart = await holdWalletVideoForTests(
+					ORG_ID,
+					"refund-status-wallet",
+				);
 				const before = await snapshot();
 				const endUserOnly = mode === "test";
 				// The $12 live charge is SDK revenue; sandbox money is not.
@@ -613,6 +622,7 @@ describe("credit top-up refund status", () => {
 				expect(Number(reversal?.bonusClawback)).toBe(endUserOnly ? 0 : 2);
 				expect(Number(reversal?.marginClawback)).toBe(endUserOnly ? 0 : 2);
 				expect(await snapshot()).not.toEqual(before);
+				expect(await orgPart()).toBe(20);
 
 				await Promise.all(
 					(["charge.refund.updated", "refund.failed"] as const).map((type) =>
@@ -628,6 +638,7 @@ describe("credit top-up refund status", () => {
 				);
 
 				expect(await snapshot()).toEqual(before);
+				expect(await orgPart()).toBe(20 - before.wallet);
 				const adjustments = await db.query.walletLedger.findMany({
 					where: { type: { eq: "adjustment" } },
 				});

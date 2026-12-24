@@ -11,7 +11,7 @@ import {
 	vi,
 } from "vitest";
 
-import { holdUnbilledCost } from "@llmgateway/actions";
+import { changeWalletHolds, holdUnbilledCost } from "@llmgateway/actions";
 import { CREDIT_CHANGES_CHANNEL, redisClient } from "@llmgateway/cache";
 import {
 	cdb,
@@ -356,20 +356,19 @@ describe("Log Processing", () => {
 					[
 						...(await redisClient.hkeys(walletHoldKey(walletId))),
 						...(await redisClient.hkeys(spendHoldKey(testOrg.id))),
-					].filter((field) => field.startsWith("log:"));
+					].filter((field) => field !== "balance");
 				/** What the gateway leaves for every finished request. */
-				const holdRows = async (walletId: string) => {
+				const holdRows = async (walletId: string, balance: string) => {
 					const rows = await db
 						.select({ id: log.id, cost: log.cost })
 						.from(log)
 						.where(eq(log.endCustomerWalletId, walletId));
+					const owner = { walletId, organizationId: testOrg.id };
+					await changeWalletHolds(owner, {
+						wallet: { balance, updatedAt: new Date(1) },
+					});
 					for (const row of rows) {
-						await holdUnbilledCost(
-							{ walletId, organizationId: testOrg.id },
-							row.id,
-							row.cost ?? 0,
-							1,
-						);
+						await holdUnbilledCost(owner, row.id, row.cost ?? 0);
 					}
 				};
 
@@ -380,8 +379,8 @@ describe("Log Processing", () => {
 					const before = await read();
 					const wallet = await addUsage("1", [3.2, 0.8]);
 					const covered = await addUsage("5", [2]);
-					await holdRows(wallet.id);
-					expect(await holds(wallet.id)).toHaveLength(4);
+					await holdRows(wallet.id, "1");
+					expect(await holds(wallet.id)).toHaveLength(3);
 
 					await batchProcessLogs();
 					await batchProcessLogs();
@@ -413,19 +412,44 @@ describe("Log Processing", () => {
 					},
 				);
 
+				test("an empty wallet replaces an older balance", async () => {
+					const wallet = await addUsage("0", [3]);
+					await holdRows(wallet.id, "5");
+					await batchProcessLogs();
+					expect(
+						await redisClient.hget(walletHoldKey(wallet.id), "balance"),
+					).toMatch(/^0[|]/);
+				});
+
 				test("a batch that fails and runs again counts it once", async () => {
 					const before = await read();
 					const wallet = await addUsage("1", [4]);
-					await holdRows(wallet.id);
+					await holdRows(wallet.id, "1");
 					const transaction = db.transaction.bind(db);
-					vi.spyOn(db, "transaction").mockImplementationOnce(
+					const failed = vi.fn();
+					const start = vi.spyOn(db, "transaction");
+					// The first one takes the lock, the second one bills.
+					start.mockImplementationOnce(transaction).mockImplementationOnce(
 						async (run) =>
 							await transaction(async (tx) => {
 								await run(tx);
+								failed(
+									await tx.query.wallet.findFirst({
+										where: { id: { eq: wallet.id } },
+										columns: { balance: true },
+									}),
+								);
 								throw new Error("Rolled back");
 							}),
 					);
-					await expect(batchProcessLogs()).rejects.toThrow("Rolled back");
+					expect(await batchProcessLogs()).toBe(0);
+					start.mockRestore();
+					const [[debited]] = failed.mock.calls;
+					expect(Number(debited.balance)).toBe(0);
+					const stored = await db.query.wallet.findFirst({
+						where: { id: { eq: wallet.id } },
+					});
+					expect(Number(stored?.balance)).toBe(1);
 					expect(await read()).toEqual(before);
 					expect(await holds(wallet.id)).toHaveLength(2);
 

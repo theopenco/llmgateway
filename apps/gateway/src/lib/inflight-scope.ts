@@ -17,6 +17,7 @@ import {
 } from "./org-rate-limit.js";
 import { getRateLimitHeaders } from "./rate-limit-headers.js";
 
+import type { WalletOwner } from "@llmgateway/actions";
 import type { Context } from "hono";
 
 /**
@@ -55,9 +56,11 @@ export interface ScopeSpendHold {
 	/** Epoch ms the hold was created; bounds how long it may be renewed. */
 	createdAt: number;
 	/** The end-user wallet that pays; `key` then holds only what it cannot. */
-	walletId?: string;
-	/** What the wallet still has left for this request, once reserved. */
-	coveredUsd?: number;
+	wallet?: WalletOwner;
+	/** Whether the wallet's holds were read for this request. */
+	judged: boolean;
+	/** The logs whose cost is held apart from this request's estimate. */
+	heldLogIds: Set<string>;
 }
 
 const storage = new AsyncLocalStorage<InflightScope>();

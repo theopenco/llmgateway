@@ -9,6 +9,7 @@ import {
 	DEVPASS_CHARGE_MODE,
 	releaseDevPassTopUpGate,
 } from "@/lib/devpass-charge.js";
+import { updateWalletHolds } from "@/lib/wallet-holds.js";
 import { createRoute } from "@/utils/create-route.js";
 
 import {
@@ -2824,6 +2825,7 @@ export async function handleEndUserTopUpSucceeded(
 		bonusApplied,
 		ledgerId: topUpLedgerId,
 	} = txResult;
+	await updateWalletHolds(walletId);
 	if (bonusApplied > 0) {
 		void publishCreditChanges([wallet.organizationId]);
 	}
@@ -3211,6 +3213,7 @@ export async function handleEndUserTopUpRefunded(
 	if (!reversal.reversalId) {
 		return;
 	}
+	await updateWalletHolds(topUp.walletId);
 	if (reversal.bonusRestored) {
 		void publishCreditChanges([topUp.organizationId]);
 	}
@@ -4731,6 +4734,7 @@ async function undoWalletReversal(
 	if (!undone) {
 		return;
 	}
+	await updateWalletHolds(reversal.walletId);
 	if (bonusTaken.gt(0)) {
 		void publishCreditChanges([reversal.organizationId]);
 	}

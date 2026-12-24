@@ -8,7 +8,7 @@ import {
 	handleEndUserTopUpRefunded,
 	handleEndUserTopUpSucceeded,
 } from "./stripe.js";
-import { deleteAll } from "./testing.js";
+import { deleteAll, holdWalletVideoForTests } from "./testing.js";
 
 import type * as PaymentsModule from "./routes/payments.js";
 import type Stripe from "stripe";
@@ -150,6 +150,7 @@ describe("end-user top-up bonus", () => {
 	});
 
 	afterEach(async () => {
+		vi.unstubAllEnvs();
 		await deleteAll();
 	});
 
@@ -298,12 +299,15 @@ describe("end-user top-up bonus", () => {
 	});
 
 	test("claws back the bonus and restores org credits on refund", async () => {
+		vi.stubEnv("GATEWAY_SPEND_CAPS_ENABLED", "true");
 		await seedWallet({
 			walletId: "wallet-refund",
 			customerId: "cust-refund",
 			externalId: "ext-refund",
 			mode: "live",
 		});
+		const orgPart = await holdWalletVideoForTests(ORG_ID, "wallet-refund");
+		expect(await orgPart()).toBe(20);
 
 		await handleEndUserTopUpSucceeded(
 			makeTopUpIntent("pi_bonus_refund", 1000, {
@@ -313,6 +317,7 @@ describe("end-user top-up bonus", () => {
 			}),
 		);
 		expect(await getWalletBalance("wallet-refund")).toBe(15);
+		expect(await orgPart()).toBe(5);
 		expect(await getOrgCredits()).toBe(95);
 
 		const topUpRow = await db.query.walletLedger.findFirst({
@@ -330,6 +335,7 @@ describe("end-user top-up bonus", () => {
 
 		// Both the paid top-up and the developer-funded bonus are pulled back.
 		expect(await getWalletBalance("wallet-refund")).toBe(0);
+		expect(await orgPart()).toBe(20);
 		// The $5 bonus is returned to the org's credit balance.
 		expect(await getOrgCredits()).toBe(100);
 	});

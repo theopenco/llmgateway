@@ -153,7 +153,7 @@ import {
 	matchesVideoCredential,
 	videoEnvSources,
 	storedVideoEnvSources,
-	endWalletVideoHold,
+	finishWalletVideo,
 	holdWalletVideo,
 	markOrgRequestActivity,
 	recordVideoJobSpend,
@@ -1350,10 +1350,11 @@ function estimateVideoSpendUsd(
 const PENDING_VIDEO_RESERVATION_WINDOW_MS = 2 * 60 * 60 * 1000;
 
 async function getPendingVideoReservationUsd(
+	database: Pick<typeof db, "select">,
 	organizationId: string,
 	walletId: string | undefined,
 ): Promise<number> {
-	const [row] = await db
+	const [row] = await database
 		.select({
 			total: sql<string>`coalesce(sum((${tables.videoJob.upstreamCreateResponse} ->> 'llmgateway_reserved_spend_usd')::numeric), 0)`,
 		})
@@ -1388,15 +1389,15 @@ async function getPendingVideoReservationUsd(
 /**
  * The wallet's balance less the finished videos it has not paid for yet: the
  * worker debits it a moment after it finalizes a job. Its other requests hold
- * `otherHoldsUsd`. The held amounts are read before the balance, so a debit in
- * between is never missed.
+ * `otherHoldsUsd`, read before, so a debit in between is never missed.
  */
 async function getAvailableWalletUsd(
+	database: Pick<typeof db, "select">,
 	wallet: { id: string; projectId: string },
 	otherHoldsUsd: number,
 ): Promise<string> {
 	const heldUsd = sql`${tables.videoJob.upstreamCreateResponse} ->> ${VIDEO_WALLET_DEBIT_PENDING_KEY}`;
-	const [finished] = await db
+	const [finished] = await database
 		.select({ total: sql<string>`coalesce(sum((${heldUsd})::numeric), 0)` })
 		.from(tables.videoJob)
 		.where(
@@ -1410,7 +1411,7 @@ async function getAvailableWalletUsd(
 				sql`${heldUsd} is not null`,
 			),
 		);
-	const [current] = await db
+	const [current] = await database
 		.select({ balance: tables.wallet.balance })
 		.from(tables.wallet)
 		.where(eq(tables.wallet.id, wallet.id))
@@ -7400,7 +7401,9 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 	// Other requests of a wallet see its videos in its holds, and the reverse.
 	// Written before the others are read, so one of two always sees the other.
 	const walletWithHolds =
-		wallet && isSpendCapEnabled() && isCappedOrg(organization) ? wallet : null;
+		wallet && isSpendCapEnabled() && isCappedOrg(organization)
+			? { ...wallet, walletId: wallet.id }
+			: null;
 	let walletVideoHeld = false;
 	const getVideoCreditShortfallForMapping = async (
 		mapping: ProviderModelMapping,
@@ -7426,7 +7429,8 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 		if (walletWithHolds) {
 			walletVideoHeld = true;
 			await holdWalletVideo(
-				walletWithHolds.id,
+				walletWithHolds,
+				walletWithHolds,
 				videoId,
 				estimatedUsd,
 				VIDEO_SUBMISSION_TTL_SECONDS * 1000,
@@ -7435,18 +7439,33 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 				videos: false,
 			});
 		}
+		const { runningUsd, walletUsd } = wallet
+			? // One snapshot, so a video that finishes or is billed counts once.
+				await db.transaction(
+					async (tx) => ({
+						runningUsd: await getPendingVideoReservationUsd(
+							tx,
+							organization.id,
+							wallet.id,
+						),
+						walletUsd: await getAvailableWalletUsd(tx, wallet, otherHoldsUsd),
+					}),
+					{ isolationLevel: "repeatable read", accessMode: "read only" },
+				)
+			: {
+					runningUsd: await getPendingVideoReservationUsd(
+						db,
+						organization.id,
+						undefined,
+					),
+				};
 		const pendingUsd =
-			(await getPendingVideoReservationUsd(organization.id, wallet?.id)) +
-			Math.max(0, inFlightTotalUsd - estimatedUsd);
+			runningUsd + Math.max(0, inFlightTotalUsd - estimatedUsd);
 		// Only its own balance pays for a wallet's video, no plan of the org.
 		const shortfall = getVideoCreditShortfall(
-			wallet
-				? {
-						...organization,
-						credits: await getAvailableWalletUsd(wallet, otherHoldsUsd),
-						chatPlan: "none",
-					}
-				: organization,
+			walletUsd === undefined
+				? organization
+				: { ...organization, credits: walletUsd, chatPlan: "none" },
 			estimatedUsd,
 			pendingUsd,
 		);
@@ -7924,7 +7943,8 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 		if (walletWithHolds) {
 			// Before the insert: from then on the worker may end the hold.
 			await holdWalletVideo(
-				walletWithHolds.id,
+				walletWithHolds,
+				walletWithHolds,
 				videoId,
 				reservedUsd,
 				PENDING_VIDEO_RESERVATION_WINDOW_MS,
@@ -8092,7 +8112,7 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 		return c.json(await serializeVideoJob(created));
 	} finally {
 		if (walletWithHolds && walletVideoHeld) {
-			await endWalletVideoHold(walletWithHolds.id, videoId);
+			await finishWalletVideo(walletWithHolds, videoId, 0);
 		}
 		await releaseInFlightVideoReservation();
 	}

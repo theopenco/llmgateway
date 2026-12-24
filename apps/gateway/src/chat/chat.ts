@@ -127,6 +127,7 @@ import {
 	calculateDataStorageCost,
 	errorFinishReasonDetails,
 	getUnifiedFinishReason,
+	holdWalletCost,
 	isContentFilterFinishReason,
 	isLengthLimitFinishReason,
 	insertLog as _insertLog,
@@ -8935,6 +8936,9 @@ chat.openapi(completions, async (c) => {
 			await publishLog(tieredContentFilter, logData, options);
 			return;
 		}
+		const id = logData.id ?? shortid();
+		logData = { ...logData, id };
+		await holdWalletCost(logData, id);
 		// Never hold the response for a background evaluation: publish the row
 		// once it settles.
 		const deferredWrite = Promise.all([

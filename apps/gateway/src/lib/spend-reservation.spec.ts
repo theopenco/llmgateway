@@ -27,7 +27,8 @@ vi.mock("@llmgateway/instrumentation", () => ({
 	gatewaySpendHoldsActive: { set: vi.fn() },
 }));
 
-vi.mock("@llmgateway/actions", () => ({
+vi.mock("@llmgateway/actions", async (importOriginal) => ({
+	...(await importOriginal<object>()),
 	calculateCosts: vi.fn(),
 	recordLimitHit: vi.fn(),
 }));

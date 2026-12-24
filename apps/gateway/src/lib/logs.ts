@@ -414,9 +414,11 @@ export function organizationBilledCost(logData: LogInsertData): number {
 
 /**
  * Until the worker bills a wallet's row, its cost stays held, if the request
- * held any (see spend-reservation.ts). Mirrors the worker's wallet debit.
+ * held any (see spend-reservation.ts). Mirrors the worker's wallet debit. Call
+ * it early for a row that is written after the response, whose hold has ended
+ * by then; the second call for a row changes nothing.
  */
-async function holdWalletCost(
+export async function holdWalletCost(
 	logData: LogInsertData,
 	logId: string,
 ): Promise<void> {
@@ -424,23 +426,17 @@ async function holdWalletCost(
 	const walletId = logData.endCustomerWalletId;
 	if (
 		!walletId ||
-		hold?.walletId !== walletId ||
-		hold.coveredUsd === undefined ||
+		hold?.wallet?.walletId !== walletId ||
+		!hold.judged ||
+		hold.heldLogIds.has(logId) ||
 		logData.cached
 	) {
 		return;
 	}
 	const cost = toDecimalOrZero(logData.billingCost ?? logData.cost).toNumber();
 	if (cost > 0) {
-		const shortfall = cost - hold.coveredUsd;
-		hold.coveredUsd = Math.max(0, -shortfall);
-		const { organizationId } = logData;
-		await holdUnbilledCost(
-			{ walletId, organizationId },
-			logId,
-			cost,
-			shortfall,
-		);
+		hold.heldLogIds.add(logId);
+		await holdUnbilledCost(hold.wallet, logId, cost, hold.field);
 	}
 }
 

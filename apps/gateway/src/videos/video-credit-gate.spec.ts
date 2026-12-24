@@ -17,10 +17,17 @@ import {
 import { createGatewayApiTestHarness } from "@/test-utils/gateway-api-test-harness.js";
 import { setMockVideoStatus } from "@/test-utils/mock-openai-server.js";
 
-import { encryptProviderKeyForStorage } from "@llmgateway/actions";
+import {
+	changeWalletHolds,
+	encryptProviderKeyForStorage,
+} from "@llmgateway/actions";
 import { redisClient } from "@llmgateway/cache";
-import { cdb, db, eq, tables } from "@llmgateway/db";
-import { walletHoldKey } from "@llmgateway/shared";
+import { cdb, db, eq, sql, tables } from "@llmgateway/db";
+import {
+	spendHoldKey,
+	VIDEO_WALLET_DEBIT_PENDING_KEY,
+	walletHoldKey,
+} from "@llmgateway/shared";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 
 // Credits-billed video jobs are gated on their estimated cost, minus what the
@@ -206,7 +213,7 @@ describe("video credit estimate gate", () => {
 	describe("end-user wallets", () => {
 		beforeEach(async () => {
 			vi.stubEnv("GATEWAY_SPEND_CAPS_ENABLED", "true");
-			await redisClient.del(walletHoldKey("wallet-id"));
+			await redisClient.del(walletHoldKey("wallet-id"), spendHoldKey("org-id"));
 			await harness.setOrganizationCredits("100.00");
 			await db
 				.update(tables.project)
@@ -309,8 +316,12 @@ describe("video credit estimate gate", () => {
 			).toBe(200);
 		});
 
-		const holds = async () =>
-			await redisClient.hgetall(walletHoldKey("wallet-id"));
+		const holds = async () => {
+			const { balance: _, ...fields } = await redisClient.hgetall(
+				walletHoldKey("wallet-id"),
+			);
+			return fields;
+		};
 
 		test("counts the running and unbilled requests of the wallet", async () => {
 			await addWallet("5.00");
@@ -337,6 +348,38 @@ describe("video credit estimate gate", () => {
 			expect((await submit({}, session)).status).toBe(200);
 		});
 
+		test("counts a video once that is billed during the check", async () => {
+			await addWallet("6.50");
+			const { id } = await (await submit({}, session)).json();
+			const job = await db.query.videoJob.findFirst({
+				where: { id: { eq: id } },
+			});
+			setMockVideoStatus(job!.upstreamId, "completed");
+			await processPendingVideoJobs();
+
+			let checking: Promise<Response> | undefined;
+			await db.transaction(async (tx) => {
+				// The check reads the videos and then waits here for the balance.
+				await tx.execute(sql`LOCK TABLE wallet IN ACCESS EXCLUSIVE MODE`);
+				checking = Promise.resolve(
+					submit({ prompt: "The lighthouse" }, session),
+				);
+				await vi.waitFor(async () => {
+					const waiting = await db.execute(
+						sql`SELECT pid FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'`,
+					);
+					expect(waiting).toMatchObject({ rowCount: 1 });
+				});
+				// What the worker does when it bills the first video.
+				await tx.update(tables.wallet).set({ balance: "3.30" });
+				await tx.update(tables.videoJob).set({
+					upstreamCreateResponse: sql`${tables.videoJob.upstreamCreateResponse} - ${VIDEO_WALLET_DEBIT_PENDING_KEY}::text`,
+				});
+			});
+			const res = await checking;
+			expect(res?.status, await res?.clone().text()).toBe(200);
+		});
+
 		test("holds a video of the wallet until it is billed", async () => {
 			await addWallet("6.50");
 			const { id } = await (await submit({}, session)).json();
@@ -349,9 +392,15 @@ describe("video credit estimate gate", () => {
 			const job = await db.query.videoJob.findFirst({
 				where: { id: { eq: id } },
 			});
+			// An estimate that differs from the cost.
+			await redisClient.hset(walletHoldKey("wallet-id"), {
+				[`video:${id}`]: `4000000|${expiresAt}`,
+			});
 			setMockVideoStatus(job!.upstreamId, "completed");
 			await processPendingVideoJobs();
-			expect(Object.keys(await holds())).toEqual([`video:${id}`]);
+			expect(await holds()).toEqual({
+				[`video:${id}`]: `3200000|${expiresAt}`,
+			});
 			// Its own hold and what the job still owes count once: $3.30 are left.
 			const second = await submit({ prompt: "The lighthouse" }, session);
 			expect(second.status).toBe(200);
@@ -377,9 +426,19 @@ describe("video credit estimate gate", () => {
 				where: { id: { eq: (await first.json()).id } },
 			});
 			expect(Object.keys(await holds())).toEqual([`video:${job!.id}`]);
+			// The organization covers what the wallet does not have anymore.
+			await changeWalletHolds(
+				{ walletId: "wallet-id", organizationId: "org-id" },
+				{ wallet: { balance: "1", updatedAt: new Date() } },
+			);
+			expect(await redisClient.hvals(spendHoldKey("org-id"))).toEqual([
+				expect.stringMatching(/^2200000\|/),
+			]);
 			setMockVideoStatus(job!.upstreamId, "failed");
 			await processPendingVideoJobs();
 			expect(await holds()).toEqual({});
+			expect(await redisClient.exists(spendHoldKey("org-id"))).toBe(0);
+			await redisClient.del(walletHoldKey("wallet-id"));
 			expect(
 				(await submit({ prompt: "The lighthouse at noon" }, session)).status,
 			).toBe(200);

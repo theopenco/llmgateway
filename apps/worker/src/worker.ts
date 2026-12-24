@@ -1733,6 +1733,7 @@ export async function batchProcessLogs(): Promise<number> {
 						videoIds: walletVideoIds.get(walletId),
 					},
 					shortfall,
+					lockedWallet,
 				];
 				if (cappedOrgIds.has(lockedWallet.organizationId)) {
 					walletSettlements.push(settlement);

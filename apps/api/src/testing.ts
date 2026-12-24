@@ -1,3 +1,5 @@
+import { holdWalletVideo } from "@llmgateway/actions";
+import { redisClient } from "@llmgateway/cache";
 import {
 	db,
 	tables,
@@ -13,6 +15,7 @@ import {
 	inArray,
 	isNotNull,
 } from "@llmgateway/db";
+import { spendHoldKey, walletHoldKey } from "@llmgateway/shared";
 
 import { app } from "./index.js";
 
@@ -660,4 +663,27 @@ export async function getTestToken(app: OpenAPIHono<any>) {
 		throw new Error(`Failed to authenticate: ${auth.status}`);
 	}
 	return auth.headers.get("set-cookie")!;
+}
+
+/**
+ * Holds $20 of an empty wallet, as a running video would. Resolves to a reader of
+ * the part that its organization covers, in USD.
+ */
+export async function holdWalletVideoForTests(
+	organizationId: string,
+	walletId: string,
+): Promise<() => Promise<number>> {
+	const field = walletHoldKey(walletId);
+	await redisClient.del(spendHoldKey(organizationId), field);
+	await holdWalletVideo(
+		{ organizationId, walletId },
+		{ balance: "0", updatedAt: new Date(0) },
+		"video-1",
+		20,
+		60_000,
+	);
+	return async () => {
+		const hold = await redisClient.hget(spendHoldKey(organizationId), field);
+		return Number(hold?.split("|")[0] ?? 0) / 1_000_000;
+	};
 }
