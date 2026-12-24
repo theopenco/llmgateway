@@ -42,6 +42,18 @@ export function audioConfig(
 		: config;
 }
 
+/** The chosen voice as this model spells it (Serena, serena), or its own. */
+export function fitVoice(
+	chosen: string,
+	{ voices, defaultVoice }: Pick<AudioModelConfig, "voices" | "defaultVoice">,
+) {
+	return (
+		voices.find((voice) => voice === chosen) ??
+		voices.find((voice) => voice.toLowerCase() === chosen.toLowerCase()) ??
+		defaultVoice
+	);
+}
+
 export function defaultAudioSettings(config: AudioModelConfig): AudioSettings {
 	return {
 		voice: config.defaultVoice,
@@ -62,9 +74,7 @@ export async function generateSpeech(
 		const format = config.availableFormats.includes(settings.format)
 			? settings.format
 			: config.defaultFormat;
-		const voice = config.voices.includes(settings.voice)
-			? settings.voice
-			: config.defaultVoice;
+		const voice = fitVoice(settings.voice, config);
 		const gateway = await gatewayClient(projectId, model);
 		const { data, response } = await gateway.POST("/v1/audio/speech", {
 			parseAs: "blob",

@@ -2,7 +2,12 @@ import { useMutation } from "@tanstack/react-query";
 import { useRef, useState } from "react";
 import { Text, TextInput, View, useColorScheme } from "react-native";
 
-import { audioConfig, defaultAudioSettings, generateSpeech } from "@/api/audio";
+import {
+	audioConfig,
+	defaultAudioSettings,
+	fitVoice,
+	generateSpeech,
+} from "@/api/audio";
 import { api, client, queryClient } from "@/api/client";
 import { AudioResult } from "@/components/AudioResult";
 import { Composer } from "@/components/Composer";
@@ -69,10 +74,7 @@ export function AudioStudio({
 	const [browsing, setBrowsing] = useState(false);
 	const own = defaultAudioSettings(config);
 	const settings: AudioSettings = {
-		voice:
-			chosen.voice && config.voices.includes(chosen.voice)
-				? chosen.voice
-				: own.voice,
+		voice: fitVoice(chosen.voice ?? "", config),
 		format:
 			chosen.format && config.availableFormats.includes(chosen.format)
 				? chosen.format

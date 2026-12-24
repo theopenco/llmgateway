@@ -64,6 +64,23 @@ test("uses each comparison model's supported voice, format, and controls", async
 	});
 });
 
+test.each([
+	["Serena", ["Serena", "serena"], "Serena"],
+	["Serena", ["vivian", "serena"], "serena"],
+	["Coral", ["vivian", "serena"], "vivian"],
+])("asks for %s as a model with %j spells it", async (voice, voices, asked) => {
+	const model = "qwen3-tts-1.7b";
+	const result = await generateSpeech(
+		"project",
+		model,
+		"Hello",
+		{ ...settingsFor(model), voice },
+		{ ...getModelAudioConfig(model), voices, defaultVoice: voices[0] },
+	);
+	expect(post.mock.lastCall?.[1].body.voice).toBe(asked);
+	expect(result.voice).toBe(asked);
+});
+
 test("rejects empty audio without creating a playable result", async () => {
 	post.mockResolvedValue({ data: { size: 0 }, response: new Response() });
 	const result = await generateSpeech(
