@@ -106,7 +106,25 @@ function createMarkdownStyle(colors: Palette): MarkdownStyle {
 const lightStyle = createMarkdownStyle(palettes.light);
 const darkStyle = createMarkdownStyle(palettes.dark);
 
-export function Markdown({ children }: { children: string }) {
+/**
+ * Shows an image as a link after its exclamation mark. Without `![` the
+ * renderer finds no image, whatever else the text holds.
+ */
+function linkImages(markdown: string) {
+	return markdown.replaceAll("![", "!\u200B[");
+}
+
+export function Markdown({
+	children,
+	isPublic,
+}: {
+	children: string;
+	/**
+	 * Anyone may have published it and picked the addresses of its images.
+	 * Loading one tells its server who is reading.
+	 */
+	isPublic?: boolean;
+}) {
 	const palette = usePalette();
 	const open = useMutation({
 		mutationFn: async (url: string) => {
@@ -119,7 +137,7 @@ export function Markdown({ children }: { children: string }) {
 	return (
 		<View style={{ gap: 8 }}>
 			<EnrichedMarkdownText
-				markdown={children}
+				markdown={isPublic ? linkImages(children) : children}
 				flavor="github"
 				markdownStyle={palette === palettes.dark ? darkStyle : lightStyle}
 				onLinkPress={({ url }) => open.mutate(url)}
