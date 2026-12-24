@@ -375,6 +375,7 @@ export const tencentModels = [
 		description:
 			"Tencent's fast, low-cost Hy4.1 tier and the successor to Hy4 Flash, with reasoning, image understanding and a 1M context window for high-volume coding, agentic and everyday workloads.",
 		family: "tencent",
+		openWeights: true,
 		releasedAt: new Date("2026-12-24"),
 		providers: [
 			{

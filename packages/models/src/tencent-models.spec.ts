@@ -79,6 +79,12 @@ describe("Tencent Singapore catalogue", () => {
 		);
 	});
 
+	it("marks hy4.1-flash as open weights", () => {
+		expect(
+			catalogue.find((model) => model.id === "hy4.1-flash")?.openWeights,
+		).toBe(true);
+	});
+
 	it("never duplicates a provider mapping within a model", () => {
 		for (const model of catalogue) {
 			const providerIds = model.providers.map((mapping) => mapping.providerId);
