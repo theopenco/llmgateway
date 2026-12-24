@@ -4,6 +4,7 @@ import {
 	canceledStreamOutputTokens,
 	measureStreamedOutput,
 	nextStreamedOutputCount,
+	outputCoveredByReport,
 } from "./canceled-stream-output-tokens.js";
 
 const output = (text: number, imageTokens = 0, reasoning = 0) => ({
@@ -174,4 +175,18 @@ test("measures text, reasoning, tool calls and images", () => {
 	expect(
 		measureStreamedOutput({ ...stream, tokensPerImage: undefined }),
 	).toEqual(output(7, 260, 1));
+});
+
+test.each<[string, number | null, number, number | undefined, number]>([
+	["no image tokens cover all", null, 2240, 1120, 2240],
+	["one image covers one of two", 1120, 2240, 1120, 1120],
+	["two images cover both", 2240, 2240, 1120, 2240],
+	["slightly fewer tokens cover the image", 1100, 1120, 1120, 1120],
+	["a smaller image covers the only one", 747, 2000, 2000, 2000],
+	["a report cannot cover more than was delivered", 1120, 0, 1120, 0],
+	["a model without a fixed number covers all", 1120, 1592, undefined, 1592],
+])("reported: %s", (_name, reported, delivered, perImage, covered) => {
+	expect(
+		outputCoveredByReport(output(5, delivered), reported, perImage),
+	).toEqual(output(5, covered));
 });

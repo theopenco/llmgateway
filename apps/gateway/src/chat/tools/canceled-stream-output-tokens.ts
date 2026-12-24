@@ -38,6 +38,26 @@ export function measureStreamedOutput(stream: {
 	return { text, reasoning: stream.reasoning.length, imageTokens };
 }
 
+/**
+ * The delivered output that a usage event with `reportedImageTokens` covers: no
+ * more images than those tokens hold, but at least one, as sizes may differ from
+ * the model's fixed number.
+ */
+export function outputCoveredByReport(
+	delivered: StreamedOutput,
+	reportedImageTokens: number | null,
+	tokensPerImage: number | undefined,
+): StreamedOutput {
+	if (reportedImageTokens === null || !tokensPerImage) {
+		return delivered;
+	}
+	const images = Math.max(1, Math.round(reportedImageTokens / tokensPerImage));
+	return {
+		...delivered,
+		imageTokens: Math.min(delivered.imageTokens, images * tokensPerImage),
+	};
+}
+
 /** What the provider counted so far and the delivered output it covers. */
 export interface StreamedOutputCount {
 	tokens: number;

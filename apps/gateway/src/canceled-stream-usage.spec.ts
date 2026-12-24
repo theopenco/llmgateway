@@ -557,6 +557,12 @@ describe("usage of a canceled stream", () => {
 			};
 		};
 
+		// One image in the details only.
+		const imageOnly = {
+			totalTokenCount: 2120,
+			candidatesTokensDetails: [{ modality: "IMAGE", tokenCount: 1120 }],
+		};
+
 		test.each<
 			[string, unknown[], Record<string, unknown>, number, number, number]
 		>([
@@ -587,6 +593,73 @@ describe("usage of a canceled stream", () => {
 			[
 				"a second image after a count of the first",
 				[gemini([text, image], imageUsage(1120)), gemini([image])],
+				{},
+				700,
+				2,
+				1120,
+			],
+			[
+				"an image reported with the output count",
+				[gemini([image], { ...imageOnly, candidatesTokenCount: 1120 })],
+				{},
+				0,
+				1,
+				1120,
+			],
+			[
+				"an image reported without an output count",
+				[gemini([image], imageOnly)],
+				{},
+				0,
+				1,
+				1120,
+			],
+			[
+				"a second image after one reported without an output count",
+				[gemini([image], imageOnly), gemini([image])],
+				{},
+				0,
+				2,
+				1120,
+			],
+			[
+				"an image reported without an output count after counted text",
+				[gemini([text], imageUsage(0)), gemini([image], imageOnly)],
+				{},
+				700,
+				1,
+				1120,
+			],
+			[
+				"a second image next to a repeated report of the first",
+				[
+					gemini([text, image], imageUsage(1120)),
+					gemini([image], imageUsage(1120)),
+				],
+				{},
+				700,
+				2,
+				1120,
+			],
+			[
+				"two images next to a report of one",
+				[gemini([text, image, image], imageUsage(1120))],
+				{},
+				700,
+				2,
+				1120,
+			],
+			[
+				"two images next to a report of one without an output count",
+				[gemini([image, image], imageOnly)],
+				{},
+				0,
+				2,
+				1120,
+			],
+			[
+				"two images next to a report of both",
+				[gemini([text, image, image], imageUsage(2240))],
 				{},
 				700,
 				2,

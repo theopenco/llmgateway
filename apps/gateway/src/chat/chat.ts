@@ -387,6 +387,7 @@ import {
 	canceledStreamOutputTokens,
 	measureStreamedOutput,
 	nextStreamedOutputCount,
+	outputCoveredByReport,
 	type StreamedOutputCount,
 } from "./tools/canceled-stream-output-tokens.js";
 import {
@@ -13073,6 +13074,11 @@ chat.openapi(completions, async (c) => {
 				let promptTokens = null;
 				let completionTokens: number | null = null;
 				let lastOutputCount: StreamedOutputCount | null = null;
+				const tokensPerImage = () =>
+					resolveByResolution(
+						getUsedProviderMapping()?.imageOutputTokensByResolution,
+						image_config?.image_size,
+					);
 				const streamedOutput = () =>
 					measureStreamedOutput({
 						text: fullContent + fullRefusal,
@@ -13080,10 +13086,7 @@ chat.openapi(completions, async (c) => {
 						toolCalls: streamingToolCalls,
 						imageCount: outputImageCount,
 						imageByteSize,
-						tokensPerImage: resolveByResolution(
-							getUsedProviderMapping()?.imageOutputTokensByResolution,
-							image_config?.image_size,
-						),
+						tokensPerImage: tokensPerImage(),
 					});
 				let totalTokens = null;
 				let reasoningTokens: number | null = null;
@@ -13095,6 +13098,8 @@ chat.openapi(completions, async (c) => {
 				let cachedAudioInputTokens: number | null = null;
 				let imageInputTokens: number | null = null;
 				let imageOutputTokens: number | null = null;
+				// The delivered image tokens that imageOutputTokens covers.
+				let countedImageTokens = 0;
 				let streamingToolCalls:
 					| (ToolCall & { index?: number; _contentBlockIndex?: number })[]
 					| null = null;
@@ -14563,8 +14568,13 @@ chat.openapi(completions, async (c) => {
 								if (usage.completionTokens !== null) {
 									completionTokens = usage.completionTokens;
 								}
+								// The event's own output was added above, so it is covered.
+								const covered = outputCoveredByReport(
+									streamedOutput(),
+									usage.imageOutputTokens,
+									tokensPerImage(),
+								);
 								if (usage.reportedCompletionTokens !== null) {
-									// The event's own output was added above, so it is covered.
 									lastOutputCount = nextStreamedOutputCount(
 										lastOutputCount,
 										{
@@ -14572,7 +14582,7 @@ chat.openapi(completions, async (c) => {
 											reasoningTokens: usage.reasoningTokens,
 											isOpening: data.type === "message_start",
 										},
-										streamedOutput(),
+										covered,
 									);
 								}
 								if (usage.totalTokens !== null) {
@@ -14604,6 +14614,7 @@ chat.openapi(completions, async (c) => {
 								}
 								if (usage.imageOutputTokens !== null) {
 									imageOutputTokens = usage.imageOutputTokens;
+									countedImageTokens = covered.imageTokens;
 								}
 								if (
 									usage.totalTokens === null &&
@@ -14923,9 +14934,7 @@ chat.openapi(completions, async (c) => {
 					if (canceled) {
 						const delivered = streamedOutput();
 						if (imageOutputTokens !== null) {
-							imageOutputTokens +=
-								delivered.imageTokens -
-								(lastOutputCount?.covered.imageTokens ?? 0);
+							imageOutputTokens += delivered.imageTokens - countedImageTokens;
 						}
 						const outputTokens = canceledStreamOutputTokens({
 							lastCount: lastOutputCount,
