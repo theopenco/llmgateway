@@ -18,15 +18,18 @@ We publish an official **Helm chart** that deploys the gateway, API, UI, and wor
 
 The chart is published as an OCI artifact on GitHub Container Registry:
 
-The chart requires an auth secret, so set the secrets on install:
+The chart has no default secrets and refuses empty values and placeholders, so set them on install:
 
 ```bash
 helm install llmgateway oci://ghcr.io/theopenco/charts/llmgateway \
   --set auth.authSecret="$(openssl rand -base64 32)" \
-  --set auth.gatewayApiKeyHashSecret="$(openssl rand -base64 32)"
+  --set auth.gatewayApiKeyHashSecret="$(openssl rand -base64 32)" \
+  --set postgresql.password="$(openssl rand -base64 32)" \
+  --set redis.password="$(openssl rand -base64 32)" \
+  --set storageRedis.password="$(openssl rand -base64 32)"
 ```
 
-Save both generated values (they are in the chart-managed Secret) and pass the same ones on every reinstall or upgrade: a new `gatewayApiKeyHashSecret` makes stored provider keys unreadable. For production, use [`existingSecret`](#keep-credentials-in-a-secret).
+Save the generated values (they are in the chart-managed Secret) and pass the same ones on every reinstall or upgrade: a new `gatewayApiKeyHashSecret` makes stored provider keys unreadable, and a new `postgresql.password` does not open the existing database. For production, use [`existingSecret`](#keep-credentials-in-a-secret).
 
 This installs the latest published version. To pin to a specific release, append `--version <version>`, matching a published release tag without the `v` prefix (e.g. `1.2.3`).
 
@@ -36,7 +39,7 @@ Provide a `values.yaml` to point the chart at your managed database and cache an
 
 ```yaml
 auth:
-  # Generate with `openssl rand -base64 32`; the API refuses to start with a placeholder
+  # Generate each secret with `openssl rand -base64 32`; the chart refuses placeholders
   authSecret: "your-secret-key-here"
   gatewayApiKeyHashSecret: "your-api-key-hash-secret-here"
 postgresql:
@@ -45,6 +48,7 @@ externalPostgresql:
   host: "your-managed-host"
   port: 5432
   user: "user"
+  # Percent-encode special characters
   password: "password"
   database: "llmgateway"
 redis:
@@ -52,6 +56,10 @@ redis:
 externalRedis:
   host: "your-managed-host"
   port: 6379
+storageRedis:
+  # Built-in instance for stored responses. To run it yourself, disable it and
+  # set `externalStorageRedis`.
+  password: "your-storage-redis-password"
 llmProviders:
   LLM_OPENAI_API_KEY: "sk-..."
   LLM_ANTHROPIC_API_KEY: "sk-ant-..."
@@ -68,8 +76,9 @@ For production, keep credentials out of `values.yaml`. Create a Secret yourself 
 ```bash
 kubectl create secret generic llmgateway-secrets \
   --from-literal=DATABASE_URL='postgres://user:password@your-managed-host:5432/llmgateway' \
-  --from-literal=AUTH_SECRET='your-secret-key-here' \
-  --from-literal=GATEWAY_API_KEY_HASH_SECRET='your-api-key-hash-secret-here' \
+  --from-literal=AUTH_SECRET="$(openssl rand -base64 32)" \
+  --from-literal=GATEWAY_API_KEY_HASH_SECRET="$(openssl rand -base64 32)" \
+  --from-literal=STORAGE_REDIS_PASSWORD="$(openssl rand -base64 32)" \
   --from-literal=LLM_OPENAI_API_KEY='sk-...'
 ```
 
@@ -85,7 +94,55 @@ externalRedis:
   host: "your-managed-host"
 ```
 
-The chart then skips creating its own Secret, so this one must hold every secret key the services read: `DATABASE_URL`, `AUTH_SECRET`, `GATEWAY_API_KEY_HASH_SECRET`, your `LLM_*` provider keys, and `REDIS_PASSWORD` if your Redis requires one. Leave `auth`, `externalPostgresql.password` and `llmProviders` unset.
+The chart then skips creating its own Secret, so this one must hold every secret key the services read:
+
+- `DATABASE_URL` with its password percent-encoded, `AUTH_SECRET`, `GATEWAY_API_KEY_HASH_SECRET`, and your `LLM_*` provider keys.
+- A password for each built-in data store you keep enabled: `POSTGRES_PASSWORD`, `REDIS_PASSWORD`, and `STORAGE_REDIS_PASSWORD`. A data store does not start without its password.
+- `REDIS_PASSWORD` and `STORAGE_REDIS_PASSWORD` for your own Redis, if it requires one.
+
+Leave `auth`, the passwords in your values, and `llmProviders` unset. The chart cannot check an existing Secret, so generate its values as shown.
+
+The API, gateway, and worker receive the whole Secret. The web frontends get only `GITHUB_CLIENT_ID`, `GOOGLE_CLIENT_ID`, and `POSTHOG_KEY` from it, and the Lounge also `GATEWAY_API_KEY_HASH_SECRET`. Pass them anything else through `extraEnv`, for example `ui.extraEnv`.
+
+### Network access to the data stores
+
+A `NetworkPolicy` lets only the API, gateway, and worker reach the built-in PostgreSQL and Redis. It takes effect with a network plugin that enforces policies; without one, any pod in the cluster can connect and the passwords are the only protection. To let in something else, such as a backup job, add it:
+
+```yaml
+networkPolicy:
+  extraFrom:
+    - podSelector:
+        matchLabels:
+          app: postgres-backup
+```
+
+## Upgrade from default secrets
+
+Earlier versions of the chart installed with a published PostgreSQL password and gateway secret, and with Redis open to the whole cluster. The chart now refuses to upgrade such a release until you replace them:
+
+1. **PostgreSQL** keeps the password its volume was created with. Change it in the database right before the upgrade, then set the same value as `postgresql.password`:
+
+   ```bash
+   kubectl exec llmgateway-postgresql-0 -- \
+     psql -U postgres -d llmgateway -c "ALTER ROLE postgres PASSWORD 'your-new-password'"
+   ```
+
+2. **The gateway secret** can be rotated without losing API keys or provider credentials. Put a new one in front of the old one:
+
+   ```yaml
+   auth:
+     gatewayApiKeyHashSecret: "your-new-secret,change-me-to-a-random-secret"
+   ```
+
+   Then enter every provider credential again, which encrypts it with the new secret, and drop the old one once [nothing needs it](/self-host/docker-compose#managing-provider-credentials-from-the-admin-dashboard).
+
+3. **Redis** needs `redis.password` and `storageRedis.password`. With `existingSecret`, add the [keys above](#keep-credentials-in-a-secret) before the upgrade instead, and restart the API, gateway, and worker after it if their image tag stays the same.
+
+4. **Other clients** of the built-in data stores, such as a backup job or an exporter, lose access where the cluster enforces network policies. [Let them in](#network-access-to-the-data-stores) with the same upgrade.
+
+Pass your own values again on this upgrade, for example with `-f values.yaml`. `--reuse-values` brings back the defaults of the old chart, published secrets included.
+
+Whoever could reach those data stores could also read them. If other workloads share the cluster, issue new keys at your providers and a new `auth.authSecret`, which signs everyone out.
 
 ## Enterprise license
 

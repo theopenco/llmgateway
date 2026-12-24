@@ -104,6 +104,51 @@ Secret name (supports existingSecret)
 {{- end }}
 
 {{/*
+Fails the render while a secret of the release is empty or starts like one this
+repository has published, which anyone can look up. Leading commas count as
+empty, as they do for the services.
+*/}}
+{{- define "llmgateway.checkSecrets" -}}
+{{- $secrets := dict "auth.authSecret" .Values.auth.authSecret "auth.gatewayApiKeyHashSecret" .Values.auth.gatewayApiKeyHashSecret -}}
+{{- range $store := list "postgresql" "redis" "storageRedis" -}}
+{{- with index $.Values $store -}}
+{{- if .enabled -}}
+{{- $_ := set $secrets (printf "%s.password" $store) .password -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- $unsafe := list -}}
+{{- range $name, $value := $secrets -}}
+{{- if regexMatch "(?i)^[\\s,]*($|change[-_ ]?me|your[-_ ]|((llmgateway|redis)[-_])?dev[-_]|(llmgateway|pw)$)" ($value | default "" | toString) -}}
+{{- $unsafe = append $unsafe $name -}}
+{{- end -}}
+{{- end -}}
+{{- if $unsafe -}}
+{{- fail (printf "Set %s to a random secret each, for example from `openssl rand -base64 32`. To upgrade an existing release, see https://docs.llmgateway.io/self-host/kubernetes#upgrade-from-default-secrets" (join ", " $unsafe)) -}}
+{{- end -}}
+{{- end }}
+
+{{/*
+Environment of a web frontend. It needs none of the release's credentials, so
+it gets single keys instead of the whole Secret.
+Usage: {{ include "llmgateway.frontendEnv" (dict "context" . "keys" (list "SOME_KEY") "extraEnv" .Values.ui.extraEnv) }}
+*/}}
+{{- define "llmgateway.frontendEnv" -}}
+{{- $secretName := include "llmgateway.secretName" .context }}
+{{- range concat (list "GITHUB_CLIENT_ID" "GOOGLE_CLIENT_ID" "POSTHOG_KEY") (.keys | default list) }}
+- name: {{ . }}
+  valueFrom:
+    secretKeyRef:
+      name: {{ $secretName }}
+      key: {{ . }}
+      optional: true
+{{- end }}
+{{- with .extraEnv }}
+{{ toYaml . }}
+{{- end }}
+{{- end }}
+
+{{/*
 ConfigMap name
 */}}
 {{- define "llmgateway.configMapName" -}}
