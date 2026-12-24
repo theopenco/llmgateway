@@ -1380,6 +1380,11 @@ export function ContentFilterSettingsForm({
 							Jev, 5 seconds for the internal classifier. A shadow verdict that
 							is not in by then is awaited for up to 2 more seconds.
 						</p>
+						<p className="text-xs text-muted-foreground">
+							By default the internal classifier reads the whole conversation
+							and OpenAI only the latest turn. With Enforce, a request can then
+							be blocked for text in an earlier turn that OpenAI passed.
+						</p>
 					</div>
 				</>
 			)}
