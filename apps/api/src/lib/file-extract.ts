@@ -1,6 +1,14 @@
 import ExcelJS from "exceljs";
-import { extractText, getDocumentProxy } from "unpdf";
+import { getDocumentProxy } from "unpdf";
 import { read, utils } from "xlsx";
+
+import {
+	isPdfFile,
+	MAX_KNOWLEDGE_PDF_BYTES,
+	pdfTooLargeMessage,
+} from "@llmgateway/shared/knowledge-files";
+
+import { FileExtractError } from "./file-extract-error.js";
 
 import type { WorkSheet } from "xlsx";
 
@@ -8,10 +16,7 @@ import type { WorkSheet } from "xlsx";
 // stays safe even if called from a new code path without an upstream guard.
 const MAX_EXTRACT_BYTES = 10_000_000;
 const MAX_EXTRACT_CHARS = 500_000;
-
-function isPdf(name: string, mimeType: string) {
-	return mimeType === "application/pdf" || name.toLowerCase().endsWith(".pdf");
-}
+const MAX_PDF_PAGES = 2000;
 
 function isSpreadsheet(name: string, mimeType: string) {
 	const lower = name.toLowerCase();
@@ -33,7 +38,11 @@ function csvEscape(value: string) {
 	return value;
 }
 
-export class ExtractedTextTooLongError extends Error {}
+export class ExtractedTextTooLongError extends FileExtractError {
+	public constructor(message: string) {
+		super("too_much_text", message);
+	}
+}
 
 // Counts characters as rows are built, so a spreadsheet whose declared size
 // is far larger than its contents stops at the caller's text cap instead of
@@ -122,6 +131,70 @@ function xlsSheetToCsv(sheet: WorkSheet, charge: (chars: number) => void) {
 	return lines.join("\n");
 }
 
+// Reads one page at a time, so extraction ends at the first limit it reaches.
+// Pages are joined with a newline and every whitespace run becomes one space.
+async function extractPdfText(name: string, buffer: Buffer, maxChars: number) {
+	// verbosity 0 (VerbosityLevel.ERRORS): pdf.js logs recoverable parse
+	// warnings for malformed uploads ("Indexing all PDF objects", missing
+	// fonts) that surface as production error alerts.
+	const pdf = await getDocumentProxy(new Uint8Array(buffer), { verbosity: 0 });
+	try {
+		if (pdf.numPages > MAX_PDF_PAGES) {
+			throw new FileExtractError(
+				"too_many_pages",
+				`${name} has too many pages (max ${MAX_PDF_PAGES.toLocaleString("en-US")}). Split it into smaller PDFs.`,
+			);
+		}
+
+		const parts: string[] = [];
+		let length = 0;
+		let endsWithSpace = false;
+		const append = (raw: string) => {
+			let text = raw.replace(/\s+/g, " ");
+			if (endsWithSpace && text.startsWith(" ")) {
+				text = text.slice(1);
+			}
+			if (!text) {
+				return;
+			}
+			endsWithSpace = text.endsWith(" ");
+			// PDF text can hold NUL characters, which are not indexed.
+			text = text.replaceAll("\0", "");
+			length += text.length;
+			if (length > maxChars) {
+				throw new ExtractedTextTooLongError(
+					`${name} has too much text to index (max ${maxChars} characters)`,
+				);
+			}
+			parts.push(text);
+		};
+
+		for (let pageNumber = 1; pageNumber <= pdf.numPages; pageNumber++) {
+			if (pageNumber > 1) {
+				append("\n");
+			}
+			const page = await pdf.getPage(pageNumber);
+			const reader = page.streamTextContent().getReader();
+			for (;;) {
+				const { done, value } = await reader.read();
+				if (done) {
+					break;
+				}
+				for (const item of value.items) {
+					if ("str" in item) {
+						append(item.hasEOL ? `${item.str}\n` : item.str);
+					}
+				}
+			}
+			page.cleanup();
+		}
+		return parts.join("");
+	} finally {
+		// Also cancels a page that is still being read.
+		await pdf.destroy();
+	}
+}
+
 // Extract plain text from an uploaded knowledge base file. PDFs are parsed
 // with unpdf (pdf.js), spreadsheets are converted sheet-by-sheet to CSV, and
 // anything else is treated as UTF-8 text.
@@ -131,19 +204,16 @@ export async function extractFileText(
 	buffer: Buffer,
 	maxChars = MAX_EXTRACT_CHARS,
 ): Promise<string> {
+	const isPdf = isPdfFile(name, mimeType);
+	if (isPdf && buffer.length > MAX_KNOWLEDGE_PDF_BYTES) {
+		throw new FileExtractError("too_large", pdfTooLargeMessage(name));
+	}
 	if (buffer.length > MAX_EXTRACT_BYTES) {
 		throw new Error(`${name} is too large to extract`);
 	}
 
-	if (isPdf(name, mimeType)) {
-		// verbosity 0 (VerbosityLevel.ERRORS): pdf.js logs recoverable parse
-		// warnings for malformed uploads ("Indexing all PDF objects", missing
-		// fonts) that surface as production error alerts.
-		const pdf = await getDocumentProxy(new Uint8Array(buffer), {
-			verbosity: 0,
-		});
-		const { text } = await extractText(pdf, { mergePages: true });
-		return text;
+	if (isPdf) {
+		return await extractPdfText(name, buffer, maxChars);
 	}
 
 	if (isSpreadsheet(name, mimeType)) {

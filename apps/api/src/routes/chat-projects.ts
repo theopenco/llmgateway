@@ -2,10 +2,8 @@ import { OpenAPIHono, z } from "@hono/zod-openapi";
 import { generateText, tool } from "ai";
 import { HTTPException } from "hono/http-exception";
 
-import {
-	ExtractedTextTooLongError,
-	extractFileText,
-} from "@/lib/file-extract.js";
+import { FileExtractError } from "@/lib/file-extract-error.js";
+import { extractFileText } from "@/lib/file-extract.js";
 import { chunkText, cosineSimilarity, embedTexts } from "@/lib/rag.js";
 import { createRoute } from "@/utils/create-route.js";
 import { buildOrgHistoryFilter } from "@/utils/org-history-filter.js";
@@ -16,6 +14,7 @@ import {
 
 import { createLLMGateway } from "@llmgateway/ai-sdk-provider";
 import { db, tables, eq, and, count, desc, asc, inArray } from "@llmgateway/db";
+import { logger } from "@llmgateway/logger";
 import { deferDownloadsToGateway } from "@llmgateway/shared/ai-sdk-download";
 import { forwardedIpHeaders } from "@llmgateway/shared/client-ip";
 import { LOUNGE_SOURCE } from "@llmgateway/shared/lounge-source";
@@ -531,6 +530,7 @@ chatProjects.openapi(uploadFile, async (c) => {
 	if (body.contentBase64 !== undefined) {
 		const buffer = Buffer.from(body.contentBase64, "base64");
 		fileSize = buffer.length;
+		const startedAt = performance.now();
 		try {
 			const extracted = await extractFileText(
 				body.name,
@@ -541,11 +541,14 @@ chatProjects.openapi(uploadFile, async (c) => {
 			// PDF text can hold NUL characters, which text columns refuse.
 			textContent = extracted.replaceAll("\0", "");
 		} catch (error) {
+			const refusal = error instanceof FileExtractError ? error : undefined;
+			// The file name and parser messages are customer content.
+			logger.warn("Could not index an uploaded file", {
+				reason: refusal?.code ?? "unreadable",
+				durationMs: Math.round(performance.now() - startedAt),
+			});
 			throw new HTTPException(400, {
-				message:
-					error instanceof ExtractedTextTooLongError
-						? error.message
-						: `Could not extract text from ${body.name}`,
+				message: refusal?.message ?? `Could not extract text from ${body.name}`,
 			});
 		}
 		if (textContent.length > MAX_FILE_CONTENT_CHARS) {

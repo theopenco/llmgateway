@@ -3,10 +3,12 @@ import { utils, write } from "xlsx";
 
 import { app } from "@/index.js";
 import * as fileExtract from "@/lib/file-extract.js";
+import { buildPdf } from "@/testing-pdf.js";
 import { createTestUser, deleteAll } from "@/testing.js";
 import * as playgroundKey from "@/utils/playground-key.js";
 
 import { db, tables } from "@llmgateway/db";
+import { logger } from "@llmgateway/logger";
 
 import type * as AiModule from "ai";
 
@@ -468,6 +470,81 @@ describe("chat-projects", () => {
 		});
 		expect(res.status).toBe(400);
 	});
+
+	test("POST /{id}/files keeps the general size limit for a text file", async () => {
+		const project = await createProject(token);
+		const res = await app.request(`/chat-projects/${project.id}/files`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json", Cookie: token },
+			body: JSON.stringify({
+				name: "notes.txt",
+				mimeType: "text/plain",
+				contentBase64: Buffer.alloc(6_000_000, "a").toString("base64"),
+			}),
+		});
+		expect(res.status).toBe(400);
+		expect(await res.json()).toMatchObject({
+			message: "notes.txt has too much text to index (max 500000 characters)",
+		});
+	});
+
+	test.each([
+		{
+			reason: "too_large",
+			file: () => Buffer.alloc(5_000_001, "\n"),
+			message:
+				"report.pdf is too large. PDFs can be up to 5 MB. Split it or upload the text.",
+		},
+		{
+			reason: "too_many_pages",
+			file: () => buildPdf(Array.from({ length: 2001 }, () => ["x"])),
+			message:
+				"report.pdf has too many pages (max 2,000). Split it into smaller PDFs.",
+		},
+		{
+			reason: "too_much_text",
+			file: () =>
+				buildPdf(
+					Array.from({ length: 6 }, () =>
+						Array.from({ length: 50 }, () => "a".repeat(2000)),
+					),
+				),
+			message: "report.pdf has too much text to index (max 500000 characters)",
+		},
+		{
+			reason: "unreadable",
+			file: () => Buffer.from("not a pdf"),
+			message: "Could not extract text from report.pdf",
+		},
+	])(
+		"POST /{id}/files refuses a PDF: $reason",
+		async ({ reason, file, message }) => {
+			const project = await createProject(token);
+			const upstream = vi.spyOn(globalThis, "fetch");
+			const warn = vi.spyOn(logger, "warn");
+
+			const res = await app.request(`/chat-projects/${project.id}/files`, {
+				method: "POST",
+				headers: { "Content-Type": "application/json", Cookie: token },
+				body: JSON.stringify({
+					name: "report.pdf",
+					mimeType: "application/pdf",
+					contentBase64: file().toString("base64"),
+				}),
+			});
+
+			expect(res.status).toBe(400);
+			expect(await res.json()).toMatchObject({ message });
+			expect(await db.query.chatProjectFile.findMany()).toEqual([]);
+			expect(upstream).not.toHaveBeenCalled();
+			const logged = warn.mock.calls.filter(
+				([text]) => text === "Could not index an uploaded file",
+			);
+			expect(logged).toEqual([
+				[expect.any(String), { reason, durationMs: expect.any(Number) }],
+			]);
+		},
+	);
 
 	test("POST /chats accepts a valid projectId and rejects an invalid one", async () => {
 		const project = await createProject(token);

@@ -215,6 +215,11 @@
 			"import": "./dist/dashboard-assistant.js",
 			"default": "./dist/dashboard-assistant.js"
 		},
+		"./knowledge-files": {
+			"types": "./dist/knowledge-files.d.ts",
+			"import": "./dist/knowledge-files.js",
+			"default": "./dist/knowledge-files.js"
+		},
 		"./lounge-source": {
 			"types": "./dist/lounge-source.d.ts",
 			"import": "./dist/lounge-source.js",

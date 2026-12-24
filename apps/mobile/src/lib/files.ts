@@ -6,10 +6,15 @@ import {
 } from "@react-native-documents/picker";
 import { FileSystem } from "react-native-file-access";
 
+import { isPdfFile } from "@llmgateway/shared/knowledge-files";
+
+const maxFileBytes = 10_000_000;
+
 async function pickContent(
 	allowedTypes: string[],
 	encoding: "base64" | "utf8",
 	maxBytes: number,
+	maxPdfBytes = maxBytes,
 ) {
 	try {
 		const [file] = await pick({ mode: "import", type: allowedTypes });
@@ -22,9 +27,11 @@ async function pickContent(
 		const path = decodeURIComponent(file.uri.replace(/^file:\/\//, ""));
 		try {
 			const stat = await FileSystem.stat(path);
-			if (stat.size > maxBytes) {
+			const isPdf = isPdfFile(file.name ?? "", file.type);
+			const limit = isPdf ? maxPdfBytes : maxBytes;
+			if (stat.size > limit) {
 				throw new Error(
-					`Choose a file smaller than ${Math.round(maxBytes / 1_000_000)} MB.`,
+					`Choose a ${isPdf ? "PDF" : "file"} smaller than ${Math.round(limit / 1_000_000)} MB.`,
 				);
 			}
 			return {
@@ -55,8 +62,14 @@ export async function pickFile(
 		types.xls,
 		types.xlsx,
 	],
+	maxPdfBytes = maxFileBytes,
 ) {
-	const file = await pickContent(allowedTypes, "base64", 10_000_000);
+	const file = await pickContent(
+		allowedTypes,
+		"base64",
+		maxFileBytes,
+		maxPdfBytes,
+	);
 	return (
 		file && { name: file.name, mimeType: file.mimeType, base64: file.content }
 	);

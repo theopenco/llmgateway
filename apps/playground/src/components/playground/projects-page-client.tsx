@@ -57,6 +57,12 @@ import {
 import { useOrganization } from "@/hooks/useOrganization";
 import { cn, withOrgParam } from "@/lib/utils";
 
+import {
+	isPdfFile,
+	MAX_KNOWLEDGE_PDF_BYTES,
+	pdfTooLargeMessage,
+} from "@llmgateway/shared/knowledge-files";
+
 import type {
 	ChatProject,
 	ChatProjectFile,
@@ -312,6 +318,13 @@ function ProjectPanel({ project, onDelete, withOrg }: ProjectPanelProps) {
 			return;
 		}
 		for (const file of Array.from(fileList)) {
+			if (
+				isPdfFile(file.name, file.type) &&
+				file.size > MAX_KNOWLEDGE_PDF_BYTES
+			) {
+				toast.error(pdfTooLargeMessage(file.name));
+				continue;
+			}
 			const isBinary = isBinaryKnowledgeFile(file.name);
 			const maxBytes = isBinary
 				? PROJECT_BINARY_FILE_MAX_BYTES
