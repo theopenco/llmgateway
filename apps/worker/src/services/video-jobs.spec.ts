@@ -4,7 +4,7 @@ import { Decimal } from "decimal.js";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { encryptProviderKeyForStorage } from "@llmgateway/actions";
-import { db, eq, tables } from "@llmgateway/db";
+import { db, eq, isNull, tables } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 import { models } from "@llmgateway/models";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
@@ -32,7 +32,9 @@ async function cleanup() {
 	await db
 		.delete(tables.webhookDeliveryLog)
 		.where(eq(tables.webhookDeliveryLog.videoJobId, jobId));
-	await db.delete(tables.videoJob).where(eq(tables.videoJob.id, jobId));
+	await db
+		.delete(tables.videoJob)
+		.where(eq(tables.videoJob.projectId, projectId));
 	await db.delete(tables.log).where(eq(tables.log.projectId, projectId));
 	await db.delete(tables.apiKey).where(eq(tables.apiKey.id, apiKeyId));
 	await db
@@ -461,6 +463,93 @@ test.each(invalidUsage)(
 		expect(logs).toHaveLength(0);
 	},
 );
+
+/** Adds jobs like the one from `createJob`. */
+async function copyJob(ids: string[]) {
+	const job = await db.query.videoJob.findFirst({ where: { id: jobId } });
+	await db
+		.insert(tables.videoJob)
+		.values(ids.map((id) => ({ ...job!, id, upstreamId: id })));
+}
+
+test("skips a job that ended while others were polled", async () => {
+	await createJob();
+	await copyJob(["video-billing-job-2"]);
+	fetchMock.mockImplementation(async () => {
+		await db
+			.update(tables.videoJob)
+			.set({ status: "canceled" })
+			.where(eq(tables.videoJob.projectId, projectId));
+		return Response.json({ status: "running" });
+	});
+
+	await processPendingVideoJobs();
+
+	expect(fetchMock).toHaveBeenCalledTimes(1);
+	const logs = await db.query.log.findMany({ where: { projectId } });
+	expect(logs).toHaveLength(2);
+});
+
+test("finalizes each job in the state it has when its turn comes", async () => {
+	await createJob();
+	await copyJob(["video-billing-job-2"]);
+	await db
+		.update(tables.videoJob)
+		.set({
+			status: "completed",
+			upstreamStatusResponse: {
+				status: "succeeded",
+				usage: { completion_tokens: 100000 },
+			},
+		})
+		.where(eq(tables.videoJob.projectId, projectId));
+	const transaction = db.transaction.bind(db);
+	let calls = 0;
+	const spy = vi
+		.spyOn(db, "transaction")
+		.mockImplementation(async (callback, config) => {
+			const result = await transaction(callback, config);
+			// The first transaction claims jobs, the second one bills a job.
+			if (++calls === 2) {
+				await db
+					.update(tables.videoJob)
+					.set({ upstreamStatusResponse: { status: "succeeded" } })
+					.where(isNull(tables.videoJob.resultLoggedAt));
+			}
+			return result;
+		});
+
+	await processPendingVideoJobs();
+	spy.mockRestore();
+
+	const jobs = await db.query.videoJob.findMany({ where: { projectId } });
+	expect(jobs.map((job) => job.status).sort()).toEqual([
+		"completed",
+		// Waits for its usage.
+		"in_progress",
+	]);
+});
+
+test("goes on with the other jobs when one cannot be loaded", async () => {
+	await createJob();
+	await copyJob(["video-billing-job-2"]);
+	respond({ status: "running" });
+	const errors = vi.spyOn(logger, "error").mockReturnValue(undefined);
+	const select = vi.spyOn(db, "select").mockImplementationOnce(() => {
+		throw new Error("Row is too large");
+	});
+
+	await processPendingVideoJobs();
+	select.mockRestore();
+
+	expect(fetchMock).toHaveBeenCalledTimes(1);
+	expect(errors).toHaveBeenCalledWith(
+		"Error loading video job",
+		expect.any(Error),
+		{ videoJobId: expect.any(String) },
+	);
+	errors.mockRestore();
+});
 
 async function makeDue() {
 	const ageMs = 2 * 60 * 60 * 1000;

@@ -216,6 +216,64 @@ describe("videos", () => {
 		expect(JSON.stringify(json)).toContain("reference_videos");
 	});
 
+	test("/v1/videos limits the length of the callback fields", async () => {
+		await db.insert(tables.apiKey).values({
+			id: "token-id",
+			...hashApiKeyForStorage("real-token"),
+			projectId: "project-id",
+			description: "Test API Key",
+			createdBy: "user-id",
+		});
+		await db.insert(tables.providerKey).values({
+			id: "provider-key-callback-length",
+			...encryptProviderKeyForStorage(
+				"sk-bytedance-key",
+				"provider-key-callback-length",
+				"org-id",
+			),
+			provider: "bytedance",
+			organizationId: "org-id",
+			baseUrl: mockServerUrl,
+		});
+		const base = "https://example.com/";
+		const submit = async (urlLength: number, secretLength: number) =>
+			await app.request("/v1/videos", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Authorization: "Bearer real-token",
+				},
+				body: JSON.stringify({
+					model: "seedance-2-0",
+					prompt: "A neon city at night",
+					size: "1280x720",
+					seconds: 5,
+					callback_url: base.padEnd(urlLength, "a"),
+					callback_secret: "s".repeat(secretLength),
+				}),
+			});
+
+		for (const [field, res] of [
+			["callback_url", await submit(8193, 8192)],
+			["callback_secret", await submit(8192, 8193)],
+		] as const) {
+			expect(res.status).toBe(400);
+			const json = await res.json();
+			expect(JSON.parse(json.error.message)).toEqual([
+				expect.objectContaining({
+					path: [field],
+					message: "Must be at most 8192 characters",
+				}),
+			]);
+		}
+		expect(await db.query.videoJob.findMany()).toHaveLength(0);
+
+		expect((await submit(8192, 8192)).status).toBe(200);
+		const [job] = await db.query.videoJob.findMany();
+		expect(job.callbackUrl).toHaveLength(8192);
+		expect(job.callbackSecret).toHaveLength(8192);
+	});
+
 	test("/v1/videos rejects combining frames with reference videos", async () => {
 		await db.insert(tables.apiKey).values({
 			id: "token-id",

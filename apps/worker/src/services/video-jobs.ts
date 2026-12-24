@@ -2673,19 +2673,44 @@ function logVideoJobBookkeepingError(
 	);
 }
 
-async function claimDueVideoJobsForPolling(
-	now: Date,
-): Promise<VideoJobRecord[]> {
-	return await db.transaction(async (tx) => {
-		const jobsToPoll = await tx
+/**
+ * Loads one whole job if it still matches. Jobs are listed by id only, because
+ * each can hold a large prompt, request and provider response.
+ */
+async function loadVideoJob(
+	id: string,
+	condition: ReturnType<typeof and>,
+): Promise<VideoJobRecord | undefined> {
+	try {
+		const [job] = await db
 			.select()
 			.from(tables.videoJob)
-			.where(
-				and(
-					inArray(tables.videoJob.status, [...ACTIVE_VIDEO_STATUSES]),
-					lte(tables.videoJob.nextPollAt, now),
-				),
-			)
+			.where(and(eq(tables.videoJob.id, id), condition))
+			.limit(1);
+		return job;
+	} catch (error) {
+		logger.error(
+			"Error loading video job",
+			error instanceof Error ? error : new Error(String(error)),
+			{ videoJobId: id },
+		);
+		return undefined;
+	}
+}
+
+function activeVideoJob() {
+	return inArray(tables.videoJob.status, [...ACTIVE_VIDEO_STATUSES]);
+}
+
+async function claimDueVideoJobsForPolling(
+	now: Date,
+	claimedUntil: Date,
+): Promise<string[]> {
+	return await db.transaction(async (tx) => {
+		const jobsToPoll = await tx
+			.select({ id: tables.videoJob.id })
+			.from(tables.videoJob)
+			.where(and(activeVideoJob(), lte(tables.videoJob.nextPollAt, now)))
 			.limit(25)
 			.for("update", { skipLocked: true });
 
@@ -2693,33 +2718,31 @@ async function claimDueVideoJobsForPolling(
 			return [];
 		}
 
-		const claimedUntil = new Date(now.getTime() + VIDEO_JOB_POLL_CLAIM_TTL_MS);
+		const ids = jobsToPoll.map((job) => job.id);
 		await tx
 			.update(tables.videoJob)
-			.set({
-				nextPollAt: claimedUntil,
-			})
-			.where(
-				inArray(
-					tables.videoJob.id,
-					jobsToPoll.map((job) => job.id),
-				),
-			);
+			.set({ nextPollAt: claimedUntil })
+			.where(inArray(tables.videoJob.id, ids));
 
-		return jobsToPoll.map((job) => ({
-			...job,
-			nextPollAt: claimedUntil,
-		}));
+		return ids;
 	});
 }
 
 export async function processPendingVideoJobs(): Promise<void> {
 	const now = new Date();
-	const jobsToPoll = await claimDueVideoJobsForPolling(now);
+	const claimedUntil = new Date(now.getTime() + VIDEO_JOB_POLL_CLAIM_TTL_MS);
+	const jobsToPoll = await claimDueVideoJobsForPolling(now, claimedUntil);
 
-	for (const job of jobsToPoll) {
+	for (const id of jobsToPoll) {
 		if (isStopRequested()) {
 			break;
+		}
+		const job = await loadVideoJob(
+			id,
+			and(activeVideoJob(), eq(tables.videoJob.nextPollAt, claimedUntil)),
+		);
+		if (!job) {
+			continue;
 		}
 		// Upstream status failures are expected; they back off and fail the job.
 		let isUpstreamPollFailure = true;
@@ -2996,27 +3019,30 @@ export async function processPendingVideoJobs(): Promise<void> {
 		}
 	}
 
-	const terminalJobsToFinalize = await db
-		.select()
-		.from(tables.videoJob)
-		.where(
+	const awaitsFinalization = and(
+		inArray(tables.videoJob.status, TERMINAL_VIDEO_STATUS_VALUES),
+		videoBillingNotQuarantined(),
+		or(
+			isNull(tables.videoJob.resultLoggedAt),
 			and(
-				inArray(tables.videoJob.status, TERMINAL_VIDEO_STATUS_VALUES),
-				videoBillingNotQuarantined(),
-				or(
-					isNull(tables.videoJob.resultLoggedAt),
-					and(
-						eq(tables.videoJob.callbackStatus, "pending"),
-						isNull(tables.videoJob.callbackEventId),
-					),
-				),
+				eq(tables.videoJob.callbackStatus, "pending"),
+				isNull(tables.videoJob.callbackEventId),
 			),
-		)
+		),
+	);
+	const terminalJobsToFinalize = await db
+		.select({ id: tables.videoJob.id })
+		.from(tables.videoJob)
+		.where(awaitsFinalization)
 		.limit(25);
 
-	for (const job of terminalJobsToFinalize) {
+	for (const { id } of terminalJobsToFinalize) {
 		if (isStopRequested()) {
 			break;
+		}
+		const job = await loadVideoJob(id, awaitsFinalization);
+		if (!job) {
+			continue;
 		}
 		try {
 			await finalizeVideoJob(job);

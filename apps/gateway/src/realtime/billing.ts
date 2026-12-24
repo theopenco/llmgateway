@@ -1,6 +1,7 @@
 import { Decimal } from "decimal.js";
 
 import { getAirsideRoutingSnapshot } from "@/lib/airside-routing-snapshot.js";
+import { toStoredFinishReason } from "@/lib/logs.js";
 import { normalizeLogSource } from "@/lib/normalize-log-source.js";
 import { recordSpend } from "@/lib/spend-limit.js";
 
@@ -361,7 +362,7 @@ export async function recordRealtimeResponse(
 			usedProvider: preflight.match.mapping.providerId,
 			...airsideRoutingSnapshot,
 			responseSize: input.responseSizeBytes,
-			finishReason: input.responseStatus,
+			finishReason: toStoredFinishReason(input.responseStatus),
 			unifiedFinishReason: unifiedFinishReasonForStatus(input.responseStatus),
 			promptTokens: usage.inputTokens.toString(),
 			completionTokens: usage.outputTokens.toString(),

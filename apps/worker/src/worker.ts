@@ -4625,6 +4625,9 @@ export async function startWorker() {
 	const role = getWorkerRole();
 	isWorkerRunning = true;
 	resetShutdown();
+	// Node keeps the full URL of a process's first 250 requests for the
+	// performance timeline, which nothing here reads.
+	performance.setResourceTimingBufferSize(0);
 	logger.info(`Starting worker application (role: ${role})...`);
 
 	// A log-queue worker only drains LOG_QUEUE: no model sync, singleton
