@@ -210,7 +210,7 @@ async function saveContentFilterSettings(
 		);
 		// The EU gateway calls neither OpenAI nor TypeSafe, whatever is stored.
 		if (id !== EU_CONTENT_FILTER_SETTING_ID) {
-			await assertSettingsCoverEveryKind(stored, settings);
+			await assertSettingsCoverEveryKind(tx, stored, settings);
 		}
 		await storeContentFilterSettings(id, settings, tx);
 		await logPlatformAuditEvent(

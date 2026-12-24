@@ -36,6 +36,7 @@ import {
 	airsideListingToModelDefinition,
 	resolveAirsideModel,
 } from "./chat/tools/resolve-airside-model.js";
+import { PROVIDER_UNAVAILABLE_MESSAGE } from "./chat/tools/resolve-platform-credential.js";
 import {
 	findAirsideModel,
 	findAirsideRoutingAdjustment,
@@ -2700,7 +2701,7 @@ describe("airside-listed models", () => {
 		},
 	);
 
-	test("custom carrier without a managed credential fails with a clear error", async () => {
+	test("custom carrier without a managed credential fails with a neutral error", async () => {
 		await setupCustomCarrier("airside-nocred-token", {
 			managedCredential: false,
 		});
@@ -2718,7 +2719,7 @@ describe("airside-listed models", () => {
 		});
 		expect(res.status).toBe(400);
 		const json = (await res.json()) as { error: { message: string } };
-		expect(json.error.message).toContain("No platform credential");
+		expect(json.error.message).toBe(PROVIDER_UNAVAILABLE_MESSAGE);
 		expect(captured).toHaveLength(0);
 	});
 

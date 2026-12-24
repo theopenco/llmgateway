@@ -10,7 +10,9 @@ import {
 } from "@/lib/airside-provider-key.js";
 import { getContentFilterSettings } from "@/lib/content-filter-settings.js";
 import {
+	type CoverageKey,
 	findUncheckedRequestsRisk,
+	lockCheckCoverage,
 	PROVIDER_KEY_VARIANTS,
 } from "@/lib/internal-check-coverage.js";
 import {
@@ -80,7 +82,9 @@ import {
 	cdb,
 	db,
 	desc,
+	drizzleCache,
 	eq,
+	getTableName,
 	gte,
 	deletedProviderKeyStatus,
 	inArray,
@@ -478,6 +482,39 @@ async function normalizeDedicatedOrganizationIds(
 		});
 	}
 	return unique;
+}
+
+type Transaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
+
+/**
+ * Change credentials in one transaction. The cached client would evict inside
+ * it, before the commit, so a gateway could cache the old row again.
+ */
+async function writeCredential<T>(
+	write: (tx: Transaction) => Promise<T>,
+): Promise<T> {
+	const result = await db.transaction(write);
+	await drizzleCache.onMutate({ tables: [getTableName(tables.providerKey)] });
+	return result;
+}
+
+/**
+ * Judge the change again with other saves held off, right before the write.
+ * Throws when only some kinds of organizations would stay checked.
+ */
+async function refuseKindGap(
+	tx: Pick<Transaction, "execute">,
+	provider: string,
+	id: string,
+	next: CoverageKey | null,
+) {
+	await lockCheckCoverage(tx, provider);
+	await findUncheckedRequestsRisk(
+		await getContentFilterSettings(),
+		provider,
+		id,
+		next,
+	);
 }
 
 /** Records who changed the kinds a credential serves; nothing when they stay. */
@@ -2622,19 +2659,20 @@ adminProviderCredentials.openapi(createCredential, async (c) => {
 	const id = shortid();
 	// A first managed credential retires the env vars, so even adding one can
 	// leave the filter without a credential.
+	const next: CoverageKey = {
+		id,
+		provider: body.provider,
+		status: "active",
+		variant,
+		audience,
+		trafficScope: body.trafficScope ?? "all",
+		dedicatedOrganizationIds,
+	};
 	const risk = await findUncheckedRequestsRisk(
 		await getContentFilterSettings(),
 		body.provider,
 		id,
-		{
-			id,
-			provider: body.provider,
-			status: "active",
-			variant,
-			audience,
-			trafficScope: body.trafficScope ?? "all",
-			dedicatedOrganizationIds,
-		},
+		next,
 	);
 	if (risk && !body.allowUncheckedRequests) {
 		return c.json({ code: "unchecked_requests" as const, message: risk }, 409);
@@ -2656,6 +2694,7 @@ adminProviderCredentials.openapi(createCredential, async (c) => {
 			? undefined
 			: await findActiveCustomCarrier(body.provider);
 	const created = await cdb.transaction(async (tx) => {
+		await refuseKindGap(tx, body.provider, id, next);
 		const [row] = await tx
 			.insert(tables.providerKey)
 			.values({
@@ -3081,7 +3120,14 @@ adminProviderCredentials.openapi(updateCredential, async (c) => {
 	// The status predicate pins the deleted-or-not state the read saw, so a
 	// concurrent delete cannot have this write resurrect (or rotate the token
 	// of) a row soft-deleted between the read above and this statement.
-	const updated = await cdb.transaction(async (tx) => {
+	const { updated, previousAudience } = await writeCredential(async (tx) => {
+		await lockCheckCoverage(tx, existing.provider);
+		const [current = existing] = await tx
+			.select()
+			.from(tables.providerKey)
+			.where(eq(tables.providerKey.id, id))
+			.for("update");
+		await refuseKindGap(tx, existing.provider, id, { ...current, ...updates });
 		const [row] = await tx
 			.update(tables.providerKey)
 			.set(updates)
@@ -3100,10 +3146,10 @@ adminProviderCredentials.openapi(updateCredential, async (c) => {
 				),
 			)
 			.returning();
-		if (row && updates.audience !== undefined) {
-			await auditAudienceChange(user, row, existing.audience, tx);
+		if (row) {
+			await auditAudienceChange(user, row, current.audience, tx);
 		}
-		return row;
+		return { updated: row, previousAudience: current.audience };
 	});
 
 	if (!updated) {
@@ -3121,9 +3167,9 @@ adminProviderCredentials.openapi(updateCredential, async (c) => {
 		provider: updated.provider,
 		fields: Object.keys(updates),
 		trafficScope: updates.trafficScope,
-		...(audience?.join() !== existing.audience?.join() && {
-			audience,
-			previousAudience: existing.audience,
+		...(updated.audience?.join() !== previousAudience?.join() && {
+			audience: updated.audience,
+			previousAudience,
 		}),
 		leavesRequestsUnchecked: risk ? true : undefined,
 		userId: user.id,
@@ -3651,22 +3697,25 @@ adminProviderCredentials.openapi(deleteCredential, async (c) => {
 		return c.json({ code: "unchecked_requests" as const, message: risk }, 409);
 	}
 	const status = deletedProviderKeyStatus(existing);
-	const [deleted] = await cdb
-		.update(tables.providerKey)
-		.set({
-			status,
-			deletionRequestedAt: status === "pending_deletion" ? new Date() : null,
-		})
-		.where(
-			and(
-				eq(tables.providerKey.id, id),
-				eq(tables.providerKey.managed, true),
-				notInArray(tables.providerKey.status, [
-					...REMOVED_PROVIDER_KEY_STATUSES,
-				]),
-			),
-		)
-		.returning({ id: tables.providerKey.id });
+	const [deleted] = await writeCredential(async (tx) => {
+		await refuseKindGap(tx, existing.provider, id, null);
+		return await tx
+			.update(tables.providerKey)
+			.set({
+				status,
+				deletionRequestedAt: status === "pending_deletion" ? new Date() : null,
+			})
+			.where(
+				and(
+					eq(tables.providerKey.id, id),
+					eq(tables.providerKey.managed, true),
+					notInArray(tables.providerKey.status, [
+						...REMOVED_PROVIDER_KEY_STATUSES,
+					]),
+				),
+			)
+			.returning({ id: tables.providerKey.id });
+	});
 
 	if (!deleted) {
 		throw new HTTPException(404, { message: "Credential not found" });

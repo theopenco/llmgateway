@@ -7,7 +7,7 @@ import {
 	countEnvCredentialsByVariant,
 	readProviderEnvInventory,
 } from "@llmgateway/actions";
-import { db, type InferSelectModel, type tables } from "@llmgateway/db";
+import { db, type InferSelectModel, sql, type tables } from "@llmgateway/db";
 import { getProviderDefinition } from "@llmgateway/models";
 
 import type { ProviderKeyVariant } from "@llmgateway/db";
@@ -165,6 +165,26 @@ function refuseKindGap(provider: string, gap: ProviderKeyVariant[]): never {
 	});
 }
 
+/** Providers whose credentials `contentFilterProviders` can ask for. */
+const CHECK_PROVIDERS: readonly string[] = ["openai", "typesafe"];
+
+/**
+ * Hold until the transaction ends that nobody else changes the credentials or
+ * settings `findUncheckedRequestsRisk` and `assertSettingsCoverEveryKind`
+ * judge: two saves that are fine alone can leave a gap together. The worker
+ * does not take it, a credential at its spend limit is always switched off.
+ */
+export async function lockCheckCoverage(
+	tx: Pick<typeof db, "execute">,
+	provider?: string,
+): Promise<void> {
+	if (provider === undefined || CHECK_PROVIDERS.includes(provider)) {
+		await tx.execute(
+			sql`SELECT pg_advisory_xact_lock(hashtext('internal-check-coverage'))`,
+		);
+	}
+}
+
 /**
  * Why a credential change must not go through unconfirmed: it takes away the
  * last credential the content filter can check requests with, and the filter
@@ -217,12 +237,14 @@ function checkedRequests(settings: ContentFilterSettings) {
  * the others. A save that leaves the checked requests as they are goes through.
  */
 export async function assertSettingsCoverEveryKind(
+	tx: Pick<typeof db, "execute">,
 	stored: ContentFilterSettings,
 	next: ContentFilterSettings,
 ): Promise<void> {
 	if (isDeepStrictEqual(checkedRequests(stored), checkedRequests(next))) {
 		return;
 	}
+	await lockCheckCoverage(tx);
 	for (const provider of contentFilterProviders(next)) {
 		const { keys, hasEnvKey } = await loadCoverage(provider);
 		const gap = findKindGap(keys, hasEnvKey);

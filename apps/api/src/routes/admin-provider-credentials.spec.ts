@@ -510,6 +510,18 @@ describe("admin provider credentials", () => {
 			).toBe(409);
 		});
 
+		test("refuses one of two saves that leave some kinds unchecked together", async () => {
+			for (let round = 0; round < 3; round++) {
+				await db.delete(tables.providerKey);
+				const [first, second] = [await add("all"), await add("all")];
+				const statuses = await Promise.all([
+					send("PATCH", first, { audience: ["default", "plans"] }),
+					send("PATCH", second, { status: "inactive" }),
+				]);
+				expect(statuses.map(({ status }) => status).sort()).toEqual([200, 409]);
+			}
+		});
+
 		test("refuses a first credential that covers only some kinds", async () => {
 			const res = await create({
 				provider: "openai",
