@@ -58,6 +58,7 @@ import { adminMiddleware } from "@/middleware/admin.js";
 import { createRoute } from "@/utils/create-route.js";
 
 import {
+	activateAirsideProvider,
 	dematerializeAirsideModel,
 	materializeAirsideModel,
 	syncAirsideModelMetadata,
@@ -1222,14 +1223,14 @@ adminAirside.openapi(approveClaim, async (c) => {
 		if (effectiveClaimKind(claim) === "custom") {
 			// A custom carrier only exists in the DB catalogue: create its
 			// provider row so /providers and /internal/providers list it.
-			await tx
-				.insert(tables.provider)
-				.values({
+			await activateAirsideProvider(
+				{
 					id: claim.providerId,
 					name: claim.customName ?? claim.providerId,
 					description: claim.customDescription ?? "",
-				})
-				.onConflictDoNothing();
+				},
+				tx,
+			);
 		}
 		const [settings] = await tx
 			.select()

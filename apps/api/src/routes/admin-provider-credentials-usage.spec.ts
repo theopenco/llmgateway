@@ -144,6 +144,137 @@ describe("provider credential usage windows", () => {
 			).toBe(true);
 		},
 	);
+	describe("calls the gateway makes for itself", () => {
+		const model = "omni-moderation-latest";
+
+		beforeEach(async () => {
+			const hour = new Date();
+			hour.setUTCMinutes(0, 0, 0);
+			await db.insert(tables.providerKeyInternalHourlyStats).values([
+				{
+					providerKeyId: "usage-empty",
+					hourTimestamp: hour,
+					model,
+					requestCount: 60,
+					clientErrorCount: 10,
+					gatewayErrorCount: 5,
+					upstreamErrorCount: 40,
+				},
+				{
+					providerKeyId: "usage-other",
+					hourTimestamp: hour,
+					model,
+					requestCount: 3,
+				},
+			]);
+		});
+
+		async function get<T>(path: string) {
+			const res = await app.request(`/admin${path}`, {
+				headers: { Cookie: cookie },
+			});
+			expect(res.status).toBe(200);
+			return (await res.json()) as T;
+		}
+
+		const split = {
+			requestCount: 60,
+			errorCount: 55,
+			clientErrorCount: 10,
+			gatewayErrorCount: 5,
+			upstreamErrorCount: 40,
+		};
+		const row = {
+			usedModel: `openai/${model}`,
+			usedProvider: "openai",
+			internal: true,
+			...split,
+		};
+
+		test("show up in a key's totals, timeline and model split", async () => {
+			const spend = await get<{
+				totalCost: number;
+				totalRequests: number;
+				totalErrors: number;
+				data: (typeof split)[];
+				models: unknown[];
+				organizations: unknown[];
+			}>("/provider-keys/usage-empty/spend?window=7d&bucket=hour");
+			expect(spend).toMatchObject({
+				totalCost: 0,
+				totalRequests: 60,
+				totalErrors: 55,
+				data: [split],
+				organizations: [],
+			});
+			expect(spend.models).toEqual([
+				{
+					...row,
+					cost: 0,
+					cacheCount: 0,
+					lengthLimitCount: 0,
+					contentFilterCount: 0,
+					canceledCount: 0,
+					totalTokens: "0",
+				},
+			]);
+		});
+
+		test("add up with the requests of a shared key", async () => {
+			const spend = await get<{
+				totalCost: number;
+				totalRequests: number;
+				data: unknown[];
+				organizations: { requestCount: number }[];
+			}>("/provider-keys/usage-other/spend?window=1d");
+			expect(spend.totalRequests).toBe(4);
+			expect(spend.totalCost).toBe(512);
+			expect(spend.data).toHaveLength(1);
+			// No organization sent the gateway's own calls.
+			expect(spend.organizations.map((org) => org.requestCount)).toEqual([1]);
+		});
+
+		test("show up in the list and its model split", async () => {
+			const { credentials } = await list("?errorWindow=1d");
+			const key = credentials.find(({ id }) => id === "usage-empty")!;
+			expect(
+				key.errorSeries.reduce((sum, point) => sum + point.errorCount, 0),
+			).toBe(55);
+			expect(key.windowUsage).toBe("0");
+			const errors = await get<{ models: unknown[] }>(
+				"/provider-keys/usage-empty/model-errors",
+			);
+			expect(errors.models).toEqual([row]);
+		});
+
+		test("stay out of the failing list, which mirrors the alert", async () => {
+			const hour = new Date();
+			hour.setUTCMinutes(0, 0, 0);
+			const failing = {
+				hourTimestamp: hour,
+				requestCount: 10_000,
+				upstreamErrorCount: 10_000,
+			};
+			await db.insert(tables.providerKeyInternalHourlyStats).values({
+				providerKeyId: "usage-empty",
+				model: "other",
+				...failing,
+			});
+			const ids = async () =>
+				(
+					await get<{ credentials: { id: string }[] }>(
+						"/provider-credentials/failing",
+					)
+				).credentials.map(({ id }) => id);
+			expect(await ids()).not.toContain("usage-empty");
+			await db.insert(tables.providerKeyHourlyStats).values({
+				providerKeyId: "usage-empty",
+				projectId: "usage-project",
+				...failing,
+			});
+			expect(await ids()).toContain("usage-empty");
+		});
+	});
 	test("rejects unsupported windows", async () => {
 		const res = await app.request(
 			"/admin/provider-credentials?usageWindow=2d",

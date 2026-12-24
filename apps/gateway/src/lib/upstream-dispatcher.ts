@@ -81,7 +81,15 @@ export function installUpstreamDispatcher(): Dispatcher {
 	const dispatcher =
 		dnsCacheTtlMs > 0
 			? agent.compose(
-					interceptors.dns({ maxTTL: dnsCacheTtlMs, maxItems: 512 }),
+					// By default undici alternates IPv4 and IPv6 per connection and does
+					// not retry the other family on EHOSTUNREACH or ENETUNREACH, so a
+					// host without an IPv6 route fails every second connection.
+					// IPv6-only hosts still resolve.
+					interceptors.dns({
+						maxTTL: dnsCacheTtlMs,
+						maxItems: 512,
+						affinity: 4,
+					}),
 				)
 			: agent;
 

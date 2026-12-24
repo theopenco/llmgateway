@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import { app } from "@/index.js";
 import { createTestUser, deleteAll } from "@/testing.js";
 
-import { db, eq, tables } from "@llmgateway/db";
+import { db, eq, inArray, tables } from "@llmgateway/db";
 
 const ORG_ID = "admin-provider-access-org";
 const PATH = `/admin/organizations/${ORG_ID}/provider-access`;
@@ -89,6 +89,43 @@ describe("admin provider access restriction", () => {
 		});
 		expect(audits).toHaveLength(2);
 		expect(JSON.stringify(audits)).toContain("Customer request");
+	});
+
+	test("reports provider status and keeps saving a retired provider", async () => {
+		const retired = "access-test-retired";
+		const carrier = "access-test-carrier";
+		await db.insert(tables.provider).values([
+			{ id: retired, name: "Retired", description: "", status: "inactive" },
+			{ id: carrier, name: "Carrier", description: "" },
+		]);
+		try {
+			const restriction = {
+				mode: "deny",
+				providers: [retired, "openai"],
+				models: [],
+				mappings: [],
+			};
+			await db
+				.update(tables.organization)
+				.set({ providerAccessRestriction: { ...restriction, mode: "deny" } })
+				.where(eq(tables.organization.id, ORG_ID));
+
+			const res = await app.request(PATH, { headers: { Cookie: cookie } });
+			const body = await res.json();
+			expect(body.restriction).toEqual(restriction);
+			const status = (id: string) =>
+				body.options.providers.find((p: { id: string }) => p.id === id)?.status;
+			expect(status(retired)).toBe("inactive");
+			expect(status(carrier)).toBe("active");
+			expect(status("openai")).toBe("active");
+
+			expect((await put(body.restriction)).status).toBe(200);
+			expect(await stored()).toEqual(restriction);
+		} finally {
+			await db
+				.delete(tables.provider)
+				.where(inArray(tables.provider.id, [retired, carrier]));
+		}
 	});
 
 	test("rejects unknown entries and empty restrictions", async () => {

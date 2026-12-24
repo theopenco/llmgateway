@@ -120,6 +120,11 @@ export interface ResolvePlatformCredentialOptions {
 	rateLimitExemption?: ProviderKeyRateLimitExemption;
 	/** False for credential availability checks without an upstream attempt. */
 	advanceRoundRobin?: boolean;
+	/**
+	 * Take turns over the eligible managed credentials, in equal shares and
+	 * whatever their selection strategy. `/v1/moderations` only.
+	 */
+	rotateEveryCall?: boolean;
 }
 
 /**
@@ -164,6 +169,8 @@ export async function resolvePlatformCredential(
 		rateLimitExemption: options.rateLimitExemption,
 		model: restrictedToModel,
 		advanceRoundRobin: options.advanceRoundRobin,
+		rotateEveryCall: options.rotateEveryCall,
+		spreadEvenly: options.rotateEveryCall,
 	});
 
 	if (managedKey) {

@@ -3203,6 +3203,7 @@ describe("managed credential reorder cache invalidation", () => {
 			expect(body?.models[0]).toEqual({
 				usedModel: "openai/gpt-4o",
 				usedProvider: "openai",
+				internal: false,
 				requestCount: 20,
 				errorCount: 10,
 				clientErrorCount: 0,

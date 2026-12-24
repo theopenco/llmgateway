@@ -5,7 +5,9 @@ import {
 	CONTENT_FILTER_CSAM_CATEGORY,
 	DEFAULT_CONTENT_FILTER_SETTINGS,
 	DEFAULT_CONTENT_FILTER_TIER_THRESHOLDS,
+	getContentFilterCategoryAdditionalGroup,
 	getContentFilterCategoryGroup,
+	getContentFilterRuleAdditionalGroup,
 	getContentFilterRuleGroup,
 	getGatewayContentFilterMessage,
 	getOrgContentFilterTier,
@@ -33,6 +35,7 @@ import type {
 } from "@llmgateway/db";
 import type {
 	ChildSafetyReviewSettings,
+	ContentFilterAdditionalBlockGroup,
 	ContentFilterBlockGroup,
 	ContentFilterClassifier,
 	ContentFilterFallbackMode,
@@ -83,6 +86,8 @@ export interface TieredContentFilterPlan {
 	moderateImages: boolean;
 	/** Groups whose matches block; null blocks every match. */
 	blockGroups: ContentFilterBlockGroup[] | null;
+	/** Further groups whose matches block; set only next to `blockGroups`. */
+	additionalBlockGroups?: ContentFilterAdditionalBlockGroup[];
 	/** `sexual/minors` score that matches `csam` at every level. */
 	csamScoreThreshold: number;
 	/**
@@ -110,6 +115,8 @@ export interface TieredContentFilterEvaluation {
 	flagged: boolean;
 	matchedCategories: string[];
 	matchedGroups: ContentFilterBlockGroup[];
+	/** Absent when none matched. */
+	matchedAdditionalGroups?: ContentFilterAdditionalBlockGroup[];
 	categoryScores: Record<string, number>;
 	/** Inputs whose results matched, overall and per matched category. */
 	matchedInputTypes?: ContentFilterInputType[];
@@ -305,6 +312,9 @@ export async function resolveTieredContentFilterPlan(
 		moderateImages: settings.moderateImages || lowTrustImageGate !== null,
 		// Optional: settings cached by the previous release lack these fields.
 		blockGroups: settings.blockGroups ?? null,
+		...(settings.blockGroups && settings.additionalBlockGroups?.length
+			? { additionalBlockGroups: settings.additionalBlockGroups }
+			: {}),
 		csamScoreThreshold,
 		csamBlockScoreThreshold:
 			settings.csamBlockScoreThreshold ?? csamScoreThreshold,
@@ -352,15 +362,22 @@ export function evaluateTieredContentFilter(
 	const categoryScores: Record<string, number> = {};
 	const matched = new Set<string>();
 	const groups = new Set<ContentFilterBlockGroup>();
+	const additionalGroups = new Set<ContentFilterAdditionalBlockGroup>();
 	const inputTypes = new Set<ContentFilterInputType>();
 	const categoryInputTypes: Record<string, ContentFilterInputType[]> = {};
 	let flagged = false;
 	let resultViolation = false;
 	let blockingViolation = false;
 
-	const addGroup = (group: ContentFilterBlockGroup | null) => {
+	const addGroup = (
+		group: ContentFilterBlockGroup | null,
+		additionalGroup: ContentFilterAdditionalBlockGroup | null,
+	) => {
 		if (group) {
 			groups.add(group);
+		}
+		if (additionalGroup) {
+			additionalGroups.add(additionalGroup);
 		}
 	};
 
@@ -422,12 +439,18 @@ export function evaluateTieredContentFilter(
 		// its rules name what triggered it, so a block without one has no group.
 		if (result.rules) {
 			for (const rule of result.rules) {
-				addGroup(getContentFilterRuleGroup(rule));
+				addGroup(
+					getContentFilterRuleGroup(rule),
+					getContentFilterRuleAdditionalGroup(rule),
+				);
 			}
 			continue;
 		}
 		for (const category of [...resultMatched, ...flaggedCategories]) {
-			addGroup(getContentFilterCategoryGroup(category));
+			addGroup(
+				getContentFilterCategoryGroup(category),
+				getContentFilterCategoryAdditionalGroup(category),
+			);
 		}
 	}
 
@@ -436,6 +459,9 @@ export function evaluateTieredContentFilter(
 		flagged,
 		matchedCategories: [...matched],
 		matchedGroups: [...groups],
+		...(additionalGroups.size > 0
+			? { matchedAdditionalGroups: [...additionalGroups] }
+			: {}),
 		categoryScores,
 		...(resultViolation
 			? { matchedInputTypes: [...inputTypes], categoryInputTypes }
@@ -494,6 +520,9 @@ export function buildContentFilterShadowVerdict(
 		flagged: evaluation.flagged,
 		matchedCategories: evaluation.matchedCategories,
 		matchedGroups: evaluation.matchedGroups,
+		...(evaluation.matchedAdditionalGroups
+			? { matchedAdditionalGroups: evaluation.matchedAdditionalGroups }
+			: {}),
 		categoryScores: evaluation.categoryScores,
 		moderationFailed,
 		durationMs,
@@ -518,7 +547,10 @@ export function buildGatewayContentFilterEvaluation(
 		(plan.blockGroups === null ||
 			evaluation.matchedGroups.some((group) =>
 				plan.blockGroups?.includes(group),
-			));
+			) ||
+			evaluation.matchedAdditionalGroups?.some((group) =>
+				plan.additionalBlockGroups?.includes(group),
+			) === true);
 	return {
 		sampled: true,
 		classifier: plan.classifier,
@@ -533,6 +565,9 @@ export function buildGatewayContentFilterEvaluation(
 		flagged: evaluation.flagged,
 		matchedCategories: evaluation.matchedCategories,
 		matchedGroups: evaluation.matchedGroups,
+		...(evaluation.matchedAdditionalGroups
+			? { matchedAdditionalGroups: evaluation.matchedAdditionalGroups }
+			: {}),
 		categoryScores: evaluation.categoryScores,
 		...(evaluation.violation && evaluation.matchedInputTypes
 			? {

@@ -2,11 +2,19 @@ import {
 	EnterpriseSeatLimitError,
 	withEnterpriseSeatForOrganization,
 } from "@/lib/enterprise-seats.js";
+import {
+	claimRemovalReport,
+	endMemberRemoval,
+	findMemberRemoval,
+	MemberRemovedError,
+	readAuditedHistory,
+} from "@/lib/member-removals.js";
 import { licenseSeatDetail, notifyOrgLimit } from "@/lib/org-limit-alerts.js";
 import { isAutoJoinDomainTrusted } from "@/lib/sso-auto-join-domain.js";
 import { resolveDefaultProjectIds } from "@/lib/sso-default-projects.js";
 import { isPublicSuffix } from "@/lib/sso-domains.js";
 import { recomputeUserTeam } from "@/lib/sso-teams.js";
+import { acceptOrganizationInvites } from "@/lib/team-invites.js";
 
 import { logAuditEvent } from "@llmgateway/audit";
 import { db, tables } from "@llmgateway/db";
@@ -73,6 +81,11 @@ interface AutoJoinParams {
 	name?: string | null;
 }
 
+interface GoogleJoinParams extends AutoJoinParams {
+	/** The address of the Google login that signed in. */
+	loginEmail: string;
+}
+
 interface JoinableOrganization {
 	id: string;
 	name: string;
@@ -81,37 +94,88 @@ interface JoinableOrganization {
 /**
  * Adds a user to an organization as a developer with the org's default project
  * grants, then audits the join and notifies the user. Returns the organization
- * id, or null when the user is already a member.
+ * id, or null when the user is already a member or was removed before.
  */
 async function joinOrganizationAsDeveloper(
 	organization: JoinableOrganization,
-	{ userId, email, name }: AutoJoinParams,
+	{
+		userId,
+		email,
+		name,
+		loginEmail,
+	}: AutoJoinParams & Partial<GoogleJoinParams>,
 	auditMetadata: Record<string, string>,
 ): Promise<string | null> {
-	const existingMembership = await db.query.userOrganization.findFirst({
-		where: {
-			userId: { eq: userId },
-			organizationId: { eq: organization.id },
-		},
-	});
-
-	if (existingMembership) {
+	const findMembership = async () =>
+		await db.query.userOrganization.findFirst({
+			where: {
+				userId: { eq: userId },
+				organizationId: { eq: organization.id },
+			},
+		});
+	if (await findMembership()) {
 		return null;
 	}
 
-	const [membership] = await withEnterpriseSeatForOrganization(
-		organization.id,
-		userId,
-		async (tx) =>
-			await tx
-				.insert(tables.userOrganization)
-				.values({
-					userId,
-					organizationId: organization.id,
-					role: "developer",
-				})
-				.returning(),
-	);
+	const person = { id: userId, email, loginEmail };
+	if (loginEmail && loginEmail !== email.toLowerCase()) {
+		await acceptOrganizationInvites(organization.id, person);
+		if (await findMembership()) {
+			return organization.id;
+		}
+	}
+	const history = await readAuditedHistory(organization.id, person);
+	const removal = await findMemberRemoval(organization.id, person, history);
+	if (removal) {
+		logger.info("Skipped auto-join for a removed member", {
+			userId,
+			organizationId: organization.id,
+		});
+		if (await claimRemovalReport(organization.id, person, removal)) {
+			await logAuditEvent({
+				organizationId: organization.id,
+				userId,
+				action: "team_member.auto_join_skipped",
+				resourceType: "team_member",
+				resourceId: userId,
+				metadata: {
+					...auditMetadata,
+					targetUserId: userId,
+					targetUserEmail: email,
+					reason: "removed_member",
+				},
+			});
+		}
+		return null;
+	}
+
+	let membership: { id: string };
+	try {
+		[membership] = await withEnterpriseSeatForOrganization(
+			organization.id,
+			userId,
+			async (tx) => {
+				await endMemberRemoval(tx, organization.id, person, history);
+				return await tx
+					.insert(tables.userOrganization)
+					.values({
+						userId,
+						organizationId: organization.id,
+						role: "developer",
+					})
+					.returning({ id: tables.userOrganization.id });
+			},
+		);
+	} catch (error) {
+		if (error instanceof MemberRemovedError) {
+			logger.info("Skipped auto-join for a member removed meanwhile", {
+				userId,
+				organizationId: organization.id,
+			});
+			return null;
+		}
+		throw error;
+	}
 
 	// Same default project grants as SSO/SCIM provisioning: the org's configured
 	// selection, or the oldest project when unconfigured. Only on membership
@@ -158,17 +222,22 @@ async function joinOrganizationAsDeveloper(
 
 /**
  * Auto-joins a user to the enterprise organization that has claimed their email
- * domain for Google SSO auto-join. Returns the joined organization id, or null
- * when no join happened (no match, consumer domain, or already a member).
+ * domain for Google SSO auto-join. The Google login has to be on that domain
+ * too. Returns the joined organization id, or null when no join happened (no
+ * match, consumer domain, or already a member).
  *
  * Intended to run inside the auth post-sign-in hook for Google logins. It must
  * never throw into the login flow — failures are logged and swallowed.
  */
 export async function autoJoinByEmailDomain(
-	params: AutoJoinParams,
+	params: GoogleJoinParams,
 ): Promise<string | null> {
 	const domain = extractEmailDomain(params.email);
-	if (!domain || CONSUMER_EMAIL_DOMAINS.has(domain)) {
+	if (
+		!domain ||
+		CONSUMER_EMAIL_DOMAINS.has(domain) ||
+		extractEmailDomain(params.loginEmail) !== domain
+	) {
 		return null;
 	}
 

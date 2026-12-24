@@ -12,7 +12,7 @@ Skills: `local-stack`, `testing`, `verify`, `database`, `migrations`, `gateway`,
 
 Run all `pnpm` commands from the repository root, not from app directories.
 
-- `pnpm install` - Install all dependencies with the pinned pnpm (10.28.1, `.tool-versions` and `packageManager`); a newer pnpm can reject the `xlsx` sheetjs tarball. Run it first in a fresh worktree.
+- `pnpm install` - Install all dependencies with the pinned pnpm (10.28.1, `.tool-versions` and `packageManager`). Run it first in a fresh worktree.
 - `pnpm setup` - Full setup. DESTROYS the compose project's volumes (`docker compose down -v`: all local Postgres and Redis data); run it only after confirming your own project name (`local-stack` skill).
 - `docker compose -p "llmgateway${STACK_SUFFIX}" up -d` - Start PostgreSQL and Redis services; always pass `-p` (or export `COMPOSE_PROJECT_NAME`), see `local-stack`
 - `pnpm wait-for-services` - Block until Postgres (including the `test` database) and both Redis instances accept connections. Run it before `pnpm push`/`pnpm seed` after starting the stack.
@@ -97,6 +97,7 @@ When creating a package in `packages/`, copy `package.json`, `tsconfig.json`, `.
 - NEVER query the `log` table from the gateway request path, and never fetch a user-supplied URL with a bare `fetch()` — see the `gateway` skill.
 - `log` can hold billions of rows of high-throughput, sensitive data (prompts and completions). Load the `database` skill before adding any `log` read.
 - Models and provider mappings on `origin/main` are never removed, only deactivated — see the `add-model` skill.
+- Migrations are for generic changes: schema, and data changes that apply to every install the same way. NEVER put data for a specific model or provider (picked by id, model id or name) or a one-off production fix in one. Static mappings change in `packages/models`; everything else is done in admin (catalogue or Airside settings) or by hand.
 
 ### Public repository
 

@@ -116,9 +116,11 @@ describe("admin content filter settings", () => {
 			decidingFailureFallbackGroups: ["csam", "cyber"],
 			internalScope: "full",
 			openaiScope: "full",
+			spreadModerationKeys: false,
 			moderateImages: true,
 			moderateEmbeddings: false,
 			blockGroups: null,
+			additionalBlockGroups: [],
 			csamScoreThreshold: 0.01,
 			preserveFlaggedPayloads: true,
 			preserveFlaggedPayloadsEnterprise: false,
@@ -220,6 +222,32 @@ describe("admin content filter settings", () => {
 		expect((await save({})).status).toBe(200);
 		expect(await getContentFilterSettings()).toMatchObject(fallback);
 		expect((await save({ decidingFailureFallback: "on" })).status).toBe(400);
+	});
+
+	test("spreads moderation keys only once saved, and keeps it when a save omits it", async () => {
+		const save = (extra: Record<string, unknown>) =>
+			app.request("/admin/settings/content-filter", {
+				method: "PUT",
+				headers: { Cookie: cookie, "Content-Type": "application/json" },
+				body: JSON.stringify({
+					enabled: false,
+					providerIds: [],
+					sampleRatePercent: 100,
+					enforce: false,
+					enforceEnterprise: false,
+					...extra,
+				}),
+			});
+
+		expect((await (await save({})).json()).spreadModerationKeys).toBe(false);
+		const saved = await save({ spreadModerationKeys: true });
+		expect(saved.status).toBe(200);
+		expect((await saved.json()).spreadModerationKeys).toBe(true);
+		expect((await (await save({})).json()).spreadModerationKeys).toBe(true);
+		expect((await getContentFilterSettings()).spreadModerationKeys).toBe(true);
+		await save({ spreadModerationKeys: false });
+		expect((await getContentFilterSettings()).spreadModerationKeys).toBe(false);
+		expect((await save({ spreadModerationKeys: "on" })).status).toBe(400);
 	});
 
 	test("sets, keeps and clears the child-safety block and image gate bars", async () => {
@@ -432,6 +460,56 @@ describe("admin content filter settings", () => {
 		expect(rate.status).toBe(400);
 
 		expect((await getContentFilterSettings()).providerIds).toEqual([]);
+	});
+
+	test("stores additional block groups apart from the original ones", async () => {
+		const base = {
+			enabled: true,
+			providerIds: [],
+			sampleRatePercent: 100,
+			enforce: true,
+			enforceEnterprise: false,
+			blockGroups: ["csam"],
+		};
+		const save = (extra: Record<string, unknown>, path = "") =>
+			app.request(`/admin/settings/content-filter${path}`, {
+				method: "PUT",
+				headers: { Cookie: cookie, "Content-Type": "application/json" },
+				body: JSON.stringify({ ...base, ...extra }),
+			});
+		const additionalBlockGroups = ["violence", "general_harm"];
+
+		for (const path of ["", "/eu"]) {
+			const saved = await save(
+				{ additionalBlockGroups: [...additionalBlockGroups, "violence"] },
+				path,
+			);
+			expect(saved.status).toBe(200);
+			expect(await saved.json()).toMatchObject({
+				blockGroups: ["csam"],
+				additionalBlockGroups,
+			});
+			// An older admin build omits the field.
+			expect(await (await save({}, path)).json()).toMatchObject({
+				additionalBlockGroups,
+			});
+			expect(
+				await (await save({ blockGroups: null }, path)).json(),
+			).toMatchObject({ blockGroups: null, additionalBlockGroups: [] });
+			expect(
+				(await save({ additionalBlockGroups: ["unknown"] }, path)).status,
+			).toBe(400);
+			expect((await save({ blockGroups: ["violence"] }, path)).status).toBe(
+				400,
+			);
+		}
+		// Preservation and the fallback keep their own choices.
+		for (const field of [
+			"preserveFlaggedGroups",
+			"decidingFailureFallbackGroups",
+		]) {
+			expect((await save({ [field]: ["violence"] })).status).toBe(400);
+		}
 	});
 
 	describe("EU settings", () => {

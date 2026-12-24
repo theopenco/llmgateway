@@ -30,6 +30,7 @@ let server: ReturnType<typeof serve> | null = null;
 // and its own fixture organization.
 const MOCK_PORT = 3097;
 const TEST_TOKEN = "custom-provider-token";
+let customFinishReason: unknown = "stop";
 const ROUTING_METRIC_MAPPING_ID = "custom-routing-openai-metric";
 
 // When set, the mock rejects requests sent with the custom provider's key.
@@ -107,7 +108,7 @@ mockServer.on(
 							{
 								index: 0,
 								delta: {},
-								finish_reason: "stop",
+								finish_reason: customFinishReason,
 							},
 						],
 						usage: {
@@ -133,7 +134,7 @@ mockServer.on(
 						role: "assistant",
 						content: "Hello from custom provider!",
 					},
-					finish_reason: "stop",
+					finish_reason: customFinishReason,
 				},
 			],
 			usage: customUsage ?? {
@@ -282,6 +283,7 @@ describe("Custom Provider", () => {
 		customFailure = null;
 		customUsage = null;
 		resetKeyHealth();
+		customFinishReason = "stop";
 	});
 
 	async function setupBareIdRouting() {
@@ -785,6 +787,45 @@ describe("Custom Provider", () => {
 			expect((await res.json()).error.message).toContain(
 				"Custom providers are not supported in credits mode",
 			);
+		});
+	});
+
+	describe("Stored finish reason", () => {
+		test.each([
+			["text", "r".repeat(100_000), "r".repeat(512)],
+			[
+				"an object",
+				{ type: "x".repeat(100_000) },
+				`{"type":"${"x".repeat(503)}`,
+			],
+		])("stores the beginning of %s", async (_, finishReason, stored) => {
+			customFinishReason = finishReason;
+			await setupTestData({
+				mode: "api-keys",
+				plan: "enterprise",
+				includeProviderKey: true,
+			});
+			for (const stream of [false, true]) {
+				const requestId = `custom-finish-reason-${stream}`;
+				const res = await app.request("/v1/chat/completions", {
+					method: "POST",
+					headers: {
+						"Content-Type": "application/json",
+						"x-request-id": requestId,
+						Authorization: `Bearer ${TEST_TOKEN}`,
+					},
+					body: JSON.stringify({
+						model: "my-custom/some-model",
+						messages: [{ role: "user", content: "hello" }],
+						stream,
+					}),
+				});
+				expect(res.status).toBe(200);
+				expect(await res.text()).toContain(JSON.stringify(finishReason));
+				const log = await waitForLogByRequestId(requestId);
+				expect(log.finishReason).toBe(stored);
+				expect(log.unifiedFinishReason).toBe("unknown");
+			}
 		});
 	});
 

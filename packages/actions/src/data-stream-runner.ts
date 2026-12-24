@@ -28,6 +28,9 @@ import {
 import type { AnyColumn, InferSelectModel } from "@llmgateway/db";
 
 export const DATA_STREAM_BATCH_SIZE = 500;
+/** A batch ends early at this size; a larger event is delivered on its own. */
+const MAX_BATCH_BYTES = 16 * 1024 * 1024;
+const MAX_FINISH_REASON_LENGTH = 512;
 const MAX_BATCHES_PER_RUN = 10;
 /** A slow destination yields to the other streams after this long. */
 const MAX_RUN_MS = 20_000;
@@ -122,38 +125,96 @@ async function projectIdsFor(stream: DataStreamRow): Promise<string[]> {
 	return rows.map((row) => row.id);
 }
 
+interface Batch {
+	events: DataStreamEvent[];
+	last?: Cursor;
+	/** Whether more events may follow. */
+	hasMore: boolean;
+}
+
+function bytesOf(...columns: AnyColumn[]) {
+	const lengths = columns.map(
+		(column) => sql`coalesce(octet_length(${column}::text), 0)::float8`,
+	);
+	return sql<number>`${sql.join(lengths, sql` + `)}`;
+}
+
+/** How many of the next rows to load at once: at least one, if there is one. */
+function countWithinLimit(rows: { bytes: number }[]): number {
+	let total = 0;
+	const end = rows.findIndex(({ bytes }) => {
+		total += bytes;
+		return total > MAX_BATCH_BYTES;
+	});
+	return end === -1 ? rows.length : Math.max(end, 1);
+}
+
 async function fetchBatch(
 	stream: DataStreamRow,
 	cursor: Cursor,
 	until: Date,
 	projectIds: string[],
-): Promise<{ events: DataStreamEvent[]; last?: Cursor }> {
+): Promise<Batch> {
 	if (stream.source === "audit_logs") {
 		const t = tables.auditLog;
+		const due = and(
+			eq(t.organizationId, stream.organizationId),
+			afterCursor(t.createdAt, t.id, cursor),
+			lte(t.createdAt, until),
+		);
+		const sizes = await db
+			.select({ bytes: bytesOf(t.resourceId, t.metadata) })
+			.from(t)
+			.where(due)
+			.orderBy(asc(t.createdAt), asc(t.id))
+			.limit(DATA_STREAM_BATCH_SIZE);
+		const count = countWithinLimit(sizes);
+		if (count === 0) {
+			return { events: [], hasMore: false };
+		}
 		const rows = await db
 			.select({ row: t, cursorAt: sql<string>`${t.createdAt}::text` })
 			.from(t)
-			.where(
-				and(
-					eq(t.organizationId, stream.organizationId),
-					afterCursor(t.createdAt, t.id, cursor),
-					lte(t.createdAt, until),
-				),
-			)
+			.where(due)
 			.orderBy(asc(t.createdAt), asc(t.id))
-			.limit(DATA_STREAM_BATCH_SIZE);
+			.limit(count);
 		const last = rows.at(-1);
 		return {
 			events: rows.map(({ row }) => formatAuditEvent(row)),
 			last: last ? { createdAt: last.cursorAt, id: last.row.id } : undefined,
+			hasMore: count < sizes.length || count === DATA_STREAM_BATCH_SIZE,
 		};
 	}
 	if (projectIds.length === 0) {
-		return { events: [] };
+		return { events: [], hasMore: false };
 	}
 	// Metadata columns only: prompts, completions, and tool payloads are never
 	// selected, so they cannot leave the platform.
 	const t = tables.log;
+	const due = and(
+		inArray(t.projectId, projectIds),
+		afterCursor(t.createdAt, t.id, cursor),
+		lte(t.createdAt, until),
+	);
+	const sizes = await db
+		.select({
+			bytes: bytesOf(
+				t.requestId,
+				t.requestedModel,
+				t.requestedProvider,
+				t.usedModel,
+				t.source,
+				t.sessionId,
+			),
+		})
+		.from(t)
+		.where(due)
+		.orderBy(asc(t.createdAt), asc(t.id))
+		.limit(DATA_STREAM_BATCH_SIZE);
+	const count = countWithinLimit(sizes);
+	if (count === 0) {
+		return { events: [], hasMore: false };
+	}
 	const rows = await db
 		.select({
 			id: t.id,
@@ -174,7 +235,9 @@ async function fetchBatch(
 			reasoningTokens: t.reasoningTokens,
 			cachedTokens: t.cachedTokens,
 			cost: t.cost,
-			finishReason: t.finishReason,
+			finishReason: sql<
+				string | null
+			>`left(${t.finishReason}, ${sql.raw(String(MAX_FINISH_REASON_LENGTH))})`,
 			unifiedFinishReason: t.unifiedFinishReason,
 			hasError: t.hasError,
 			errorCategory: t.errorCategory,
@@ -186,19 +249,14 @@ async function fetchBatch(
 			cursorAt: sql<string>`${t.createdAt}::text`,
 		})
 		.from(t)
-		.where(
-			and(
-				inArray(t.projectId, projectIds),
-				afterCursor(t.createdAt, t.id, cursor),
-				lte(t.createdAt, until),
-			),
-		)
+		.where(due)
 		.orderBy(asc(t.createdAt), asc(t.id))
-		.limit(DATA_STREAM_BATCH_SIZE);
+		.limit(count);
 	const last = rows.at(-1);
 	return {
 		events: rows.map((row) => formatRequestLogEvent(row)),
 		last: last ? { createdAt: last.cursorAt, id: last.id } : undefined,
+		hasMore: count < sizes.length || count === DATA_STREAM_BATCH_SIZE,
 	};
 }
 
@@ -278,8 +336,7 @@ export async function runDataStream(
 				const batch = await fetchBatch(stream, cursor, until, projectIds);
 				await deliverDataStreamBatch(stream, secret, batch.events, now);
 				delivered += batch.events.length;
-				const exhausted =
-					batch.events.length < DATA_STREAM_BATCH_SIZE || !batch.last;
+				const exhausted = !batch.hasMore || !batch.last;
 				const done = exhausted && reachesEnd;
 				if (batch.last) {
 					cursor = batch.last;
@@ -358,7 +415,7 @@ export async function runDataStream(
 			if (!updated || !(await stillActive())) {
 				throw new StreamStopped();
 			}
-			if (batch.events.length < DATA_STREAM_BATCH_SIZE || outOfTime()) {
+			if (!batch.hasMore || outOfTime()) {
 				break;
 			}
 		}

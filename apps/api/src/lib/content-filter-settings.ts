@@ -47,6 +47,11 @@ function cleanContentFilterSettings(
 		providerIds: [...new Set(input.providerIds)],
 		enforceProviderIds: [...new Set(input.enforceProviderIds)],
 		devPassEnforceProviderIds: [...new Set(input.devPassEnforceProviderIds)],
+		// Nothing is selected while every violation blocks.
+		additionalBlockGroups:
+			input.blockGroups === null
+				? []
+				: [...new Set(input.additionalBlockGroups)],
 		// The deciding classifier never shadows itself.
 		shadowClassifiers: [...new Set(input.shadowClassifiers)].filter(
 			(classifier) => classifier !== input.classifier,
