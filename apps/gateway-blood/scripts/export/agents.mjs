@@ -27,7 +27,7 @@ function pattern({ source, flags }) {
 		throw new Error(`source.blood cannot read /${source}/${flags}`);
 	}
 	return parts
-		.map((part) => (part === "\\b" ? "|" : part.replace("\\", "")))
+		.map((part) => (part === "\\b" ? "|" : part.replaceAll("\\", "")))
 		.join("");
 }
 

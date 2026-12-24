@@ -245,8 +245,6 @@ ENV PORT=80
 ENV NODE_ENV=production
 ENV GATEWAY_CATALOGUE=/app/catalogue.json
 ENTRYPOINT ["/tini", "--"]
-ARG APP_VERSION
-ENV APP_VERSION=$APP_VERSION
 CMD ["/app/gateway"]
 
 # UI runtime stage

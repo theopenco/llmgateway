@@ -91,7 +91,8 @@ const upstream = http.createServer((req, res) => {
 	const chunks = [];
 	req.on("data", (chunk) => chunks.push(chunk));
 	req.on("end", () => {
-		if (req.url.includes("oauth2.googleapis.com")) {
+		// redirect.mjs puts the host in front of the path.
+		if (req.url === "/oauth2.googleapis.com/token") {
 			res.writeHead(200, { "content-type": "application/json" });
 			res.end(
 				'{"access_token":"probe","expires_in":3600,"token_type":"Bearer"}',

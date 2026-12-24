@@ -235,10 +235,10 @@ export const answerWith = (status) => {
 };
 globalThis.fetch = async (input, init) => {
 	const url = String(input?.url ?? input);
-	if (url.startsWith("https://oauth2.googleapis.com")) {
+	const { hostname, pathname } = new URL(url);
+	if (hostname === "oauth2.googleapis.com") {
 		return json({ access_token: "token", expires_in: 3600 });
 	}
-	const { pathname } = new URL(url);
 	sent.push({ url, body: JSON.parse(init?.body ?? "null") });
 	const status = statusOfNext(sent.length, url);
 	if (status !== 200) {

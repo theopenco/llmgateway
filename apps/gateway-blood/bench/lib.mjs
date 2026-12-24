@@ -55,11 +55,9 @@ let cachedEnv;
 /** The environment both gateways get, as gateway-env.sh exports it. */
 export function gatewayEnv() {
 	cachedEnv ??= Object.fromEntries(
-		execFileSync(
-			"/bin/bash",
-			["-c", `. "${devDir}/gateway-env.sh" && env -0`],
-			{ encoding: "utf8" },
-		)
+		execFileSync("/bin/bash", [join(benchDir, "tools/print-env.sh")], {
+			encoding: "utf8",
+		})
 			.split("\0")
 			.filter(Boolean)
 			.map((entry) => entry.split(/=(.*)/s).slice(0, 2)),
@@ -110,18 +108,17 @@ export function buildTools() {
 }
 
 const children = new Set();
+const withDescriptors = join(benchDir, "tools/with-descriptors.sh");
 
 /** Starts a long-running process; everything started here is stopped by stopAll(). */
 export function start(command, args, { env, log }) {
 	mkdirSync(logsDir, { recursive: true });
 	// Appended to, so that a restart keeps what a crashed process wrote.
 	const fd = openSync(join(logsDir, log), "a");
-	// macOS shells default to 256 descriptors, too few for 1,000 streams with an upstream each.
-	const child = spawn(
-		"/bin/bash",
-		["-c", 'ulimit -n 20000 && exec "$0" "$@"', command, ...args],
-		{ env, stdio: ["ignore", fd, fd] },
-	);
+	const child = spawn("/bin/bash", [withDescriptors, command, ...args], {
+		env,
+		stdio: ["ignore", fd, fd],
+	});
 	child.exited = new Promise((done) => {
 		child.once("exit", (code, signal) => {
 			children.delete(child);
@@ -156,11 +153,10 @@ export function killAllNow() {
 
 /** Runs a program to completion and returns its stdout. */
 export async function run(command, args, { env = process.env } = {}) {
-	const child = spawn(
-		"/bin/bash",
-		["-c", 'ulimit -n 20000 && exec "$0" "$@"', command, ...args],
-		{ env, stdio: ["ignore", "pipe", "pipe"] },
-	);
+	const child = spawn("/bin/bash", [withDescriptors, command, ...args], {
+		env,
+		stdio: ["ignore", "pipe", "pipe"],
+	});
 	children.add(child);
 	let stdout = "";
 	let stderr = "";

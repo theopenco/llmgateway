@@ -23,7 +23,7 @@ let reply;
 let sent = [];
 globalThis.fetch = async (input, init) => {
 	const url = String(input?.url ?? input);
-	if (url.startsWith("https://oauth2.googleapis.com")) {
+	if (new URL(url).hostname === "oauth2.googleapis.com") {
 		return Response.json({ access_token: "token", expires_in: 3600 });
 	}
 	sent.push({ url, headers: { ...init.headers }, body: init.body });

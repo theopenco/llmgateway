@@ -101,10 +101,11 @@ export async function privateDatabase(shard) {
 	await lock.query(`drop database if exists ${name} with (force)`);
 	await lock.query(`create database ${name}`);
 	const url = `${DATABASE_SERVER}/${name}`;
-	const skipped = LEFT_EMPTY.map((table) => `--exclude-table-data='${table}'`);
 	await promisify(execFile)("bash", [
-		"-c",
-		`set -o pipefail; . "${DEV}/stackvars.sh"; pg_dump -x -O ${skipped.join(" ")} "${SHARED_DATABASE}" | psql -q -v ON_ERROR_STOP=1 "${url}"`,
+		path.join(WORKTREE, "apps/gateway-blood/parity/lib/copy-database.sh"),
+		SHARED_DATABASE,
+		url,
+		...LEFT_EMPTY,
 	]);
 	return { url, lock };
 }

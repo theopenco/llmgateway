@@ -1235,9 +1235,9 @@ const chunkedBody = (text, size) => {
 for (const [name, body, size] of [
 	["body-chunked", plainBody, 20],
 	["body-chunked-stream", streamBody, 1],
-	["body-chunked-refused", plainBody.replace("{", '{"temperature":9,'), 64],
+	["body-chunked-refused", `{"temperature":9,${plainBody.slice(1)}`, 64],
 	["body-chunked-not-json", plainBody.slice(1), 64],
-	["body-chunked-handed-over", plainBody.replace("{", '{"n":2,'), 64],
+	["body-chunked-handed-over", `{"n":2,${plainBody.slice(1)}`, 64],
 ]) {
 	raw(name, ["POST", "POST"], (tenant) => {
 		const head = encodeRequest({

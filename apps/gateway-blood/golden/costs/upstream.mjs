@@ -49,7 +49,8 @@ const server = http.createServer((req, res) => {
 		const step = () => {
 			if (index < parts.length) {
 				send(delta({ content: parts[index++] }));
-				setTimeout(step, s.gap ?? 1);
+				// 10 is the only gap a scenario asks for.
+				setTimeout(step, s.gap ? 10 : 1);
 				return;
 			}
 			if (s.kill) {

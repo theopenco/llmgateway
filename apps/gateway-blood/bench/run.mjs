@@ -1201,9 +1201,9 @@ async function artifactSize(key) {
 				node_modules_mb: round(diskMb(join(target, "node_modules"))),
 				loaded_mb: await loadedMb(side, key),
 				runtime_mb: round(statSync(process.execPath).size / 2 ** 20),
-				files: Number(
-					capture("/bin/sh", ["-c", `find "${target}" -type f | wc -l`]),
-				),
+				files: capture("find", [target, "-type", "f"], {
+					maxBuffer: 2 ** 28,
+				}).split("\n").length,
 			};
 			continue;
 		}

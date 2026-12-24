@@ -928,7 +928,7 @@ for (const [bits, form, answered] of [
 	});
 }
 const { privateKey: spare } = generateKeyPairSync("rsa", {
-	modulusLength: 1024,
+	modulusLength: 2048,
 });
 const account = {
 	client_email: "robot@golden.example.com",

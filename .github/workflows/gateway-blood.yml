@@ -150,7 +150,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # The tag is that of the other images of this commit, see images.yml.
+      # The tag the other images of the same push get, see images.yml. Releases go without this image.
       - name: Create manifest list and push
         run: |
           TAG="v0.0.0-$(git rev-parse --short HEAD)"
