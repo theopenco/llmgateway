@@ -17766,7 +17766,12 @@ chat.openapi(completions, async (c) => {
 	// The conversion function checks if already in data: format and skips if so
 	let convertedImages = images;
 	if (images && images.length > 0) {
-		convertedImages = await convertImagesToBase64(images);
+		convertedImages = await convertImagesToBase64(
+			images,
+			(providerKey?.baseUrl ?? airsideCustomBaseUrl)
+				? MAX_BUFFER_SIZE
+				: undefined,
+		);
 		logger.debug("Gateway - Converted images to base64", {
 			provider: usedProvider,
 			originalCount: images.length,

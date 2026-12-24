@@ -83,6 +83,44 @@ describe("parseProviderResponse", () => {
 		});
 	});
 
+	describe("images a provider lists itself", () => {
+		const parse = (images: unknown) =>
+			parseProviderResponse("custom", "tenant-model", {
+				choices: [
+					{
+						message: { role: "assistant", content: "Here.", images },
+						finish_reason: "stop",
+					},
+				],
+			}).images;
+		const image = (index: number) => ({
+			type: "image_url",
+			image_url: { url: `https://cdn.example.com/${index}.png` },
+		});
+
+		it("keeps the first 16 to download and all inline ones", () => {
+			const listed = Array.from({ length: 100 }, (_, index) => image(index));
+			const inline = Array(20).fill({
+				type: "image_url",
+				image_url: { url: "data:image/png;base64,AAAA" },
+			});
+			expect(
+				parse([null, "https://x.test/a.png", { image_url: "b" }, ...listed]),
+			).toEqual(listed.slice(0, 16));
+			expect(parse([...inline, ...listed])).toEqual([
+				...inline,
+				...listed.slice(0, 16),
+			]);
+		});
+
+		it.each([{ length: 100 }, "https://cdn.example.com/a.png", 7])(
+			"takes none from %j",
+			(images) => {
+				expect(parse(images)).toEqual([]);
+			},
+		);
+	});
+
 	describe("zai web search", () => {
 		it("counts requested web search when the response omits result metadata", () => {
 			const json = {
