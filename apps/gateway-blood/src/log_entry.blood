@@ -538,6 +538,11 @@ priv fn push_request(mut out: std.bytes.Bytes, e: Entry, names_tools: bool) {
     push_text(mut out, ",\"usedServiceTier\":", e.used_service_tier)
     push_text(mut out, ",\"upstreamClientRequestId\":", e.upstream_client_request_id)
     push_text(mut out, ",\"upstreamRequestId\":", e.upstream_request_id)
+    if e.settled.costs.searches > 0 {
+        text_field(mut out, ",\"webSearchEngine\":", e.used_provider)
+        out.push_str(",\"webSearchType\":\"native\",\"webSearchCount\":")
+        out.push_u64(e.settled.costs.searches)
+    }
     if e.baseline is .Some(baseline) {
         text_field(mut out, ",\"routingBaselineModel\":", baseline.model)
         push_number(mut out, ",\"routingBaselineCost\":", .Some(baseline.cost))
@@ -772,6 +777,13 @@ priv fn push_count(mut out: std.bytes.Bytes, key: str, value: Option<u64>) {
     out.push_byte('"')
     out.push_u64(n)
     out.push_byte('"')
+}
+
+/// A request id as it is stored, told to the client and sent on: `toIndexedText` for a text in ASCII.
+pub fn indexed(id: str) -> str {
+    if id.len() <= MAX_NAME { return id.clone() }
+    let suffix = ":${std.enc.hex_32(std.crypto.sha256(id))}"
+    "${id[..(MAX_NAME - suffix.len())]}$suffix"
 }
 
 /// `toIndexedText` if `cut`: a long name keeps its start and the hash of the whole.

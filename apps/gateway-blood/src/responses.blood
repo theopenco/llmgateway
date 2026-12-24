@@ -441,10 +441,9 @@ priv fn push_turn(mut out: std.bytes.Bytes, turn: std.json.DocNode, mut first: b
     let content = gateway.completion.present(turn, "content")
     let calls = gateway.completion.present(turn, "tool_calls")
     let call_count: u64 = if calls is .Some(list) { list.len() } else { 0 }
-    let texts = gateway.completion.present(turn, "message_items")
-    if texts is .Some(list) && list.len() == 0 { texts = .None }
+    let texts: Vec<std.json.DocNode> = if gateway.completion.present(turn, "message_items") is .Some(list) { elements(list) } else { [] }
     if replays && content is .None && call_count == 0 { return }
-    if texts is .None && call_count == 0 {
+    if texts.is_empty() && call_count == 0 {
         push_comma(mut out, mut first)
         push_message(mut out, "assistant", content, text_at(turn, "phase"))
         return
@@ -455,8 +454,8 @@ priv fn push_turn(mut out: std.bytes.Bytes, turn: std.json.DocNode, mut first: b
         let items = list.elems()
         let index: u64 = 0
         while items.next(list) is .Some(call) {
-            if texts is .Some(found) {
-                push_texts(mut out, found, index, call_count, mut at, mut first)
+            if !texts.is_empty() {
+                push_texts(mut out, texts, index, call_count, mut at, mut first)
             } else if index == 0 && leads && content is .Some(_) {
                 push_comma(mut out, mut first)
                 push_message(mut out, "assistant", content, text_at(turn, "phase"))
@@ -465,8 +464,8 @@ priv fn push_turn(mut out: std.bytes.Bytes, turn: std.json.DocNode, mut first: b
             index += 1
         }
     }
-    if texts is .Some(found) {
-        push_texts(mut out, found, std.u64.MAX, call_count, mut at, mut first)
+    if !texts.is_empty() {
+        push_texts(mut out, texts, std.u64.MAX, call_count, mut at, mut first)
     } else if !leads && content is .Some(_) {
         push_comma(mut out, mut first)
         push_message(mut out, "assistant", content, text_at(turn, "phase"))
@@ -487,8 +486,9 @@ priv fn push_call(mut out: std.bytes.Bytes, call: std.json.DocNode, mut first: b
 
 /// The texts of a turn that wrote several, from `at` up to the first that came after more than
 /// `emitted` calls.
-priv fn push_texts(mut out: std.bytes.Bytes, texts: std.json.DocNode, emitted: u64, call_count: u64, mut at: u64, mut first: bool) {
-    while texts.at(at) is .Some(item) {
+priv fn push_texts(mut out: std.bytes.Bytes, texts: Vec<std.json.DocNode>, emitted: u64, call_count: u64, mut at: u64, mut first: bool) {
+    while at < texts.len() {
+        let item = texts[at]
         let before = if item.get("preceding_tool_calls") is .Some(node) { node.as_u64() ?? call_count } else { call_count }
         if before > emitted { return }
         push_comma(mut out, mut first)

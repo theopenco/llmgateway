@@ -875,19 +875,44 @@ const streams = [
 		),
 	],
 	["Windows line ends", sse(role, first, args, tail).replaceAll("\n", "\r\n")],
+	[
+		"arguments object",
+		sse(
+			role,
+			piece({
+				index: 0,
+				id: "a",
+				type: "function",
+				function: { name: "f", arguments: { city: "Paris", 1: ["é"] } },
+			}),
+			tail,
+		),
+	],
+	[
+		"arguments of every kind",
+		sse(
+			role,
+			...[[1, null, ["é"]], 0.5, { a: 1 }, true, "text", false].flatMap(
+				(value, index) => [
+					piece({
+						index,
+						id: `call-${index}`,
+						type: "function",
+						function: { name: "f", arguments: value },
+					}),
+					...(index % 2 === 0
+						? [piece({ index, function: { arguments: value } })]
+						: []),
+				],
+			),
+			tail,
+		),
+	],
 ];
 /** Streams TypeScript trips over, and shapes only it handles. */
 const failures = [
 	["calls object", sse(role, delta({ tool_calls: { a: 1 } }), tail)],
 	["call text", sse(role, delta({ tool_calls: ["a"] }), tail)],
-	[
-		"arguments object",
-		sse(
-			role,
-			piece({ index: 0, id: "a", function: { name: "f", arguments: {} } }),
-			tail,
-		),
-	],
 	[
 		"number id",
 		sse(

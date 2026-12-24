@@ -128,7 +128,7 @@ priv fn sent_tools(tools: gateway.types.Tools) -> view str from { tools } {
 
 /// Whether every earlier turn can be written the way JavaScript writes it.
 priv fn takes_history(req: gateway.types.ChatRequest) -> bool {
-    if !req.has_reasoning_details && req.call_ids.len() == 0 { return true }
+    if !req.has_reasoning_details && !req.has_call_ids { return true }
     let doc = std.json.Doc.parse_with(history(req), gateway.completion.STRICT) catch { std.json.Bad { .. } => return false }
     let root = doc.root()
     let messages = root.elems()
@@ -178,7 +178,7 @@ priv fn has_foreign_details(message: std.json.DocNode) -> bool {
 /// belong into [[gateway.types.Outgoing.signatures]] if Redis has them.
 pub fn unsigned_calls(req: gateway.types.ChatRequest) -> Vec<str> {
     let ids: Vec<str> = []
-    if req.call_ids.len() == 0 { return ids }
+    if !req.has_call_ids { return ids }
     let doc = std.json.Doc.parse_with(req.messages_json, gateway.completion.STRICT) catch { std.json.Bad { .. } => return ids }
     let root = doc.root()
     let messages = root.elems()
@@ -410,18 +410,13 @@ pub fn applied_effort(req: gateway.types.ChatRequest, route: gateway.types.Route
 @derive(Copy, Eq)
 priv enum Turn { None, User, Model }
 
-/// Which function a tool call named. A tool's answer only carries the id of its call, and Google wants
-/// the name.
-priv struct Called {
-    id: str,
-    name: str,
-}
-
 priv fn push_contents(mut out: std.bytes.Bytes, messages_json: str, signatures: Vec<Signature>) {
     let doc = std.json.Doc.parse_with(messages_json, gateway.completion.STRICT) catch { std.json.Bad { .. } => return }
     let root = doc.root()
     let open: Turn = .None
-    let called: Vec<Called> = []
+    // Which function each tool call named: a tool's answer only carries the id of its call, and Google wants the
+    // name. An id used twice belongs to the later call.
+    let called = Map.new<str, str>()
     let messages = root.elems()
     while messages.next(root) is .Some(message) {
         let role = text_under(message, "role")
@@ -444,20 +439,9 @@ priv fn open_turn(mut out: std.bytes.Bytes, mut open: Turn, next: Turn) {
     open = next
 }
 
-priv fn push_tool_result(mut out: std.bytes.Bytes, message: std.json.DocNode, called: Vec<Called>) {
-    let id = text_under(message, "tool_call_id")
+priv fn push_tool_result(mut out: std.bytes.Bytes, message: std.json.DocNode, called: Map<str, str>) {
     let name = text_under(message, "name")
-    if id != "" {
-        // An id used twice belongs to the later call.
-        let at = called.len()
-        while at > 0 {
-            at -= 1
-            if called[at].id == id {
-                if called[at].name != "" { name = called[at].name.clone() }
-                break
-            }
-        }
-    }
+    if called.get_view_str(text_under(message, "tool_call_id")) is .Some(known) && known != "" { name = known.to_owned() }
     out.push_str("{\"functionResponse\":{\"name\":")
     gateway.js.push_str(mut out, if name == "" { "unknown_function" } else { name })
     out.push_str(",\"response\":{")
@@ -529,7 +513,7 @@ priv fn push_model_turn(
     mut out: std.bytes.Bytes,
     message: std.json.DocNode,
     signatures: Vec<Signature>,
-    mut called: Vec<Called>,
+    mut called: Map<str, str>,
     mut open: Turn,
 ) {
     let calls = gateway.completion.present(message, "tool_calls")
@@ -562,7 +546,7 @@ priv fn push_model_turn(
 /// Whether a turn that calls tools has text before the calls.
 priv fn says_something(content: Option<std.json.DocNode>) -> bool { if content is .Some(node) { node.len() > 0 } else { false } }
 
-priv fn push_call(mut out: std.bytes.Bytes, call: std.json.DocNode, signatures: Vec<Signature>, is_first: bool, mut called: Vec<Called>) {
+priv fn push_call(mut out: std.bytes.Bytes, call: std.json.DocNode, signatures: Vec<Signature>, is_first: bool, mut called: Map<str, str>) {
     let id = text_under(call, "id")
     let .Some(function) = call.get("function") else { return }
     let name = text_under(function, "name")
@@ -582,7 +566,7 @@ priv fn push_call(mut out: std.bytes.Bytes, call: std.json.DocNode, signatures: 
         push_signature(mut out, UNSIGNED)
     }
     out.push_byte('}')
-    called.push(Called { id: move id, name: move name })
+    if id != "" { called.insert(move id, move name) }
 }
 
 priv fn kept_signature(signatures: Vec<Signature>, id: str) -> Option<view str> from { signatures } {
@@ -876,7 +860,11 @@ priv struct Progress {
     offset: u64 = 0,
     /// Milliseconds since the epoch, for the ids a stream logs. A whole answer has none.
     stream_ms: Option<i64> = .None,
+    /// Whether stand-ins for halves of characters can be in the texts ([[gateway.halves]]).
+    is_marked: bool = false,
 }
+
+priv fn units_of(text: [u8], is_marked: bool) -> u64 { if is_marked { gateway.halves.len(text) } else { gateway.js.utf16_len(text) } }
 
 priv fn read_parts(parts: Option<std.json.DocNode>, mut p: Progress) -> Said fails { gateway.completion.Fault } {
     let said = Said {
@@ -893,7 +881,7 @@ priv fn read_parts(parts: Option<std.json.DocNode>, mut p: Progress) -> Said fai
     let items = list.elems()
     while items.next(list) is .Some(part) {
         // Pictures and sound are not asked for.
-        if !part.is_object() || !gateway.completion.is_regular(part) || gateway.completion.is_truthy(part.get("inlineData")) { fail .Unsupported }
+        if !part.is_object() || !gateway.completion.is_ordered(part) || gateway.completion.is_truthy(part.get("inlineData")) { fail .Unsupported }
         let has_text = has_text_under(part, "text")?
         let text_node = part.get("text")
         let text: [u8] = if text_node is .Some(found) { found.as_str_bytes() ?? b"" } else { b"" }
@@ -912,7 +900,7 @@ priv fn read_parts(parts: Option<std.json.DocNode>, mut p: Progress) -> Said fai
             push_detail(mut said.details, value, text, thought, mut p)
             add_bound(mut said.bound, "sig:", value)
         }
-        if !thought { p.offset += gateway.js.utf16_len(text) }
+        if !thought { p.offset += units_of(text, p.is_marked) }
     }
     for id in bound_calls { if !said.bound.contains(id) { said.bound.push(id.clone()) } }
     said
@@ -953,9 +941,9 @@ priv fn push_detail(mut out: std.bytes.Bytes, signature: [u8], text: [u8], thoug
     out.push_u64(p.offset)
     if !thought {
         out.push_str(",\"text_length\":")
-        out.push_u64(gateway.js.utf16_len(text))
+        out.push_u64(units_of(text, p.is_marked))
         out.push_str(",\"text_hash\":")
-        gateway.js.push_str(mut out, hash_text(text))
+        gateway.js.push_str(mut out, hash_text(if p.is_marked { gateway.halves.joined(std.text.from_utf8_lossy(text)) } else { std.text.from_utf8_lossy(text) }))
     }
     out.push_str("}}")
 }
@@ -969,7 +957,7 @@ priv fn read_call(
     mut said: Said,
     mut bound: Vec<str>,
 ) fails { gateway.completion.Fault } {
-    if !call.is_object() || !gateway.completion.is_regular(call) { fail .Unsupported }
+    if !call.is_object() || !gateway.completion.is_ordered(call) { fail .Unsupported }
     let .Some(name_node) = call.get("name") else { fail .Unsupported }
     let .Some(name) = name_node.as_str() else { fail .Unsupported }
     let body = std.bytes.Bytes.with_capacity(128)
@@ -1004,8 +992,9 @@ priv fn read_call(
     }
     said.calls.push_byte('}')
     if p.stream_ms is .Some(now_ms) {
-        // TypeScript logs streamed calls under ids of their own.
-        push_call_head(mut said.logged_calls, "${name}_${now_ms}_${said.call_count}")
+        // TypeScript logs streamed calls under ids of their own, with the time in them. Those of two events that
+        // arrive together must not become one.
+        push_call_head(mut said.logged_calls, "${name}_${now_ms + p.calls.to_i64()}_${said.call_count}")
         said.logged_calls.push_bytes(body)
         if proper && signature is .Some(value) { push_extra(mut said.logged_calls, "extra_content", value) }
         said.logged_calls.push_byte('}')
@@ -1073,15 +1062,17 @@ priv struct Counts {
 }
 
 /// `estimate` stands in for the text when Google does not count it.
-priv fn read_counts(usage: std.json.DocNode, estimate: u64) -> Counts fails { gateway.completion.Fault } {
-    if !usage.is_object() || !gateway.completion.is_regular(usage) { fail .Unsupported }
-    for name in ["promptTokensDetails", "candidatesTokensDetails", "cacheTokensDetails"] { if has_media_tokens(usage.get(name)) { fail .Unsupported } }
-    let prompt = gateway.completion.count(usage, "promptTokenCount")?
-    let reasoning = gateway.completion.count(usage, "thoughtsTokenCount")?
-    let total = gateway.completion.count(usage, "totalTokenCount")?
-    let tool_use = gateway.completion.count(usage, "toolUsePromptTokenCount")? ?? 0
+priv fn read_counts(usage: std.json.DocNode, estimate: u64, streamed: bool) -> Counts fails { gateway.completion.Fault } {
+    if !streamed {
+        if !usage.is_object() { fail .Unsupported }
+        for name in ["promptTokensDetails", "candidatesTokensDetails", "cacheTokensDetails"] { if has_media_tokens(usage.get(name)) { fail .Unsupported } }
+    }
+    let prompt = gateway.completion.count_in(usage, "promptTokenCount", streamed)?
+    let reasoning = gateway.completion.count_in(usage, "thoughtsTokenCount", streamed)?
+    let total = gateway.completion.count_in(usage, "totalTokenCount", streamed)?
+    let tool_use = gateway.completion.count_in(usage, "toolUsePromptTokenCount", streamed)? ?? 0
     let text = estimate
-    if gateway.completion.count(usage, "candidatesTokenCount")? is .Some(candidates) {
+    if gateway.completion.count_in(usage, "candidatesTokenCount", streamed)? is .Some(candidates) {
         text = candidates
         // Some deployments count the thoughts among the candidates' tokens.
         if reasoning is .Some(thoughts) && thoughts > 0 && candidates > 0 && prompt is .Some(asked) && total is .Some(all)
@@ -1089,7 +1080,7 @@ priv fn read_counts(usage: std.json.DocNode, estimate: u64) -> Counts fails { ga
             text = if candidates > thoughts { candidates - thoughts } else { 0 }
         }
     }
-    Counts { prompt, completion: text + (reasoning ?? 0), reasoning, cached: gateway.completion.count(usage, "cachedContentTokenCount")?, tool_use }
+    Counts { prompt, completion: text + (reasoning ?? 0), reasoning, cached: gateway.completion.count_in(usage, "cachedContentTokenCount", streamed)?, tool_use }
 }
 
 /// The tier with prices of its own that Google says it served (`resolveServedServiceTier`).
@@ -1131,9 +1122,11 @@ priv fn read_candidate(root: std.json.DocNode, mut p: Progress) -> Candidate fai
     let .Some(list) = gateway.completion.present(root, "candidates") else { return Candidate { said: read_parts(.None, mut p)? } }
     if !list.is_array() || list.len() > 1 { fail .Unsupported }
     let .Some(found) = list.at(0) else { return Candidate { said: read_parts(.None, mut p)? } }
-    if !found.is_object() || !gateway.completion.is_regular(found) { fail .Unsupported }
+    if !found.is_object() || !gateway.completion.is_ordered(found) { fail .Unsupported }
     // Only a search has sources, and none was asked for.
-    if gateway.completion.is_truthy(found.get("groundingMetadata")) { fail .Unsupported }
+    if gateway.completion.present(found, "groundingMetadata") is .Some(grounding) {
+        for name in ["groundingChunks", "webSearchQueries"] { if gateway.completion.is_truthy(grounding.get(name)) { fail .Unsupported } }
+    }
     let reason: Option<str> = if found.get("finishReason") is .Some(node) { .Some(node.as_str() ?? "") } else { .None }
     let index = gateway.completion.count(found, "index")? ?? 0
     let said = if found.get("content") is .Some(content) { read_parts(gateway.completion.present(content, "parts"), mut p)? } else { read_parts(.None, mut p)? }
@@ -1147,19 +1140,19 @@ priv fn block_reason(root: std.json.DocNode) -> str {
 
 /// Reads the 2xx answer of a request that did not ask for a stream. The ids of its tool calls are made
 /// from `seed`, which has to be random. Google's own finish reason is what is logged.
-pub fn read(body: [u8], route: gateway.types.Route, now_ms: i64, seed: u64) -> gateway.completion.Reply fails { gateway.completion.Fault } {
+pub fn read(body: [u8], route: gateway.types.Route, now_ms: i64, seed: u64, is_marked: bool = false) -> gateway.completion.Reply fails { gateway.completion.Fault } {
     let doc = std.json.Doc.parse_bytes_with(body, gateway.completion.STRICT) catch { std.json.Bad { .. } => fail .Malformed }
     let root = doc.root()
     if !root.is_object() { fail .Malformed }
-    if gateway.completion.is_truthy(root.get("error")) { fail .Error }
-    if !gateway.completion.is_regular(root) { fail .Unsupported }
-    let p = Progress { seed }
+    if gateway.completion.is_truthy(root.get("error")) { return gateway.completion.read_blocked(body, root, route.mapping.answers ?? route.traits, now_ms)? }
+    if !gateway.completion.is_ordered(root) { fail .Unsupported }
+    let p = Progress { seed, is_marked }
     let candidate = read_candidate(root, mut p)?
     let said = candidate.said
-    let estimate = gateway.completion.estimate_tokens(gateway.js.utf16_len(said.content))
+    let estimate = gateway.completion.estimate_tokens(units_of(said.content, is_marked))
     let usage = gateway.types.Usage { completion_tokens: .Some(estimate) }
     if set_under(root, "usageMetadata") is .Some(node) {
-        let counts = read_counts(node, estimate)?
+        let counts = read_counts(node, estimate, false)?
         // Zero counts as unknown.
         let completion = if counts.completion == 0 { estimate } else { counts.completion }
         let prompt: Option<u64> = if counts.prompt is .Some(0) { .None } else { counts.prompt }
@@ -1246,8 +1239,9 @@ pub fn signatures_in(tool_calls: str) -> Vec<Signature> {
 pub fn on_event(mut s: gateway.stream.Stream, event: std.json.DocNode, mut out: std.bytes.Bytes) fails { gateway.completion.Fault } {
     if !event.is_object() { fail .Unsupported }
     if event.get("error") is .Some(error) && (error.is_object() || error.is_array()) { fail .Error }
-    if !gateway.completion.is_regular(event) { fail .Unsupported }
-    let p = Progress { seed: s.google.seed, calls: s.google.calls, signed: s.google.signed, offset: s.google.offset, stream_ms: .Some(s.now_ms) }
+    if !gateway.completion.is_ordered(event) { fail .Unsupported }
+    let is_marked = gateway.stream.is_marked(s)
+    let p = Progress { seed: s.google.seed, calls: s.google.calls, signed: s.google.signed, offset: s.google.offset, stream_ms: .Some(s.now_ms), is_marked }
     let candidate = read_candidate(event, mut p)?
     let said = candidate.said
     let reason = candidate.reason
@@ -1256,9 +1250,9 @@ pub fn on_event(mut s: gateway.stream.Stream, event: std.json.DocNode, mut out: 
     let before: Option<Counts> = .None
     let after: Option<Counts> = .None
     if set_under(event, "usageMetadata") is .Some(node) {
-        let units = gateway.stream.response_size(s)
-        before = .Some(read_counts(node, gateway.completion.estimate_tokens(units))?)
-        after = .Some(read_counts(node, gateway.completion.estimate_tokens(units + gateway.js.utf16_len(said.content)))?)
+        let units = gateway.stream.written_units(mut s)
+        before = .Some(read_counts(node, gateway.completion.estimate_tokens(units), true)?)
+        after = .Some(read_counts(node, gateway.completion.estimate_tokens(units + units_of(said.content, is_marked)), true)?)
     }
 
     let has_output = said.has_text || said.has_thought || said.call_count > 0 || said.all_signatures.len() > 0

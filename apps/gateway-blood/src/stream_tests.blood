@@ -238,6 +238,47 @@ test "text that is not UTF-8 is mended" {
     assert gateway.stream.logged_content(ran.stream) == "\u{fffd}"
 }
 
+test "an odd count does not end a stream" {
+    let counts: Vec<(str, str, u64)> = [("12.5", "12.5", 13), ("-1", "-1", 9), ("1e30", "1e+30", 9_007_199_254_740_991), ("0", "0", 9)]
+    for (count, sent, billed) in counts {
+        let upstream = "data: {\"id\":\"c\",\"choices\":[{\"delta\":{\"content\":\"Hi\"},\"finish_reason\":\"stop\"}]}\n\ndata: {\"id\":\"c\",\"choices\":[],\"usage\":{\"prompt_tokens\":$count,\"completion_tokens\":3,\"prompt_tokens_details\":[]}}\n\ndata: [DONE]\n\n"
+        let ran = run(upstream, [], 9, 1)
+        assert ran.last == .Done
+        assert std.text.from_utf8_lossy(ran.client).contains("\"usage\":{\"prompt_tokens\":$sent,")
+        assert ran.stream.usage.prompt_tokens == .Some(billed)
+    }
+    for usage in ["[]", "7", "{\"prompt_tokens\":true,\"completion_tokens\":{}}"] {
+        let ran = run("data: {\"id\":\"c\",\"choices\":[{\"delta\":{\"content\":\"Hi\"},\"finish_reason\":\"stop\"}],\"usage\":$usage}\n\ndata: [DONE]\n\n", [], 9, 1)
+        assert ran.last == .Done
+        assert ran.stream.usage.prompt_tokens == .Some(9)
+    }
+}
+
+test "half a character is written as JavaScript does after any number of plain events" {
+    let upstream: str = ""
+    for text in ["a", "b", "c", "x\\udfffy", "d"] { upstream.push("data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"$text\"},\"finish_reason\":null}]}\n\n") }
+    upstream.push("data: [DONE]\n\n")
+    let ran = run(upstream, [], 1, 1)
+    assert ran.last == .Done
+    assert std.text.from_utf8_lossy(ran.client).contains("\"content\":\"x\\udfffy\"")
+}
+
+test "half a character in a thought stays one when its signature comes" {
+    let s = gateway.stream.Stream.new("anthropic/claude", 1)
+    s.wire = .Anthropic
+    let out = std.bytes.Bytes.new()
+    for event in [
+        "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}",
+        "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"x\\udfffy\"}}",
+        "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"zz\"}}",
+        "{\"type\":\"content_block_stop\",\"index\":0}",
+    ] {
+        let _ = gateway.stream.feed(mut s, "data: $event\n\n", mut out)
+    }
+    assert std.bytes.find(out, 0, out.len(), b"\xf4\x8d") == out.len()
+    assert std.text.from_utf8_lossy(out).contains("\"text\":\"x\\udfffy\",\"signature\"")
+}
+
 /// The upstream bytes of a 200-token answer, one event per token, as OpenAI pads them or not.
 pub fn sample(padded: bool) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()

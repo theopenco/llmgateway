@@ -40,10 +40,17 @@ pub fn heal(text: str) -> (str, Healing) {
 
 priv fn healed(method: str) -> Healing { Healing { healed: true, method: method.clone() } }
 
-/// Whether `JSON.parse` takes the text.
+/// Whether `JSON.parse` takes the text. That can nest deeper than Blood reads.
 pub fn is_json(text: [u8]) -> bool {
-    let _ = std.json.Doc.parse_bytes(text) catch { std.json.Bad { .. } => return false }
+    let _ = std.json.Doc.parse_bytes(text) catch { std.json.Bad { .. } => return gateway.json_error.explain(text) is .None }
     true
+}
+
+test "JSON stays as it is however deep it nests" {
+    let text: str = "[".repeat(1000)
+    text.push("]".repeat(1000))
+    let (kept, healing) = heal(text)
+    assert kept == text && !healing.healed
 }
 
 /// Where `open` stands first, the text up to the next fence without the white space around it:

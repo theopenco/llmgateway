@@ -332,7 +332,10 @@ for (let round = 0; round < 260 * scale; round++) {
 		wanted.hash = getApiKeyFingerprint(wanted.token);
 		wanted.count = getEnvKeyCount(wanted.envVarName);
 	} catch (error) {
-		wanted = { status: error.status ?? 500, message: error.message };
+		// `app.onError` tells callers nothing of an error without a status.
+		wanted = error.status
+			? { status: error.status, message: error.message }
+			: { status: 500, message: "Internal Server Error" };
 	}
 	keyCases.push({
 		provider,

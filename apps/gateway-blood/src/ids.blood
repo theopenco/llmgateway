@@ -40,6 +40,29 @@ pub fn Entropy.seed(mut e: Entropy) -> [u8; 32] needs { std.sys.Random } {
     seed
 }
 
+/// Whether OpenTelemetry's `TraceIdRatioBasedSampler` takes a trace: its id, folded to 32 bits, lies below the
+/// share of all such numbers that `OTEL_SAMPLE_RATE` asks for.
+pub fn is_sampled(below: u64, trace_id: str) -> bool {
+    let folded: u64 = 0
+    let part: u64 = 0
+    let read: u64 = 0
+    for c in std.bytes.of_str(trace_id) {
+        part = part * 16 + (if c >= 'a' { c - 'a' + 10 } else if c >= 'A' { c - 'A' + 10 } else { c - '0' }).to_u64()
+        read += 1
+        if read % 8 == 0 {
+            folded ^= part
+            part = 0
+        }
+    }
+    folded < below
+}
+
+test "traces are sampled like OpenTelemetry does it" {
+    let trace: str = "0af7651916cd43dd8448eb211c80319c"
+    // 0x0af76519 ^ 0x16cd43dd ^ 0x8448eb21 ^ 0x1c80319c
+    assert is_sampled(0x84f2_fc7a, trace) && !is_sampled(0x84f2_fc79, trace)
+}
+
 /// Appends `n` characters of the alphabet nanoid is configured with, without modulo bias.
 pub fn push_short_id(mut e: Entropy, mut out: str, n: u64) needs { std.sys.Random } {
     let left = n

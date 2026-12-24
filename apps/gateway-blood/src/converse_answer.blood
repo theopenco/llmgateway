@@ -8,13 +8,11 @@ namespace gateway.converse
 
 /// Reads the 2xx answer of a request that did not ask for a stream.
 pub fn read(body: [u8], route: gateway.types.Route, now_ms: i64) -> gateway.completion.Reply fails { gateway.completion.Fault } {
-    let doc = std.json.Doc.parse_bytes_with(body, gateway.completion.STRICT) catch {
-        std.json.Bad { .. } => fail if gateway.heal.is_json(body) { gateway.completion.Fault.Unsupported } else { gateway.completion.Fault.Malformed }
-    }
+    let doc = std.json.Doc.parse_bytes_with(body, gateway.completion.STRICT) catch { std.json.Bad { .. } => fail .Malformed }
     let root = doc.root()
     if !root.is_object() { fail .Malformed }
-    if gateway.completion.is_truthy(root.get("error")) { fail .Error }
-    if root.get("choices") is .Some(_) || has_safeguards(root) || !gateway.completion.is_regular(root) { fail .Unsupported }
+    if gateway.completion.is_truthy(root.get("error")) { return gateway.completion.read_blocked(body, root, route.mapping.answers ?? route.traits, now_ms)? }
+    if root.get("choices") is .Some(_) || has_safeguards(root) || !gateway.completion.is_ordered(root) { fail .Unsupported }
     let answer = Answer {
         content: std.bytes.Bytes.with_capacity(body.len())
         thinking: std.bytes.Bytes.new()
@@ -32,7 +30,7 @@ pub fn read(body: [u8], route: gateway.types.Route, now_ms: i64) -> gateway.comp
     }
     let reason = answer_reason(root)
     let usage = gateway.types.Usage {}
-    if gateway.completion.is_truthy(root.get("usage")) && root.get("usage") is .Some(node) { usage = read_usage(node)? }
+    if gateway.completion.is_truthy(root.get("usage")) && root.get("usage") is .Some(node) { usage = read_usage(node, false)? }
     let json = std.bytes.Bytes.with_capacity(body.len() + 512)
     push_head(mut json, "chat.completion", route.label, now_ms)
     json.push_str(",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":")
@@ -76,7 +74,7 @@ priv fn read_blocks(mut answer: Answer, blocks: std.json.DocNode) fails { gatewa
     let items = blocks.elems()
     let index: u64 = 0
     while items.next(blocks) is .Some(block) {
-        if !block.is_object() || !gateway.completion.is_regular(block) { fail .Unsupported }
+        if !block.is_object() || !gateway.completion.is_ordered(block) { fail .Unsupported }
         if gateway.completion.present(block, "text") is .Some(text) { answer.content.push_bytes(checked(text)?) }
         if gateway.completion.is_truthy(block.get("reasoningContent")) && block.get("reasoningContent") is .Some(thought) {
             read_thought(mut answer, thought, index)?
@@ -192,25 +190,25 @@ priv fn has_safeguards(node: std.json.DocNode) -> bool {
 }
 
 /// The counts of a `usage` object. Bedrock counts cached tokens beside the input, OpenAI within it.
-priv fn read_usage(usage: std.json.DocNode) -> gateway.types.Usage fails { gateway.completion.Fault } {
-    if !usage.is_object() || !gateway.completion.is_regular(usage) { fail .Unsupported }
-    let input = gateway.completion.count(usage, "inputTokens")? ?? 0
-    let cached = gateway.completion.count(usage, "cacheReadInputTokens")? ?? 0
-    let written = gateway.completion.count(usage, "cacheWriteInputTokens")? ?? 0
+priv fn read_usage(usage: std.json.DocNode, streamed: bool) -> gateway.types.Usage fails { gateway.completion.Fault } {
+    if !usage.is_object() && !streamed { fail .Unsupported }
+    let input = gateway.completion.count_in(usage, "inputTokens", streamed)? ?? 0
+    let cached = gateway.completion.count_in(usage, "cacheReadInputTokens", streamed)? ?? 0
+    let written = gateway.completion.count_in(usage, "cacheWriteInputTokens", streamed)? ?? 0
     let minutes: u64 = 0
     let hour: u64 = 0
     if gateway.completion.present(usage, "cacheDetails") is .Some(details) && details.is_array() {
         let items = details.elems()
         while items.next(details) is .Some(detail) {
-            let tokens = gateway.completion.count(detail, "inputTokens")? ?? 0
+            let tokens = gateway.completion.count_in(detail, "inputTokens", streamed)? ?? 0
             if is_text(detail.get("ttl"), "1h") { hour += tokens }
             if is_text(detail.get("ttl"), "5m") { minutes += tokens }
         }
     }
     gateway.types.Usage {
         prompt_tokens: .Some(input + cached + written)
-        completion_tokens: gateway.completion.count(usage, "outputTokens")?
-        total_tokens: gateway.completion.count(usage, "totalTokens")?
+        completion_tokens: gateway.completion.count_in(usage, "outputTokens", streamed)?
+        total_tokens: gateway.completion.count_in(usage, "totalTokens", streamed)?
         cached_tokens: .Some(cached)
         cache_write_tokens: .Some(written)
         cache_write_5m_tokens: if minutes > 0 { .Some(minutes) } else { .None }
@@ -279,8 +277,7 @@ pub fn unframe(mut state: State, chunk: [u8], mut events: std.bytes.Bytes) -> bo
 
 priv fn keep(mut to: Vec<u8>, bytes: [u8]) { for b in bytes { to.push(b) } }
 
-/// Bytes of an unfinished frame. Any left when the stream ends make it malformed, and more than
-/// [[gateway.stream.MAX_PENDING]] are too many.
+/// Bytes of an unfinished frame. Any left when the stream ends make it malformed.
 pub fn pending_bytes(state: State) -> u64 { state.pending.len() }
 
 /// Returns how many bytes the whole frames took.
@@ -333,11 +330,12 @@ priv fn push_event(mut out: std.bytes.Bytes, payload: [u8], kind: Option<str>) {
     let text = std.text.from_utf8_lossy(if std.bytes.starts_with(payload, b"\xef\xbb\xbf") { payload[3..] } else { payload })
     let doc = std.json.Doc.parse_bytes_with(text, gateway.completion.STRICT) catch {
         std.json.Bad { .. } => {
-            if gateway.heal.is_json(text) {
-                // JSON to JavaScript alone. Whoever reads the event finds that out again.
-                out.push_str("data: ")
-                for c in std.bytes.of_str(text) { if c != '\n' && c != '\r' { out.push_byte(c) } }
-                out.push_str("\n\n")
+            // Halves of characters stay escaped, for the reader of the event to join.
+            let marked = gateway.halves.mark(text)
+            if gateway.heal.is_json(text) && (try std.json.Doc.parse_bytes_with(marked, gateway.completion.STRICT)).is_ok() {
+                let from = out.len()
+                push_event(mut out, marked, kind.clone())
+                gateway.halves.unmark(mut out, from)
                 return
             }
             out.push_str("data: {\"error\":{\"code\":\"malformed_event_stream\",\"message\":\"Invalid JSON in Bedrock event payload\",\"status_code\":502}}\n\n")
@@ -369,23 +367,31 @@ priv fn push_event(mut out: std.bytes.Bytes, payload: [u8], kind: Option<str>) {
 /// Handles one event of a stream: writes what the client gets for it and counts what it brought.
 pub fn on_event(mut s: gateway.stream.Stream, event: std.json.DocNode, mut out: std.bytes.Bytes) fails { gateway.completion.Fault } {
     if s.converse.is_over { return }
-    if !event.is_object() || event.get("choices") is .Some(_) || !gateway.completion.is_regular(event) { fail .Unsupported }
-    if gateway.completion.is_truthy(event.get("error")) { fail .Error }
+    if !event.is_object() || event.get("choices") is .Some(_) || !gateway.completion.is_ordered(event) { fail .Unsupported }
+    if event.get("error") is .Some(error) && (error.is_object() || error.is_array()) { fail .Error }
     let kind = text_under(event, "__aws_event_type")
     if gateway.retry.bedrock_exception(kind, event) is .Some(failed) {
         s.finish_reason = .Some(failed.reason.name().to_owned())
         s.reported = .Some(failed.clone())
         fail .Error
     }
+    let has_total = false
     match kind {
         "messageStart" => push_delta(mut s, "\"role\":\"assistant\"", .None, .None, mut out),
         "contentBlockStart" => start_block(mut s, event, mut out)?,
         "contentBlockDelta" => add_piece(mut s, event, mut out)?,
         "messageStop" => stop(mut s, event, mut out)?,
         "metadata" => {
-            if gateway.completion.is_truthy(event.get("usage")) && event.get("usage") is .Some(node) { count(mut s, read_usage(node)?, mut out) }
+            if gateway.completion.is_truthy(event.get("usage")) && event.get("usage") is .Some(node) {
+                let found = read_usage(node, true)?
+                has_total = found.total_tokens is .Some(_)
+                count(mut s, found, mut out)
+            }
         },
         _ => {},
+    }
+    if !has_total && s.usage.prompt_tokens is .Some(prompt) && s.usage.completion_tokens is .Some(completion) {
+        s.usage.total_tokens = .Some(prompt + completion)
     }
     estimate(mut s)
 }
@@ -446,7 +452,7 @@ priv fn log_call(mut s: gateway.stream.Stream, piece: [u8]) fails { gateway.comp
 /// A piece of a content block: text, thinking, its signature or arguments of a call.
 priv fn add_piece(mut s: gateway.stream.Stream, event: std.json.DocNode, mut out: std.bytes.Bytes) fails { gateway.completion.Fault } {
     let .Some(delta) = gateway.completion.present(event, "delta") else { return }
-    if !delta.is_object() || !gateway.completion.is_regular(delta) { fail .Unsupported }
+    if !delta.is_object() || !gateway.completion.is_ordered(delta) { fail .Unsupported }
     let index = block_index(event)?
     let json = std.bytes.Bytes.with_capacity(128)
     if gateway.completion.is_truthy(delta.get("text")) && delta.get("text") is .Some(node) {
@@ -572,10 +578,14 @@ priv fn count(mut s: gateway.stream.Stream, found: gateway.types.Usage, mut out:
     let reasoning = s.usage.reasoning_tokens
     let completion: Option<u64> = if found.completion_tokens is .Some(_) { found.completion_tokens } else { s.usage.completion_tokens }
     let total: Option<u64> = if found.total_tokens is .Some(_) { found.total_tokens } else { s.usage.total_tokens }
+    let minutes: Option<u64> = if found.cache_write_5m_tokens is .Some(_) { found.cache_write_5m_tokens } else { s.usage.cache_write_5m_tokens }
+    let hour: Option<u64> = if found.cache_write_1h_tokens is .Some(_) { found.cache_write_1h_tokens } else { s.usage.cache_write_1h_tokens }
     s.usage = found.clone()
     s.usage.reasoning_tokens = reasoning
     s.usage.completion_tokens = completion
     s.usage.total_tokens = total
+    s.usage.cache_write_5m_tokens = minutes
+    s.usage.cache_write_1h_tokens = hour
 }
 
 priv fn push_usage(mut json: std.bytes.Bytes, counts: gateway.types.Usage) {

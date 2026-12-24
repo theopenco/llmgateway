@@ -28,8 +28,13 @@ pub struct Flight {
     pub sent: Sent = .Nothing,
     /// The client went away while the request was being worked on.
     pub left: bool = false,
-    /// Why TypeScript serves it, for `x-gateway-path`.
+    /// It counts against `GATEWAY_MAX_INFLIGHT_REQUESTS`.
+    pub is_counted: bool = false,
+    /// The response is complete, but the client has not taken all of it yet.
+    pub is_over: bool = false,
+    /// Why TypeScript serves it, for `x-gateway-path`, and whether it takes nothing more on that connection.
     pub why: str = "",
+    pub is_last: bool = false,
     /// Header lines TypeScript gets besides the caller's own.
     pub ids: str = "",
     /// The state of a request served here: one, or none while it is being worked on.
@@ -43,9 +48,15 @@ pub fn begin(mut r: gateway.server.Reactor, c: u64, head: http.RequestHead, body
     let f = take(mut r, c)
     r.flights[f].head_only = head.method is http.Method.Head
     let path = http.path_bytes(r.conns[c].rx, head)
-    // Node.js has rules of its own for HTTP/1.0.
-    if head.minor == 0 {
+    // Node.js has rules of its own for HTTP/1.0. With a setting that is not ported TypeScript answers everything.
+    if head.minor == 0 || (!r.native && r.fallback != gateway.server.NONE) {
+        if head.minor > 0 { r.flights[f].why = "setting that is not ported" }
         gateway.fallback.start(mut r, f)
+        return
+    }
+    if r.stopping && head.is_upgrade() {
+        r.conns[c].keep = false
+        reply_error(mut r, f, 503, "Realtime sessions are temporarily unavailable.", "invalid_request_error", "realtime_disabled")
         return
     }
     if head.method is http.Method.Get && std.bytes.eq(path, "/livez") {
@@ -53,11 +64,16 @@ pub fn begin(mut r: gateway.server.Reactor, c: u64, head: http.RequestHead, body
         reply_json(mut r, f, 200, "{\"status\":\"ok\"}", trace)
         return
     }
-    if head.method is http.Method.Post && std.bytes.eq(path, "/v1/chat/completions") {
-        if r.active * r.cfg.reactors > r.cfg.max_inflight {
-            shed(mut r, f)
+    let is_post = head.method is http.Method.Post
+    if is_post && r.catalogue.is_inference(path) {
+        if r.running + r.running_elsewhere >= r.cfg.max_inflight {
+            shed(mut r, f, std.bytes.starts_with(path, b"/v1/messages"))
             return
         }
+        r.flights[f].is_counted = true
+        r.running += 1
+    }
+    if is_post && std.bytes.eq(path, "/v1/chat/completions") {
         let .Some(why) = gateway.chat.begin(mut r, f, head, body_at) else { return }
         r.flights[f].why = why
     }
@@ -66,20 +82,25 @@ pub fn begin(mut r: gateway.server.Reactor, c: u64, head: http.RequestHead, body
 
 /// Turns a request away while too many are running, so the load balancer hears it at once instead of
 /// watching a connection hang.
-priv fn shed(mut r: gateway.server.Reactor, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
-    let trace = trace_lines(mut r)
-    reply_error(mut r, f, 529, "Gateway overloaded, please retry", "overloaded", "overloaded", "retry-after: 1\r\n$trace")
+priv fn shed(mut r: gateway.server.Reactor, f: u64, is_anthropic: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let lines = "retry-after: 1\r\n${trace_lines(mut r)}"
+    if is_anthropic {
+        reply_json(mut r, f, 529, "{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Gateway overloaded, please retry\"}}", lines)
+    } else {
+        reply_error(mut r, f, 529, "Gateway overloaded, please retry", "overloaded", "overloaded", lines)
+    }
 }
 
 /// The headers of an answer to a request that belongs to no trace.
 priv fn trace_lines(mut r: gateway.server.Reactor) -> str needs { std.sys.Random } {
     let trace = gateway.ids.hex_id(mut r.entropy, 16)
     let span = gateway.ids.hex_value(gateway.ids.hex_id(mut r.entropy, 8))
-    let flag = if r.cfg.samples { "1" } else { "0" }
+    let flag = if gateway.ids.is_sampled(r.cfg.sampled_below, trace) { "1" } else { "0" }
     "x-cloud-trace-context: $trace/$span;o=$flag\r\nx-trace-id: $trace\r\n"
 }
 
-priv fn take(mut r: gateway.server.Reactor, c: u64) -> u64 {
+/// A new flight for connection `c`.
+pub fn take(mut r: gateway.server.Reactor, c: u64) -> u64 {
     let f = if r.free_flights.is_empty() {
         r.flights.push(Flight {})
         r.flights.len() - 1
@@ -96,9 +117,19 @@ priv fn take(mut r: gateway.server.Reactor, c: u64) -> u64 {
     f
 }
 
-/// Frees a flight whose response is complete and lets its connection continue.
+/// Frees a flight whose response is complete and lets its connection continue. TypeScript waits for `close`, so a
+/// request counts, and keeps what was reserved for it, until the client has taken all of the response.
 pub fn end(mut r: gateway.server.Reactor, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     let c = r.flights[f].conn
+    if c != gateway.server.NONE && !r.flights[f].is_over && !(r.flights[f].mode is .Tunnel) {
+        gateway.server.flush_conn(mut r, c)
+        if r.flights[f].live && r.flights[f].conn == c && r.conns[c].sent < r.conns[c].tx.len() {
+            forget_answers(mut r, f)
+            r.flights[f].is_over = true
+            return
+        }
+    }
+    gateway.chat.give_back(mut r, f)
     retire(mut r, f)
     if c != gateway.server.NONE { gateway.server.finish_response(mut r, c) }
 }
@@ -110,7 +141,13 @@ priv fn retire(mut r: gateway.server.Reactor, f: u64) {
     r.flights[f].conn = gateway.server.NONE
     r.free_flights.push(f)
     r.active -= 1
+    uncount(mut r, f)
     r.served += 1
+}
+
+priv fn uncount(mut r: gateway.server.Reactor, f: u64) {
+    if r.flights[f].is_counted { r.running -= 1 }
+    r.flights[f].is_counted = false
 }
 
 /// Answers with a small JSON body and ends the flight. `headers` are whole lines to add.
@@ -127,10 +164,10 @@ pub fn reply_json(mut r: gateway.server.Reactor, f: u64, status: u16, body: str,
 
 /// Appends the connection headers Node.js sends, and the blank line.
 pub fn push_connection(mut r: gateway.server.Reactor, c: u64) {
-    if r.conns[c].keep && !r.stopping {
+    r.conns[c].keep = gateway.server.stays(r, c)
+    if r.conns[c].keep {
         r.conns[c].tx.push_str("Connection: keep-alive\r\nKeep-Alive: timeout=${r.cfg.keep_alive_seconds}\r\n\r\n")
     } else {
-        r.conns[c].keep = false
         r.conns[c].tx.push_str("Connection: close\r\n\r\n")
     }
 }
@@ -176,7 +213,7 @@ pub fn on_bytes(mut r: gateway.server.Reactor, l: u64) needs { std.sys.Net, std.
         return
     }
     if !r.links[l].answered {
-        match r.links[l].scan_head(r.flights[f].head_only) {
+        match r.links[l].scan_head(r.flights[f].head_only, r.flights[f].mode is .Native) {
             .More => return,
             .Bad => {
                 gateway.server.link_failed(mut r, l, .Garbled)
@@ -192,6 +229,8 @@ pub fn on_bytes(mut r: gateway.server.Reactor, l: u64) needs { std.sys.Net, std.
         }
         if r.flights[f].mode is .Tunnel {
             gateway.fallback.tunnel_down(mut r, l, f)
+            // The client may not have waited for the answer.
+            if r.flights[f].live && r.flights[f].link == l { gateway.fallback.tunnel_up(mut r, f) }
             return
         }
     }
@@ -225,6 +264,11 @@ pub fn upstream_failed(mut r: gateway.server.Reactor, f: u64, cause: gateway.fai
 /// The client hung up.
 pub fn client_gone(mut r: gateway.server.Reactor, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     r.flights[f].conn = gateway.server.NONE
+    uncount(mut r, f)
+    if r.flights[f].is_over {
+        end(mut r, f)
+        return
+    }
     // A request the provider already worked on still has to be logged, so it lives on without a client.
     if r.flights[f].mode is .Native && gateway.chat.client_gone(mut r, f) { return }
     abandon(mut r, f)
@@ -241,6 +285,8 @@ pub fn abandon(mut r: gateway.server.Reactor, f: u64) needs { std.sys.Net, std.s
 pub fn on_address(mut r: gateway.server.Reactor, f: u64, known: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     if r.flights[f].mode is .Native {
         gateway.chat.on_address(mut r, f, known)
+    } else if known && r.flights[f].mode is .Tunnel {
+        gateway.fallback.open_tunnel(mut r, f)
     } else if known {
         gateway.fallback.send(mut r, f)
     } else {
@@ -250,6 +296,9 @@ pub fn on_address(mut r: gateway.server.Reactor, f: u64, known: bool) needs { st
 
 /// The pause a flight asked for is over.
 pub fn on_timer(mut r: gateway.server.Reactor, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } { gateway.chat.on_timer(mut r, f) }
+
+/// A step takes too long, if the flight is still at it.
+pub fn on_late(mut r: gateway.server.Reactor, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } { gateway.chat.on_late(mut r, f) }
 
 pub fn tunnel_up(mut r: gateway.server.Reactor, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     gateway.fallback.tunnel_up(mut r, f)

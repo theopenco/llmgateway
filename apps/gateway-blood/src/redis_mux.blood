@@ -1,38 +1,57 @@
 /// One Redis connection shared by every request of a reactor. Commands queued during a loop turn go
 /// out in one write and replies come back in order, which is what ioredis does with
-/// auto-pipelining in the TypeScript gateway.
+/// auto-pipelining in the TypeScript gateway. Like ioredis it keeps commands while there is no connection,
+/// and sends those again whose reply was lost with one.
 namespace gateway.redis_mux
 
 /// Who a reply belongs to: `owner` is the caller's own reference, `part` tells its replies apart.
 @derive(Copy)
 pub struct Waiter {
-    pub owner: u64,
-    pub gen: u32,
+    pub owner: u64 = 0,
+    pub gen: u32 = 0,
     pub kind: u8,
-    pub part: u16,
+    pub part: u16 = 0,
+    /// The command has to run even when nobody waits for its reply any more: a log row, a count, a release.
+    pub lasts: bool = false,
+    /// Where the command begins among all bytes ever queued.
+    pub at: u64 = 0,
 }
 
-/// Owns the replies to `AUTH` and `SELECT`.
-pub const GREETING: Waiter = Waiter { owner: 0, gen: 0, kind: 255, part: 0 };
+/// More unsent bytes than this are not kept for a Redis that stays away.
+priv const MOST_KEPT: u64 = 268_435_456
 
 pub struct Mux {
     pub fd: i32 = -1,
     pub gen: u32 = 0,
-    /// Connected and greeted, so commands can be answered.
+    /// Connected and greeted, so commands are answered.
     pub up: bool = false,
     pub connected: bool = false,
-    /// Greeting replies still due.
+    /// The address of Redis is being looked up.
+    pub is_resolving: bool = false,
+    /// The commands that open a connection, how much of them is out, and how many replies are due.
+    priv hello: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv hello_sent: u64 = 0,
     pub greeting: u64 = 0,
     pub dialed_ns: u64 = 0,
-    pub tx: std.bytes.Bytes = std.bytes.Bytes.new(),
-    pub sent: u64 = 0,
+    /// Since when commands wait for Redis, how often a new connection was tried and when to try again.
+    pub waited_ns: u64 = 0,
+    pub tries: u64 = 0,
+    pub retry_ns: u64 = 0,
+    /// Every command from the oldest one without a reply. `done` is where that begins, `sent` how far this
+    /// connection got, and `dropped` what was in front of it before.
+    priv tx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv done: u64 = 0,
+    priv sent: u64 = 0,
+    priv dropped: u64 = 0,
     pub blocked: bool = false,
+    /// Redis turned a command down before it had all of it. It would take the rest for other commands.
+    pub is_out_of_step: bool = false,
+    /// Where the oldest command without a reply began when the last connection was lost.
+    priv stuck_at: u64 = std.u64.MAX,
     pub rx: std.bytes.Bytes = std.bytes.Bytes.new(),
-    pub at: u64 = 0,
     pub decoder: redis.Decoder = redis.Decoder.new(),
     pub tape: redis.RespTape = redis.RespTape.new(),
     priv waiting: std.VecDeque<Waiter> = std.VecDeque.new(),
-    pub commands: u64 = 0,
 }
 
 pub fn Mux.new() -> Mux { Mux {} }
@@ -40,82 +59,212 @@ pub fn Mux.new() -> Mux { Mux {} }
 pub fn Mux.is_up(m: Mux) -> bool { m.up }
 
 /// A connection attempt is still open.
-pub fn Mux.is_dialing(m: Mux) -> bool { m.fd >= 0 && !m.up }
+pub fn Mux.is_dialing(m: Mux) -> bool { m.is_resolving || (m.fd >= 0 && !m.up) }
 
-/// Whether everything sent has been answered. Closing the socket earlier can lose commands Redis has
+/// Whether everything queued has been answered. Closing the socket earlier can lose commands Redis has
 /// not read yet.
 pub fn Mux.is_settled(m: Mux) -> bool { m.waiting.is_empty() }
 
+/// Whether there is something to send now.
+pub fn Mux.has_unsent(m: Mux) -> bool { m.hello_sent < m.hello.len() || (m.up && m.sent < m.tx.len()) }
+
 /// Queues one command. Nothing is written until [[Mux.flush]].
 pub fn Mux.push(mut m: Mux, args: [str], waiter: Waiter) {
+    m.await_reply(waiter)
     redis.encode_cmd_strs(mut m.tx, args)
-    m.waiting.push_back(waiter)
-    m.commands += 1
 }
 
 /// Starts a command of `argc` arguments that the caller appends with [[Mux.arg]] and
 /// [[Mux.arg_bytes]], so large values are encoded straight into the socket buffer.
 pub fn Mux.begin(mut m: Mux, argc: u64, waiter: Waiter) {
+    m.await_reply(waiter)
     redis.encode_array_header(mut m.tx, argc)
-    m.waiting.push_back(waiter)
-    m.commands += 1
 }
 
 pub fn Mux.arg(mut m: Mux, s: str) { redis.encode_bulk_str(mut m.tx, s) }
 
 pub fn Mux.arg_bytes(mut m: Mux, b: [u8]) { redis.encode_bulk_bytes(mut m.tx, b) }
 
-/// The next reply's owner.
-pub fn Mux.next_waiter(mut m: Mux) -> Option<Waiter> {
-    m.waiting.pop_front()
+priv fn Mux.await_reply(mut m: Mux, waiter: Waiter) {
+    let w = waiter
+    w.at = m.dropped + m.tx.len()
+    m.waiting.push_back(w)
 }
 
-/// Writes what is queued.
+/// The next reply's owner. Its command is not sent again. `None` when nothing that was sent waits for one.
+pub fn Mux.next_waiter(mut m: Mux) -> Option<Waiter> {
+    if m.start_of_front() >= m.sent { return .None }
+    let owner = m.waiting.pop_front()
+    let done = m.start_of_front()
+    if done > m.sent {
+        m.is_out_of_step = true
+        m.sent = done
+    }
+    if done == m.tx.len() {
+        m.dropped += done
+        gateway.net.reuse(mut m.tx)
+        m.sent = 0
+        m.done = 0
+    } else if done > 65_536 && done * 2 > m.tx.len() {
+        m.tx.consume(done)
+        m.dropped += done
+        m.sent -= done
+        m.done = 0
+    } else {
+        m.done = done
+    }
+    owner
+}
+
+/// Where the oldest command without a reply begins in `tx`.
+priv fn Mux.start_of_front(m: Mux) -> u64 { if m.waiting.front() is .Some(next) { next.at - m.dropped } else { m.tx.len() } }
+
+/// Writes what is queued. Until Redis has greeted that is only the greeting.
 pub fn Mux.flush(mut m: Mux) -> gateway.net.Io needs { std.sys.Net } {
     if m.fd < 0 { return .Failed }
     if !m.connected { return .Blocked }
-    gateway.net.drain(m.fd, mut m.tx, mut m.sent)
+    let greeted = send(m.fd, m.hello, mut m.hello_sent)
+    if !m.up || !(greeted is .Moved(_)) { return greeted }
+    send(m.fd, m.tx, mut m.sent)
 }
 
-/// Forgets the connection and hands back every unanswered owner, so each one can be failed.
-pub fn Mux.reset(mut m: Mux) -> Vec<Waiter> {
-    let lost: Vec<Waiter> = []
-    while m.next_waiter() is .Some(w) { lost.push(w) }
-    m.fd = -1
-    m.up = false
-    m.connected = false
-    m.greeting = 0
-    m.gen = gateway.net.next_gen(m.gen)
-    m.tx.clear()
-    m.sent = 0
-    m.blocked = false
-    m.rx.clear()
-    m.at = 0
-    m.decoder.reset()
-    m.tape.clear()
-    lost
+/// Writes `bytes[sent..]` until it is out or the socket is full. The bytes stay.
+priv fn send(fd: i32, bytes: std.bytes.Bytes, mut sent: u64) -> gateway.net.Io needs { std.sys.Net } {
+    while sent < bytes.len() {
+        match gateway.net.write(fd, bytes, sent) {
+            .Moved(n) => {
+                if n == 0 { return .Failed }
+                sent += n
+            },
+            other => return other,
+        }
+    }
+    .Moved(0)
 }
 
-/// Starts connecting without waiting for it, with the greeting queued as the first commands. The
-/// socket turns writable once it is connected.
-pub fn Mux.dial(mut m: Mux, cfg: gateway.config.RedisConfig, now_ns: u64) needs { std.sys.Net, std.sys.Dns } fails { gateway.config.Startup } {
-    let addr = gateway.config.resolve(cfg.host, cfg.port)?
+/// Starts connecting to `addr` without waiting for it. The socket turns writable once it is connected.
+pub fn Mux.dial(mut m: Mux, cfg: gateway.config.RedisConfig, addr: std.sys.SocketAddr, now_ns: u64) needs { std.sys.Net } fails { gateway.config.Startup } {
     m.fd = match move (try std.sys.Net.connect_start(addr)) {
         .Ok(.Connected { fd }) | .Ok(.InProgress { fd }) => std.os.into_raw(move fd),
         .Err(e) => fail gateway.config.Startup { message: "cannot reach Redis at ${cfg.host}:${cfg.port}: $e" },
     }
     m.dialed_ns = now_ns
-    // Requests may have queued commands during the outage; the greeting still has to come first.
-    let queued = std.mem.replace(mut m.tx, std.bytes.Bytes.new())
-    let owners = std.mem.replace(mut m.waiting, std.VecDeque.new())
+    m.hello.clear()
+    m.hello_sent = 0
+    m.greeting = 1
     if cfg.password.len() > 0 {
-        m.push(["AUTH", cfg.password.clone()], GREETING)
+        redis.encode_cmd_strs(mut m.hello, ["AUTH", cfg.password.clone()])
         m.greeting += 1
     }
     if cfg.db > 0 {
-        m.push(["SELECT", "${cfg.db}"], GREETING)
+        redis.encode_cmd_strs(mut m.hello, ["SELECT", "${cfg.db}"])
         m.greeting += 1
     }
-    m.tx.push_bytes(queued)
-    while owners.pop_front() is .Some(owner) { m.waiting.push_back(owner) }
+    // A Redis that is still loading its data refuses this one.
+    redis.encode_cmd_strs(mut m.hello, ["PING"])
+}
+
+/// One reply to the greeting. After the last one commands can be sent. Fails with what Redis objects to.
+pub fn Mux.greet(mut m: Mux, objection: Option<str>) fails { gateway.config.Startup } {
+    // A password that is not needed is no reason to do without Redis.
+    if objection is .Some(text) && !text.contains("no password is set") && !text.contains("without any password configured") {
+        fail gateway.config.Startup { message: "Redis answered with $text" }
+    }
+    m.greeting -= 1
+    if m.greeting == 0 {
+        m.up = true
+        m.tries = 0
+    }
+}
+
+/// Forgets the connection. The commands stay, and those without a reply count as unsent again.
+pub fn Mux.hang_up(mut m: Mux, now_ns: u64) {
+    // When it ends with the same command as the one before, that command may be why. Then nobody's wait begins
+    // anew.
+    let at = if m.sent > m.done { m.dropped + m.done } else { std.u64.MAX }
+    let is_stuck = at != std.u64.MAX && at == m.stuck_at
+    if m.up { m.stuck_at = at }
+    if (m.up && !is_stuck) || m.waited_ns == 0 { m.waited_ns = now_ns }
+    m.tries += 1
+    m.retry_ns = now_ns + std.num.min(m.tries * 50, 2_000u64) * 1_000_000
+    m.fd = -1
+    m.up = false
+    m.connected = false
+    m.is_resolving = false
+    m.gen = gateway.net.next_gen(m.gen)
+    m.blocked = false
+    m.is_out_of_step = false
+    m.rx.clear()
+    m.decoder.reset()
+    m.tape.clear()
+    m.sent = m.done
+}
+
+/// Takes back every command somebody waits for and answers who that is. Only those that last stay queued.
+pub fn Mux.give_up(mut m: Mux, now_ns: u64) -> Vec<Waiter> {
+    m.waited_ns = now_ns
+    let lost: Vec<Waiter> = []
+    let kept = std.bytes.Bytes.new()
+    let owners = std.mem.replace(mut m.waiting, std.VecDeque.new())
+    let too_much = m.tx.len() > MOST_KEPT
+    while owners.pop_front() is .Some(w) {
+        lost.push(w)
+        if !w.lasts || too_much { continue }
+        let to = if owners.front() is .Some(next) { next.at - m.dropped } else { m.tx.len() }
+        m.waiting.push_back(Waiter { kind: gateway.reads.IGNORE, lasts: true, at: kept.len() })
+        kept.push_bytes(m.tx.view_of()[(w.at - m.dropped)..to])
+    }
+    m.tx = kept
+    m.sent = 0
+    m.done = 0
+    m.dropped = 0
+    m.stuck_at = std.u64.MAX
+    lost
+}
+
+test "commands without a reply are sent again, in order" {
+    let m = Mux.new()
+    let who = Waiter { kind: 0 }
+    m.push(["one"], who)
+    m.push(["two"], Waiter { kind: 0, lasts: true })
+    m.push(["three"], who)
+    m.sent = m.tx.len()
+    assert m.next_waiter() is .Some(_)
+    m.hang_up(5)
+    assert m.tx.view_of()[m.sent..].len() == 28 && std.bytes.starts_with(m.tx.view_of()[m.sent..], b"*1\r\n$3\r\ntwo")
+    assert m.give_up(9).len() == 2
+    assert m.sent == 0 && std.bytes.eq(m.tx.view_of(), b"*1\r\n$3\r\ntwo\r\n")
+    assert m.next_waiter() is .None
+    m.sent = m.tx.len()
+    assert m.next_waiter() is .Some(w) && w.kind == gateway.reads.IGNORE
+    assert m.is_settled() && m.tx.len() == 0
+}
+
+test "a command Redis turns down halfway is not sent again, but those behind it are" {
+    let m = Mux.new()
+    m.push(["large"], Waiter { kind: 0 })
+    m.push(["small"], Waiter { kind: 0 })
+    m.sent = 6
+    assert m.next_waiter() is .Some(_)
+    assert m.is_out_of_step
+    m.hang_up(5)
+    assert !m.is_out_of_step && std.bytes.eq(m.tx.view_of()[m.sent..], b"*1\r\n$5\r\nsmall\r\n")
+}
+
+test "nobody waits for ever behind a command that ends every connection, and a row is never dropped" {
+    let m = Mux.new()
+    m.push(["row"], Waiter { kind: 7, lasts: true })
+    for i in 1u64..30 {
+        m.up = true
+        m.sent = 4
+        m.hang_up(i)
+        assert m.waited_ns == 1
+    }
+    assert m.give_up(40).len() == 1 && !m.is_settled()
+    m.push(["next"], Waiter { kind: 0 })
+    m.up = true
+    m.sent = m.tx.len()
+    assert m.next_waiter() is .Some(_)
+    m.hang_up(50)
+    assert m.waited_ns == 50
 }

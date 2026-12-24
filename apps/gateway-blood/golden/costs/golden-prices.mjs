@@ -133,7 +133,7 @@ for (const [index, model, mapping, quote] of listed) {
 					0,
 					undefined,
 					0,
-					null,
+					over.searches ?? null,
 					"org",
 					undefined,
 					null,
@@ -143,7 +143,7 @@ for (const [index, model, mapping, quote] of listed) {
 						effectiveDiscount: {
 							discount: over.discount,
 							source: "global",
-							excludedCostTypes: [],
+							excludedCostTypes: over.spared ? ["web_search"] : [],
 						},
 					},
 					over.filtered ?? false,
@@ -163,7 +163,11 @@ for (const [index, model, mapping, quote] of listed) {
 		const explicit = random() < 0.4;
 		const filtered = random() < 0.3;
 		const discount = pick(DISCOUNTS);
+		const searches = cases.length % 3 ? null : 1 + (cases.length % 2);
+		const spared = cases.length % 4 < 2;
 		const costs = await cost(now, prompt, completion, {
+			searches,
+			spared,
 			cached,
 			reasoning,
 			discount,
@@ -179,7 +183,7 @@ for (const [index, model, mapping, quote] of listed) {
 			index,
 			now,
 			[prompt, completion, cached, reasoning, written, written1h],
-			[tier, explicit, filtered],
+			[tier, explicit, filtered, searches, spared],
 			discount,
 			costsOf(costs),
 		]);

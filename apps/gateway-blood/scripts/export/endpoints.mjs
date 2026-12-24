@@ -43,11 +43,13 @@ const { resolveVertexTokenType } = await importPackage(
  * `:a,b` behind a source accepts only those values from it.
  *
  * `values` are the ones TypeScript treats differently, `host` marks a setting that picks the host
- * only, and `shape` what a value must look like to be used there.
+ * only, and `shape` what a value must look like to be used there. With `checked` it has to look like
+ * that even where a base URL from the environment takes its place.
  */
 const VERTEX_SITE = {
 	host: true,
 	shape: "label",
+	checked: true,
 	values: ["global", "eu", "us"],
 };
 const SETTINGS = {
@@ -509,6 +511,23 @@ export function evaluate(plan, settings, mapping, credential, stream) {
 		}
 		return undefined;
 	};
+	const picksHost = (name) =>
+		plan.hosts.some(
+			({ when = [], text = "" }) =>
+				text.includes(`{${name}}`) ||
+				when.some((test) => test.startsWith(`${name}=`)),
+		);
+	for (const [name, { shape, checked }] of Object.entries(settings)) {
+		const value =
+			checked &&
+			picksHost(name) &&
+			!credential.baseUrl &&
+			!credential.config?.baseUrl &&
+			lookup(name);
+		if (value && !SHAPES[shape].test(value)) {
+			return undefined;
+		}
+	}
 	const host = fill(plan.hosts, settings, lookup);
 	const url =
 		host &&
@@ -743,7 +762,7 @@ export function dice(seed) {
 const SAMPLES = {
 	project_id: ["proj-token"],
 	baseUrl: ["https://one.example.com/", "https://two.example.com/x"],
-	region: ["eu", "us", "global", "us-west-2", "europe-west4"],
+	region: ["eu", "us", "global", "us-west-2", "europe-west4", "bad.region"],
 	tokenType: ["oauth", "api-key", "other"],
 	deploymentType: ["openai", "ai-foundry"],
 	useResponsesApi: ["false", "true"],

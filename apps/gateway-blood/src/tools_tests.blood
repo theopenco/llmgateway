@@ -115,7 +115,7 @@ test "tool calls reach the client and the log like TypeScript's" {
                 completions += 1
             }
         }
-        assert completions >= 28
+        assert completions >= 27
         assert streams >= 48
         assert deferred >= 8
         assert split >= 4

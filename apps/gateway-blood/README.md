@@ -10,9 +10,9 @@ it in production yet.
 ## What it serves
 
 - Chats, streamed or not: text, function tools, reasoning with its signed and encrypted parts, JSON
-  output, prompt caching. On 452 of the 459 active text deployments in the catalogue, over the five APIs
-  their providers speak: Chat Completions, Responses, Anthropic Messages, Google generateContent and
-  Bedrock Converse.
+  output, prompt caching. On 427 of the 459 active text deployments in the catalogue, and on three more
+  when they are streamed, over the five APIs their providers speak: Chat Completions, Responses,
+  Anthropic Messages, Google generateContent and Bedrock Converse.
 - Every way to name a model: `provider/model`, with a region, the model alone, an alias, `auto`. Routing
   weighs price, uptime, throughput, latency, rate caps, IAM rules, sessions and conversations.
 - Credits, hybrid and API-key projects, with the platform's keys from the environment or the database and
@@ -23,16 +23,29 @@ it in production yet.
 
 Everything else goes to `GATEWAY_FALLBACK_URL` byte for byte:
 
-- Every other endpoint.
+- Every other endpoint, and WebSockets.
 - In a chat: images, audio and documents, web search, several choices, the flex and priority tiers, model
-  chains, managed prompts, price ceilings, plugins.
-- `smart`, dynamic routes, custom providers, free models, listings of carriers, Perplexity.
+  chains, managed prompts, price ceilings, plugins, `no_reasoning`, `free_models_only`, `reasoning.mode`.
+- `smart`, dynamic routes, custom providers, free models, models that need an enterprise licence,
+  listings of carriers, Perplexity, and Novita, which has no TLS 1.3.
 - Projects with the response cache on. Organizations with a coding or chat plan, guardrails, a content
-  filter or another enterprise feature. Sessions of end users.
+  filter or another enterprise feature, and all on the enterprise plan where a licence is set, because only
+  TypeScript can check that. Sessions of end users.
 - A key of the organization's with a base URL of its own: TypeScript checks every address it connects to.
+- A chat for a named region whose provider is down or at its limit, once another provider takes over.
+- Requests with an `Origin`, `x-debug` or `x-force-trace`, with a compressed body, without a content type, or
+  with a header twice or outside ASCII that Blood would have to read. Bodies over 32 MB, that are no UTF-8, name
+  a key twice, or nest deeper than 128 levels. A connection on which something comes that is no request.
+- Everything while Redis is away.
 
 A request can still be handed over after the provider was called, until the client has been sent its first
-event; it then reaches the provider twice. The client of a stream only sees that it goes on.
+event; it then reaches the provider twice. The client of a stream only sees that it goes on. The first call
+is in no log row and not in the row's `routing`, so what the log says about a provider's uptime leaves its
+failure out. Once a failed attempt is in the log it is too late to hand over: an answer only TypeScript can
+read is then another failure, and a key of the platform's from the database that only TypeScript can use, such
+as one for Vertex without a project, is passed over. A stream that has begun and then brings what nobody asked for: the
+results of a search, a second candidate from Google, or a tool call without an id from Anthropic or Bedrock,
+ends as a failure too.
 
 `scripts/export-catalogue.mjs` decides which models qualify. It calls the compiled TypeScript to learn
 what each provider is sent and leaves out every mapping with a property the port does not know, so a
@@ -40,7 +53,7 @@ new catalogue field turns a model off here instead of breaking it.
 
 ## Run it
 
-Needs macOS or Linux, Blood 0.0.21, and `apps/gateway` built.
+Needs macOS, Blood 0.0.21, and `apps/gateway` built. It compiles for Linux too, but nobody has run it there yet.
 
 ```sh
 node scripts/export-catalogue.mjs              # writes catalogue.json from packages/models
@@ -48,8 +61,9 @@ blood build gateway.main -o bin/gateway
 GATEWAY_FALLBACK_URL=http://localhost:4001 GATEWAY_PORT=4011 bin/gateway
 ```
 
-It reads the variables of the TypeScript gateway. If one of them asks for something that is not ported
-(a content filter, EU mode, debug mode, …), it says so at start and passes every request on.
+It reads the variables of the TypeScript gateway, but no `.env` file. If one of them asks for something that
+is not ported (a content filter, EU mode, debug mode, CORS, limits for key checks, a number like `1e3`, …), it
+says so at start and passes every request on. `node scripts/check-hosts.mjs` finds providers it cannot shake hands with.
 
 | Variable               | Default          | Meaning                                                                         |
 | ---------------------- | ---------------- | ------------------------------------------------------------------------------- |
@@ -62,7 +76,8 @@ It reads the variables of the TypeScript gateway. If one of them asks for someth
 
 Each reactor (`server`) owns its client connections, one pipelined Redis connection (`redis_mux`) and its
 provider links (`upstream`, `secure` for TLS), and never blocks. Postgres queries and DNS lookups go to
-threads of their own (`pg_lane`). A request is a `flight`, and `fallback` hands it over.
+threads of their own (`pg_lane`). A request is a `flight`, and `fallback` hands it over. Commands for Redis
+are kept until they are answered, so a lost connection loses no log row, charge or reservation.
 
 `chat` moves a request from step to step, where TypeScript has an `await`. The steps are in the file of what
 they are about: `chat` finds out who is calling, `choice` picks the provider, `purse` finds what pays for it,
@@ -88,9 +103,36 @@ A trap ends the whole process, not one request, so nothing indexes into data fro
 
 ## What differs
 
-- Prometheus metrics, trace export and PostHog events are not ported.
-- Provider responses are asked for uncompressed.
+- Prometheus metrics, trace export, PostHog events and the list of provider keys a process holds are not
+  ported. Of the process log only the line about a refused key is.
+- Providers are asked over HTTP/1.1 and TLS 1.3, for uncompressed responses.
 - A request starts once its body is complete. TypeScript counts it against the rate limit as soon as its head
   is there.
+- A stream is over with `[DONE]`. TypeScript reads on, and makes an unbilled error of a connection that
+  breaks after it.
+- A stream whose provider counts in fractions, negative numbers or text is billed with whole numbers.
+- Half a character, which a provider can leave at the end of a cut text, is U+FFFD in the log row, in JSON that
+  had to be mended and in what a client is told of an error. The worker makes the same of it when it stores the row.
+- Google gives its tool calls no ids. TypeScript makes them from the clock, so that two calls of one function that
+  arrive in the same millisecond of a stream become one in its log and in its estimate of the tokens. Here they stay two.
+- Tool arguments a provider sends in pieces that are numbers are joined, not added up.
+- An event of a stream that nests deeper than 128 levels ends it as a failure.
+- Paths are compared as they are written. `/v1/%63hat/completions` goes to TypeScript, and does not count
+  against `GATEWAY_MAX_INFLIGHT_REQUESTS` here.
+- While DNS does not answer, a provider is called at the addresses it had last. TypeScript fails the attempt.
+- A query that Postgres has not answered after eight seconds counts as failed: the request goes on with a stale
+  copy or goes to TypeScript.
 - The stale copies of cached queries (`swr:v2:*`) are kept in a format of their own, so an outage of
   Postgres is bridged by what each gateway saw itself.
+- Log rows and counts wait for Redis however long it is away, as long as they fit into 256 MB, after a stop
+  signal about ten seconds longer than the grace period. TypeScript gives up after ten seconds.
+- Requests a client sends without waiting for the answer to the one before run one after the other. Node.js runs
+  them all at once.
+- With several reactors the limit `GATEWAY_MAX_INFLIGHT_REQUESTS` can be passed by requests that arrive at the
+  same moment in different ones.
+- Budget periods are those of UTC, not of the process's time zone.
+- A process that is stopping says `Connection: close`. It passes no WebSocket on any more, and cuts those that
+  outlast `REALTIME_SHUTDOWN_GRACE_PERIOD_MS` without a close frame.
+- A 421 from a provider is a failure like others. `fetch` would ask once more on a new connection first.
+- A client that asks for `Connection: close` gets it for a stream too. TypeScript says `keep-alive` there.
+- A request that does not arrive in time gets its 408 within a second. Node.js looks only every 30 seconds.

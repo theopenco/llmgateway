@@ -17,6 +17,14 @@ pub struct Catalogue {
     priv provider_index: Map<str, u64>,
     priv aliases: Vec<Alias>,
     pub agents: gateway.source.Agents = gateway.source.Agents {},
+    priv paths: Vec<Path> = [],
+}
+
+/// Requests to `prefix` or, unless it is `exact`, below it, and whether they are inference.
+priv struct Path {
+    prefix: str,
+    exact: bool,
+    counts: bool,
 }
 
 /// Another name of a model.
@@ -54,6 +62,10 @@ pub fn parse(json: [u8]) -> Catalogue fails { std.json.Bad, Invalid } {
     let catalogue = Catalogue.of(models, providers, aliases)
     catalogue.schema_cache_version = text(root, "schemaCacheVersion")?
     if root.get("agents") is .Some(node) { catalogue.agents = gateway.source.parse(node)? }
+    if root.get("paths") is .Some(list) {
+        let nodes = list.elems()
+        while nodes.next(list) is .Some(node) { catalogue.paths.push(Path { prefix: text(node, "prefix")?, exact: flag(node, "exact")?, counts: flag(node, "counts")? }) }
+    }
     catalogue
 }
 
@@ -64,6 +76,17 @@ pub fn Catalogue.of(move models: Vec<gateway.types.Model>, move providers: Vec<g
     let provider_index: Map<str, u64> = Map.new()
     for i in 0..providers.len() { provider_index.insert(providers[i].id.clone(), i) }
     Catalogue { schema_cache_version: "", models, providers, model_index, provider_index, aliases }
+}
+
+/// Whether a request posted to `path` is inference, which can hold a connection for as long as a model writes.
+/// Only such requests count against `GATEWAY_MAX_INFLIGHT_REQUESTS`.
+pub fn Catalogue.is_inference(c: Catalogue, path: [u8]) -> bool {
+    for known in c.paths {
+        let prefix: [u8] = known.prefix
+        if !std.bytes.starts_with(path, prefix) { continue }
+        if path.len() == prefix.len() || (!known.exact && path[prefix.len()] == '/') { return known.counts }
+    }
+    false
 }
 
 /// How many deployments are served here.

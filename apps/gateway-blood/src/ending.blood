@@ -77,8 +77,10 @@ priv fn multiplier(c: gateway.chat.Chat) -> gateway.costs.Multiplier {
     gateway.costs.Multiplier.from_discount(c.bill.discount) ?? gateway.costs.Multiplier.full()
 }
 
-/// Works out what the request costs and which counts are logged.
-priv fn price(r: gateway.server.Reactor, mut c: gateway.chat.Chat) {
+/// Works out what the request costs and which counts are logged. `tells` is for the event that tells a client
+/// what its stream cost: TypeScript leaves the fee of a content filter out of that one, and an output the
+/// provider counted as zero is guessed from the tool calls as well.
+priv fn price(r: gateway.server.Reactor, mut c: gateway.chat.Chat, tells: bool = false) {
     let route = c.attempt.route
     let early = left_early(c)
     let streamed = c.request.stream
@@ -99,7 +101,8 @@ priv fn price(r: gateway.server.Reactor, mut c: gateway.chat.Chat) {
         now_ms: r.now_ms,
         service_tier: opt(tier),
         explicit_cache: !early && c.request.has_cache_markers,
-        content_filtered: if c.attempt.verdict is .Some(verdict) { verdict.unified == "content_filter" } else { false },
+        content_filtered: !tells && if c.attempt.verdict is .Some(verdict) { verdict.unified == "content_filter" } else { false },
+        searches: if !streamed && !early && c.attempt.reply is .Some(reply) { reply.web_searches } else { 0 },
     }
     if streamed && c.attempt.stream.is_blocked {
         c.bill.settled = .Some(gateway.costs.refused(r.prices[route], c.attempt.stream.prompt_estimate, multiplier(c), terms))
@@ -113,6 +116,10 @@ priv fn price(r: gateway.server.Reactor, mut c: gateway.chat.Chat) {
         reply.usage.clone()
     } else {
         gateway.types.Usage {}
+    }
+    if tells && usage.completion_tokens is .Some(0) {
+        content.push(called)
+        called = ""
     }
     let settled = gateway.costs.settle(r.prices[route], usage, multiplier(c), gateway.costs.Exchange {
         prompt_tokens_estimate: c.request.prompt_tokens_estimate,
@@ -170,6 +177,10 @@ pub fn advance(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) 
         },
         .Margins => record(mut r, mut c, f),
         .Record => {
+            if total_tokens(c) <= 0.0 {
+                ask_key_caps(mut r, mut c, f)
+                return
+            }
             let provider = gateway.attempt.provider_of(r, c)
             let at = gateway.choice.about_of(mut c.choice, provider)
             gateway.chat.to(r, mut c, .LogRules)
@@ -188,7 +199,7 @@ pub fn advance(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) 
         .LogDraft => count_tokens(mut r, mut c, f),
         .LogKeyCaps => {
             count_key_tokens(mut r, mut c)
-            write_log(mut r, mut c, f)
+            write_row(mut r, mut c, f)
         },
         _ => finish(mut r, mut c, f),
     }
@@ -196,7 +207,7 @@ pub fn advance(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) 
 
 /// Prices the answer, and tells a streaming client what it cost.
 priv fn bill(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
-    price(r, mut c)
+    price(r, mut c, c.request.stream && c.attempt.stream.is_done())
     let outcome: str = "none"
     if c.attempt.verdict is .Some(verdict) && verdict.failed { outcome = verdict.unified.clone() }
     let status = c.attempt.status
@@ -236,29 +247,41 @@ priv fn note_broken(r: gateway.server.Reactor, mut c: gateway.chat.Chat) {
 }
 
 /// Adds the cost to the organization's daily and monthly counters.
-priv fn record(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) {
+priv fn record(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     let cost = if c.bill.settled is .Some(s) { gateway.costs.organization_cost(s.costs, gateway.purse.is_own(c.purse)) } else { 0.0 }
     gateway.chat.to(r, mut c, .Record)
     for args in gateway.spend.record_commands(r.cfg.limits, c.organization_id, cost, r.now_ms) { gateway.chat.command(mut r, f, args, gateway.chat.QUIET) }
+    gateway.chat.goes_on(mut r, mut c, f)
 }
 
+/// The tokens in the log row.
 priv fn total_tokens(c: gateway.chat.Chat) -> f64 {
     let .Some(settled) = c.bill.settled else { return 0.0 }
+    if settled.usage.total_tokens is .Some(total) && total > 0 { return total.to_f64() }
     (settled.usage.prompt_tokens ?? 0).to_f64() + (settled.usage.completion_tokens ?? 0).to_f64()
 }
 
 /// Counts the tokens against the provider's caps, then asks for those of the key.
-priv fn count_tokens(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) {
+priv fn count_tokens(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     let provider = gateway.attempt.provider_of(r, c)
     let model = gateway.attempt.model_of(r, c)
     let caps = gateway.choice.caps_of(r, mut c, provider)
     for args in gateway.caps.usage_commands(caps, c.organization_id, provider, model, total_tokens(c), r.now_ms) { gateway.chat.send(mut r, args) }
+    ask_key_caps(mut r, mut c, f)
+}
+
+/// Asks for the caps of the stored key that was used, if one was, and writes the row.
+priv fn ask_key_caps(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     if c.purse.key is .Some(key) && key.credential.row_id is .Some(id) {
         gateway.chat.to(r, mut c, .LogKeyCaps)
         gateway.chat.read(mut r, f, gateway.queries.provider_key_caps(id), gateway.chat.KEY_CAPS)
         return
     }
-    write_log(mut r, mut c, f)
+    write_row(mut r, mut c, f)
+}
+
+priv fn write_row(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if c.attempt.failed is .Some(_) { write_failure(mut r, mut c, f) } else { write_log(mut r, mut c, f) }
 }
 
 priv fn count_key_tokens(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat) needs { std.sys.Random } {
@@ -384,7 +407,7 @@ priv fn trouble_of(r: gateway.server.Reactor, c: gateway.chat.Chat) -> (Option<s
     (.Some(details_json(hidden.status, hidden.status_text, hidden.response_text)), .Some(own))
 }
 
-priv fn write_log(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) {
+priv fn write_log(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     let streamed = c.request.stream
     let early = left_early(c)
     let routing = routing_of(c)
@@ -409,7 +432,7 @@ priv fn write_log(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u6
         if reply.healing is .Some(done) { healing = .Some(done.results_json()) }
     }
     let (details, hidden) = trouble_of(r, c)
-    let baseline: Option<gateway.costs.Baseline> = if c.attempt.canceled { .None } else { baseline_of(r, c) }
+    let baseline = baseline_of(r, c)
     let tier: Option<str> = if early { .None } else if streamed { c.attempt.stream.served_tier.clone() } else if c.attempt.reply is .Some(reply) { reply.served_tier.clone() } else { .None }
     let row = std.bytes.Bytes.with_capacity(3_072 + messages.len() + content.len())
     {
@@ -435,9 +458,8 @@ priv fn write_log(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u6
     store(mut r, mut c, f, .Log, row)
 }
 
-/// Bills a failed attempt, which costs something only when a content filter charged a fee, and counts it
-/// against the caps of a stored key.
-pub fn count_failure(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Random } {
+/// Bills a failed attempt, which costs something only when a content filter charged a fee, and counts it.
+pub fn count_failure(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     let settled = gateway.costs.Settled.nothing()
     if c.attempt.failed is .Some(failed) && failed.reason is .ContentFilter && failed.stage is .Status {
         settled = gateway.costs.refused(r.prices[c.attempt.route], c.request.prompt_tokens_estimate, multiplier(c), gateway.costs.Terms {
@@ -446,26 +468,20 @@ pub fn count_failure(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f:
             content_filtered: true,
         })
     }
-    let cost = gateway.costs.organization_cost(settled.costs, gateway.purse.is_own(c.purse))
     c.bill.settled = .Some(settled)
-    for args in gateway.spend.record_commands(r.cfg.limits, c.organization_id, cost, r.now_ms) { gateway.chat.send(mut r, args) }
-    if c.purse.key is .Some(key) && key.credential.row_id is .Some(id) {
-        gateway.chat.to(r, mut c, .FailedKeyCaps)
-        gateway.chat.read(mut r, f, gateway.queries.provider_key_caps(id), gateway.chat.KEY_CAPS)
-        return
-    }
-    write_failure(mut r, mut c, f)
+    record(mut r, mut c, f)
 }
 
 /// The row of an attempt that failed. The next one may follow, and then this one names its log row.
-pub fn write_failure(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Random } {
-    if c.purse.key is .Some(key) && key.credential.row_id is .Some(_) { count_key_tokens(mut r, mut c) }
+priv fn write_failure(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     let .Some(failed) = c.attempt.failed.clone() else { return }
     let id: str = if c.attempt.list.get_view(c.attempt.list.len() - 1) is .Some(last) { last.log_id.clone() } else { c.log_id.clone() }
     let routing = routing_of(c)
     let messages = logged_messages(r, c)
     let stealth = r.routes[c.attempt.route].stealth
     let settled = c.bill.settled.clone() ?? gateway.costs.Settled.nothing()
+    // TypeScript compares only what nobody tries again.
+    let baseline: Option<gateway.costs.Baseline> = if c.attempt.next is .GiveUp { baseline_of(r, c) } else { .None }
     let details = std.bytes.Bytes.with_capacity(256)
     gateway.failure.push_error_details(mut details, failed, c.request.stream, stealth)
     let hidden = std.bytes.Bytes.new()
@@ -476,6 +492,7 @@ pub fn write_failure(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f:
     {
         let entry = entry_of(r, c, id, routing, messages, settled)
         entry.response_size = gateway.failure.response_size(failed)
+        entry.baseline = if baseline is .Some(best) { .Some(best) } else { .None }
         entry.error_details_json = .Some(details_text)
         if stealth { entry.hidden_details_json = .Some(hidden_text) }
         gateway.log_entry.push_attempt(mut row, entry, gateway.log_entry.Attempt {
@@ -492,14 +509,14 @@ pub fn write_failure(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f:
 }
 
 /// Queues a row for the worker. The request goes on once Redis has it.
-priv fn store(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, step: gateway.chat.Step, row: std.bytes.Bytes) {
+priv fn store(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, step: gateway.chat.Step, row: std.bytes.Bytes) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     gateway.chat.to(r, mut c, step)
-    let gen = r.flights[f].gen
-    r.redis.begin(3, gateway.redis_mux.Waiter { owner: f, gen, kind: gateway.reads.FLIGHT, part: gateway.chat.QUIET })
+    let waiter = gateway.chat.waiter_of(mut r, f, gateway.chat.ROW_REPLY)
+    r.redis.begin(3, waiter)
     r.redis.arg("lpush")
     r.redis.arg(r.cfg.log_queue)
     r.redis.arg_bytes(row)
-    r.flights[f].pending += 1
+    gateway.chat.goes_on(mut r, mut c, f)
 }
 
 // The client
@@ -560,7 +577,7 @@ pub fn send_chunk(mut r: gateway.server.Reactor, f: u64, bytes: [u8]) needs { st
 priv fn push_head(mut r: gateway.server.Reactor, c: gateway.chat.Chat, conn: u64, status: u16, length: Option<u64>) {
     let date = r.date.at(r.now_ms)
     let tx = std.mem.replace(mut r.conns[conn].tx, std.bytes.Bytes.new())
-    let keep = r.conns[conn].keep && !r.stopping
+    let keep = gateway.server.stays(r, conn)
     tx.push_str("HTTP/1.1 ")
     tx.push_u64(status.to_u64())
     tx.push_byte(' ')
@@ -627,7 +644,14 @@ priv fn answer_json(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: 
 priv fn finish(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     let l = r.flights[f].link
     if l != gateway.server.NONE { gateway.server.drain_link(mut r, l) }
-    if !c.attempt.canceled && c.attempt.verdict is .Some(verdict) {
+    if c.unlogged is .Some(_) {
+        answer_unlogged(mut r, mut c, f)
+        return
+    }
+    if c.attempt.canceled {
+        // What the provider had sent when the client left was fine.
+        if c.attempt.streaming { gateway.attempt.report_success(mut r, c) }
+    } else if c.attempt.verdict is .Some(verdict) {
         if verdict.failed {
             let status: Option<u64> = if verdict.trouble is .Some(trouble) { .Some(trouble.status) } else { .None }
             gateway.attempt.report_error(mut r, c, status, "")
@@ -638,18 +662,41 @@ priv fn finish(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) 
     if !c.request.stream && r.flights[f].conn != gateway.server.NONE {
         let meta = meta_of(r, c)
         r.scratch.clear()
-        if c.attempt.reply is .Some(reply) && c.bill.settled is .Some(settled) { gateway.completion.push(mut r.scratch, reply, meta, settled.costs) }
+        if c.attempt.reply is .Some(reply) && c.bill.settled is .Some(settled) { gateway.completion.push(mut r.scratch, reply, meta, settled.told()) }
         answer_json(mut r, mut c, f, 200)
     }
     close(mut r, mut c, f)
 }
 
-/// Ends the response and gives back what was reserved.
+/// Ends the response.
 priv fn close(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     let conn = r.flights[f].conn
     if conn != gateway.server.NONE && c.request.stream && !(r.flights[f].sent is .Nothing) { r.conns[conn].tx.push_str("0\r\n\r\n") }
-    release(mut r, mut c)
+    end(mut r, mut c, f)
+}
+
+/// The answer is complete. What was reserved is given back once the client has all of it.
+priv fn end(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     gateway.flight.end(mut r, f)
+    if !r.flights[f].is_over { release(mut r, mut c) }
+}
+
+/// Redis refused the log row. Without one nobody pays, so the client gets what TypeScript makes of an error it
+/// did not expect: no answer, or that event at the end of a stream.
+pub fn answer_unlogged(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    r.scratch.clear()
+    if r.flights[f].conn == gateway.server.NONE {
+        close(mut r, mut c, f)
+        return
+    }
+    if c.request.stream {
+        r.scratch.push_str("event: error\ndata: ${c.unlogged ?? ""}\n\n")
+        send_events(mut r, f)
+    } else {
+        r.scratch.push_str("{\"error\":{\"message\":\"Internal Server Error\",\"type\":\"api_error\",\"param\":null,\"code\":null}}")
+        answer_json(mut r, mut c, f, 500)
+    }
+    close(mut r, mut c, f)
 }
 
 /// Tells the client that its request failed for good.
@@ -661,6 +708,7 @@ pub fn answer_failure(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f
         let route = r.routes[c.attempt.route]
         let costs = gateway.types.Costs {}
         if c.bill.settled is .Some(settled) { costs = settled.costs.clone() }
+        if c.request.stream { costs.data_storage = gateway.costs.storage_cost(.Some(std.num.max(c.request.prompt_tokens_estimate, 1)), .Some(0), retains(c)) }
         let filtered = gateway.failure.Filtered {
             prompt_tokens: std.num.max(c.request.prompt_tokens_estimate, 1),
             costs,
@@ -720,7 +768,7 @@ pub fn begin_refusal(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f:
 /// What is known of the refused request.
 priv fn about_of(r: view gateway.server.Reactor, c: view gateway.chat.Chat, f: u64, trace: view str) -> gateway.refuse.Request from { r, c, trace } {
     let conn = r.flights[f].conn
-    let body: Option<[u8]> = if c.unread || conn == gateway.server.NONE { .None } else { .Some(r.conns[conn].rx.view_of()[c.body_at..(c.body_at + c.body_len)]) }
+    let body: Option<[u8]> = if c.unread || conn == gateway.server.NONE { .None } else { .Some(gateway.chat.body_of(r.conns[conn], c)) }
     let logged = if c.leaving is .Some(leaving) { leaving.refusal.logged is .Some(_) } else { false }
     let understood: Option<gateway.log_entry.Rejection> = .None
     if logged && !c.key_id.is_empty() {
@@ -770,6 +818,9 @@ priv fn about_of(r: view gateway.server.Reactor, c: view gateway.chat.Chat, f: u
         source: opt(c.claimed_source),
         custom_headers_json: opt(c.custom_headers),
         rate: c.headers,
+        logs_access: r.cfg.logs_access,
+        client_ip: opt(c.client_ip),
+        began_ms: c.began_ms,
         understood,
     }
 }
@@ -802,9 +853,14 @@ pub fn leave(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) ne
             .Answer => break,
         }
     }
+    if c.leaving is .Some(leaving) {
+        let notes = std.mem.replace(mut r.notes, std.bytes.Bytes.new())
+        leaving.push_access(mut notes, about_of(r, c, f, trace), r.now_ms)
+        r.notes = notes
+    }
     let conn = r.flights[f].conn
     if conn != gateway.server.NONE && c.leaving is .Some(leaving) {
-        let keep = r.conns[conn].keep && !r.stopping
+        let keep = gateway.server.stays(r, conn)
         let connection = if keep { "Connection: keep-alive\r\nKeep-Alive: timeout=${r.cfg.keep_alive_seconds}\r\n\r\n" } else { "Connection: close\r\n\r\n" }
         let date = "Date: ${r.date.at(r.now_ms)}\r\n"
         if r.cfg.debug_path { date = "x-gateway-path: blood\r\n$date" }
@@ -814,8 +870,7 @@ pub fn leave(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) ne
         r.conns[conn].keep = keep
         r.flights[f].sent = .Body
     }
-    release(mut r, mut c)
-    gateway.flight.end(mut r, f)
+    end(mut r, mut c, f)
 }
 
 pub fn take_refusal_rows(r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, rows: std.json.DocNode) {
@@ -848,13 +903,14 @@ pub fn hand_over(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64
     let l = r.flights[f].link
     if l != gateway.server.NONE { gateway.server.drop_link(mut r, l) }
     if r.flights[f].conn == gateway.server.NONE {
-        release(mut r, mut c)
-        gateway.flight.end(mut r, f)
+        end(mut r, mut c, f)
         return
     }
     if c.rate is .Some(rate) { gateway.chat.command(mut r, f, gateway.limits.release_command(rate), gateway.chat.QUIET) }
     if c.slot_held && c.slot is .Some(slot) { gateway.chat.command(mut r, f, gateway.limits.release_command(slot), gateway.chat.QUIET) }
     if c.held { gateway.chat.command(mut r, f, gateway.spend.release_hold_command(c.organization_id, c.hold_field), gateway.chat.QUIET) }
+    gateway.purse.uncount(mut r, mut c)
+    gateway.choice.unwrite(mut r, mut c)
     c.rate = .None
     c.slot_held = false
     c.held = false
@@ -863,11 +919,6 @@ pub fn hand_over(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64
 
 /// Redis or Postgres did not answer, see [[gateway.chat.read_failed]].
 pub fn read_failed(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
-    if !r.redis.is_up() {
-        c.rate = .None
-        c.slot_held = false
-        c.held = false
-    }
     if c.step is .HandOver {
         gateway.fallback.start(mut r, f)
     } else if c.step is .Refused {
@@ -877,15 +928,10 @@ pub fn read_failed(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u
             c.leaving = .Some(l)
         }
         leave(mut r, mut c, f)
-    } else if !c.attempt.called {
+    } else if c.attempt.called {
+        gateway.chat.advance(mut r, mut c, f)
+    } else {
         gateway.chat.stop(mut c, "a read failed")
         hand_over(mut r, mut c, f)
-    } else if r.redis.is_up() {
-        gateway.chat.advance(mut r, mut c, f)
-    } else if c.attempt.verdict is .Some(_) || c.attempt.canceled {
-        if c.bill.settled is .None { price(r, mut c) }
-        finish(mut r, mut c, f)
-    } else {
-        answer_failure(mut r, mut c, f)
     }
 }

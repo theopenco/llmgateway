@@ -662,14 +662,14 @@ pub fn Pin.parse(value: [u8]) -> Option<Pin> {
     .Some(Pin { provider, location: text_of(doc.root().get("region")) })
 }
 
-/// The value that pins `mapping`.
-pub fn pin_value(mapping: gateway.types.Mapping) -> str {
+/// The value that pins a provider, and its region if there is one.
+pub fn pin_value(provider: str, location: Option<str>) -> str {
     let out = std.bytes.Bytes.with_capacity(64)
     out.push_str("{\"providerId\":")
-    gateway.js.push_str(mut out, mapping.provider_id)
-    if mapping.location is .Some(location) {
+    gateway.js.push_str(mut out, provider)
+    if location is .Some(place) {
         out.push_str(",\"region\":")
-        gateway.js.push_str(mut out, location)
+        gateway.js.push_str(mut out, place)
     }
     out.push_byte('}')
     out.into_str_lossy()

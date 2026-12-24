@@ -149,8 +149,8 @@ pub struct ChatRequest {
     pub tools: Option<Tools> = .None,
     /// Where in `messages_json` the assistant messages with tool calls end, before their brace.
     pub call_ends: Vec<u64> = [],
-    /// Ids of the calls replayed in `messages`, those of the newest message first.
-    pub call_ids: Vec<str> = [],
+    /// Whether a call with an id is replayed in `messages`.
+    pub has_call_ids: bool = false,
     pub has_tool_results: bool = false,
     /// Whether a tool's answer is a list of text parts.
     pub has_result_parts: bool = false,
@@ -265,6 +265,8 @@ pub struct Costs {
     pub cache_write_input: Option<f64> = .None,
     pub request: Option<f64> = .None,
     pub web_search: Option<f64> = .None,
+    /// How many web searches that pays for.
+    pub searches: u64 = 0,
     pub content_filter: Option<f64> = .None,
     pub total: Option<f64> = .None,
     pub prompt_tokens: Option<u64> = .None,
@@ -285,6 +287,8 @@ pub struct Costs {
 pub struct Discount {
     /// Decimal fraction such as `"0.10"`; `"0"` when none applies.
     pub percent: str = "0",
+    /// Web searches still cost the full price.
+    pub spares_search: bool = false,
 }
 
 /// Where a request goes and how that choice is reported.

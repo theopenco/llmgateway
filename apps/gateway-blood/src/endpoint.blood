@@ -43,6 +43,9 @@ pub enum Shape { Any, Label, Account }
 pub struct Setting {
     pub name: str,
     pub shape: Shape = .Any,
+    /// Whether TypeScript refuses another shape even where a base URL from the environment takes the setting's
+    /// place.
+    pub is_checked: bool = false,
     /// First hit first.
     pub from: Vec<Source>,
 }
@@ -147,6 +150,10 @@ pub fn resolve(
 ) -> Option<Endpoint> {
     let .Some(plan) = mapping.endpoint else { return .None }
     let with = Lookup { mapping, access, credential, environment }
+    let brings_base = credential.base_url is .Some(_) || gateway.credentials.entry(credential.config, "baseUrl") is .Some(_)
+    for setting in access.settings {
+        if setting.is_checked && !brings_base && picks_host(plan, setting.name) && look_up(setting.name, with) is .Some(value) && !fits(value, setting.shape) { return .None }
+    }
     let .Some(host) = first(plan.hosts, with, "") else { return .None }
     let reaches: Option<str> = if streaming && plan.streams is .Some(streams) { reached(streams, with, host) } else { reached(plan.urls, with, host) }
     let .Some(url) = reaches else { return .None }
@@ -239,6 +246,11 @@ priv fn fill(case: Case, with: Lookup, host: str) -> Option<str> {
         at = close + 1
     }
     (try out.into_str()).ok()
+}
+
+/// Whether the host depends on a setting. That of a mapping with a region of its own does not.
+priv fn picks_host(plan: Plan, name: str) -> bool {
+    plan.hosts.any { case => case.when.any { asked => asked.name == name } || (case.text is .Some(text) && text.contains("{$name}")) }
 }
 
 priv fn shape_of(name: str, with: Lookup) -> Shape {
@@ -449,6 +461,7 @@ pub fn parse_access(node: std.json.DocNode) -> Access fails { gateway.catalogue.
             settings.push(Setting {
                 name: field.key_str(),
                 shape: if shape == "label" { .Label } else if shape == "account" { .Account } else { .Any },
+                is_checked: field.value.get("checked") is .Some(_),
                 from,
             })
         }

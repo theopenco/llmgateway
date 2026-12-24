@@ -333,7 +333,7 @@ pub fn Reason.name(r: Reason) -> view str {
 }
 
 /// `isRetryableErrorType`.
-priv fn Reason.may_retry(r: Reason) -> bool { r is .UpstreamError | .GatewayError }
+pub fn Reason.may_retry(r: Reason) -> bool { r is .UpstreamError | .GatewayError }
 
 /// `getFinishReasonFromError`.
 pub fn reason_of(status: u64, text: [u8]) -> Reason {
@@ -617,14 +617,15 @@ pub fn missing_body() -> Failed {
 pub fn same_key_limit(variable: Option<str>) -> u64 {
     let raw = variable.clone() ?? ""
     let text = trimmed(raw)
-    let at: u64 = if text.len() > 0 && text[0] == '+' { 1 } else { 0 }
+    let is_negative = text.len() > 0 && text[0] == '-'
+    let at: u64 = if is_negative || (text.len() > 0 && text[0] == '+') { 1 } else { 0 }
     let start = at
     let n: u64 = 0
     while at < text.len() && text[at] >= '0' && text[at] <= '9' {
         n = std.num.min(n * 10 + (text[at] - '0').to_u64(), 1_000_000)
         at += 1
     }
-    if at > start { n } else { 2 }
+    if at > start && (n == 0 || !is_negative) { n } else { 2 }
 }
 
 /// A credential that failed on a route, by the route it failed on.
@@ -761,7 +762,8 @@ pub fn Run.exclude(mut run: Run, provider: str, location: Option<str>) {
     if !run.failed_routes.any({ route => route == key }) { run.failed_routes.push(key) }
 }
 
-priv fn Run.remember_key(mut run: Run, at: Situation) {
+/// Notes that the key in `at` was tried, or cannot be.
+pub fn Run.remember_key(mut run: Run, at: Situation) {
     let route = route_key(at.provider, at.location)
     if at.variable is .Some(_) { run.failed_keys.push(FailedKey { route: route.clone(), index: .Some(at.key_index), id: .None }) }
     if at.key_id is .Some(id) { run.failed_keys.push(FailedKey { route, index: .None, id: .Some(id.clone()) }) }

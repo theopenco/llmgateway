@@ -14,19 +14,53 @@ pub struct RedisConfig {
     pub db: u32 = 0,
 }
 
+/// How long to try to reach Postgres, how long a query may wait for a lock and run, and after how many
+/// failures in a row Postgres is left alone for how long. Zero is without a limit.
+@derive(Copy)
+pub struct Database {
+    pub connect_timeout_ms: u64 = 10_000,
+    pub lock_timeout_ms: u64 = 10_000,
+    pub statement_timeout_ms: u64 = 0,
+    /// How many connections there can be, how many of them stay when they are idle, and how long the others do.
+    pub most: u64 = 8,
+    pub least: u64 = 2,
+    pub idle_ms: u64 = 10_000,
+    pub failures: u64 = 5,
+    pub open_ms: u64 = 5_000,
+}
+
+/// What Postgres calls the sessions. Its names have at most 63 bytes.
+priv fn session_name() -> str needs { std.sys.Env } {
+    let name = std.sys.Env.var("DATABASE_APPLICATION_NAME") ?? ""
+    if name.is_empty() { name = "gateway-blood/${std.sys.Env.hostname() ?? ""}" }
+    std.text.from_utf8_lossy(std.bytes.of_str(name)[..std.num.min(name.len(), 63u64)])
+}
+
+/// What the plan "enterprise" is worth. TypeScript grants everything outside production, nothing without a
+/// licence, and only it can check the signature of one.
+@derive(Copy, Eq)
+pub enum Licence {
+    Everything,
+    Missing,
+    Unread,
+}
+
 pub struct Config {
     pub port: u16 = 4001,
     pub reactors: u64 = 1,
     pub backlog: i32 = 1024,
     pub redis: RedisConfig = RedisConfig {},
     pub database_url: str = "",
-    pub database_connections: u64 = 4,
+    pub database_name: str = "gateway/blood",
+    pub database: Database = Database {},
     /// Keyring for API key fingerprints, newest first.
     pub hash_secrets: Vec<str> = [],
     pub client_ip_header: str = "x-forwarded-for",
     pub log_queue: str,
     pub catalogue_path: str,
     pub max_inflight: u64 = 1000,
+    pub licence: Licence = .Missing,
+    pub hosted: bool = false,
     /// The TypeScript gateway that serves whatever this one does not.
     pub fallback: Option<http.Url> = .None,
     /// A forward proxy every provider is called through, with the whole URL in the request line.
@@ -36,8 +70,14 @@ pub struct Config {
     pub keep_alive_seconds: u64 = 620,
     /// How long clients may take to read the rest of their response after a stop signal.
     pub shutdown_grace_ms: u64 = 480_000,
-    /// PEM text of the file `NODE_EXTRA_CA_CERTS` names, for providers behind a private authority.
+    /// The same for WebSockets that are passed on.
+    pub realtime_grace_ms: u64 = 480_000,
+    /// PEM text of the file `NODE_EXTRA_CA_CERTS` names, for providers behind a private authority, and why it
+    /// could not be read.
     pub extra_authorities: Vec<u8> = [],
+    pub warning: Option<str> = .None,
+    /// Whether refused keys are noted in the process log.
+    pub logs_access: bool = true,
     /// Adds `x-gateway-path` to responses, for the parity harness.
     pub debug_path: bool = false,
     pub limits: gateway.limits.Settings,
@@ -55,19 +95,45 @@ pub struct Config {
     /// How often a request changes its provider, and how often it repeats a call with the same key.
     pub max_retries: u64 = 2,
     pub same_key_retries: u64,
-    /// How long a connection to a provider may take to open.
+    /// How long a connection to a provider may take to open, how long an unused one is kept unless the
+    /// provider says otherwise, and how long its address is used before it is looked up again.
     pub connect_timeout_ms: u64 = 10_000,
-    /// Whether traces that start here are marked as sampled.
-    pub samples: bool = false,
+    pub link_idle_ms: u64 = 60_000,
+    pub address_ms: u64 = 300_000,
+    /// How long the copies are kept that bridge an outage of Postgres.
+    pub mirror_seconds: u64 = 14_400,
+    /// The largest unfinished event of a stream.
+    pub stream_buffer_mb: u64 = 50,
+    /// Traces are marked as sampled below this, see [[gateway.ids.is_sampled]].
+    pub sampled_below: u64 = 0,
 }
 
 priv fn text(name: str) -> str needs { std.sys.Env } { (std.sys.Env.var(name) ?? "").trim() }
 
+/// A positive whole number, at most a trillion, so that no time overflows when it is counted in nanoseconds.
 priv fn number(name: str, fallback: u64) -> u64 needs { std.sys.Env } {
     let raw = text(name)
     if raw.is_empty() { return fallback }
     let n = std.num.parse_u64(raw) ?? 0
-    if n > 0 { n } else { fallback }
+    if n > 0 { std.num.min(n, 1_000_000_000_000u64) } else { fallback }
+}
+
+/// More than any trace id folds to.
+priv const ALL_TRACES: u64 = 0x1_0000_0000
+
+/// The share of all traces the variable asks for, `fallback` when it is no rate.
+priv fn sampled_below(name: str, fallback: u64) -> u64 needs { std.sys.Env } {
+    let raw = text(name)
+    // `parseFloat` reads as much of the text as is a number.
+    let end = raw.len()
+    while end > 0 {
+        if std.text.is_char_boundary(raw, end) && (try std.num.parse_f64(raw[..end])) is .Ok(rate) {
+            if !(rate >= 0.0 && rate <= 1.0) { return fallback }
+            return if rate == 1.0 { ALL_TRACES } else { (rate * 4_294_967_295.0).to_u64() }
+        }
+        end -= 1
+    }
+    fallback
 }
 
 priv fn port_number(name: str, fallback: u16) -> u16 needs { std.sys.Env } {
@@ -75,28 +141,83 @@ priv fn port_number(name: str, fallback: u16) -> u16 needs { std.sys.Env } {
     if n < 65_536 { n.to_u16() } else { fallback }
 }
 
-/// `host:port` as an address, asking DNS unless `host` is a literal.
-pub fn resolve(host: str, port: u16) -> std.sys.SocketAddr needs { std.sys.Dns } fails { Startup } {
+/// The address `host` stands for by itself, without asking DNS.
+pub fn literal(host: str, port: u16) -> Option<std.sys.SocketAddr> {
     let name = if host == "localhost" { "127.0.0.1" } else { host }
-    if (try std.sys.SocketAddr.parse_ip(name, port)) is .Ok(addr) { return addr }
-    let found: Vec<std.sys.SocketAddr> = try {
-        std.sys.SocketAddr.from_dns(std.sys.Dns.resolve(name)?, port)?
-    } catch {
-        _ => fail Startup { message: "cannot resolve $host" },
-    }
-    for addr in found {
-        if addr.is_v4() { return addr }
-    }
-    if !found.is_empty() { return found[0] }
-    fail Startup { message: "$host has no address" }
+    (try std.sys.SocketAddr.parse_ip(name, port)).ok()
 }
 
+/// The addresses DNS has for `host`, those of IPv4 first. None when it has no answer.
+pub fn resolve(host: str, port: u16) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } {
+    let found: Vec<std.sys.SocketAddr> = try { std.sys.SocketAddr.from_dns(std.sys.Dns.resolve(host)?, port)? } catch { _ => return [] }
+    let sorted: Vec<std.sys.SocketAddr> = []
+    for addr in found { if addr.is_v4() { sorted.push(addr) } }
+    for addr in found { if !addr.is_v4() { sorted.push(addr) } }
+    sorted
+}
+
+/// `DATABASE_URL` as TypeScript's `pg` reads it: TLS only if it asks for it, then with a certificate that is
+/// checked, and no objection to a parameter it does not know.
+priv fn database_url(raw: str) -> str {
+    let at = std.text.find_byte_in(raw, 0, raw.len(), '?')
+    let mode: str = "disable"
+    let rest: str = ""
+    if at < raw.len() {
+        let query: str = raw[(at + 1)..].clone()
+        for part in query.split("&") {
+            if part == "ssl=true" || part == "ssl=1" || (part.starts_with("sslmode=") && part != "sslmode=disable") { mode = "require" }
+            if part.starts_with("options=") || part.starts_with("connect_timeout=") { rest.push("&$part") }
+        }
+    }
+    "${raw[..at]}?sslmode=$mode$rest"
+}
+
+/// Settings TypeScript reads with `Number`, and those of them that may be zero, which an empty text is as well.
+priv const NUMBERS: [str; 25] = [
+    "AI_STREAMING_TIMEOUT_MS", "AI_TIMEOUT_MS", "DATABASE_CONNECTION_TIMEOUT_MS", "DATABASE_IDLE_TIMEOUT_MS",
+    "DATABASE_LOCK_TIMEOUT_MS", "DATABASE_POOL_MAX", "DATABASE_POOL_MIN", "DATABASE_STATEMENT_TIMEOUT_MS",
+    "DB_CIRCUIT_FAILURE_THRESHOLD", "DB_CIRCUIT_OPEN_MS", "GATEWAY_MAX_INFLIGHT_REQUESTS", "GATEWAY_PORT",
+    "GATEWAY_TIMEOUT_MS", "KEEP_ALIVE_TIMEOUT_S", "LISTEN_BACKLOG", "MAX_STREAMING_BUFFER_MB", "PORT", "REDIS_DB", "REDIS_PORT",
+    "REALTIME_SHUTDOWN_GRACE_PERIOD_MS", "SHUTDOWN_GRACE_PERIOD_MS", "SWR_STALE_TTL_SECONDS",
+    "UPSTREAM_CONNECT_TIMEOUT_MS", "UPSTREAM_DNS_CACHE_TTL_MS", "UPSTREAM_KEEPALIVE_TIMEOUT_MS",
+]
+priv const ZEROES: [str; 3] = ["UPSTREAM_CONNECT_TIMEOUT_MS", "UPSTREAM_DNS_CACHE_TTL_MS", "UPSTREAM_KEEPALIVE_TIMEOUT_MS"]
+
+/// The first of [[NUMBERS]] that JavaScript reads and [[number]] does not, such as `1e3`, or that is more than a
+/// timer of Node.js takes.
+priv fn odd_number() -> Option<str> needs { std.sys.Env } {
+    for name in NUMBERS {
+        let .Some(raw) = std.sys.Env.var(name) else { continue }
+        let written = raw.trim()
+        let has_digits_only = !written.is_empty()
+        for c in std.bytes.of_str(written) { has_digits_only = has_digits_only && c >= '0' && c <= '9' }
+        let n = if has_digits_only { std.num.parse_u64(written) ?? std.u64.MAX } else { 0 }
+        let is_zero = written.is_empty() || (has_digits_only && n == 0)
+        let is_number = has_digits_only || (try std.num.parse_f64(written)) is .Ok(_) || written.starts_with("0x") || written.starts_with("0b") || written.starts_with("0o")
+        if (is_zero && ZEROES.any { known => known == name }) || (is_number && !(has_digits_only && n <= 2_147_483_647)) { return .Some(name.clone()) }
+    }
+    .None
+}
+
+/// From here on `GATEWAY_TIMEOUT_MS` makes no difference to streams.
+priv const MOST_GATEWAY_MS: u64 = 1_500_000
+
 priv fn unported() -> Option<str> needs { std.sys.Env } {
+    if odd_number() is .Some(name) { return .Some(name) }
+    // Four fifths of it are the limit for streams, and no timer of Node.js takes a fraction.
+    let whole = number("GATEWAY_TIMEOUT_MS", MOST_GATEWAY_MS)
+    if whole < MOST_GATEWAY_MS && whole % 5 != 0 && number("AI_STREAMING_TIMEOUT_MS", 0) == 0 { return .Some("GATEWAY_TIMEOUT_MS") }
+    // A certificate of its own for Postgres, or one that is not checked.
+    let url = text("DATABASE_URL")
+    if ["sslrootcert=", "sslcert=", "sslkey=", "sslmode=no-verify"].any({ known => url.contains(known) }) { return .Some("DATABASE_URL") }
     let filter = text("LLM_CONTENT_FILTER_MODE")
     if filter == "monitor" || filter == "enabled" || filter == "openai" { return .Some("LLM_CONTENT_FILTER_MODE") }
     let area = text("GATEWAY_REGION")
     if !area.is_empty() && area != "us" { return .Some("GATEWAY_REGION") }
     if text("FORCE_DEBUG_MODE") == "true" { return .Some("FORCE_DEBUG_MODE") }
+    if !text("GATEWAY_CORS_ORIGINS").is_empty() { return .Some("GATEWAY_CORS_ORIGINS") }
+    let checks = std.text.ascii_lower_str(text("GATEWAY_KEY_CHECK_LIMITS"))
+    if checks == "monitor" || checks == "enforce" { return .Some("GATEWAY_KEY_CHECK_LIMITS") }
     if text("BILL_CANCELLED_REQUESTS") == "false" { return .Some("BILL_CANCELLED_REQUESTS") }
     if text("UPSTREAM_TLS_POST_QUANTUM_ONLY") == "true" { return .Some("UPSTREAM_TLS_POST_QUANTUM_ONLY") }
     if text("HOSTED") != "true" && !text("LLMGATEWAY_ENTERPRISE_LICENSE").is_empty() { return .Some("LLMGATEWAY_ENTERPRISE_LICENSE") }
@@ -107,12 +228,16 @@ priv fn unported() -> Option<str> needs { std.sys.Env } {
 priv fn provider_variables() -> gateway.credentials.Environment needs { std.sys.Env } {
     let found = gateway.credentials.Environment.new()
     for (name, value) in std.sys.Env.vars() { found.add(name, value) }
+    // TypeScript takes the project from the account at start.
+    if (std.sys.Env.var("LLM_VERTEX_ANTHROPIC_PROJECT") ?? "").is_empty() && gateway.gcp.project_of(std.sys.Env.var("LLM_VERTEX_ANTHROPIC_SERVICE_ACCOUNT_JSON") ?? "") is .Some(project) {
+        found.add("LLM_VERTEX_ANTHROPIC_PROJECT", project)
+    }
     found
 }
 
 /// Reads the whole configuration, naming the first setting that makes serving impossible.
 pub fn load() -> Config needs { std.sys.Env, std.sys.Fs } fails { Startup } {
-    let node_env = text("NODE_ENV")
+    let node_env = std.sys.Env.var("NODE_ENV") ?? "undefined"
     let secrets = gateway.auth.hash_secrets(text("GATEWAY_API_KEY_HASH_SECRET"))
     if secrets.is_empty() {
         if node_env == "production" {
@@ -145,14 +270,18 @@ pub fn load() -> Config needs { std.sys.Env, std.sys.Fs } fails { Startup } {
         }
     }
     let extra_path = text("NODE_EXTRA_CA_CERTS")
+    let warning: Option<str> = .None
     let extra_authorities: Vec<u8> = if extra_path.is_empty() {
         []
     } else {
-        std.sys.Fs.read(extra_path) catch { e => fail Startup { message: "cannot read NODE_EXTRA_CA_CERTS at $extra_path: $e" } }
+        std.sys.Fs.read(extra_path) catch {
+            e => {
+                warning = .Some("cannot read NODE_EXTRA_CA_CERTS at $extra_path: $e")
+                []
+            },
+        }
     }
-    let gateway_ms = number("GATEWAY_TIMEOUT_MS", 1_500_000)
-    let streaming_default = std.num.min(1_200_000u64, gateway_ms / 5 * 4)
-    let env_name = if node_env.is_empty() { "undefined" } else { node_env }
+    let streaming_default = std.num.min(number("GATEWAY_TIMEOUT_MS", MOST_GATEWAY_MS), MOST_GATEWAY_MS) / 5 * 4
     Config {
         port: port_number("GATEWAY_PORT", port_number("PORT", 4001)),
         reactors: number("GATEWAY_REACTORS", 1),
@@ -160,23 +289,38 @@ pub fn load() -> Config needs { std.sys.Env, std.sys.Fs } fails { Startup } {
         redis: RedisConfig {
             host: if text("REDIS_HOST").is_empty() { "localhost" } else { text("REDIS_HOST") },
             port: port_number("REDIS_PORT", 6379),
-            password: text("REDIS_PASSWORD"),
+            password: std.sys.Env.var("REDIS_PASSWORD") ?? "",
             db: number("REDIS_DB", 0).to_u32(),
         },
-        database_url: text("DATABASE_URL"),
-        database_connections: number("DATABASE_POOL_MAX", 4),
+        database_url: database_url(text("DATABASE_URL")),
+        database_name: session_name(),
+        database: Database {
+            connect_timeout_ms: number("DATABASE_CONNECTION_TIMEOUT_MS", 10_000),
+            lock_timeout_ms: if text("DATABASE_LOCK_TIMEOUT_MS") == "0" { 0 } else { number("DATABASE_LOCK_TIMEOUT_MS", 10_000) },
+            statement_timeout_ms: number("DATABASE_STATEMENT_TIMEOUT_MS", 0),
+            most: number("DATABASE_POOL_MAX", 8),
+            least: number("DATABASE_POOL_MIN", 2),
+            idle_ms: number("DATABASE_IDLE_TIMEOUT_MS", 10_000),
+            failures: number("DB_CIRCUIT_FAILURE_THRESHOLD", 5),
+            open_ms: number("DB_CIRCUIT_OPEN_MS", 5_000),
+        },
         hash_secrets: secrets,
         client_ip_header: if header.is_empty() { "x-forwarded-for" } else { header },
-        log_queue: "log_queue_$env_name",
+        log_queue: "log_queue_$node_env",
         catalogue_path: if text("GATEWAY_CATALOGUE").is_empty() { "catalogue.json" } else { text("GATEWAY_CATALOGUE") },
         max_inflight: number("GATEWAY_MAX_INFLIGHT_REQUESTS", 1000),
+        licence: if node_env != "production" { .Everything } else if text("LLMGATEWAY_ENTERPRISE_LICENSE").is_empty() { .Missing } else { .Unread },
+        hosted: text("HOSTED") == "true",
         fallback,
         provider_proxy,
         plain_timeout_ms: number("AI_TIMEOUT_MS", 600_000),
         streaming_timeout_ms: number("AI_STREAMING_TIMEOUT_MS", streaming_default),
-        keep_alive_seconds: number("KEEP_ALIVE_TIMEOUT_S", 620),
+        keep_alive_seconds: std.num.min(number("KEEP_ALIVE_TIMEOUT_S", 620), 1_000_000_000u64),
         shutdown_grace_ms: number("SHUTDOWN_GRACE_PERIOD_MS", 480_000),
+        realtime_grace_ms: number("REALTIME_SHUTDOWN_GRACE_PERIOD_MS", number("SHUTDOWN_GRACE_PERIOD_MS", 480_000)),
         extra_authorities,
+        warning,
+        logs_access: text("GATEWAY_API_ACCESS_LOG") != "false",
         debug_path: text("GATEWAY_DEBUG_PATH") == "1",
         limits: gateway.limits.settings { name => std.sys.Env.var(name) },
         unported: unported(),
@@ -186,6 +330,10 @@ pub fn load() -> Config needs { std.sys.Env, std.sys.Fs } fails { Startup } {
         base_urls: gateway.credentials.takes_base_urls(std.sys.Env.var("ALLOW_PROVIDER_BASE_URL_OVERRIDE"), std.sys.Env.var("HOSTED")),
         same_key_retries: gateway.retry.same_key_limit(std.sys.Env.var("SAME_KEY_MAX_RETRIES")),
         connect_timeout_ms: number("UPSTREAM_CONNECT_TIMEOUT_MS", 10_000),
-        samples: text("OTEL_SAMPLE_RATE") != "0",
+        link_idle_ms: number("UPSTREAM_KEEPALIVE_TIMEOUT_MS", 60_000),
+        address_ms: if text("UPSTREAM_DNS_CACHE_TTL_MS") == "0" { 1_000 } else { number("UPSTREAM_DNS_CACHE_TTL_MS", 300_000) },
+        mirror_seconds: number("SWR_STALE_TTL_SECONDS", 14_400),
+        stream_buffer_mb: number("MAX_STREAMING_BUFFER_MB", 50),
+        sampled_below: std.num.max(sampled_below("OTEL_SAMPLE_RATE", ALL_TRACES), sampled_below("OTEL_ERROR_SAMPLE_RATE", 0)),
     }
 }

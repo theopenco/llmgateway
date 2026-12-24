@@ -439,7 +439,8 @@ pub fn raw(body: [u8]) -> Raw {
         found.messages_json = storable(json)
     }
     let identifier = text_at(root, "safety_identifier")
-    if !is_present(root, "safety_identifier") { identifier = text_at(root, "user") }
+    let is_dropped = deep && root.get("safety_identifier") is .Some(node) && (node.is_object() || node.is_array())
+    if is_dropped || !is_present(root, "safety_identifier") { identifier = text_at(root, "user") }
     if identifier is .Some(text) && !text.is_empty() && text.char_count() <= MAX_IDENTIFIER {
         found.safety_identifier = .Some(without_nul(text))
     }
@@ -504,6 +505,10 @@ pub struct Request {
     pub inference_location: Option<view str> = .None,
     /// The headers of the request window, if it let the request in.
     pub rate: Option<gateway.limits.RateHeaders> = .None,
+    /// Whether a refused key is noted in the process log (`GATEWAY_API_ACCESS_LOG`), and what goes with it.
+    pub logs_access: bool = true,
+    pub client_ip: Option<view str> = .None,
+    pub began_ms: i64 = 0,
     /// Required for a refusal that chat.ts logs itself (`logged` is set), unused for others: the request as
     /// chat.ts understood it. Status, texts, reason, carrier and time are filled in here.
     pub understood: Option<gateway.log_entry.Rejection> = .None,
@@ -540,6 +545,8 @@ priv enum Stage {
 pub struct Leaving {
     pub refusal: gateway.auth.Refusal,
     priv stage: Stage = .Hit,
+    /// Whose key the access log names.
+    priv caller: Option<gateway.rows.LoggedKey> = .None,
     priv key: Option<gateway.rows.LoggedKey> = .None,
     priv project: Option<gateway.rows.LoggedProject> = .None,
     priv organization: gateway.rows.LoggedOrganization = gateway.rows.LoggedOrganization {},
@@ -559,9 +566,7 @@ pub fn Leaving.next(mut l: Leaving, about: Request, log_queue: str, now_ms: i64)
         }
     }
     if l.stage is .AccessLog {
-        if (l.refusal.status == 401 || l.refusal.status == 403) && about.hashes.len() > 0 {
-            return .Read(gateway.queries.api_key(about.hashes))
-        }
+        if l.is_noted(about) && about.hashes.len() > 0 { return .Read(gateway.queries.api_key(about.hashes)) }
         l.stage = .Key
     }
     if l.stage is .Key {
@@ -601,7 +606,10 @@ pub fn Leaving.next(mut l: Leaving, about: Request, log_queue: str, now_ms: i64)
 /// The rows [[next]] asked for.
 pub fn Leaving.rows(mut l: Leaving, about: Request, rows: std.json.DocNode) {
     match l.stage {
-        .AccessLog => l.stage = .Key,
+        .AccessLog => {
+            l.caller = gateway.rows.logged_key(rows)
+            l.stage = .Key
+        },
         .Key => {
             l.key = gateway.rows.logged_key(rows)
             l.stage = if l.key.is_some() { .Project } else { .Answer }
@@ -637,6 +645,29 @@ pub fn Leaving.failed(mut l: Leaving) {
         .Carrier => .Row,
         _ => .Answer,
     }
+}
+
+priv fn Leaving.is_noted(l: Leaving, about: Request) -> bool { about.logs_access && (l.refusal.status == 401 || l.refusal.status == 403) }
+
+/// Appends the line `apiAccessLogMiddleware` writes about a refused key, by which somebody who tries keys
+/// can be traced. An unknown key leaves nothing else.
+pub fn Leaving.push_access(l: Leaving, mut out: std.bytes.Bytes, about: Request, now_ms: i64) {
+    if !l.is_noted(about) { return }
+    out.push_str("{\"severity\":\"INFO\",\"level\":30,\"time\":$now_ms,\"name\":\"llmgateway\",\"traceId\":\"${about.trace_id}\",\"method\":\"POST\",\"path\":\"/v1/chat/completions\",\"status\":${l.refusal.status},\"durationMs\":${now_ms - about.began_ms}")
+    if l.caller is .Some(key) {
+        out.push_str(",\"apiKeyId\":")
+        gateway.js.push_str(mut out, key.id)
+        out.push_str(",\"projectId\":")
+        gateway.js.push_str(mut out, key.project_id)
+    } else {
+        out.push_str(",\"apiKeyId\":null,\"projectId\":null")
+        if about.hashes.len() > 0 { out.push_str(",\"keyFingerprint\":\"${about.hashes[0][..16]}\"") }
+    }
+    out.push_str(",\"clientIp\":")
+    if about.client_ip is .Some(ip) { gateway.js.push_str(mut out, ip) } else { out.push_str("null") }
+    out.push_str(",\"userAgent\":")
+    if about.user_agent is .Some(agent) { gateway.js.push_str(mut out, agent[..std.num.min(agent.len(), 200)]) } else { out.push_str("null") }
+    out.push_str(",\"msg\":\"Gateway API request\"}\n")
 }
 
 /// The model whose routing settings the row records, as the row names it.

@@ -25,6 +25,8 @@ pub enum Cause {
     Untrusted,
     /// The connection ended while it was being secured.
     Unsecured,
+    /// The provider answered 407, which `fetch` takes for a proxy's.
+    Proxied,
 }
 
 /// Where a connection was to go, for the errors that say so.
@@ -81,6 +83,7 @@ priv fn node_error(cause: Cause, before_head: bool, peer: Peer) -> (str, str) {
             "Error: self-signed certificate; if the root CA is installed locally, try running Node.js with --use-system-ca (code: DEPTH_ZERO_SELF_SIGNED_CERT)",
         ),
         .Unsecured => ("ECONNRESET", "Error: Client network socket disconnected before secure TLS connection was established (code: ECONNRESET)"),
+        .Proxied => ("", "Error: "),
         _ => ("UND_ERR_SOCKET", "SocketError: other side closed (code: UND_ERR_SOCKET)"),
     }
 }
@@ -185,7 +188,7 @@ pub fn status_text(status: u64) -> view str {
 }
 
 /// `redactedProviderErrorText`.
-priv fn redacted(status: u64) -> str {
+pub fn redacted(status: u64) -> str {
     let name = status_text(status)
     if name.is_empty() { "Upstream provider error ($status)" } else { "Upstream provider error ($status $name)" }
 }
@@ -681,7 +684,7 @@ priv fn end_of(s: gateway.stream.Stream) -> (u64, str) {
 /// Appends the event for a stream that broke after its first event, and the final `[DONE]`.
 pub fn push_event(cause: Cause, mut s: gateway.stream.Stream, mut out: std.bytes.Bytes, stealth: bool = false) {
     if cause is .Content {
-        gateway.stream.push_failure(mut s, mut out)
+        gateway.stream.push_failure(mut s, mut out, stealth)
         return
     }
     let json = std.bytes.Bytes.with_capacity(320)

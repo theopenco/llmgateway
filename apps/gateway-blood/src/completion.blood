@@ -143,31 +143,36 @@ pub fn printed(node: std.json.DocNode) -> str {
 }
 
 priv fn push_reordered(mut out: std.bytes.Bytes, node: std.json.DocNode) {
-    let indexes: Vec<u64> = []
+    // Every key once, where it came first, with its last value.
     let names: Vec<str> = []
+    let values = std.bytes.Bytes.with_capacity(256)
+    let spans: Vec<(u64, u64)> = []
+    let places = Map.new<str, u64>()
+    let numbered: Vec<(u64, u64)> = []
+    let named: Vec<u64> = []
     let fields = node.fields()
     while fields.next(node) is .Some(field) {
-        if array_index(field.key()) is .Some(index) {
-            if !indexes.contains(index) { indexes.push(index) }
-        } else {
-            let name = field.key_str()
-            if !names.contains(name) { names.push(move name) }
+        let from = values.len()
+        push_value(mut values, field.value)
+        let name = field.key_str()
+        if places.lookup_str(name) is .Some(place) {
+            spans[place] = (from, values.len())
+            continue
         }
+        let place = names.len()
+        if array_index(field.key()) is .Some(index) { numbered.push((index, place)) } else { named.push(place) }
+        places.insert(name.clone(), place)
+        names.push(move name)
+        spans.push((from, values.len()))
     }
-    indexes.sort()
+    numbered.sort_by_key { entry => entry.0 }
+    let order: Vec<u64> = []
+    for (_, place) in numbered { order.push(place) }
+    for place in named { order.push(place) }
     let first = true
-    for index in indexes {
-        let name: str = ""
-        name.push_u64(index)
-        push_last(mut out, node, name, mut first)
-    }
-    for name in names { push_last(mut out, node, name, mut first) }
-}
-
-priv fn push_last(mut out: std.bytes.Bytes, node: std.json.DocNode, name: str, mut first: bool) {
-    if node.get(name) is .Some(value) {
-        push_key(mut out, name, mut first)
-        push_value(mut out, value)
+    for place in order {
+        push_key(mut out, names[place], mut first)
+        out.push_bytes(values.view_of()[spans[place].0..spans[place].1])
     }
 }
 
@@ -192,37 +197,49 @@ priv fn array_index(key: [u8]) -> Option<u64> {
 
 /// Whether an object's keys keep their source order in JavaScript.
 pub fn is_regular(node: std.json.DocNode) -> bool {
+    let fields = node.fields()
+    while fields.next(node) is .Some(field) { if array_index(field.key()) is .Some(_) { return false } }
+    !repeats_keys(node)
+}
+
+/// Above this number of keys comparing each with all before it takes too long.
+priv const MANY_KEYS: u64 = 32
+
+priv fn repeats_keys(node: std.json.DocNode) -> bool {
+    let is_wide = node.len() > MANY_KEYS
+    let known = Map.new<str, bool>()
     let outer = node.fields()
     let seen: u64 = 0
     while outer.next(node) is .Some(field) {
-        let key = field.key()
-        if array_index(key) is .Some(_) { return false }
+        if is_wide {
+            let name = field.key_str()
+            if known.contains_str(name) { return true }
+            known.insert(move name, true)
+            continue
+        }
         let inner = node.fields()
         for _i in 0..seen {
-            if inner.next(node) is .Some(earlier) && std.bytes.eq(earlier.key(), key) { return false }
+            if inner.next(node) is .Some(earlier) && std.bytes.eq(earlier.key(), field.key()) { return true }
         }
         seen += 1
     }
-    true
+    false
 }
 
 /// Whether an object's keys stand in the order JavaScript gives them, each of them once.
-priv fn is_ordered(node: std.json.DocNode) -> bool {
-    if is_regular(node) { return true }
+pub fn is_ordered(node: std.json.DocNode) -> bool {
     let previous: Option<u64> = .None
-    let names: Vec<str> = []
+    let saw_name = false
     let fields = node.fields()
     while fields.next(node) is .Some(field) {
         if array_index(field.key()) is .Some(index) {
-            if !names.is_empty() || (previous is .Some(last) && last >= index) { return false }
+            if saw_name || (previous is .Some(last) && last >= index) { return false }
             previous = .Some(index)
         } else {
-            let name = field.key_str()
-            if names.contains(name) { return false }
-            names.push(move name)
+            saw_name = true
         }
     }
-    true
+    !repeats_keys(node)
 }
 
 /// Whether that holds for every object in `node`. One that is not can be made so by printing it with
@@ -273,6 +290,30 @@ pub fn count(node: std.json.DocNode, key: str) -> Option<u64> fails { Fault } {
     .Some(x.to_u64())
 }
 
+/// [[count]], and in a stream always an answer: nobody can take it over once its first event is out.
+/// There a fraction is rounded, a negative count is zero, digits in quotes are a number, and anything
+/// else counts as missing, so it is estimated. TypeScript computes with the fraction, and with whatever
+/// JavaScript makes of the rest.
+pub fn count_in(node: std.json.DocNode, key: str, streamed: bool) -> Option<u64> fails { Fault } {
+    if !streamed { return count(node, key)? }
+    let .Some(value) = node.get(key) else { return .None }
+    if value.as_str_bytes() is .Some(text) { return digits_in(text) }
+    if !value.is_number() { return .None }
+    let x = value.as_f64() ?? std.f64.INFINITY
+    if x < 0.0 || value.raw_bytes()[0] == '-' { return .Some(0) }
+    .Some(if x < 9_007_199_254_740_991.0 { (x + 0.5).to_u64() } else { 9_007_199_254_740_991 })
+}
+
+priv fn digits_in(text: [u8]) -> Option<u64> {
+    if text.len() == 0 || text.len() > 15 { return .None }
+    let n: u64 = 0
+    for c in text {
+        if c < '0' || c > '9' { return .None }
+        n = n * 10 + (c - '0').to_u64()
+    }
+    .Some(n)
+}
+
 /// Bytes of the whitespace character JavaScript's `trim` and `\s` see at the start of `s`, else 0.
 pub fn space_at(s: [u8]) -> u64 {
     if s.len() == 0 { return 0 }
@@ -309,16 +350,19 @@ pub fn trimmed_end(s: [u8]) -> [u8] from { s } {
     s[..end]
 }
 
-/// `s.trim()` in JavaScript.
-pub fn trimmed(s: [u8]) -> [u8] from { s } {
+/// `s.trimStart()` in JavaScript.
+pub fn trimmed_start(s: [u8]) -> [u8] from { s } {
     let from: u64 = 0
     while from < s.len() {
         let width = space_at(s[from..])
         if width == 0 { break }
         from += width
     }
-    trimmed_end(s[from..])
+    s[from..]
 }
+
+/// `s.trim()` in JavaScript.
+pub fn trimmed(s: [u8]) -> [u8] from { s } { trimmed_end(trimmed_start(s)) }
 
 // ---------------------------------------------------------------------------
 // Finish reasons, tokens and tiers
@@ -434,21 +478,21 @@ pub fn Tier.name(t: Tier) -> Option<str> {
 /// The counts in the `usage` object of a stream event, or of a whole answer (`extractTokenUsage`,
 /// `parseProviderResponse`). Reasoning that the upstream reported beside the completion is added to it.
 pub fn read_usage(usage: std.json.DocNode, traits: gateway.types.Traits, streamed: bool) -> gateway.types.Usage fails { Fault } {
-    if !usage.is_object() { fail .Unsupported }
-    let prompt_details = details(usage, "prompt_tokens_details")?
-    let completion_details = details(usage, "completion_tokens_details")?
+    if !usage.is_object() && !streamed { fail .Unsupported }
+    let prompt_details = details(usage, "prompt_tokens_details", streamed)?
+    let completion_details = details(usage, "completion_tokens_details", streamed)?
     if streamed && traits.adds_orchestration { return pooled_usage(usage, prompt_details, completion_details)? }
-    let prompt = count(usage, "prompt_tokens")?
-    let completion = count(usage, "completion_tokens")?
-    let total = count(usage, "total_tokens")?
-    let reasoning = count(usage, "reasoning_tokens")?
-    if reasoning is .None && completion_details is .Some(found) { reasoning = count(found, "reasoning_tokens")? }
+    let prompt = count_in(usage, "prompt_tokens", streamed)?
+    let completion = count_in(usage, "completion_tokens", streamed)?
+    let total = count_in(usage, "total_tokens", streamed)?
+    let reasoning = count_in(usage, "reasoning_tokens", streamed)?
+    if reasoning is .None && completion_details is .Some(found) { reasoning = count_in(found, "reasoning_tokens", streamed)? }
     let cached: Option<u64> = .None
     let written: Option<u64> = .None
     if prompt_details is .Some(found) {
-        cached = count(found, "cached_tokens")?
+        cached = count_in(found, "cached_tokens", streamed)?
         if streamed || !traits.ignores_cache_writes {
-            written = count(found, if traits.reads_cache_creation { "cache_creation_input_tokens" } else { "cache_write_tokens" })?
+            written = count_in(found, if traits.reads_cache_creation { "cache_creation_input_tokens" } else { "cache_write_tokens" }, streamed)?
         }
     }
     if written is .Some(0) { written = .None }
@@ -473,19 +517,19 @@ pub fn with_reasoning(prompt: Option<u64>, completion: Option<u64>, reasoning: O
 
 /// A stream's usage from a provider that runs a pool of agents behind the answer and bills for them.
 priv fn pooled_usage(usage: std.json.DocNode, prompt_details: Option<std.json.DocNode>, completion_details: Option<std.json.DocNode>) -> gateway.types.Usage fails { Fault } {
-    let prompt = count(usage, "prompt_tokens")? ?? 0
+    let prompt = count_in(usage, "prompt_tokens", true)? ?? 0
     let cached: u64 = 0
     if prompt_details is .Some(found) {
-        prompt += count(found, "orchestration_input_tokens")? ?? 0
-        cached = (count(found, "cached_tokens")? ?? 0) + (count(found, "orchestration_input_cached_tokens")? ?? 0)
+        prompt += count_in(found, "orchestration_input_tokens", true)? ?? 0
+        cached = (count_in(found, "cached_tokens", true)? ?? 0) + (count_in(found, "orchestration_input_cached_tokens", true)? ?? 0)
     }
-    let completion = count(usage, "completion_tokens")? ?? 0
+    let completion = count_in(usage, "completion_tokens", true)? ?? 0
     let reasoning: Option<u64> = .None
     if completion_details is .Some(found) {
-        completion += count(found, "orchestration_output_tokens")? ?? 0
-        reasoning = count(found, "reasoning_tokens")?
+        completion += count_in(found, "orchestration_output_tokens", true)? ?? 0
+        reasoning = count_in(found, "reasoning_tokens", true)?
     }
-    let total = count(usage, "total_tokens")? ?? prompt + completion
+    let total = count_in(usage, "total_tokens", true)? ?? prompt + completion
     gateway.types.Usage {
         prompt_tokens: .Some(prompt)
         completion_tokens: with_reasoning(.Some(prompt), .Some(completion), reasoning, .Some(total))
@@ -495,9 +539,12 @@ priv fn pooled_usage(usage: std.json.DocNode, prompt_details: Option<std.json.Do
     }
 }
 
-priv fn details(usage: std.json.DocNode, key: str) -> Option<std.json.DocNode> from { usage } fails { Fault } {
+priv fn details(usage: std.json.DocNode, key: str, streamed: bool) -> Option<std.json.DocNode> from { usage } fails { Fault } {
     let .Some(found) = present(usage, key) else { return .None }
-    if !found.is_object() { fail .Unsupported }
+    if !found.is_object() {
+        if streamed { return .None }
+        fail .Unsupported
+    }
     .Some(found)
 }
 
@@ -660,7 +707,7 @@ priv struct Asked {
 /// again. An answer that is empty or that ended in failure is read like any other; [[judge]] tells.
 pub fn read_answer(body: [u8], req: gateway.types.ChatRequest, route: gateway.types.Route, now_ms: i64, seed: u64 = 0) -> Reply fails { Fault } {
     if !(route.mapping.wire is .OpenAi) {
-        let reply = gateway.wire.read(body, route, now_ms, seed)?
+        let reply = read_translated(body, route, now_ms, seed)?
         if should_heal(req, route) { heal(mut reply) }
         return move reply
     }
@@ -676,7 +723,56 @@ pub fn read_answer(body: [u8], req: gateway.types.ChatRequest, route: gateway.ty
 }
 
 /// [[read_answer]] without what depends on the request.
-pub fn read(body: [u8], traits: gateway.types.Traits) -> Reply fails { Fault } { read_body(body, traits, Asked {})? }
+pub fn read(body: [u8], traits: gateway.types.Traits, now_ms: i64 = 0) -> Reply fails { Fault } { read_body(body, traits, Asked { now_ms })? }
+
+/// An answer in another API that has an `error`, which is one if a content filter's.
+pub fn read_blocked(body: [u8], root: std.json.DocNode, traits: gateway.types.Traits, now_ms: i64) -> Reply fails { Fault } {
+    let .Some(json) = blocked_answer(root, false, now_ms)? else { fail .Error }
+    let reply = read(json, traits, now_ms)?
+    reply.body_length = gateway.js.utf16_len(body)
+    reply
+}
+
+/// An answer in another API than chat completions.
+priv fn read_translated(body: [u8], route: gateway.types.Route, now_ms: i64, seed: u64, is_marked: bool = false) -> Reply fails { Fault } {
+    match try gateway.wire.read(body, route, now_ms, seed, is_marked) {
+        .Ok(reply) => {
+            if !route.mapping.reasoning { answer_with_thought(mut reply) }
+            return move reply
+        },
+        .Err(fault) => if fault != .Malformed { fail fault },
+    }
+    if is_marked { fail .Malformed }
+    if repaired(body) is .Some(text) { return read_translated(text, route, now_ms, seed)? }
+    if !gateway.heal.is_json(body) || (try std.json.Doc.parse_bytes_with(body, STRICT)).is_ok() { fail .Malformed }
+    // JSON that cannot be read has half a character in it, or it nests deeper than Blood reads.
+    let marked = gateway.halves.mark(body)
+    if (try std.json.Doc.parse_bytes_with(marked, STRICT)).is_err() { fail .Unsupported }
+    let reply = read_translated(marked, route, now_ms, seed, true)?
+    join_halves(mut reply, body)
+    reply
+}
+
+/// Without any text, what a model thought that is not known to reason is its answer.
+priv fn answer_with_thought(mut r: Reply) {
+    if (r.content ?? "") != "" || (r.reasoning ?? "") == "" { return }
+    r.new_content = r.reasoning.clone()
+    r.content = std.mem.take(mut r.reasoning)
+    r.reasoning_tokens = shown_reasoning_tokens(r.usage.reasoning_tokens, 0)
+}
+
+/// Completes a reply read from [[gateway.halves.mark]]ed JSON. `body` is what the provider sent.
+priv fn join_halves(mut r: Reply, body: [u8]) {
+    r.has_halves = true
+    r.body_length = gateway.js.utf16_len(body)
+    if r.content is .Some(text) { r.content = .Some(gateway.halves.joined(text)) }
+    if std.mem.take(mut r.reasoning) is .Some(text) {
+        r.reasoning = .Some(gateway.halves.joined(text))
+        r.reasoning_tokens = shown_reasoning_tokens(r.usage.reasoning_tokens, gateway.halves.len(text))
+        r.halved_reasoning = .Some(move text)
+    }
+    if r.tool_calls is .Some(text) { r.tool_calls = .Some(gateway.halves.joined(text)) }
+}
 
 pub fn asks_for_json(req: gateway.types.ChatRequest) -> bool {
     req.response_format_type == "json_object" || req.response_format_type == "json_schema"
@@ -729,14 +825,7 @@ priv fn read_body(body: [u8], traits: gateway.types.Traits, asked: Asked) -> Rep
             let marked = gateway.halves.mark(body)
             if (try std.json.Doc.parse_bytes_with(marked, STRICT)).is_err() { fail .Unsupported }
             let reply = read_body(marked, traits, asked)?
-            reply.has_halves = true
-            reply.body_length = gateway.js.utf16_len(body)
-            if reply.content is .Some(text) { reply.content = .Some(gateway.halves.joined(text)) }
-            if reply.reasoning is .Some(text) {
-                reply.halved_reasoning = .Some(text.clone())
-                reply.reasoning = .Some(gateway.halves.joined(text))
-            }
-            if reply.tool_calls is .Some(text) { reply.tool_calls = .Some(gateway.halves.joined(text)) }
+            join_halves(mut reply, body)
             return move reply
         }
     }
@@ -762,7 +851,7 @@ priv fn read_body(body: [u8], traits: gateway.types.Traits, asked: Asked) -> Rep
     }
     let reply = inspect(root, traits, asked)?
     if traits.rebuilds_without_id && !is_truthy(root.get("id")) {
-        reply.body = rebuilt(reply, asked.now_ms)
+        reply.body = rebuilt(reply, root, asked.now_ms)
         reply.built = true
         reply.new_content = .None
     } else {
@@ -788,6 +877,7 @@ pub fn blocked_answer(root: std.json.DocNode, keeps_id: bool, now_ms: i64) -> Op
     if keeps_id && present(root, "id") is .Some(id) { push_value(mut out, id) } else { push_generated_id(mut out, now_ms) }
     out.push_str(",\"object\":\"chat.completion\",\"created\":")
     out.push_i64(now_ms / 1000)
+    if !keeps_id { out.push_str(",\"model\":null") }
     out.push_str(",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":null},\"finish_reason\":\"content_filter\"}],\"usage\":")
     if present(root, "usage") is .Some(usage) {
         push_value(mut out, usage)
@@ -805,7 +895,7 @@ pub fn push_generated_id(mut out: std.bytes.Bytes, now_ms: i64) {
 }
 
 /// The answer TypeScript writes itself for one that came without an `id`.
-priv fn rebuilt(r: Reply, now_ms: i64) -> std.bytes.Bytes {
+priv fn rebuilt(r: Reply, root: std.json.DocNode, now_ms: i64) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.with_capacity(512)
     out.push_str("{\"id\":")
     push_generated_id(mut out, now_ms)
@@ -816,6 +906,11 @@ priv fn rebuilt(r: Reply, now_ms: i64) -> std.bytes.Bytes {
     if r.reasoning is .Some(text) {
         out.push_str(",\"reasoning\":")
         gateway.js.push_str(mut out, text)
+    }
+    if r.web_searches > 0 && root.get("choices") is .Some(choices) && choices.at(0) is .Some(choice) && choice.get("message") is .Some(message)
+        && message.get("annotations") is .Some(list) {
+        out.push_str(",\"annotations\":")
+        push_citations(mut out, list)
     }
     out.push_str("},\"finish_reason\":")
     gateway.js.push_str(mut out, r.client_reason ?? "stop")
@@ -903,10 +998,7 @@ priv fn inspect(root: std.json.DocNode, traits: gateway.types.Traits, asked: Ask
         r.new_content = split.0.clone()
         r.content = split.0.clone()
     }
-    if !traits.reasoning && (r.content ?? "") == "" && (r.reasoning ?? "") != "" {
-        r.new_content = r.reasoning.clone()
-        r.content = std.mem.take(mut r.reasoning)
-    }
+    if !traits.reasoning { answer_with_thought(mut r) }
     read_reason(mut r, choices, traits, asked, root)?
     if traits.rebuilds_without_id { r.rebuilt_content = r.content.clone() }
     if refusal is .Some(text) {

@@ -668,6 +668,21 @@ export const streams = [
 		],
 	],
 	[
+		"told twice, for how long only once",
+		[
+			start,
+			delta(0, { text: "a" }),
+			stop("end_turn"),
+			metadata({
+				...usage,
+				cacheWriteInputTokens: 300,
+				cacheDetails: [{ inputTokens: 200, ttl: "1h" }],
+				totalTokens: 317,
+			}),
+			metadata({ ...usage, cacheWriteInputTokens: 300, totalTokens: 317 }),
+		],
+	],
+	[
 		"unknown events",
 		[
 			start,

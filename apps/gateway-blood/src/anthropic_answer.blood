@@ -8,17 +8,10 @@ namespace gateway.anthropic
 /// Reads the 2xx answer of a request that did not ask for a stream.
 pub fn read(body: [u8], route: gateway.types.Route, now_ms: i64) -> gateway.completion.Reply fails { gateway.completion.Fault } {
     let .Some(traits) = route.mapping.anthropic else { fail .Unsupported }
-    let doc = std.json.Doc.parse_bytes_with(body, gateway.completion.STRICT) catch {
-        std.json.Bad { .. } => {
-            // JavaScript reads it without a byte order mark and with broken UTF-8 replaced.
-            let marked = std.bytes.starts_with(body, b"\xef\xbb\xbf")
-            if marked || !std.bytes.is_valid_utf8(body) { return read(std.text.from_utf8_lossy(if marked { body[3..] } else { body }), route, now_ms)? }
-            fail if gateway.heal.is_json(body) { gateway.completion.Fault.Unsupported } else { gateway.completion.Fault.Malformed }
-        }
-    }
+    let doc = std.json.Doc.parse_bytes_with(body, gateway.completion.STRICT) catch { std.json.Bad { .. } => fail .Malformed }
     let root = doc.root()
     if !root.is_object() { fail .Malformed }
-    if gateway.completion.is_truthy(root.get("error")) { fail .Error }
+    if gateway.completion.is_truthy(root.get("error")) { return gateway.completion.read_blocked(body, root, route.mapping.answers ?? route.traits, now_ms)? }
     if root.get("choices") is .Some(_) || root.get("usageMetadata") is .Some(_) { fail .Unsupported }
     if root.get("safeguard_results") is .Some(results) && results.is_array() && results.len() > 0 { fail .Unsupported }
     let answer = Answer {
@@ -34,7 +27,7 @@ pub fn read(body: [u8], route: gateway.types.Route, now_ms: i64) -> gateway.comp
         if reason is .None { fail .Unsupported }
     }
     let usage = gateway.types.Usage {}
-    if root.get("usage") is .Some(node) && gateway.completion.is_truthy(.Some(node)) { usage = read_usage(node)? }
+    if root.get("usage") is .Some(node) && gateway.completion.is_truthy(.Some(node)) { usage = read_usage(node, false)? }
     let prompt = usage.prompt_tokens ?? 0
     let completion = usage.completion_tokens ?? 0
     if prompt > 0 && completion > 0 { usage.total_tokens = .Some(prompt + completion) }
@@ -189,23 +182,23 @@ priv fn push_sealed(mut out: std.bytes.Bytes, signer: str, opaque: [u8]) {
 
 /// The counts of a `usage` object as far as it has any (`extractTokenUsage`). Anthropic counts cached
 /// tokens beside the input, OpenAI within it.
-priv fn read_usage(usage: std.json.DocNode) -> gateway.types.Usage fails { gateway.completion.Fault } {
-    if !usage.is_object() { fail .Unsupported }
-    let input = gateway.completion.count(usage, "input_tokens")? ?? 0
-    let written = gateway.completion.count(usage, "cache_creation_input_tokens")? ?? 0
-    let cached = gateway.completion.count(usage, "cache_read_input_tokens")? ?? 0
+priv fn read_usage(usage: std.json.DocNode, streamed: bool) -> gateway.types.Usage fails { gateway.completion.Fault } {
+    if !usage.is_object() && !streamed { fail .Unsupported }
+    let input = gateway.completion.count_in(usage, "input_tokens", streamed)? ?? 0
+    let written = gateway.completion.count_in(usage, "cache_creation_input_tokens", streamed)? ?? 0
+    let cached = gateway.completion.count_in(usage, "cache_read_input_tokens", streamed)? ?? 0
     let minutes: Option<u64> = .None
     let hour: Option<u64> = .None
     if gateway.completion.present(usage, "cache_creation") is .Some(split) {
-        minutes = gateway.completion.count(split, "ephemeral_5m_input_tokens")?
-        hour = gateway.completion.count(split, "ephemeral_1h_input_tokens")?
+        minutes = gateway.completion.count_in(split, "ephemeral_5m_input_tokens", streamed)?
+        hour = gateway.completion.count_in(split, "ephemeral_1h_input_tokens", streamed)?
     }
     let thought: Option<u64> = .None
-    if gateway.completion.present(usage, "output_tokens_details") is .Some(details) { thought = gateway.completion.count(details, "thinking_tokens")? }
-    if thought is .None { thought = gateway.completion.count(usage, "reasoning_output_tokens")? }
+    if gateway.completion.present(usage, "output_tokens_details") is .Some(details) { thought = gateway.completion.count_in(details, "thinking_tokens", streamed)? }
+    if thought is .None { thought = gateway.completion.count_in(usage, "reasoning_output_tokens", streamed)? }
     gateway.types.Usage {
         prompt_tokens: .Some(input + written + cached)
-        completion_tokens: gateway.completion.count(usage, "output_tokens")?
+        completion_tokens: gateway.completion.count_in(usage, "output_tokens", streamed)?
         reasoning_tokens: thought
         cached_tokens: .Some(cached)
         cache_write_tokens: .Some(written)
@@ -246,7 +239,7 @@ priv const MAX_BLOCKS: u64 = 4096
 /// Handles one event of a stream: writes what the client gets for it and counts what it brought.
 pub fn on_event(mut s: gateway.stream.Stream, event: std.json.DocNode, mut out: std.bytes.Bytes) fails { gateway.completion.Fault } {
     if !event.is_object() || event.get("choices") is .Some(_) { fail .Unsupported }
-    if gateway.completion.is_truthy(event.get("error")) { fail .Error }
+    if event.get("error") is .Some(error) && (error.is_object() || error.is_array()) { fail .Error }
     let kind = text_at(event, "type")
     let stop_reason = reason_in(event)?
     let delta_reason: Option<str> = .None
@@ -506,6 +499,8 @@ priv struct Counts {
     /// Whether the client is told about the prompt and about the completion.
     shows_prompt: bool,
     shows_completion: bool,
+    /// Whether the count of the completion is an explicit null, which the client gets, too.
+    is_null: bool,
 }
 
 /// `message.usage`, else `usage`.
@@ -517,16 +512,16 @@ priv fn event_counts(event: std.json.DocNode) -> Option<Counts> fails { gateway.
 
 priv fn counts_in(node: std.json.DocNode) -> Option<Counts> fails { gateway.completion.Fault } {
     if !gateway.completion.is_truthy(.Some(node)) { return .None }
-    let usage = read_usage(node)?
+    let usage = read_usage(node, true)?
     let shows_prompt = node.get("input_tokens") is .Some(_) || node.get("cache_creation_input_tokens") is .Some(_) || node.get("cache_read_input_tokens") is .Some(_)
-    if node.get("output_tokens") is .Some(tokens) && tokens.is_null() { fail .Unsupported }
     if !shows_prompt && node.get("cache_creation") is .None {
         usage.prompt_tokens = .None
         usage.cached_tokens = .None
         usage.cache_write_tokens = .None
     }
     let shows_completion = usage.completion_tokens is .Some(_)
-    .Some(Counts { usage: move usage, shows_prompt, shows_completion })
+    let is_null = if node.get("output_tokens") is .Some(tokens) { tokens.is_null() } else { false }
+    .Some(Counts { usage: move usage, shows_prompt, shows_completion: shows_completion || is_null, is_null })
 }
 
 /// The usage of a chunk (`normalizeAnthropicUsage`).
@@ -549,7 +544,7 @@ priv fn push_counts(mut json: std.bytes.Bytes, counts: Option<Counts>) {
     }
     if found.shows_completion {
         json.push_str("\"completion_tokens\":")
-        json.push_u64(completion)
+        if found.is_null { json.push_str("null") } else { json.push_u64(completion) }
         json.push_byte(',')
     }
     if found.shows_prompt && found.shows_completion {

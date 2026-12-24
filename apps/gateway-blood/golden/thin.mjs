@@ -169,7 +169,8 @@ if (has("costs-prices")) {
 			...(costs[7] === null
 				? []
 				: [
-						`${kind(quotes[quote])} ${how}`,
+						`${kind(quotes[quote])} ${how.slice(0, 3)}`,
+						`searches ${how.slice(3)} ${quotes[quote].webSearch}`,
 						`${counts.slice(2).map((n) => (n === null ? "none" : n === 0 ? "0" : n > counts[0] ? "more" : "x"))}`,
 						`${JSON.stringify(quotes[quote].schedule)} ${new Date(now).toISOString()}`,
 					]),

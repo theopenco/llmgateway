@@ -36,6 +36,9 @@ const { SCHEMA_CACHE_VERSION } = await importPackage(
 	"db/dist/schema-cache-version.js",
 );
 const { logger } = await importPackage("logger/dist/index.js");
+const { INFLIGHT_LIMITED_KEYS, PATH_RATE_LIMITS } = await importPackage(
+	"shared/dist/spend-tier.js",
+);
 const { getProviderEndpoint } = await importPackage(
 	"actions/dist/get-provider-endpoint.js",
 );
@@ -184,6 +187,9 @@ function maxTemperature(mapping) {
 	return highest === 2 ? undefined : highest;
 }
 
+/** Providers without TLS 1.3, which is all Blood speaks. `check-hosts.mjs` finds them. */
+const OLD_TLS = new Set(["novita"]);
+
 /** Why the Blood path does not serve a mapping, or `undefined`. */
 function obstacle(model, mapping, found) {
 	const provider = findProvider(mapping.providerId);
@@ -197,6 +203,9 @@ function obstacle(model, mapping, found) {
 	}
 	if (mapping.streaming !== true) {
 		return `streaming ${mapping.streaming}`;
+	}
+	if (OLD_TLS.has(mapping.providerId)) {
+		return "no TLS 1.3";
 	}
 	if (provider.cancellation !== true) {
 		return "reads on after the client has left";
@@ -308,6 +317,17 @@ const catalogue = {
 			model: model.id,
 		})),
 	),
+	// What counts against GATEWAY_MAX_INFLIGHT_REQUESTS when it is posted, in the order of `resolvePathRateLimit`.
+	paths: [
+		{ prefix: "/v1/internal/airside/inference", exact: true, counts: true },
+		...PATH_RATE_LIMITS.filter(
+			({ method }) => !method || method === "POST",
+		).map(({ prefix, exact = false, key }) => ({
+			prefix,
+			exact,
+			counts: INFLIGHT_LIMITED_KEYS.has(key),
+		})),
+	],
 	models: exportedModels,
 };
 
@@ -316,7 +336,10 @@ const output =
 	fileURLToPath(new URL("../catalogue.json", import.meta.url));
 writeFileSync(output, `${JSON.stringify(catalogue)}\n`);
 
-/** Native and all active text mappings, with their regions counted as one, by `key`. */
+/**
+ * Active text mappings that are served whether streamed or not, and all of them, by `key`. The regions of
+ * a provider count as one.
+ */
 function count(key) {
 	const counts = new Map();
 	for (const {
@@ -332,7 +355,8 @@ function count(key) {
 			if (isCounted) {
 				const id = key(mapping, model);
 				const [native, all] = counts.get(id) ?? [0, 0];
-				counts.set(id, [native + (mapping.native ? 1 : 0), all + 1]);
+				const isServed = mapping.native && !mapping.wireTraits?.streamsOnly;
+				counts.set(id, [native + (isServed ? 1 : 0), all + 1]);
 			}
 		}
 	}

@@ -502,7 +502,7 @@ priv fn run_open(world: World, s: Scene, model: gateway.types.Model, mut pool: g
     let done = finish(s, model, used, trace, .None, false)
     let .Some(mapping) = model.providers.get_view(used) else { return done }
     if done is .Routed(routed) {
-        let shown = gateway.scores.pin_value(mapping)
+        let shown = gateway.scores.pin_value(mapping.provider_id, mapping.location)
         return .Routed(Routed {
             preferred: if keeps { .Some(shown.clone()) } else { preferred },
             conversation: if gateway.choose.uses_conversation(s.ask, false) { .Some(shown) } else { .None },

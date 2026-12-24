@@ -119,10 +119,10 @@ priv fn unflatten(s: Stream, root: std.json.DocNode) -> std.bytes.Bytes {
 
 /// Whether a usage object has both counts a client needs; without them it is sent as null.
 priv fn has_core_counts(usage: std.json.DocNode) -> bool {
-    let prompt = gateway.completion.present(usage, "prompt_tokens")
-    let completion = gateway.completion.present(usage, "completion_tokens")
-    prompt is .Some(_) && completion is .Some(_)
+    is_number(usage.get("prompt_tokens")) && is_number(usage.get("completion_tokens"))
 }
+
+priv fn is_number(value: Option<std.json.DocNode>) -> bool { if value is .Some(node) { node.is_number() } else { false } }
 
 // ---------------------------------------------------------------------------
 // Checking
@@ -216,7 +216,7 @@ priv fn check_call(call: std.json.DocNode) fails { gateway.completion.Fault } {
     if !call.is_object() || !is_text_or_none(call, "id") { fail .Unsupported }
     if gateway.completion.present(call, "index") is .Some(index) && !index.is_number() { fail .Unsupported }
     if gateway.completion.present(call, "function") is .Some(function) {
-        if !function.is_object() || !is_text_or_none(function, "name") || !is_text_or_none(function, "arguments") { fail .Unsupported }
+        if !function.is_object() || !is_text_or_none(function, "name") { fail .Unsupported }
     }
 }
 
@@ -454,42 +454,35 @@ priv fn push_calls(mut out: std.bytes.Bytes, calls: std.json.DocNode) {
 
 /// The usage as clients get it before the costs are known (`normalizeUsage`).
 priv fn push_usage(mut out: std.bytes.Bytes, usage: std.json.DocNode) {
-    let prompt = count_of(usage, "prompt_tokens")
-    let completion = count_of(usage, "completion_tokens")
+    let prompt = number_of(usage, "prompt_tokens")
+    let completion = number_of(usage, "completion_tokens")
     out.push_str("{\"prompt_tokens\":")
-    out.push_u64(prompt)
+    gateway.js.push_number(mut out, prompt)
     out.push_str(",\"completion_tokens\":")
-    out.push_u64(completion)
+    gateway.js.push_number(mut out, completion)
     out.push_str(",\"total_tokens\":")
-    out.push_u64(if gateway.completion.present(usage, "total_tokens") is .Some(_) { count_of(usage, "total_tokens") } else { prompt + completion })
-    match reported_reasoning(usage) {
-        .Absent => {},
-        .Null => out.push_str(",\"reasoning_tokens\":null"),
-        .Tokens(n) => {
-            out.push_str(",\"reasoning_tokens\":")
-            out.push_u64(n)
-        },
-    }
+    gateway.js.push_number(mut out, if is_number(usage.get("total_tokens")) { number_of(usage, "total_tokens") } else { prompt + completion })
+    push_reasoning(mut out, usage)
     out.push_str(",\"prompt_tokens_details\":{")
     let first = true
     if gateway.completion.present(usage, "prompt_tokens_details") is .Some(details) {
         // Alibaba's name for tokens written to the cache is translated.
-        let written = count_of(details, "cache_creation_input_tokens")
+        let written = number_of(details, "cache_creation_input_tokens")
         let fields = details.fields()
         while fields.next(details) is .Some(field) {
             gateway.completion.push_key(mut out, field.key(), mut first)
             if field.key_eq("cached_tokens") && field.value.is_null() {
                 out.push_byte('0')
-            } else if written > 0 && (field.key_eq("cache_write_tokens") || field.key_eq("cache_creation_tokens")) {
-                out.push_u64(written)
+            } else if written > 0.0 && (field.key_eq("cache_write_tokens") || field.key_eq("cache_creation_tokens")) {
+                gateway.js.push_number(mut out, written)
             } else {
                 gateway.completion.push_value(mut out, field.value)
             }
         }
         for name in ["cache_write_tokens", "cache_creation_tokens"] {
-            if written == 0 || details.get(name) is .Some(_) { continue }
+            if !(written > 0.0) || details.get(name) is .Some(_) { continue }
             gateway.completion.push_key(mut out, name, mut first)
-            out.push_u64(written)
+            gateway.js.push_number(mut out, written)
         }
         if details.get("cached_tokens") is .None {
             gateway.completion.push_key(mut out, "cached_tokens", mut first)
@@ -501,25 +494,25 @@ priv fn push_usage(mut out: std.bytes.Bytes, usage: std.json.DocNode) {
     out.push_str("}}")
 }
 
-@derive(Copy)
-priv enum Reasoning { Absent, Null, Tokens(u64) }
-
-/// `usage.reasoning_tokens`, else the nested one. JavaScript tells an explicit null from absence.
-priv fn reported_reasoning(usage: std.json.DocNode) -> Reasoning {
-    let own = reasoning_in(usage)
-    if !(own is .Absent) { return own }
-    if gateway.completion.present(usage, "completion_tokens_details") is .Some(details) { return reasoning_in(details) }
-    .Absent
+/// `usage.reasoning_tokens`, else the nested one, as the provider wrote it.
+priv fn push_reasoning(mut out: std.bytes.Bytes, usage: std.json.DocNode) {
+    if usage.get("reasoning_tokens") is .Some(own) {
+        out.push_str(",\"reasoning_tokens\":")
+        gateway.completion.push_value(mut out, own)
+    } else if usage.get("completion_tokens_details") is .Some(details) && details.get("reasoning_tokens") is .Some(_) {
+        push_reasoning(mut out, details)
+    }
 }
 
-priv fn reasoning_in(node: std.json.DocNode) -> Reasoning {
-    let .Some(value) = node.get("reasoning_tokens") else { return .Absent }
-    if value.is_null() { .Null } else { .Tokens(count_of(node, "reasoning_tokens")) }
+/// Whether that is an explicit null, which JavaScript tells from absence.
+priv fn denies_reasoning(usage: std.json.DocNode) -> bool {
+    if usage.get("reasoning_tokens") is .Some(own) { return own.is_null() }
+    if usage.get("completion_tokens_details") is .Some(details) && details.get("reasoning_tokens") is .Some(nested) { nested.is_null() } else { false }
 }
 
-/// A count `read_usage` has already checked.
-priv fn count_of(usage: std.json.DocNode, key: str) -> u64 {
-    if (try gateway.completion.count(usage, key)) is .Ok(.Some(n)) { n } else { 0 }
+/// The client gets a count as the provider wrote it, whatever [[gateway.completion.count_in]] makes of it.
+priv fn number_of(usage: std.json.DocNode, key: str) -> f64 {
+    if usage.get(key) is .Some(value) && value.is_number() { value.as_f64() ?? std.f64.INFINITY } else { 0.0 }
 }
 
 // ---------------------------------------------------------------------------
@@ -568,7 +561,7 @@ priv fn note_reason(mut s: Stream, choices: std.json.DocNode, is_flat: bool) {
 
 /// A count replaces the last one, except that OpenAI's null reasoning count clears it.
 priv fn count_usage(mut s: Stream, node: std.json.DocNode, counts: gateway.types.Usage, forwards_usage: bool) {
-    if forwards_usage && s.traits.logs_client_calls && reported_reasoning(node) is .Null { s.usage.reasoning_tokens = .None }
+    if forwards_usage && s.traits.logs_client_calls && denies_reasoning(node) { s.usage.reasoning_tokens = .None }
     if counts.prompt_tokens is .Some(_) { s.usage.prompt_tokens = counts.prompt_tokens }
     if counts.completion_tokens is .Some(_) { s.usage.completion_tokens = counts.completion_tokens }
     if counts.total_tokens is .Some(_) { s.usage.total_tokens = counts.total_tokens }
@@ -579,12 +572,12 @@ priv fn count_usage(mut s: Stream, node: std.json.DocNode, counts: gateway.types
 }
 
 /// Fills in counts the upstream did not report, or reported as zero.
-priv fn estimate(mut s: Stream) {
+pub fn estimate(mut s: Stream) {
     let missing_prompt = (s.usage.prompt_tokens ?? 0) == 0
     let missing_completion = (s.usage.completion_tokens ?? 0) == 0
     if !missing_prompt && !missing_completion { return }
     if missing_prompt { s.usage.prompt_tokens = .Some(s.prompt_estimate) }
-    if missing_completion { s.usage.completion_tokens = .Some(gateway.completion.estimate_tokens(response_size(s))) }
+    if missing_completion { s.usage.completion_tokens = .Some(gateway.completion.estimate_tokens(written_units(mut s))) }
     s.usage.total_tokens = .Some((s.usage.prompt_tokens ?? 0) + (s.usage.completion_tokens ?? 0))
 }
 

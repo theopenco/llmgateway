@@ -36,6 +36,8 @@ pub struct Stream {
     pub framed: bool = false,
     /// Whether the text is held back to have its JSON repaired ([[gateway.completion.should_heal]]).
     pub heals: bool = false,
+    /// TypeScript gives up on an unfinished event larger than this.
+    pub buffer_mb: u64 = 50,
     pub anthropic: gateway.anthropic.State = gateway.anthropic.State {},
     pub google: gateway.google.State = gateway.google.State {},
     pub responses: gateway.responses.State = gateway.responses.State {},
@@ -57,8 +59,6 @@ pub struct Stream {
     pub first_token: bool = false,
     /// The tier the provider says it served: `flex` or `priority`.
     pub served_tier: Option<str> = .None,
-    /// Searches the provider ran.
-    pub web_searches: u64 = 0,
     /// Encrypted reasoning that only the credential used can replay, to be pinned to it.
     pub bound_reasoning: Vec<str> = [],
     /// What the repair did, for the log. Set by [[finish]].
@@ -111,6 +111,10 @@ pub struct Stream {
     priv has_halves: bool = false,
     /// Text held back for repair, and the `id` and `created` of its last chunk as JSON.
     priv unhealed: std.bytes.Bytes,
+    /// How long unread and written texts are so far.
+    priv pending_seen: Units = Units {},
+    priv content_seen: Units = Units {},
+    priv refusal_seen: Units = Units {},
     priv last_id: str = "",
     priv last_created: str = "",
 }
@@ -138,10 +142,26 @@ priv enum Arguments {
     Absent,
     Null,
     Text,
+    /// No text, kept as JSON.
+    Json,
     /// The call has no `function` to hold any.
     Homeless,
     /// There is no call here: a hole in the list, logged as null.
     Vacant,
+}
+
+/// The UTF-16 length of a text that grows. What was counted once is not read again.
+@derive(Copy)
+priv struct Units {
+    bytes: u64 = 0,
+    units: u64 = 0,
+}
+
+priv fn Units.count(mut u: Units, text: [u8], has_halves: bool) -> u64 {
+    let news = text[u.bytes..]
+    u.units += if has_halves { gateway.halves.len(news) } else { gateway.js.utf16_len(news) }
+    u.bytes = text.len()
+    u.units
 }
 
 /// An event that was no JSON, as logged.
@@ -180,9 +200,6 @@ priv struct Holes {
     padding_from: u64 = 0,
     padding_to: u64 = 0,
 }
-
-/// TypeScript gives up on an event this large.
-pub const MAX_PENDING: u64 = 52_428_800
 
 /// Up to this size an unfinished event is scanned again with every chunk.
 priv const SCAN_ALWAYS: u64 = 65_536
@@ -230,6 +247,9 @@ pub fn Stream.for_route(req: gateway.types.ChatRequest, route: gateway.types.Rou
     s
 }
 
+/// Whether the answer has begun: something came that is more than a greeting.
+pub fn Stream.has_begun(s: Stream) -> bool { s.opened }
+
 /// Whether the upstream ended its stream with `[DONE]`.
 pub fn Stream.is_done(s: Stream) -> bool { s.saw_done }
 
@@ -272,7 +292,7 @@ priv fn advance(mut s: Stream, chunk: [u8], at_end: bool, mut out: std.bytes.Byt
         out.push_bytes(held)
     }
     let ended = at_end || s.saw_done || s.is_blocked
-    if s.has_halves && (ended || s.fault is .Some(_)) { join_halves(mut s, true) }
+    if ended || s.fault is .Some(_) { close_texts(mut s) }
     if ended && s.fault is .None && !s.is_blocked { s.fault = verdict(mut s) }
     if s.fault is .Some(_) {
         s.over = true
@@ -295,7 +315,7 @@ priv fn receive(mut s: Stream, chunk: [u8], at_end: bool, mut out: std.bytes.Byt
     let events = std.bytes.Bytes.with_capacity(chunk.len())
     let whole = gateway.converse.unframe(mut s.converse, chunk, mut events)
     let rest = gateway.converse.pending_bytes(s.converse)
-    if rest > MAX_PENDING {
+    if rest > s.buffer_mb * 1_048_576 {
         s.fault = .Some(.Overflow)
         return
     }
@@ -325,7 +345,7 @@ priv fn take(mut s: Stream, chunk: [u8], at_end: bool, mut out: std.bytes.Bytes)
     }
     normalize(mut s, chunk)
     if !s.started && !start(mut s, at_end) { return }
-    if s.pending.len() > MAX_PENDING {
+    if is_over_limit(mut s) {
         s.fault = .Some(.Overflow)
         return
     }
@@ -334,12 +354,20 @@ priv fn take(mut s: Stream, chunk: [u8], at_end: bool, mut out: std.bytes.Bytes)
     let used = scan(mut s, pending, at_end, mut out)
     pending.consume(used)
     s.pending = move pending
+    if used > 0 { s.pending_seen = Units {} }
+}
+
+/// Whether more is waiting to be read than TypeScript lets wait. JavaScript counts UTF-16 units, of which there
+/// are never more than bytes.
+priv fn is_over_limit(mut s: Stream) -> bool {
+    let most = s.buffer_mb * 1_048_576
+    s.pending.len() > most && s.pending_seen.count(s.pending, false) > most
 }
 
 /// Whether a chunk can finish the event before it: only a line end or a closing bracket does.
 priv fn may_complete(chunk: [u8]) -> bool {
     if std.bytes.find_any2(chunk, '\n', '\r') is .Some(_) { return true }
-    let seen = std.bytes.trim_ascii_end(chunk)
+    let seen = gateway.completion.trimmed_end(chunk)
     if seen.len() == 0 { return false }
     let last = seen[seen.len() - 1]
     last == '}' || last == ']'
@@ -391,8 +419,7 @@ priv fn scan(mut s: Stream, data: [u8], at_end: bool, mut out: std.bytes.Bytes) 
             if is_quiet { done = at }
             continue
         }
-        // JavaScript also trims spaces outside ASCII. A line padded with those fails as malformed.
-        let value = std.bytes.trim_ascii(data[(at + 5)..line_end])
+        let value = gateway.completion.trimmed(data[(at + 5)..line_end])
         if value.len() == 0 {
             if line_end == size { break }
             at = line_end + 1
@@ -457,16 +484,16 @@ priv fn joined_event(mut s: Stream, data: [u8], at: u64, blank: u64, at_end: boo
                 raw = false
                 fields.push_byte('\n')
             }
-            fields.push_bytes(std.bytes.trim_ascii_start(line[5..]))
+            fields.push_bytes(gateway.completion.trimmed_start(line[5..]))
         } else if line.len() > 0 && line[0] == ':' {
             raw = false
         }
         from = line_end + 1
     }
-    let whole = std.bytes.trim_ascii(frame[5..])
+    let whole = gateway.completion.trimmed(frame[5..])
     if raw && whole.len() > 0 && looks_whole(whole) && event(mut s, whole, closed, at_end, mut out) { return true }
     if s.fault is .Some(_) { return true }
-    let joined = std.bytes.trim_ascii(fields)
+    let joined = gateway.completion.trimmed(fields)
     if joined.len() > 0 && looks_whole(joined) && event(mut s, joined, closed, at_end, mut out) { return true }
     if s.fault is .Some(_) { return true }
     if open { return false }
@@ -499,14 +526,20 @@ priv fn settle_text(mut s: Stream, value: [u8], data: [u8], end: u64, mut out: s
 /// complete.
 priv fn event(mut s: Stream, value: [u8], closed: bool, at_end: bool, mut out: std.bytes.Bytes) -> bool {
     if s.template.ready && copy_event(mut s, value, mut out) { return true }
+    if s.has_halves { return halved_event(mut s, value, closed, at_end, mut out) }
+    read_json(mut s, value, closed, at_end, mut out)
+}
+
+/// [[event]], once it is known that no half of a character is in it or each has its stand-in.
+priv fn read_json(mut s: Stream, value: [u8], closed: bool, at_end: bool, mut out: std.bytes.Bytes) -> bool {
     let doc = std.json.Doc.parse_bytes_with(value, gateway.completion.STRICT) catch {
         std.json.Bad { .. } => {
-            if !std.bytes.is_valid_utf8(value) { return event(mut s, std.text.from_utf8_lossy(value), closed, at_end, mut out) }
-            return halved_event(mut s, value, closed, at_end, mut out)
+            if !std.bytes.is_valid_utf8(value) { return read_json(mut s, std.text.from_utf8_lossy(value), closed, at_end, mut out) }
+            return !s.has_halves && halved_event(mut s, value, closed, at_end, mut out)
         }
     }
     let root = doc.root()
-    if !gateway.completion.is_tidy(root) { return event(mut s, gateway.completion.printed(root), closed, at_end, mut out) }
+    if !gateway.completion.is_tidy(root) { return read_json(mut s, gateway.completion.printed(root), closed, at_end, mut out) }
     if gateway.retry.reported(root) is .Some(failed) {
         if !s.opened && !closed {
             s.waits = true
@@ -527,7 +560,9 @@ priv fn event(mut s: Stream, value: [u8], closed: bool, at_end: bool, mut out: s
             false
         }
     }
-    s.template.ready = plain && learn(mut s.template, value, root, out.view_of()[mark..], mark, holes)
+    // A half can also come from an earlier event: a thought is told again with its signature.
+    if s.has_halves { gateway.halves.unmark(mut out, mark) }
+    s.template.ready = plain && !s.has_halves && learn(mut s.template, value, root, out.view_of()[mark..], mark, holes)
     true
 }
 
@@ -566,30 +601,39 @@ priv fn read_event(mut s: Stream, root: std.json.DocNode, mut out: std.bytes.Byt
     false
 }
 
-/// An event with half a character in it ([[gateway.halves]]), if it is one.
+/// An event with half a character in it ([[gateway.halves]]), if it is one, or one that comes after such an
+/// event.
 priv fn halved_event(mut s: Stream, value: [u8], closed: bool, at_end: bool, mut out: std.bytes.Bytes) -> bool {
+    if !std.bytes.is_valid_utf8(value) { return halved_event(mut s, std.text.from_utf8_lossy(value), closed, at_end, mut out) }
     if !gateway.heal.is_json(value) { return false }
     let marked = gateway.halves.mark(value)
     if (try std.json.Doc.parse_bytes_with(marked, gateway.completion.STRICT)).is_err() {
         s.fault = .Some(.Unsupported)
         return true
     }
-    let from = out.len()
-    let _ = event(mut s, marked, closed, at_end, mut out)
-    gateway.halves.unmark(mut out, from)
+    if !s.has_halves {
+        each_text(mut s) { mut text => gateway.halves.protect(mut text) }
+        s.has_halves = true
+    }
     s.template.ready = false
-    s.has_halves = true
-    join_halves(mut s, false)
-    true
+    read_json(mut s, marked, closed, at_end, mut out)
 }
 
-/// Completes the characters in everything the model has written so far.
-priv fn join_halves(mut s: Stream, is_whole: bool) {
-    gateway.halves.join(mut s.content, is_whole)
-    gateway.halves.join(mut s.refusal, is_whole)
-    gateway.halves.join(mut s.reasoning, is_whole)
-    gateway.halves.join(mut s.unhealed, is_whole)
-    for call in mut s.calls { gateway.halves.join(mut call.arguments, is_whole) }
+/// Completes the characters in everything the model has written. Call it when nothing more is read.
+pub fn close_texts(mut s: Stream) {
+    if !s.has_halves { return }
+    each_text(mut s) { mut text => gateway.halves.join(mut text) }
+    s.has_halves = false
+}
+
+priv fn each_text(mut s: Stream, change: (mut std.bytes.Bytes) -> ()) {
+    change(mut s.content)
+    change(mut s.refusal)
+    change(mut s.reasoning)
+    change(mut s.unhealed)
+    for call in mut s.calls { change(mut call.arguments) }
+    s.content_seen = Units {}
+    s.refusal_seen = Units {}
 }
 
 // ---------------------------------------------------------------------------
@@ -601,6 +645,16 @@ pub fn add_content(mut s: Stream, text: [u8]) {
     if text.len() == 0 { return }
     s.content.push_bytes(text)
     s.first_token = true
+}
+
+/// Whether stand-ins for halves of characters can be in what is read ([[gateway.halves]]).
+pub fn is_marked(s: Stream) -> bool { s.has_halves }
+
+/// The UTF-16 length of what the model has written so far, as JavaScript sees it.
+pub fn written_units(mut s: Stream) -> u64 {
+    let gap: u64 = if s.content.len() > 0 && s.refusal.len() > 0 { 2 } else { 0 }
+    let has_halves = s.has_halves
+    s.content_seen.count(s.content, has_halves) + gap + s.refusal_seen.count(s.refusal, has_halves)
 }
 
 /// Counts what the model thought.
@@ -674,6 +728,8 @@ pub fn extend_call_at(mut s: Stream, at: u64, arguments: [u8]) {
 /// Remembers the bytes around the text of the event just written. False when they do not pin the
 /// text down beyond doubt.
 priv fn learn(mut t: Template, value: [u8], root: std.json.DocNode, written: [u8], mark: u64, holes: Holes) -> bool {
+    // What the provider leaves out is made up for every event anew.
+    if gateway.completion.present(root, "id") is .None || gateway.completion.present(root, "created") is .None { return false }
     // Exactly one `content"` and no escape outside the holes: that key is `delta.content`.
     let key: [u8; 8] = b"content\""
     let found = std.bytes.find(value, 0, value.len(), key)
@@ -817,13 +873,41 @@ priv fn collect_calls(mut s: Stream, pieces: std.json.DocNode) fails { gateway.c
         }
         let function = gateway.completion.present(piece, "function")
         let name: str = if function is .Some(node) { text_under(node, "name") } else { "" }
-        let arguments: str = if function is .Some(node) { text_under(node, "arguments") } else { "" }
+        let value: Option<std.json.DocNode> = if function is .Some(node) { node.get("arguments") } else { .None }
         if find_call(s.calls, id, index, name) is .Some(at) {
-            if arguments.len() > 0 { extend_call(mut s.calls[at], arguments)? }
+            if gateway.completion.is_truthy(value) && value is .Some(more) { extend_call(mut s.calls[at], js_text(more))? }
         } else if id.len() > 0 || name.len() > 0 {
+            let arguments: str = if value is .Some(first) && !first.is_null() { if first.is_str() { js_text(first) } else { gateway.completion.printed(first) } } else { "" }
             s.calls.push(new_call(piece, id, index, name, arguments, s.traits.logs_client_calls))
         }
     }
+}
+
+/// `String(value)`.
+priv fn js_text(node: std.json.DocNode) -> str {
+    match node.kind() {
+        .Str => node.as_str() ?? "",
+        .Object => "[object Object]",
+        .Array => {
+            let out: str = ""
+            let items = node.elems()
+            let first = true
+            while items.next(node) is .Some(item) {
+                if !first { out.push(",") }
+                first = false
+                if !item.is_null() { out.push(js_text(item)) }
+            }
+            out
+        },
+        _ => gateway.completion.printed(node),
+    }
+}
+
+/// The arguments of a call as JavaScript makes them a text.
+priv fn text_of_arguments(call: ToolCall) -> str {
+    if call.state != .Json { return std.text.from_utf8_lossy(call.arguments) }
+    let doc = std.json.Doc.parse_bytes(call.arguments) catch { std.json.Bad { .. } => return "" }
+    js_text(doc.root())
 }
 
 /// The text under `key`, empty when there is none.
@@ -849,6 +933,11 @@ priv fn find_call(calls: Vec<ToolCall>, id: [u8], index: Index, name: [u8]) -> O
 priv fn extend_call(mut call: ToolCall, arguments: [u8]) fails { gateway.completion.Fault } {
     // TypeScript trips over a call without a `function` here and ends the stream.
     if call.state == .Homeless { fail .Unsupported }
+    if call.state == .Json {
+        let before = text_of_arguments(call)
+        call.arguments.clear()
+        call.arguments.push_str(before)
+    }
     if call.state == .Absent {
         call.head.push_str(if std.bytes.ends_with(call.head, b"{") { "\"arguments\":" } else { ",\"arguments\":" })
     }
@@ -922,7 +1011,7 @@ priv fn push_function(mut out: std.bytes.Bytes, function: Option<std.json.DocNod
             gateway.completion.push_key(mut out, field.key(), mut first)
             if field.key_eq("arguments") {
                 from = out.len()
-                state = if field.value.is_null() { .Null } else { .Text }
+                state = if field.value.is_null() { .Null } else if field.value.is_str() { .Text } else { .Json }
             }
             gateway.completion.push_value(mut out, field.value)
             if field.key_eq("arguments") { to = out.len() }

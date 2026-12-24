@@ -2,8 +2,8 @@
 /// answer comes back the same way: any method, any body, streams, and WebSocket upgrades.
 namespace gateway.fallback
 
-/// Longest a deferred exchange may run. The TypeScript gateway enforces the real limits.
-priv const TIMEOUT_MS: u64 = 3_600_000
+/// How long TypeScript may take: ten years, because it has limits of its own.
+priv const TIMEOUT_MS: u64 = 315_360_000_000
 
 /// The last events of a stream whose head was sent before it turned out that nobody can finish it.
 priv const LOST: str = "event: error\ndata: {\"error\":{\"message\":\"Upstream connection terminated\",\"type\":\"upstream_error\",\"param\":null,\"code\":\"bad_gateway\"}}\nid: 0\n\nevent: done\ndata: [DONE]\nid: 1\n\n"
@@ -30,13 +30,39 @@ pub fn send(mut r: gateway.server.Reactor, f: u64) needs { std.sys.Net, std.sys.
     }
     let request = r.conns[c].rx.view_of()[..r.conns[c].claimed]
     let line = http.line_end_of(request, 0, request.len()) + 2
+    // Node.js takes nothing more on a connection after a request that said it was the last.
+    r.flights[f].is_last = !r.conns[c].keep
     r.links[l].tx.push_bytes(request[..line])
     r.links[l].tx.push_str(r.flights[f].ids)
     r.links[l].tx.push_bytes(request[line..])
+    r.links[l].ends = r.conns[c].is_half
     if !gateway.server.send_link(mut r, l) {
         gateway.server.drop_link(mut r, l)
         failed(mut r, f)
     }
+}
+
+/// Leaves a connection to TypeScript whose next request makes no sense here. Node.js reads some of those, and
+/// has words of its own for the others.
+pub fn pass_on(mut r: gateway.server.Reactor, c: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let f = gateway.flight.take(mut r, c)
+    r.deferred += 1
+    r.flights[f].mode = .Tunnel
+    r.flights[f].sent = .Body
+    r.conns[c].keep = false
+    let to = r.fallback
+    if !gateway.server.waits_for_address(mut r, to, f) { open_tunnel(mut r, f) }
+}
+
+/// Starts a tunnel with what the client has sent so far.
+pub fn open_tunnel(mut r: gateway.server.Reactor, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let to = r.fallback
+    let .Some(l) = gateway.server.open_link(mut r, to, f, TIMEOUT_MS) else {
+        failed(mut r, f)
+        return
+    }
+    r.links[l].ends = r.conns[r.flights[f].conn].is_half
+    tunnel_up(mut r, f)
 }
 
 /// Passes on a response head. Answers whether the body is still wanted.
@@ -65,7 +91,7 @@ pub fn on_head(mut r: gateway.server.Reactor, l: u64, f: u64, head: http.ReplyHe
         r.conns[c].rx.consume(claimed)
         r.conns[c].claimed = 0
         r.conns[c].keep = false
-    } else if !r.links[l].keep {
+    } else if !r.links[l].stays {
         r.conns[c].keep = false
     }
     true
@@ -77,6 +103,7 @@ pub fn on_body(mut r: gateway.server.Reactor, l: u64, f: u64) needs { std.sys.Ne
     match r.links[l].take_raw(mut r.conns[c].tx, mut r.scratch) {
         .More => gateway.server.flush_conn(mut r, c),
         .Done => {
+            if r.flights[f].is_last { r.links[l].keep = false }
             gateway.server.release_link(mut r, l)
             gateway.flight.end(mut r, f)
         },
@@ -102,7 +129,9 @@ pub fn tunnel_up(mut r: gateway.server.Reactor, f: u64) needs { std.sys.Net, std
     if l == gateway.server.NONE { return }
     r.links[l].tx.push_bytes(r.conns[c].rx)
     r.conns[c].rx.clear()
-    if !gateway.server.send_link(mut r, l) {
+    if gateway.server.send_link(mut r, l) {
+        gateway.server.slow_down(mut r, l, c)
+    } else {
         gateway.server.drop_link(mut r, l)
         gateway.server.close_conn(mut r, c)
     }
@@ -113,6 +142,7 @@ pub fn tunnel_up(mut r: gateway.server.Reactor, f: u64) needs { std.sys.Net, std
 pub fn failed(mut r: gateway.server.Reactor, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     let c = r.flights[f].conn
     match r.flights[f].sent {
+        .Nothing if r.conns[c].is_half => gateway.server.close_conn(mut r, c),
         .Nothing => gateway.flight.reply_error(mut r, f, 502, "Upstream connection terminated", "upstream_error", "bad_gateway"),
         .Head => {
             r.conns[c].tx.push_hex(LOST.len(), 0, .Lower)

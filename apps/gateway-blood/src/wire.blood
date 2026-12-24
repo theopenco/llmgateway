@@ -87,13 +87,14 @@ pub fn applied_effort(req: gateway.types.ChatRequest, route: gateway.types.Route
     }
 }
 
-/// Reads a whole 2xx answer. `seed` is random, for ids the provider leaves out.
-pub fn read(body: [u8], route: gateway.types.Route, now_ms: i64, seed: u64) -> gateway.completion.Reply fails { gateway.completion.Fault } {
+/// Reads a whole 2xx answer. `seed` is random, for ids the provider leaves out. `is_marked` tells whether it went
+/// through [[gateway.halves.mark]].
+pub fn read(body: [u8], route: gateway.types.Route, now_ms: i64, seed: u64, is_marked: bool = false) -> gateway.completion.Reply fails { gateway.completion.Fault } {
     match route.mapping.wire {
         .OpenAi => gateway.completion.read(body, route.traits)?,
         .Responses => gateway.responses.read(body, route, now_ms)?,
         .Anthropic => gateway.anthropic.read(body, route, now_ms)?,
-        .Google => gateway.google.read(body, route, now_ms, seed)?,
+        .Google => gateway.google.read(body, route, now_ms, seed, is_marked)?,
         .Converse => gateway.converse.read(body, route, now_ms)?,
     }
 }

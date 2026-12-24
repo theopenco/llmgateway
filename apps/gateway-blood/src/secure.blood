@@ -28,19 +28,28 @@ pub enum Progress {
 
 priv const TRUST: std.hot.BoxKey<std.sync.Shared<tls.TrustStore>> = std.hot.box_key<std.sync.Shared<tls.TrustStore>>();
 
-/// Reads the system's certificate authorities, adds those in `extra` (PEM) and returns a handle for
-/// [[start]]. Every reactor reads its own, once: a handle belongs to the thread that made it.
-pub fn authorities(extra: [u8]) -> u64 needs { std.sys.TlsRoots } fails { gateway.config.Startup } {
+/// The system's certificate authorities and those in `extra` (PEM). Like Node.js it goes on without a
+/// certificate it cannot use; `skipped` counts them.
+pub fn trusted(extra: [u8], mut skipped: u64) -> tls.TrustStore needs { std.sys.TlsRoots } fails { gateway.config.Startup } {
     let store: tls.TrustStore = tls.TrustStore.system() catch {
         _ => fail gateway.config.Startup { message: "cannot read the system's certificate authorities" },
     }
-    if extra.len() > 0 {
-        try {
-            for der in tls.cfg_chain_pem(extra)? { store.insert_der(der)? }
-        } catch {
-            _ => fail gateway.config.Startup { message: "NODE_EXTRA_CA_CERTS holds something that is not a certificate authority" },
-        }
+    let at = std.bytes.find(extra, 0, extra.len(), BEGIN)
+    while at < extra.len() {
+        let end = std.num.min(std.bytes.find(extra, at, extra.len(), END) + END.len(), extra.len())
+        let added: Option<()> = try { for der in tls.cfg_chain_pem(extra[at..end])? { store.insert_der(der)? } }
+        if added is .None { skipped += 1 }
+        at = std.bytes.find(extra, end, extra.len(), BEGIN)
     }
+    store
+}
+
+priv const BEGIN: str = "-----BEGIN CERTIFICATE-----"
+priv const END: str = "-----END CERTIFICATE-----"
+
+/// Keeps [[trusted]] for [[start]] and answers its handle. Every reactor has its own: a handle belongs to
+/// the thread that made it.
+pub fn keep(move store: tls.TrustStore) -> u64 fails { gateway.config.Startup } {
     match move std.hot.try_box_new<std.sync.Shared<tls.TrustStore>>(std.sync.Shared.new<tls.TrustStore>(move store)) {
         .Ok(handle) => handle,
         .Err(unused) => {
@@ -178,7 +187,7 @@ pub fn drain(handle: u64, mut tx: std.bytes.Bytes) -> gateway.net.Io needs { std
                 }
                 let done: gateway.net.Io = match flow {
                     .Moved { .. } => {
-                        tx.clear()
+                        gateway.net.reuse(mut tx)
                         if next.wants_write() { .Blocked } else { .Moved(n) }
                     },
                     .Blocked => .Blocked,

@@ -546,13 +546,11 @@ priv fn is_function(node: std.json.DocNode) -> bool {
 }
 
 /// The calls of an earlier turn, without keys the schema does not know, such as a stream's `index`.
-/// Their ids go in front of the ones known so far.
 priv fn push_calls(calls: std.json.DocNode, mut json: std.bytes.Bytes, mut req: gateway.types.ChatRequest) fails { Foreign } {
     if !calls.is_array() { fail Foreign {} }
     json.push_str(",\"tool_calls\":[")
     let items = calls.elems()
     let first = true
-    let newest: Vec<str> = []
     while items.next(calls) is .Some(call) {
         check_object(call)?
         if !is_function(call) { fail Foreign {} }
@@ -572,11 +570,9 @@ priv fn push_calls(calls: std.json.DocNode, mut json: std.bytes.Bytes, mut req: 
         push_text(mut json, ",\"arguments\":", arguments)?
         json.push_str("}}")
         first = false
-        if id.as_str() is .Some(text) && !text.is_empty() { newest.push(text) }
+        if id.as_str() is .Some(text) && !text.is_empty() { req.has_call_ids = true }
     }
     json.push_byte(']')
-    for earlier in req.call_ids { newest.push(earlier.clone()) }
-    req.call_ids = newest
 }
 
 /// Google's signature on a call or a text.

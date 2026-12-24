@@ -7,10 +7,20 @@ pub struct Origin {
     pub host: str,
     pub port: u16,
     pub secure: bool,
-    /// `None` until the first lookup has answered.
-    pub addr: Option<std.sys.SocketAddr> = .None,
-    /// When `addr` was last asked for.
+    /// Empty until the first lookup has answered. `turn` is the one in use, until it fails, and `dialed` the
+    /// one that was tried last.
+    pub addrs: Vec<std.sys.SocketAddr> = [],
+    pub is_literal: bool = false,
+    pub turn: u64 = 0,
+    pub dialed: Option<std.sys.SocketAddr> = .None,
+    /// When `addr` was last asked for, whether that is still under way, and whether nobody answered there
+    /// since.
     pub resolved_ns: u64 = 0,
+    pub is_asking: bool = false,
+    pub is_doubtful: bool = false,
+    /// Whether a TLS handshake has worked here, and until when none is tried because the first did not.
+    pub is_shaken: bool = false,
+    pub foreign_until_ns: u64 = 0,
     /// Requests that cannot connect before there is an address.
     pub waiting: Vec<Waiting> = [],
     /// `Host` header value: the port is left out when it is the scheme's default.
@@ -46,6 +56,9 @@ pub enum Framing {
 
 pub struct Link {
     pub fd: i32 = -1,
+    /// Where it was dialed, and how many addresses that makes.
+    pub dialed: Option<std.sys.SocketAddr> = .None,
+    pub tried: u64 = 0,
     /// The TLS session, which then owns `fd`, or `gateway.secure.PLAIN`.
     pub tls: u64 = 0,
     pub gen: u32 = 0,
@@ -62,29 +75,46 @@ pub struct Link {
     pub framing: Framing = .Empty,
     pub left: u64 = 0,
     pub chunks: http.ChunkedDecoder = http.ChunkedDecoder.new(),
-    /// The server lets the connection be reused after this response.
+    /// The response leaves the connection open.
+    pub stays: bool = true,
+    /// The connection may be used again, and for how long if the server says so.
     pub keep: bool = true,
+    pub keep_ms: Option<u64> = .None,
     /// Reading is suspended because the client is slower than the provider.
     pub paused: bool = false,
     pub writing: bool = false,
+    pub watched: bool = false,
+    /// Nothing more is sent on this connection.
+    pub ends: bool = false,
     pub deadline_ns: u64 = 0,
     /// When the connection has to stand at the latest.
     pub linked_by_ns: u64 = 0,
-    pub idle_since_ns: u64 = 0,
+    pub idle_until_ns: u64 = 0,
 }
 
-/// Readies a link's buffers and counters for a new exchange, keeping its storage.
+/// Readies a link's buffers and counters for a new exchange.
 pub fn Link.reset(mut l: Link) {
-    l.tx.clear()
+    gateway.net.reuse(mut l.tx)
     l.sent = 0
-    l.rx.clear()
+    gateway.net.reuse(mut l.rx)
     l.answered = false
     l.status = 0
     l.framing = .Empty
     l.left = 0
     l.chunks = http.ChunkedDecoder.new()
+    l.stays = true
     l.keep = true
+    l.keep_ms = .None
     l.paused = false
+    l.ends = false
+}
+
+/// Forgets what is left of the request, after which the connection takes no other.
+pub fn Link.stop_sending(mut l: Link) {
+    gateway.net.reuse(mut l.tx)
+    l.sent = 0
+    l.writing = false
+    l.ends = true
 }
 
 /// The result of looking for a response head in `rx`.
@@ -96,8 +126,9 @@ pub enum HeadScan {
 }
 
 /// Finds the response head, skipping interim `1xx` responses, and records its framing.
-/// `head_only` is for `HEAD` requests, whose answers never have a body.
-pub fn Link.scan_head(mut l: Link, head_only: bool) -> HeadScan {
+/// `head_only` is for `HEAD` requests, whose answers never have a body. With `refuses_continue` nobody has asked
+/// whether to go on, and like undici a provider that says so is not listened to.
+pub fn Link.scan_head(mut l: Link, head_only: bool, refuses_continue: bool) -> HeadScan {
     loop {
         let rx: [u8] = l.rx
         let end = std.bytes.find(rx, 0, rx.len(), b"\r\n\r\n")
@@ -105,6 +136,7 @@ pub fn Link.scan_head(mut l: Link, head_only: bool) -> HeadScan {
             break if rx.len() > http.MAX_REPLY_HEAD { HeadScan.Bad } else { HeadScan.More }
         }
         let head: http.ReplyHeadSpan = http.parse_reply_head_span(rx, head_only) catch { http.BadReply { .. } => break HeadScan.Bad }
+        if refuses_continue && head.status == 100 { break HeadScan.Bad }
         if head.status >= 100 && head.status < 200 && head.status != 101 {
             l.rx.consume(head.body_start)
             continue
@@ -119,7 +151,10 @@ pub fn Link.scan_head(mut l: Link, head_only: bool) -> HeadScan {
         }
         l.left = left
         l.answered = true
-        l.keep = head.minor == 1 && !(l.framing is .UntilClose) && !says_close(rx[head.head_start..head.head_end])
+        let lines = rx[head.head_start..head.head_end]
+        l.keep_ms = kept_for(lines)
+        l.stays = head.minor == 1 && !(l.framing is .UntilClose) && !says_close(lines, "connection")
+        l.keep = l.stays && l.keep_ms != .Some(0)
         break HeadScan.Ready(head)
     }
 }
@@ -150,12 +185,63 @@ pub fn header(lines: [u8], name: str) -> Option<[u8]> from { lines } {
     .None
 }
 
-priv fn says_close(lines: [u8]) -> bool {
-    if header(lines, "connection") is .Some(value) {
-        std.bytes.eq_ignore_ascii_case(value, 0, value.len(), "close")
-    } else {
-        false
+/// [[header]] if there is only one of that name.
+pub fn only_header(lines: [u8], name: str) -> Option<[u8]> from { lines } {
+    let found: Option<[u8]> = .None
+    let at: u64 = 0
+    while at < lines.len() {
+        let end = http.line_end_of(lines, at, lines.len())
+        if header(lines[at..end], name) is .Some(value) {
+            if found is .Some(_) { return .None }
+            found = .Some(value)
+        }
+        at = end + 2
     }
+    found
+}
+
+/// Whether header `name` of a message head asks to close the connection.
+pub fn says_close(lines: [u8], name: str) -> bool {
+    let .Some(value) = header(lines, name) else { return false }
+    let at: u64 = 0
+    while at < value.len() {
+        let end = std.bytes.find_byte(value, at, value.len(), ',')
+        let from = at
+        while from < end && (value[from] == ' ' || value[from] == '\t') { from += 1 }
+        let to = end
+        while to > from && (value[to - 1] == ' ' || value[to - 1] == '\t') { to -= 1 }
+        if std.bytes.eq_ignore_ascii_case(value, from, to, "close") { return true }
+        at = end + 1
+    }
+    false
+}
+
+/// How long the server keeps an unused connection by its `Keep-Alive` header, less the margin undici
+/// takes so that it never sends a request to one that is being closed.
+priv fn kept_for(lines: [u8]) -> Option<u64> {
+    let value = header(lines, "keep-alive")?
+    let from: u64 = 0
+    while from < value.len() {
+        while from < value.len() && (value[from] == ' ' || value[from] == '\t') { from += 1 }
+        let end = std.bytes.find_byte(value, from, value.len(), ',')
+        let at = from + 8
+        let to = at
+        while to < end && value[to] >= '0' && value[to] <= '9' { to += 1 }
+        if to > at && std.bytes.eq_ignore_ascii_case(value, from, at, "timeout=") {
+            let seconds = std.num.parse_u64(std.bytes.to_str(value[at..to]) ?? "") ?? std.u64.MAX
+            return .Some(if seconds > 602 { 600_000 } else if seconds > 2 { (seconds - 2) * 1_000 } else { 0 })
+        }
+        from = end + 1
+    }
+    .None
+}
+
+test "the time a server keeps a connection is read like undici reads it" {
+    assert kept_for(b"Keep-Alive: timeout=5, max=9\r\n") == .Some(3_000)
+    assert kept_for(b"keep-alive: max=9,\tTimeout=2\r\n") == .Some(0)
+    assert kept_for(b"Keep-Alive: x-timeout=5\r\n") is .None
+    assert kept_for(b"Keep-Alive: timeout=\r\n") is .None
+    assert kept_for(b"Keep-Alive: timeout=99999999999999999999\r\n") == .Some(600_000)
 }
 
 /// What [[Link.take_body]] found.

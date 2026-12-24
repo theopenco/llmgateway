@@ -29,9 +29,10 @@ priv const LIMIT_HI: u64 = 5
 priv const LIMIT_LO: u64 = 7_766_279_631_452_241_920
 
 /// Decimal text is accepted up to this many digits and decimal places, which keeps every
-/// intermediate below 256 bits.
+/// intermediate below 256 bits. The shortest text of a double has 17 digits, but they can stand further back.
 priv const MAX_DIGITS: u64 = 38
 priv const MAX_PLACES: i64 = 20
+priv const MAX_DOUBLE_PLACES: i64 = 50
 
 /// The largest integer below which every `u64` is an exact `f64`.
 priv const MAX_SAFE: u64 = 9_007_199_254_740_992
@@ -54,6 +55,8 @@ priv const POW10_F64: [f64; 23] = [
 /// A mapping's prices and limits, parsed once when the catalogue loads.
 pub struct Prices {
     priv request: Num,
+    /// Per web search.
+    priv web_search: Num = Num {},
     /// Charged when the provider's content filter stopped the request.
     priv content_filter: Num,
     /// What the token prices are multiplied by when the provider served the request at that tier.
@@ -111,6 +114,8 @@ pub struct Terms {
     pub explicit_cache: bool = false,
     /// Whether the finish reason is `content_filter`.
     pub content_filtered: bool = false,
+    /// The web searches the answer shows although nobody asked for one.
+    pub searches: u64 = 0,
 }
 
 /// What is left of a price after the discount, parsed once per request.
@@ -119,6 +124,7 @@ pub struct Multiplier {
     priv left: Num,
     /// `Number(discount)`, or `None` for zero, which TypeScript leaves out of the row.
     priv discount: Option<f64> = .None,
+    priv spares_search: bool = false,
 }
 
 /// How the upstream's answer arrived, which decides when missing counts are estimated.
@@ -167,6 +173,15 @@ pub struct Settled {
     pub usage: gateway.types.Usage,
     /// Whether the log row prints `totalTokens` as a string.
     pub total_is_text: bool = false,
+    /// The storage cost the caller is told, where the row has another.
+    told_storage: Option<str> = .None,
+}
+
+/// The costs as the caller is told them.
+pub fn Settled.told(s: Settled) -> gateway.types.Costs {
+    let costs = s.costs.clone()
+    if s.told_storage is .Some(text) { costs.data_storage = text.clone() }
+    costs
 }
 
 /// Prices of `mapping`; `None` when one is missing or is not a plain non-negative decimal of up to
@@ -210,7 +225,7 @@ pub fn Multiplier.from_discount(discount: gateway.types.Discount) -> Option<Mult
     if percent.hi > one.b || (percent.hi == one.b && percent.lo > one.a) { return .None }
     let borrow: u64 = if percent.lo > one.a { 1 } else { 0 }
     let left = round(Wide { a: one.a.wrapping_sub(percent.lo), b: one.b - percent.hi - borrow }, percent.scale)
-    .Some(Multiplier { left, discount: .Some(percent.to_f64()) })
+    .Some(Multiplier { left, discount: .Some(percent.to_f64()), spares_search: discount.spares_search })
 }
 
 /// The multiplier of a request without a discount.
@@ -219,8 +234,6 @@ pub fn Multiplier.full() -> Multiplier { Multiplier { left: Num { lo: 1 } } }
 /// Port of `calculateCosts`. Counts the provider left out (or reported as zero) are estimated from
 /// `prompt_text`, the message texts joined with newlines, and `completion_text`. `retain` is whether
 /// the organization's retention level is anything but `none`; storage is free without it.
-///
-/// The cost types a discount leaves out only spare web searches, which this path never bills.
 pub fn calculate(
     prices: Prices,
     usage: gateway.types.Usage,
@@ -262,14 +275,15 @@ pub fn calculate(
     let band = band_of(prices, counts.prompt)
     let peak = is_peak(prices, terms.now_ms)
     let rates = rates_at(band, peak)
-    let billed = bill(prices, rates, counts, discount.left, terms)
+    let billed = bill(prices, rates, counts, discount, terms)
     gateway.types.Costs {
         input: .Some(billed.input.to_f64())
         output: .Some(billed.output.to_f64())
         cached_input: .Some(billed.cached_input.to_f64())
         cache_write_input: .Some(billed.cache_write.to_f64())
         request: .Some(billed.request.to_f64())
-        web_search: .Some(0.0)
+        web_search: .Some(billed.web_search.to_f64())
+        searches: terms.searches
         content_filter: .Some(billed.content_filter.to_f64())
         total: .Some(billed.total.to_f64())
         prompt_tokens: .Some(counts.prompt)
@@ -335,10 +349,12 @@ pub fn settle(prices: Prices, usage: gateway.types.Usage, discount: Multiplier, 
         logged.completion_tokens = costs.completion_tokens
     }
     // Reasoning tokens alone are billed as output but not logged, or charged for storage, as such.
+    let told_storage: Option<str> = .None
     if !streamed && costs.completion_tokens != logged.completion_tokens {
+        told_storage = .Some(costs.data_storage)
         costs.data_storage = storage_cost(logged.prompt_tokens, logged.completion_tokens, exchange.retain)
     }
-    Settled { costs, usage: logged, total_is_text }
+    Settled { costs, usage: logged, total_is_text, told_storage }
 }
 
 /// What a request adds to the organization's spend counters: its cost plus storing it
@@ -424,7 +440,7 @@ pub fn estimate_max_cost(
 ) -> Option<f64> {
     if prompt_tokens == 0 && prices.request.is_zero() { return .None }
     let rates = rates_at(band_of(prices, prompt_tokens), is_peak(prices, terms.now_ms))
-    let billed = bill(prices, rates, Counts { prompt: prompt_tokens, completion: Num.from_f64(max_output) }, discount.left, terms)
+    let billed = bill(prices, rates, Counts { prompt: prompt_tokens, completion: Num.from_f64(max_output) }, discount, terms)
     let total = billed.total.to_f64()
     if total > 0.0 { .Some(total) } else { .None }
 }
@@ -485,12 +501,14 @@ priv struct Bill {
     cached_input: Num,
     cache_write: Num,
     request: Num,
+    web_search: Num,
     content_filter: Num,
     total: Num,
 }
 
 /// Multiplies and adds in the order `calculateCosts` does: rounding makes the order matter.
-priv fn bill(prices: Prices, rates: Rates, n: Counts, left: Num, terms: Terms) -> Bill {
+priv fn bill(prices: Prices, rates: Rates, n: Counts, discount: Multiplier, terms: Terms) -> Bill {
+    let left = discount.left
     // A service tier changes the token prices alone, not the fees.
     let token_left = if terms.service_tier is .Some(tier) {
         match tier {
@@ -514,9 +532,11 @@ priv fn bill(prices: Prices, rates: Rates, n: Counts, left: Num, terms: Terms) -
         cache_write = times(plus(short, times(Num.whole(hour), rates.write_1h)), token_left)
     }
     let request = times(prices.request, left)
+    let searched = times(prices.web_search, Num.whole(terms.searches))
+    let web_search = if discount.spares_search { searched } else { times(searched, left) }
     let content_filter = if terms.content_filtered { times(prices.content_filter, left) } else { Num {} }
-    let total = plus(plus(plus(plus(plus(input, output), cached_input), cache_write), request), content_filter)
-    Bill { input, output, cached_input, cache_write, request, content_filter, total }
+    let total = plus(plus(plus(plus(plus(plus(input, output), cached_input), cache_write), request), web_search), content_filter)
+    Bill { input, output, cached_input, cache_write, request, web_search, content_filter, total }
 }
 
 /// The band of a prompt this long.
@@ -565,6 +585,7 @@ pub fn parse_prices(node: std.json.DocNode) -> Prices fails { gateway.catalogue.
     if bands.is_empty() { fail gateway.catalogue.Invalid { field: "bands" } }
     Prices {
         request: amount(node, "request")?,
+        web_search: if node.get("webSearch").is_some() { amount(node, "webSearch")? } else { Num {} },
         content_filter: amount(node, "contentFilter")?,
         flex: amount(node, "flex")?,
         priority: amount(node, "priority")?,
@@ -640,7 +661,7 @@ priv fn json_length(s: str) -> u64 {
 }
 
 /// Reads `digits[.digits][e±digits]`; `None` for a sign, anything else, or a value past the limits.
-priv fn parse(text: str) -> Option<Num> {
+priv fn parse(text: str, max_places: i64 = MAX_PLACES) -> Option<Num> {
     let bytes: [u8] = text
     let wide = Wide {}
     let digits: u64 = 0
@@ -679,7 +700,7 @@ priv fn parse(text: str) -> Option<Num> {
         wide = tenth
         scale -= 1
     }
-    if scale > MAX_PLACES || scale < 0 - MAX_PLACES { return .None }
+    if scale > max_places || scale < 0 - MAX_PLACES { return .None }
     if scale < 0 {
         wide = scale_up(wide, 0 - scale)
         scale = 0
@@ -690,13 +711,13 @@ priv fn parse(text: str) -> Option<Num> {
 
 priv fn Num.whole(n: u64) -> Num { Num { lo: n } }
 
-/// `new Decimal(x)` for a token count. A fraction finer than 20 decimal places counts as nothing.
+/// `new Decimal(x)` for a token count or an amount.
 priv fn Num.from_f64(x: f64) -> Num {
     let whole = x.to_u64()
     if whole <= MAX_SAFE && whole.to_f64() == x { return Num { lo: whole } }
     let text = std.bytes.Bytes.with_capacity(32)
     gateway.js.push_number(mut text, x)
-    parse(text.to_str() ?? "0") ?? Num {}
+    parse(text.to_str() ?? "0", MAX_DOUBLE_PLACES) ?? Num {}
 }
 
 priv fn Num.is_zero(n: Num) -> bool { n.lo == 0 && n.hi == 0 }

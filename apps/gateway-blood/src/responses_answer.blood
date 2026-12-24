@@ -36,8 +36,8 @@ pub fn read(body: [u8], route: gateway.types.Route, now_ms: i64) -> gateway.comp
     let doc = std.json.Doc.parse_bytes_with(body, gateway.completion.STRICT) catch { std.json.Bad { .. } => fail .Malformed }
     let root = doc.root()
     // An error, or an answer in the shape of chat completions.
-    let .Some(output) = gateway.completion.present(root, "output") else { return gateway.completion.read(body, route.mapping.answers ?? route.traits)? }
-    if !output.is_array() || gateway.completion.is_truthy(root.get("error")) { return gateway.completion.read(body, route.mapping.answers ?? route.traits)? }
+    let .Some(output) = gateway.completion.present(root, "output") else { return gateway.completion.read(body, route.mapping.answers ?? route.traits, now_ms)? }
+    if !output.is_array() || gateway.completion.is_truthy(root.get("error")) { return gateway.completion.read(body, route.mapping.answers ?? route.traits, now_ms)? }
     let answer = add_up(output)?
     let usage = gateway.types.Usage {}
     if root.get("usage") is .Some(node) && gateway.completion.is_truthy(.Some(node)) { usage = read_usage(node, false)? }
@@ -314,20 +314,20 @@ priv fn tier_of(node: std.json.DocNode) -> Option<str> {
 /// The token counts of an answer. Those of a stream know one more name for cache writes, and which of
 /// them are kept for five minutes.
 priv fn read_usage(usage: std.json.DocNode, streamed: bool) -> gateway.types.Usage fails { gateway.completion.Fault } {
-    if !usage.is_object() { fail .Unsupported }
-    let prompt = gateway.completion.count(usage, "input_tokens")?
-    let completion = gateway.completion.count(usage, "output_tokens")?
-    let total = gateway.completion.count(usage, "total_tokens")?
+    if !usage.is_object() && !streamed { fail .Unsupported }
+    let prompt = gateway.completion.count_in(usage, "input_tokens", streamed)?
+    let completion = gateway.completion.count_in(usage, "output_tokens", streamed)?
+    let total = gateway.completion.count_in(usage, "total_tokens", streamed)?
     let reasoning: Option<u64> = .None
     let cached: Option<u64> = .None
     let written: Option<u64> = .None
     if gateway.completion.present(usage, "output_tokens_details") is .Some(details) {
-        reasoning = gateway.completion.count(details, "reasoning_tokens")?
+        reasoning = gateway.completion.count_in(details, "reasoning_tokens", streamed)?
     }
     if gateway.completion.present(usage, "input_tokens_details") is .Some(details) {
-        cached = gateway.completion.count(details, "cached_tokens")?
-        written = gateway.completion.count(details, "cache_write_tokens")?
-        if streamed && written is .None { written = gateway.completion.count(details, "cache_creation_input_tokens")? }
+        cached = gateway.completion.count_in(details, "cached_tokens", streamed)?
+        written = gateway.completion.count_in(details, "cache_write_tokens", streamed)?
+        if streamed && written is .None { written = gateway.completion.count_in(details, "cache_creation_input_tokens", true)? }
         if written is .Some(0) { written = .None }
     }
     gateway.types.Usage {
@@ -389,7 +389,13 @@ pub fn on_event(mut s: gateway.stream.Stream, event: std.json.DocNode, mut out: 
     if !gateway.completion.is_truthy(event.get("type")) {
         if s.responses.drops_filter_events && holds_nothing(event) { return }
         // Chat completions from an endpoint that does not speak them.
-        fail .Unsupported
+        if !holds_nothing(event) || gateway.completion.is_truthy(event.get("delta")) { fail .Unsupported }
+        let empty = std.bytes.Bytes.with_capacity(256)
+        empty.push_byte('{')
+        push_head(mut empty, .None, s.now_ms, "chat.completion.chunk", gateway.stream.label_of(s))
+        empty.push_str(",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"tool_calls\":null,\"role\":\"assistant\"},\"finish_reason\":null}]}")
+        gateway.stream.push_chunk(mut s, empty, mut out)
+        return
     }
     let kind: Kind = .Other
     if event.get("type") is .Some(node) && node.as_str_bytes() is .Some(name) { kind = kind_of(name) }
@@ -398,8 +404,6 @@ pub fn on_event(mut s: gateway.stream.Stream, event: std.json.DocNode, mut out: 
     let usage: Option<gateway.types.Usage> = .None
     if response is .Some(node) && gateway.completion.is_truthy(node.get("usage")) && node.get("usage") is .Some(counts) {
         usage = .Some(read_usage(counts, true)?)
-    } else if gateway.completion.is_truthy(event.get("usage")) {
-        fail .Unsupported
     }
     let chunk = std.mem.take(mut s.responses.chunk)
     chunk.clear()
@@ -586,11 +590,11 @@ priv fn push_end(mut s: gateway.stream.Stream, mut out: std.bytes.Bytes, kind: K
 /// The counts as the client gets them before the costs are known.
 priv fn push_chunk_usage(mut out: std.bytes.Bytes, usage: std.json.DocNode) fails { gateway.completion.Fault } {
     out.push_str("{\"prompt_tokens\":")
-    out.push_u64(gateway.completion.count(usage, "input_tokens")? ?? 0)
+    out.push_u64(gateway.completion.count_in(usage, "input_tokens", true)? ?? 0)
     out.push_str(",\"completion_tokens\":")
-    out.push_u64(gateway.completion.count(usage, "output_tokens")? ?? 0)
+    out.push_u64(gateway.completion.count_in(usage, "output_tokens", true)? ?? 0)
     out.push_str(",\"total_tokens\":")
-    out.push_u64(gateway.completion.count(usage, "total_tokens")? ?? 0)
+    out.push_u64(gateway.completion.count_in(usage, "total_tokens", true)? ?? 0)
     let read = read_usage(usage, true)?
     if (read.reasoning_tokens ?? 0) > 0 {
         out.push_str(",\"reasoning_tokens\":")
@@ -628,6 +632,7 @@ priv fn count_usage(mut s: gateway.stream.Stream, usage: Option<gateway.types.Us
     if !has_total && s.usage.prompt_tokens is .Some(prompt) && s.usage.completion_tokens is .Some(completion) {
         s.usage.total_tokens = .Some(prompt + completion)
     }
+    if s.finish_reason is .Some(_) { gateway.stream.estimate(mut s) }
 }
 
 /// The finish reason of a stream that ended without naming one although the answer was complete. The

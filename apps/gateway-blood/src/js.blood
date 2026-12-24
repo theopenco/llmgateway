@@ -120,7 +120,8 @@ pub fn push_node(mut out: std.bytes.Bytes, node: std.json.DocNode) {
     match node.kind() {
         .Null => out.push_str("null"),
         .Bool => out.push_str(if node.as_bool() ?? false { "true" } else { "false" }),
-        .Number => push_number(mut out, node.as_f64() ?? 0.0),
+        // Numbers past the largest double are Infinity, which prints as null.
+        .Number => push_number(mut out, node.as_f64() ?? std.f64.INFINITY),
         .Str => {
             if node.as_str_bytes() is .Some(text) { push_bytes(mut out, text) } else { out.push_str("\"\"") }
         },

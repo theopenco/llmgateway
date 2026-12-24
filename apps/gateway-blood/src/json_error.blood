@@ -147,7 +147,8 @@ priv fn read_string(text: [u8], mut at: u64) -> Option<str> {
                 if at >= text.len() || !is_hex(text[at]) { return .Some(located("Bad Unicode escape", text, at)) }
             }
         } else if !is_escape(escape) {
-            return .Some(located("Bad escaped character", text, at))
+            // V8 looks up escapes among the first 256 characters only.
+            return .Some(if escape >= 0xc4 { unexpected(text, at) } else { located("Bad escaped character", text, at) })
         }
         at += 1
     }

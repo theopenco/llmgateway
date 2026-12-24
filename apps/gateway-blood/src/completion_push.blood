@@ -91,6 +91,8 @@ priv fn push_message(mut out: std.bytes.Bytes, message: std.json.DocNode, reply:
     let fields = message.fields()
     while fields.next(message) is .Some(field) {
         if renames && field.key_eq("reasoning_content") { continue }
+        // It went to the client as the text.
+        if reply.built && reply.reasoning is .None && field.key_eq("reasoning") { continue }
         if field.key_eq("refusal_before_content") || (is_first && reply.drops_calls && field.key_eq("tool_calls")) { continue }
         push_key(mut out, field.key(), mut first)
         if replaces && field.key_eq("content") {

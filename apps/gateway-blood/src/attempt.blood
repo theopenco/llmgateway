@@ -46,6 +46,8 @@ pub struct Attempt {
     pub first_reasoning_ms: Option<i64> = .None,
     pub upstream_request_id: Option<str> = .None,
     pub upstream_length: Option<u64> = .None,
+    /// The service tier Google AI Studio tells in a header.
+    priv tier: Option<str> = .None,
     pub status: u16 = 0,
     priv status_text: str = "",
     /// The header lines of an answer with an error status.
@@ -58,24 +60,31 @@ pub struct Attempt {
     pub broken: Option<gateway.failure.Cause> = .None,
     /// The client left while the provider was working.
     pub canceled: bool = false,
-    /// Part of the provider's stream has arrived.
+    /// The provider's stream has begun: more than a greeting has arrived.
     pub streaming: bool = false,
     pub pinged_ms: i64 = 0,
+    /// When the address of the provider was asked for.
+    pub asked_ns: u64 = 0,
 }
 
 pub fn Attempt.new() -> Attempt { Attempt {} }
 
 /// How often TypeScript writes a comment into an open stream.
 priv const PING_MS: i64 = 15_000
-priv const MAX_REQUEST_ID: u64 = 255
+priv const MAX_REQUEST_ID: u64 = 128
 
 pub fn provider_of(r: gateway.server.Reactor, c: gateway.chat.Chat) -> str { r.routes[c.attempt.route].provider_id.clone() }
 
 pub fn model_of(r: gateway.server.Reactor, c: gateway.chat.Chat) -> str { r.routes[c.attempt.route].model.id.clone() }
 
-/// The region keys are looked up for. A retry asks for the one the first attempt ended up in.
+/// The region keys are looked up for. A retry asks for the one the first attempt ended up in, or the one
+/// the next provider was scored in.
 pub fn zone_of(r: gateway.server.Reactor, c: gateway.chat.Chat) -> Option<str> {
-    if c.attempt.purpose is .Same { r.routes[c.attempt.route].location.clone() } else { r.routes[c.attempt.route].mapping.location.clone() }
+    match c.attempt.purpose {
+        .First => r.routes[c.attempt.route].mapping.location.clone(),
+        .Same => r.routes[c.attempt.route].location.clone(),
+        .Other => c.attempt.picked_location.clone(),
+    }
 }
 
 // The deployment
@@ -84,6 +93,10 @@ pub fn zone_of(r: gateway.server.Reactor, c: gateway.chat.Chat) -> Option<str> {
 priv fn is_served(r: gateway.server.Reactor, route: u64) -> bool {
     r.routes[route].mapping.native && r.routes[route].mapping.endpoint is .Some(_) && r.priced[route]
 }
+
+/// Whether a retry can go there. A deployment without a region, whose provider's usual region the catalogue
+/// does not list, has a price only then: TypeScript names no region for a retry.
+priv fn takes_retry(r: gateway.server.Reactor, route: u64) -> bool { is_served(r, route) && !r.unbilled[route] }
 
 /// Takes the deployment that was chosen. False when TypeScript has to serve it.
 pub fn choose_route(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat) -> bool {
@@ -119,10 +132,10 @@ pub fn settle_zone(r: gateway.server.Reactor, mut c: gateway.chat.Chat, row: gat
 
 priv fn deployment(r: gateway.server.Reactor, c: gateway.chat.Chat, provider: str, location: Option<str>) -> Option<u64> {
     let model = r.catalogue.models[c.choice.model]
+    for i in 0..model.providers.len() { if model.providers[i].provider_id == provider && model.providers[i].location == location { return .Some(i) } }
     for i in 0..model.providers.len() {
         if model.providers[i].provider_id == provider && r.routes[r.offsets[c.choice.model] + i].location == location { return .Some(i) }
     }
-    for i in 0..model.providers.len() { if model.providers[i].provider_id == provider && model.providers[i].location == location { return .Some(i) } }
     .None
 }
 
@@ -161,7 +174,7 @@ pub fn flag(mut c: gateway.chat.Chat, provider: str) {
 
 /// Where a request goes with `key`. `None` when only TypeScript can tell, and also when the organization
 /// named the host: TypeScript then checks every address it connects to.
-priv fn aim(r: gateway.server.Reactor, route: u64, key: gateway.purse.Key, streaming: bool) -> Option<gateway.endpoint.Endpoint> {
+pub fn aim(r: gateway.server.Reactor, route: u64, key: gateway.purse.Key, streaming: bool) -> Option<gateway.endpoint.Endpoint> {
     let .Some(provider) = r.catalogue.provider(r.routes[route].provider_id) else { return .None }
     let .Some(access) = provider.credentials else { return .None }
     let .Some(endpoint) = gateway.endpoint.resolve(r.routes[route].mapping, access, key.credential, r.cfg.environment, streaming) else { return .None }
@@ -327,8 +340,27 @@ priv fn call(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) ne
         gateway.ending.hand_over(mut r, mut c, f)
         return
     }
+    if r.now_ns < r.origins[origin].foreign_until_ns && can_hand_over(r, c, f) {
+        gateway.chat.stop(mut c, NO_TLS)
+        gateway.ending.hand_over(mut r, mut c, f)
+        return
+    }
     gateway.chat.to(r, mut c, .Address)
+    c.attempt.asked_ns = r.now_ns
     if !gateway.server.waits_for_address(mut r, origin, f) { send(mut r, mut c, f) }
+}
+
+priv const NO_TLS: str = "provider without TLS 1.3"
+
+/// How long an attempt may take, from the lookup of the address on.
+priv fn timeout_ms(r: gateway.server.Reactor, c: gateway.chat.Chat) -> u64 { if c.request.stream { r.cfg.streaming_timeout_ms } else { r.cfg.plain_timeout_ms } }
+
+/// Ends an attempt whose time went by with the lookup of the address.
+priv fn gave_up(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if (r.now_ns - c.attempt.asked_ns) / 1_000_000 <= timeout_ms(r, c) { return false }
+    ready(mut r, mut c)
+    failed(mut r, mut c, f, gateway.failure.unconnected(.TimedOut, peer_of(r, c)))
+    true
 }
 
 /// The address a request waited for is known, or DNS has no answer.
@@ -336,6 +368,7 @@ pub fn on_address(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u6
     if c.step is .Buying {
         if known { send_token_request(mut r, mut c, f) } else { no_token(mut r, mut c, f) }
     } else if c.step is .Address {
+        if gave_up(mut r, mut c, f) { return }
         if known {
             send(mut r, mut c, f)
         } else {
@@ -350,7 +383,7 @@ priv fn peer_of(r: gateway.server.Reactor, c: gateway.chat.Chat) -> gateway.fail
     let (host, port): (str, u16) = if r.proxy == gateway.server.NONE { (endpoint.host.clone(), endpoint.port) } else { (r.origins[r.proxy].host.clone(), r.origins[r.proxy].port) }
     let address: str = ""
     for origin in r.origins {
-        if origin.host == host && origin.port == port && origin.addr is .Some(addr) { address = addr.ip().text() }
+        if origin.host == host && origin.port == port && origin.dialed is .Some(addr) { address = addr.ip().text() }
     }
     gateway.failure.Peer { host, address, port: port.to_u64(), connect_timeout_ms: r.cfg.connect_timeout_ms }
 }
@@ -366,6 +399,7 @@ priv fn ready(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat) needs { s
     c.attempt.first_reasoning_ms = .None
     c.attempt.upstream_request_id = .None
     c.attempt.upstream_length = .None
+    c.attempt.tier = .None
     c.attempt.status = 0
     c.attempt.status_text = ""
     c.attempt.lines.clear()
@@ -383,9 +417,10 @@ priv fn send(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) ne
     }
     let route = c.attempt.route
     let streaming = c.request.stream
-    let timeout = if streaming { r.cfg.streaming_timeout_ms } else { r.cfg.plain_timeout_ms }
     let origin = origin_of(mut r, c)
-    let .Some(l) = gateway.server.open_link(mut r, origin, f, timeout) else {
+    let waited = (r.now_ns - c.attempt.asked_ns) / 1_000_000
+    let timeout = timeout_ms(r, c)
+    let .Some(l) = gateway.server.open_link(mut r, origin, f, timeout - std.num.min(waited, timeout)) else {
         failed(mut r, mut c, f, gateway.failure.unconnected(.Refused, peer_of(r, c)))
         return
     }
@@ -422,7 +457,10 @@ priv fn send(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) ne
     tx.push_str("\r\n\r\n")
     tx.push_bytes(r.scratch)
     r.links[l].tx = tx
-    if streaming { c.attempt.stream = gateway.stream.Stream.for_route(c.request, r.routes[route], gateway.ids.word(mut r.entropy)) }
+    if streaming {
+        c.attempt.stream = gateway.stream.Stream.for_route(c.request, r.routes[route], gateway.ids.word(mut r.entropy))
+        c.attempt.stream.buffer_mb = r.cfg.stream_buffer_mb
+    }
     if !gateway.server.send_link(mut r, l) {
         gateway.server.drop_link(mut r, l)
         on_broken(mut r, mut c, f, .Reset)
@@ -477,10 +515,14 @@ pub fn on_head(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, l: u64, 
     let good = head.status >= 200 && head.status <= 299
     c.attempt.status = head.status
     if c.step is .Upstream {
-        if names_requests(c) && gateway.upstream.header(lines, "x-request-id") is .Some(value) && value.len() > 0 && value.len() <= MAX_REQUEST_ID && gateway.chat.printable(value) {
+        if names_requests(c) && gateway.upstream.only_header(lines, "x-request-id") is .Some(value) && value.len() > 0 && value.len() <= MAX_REQUEST_ID && value.all({ b => b > ' ' && b < 127 }) {
             c.attempt.upstream_request_id = (try std.bytes.to_str(value)).ok()
         }
         if gateway.upstream.header(lines, "content-length") is .Some(value) { c.attempt.upstream_length = (try std.num.parse_u64(std.bytes.to_str(value) ?? "")).ok() }
+        if gateway.upstream.header(lines, "x-gemini-service-tier") is .Some(value) {
+            c.attempt.tier = gateway.completion.tier_named(std.text.from_utf8_lossy(value)).name()
+            c.attempt.stream.served_tier = c.attempt.tier.clone()
+        }
         if !good {
             c.attempt.lines.push_bytes(lines)
             c.attempt.status_text = std.text.from_utf8_lossy(gateway.upstream.reason_phrase(r.links[l].rx, head.head_start))
@@ -494,14 +536,22 @@ pub fn on_head(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, l: u64, 
         give_up(mut r, mut c, f, "compressed answer", gateway.failure.unfinished(.Garbled, head.status.to_u64()))
         return
     }
+    if head.status == 407 {
+        gateway.server.drop_link(mut r, l)
+        c.attempt.status = 0
+        failed(mut r, mut c, f, gateway.failure.unconnected(.Proxied, peer_of(r, c)))
+        return
+    }
     if gateway.retry.is_redirect(head.status.to_u64()) {
         gateway.server.drop_link(mut r, l)
         failed(mut r, mut c, f, gateway.retry.redirected())
         return
     }
-    if good && c.request.stream && r.links[l].framing is .Empty {
-        gateway.server.release_link(mut r, l)
-        if head.status == 204 { failed(mut r, mut c, f, gateway.retry.missing_body()) } else { on_events_end(mut r, mut c, f) }
+    let is_empty = r.links[l].framing is .Empty
+    let is_bodiless = head.status == 204 || head.status == 205
+    if good && c.request.stream && (is_empty || is_bodiless) {
+        if is_empty { gateway.server.release_link(mut r, l) } else { gateway.server.drop_link(mut r, l) }
+        if is_bodiless { failed(mut r, mut c, f, gateway.retry.missing_body()) } else { on_events_end(mut r, mut c, f) }
     }
 }
 
@@ -590,7 +640,9 @@ priv fn complete(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64
                 let signatures = gateway.google.signatures_in(reply.tool_calls ?? "[]")
                 gateway.purse.keep_signatures(mut r, signatures)
             }
-            c.attempt.reply = .Some(move reply)
+            let answer = reply
+            if answer.served_tier is .None { answer.served_tier = c.attempt.tier.clone() }
+            c.attempt.reply = .Some(move answer)
             gateway.ending.ask_discounts(mut r, mut c, f, .BillDiscounts)
         },
         .Err(fault) => {
@@ -608,9 +660,9 @@ priv fn on_events_end(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f
 /// Turns the provider's events in `r.body` into the client's.
 priv fn on_events(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, last: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     c.attempt.stream.now_ms = r.now_ms
-    c.attempt.streaming = c.attempt.streaming || r.body.len() > 0
     r.scratch.clear()
     let progress = gateway.stream.feed(mut c.attempt.stream, r.body, mut r.scratch)
+    c.attempt.streaming = c.attempt.streaming || (r.body.len() > 0 && c.attempt.stream.has_begun())
     if last && (progress is .More || progress is .FirstToken) { progress = gateway.stream.end(mut c.attempt.stream, mut r.scratch) }
     if c.attempt.stream.first_token && c.attempt.first_token_ms is .None { c.attempt.first_token_ms = .Some(r.now_ms - c.attempt.called_ms) }
     if c.attempt.stream.reasoning.len() > 0 && c.attempt.first_reasoning_ms is .None {
@@ -680,6 +732,7 @@ priv fn break_off(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u6
     let l = r.flights[f].link
     if l != gateway.server.NONE { gateway.server.drain_link(mut r, l) }
     c.attempt.broken = .Some(cause)
+    gateway.stream.close_texts(mut c.attempt.stream)
     c.attempt.finished_ms = r.now_ms
     c.attempt.verdict = .Some(if cause is .Content { judged(r, c) } else { cut_off(r, c, cause) })
     r.scratch.clear()
@@ -704,7 +757,9 @@ pub fn on_broken(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64
     if !(c.step is .Upstream) { return }
     c.attempt.finished_ms = r.now_ms
     let status = c.attempt.status.to_u64()
-    if status == 0 {
+    if status == 0 && cause is .Unsecured {
+        give_up(mut r, mut c, f, NO_TLS, gateway.failure.unconnected(cause, peer_of(r, c)))
+    } else if status == 0 {
         failed(mut r, mut c, f, gateway.failure.unconnected(cause, peer_of(r, c)))
     } else if status < 200 || status > 299 {
         let text = gateway.retry.unread_body(cause is .TimedOut)
@@ -724,8 +779,8 @@ priv fn failed(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, 
     if l != gateway.server.NONE { gateway.server.drop_link(mut r, l) }
     c.attempt.finished_ms = r.now_ms
     c.attempt.failed = .Some(why_not)
-    let at = situation(r, c)
-    if !at.names_provider && !at.no_fallback && at.candidates > 1 && can_hand_over(r, c, f) && !serves_all(r, c) {
+    if can_hand_over(r, c, f) && !serves_next(r, c) {
+        blame_key(mut r, c)
         gateway.chat.stop(mut c, "fallback that is not ported")
         gateway.ending.hand_over(mut r, mut c, f)
         return
@@ -733,14 +788,21 @@ priv fn failed(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, 
     decide(mut r, mut c, f, .None)
 }
 
-/// Whether every provider the request may move on to is served here. Otherwise TypeScript starts over
-/// while it still can, and nothing is logged twice.
-priv fn serves_all(r: gateway.server.Reactor, c: gateway.chat.Chat) -> bool {
+/// Whether every key and every provider the request may move on to is served here. Otherwise TypeScript starts
+/// over while it still can, and nothing is logged twice.
+priv fn serves_next(r: gateway.server.Reactor, c: gateway.chat.Chat) -> bool {
+    let .Some(failed) = c.attempt.failed else { return true }
+    if failed.stage is .Body || !failed.reason.may_retry() { return true }
+    if gateway.choice.has_foreign_key(r, c, c.attempt.route) || gateway.purse.has_foreign_key(r, c, c.attempt.route, r.routes[c.attempt.route].location) { return false }
+    let at = situation(r, c)
+    if at.names_provider || at.no_fallback || at.candidates < 2 { return true }
     let .Some(trace) = c.choice.trace else { return true }
     for entry in trace.entries {
+        if is_left(c, entry.provider) || !gateway.choice.may_use(r, c, entry.provider, entry.location) { continue }
         let .Some(at) = deployment(r, c, entry.provider, entry.location) else { continue }
         let route = r.offsets[c.choice.model] + at
-        if !is_served(r, route) || !gateway.wire.takes(c.request, r.routes[route]) { return false }
+        if !takes_retry(r, route) || !gateway.wire.takes(c.request, r.routes[route]) { return false }
+        if gateway.choice.has_foreign_key(r, c, route) || gateway.purse.has_foreign_key(r, c, route, entry.location) { return false }
     }
     true
 }
@@ -767,16 +829,16 @@ priv fn situation(r: gateway.server.Reactor, c: gateway.chat.Chat) -> gateway.re
         has_encrypted_reasoning: !gateway.responses.replayed_ids(sent_messages(c)).is_empty(),
         has_thinking: !gateway.anthropic.thinking_pins(c.request).is_empty(),
     }
-    if c.purse.key is .Some(key) {
-        if key.credential.kind is .Environment {
-            at.variable = .Some(key.credential.variable.clone())
-            at.key_index = key.credential.index
-            at.key_count = r.cfg.environment.key_count(key.credential.variable)
-        } else {
-            at.key_id = key.credential.row_id.clone()
-        }
-    }
+    if c.purse.key is .Some(key) { name_key(r, mut at, key) }
     at
+}
+
+priv fn name_key(r: gateway.server.Reactor, mut at: gateway.retry.Situation, key: gateway.purse.Key) {
+    let is_variable = key.credential.kind is .Environment
+    at.variable = if is_variable { .Some(key.credential.variable.clone()) } else { .None }
+    at.key_index = key.credential.index
+    at.key_count = if is_variable { r.cfg.environment.key_count(key.credential.variable) } else { 0 }
+    at.key_id = if is_variable { .None } else { key.credential.row_id.clone() }
 }
 
 /// Whether the provider is the one the caller named and the request was moved away from.
@@ -822,10 +884,13 @@ pub fn resolved(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64)
     c.stop = .None
     c.refusal = .None
     let usable = false
-    if c.attempt.spare is .Some(key) {
+    if c.attempt.spare.clone() is .Some(key) && !(c.attempt.next is .OtherKey && !is_other_key(c, key)) && refusal_of(r, c) is .None {
         c.attempt.spare_endpoint = aim(r, c.attempt.route, key, streaming)
-        usable = c.attempt.spare_endpoint is .Some(_) && refusal_of(r, c) is .None && takes(r, c)
-        if c.attempt.next is .OtherKey && !is_other_key(c, key) { usable = false }
+        usable = c.attempt.spare_endpoint is .Some(_) && takes(r, c)
+        if !usable {
+            pass_key(mut r, mut c, f, key)
+            return
+        }
     }
     if c.attempt.purpose is .Same {
         if usable { gateway.choice.read_caps(mut r, mut c, f, [provider_of(r, c)], .RetryCap) } else { decide(mut r, mut c, f, .Some(c.attempt.next)) }
@@ -837,6 +902,23 @@ pub fn resolved(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64)
     }
     skip(r, mut c)
     pick_next(mut r, mut c, f)
+}
+
+/// Only TypeScript can call with `key`. It takes over, unless a failure is in the log already or the client has
+/// seen a part of the answer: then the key counts as tried.
+priv fn pass_key(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, key: gateway.purse.Key) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if can_hand_over(r, c, f) {
+        blame_key(mut r, c)
+        gateway.chat.stop(mut c, "key only TypeScript can use")
+        gateway.ending.hand_over(mut r, mut c, f)
+        return
+    }
+    let at = situation(r, c)
+    at.location = zone_of(r, c)
+    name_key(r, mut at, key)
+    c.attempt.run.remember_key(at)
+    let purpose = c.attempt.purpose
+    gateway.purse.find_again(mut r, mut c, f, purpose)
 }
 
 priv fn is_other_key(c: gateway.chat.Chat, key: gateway.purse.Key) -> bool {
@@ -870,8 +952,7 @@ pub fn advance(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) 
             gateway.ending.ask_margins(mut r, mut c, f, .FailedCarrier)
         },
         .FailedCarrier => gateway.ending.count_failure(mut r, mut c, f),
-        .FailedKeyCaps => gateway.ending.write_failure(mut r, mut c, f),
-        .FailedLog => after_failure(mut r, mut c, f),
+        .FailedLog => if c.unlogged is .Some(_) { gateway.ending.answer_unlogged(mut r, mut c, f) } else { after_failure(mut r, mut c, f) },
         .NextCap => {
             let provider = provider_of(r, c)
             if gateway.purse.count_request(mut r, mut c, provider) {
@@ -919,9 +1000,8 @@ pub fn note(r: gateway.server.Reactor, mut c: gateway.chat.Chat, status: u16, er
 
 /// The failed attempt is in the log.
 priv fn after_failure(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
-    let .Some(failed) = c.attempt.failed.clone() else { return }
     c.attempt.logged = true
-    if !(failed.reason is .ContentFilter) { report_error(mut r, c, .Some(failed.status), failed.text) }
+    blame_key(mut r, c)
     let at = situation(r, c)
     let next = c.attempt.next
     c.attempt.run.commit(next, at)
@@ -952,6 +1032,14 @@ priv fn again(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, c
     }
 }
 
+/// Counts the failure of an attempt against its key. TypeScript does not hold these against it: what a content
+/// filter refused, an answer it could not read, and a stream that did not begin in time.
+priv fn blame_key(mut r: gateway.server.Reactor, c: gateway.chat.Chat) {
+    let .Some(failed) = c.attempt.failed.clone() else { return }
+    let is_excused = failed.reason is .ContentFilter || failed.stage is .Body || (failed.stage is .Connect && failed.timed_out && c.request.stream)
+    if !is_excused { report_error(mut r, c, .Some(failed.status), failed.text) }
+}
+
 /// Counts a failure against the key that was used.
 pub fn report_error(mut r: gateway.server.Reactor, c: gateway.chat.Chat, status: Option<u64>, text: str) {
     let .Some(key) = c.purse.key else { return }
@@ -973,7 +1061,7 @@ priv fn pick_next(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u6
         let candidates: Vec<gateway.retry.Candidate> = []
         if c.choice.trace is .Some(trace) {
             for entry in trace.entries {
-                if is_left(c, entry.provider) { continue }
+                if is_left(c, entry.provider) || !gateway.choice.may_use(r, c, entry.provider, entry.location) { continue }
                 candidates.push(gateway.retry.Candidate {
                     provider: entry.provider.clone(),
                     location: entry.location.clone(),
@@ -990,7 +1078,7 @@ priv fn pick_next(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u6
         let provider: str = candidates[i].provider.clone()
         let location = candidates[i].location.clone()
         let at = deployment(r, c, provider, location)
-        if at is .Some(used) && is_served(r, r.offsets[c.choice.model] + used) {
+        if at is .Some(used) && takes_retry(r, r.offsets[c.choice.model] + used) {
             c.attempt.route = r.offsets[c.choice.model] + used
             c.attempt.picked_provider = provider
             c.attempt.picked_location = location
@@ -1061,6 +1149,7 @@ priv fn cancel(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) 
     let l = r.flights[f].link
     if l != gateway.server.NONE { gateway.server.drop_link(mut r, l) }
     c.attempt.canceled = true
+    gateway.stream.close_texts(mut c.attempt.stream)
     c.attempt.finished_ms = r.now_ms
     gateway.ending.ask_discounts(mut r, mut c, f, .LogDiscounts)
 }
@@ -1079,8 +1168,15 @@ pub fn client_gone(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u
 pub fn sweep(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     if c.held && c.renewed_ms > 0 && r.now_ms - c.renewed_ms > gateway.spend.lease_ms(r.cfg.limits) / 3 {
         c.renewed_ms = r.now_ms
-        gateway.chat.send(mut r, gateway.spend.renew_hold_command(r.cfg.limits, c.organization_id, c.hold_field))
+        // No hold outlives the longest request there should be.
+        if (r.now_ms - c.held_ms).to_f64() > r.cfg.limits.inflight_stale_seconds * 1000.0 {
+            gateway.chat.send(mut r, gateway.spend.release_hold_command(c.organization_id, c.hold_field))
+            c.held = false
+        } else {
+            gateway.chat.send(mut r, gateway.spend.renew_hold_command(r.cfg.limits, c.organization_id, c.hold_field))
+        }
     }
+    if c.step is .Address && gave_up(mut r, mut c, f) { return }
     if c.step is .Upstream && c.request.stream && r.now_ms - c.attempt.pinged_ms >= PING_MS {
         c.attempt.pinged_ms = r.now_ms
         gateway.ending.send_chunk(mut r, f, gateway.stream.KEEPALIVE)

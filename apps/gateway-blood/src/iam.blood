@@ -434,6 +434,12 @@ priv fn read_v6(text: str) -> Read {
             let .Some((high, low)) = read_v4(part) else { return .Unclear }
             if end != rest.len() || used > 6 { return .Unclear }
             if high > 0xffff { return .Invalid }
+            if used == 0 {
+                // `ipaddr.js` takes `::1.2.3.4` for `::ffff:1.2.3.4`.
+                groups[0] = high
+                groups[1] = low
+                return .Address(Address { groups, v4: true })
+            }
             groups[used] = high
             groups[used + 1] = low
             used += 2

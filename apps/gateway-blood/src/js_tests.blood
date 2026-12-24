@@ -30,6 +30,7 @@ test "numbers print like String(x)" {
     assert number(0.1) == "0.1"
     assert number(1766500000.0) == "1766500000"
     assert number(std.f64.NAN) == "null"
+    assert round_trip("[1e999,1.50]") == "[null,1.5]"
 }
 
 test "strings escape like JSON.stringify" {

@@ -50,11 +50,11 @@ pub fn conversation_ids(messages_json: str) -> Vec<str> {
     let bound: Vec<str> = []
     let calls: Vec<str> = []
     let doc = std.json.Doc.parse(messages_json) catch { std.json.Bad { .. } => return bound }
-    let messages = doc.root()
+    let messages = elements(doc.root())
     let at = messages.len()
-    while at > 0 {
+    while at > 0 && (bound.len() < MAX_IDS || calls.len() < MAX_IDS) {
         at -= 1
-        let .Some(message) = messages.at(at) else { continue }
+        let message = messages[at]
         if text_at(message, "role") != "assistant" { continue }
         let own = bound_in(message)
         own.reverse()
@@ -135,23 +135,30 @@ pub fn is_binding(pin: str) -> bool {
 pub fn replayed_ids(messages_json: str) -> Vec<str> {
     let found: Vec<str> = []
     let doc = std.json.Doc.parse(messages_json) catch { std.json.Bad { .. } => return found }
-    let messages = doc.root()
+    let messages = elements(doc.root())
     let at = messages.len()
     while at > 0 && found.len() < MAX_IDS {
         at -= 1
-        let .Some(message) = messages.at(at) else { continue }
-        let .Some(details) = details_of(message) else { continue }
+        let .Some(list) = details_of(messages[at]) else { continue }
+        let details = elements(list)
         let index = details.len()
-        while index > 0 {
+        while index > 0 && found.len() < MAX_IDS {
             index -= 1
-            let .Some(detail) = details.at(index) else { continue }
+            let detail = details[index]
             if !is_sealed(detail) { continue }
             let id = payload_id(text_at(detail, "data"))
             if !found.contains(id) { found.push(move id) }
         }
     }
-    found.truncate(MAX_IDS)
     found
+}
+
+/// The elements of a list. Finding one by its index counts from the first.
+priv fn elements(list: std.json.DocNode) -> Vec<std.json.DocNode> from { list } {
+    let all: Vec<std.json.DocNode> = Vec.with_capacity(list.len())
+    let items = list.elems()
+    while items.next(list) is .Some(item) { all.push(item) }
+    all
 }
 
 /// The reasoning details of an earlier answer.

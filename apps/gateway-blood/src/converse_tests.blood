@@ -207,6 +207,22 @@ priv fn answer_route(item: std.json.DocNode) -> gateway.types.Route {
     }
 }
 
+test "a thought alone is the answer, halves of characters included" {
+    let body = "{\"output\":{\"message\":{\"content\":[{\"reasoningContent\":{\"reasoningText\":{\"text\":\"hm \\ud83d\"}}}]}},\"stopReason\":\"end_turn\",\"usage\":{\"inputTokens\":3,\"outputTokens\":2}}"
+    let req = gateway.types.ChatRequest { model: "m", messages_json: "[]", prompt_text: "" }
+    let route = gateway.types.Route {
+        model: gateway.types.Model { id: "m", name: "M", family: "f" }
+        mapping: gateway.types.Mapping { provider_id: "aws-bedrock", external_id: "m", wire: .Converse }
+        provider_id: "aws-bedrock"
+        label: "aws-bedrock/m"
+    }
+    let reply = gateway.completion.read_answer(body, req, route, 5000)?
+    assert reply.content == .Some("hm \u{fffd}")
+    assert reply.reasoning is .None
+    let blocked = gateway.completion.read_answer("{\"error\":{\"message\":\"no\",\"code\":\"content_filter\"}}", req, route, 5000)?
+    assert blocked.finish_reason == .Some("content_filter")
+}
+
 /// The clock TypeScript used: the digits after `chatcmpl-` in the last id it made up.
 priv fn clock_of(client: str) -> i64 {
     let bytes: [u8] = client

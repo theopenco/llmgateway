@@ -61,8 +61,17 @@ pub fn write(fd: i32, tx: std.bytes.Bytes, from: u64) -> Io needs { std.sys.Net 
     put
 }
 
+/// How much memory an empty buffer keeps for its next use.
+priv const KEPT_BYTES: u64 = 262_144
+
+/// Empties a buffer. One that has grown large gives its memory back, or every connection would keep that of its
+/// largest request.
+pub fn reuse(mut buffer: std.bytes.Bytes) {
+    if buffer.cap() > KEPT_BYTES { buffer = std.bytes.Bytes.new() } else { buffer.clear() }
+}
+
 /// Writes `tx[sent..]` until it is out or the socket is full, advancing `sent`. An emptied buffer
-/// is cleared so its storage is reused.
+/// is ready for its next use.
 pub fn drain(fd: i32, mut tx: std.bytes.Bytes, mut sent: u64) -> Io needs { std.sys.Net } {
     while sent < tx.len() {
         match write(fd, tx, sent) {
@@ -75,7 +84,7 @@ pub fn drain(fd: i32, mut tx: std.bytes.Bytes, mut sent: u64) -> Io needs { std.
         }
     }
     let n = tx.len()
-    tx.clear()
+    reuse(mut tx)
     sent = 0
     .Moved(n)
 }
@@ -92,6 +101,16 @@ pub fn connected(fd: i32) -> bool needs { std.sys.Net } {
     up
 }
 
+/// Probes a connection that is quiet for a minute, like undici, so that a firewall on the way does not forget
+/// it while the provider thinks.
+pub fn probe(fd: i32) needs { std.os.Libc } {
+    let linux = std.os.linux()
+    let socket = std.os.from_raw(fd)
+    let _ = try std.os.set_option(socket, std.os.SOL_SOCKET, if linux { 9 } else { 8 }, 1)
+    let _ = try std.os.set_option(socket, std.os.IPPROTO_TCP, if linux { 4 } else { 16 }, 60)
+    let _ = std.os.into_raw(move socket)
+}
+
 pub fn reads() -> std.sys.Interest { std.sys.Interest.of(.Readable) }
 
 pub fn writes() -> std.sys.Interest { std.sys.Interest.of(.Writable) }
@@ -105,6 +124,19 @@ pub fn watch(mut poll: std.sys.Poller, fd: i32, token: std.sys.Token, interest: 
     } else {
         (try std.sys.Poll.register(mut poll, fd, token, interest)) is .Ok(_)
     }
+}
+
+/// Changes what a descriptor is watched for. The queue cannot watch for nothing: then it is taken out until
+/// there is something again.
+pub fn rewatch(mut poll: std.sys.Poller, fd: i32, token: std.sys.Token, wants_reads: bool, wants_writes: bool, mut watched: bool) needs { std.sys.Poll } {
+    if !wants_reads && !wants_writes {
+        if watched { unwatch(mut poll, fd) }
+        watched = false
+        return
+    }
+    let interest = if !wants_writes { reads() } else if wants_reads { both() } else { writes() }
+    let _ = watch(mut poll, fd, token, interest, watched)
+    watched = true
 }
 
 pub fn unwatch(mut poll: std.sys.Poller, fd: i32) needs { std.sys.Poll } {

@@ -464,7 +464,7 @@ priv fn push_parts(mut out: std.bytes.Bytes, content: std.json.DocNode) {
         let first = true
         let fields = part.fields()
         while fields.next(part) is .Some(field) {
-            if field.key_eq("cache_control") { continue }
+            if field.key_eq("cache_control") || field.key_eq("extra_content") { continue }
             gateway.completion.push_key(mut out, field.key(), mut first)
             gateway.completion.push_value(mut out, field.value)
         }

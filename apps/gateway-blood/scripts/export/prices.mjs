@@ -21,6 +21,7 @@ const PRICED = new Set([
 	"cacheWriteInputPrice",
 	"cacheWriteInputPrice1h",
 	"requestPrice",
+	"webSearchPrice",
 	"contentFilterPrice",
 	"pricingTiers",
 	"peakPricing",
@@ -29,9 +30,8 @@ const PRICED = new Set([
 	"serviceTierRegions",
 ]);
 
-/** Billed only for images, audio and web searches, which the Blood path defers. */
+/** Billed only for images and audio, which the Blood path defers. */
 const DEFERRED = new Set([
-	"webSearchPrice",
 	"imageInputPrice",
 	"cachedImageInputPrice",
 	"inputAudioPrice",
@@ -50,6 +50,26 @@ const TIER_FIELDS = new Set([
 	"cacheWriteInputPrice1h",
 	"peakPricing",
 ]);
+
+const PERIOD_FIELDS = new Set([
+	"inputPrice",
+	"outputPrice",
+	"cachedInputPrice",
+]);
+const SCHEDULE_FIELDS = new Set([
+	"peak",
+	"offPeak",
+	"hoursUtc",
+	"offPeakDaysUtc",
+]);
+
+/** Whether a schedule of peak hours says nothing `ratesOf` and `schedule` would leave out. */
+const isKnownSchedule = (schedule) =>
+	schedule === undefined ||
+	(Object.keys(schedule).every((key) => SCHEDULE_FIELDS.has(key)) &&
+		[schedule.peak, schedule.offPeak].every((period) =>
+			Object.keys(period).every((key) => PERIOD_FIELDS.has(key)),
+		));
 
 const isPriceField = (key) => /price|pricing|tier|discount|cost|fee/i.test(key);
 
@@ -123,7 +143,8 @@ export function describe(model, mapping) {
 		) ||
 		tiers.some(
 			(tier) => tier && Object.keys(tier).some((key) => !TIER_FIELDS.has(key)),
-		)
+		) ||
+		![entry, ...tiers].every((from) => isKnownSchedule(from?.peakPricing))
 	) {
 		return undefined;
 	}
@@ -151,8 +172,10 @@ export function describe(model, mapping) {
 	);
 	const request = String(entry.requestPrice ?? "0");
 	const contentFilter = String(entry.contentFilterPrice ?? "0");
+	const webSearch = entry.webSearchPrice && String(entry.webSearchPrice);
 	const amounts = [
 		request,
+		webSearch ?? "0",
 		contentFilter,
 		...Object.values(tierMultipliers),
 		...bands.flatMap(({ rates, peakRates }) =>
@@ -169,6 +192,7 @@ export function describe(model, mapping) {
 	}
 	return {
 		request,
+		webSearch,
 		contentFilter,
 		...tierMultipliers,
 		maxOutput: entry.maxOutput,

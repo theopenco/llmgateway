@@ -38,7 +38,7 @@ pub enum Step {
     Address, Upstream, Pause,
     // An attempt failed: another key of the same provider, the log row, another provider.
     RefusedPins, RetryOwn, RetryOwnAgain, RetryNoOwn, RetryPlatform, RetryPlatformAgain, RetryTurn, RetryTokenReady, RetryCap, RetryPair, FailedDiscounts, FailedFee,
-    FailedCarrier, FailedKeyCaps, FailedLog, NextCap,
+    FailedCarrier, FailedLog, NextCap,
     // What it cost, and the log row.
     BillDiscounts, BillCarrier, LogDiscounts, LogCarrier, Margins, Record, LogRules, LogDraft, LogKeyCaps, Log,
     // The request is refused.
@@ -106,9 +106,15 @@ pub const SIGNATURES_REPLY: u16 = 53
 pub const THINKING_REPLY: u16 = 54
 pub const REFUSED_PINS_REPLY: u16 = 55
 pub const KEY_WINDOW_REPLY: u16 = 56
+/// Whether Redis took the log row.
+pub const ROW_REPLY: u16 = 57
 
 /// How long a request waits for Redis or Postgres before it goes on without the answer.
 priv const PATIENCE_MS: i64 = 10_000
+
+/// TypeScript gets larger bodies than this. The log keeps all of a request in one row, Redis takes only so much
+/// in one piece, and TypeScript has rules for what is too long.
+priv const MAX_BODY: u64 = 33_554_432
 
 /// The caller's request and what was found out about them.
 pub struct Chat {
@@ -122,13 +128,16 @@ pub struct Chat {
     /// Set as soon as the request is refused.
     pub refusal: Option<gateway.auth.Refusal> = .None,
     pub leaving: Option<gateway.refuse.Leaving> = .None,
+    /// Why Redis did not take the log row.
+    pub unlogged: Option<str> = .None,
     /// Whether the refusal is about bytes nobody has read yet, so that its log row has no body.
     pub unread: bool = false,
     // The request.
     pub request: gateway.types.ChatRequest = gateway.types.ChatRequest { model: "", messages_json: "", prompt_text: "" },
-    /// Where its body lies among the bytes of its connection.
+    /// Where its body lies among the bytes of its connection, unless that came in chunks.
     pub body_at: u64 = 0,
     pub body_len: u64 = 0,
+    pub chunked: bool = false,
     pub token: str = "",
     pub token_hashes: Vec<str> = [],
     pub user_agent: Option<str> = .None,
@@ -185,10 +194,18 @@ pub struct Chat {
     pub slot_held: bool = false,
     /// The tier has been looked up for the slot, and counts for the hold as well.
     pub tier_kept: bool = false,
+    /// What the gates knew of the organization, and the tier if they had to find it out. The spend hold goes by that,
+    /// also when the organization was read again because its credits had run out.
+    priv gate: Option<gateway.rows.Organization> = .None,
+    priv gate_tier: Option<gateway.limits.Tier> = .None,
     priv slot_full: bool = false,
     priv slot_raised: bool = false,
+    /// The Redis connection the last command that reserves something went out on.
+    pub line: u32 = 0,
     pub hold_field: str = "",
     pub held: bool = false,
+    pub began_ms: i64 = 0,
+    pub held_ms: i64 = 0,
     pub renewed_ms: i64 = 0,
     // Rows of the caller, kept as JSON for the steps that weigh them.
     pub key_rules: str = "[]",
@@ -327,6 +344,14 @@ priv fn text_of(rx: [u8], span: Option<std.bytes.Span>) -> Option<str> {
     if slice(rx, span) is .Some(value) { .Some(std.text.from_utf8_lossy(value)) } else { .None }
 }
 
+/// The client in a chain of addresses, which proxies separate with commas.
+priv fn first_hop(chain: Option<str>) -> Option<str> {
+    let text = chain?
+    let bytes: [u8] = text
+    let first = text[..std.bytes.find_byte(bytes, 0, bytes.len(), ',')].trim()
+    if first.is_empty() { .None } else { .Some(first.clone()) }
+}
+
 /// The caller's own headers as JSON, sorted by name like `Headers` does. `Err` for what JavaScript would order
 /// or join in a way of its own.
 priv fn custom_json(rx: [u8], custom: Vec<(std.bytes.Span, std.bytes.Span)>) -> Option<str> fails { Odd } {
@@ -335,7 +360,7 @@ priv fn custom_json(rx: [u8], custom: Vec<(std.bytes.Span, std.bytes.Span)>) -> 
     for (name, value) in custom {
         if !plain_text(slice(rx, .Some(value))) { fail Odd {} }
         let key = std.text.ascii_lower_str(text_of(rx, .Some(name)) ?? "")
-        if key.is_empty() || std.bytes.of_str(key).all({ b => b >= '0' && b <= '9' }) { fail Odd {} }
+        if key.is_empty() || key == "__proto__" || std.bytes.of_str(key).all({ b => b >= '0' && b <= '9' }) { fail Odd {} }
         let at: u64 = 0
         while at < list.len() && list[at].0 < key { at += 1 }
         if at < list.len() && list[at].0 == key { fail Odd {} }
@@ -355,24 +380,29 @@ priv fn custom_json(rx: [u8], custom: Vec<(std.bytes.Span, std.bytes.Span)>) -> 
 @derive(Copy)
 priv struct Odd {}
 
+/// The body of the request, which stays with its connection until it is answered.
+pub fn body_of(conn: view gateway.server.Conn, c: view Chat) -> [u8] from { conn } {
+    if c.chunked { conn.decoded.view_of() } else { conn.rx.view_of()[c.body_at..(c.body_at + c.body_len)] }
+}
+
 /// Starts serving flight `f` here, or says why TypeScript has to.
 pub fn begin(mut r: gateway.server.Reactor, f: u64, head: http.RequestHead, body_at: u64) -> Option<str> needs { std.sys.Random } {
     let conn = r.flights[f].conn
     if !r.native { return .Some("setting that is not ported") }
     if !r.redis.is_up() { return .Some("no Redis") }
-    if head.chunked { return .Some("chunked body") }
     let heads = read_heads(r.conns[conn].rx, head, r.cfg.client_ip_header)
     if heads.defers || heads.content_type is .None { return .Some("header") }
     let spans: [Option<std.bytes.Span>; 7] = [
         heads.user_agent, heads.request_id, heads.client_ip, heads.sessions[0], heads.sessions[1], heads.sessions[2], heads.sessions[3],
     ]
     for span in spans { if !plain_text(slice(r.conns[conn].rx, span)) { return .Some("header that is not ASCII") } }
-    let c = Chat { body_at, body_len: head.content_length, stepped_ms: r.now_ms }
+    let c = Chat { body_at, body_len: head.content_length, chunked: head.chunked, began_ms: r.now_ms, stepped_ms: r.now_ms }
+    let body = body_of(r.conns[conn], c)
+    if body.len() > MAX_BODY { return .Some("large body") }
     if heads.wrong_type {
         c.refusal = .Some(gateway.refuse.wrong_content_type())
         c.unread = true
     } else {
-        let body: [u8] = r.conns[conn].rx.view_of()[body_at..(body_at + head.content_length)]
         match gateway.chat_request.parse(body) {
             .Native(request) => c.request = request,
             _ => match gateway.validate.body(body) {
@@ -401,7 +431,7 @@ pub fn begin(mut r: gateway.server.Reactor, f: u64, head: http.RequestHead, body
         c.token = token
     }
     c.user_agent = text_of(r.conns[conn].rx, heads.user_agent)
-    c.client_ip = text_of(r.conns[conn].rx, heads.client_ip)
+    c.client_ip = first_hop(text_of(r.conns[conn].rx, heads.client_ip))
     if text_of(r.conns[conn].rx, heads.no_fallback) is .Some(value) {
         c.no_fallback_header = true
         c.no_fallback = value == "true"
@@ -411,17 +441,17 @@ pub fn begin(mut r: gateway.server.Reactor, f: u64, head: http.RequestHead, body
         if c.session_id is .None && text_of(r.conns[conn].rx, span) is .Some(id) && !id.trim().is_empty() { c.session_id = .Some(id.trim()) }
     }
     if c.session_id is .None { c.session_id = c.request.session_id.clone() }
-    c.request_id = (text_of(r.conns[conn].rx, heads.request_id) ?? "").trim()
+    c.request_id = gateway.log_entry.indexed((text_of(r.conns[conn].rx, heads.request_id) ?? "").trim())
     c.names_request = c.request_id.is_empty()
     if c.names_request { c.request_id = gateway.ids.short_id(mut r.entropy, 40) }
-    let (trace_id, parent_sampled): (str, Option<bool>) = parent_trace(
+    let trace_id = parent_trace(
         slice(r.conns[conn].rx, heads.cloud_trace),
         slice(r.conns[conn].rx, heads.trace_parent),
     )
     c.starts_trace = trace_id.is_empty()
     c.trace_id = if c.starts_trace { gateway.ids.hex_id(mut r.entropy, 16) } else { trace_id }
     c.span_id = gateway.ids.hex_id(mut r.entropy, 8)
-    c.sampled = parent_sampled ?? r.cfg.samples
+    c.sampled = gateway.ids.is_sampled(r.cfg.sampled_below, c.trace_id)
     c.log_id = gateway.ids.short_id(mut r.entropy, 20)
     c.choice.draws = gateway.scores.Draws { seed: gateway.ids.word(mut r.entropy) }
     if c.token_hashes.is_empty() {
@@ -439,30 +469,30 @@ pub fn begin(mut r: gateway.server.Reactor, f: u64, head: http.RequestHead, body
 
 /// The caller's trace, so its spans and ours join up. Google's header wins over the W3C one, which is
 /// the order TypeScript's propagators run in reverse: the last one that matches decides.
-priv fn parent_trace(cloud: Option<[u8]>, parent: Option<[u8]>) -> (str, Option<bool>) {
+priv fn parent_trace(cloud: Option<[u8]>, parent: Option<[u8]>) -> str {
     if parent is .Some(value) && value.len() >= 55 && value[2] == '-' && value[35] == '-' && value[52] == '-' {
-        let id = std.bytes.to_str(value[3..35]) ?? ""
-        if is_hex(id) { return (id, .Some(value[54] == '1')) }
-    }
-    if cloud is .Some(value) && value.len() >= 32 {
-        let id = std.bytes.to_str(value[..32]) ?? ""
-        if is_hex(id) {
-            let flag = std.bytes.find(value, 0, value.len(), b";o=")
-            let sampled: Option<bool> = if flag + 3 < value.len() { .Some(value[flag + 3] == '1') } else { .None }
-            return (id, sampled)
+        // `version-trace-span-flags`. Only a version still to come may say more.
+        let version = value[..2]
+        let is_whole = value.len() == 55 || (value[55] == '-' && !std.bytes.eq(version, b"00"))
+        if is_whole && is_hex(version) && !std.bytes.eq(version, b"ff") && is_id(value[3..35]) && is_id(value[36..52]) && is_hex(value[53..55]) {
+            return std.bytes.to_str(value[3..35]) ?? ""
         }
     }
-    ("", .None)
+    if cloud is .Some(value) && value.len() > 33 && value[32] == '/' {
+        // `TRACE/span;o=1`, the span in decimal. Google also takes capital letters.
+        let id = std.text.from_utf8_lossy(value[..32])
+        let end: u64 = 33
+        while end < value.len() && value[end] >= '0' && value[end] <= '9' { end += 1 }
+        let span = std.num.parse_u64(std.bytes.to_str(value[33..end]) ?? "") ?? 0
+        if span > 0 && is_id(std.text.ascii_lower_str(id)) { return id }
+    }
+    ""
 }
 
-priv fn is_hex(id: str) -> bool {
-    let any = false
-    for b in std.bytes.of_str(id) {
-        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false }
-        any = any || b != '0'
-    }
-    any
-}
+priv fn is_hex(text: [u8]) -> bool { text.all({ b => (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') }) }
+
+/// All zeros are no id.
+priv fn is_id(text: [u8]) -> bool { is_hex(text) && text.any({ b => b != '0' }) }
 
 pub fn printable(value: [u8]) -> bool {
     for b in value { if b < 32 || b > 126 { return false } }
@@ -479,15 +509,38 @@ pub fn read(mut r: gateway.server.Reactor, f: u64, move query: gateway.queries.Q
     gateway.reads.read(mut r, move query, f, part)
 }
 
-/// Sends a command whose reply arrives as `part` before the request goes on.
+/// Sends a command whose reply arrives as `part` before the request goes on. A `QUIET` one is only
+/// waited for while Redis is there; see [[goes_on]].
 pub fn command(mut r: gateway.server.Reactor, f: u64, args: Vec<str>, part: u16) {
-    let gen = r.flights[f].gen
-    r.redis.push(args, gateway.redis_mux.Waiter { owner: f, gen, kind: gateway.reads.FLIGHT, part })
+    let waiter = waiter_of(mut r, f, part)
+    r.redis.push(args, waiter)
+}
+
+/// Sends a command that reserves something, see [[ran_twice]].
+pub fn reserve(mut r: gateway.server.Reactor, mut c: Chat, f: u64, args: Vec<str>, part: u16) {
+    c.line = r.redis.gen
+    command(mut r, f, args, part)
+}
+
+/// Whether the connection was lost since [[reserve]]. The command was then sent again, and may have been
+/// refused only because of what it had reserved itself the first time.
+pub fn ran_twice(r: gateway.server.Reactor, c: Chat) -> bool { c.line != r.redis.gen }
+
+/// Whom the reply to a command of flight `f` goes to.
+pub fn waiter_of(mut r: gateway.server.Reactor, f: u64, part: u16) -> gateway.redis_mux.Waiter {
+    let lasts = part == QUIET || part == ROW_REPLY
+    if lasts && !r.redis.is_up() { return gateway.redis_mux.Waiter { kind: gateway.reads.IGNORE, lasts } }
     r.flights[f].pending += 1
+    gateway.redis_mux.Waiter { owner: f, gen: r.flights[f].gen, kind: gateway.reads.FLIGHT, part, lasts }
+}
+
+/// After `QUIET` commands: goes on at once if none of them is waited for.
+pub fn goes_on(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if r.flights[f].pending == 0 { advance(mut r, mut c, f) }
 }
 
 /// Sends a command the request does not wait for.
-pub fn send(mut r: gateway.server.Reactor, args: Vec<str>) { r.redis.push(args, gateway.reads.quiet()) }
+pub fn send(mut r: gateway.server.Reactor, args: Vec<str>) { r.redis.push(args, gateway.redis_mux.Waiter { kind: gateway.reads.IGNORE, lasts: true }) }
 
 pub fn stop(mut c: Chat, why: str) { if c.stop is .None { c.stop = .Some(why.clone()) } }
 
@@ -591,7 +644,11 @@ priv fn take_rows(r: gateway.server.Reactor, mut c: Chat, part: u16, rows: std.j
             .Defer(why) => stop(mut c, why),
         },
         ORGANIZATION => match gateway.rows.organization(rows) {
-            .Plain(organization) => c.organization = .Some(organization),
+            .Plain(organization) => {
+                let is_open = r.cfg.licence is .Everything && !r.cfg.hosted && organization.features_open
+                if organization.enterprise && (is_open || r.cfg.licence is .Unread) { stop(mut c, "enterprise licence") }
+                c.organization = .Some(organization)
+            },
             .Refused(refusal) => {
                 c.organization = .None
                 if !is_gate(c.step) { refuse(mut c, refusal) }
@@ -653,20 +710,23 @@ priv fn take_reply(mut r: gateway.server.Reactor, mut c: Chat, f: u64, part: u16
             if admission_of(tape, root) is .Some(reply) {
                 if reply.allowed {
                     c.headers = gateway.limits.rpm_headers(r.cfg.limits, c.rate_limit, reply, r.now_ms)
+                } else if ran_twice(r, c) && c.rate.clone() is .Some(ask) {
+                    send(mut r, gateway.limits.release_command(ask))
+                    reserve(mut r, mut c, f, gateway.limits.admit_command(ask), RATE_REPLY)
                 } else {
                     c.rate = .None
-                    refuse(mut c, gateway.limits.rpm_refusal(r.cfg.limits, c.rate_limit, third(tape, root), r.now_ms))
-                    c.unread = true
+                    turn_away(mut c, gateway.limits.rpm_refusal(r.cfg.limits, c.rate_limit, third(tape, root), r.now_ms))
                 }
             }
         },
-        SLOT_REPLY => take_slot(mut c, tape, root),
+        SLOT_REPLY => take_slot(mut r, mut c, f, tape, root),
         CAPS_REPLY | HOLD_REPLY | TURN_REPLY | REPLAY_REPLY | SIGNATURES_REPLY | THINKING_REPLY | REFUSED_PINS_REPLY | KEY_WINDOW_REPLY => {
-            gateway.purse.take_reply(mut r, mut c, part, tape, root)
+            gateway.purse.take_reply(mut r, mut c, f, part, tape, root)
         },
         TOKEN_REPLY => gateway.attempt.take_token(mut r, mut c, tape, root),
         COUNT_REPLY => gateway.ending.take_count(mut c, integer(tape, root)),
         QUIET => {},
+        ROW_REPLY => if tape.node(root).kind() is .SimpleError | .BulkError { c.unlogged = .Some(std.text.from_utf8_lossy(tape.bytes_of(root))) },
         _ => gateway.choice.take_reply(mut r, mut c, part, tape, root),
     }
 }
@@ -712,9 +772,14 @@ priv fn admission_of(tape: redis.RespTape, root: u64) -> Option<gateway.limits.A
 }
 
 /// Notes whether there was a slot.
-priv fn take_slot(mut c: Chat, tape: redis.RespTape, root: u64) {
+priv fn take_slot(mut r: gateway.server.Reactor, mut c: Chat, f: u64, tape: redis.RespTape, root: u64) {
     let .Some(reply) = admission_of(tape, root) else { return }
     if reply.allowed { return }
+    if ran_twice(r, c) && c.slot.clone() is .Some(ask) {
+        send(mut r, gateway.limits.release_command(ask))
+        reserve(mut r, mut c, f, gateway.limits.admit_command(ask), SLOT_REPLY)
+        return
+    }
     c.slot_held = false
     c.slot_full = true
 }
@@ -743,7 +808,7 @@ priv fn raise_slot(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { s
                 ttl_seconds: slot.ttl_seconds,
             }
             to(r, mut c, .GateSlot)
-            command(mut r, f, gateway.limits.admit_command(again), SLOT_REPLY)
+            reserve(mut r, mut c, f, gateway.limits.admit_command(again), SLOT_REPLY)
             c.slot = .Some(again)
             c.slot_held = true
         },
@@ -752,8 +817,14 @@ priv fn raise_slot(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { s
 
 priv fn too_many(r: gateway.server.Reactor, mut c: Chat, limit: f64) {
     c.slot = .None
+    turn_away(mut c, gateway.limits.inflight_refusal(limit, r.now_ms))
+}
+
+/// Refuses because of a limit. Limits come before a look at the request, so whatever is wrong with that no
+/// longer matters.
+priv fn turn_away(mut c: Chat, move refusal: gateway.auth.Refusal) {
+    c.refusal = .Some(refusal)
     c.unread = true
-    refuse(mut c, gateway.limits.inflight_refusal(limit, r.now_ms))
 }
 
 // Moving on
@@ -798,7 +869,7 @@ pub fn advance(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std.s
         .CapSpend | .SpendCaps | .OwnKeys | .NoOwnKeys | .PlatformKeys | .PlatformKeysAgain | .Turn | .Count | .SessionKept | .TokenReady | .Filter
             | .Caching | .Signatures | .Thinking | .Replays | .HoldSpend | .HoldDiscounts | .HoldCarrier | .Hold | .RetryOwn | .RetryOwnAgain | .RetryNoOwn
             | .RetryPlatform | .RetryPlatformAgain | .RetryTurn | .KeyWindows => gateway.purse.advance(mut r, mut c, f),
-        .Token | .Buying | .Address | .Upstream | .Pause | .RefusedPins | .RetryTokenReady | .RetryCap | .RetryPair | .FailedDiscounts | .FailedFee | .FailedCarrier | .FailedKeyCaps
+        .Token | .Buying | .Address | .Upstream | .Pause | .RefusedPins | .RetryTokenReady | .RetryCap | .RetryPair | .FailedDiscounts | .FailedFee | .FailedCarrier
             | .FailedLog | .NextCap => gateway.attempt.advance(mut r, mut c, f),
         .BillDiscounts | .BillCarrier | .LogDiscounts | .LogCarrier | .Margins | .Record | .LogRules | .LogDraft | .LogKeyCaps
             | .Log => gateway.ending.advance(mut r, mut c, f),
@@ -829,6 +900,7 @@ priv fn gates(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std.sy
             read(mut r, f, gateway.queries.organization(c.organization_id), ORGANIZATION)
         },
         .GateOrganization => {
+            c.gate = c.organization.clone()
             if !r.cfg.limits.enabled || c.organization is .None {
                 identify(mut r, mut c, f)
                 return
@@ -848,7 +920,7 @@ priv fn gates(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std.sy
                 let ask = gateway.limits.rpm_admission(r.cfg.limits, c.organization_id, limit, r.now_ms, id)
                 to(r, mut c, .GateRate)
                 c.rate_limit = limit
-                command(mut r, f, gateway.limits.admit_command(ask), RATE_REPLY)
+                reserve(mut r, mut c, f, gateway.limits.admit_command(ask), RATE_REPLY)
                 c.rate = .Some(ask)
                 return
             }
@@ -875,6 +947,7 @@ priv fn gates(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std.sy
         .GateTier => {
             settle_tier(r, mut c)
             c.tier_kept = true
+            c.gate_tier = c.tier
             raise_slot(mut r, mut c, f)
         },
         _ => identify(mut r, mut c, f),
@@ -891,7 +964,7 @@ priv fn ask_slot(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std
     let id = gateway.ids.uuid(mut r.entropy)
     let ask = gateway.limits.inflight_admission(r.cfg.limits, c.organization_id, most, r.now_ms, id)
     to(r, mut c, .GateSlot)
-    command(mut r, f, gateway.limits.admit_command(ask), SLOT_REPLY)
+    reserve(mut r, mut c, f, gateway.limits.admit_command(ask), SLOT_REPLY)
     c.slot = .Some(ask)
     c.slot_held = true
 }
@@ -907,16 +980,17 @@ priv fn identify(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std
     read(mut r, f, gateway.queries.api_key(c.token_hashes), KEY)
 }
 
-pub fn settle_tier(r: gateway.server.Reactor, mut c: Chat) {
+pub fn settle_tier(r: gateway.server.Reactor, mut c: Chat) { c.tier = tier_of(r, c, c.organization) }
+
+/// The tier a spend hold goes by.
+pub fn settle_hold_tier(r: gateway.server.Reactor, mut c: Chat) { c.tier = if c.tier_kept { c.gate_tier } else { tier_of(r, c, c.gate) } }
+
+priv fn tier_of(r: gateway.server.Reactor, c: Chat, organization: Option<gateway.rows.Organization>) -> Option<gateway.limits.Tier> {
+    let .Some(o) = organization else { return .None }
     let spent = rows_of(c.spent)
     let refunded = rows_of(c.refunded)
     let spend = gateway.limits.lifetime_spend(spent.root(), refunded.root())
-    let tier: Option<gateway.limits.Tier> = if c.organization is .Some(o) {
-        .Some(gateway.limits.tier(r.cfg.limits, o.created_at_ms, o.trust_tier_override, spend, r.now_ms))
-    } else {
-        .None
-    }
-    c.tier = tier
+    .Some(gateway.limits.tier(r.cfg.limits, o.created_at_ms, o.trust_tier_override, spend, r.now_ms))
 }
 
 priv fn identity(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
@@ -1129,6 +1203,20 @@ pub fn on_timer(mut r: gateway.server.Reactor, f: u64) needs { std.sys.Net, std.
     leave(mut r, f, held)
 }
 
+/// The time is up for a step, which may be over long since.
+pub fn on_late(mut r: gateway.server.Reactor, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let held = enter(mut r, f)
+    if held.is_empty() { return }
+    gateway.purse.on_late(mut r, mut held[0], f)
+    leave(mut r, f, held)
+}
+
+/// The client has all of its answer, or is gone.
+pub fn give_back(mut r: gateway.server.Reactor, f: u64) {
+    let held = enter(mut r, f)
+    if !held.is_empty() { gateway.ending.release(mut r, mut held[0]) }
+}
+
 /// The provider's address is known, or DNS has no answer.
 pub fn on_address(mut r: gateway.server.Reactor, f: u64, known: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     let held = enter(mut r, f)
@@ -1171,8 +1259,7 @@ pub fn upstream_failed(mut r: gateway.server.Reactor, f: u64, cause: gateway.fai
 }
 
 /// Redis or Postgres did not answer. Before the provider was called TypeScript takes over. After that
-/// the provider has been paid, so the request is finished with what was read before the call, and logged
-/// as long as Redis is there.
+/// the provider has been paid, so the request is finished with what was read before the call, and logged.
 pub fn read_failed(mut r: gateway.server.Reactor, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     gateway.flight.forget_answers(mut r, f)
     let held = enter(mut r, f)
@@ -1196,7 +1283,8 @@ pub fn client_gone(mut r: gateway.server.Reactor, f: u64) -> bool needs { std.sy
 
 /// Once a second: gives up on answers that do not come, and keeps long streams and spend holds alive.
 pub fn sweep(mut r: gateway.server.Reactor, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
-    let late = r.flights[f].pending > 0 && if r.flights[f].chat.get_view(0) is .Some(c) { r.now_ms - c.stepped_ms > PATIENCE_MS } else { false }
+    // Without word of its log row a request does not end as long as Redis is there.
+    let late = r.flights[f].pending > 0 && if r.flights[f].chat.get_view(0) is .Some(c) { r.now_ms - c.stepped_ms > PATIENCE_MS && !(r.redis.is_up() && c.step is .Log | .FailedLog) } else { false }
     if late {
         read_failed(mut r, f)
         return

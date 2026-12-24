@@ -183,6 +183,7 @@ priv fn push_healed(mut s: Stream, now_ms: i64, mut out: std.bytes.Bytes) {
     push_reason_event(mut s, id, created, reason, now_ms, mut out)
     if healing.healed {
         s.content.clear()
+        s.content_seen = Units {}
         s.content.push_str(text)
     }
     s.healing = .Some(move healing)
@@ -229,13 +230,14 @@ pub fn push_done(mut s: Stream, mut out: std.bytes.Bytes) {
 
 /// After `Failed`: appends the error event and the final `[DONE]`, worded like TypeScript. An error the
 /// provider reported itself is printed as it is; `gateway.failure` has the wording for a provider whose
-/// errors are hidden and for a blocked organization.
-pub fn push_failure(mut s: Stream, mut out: std.bytes.Bytes) {
+/// errors are hidden and for a blocked organization. With `stealth` nothing of what a cut off stream left
+/// behind is shown.
+pub fn push_failure(mut s: Stream, mut out: std.bytes.Bytes, stealth: bool = false) {
     let fault = s.fault ?? .Malformed
     let json = std.bytes.Bytes.with_capacity(256)
     json.push_str("{\"error\":{\"message\":")
     if fault is .Overflow {
-        gateway.js.push_str(mut json, OVERFLOW)
+        gateway.js.push_str(mut json, failure_message(s))
         json.push_str(",\"type\":\"gateway_error\",\"param\":null,\"code\":\"buffer_overflow\"}}")
         push_error(mut s, json, mut out)
         return
@@ -251,8 +253,10 @@ pub fn push_failure(mut s: Stream, mut out: std.bytes.Bytes) {
         if failed.param_json != "" { param = failed.param_json.clone() }
         text = failed.text.clone()
     } else if fault is .Truncated {
-        code = truncation(s).code.clone()
-        text = truncated_text(s)
+        let cut = truncation(s)
+        code = if stealth { "stream_truncated" } else { cut.code.clone() }
+        text = if stealth { gateway.failure.redacted(cut.status) } else { truncated_text(s) }
+        if stealth { message = text.clone() }
     }
     gateway.js.push_str(mut json, message)
     json.push_str(",\"type\":\"$kind\",\"code\":")
@@ -263,8 +267,6 @@ pub fn push_failure(mut s: Stream, mut out: std.bytes.Bytes) {
     push_error(mut s, json, mut out)
 }
 
-priv const OVERFLOW: str = "Streaming buffer exceeded 50MB limit"
-
 /// The sentence for a failed stream, for the client.
 pub fn failure_message(s: Stream) -> str {
     if s.reported is .Some(failed) { return failed.message.clone() }
@@ -273,7 +275,7 @@ pub fn failure_message(s: Stream) -> str {
         .Empty => gateway.completion.NOTHING_SAID,
         .UpstreamFailure => "Upstream provider terminated the stream with finish_reason \"$reason\"",
         .Truncated => truncation(s).message.clone(),
-        .Overflow => OVERFLOW,
+        .Overflow => "Streaming buffer exceeded ${s.buffer_mb}MB limit",
         _ => "Malformed data in provider stream",
     }
 }
@@ -377,7 +379,7 @@ pub fn judge(s: Stream, status: u64, provider: str, model: str, now_ms: i64, ret
         .Malformed => if s.damage is .Some(damage) { trouble.response_text = damage_json(damage, provider, model, now_ms, retains) },
         .Overflow => {
             let size = gateway.js.utf16_len(s.pending)
-            trouble.response_text = "{\"message\":\"$OVERFLOW\",\"type\":\"buffer_overflow\",\"code\":\"buffer_overflow\",\"details\":{\"bufferSize\":$size,\"maxBufferSize\":$MAX_PENDING,\"provider\":\"$provider\",\"model\":\"$model\"}}"
+            trouble.response_text = "{\"message\":\"${failure_message(s)}\",\"type\":\"buffer_overflow\",\"code\":\"buffer_overflow\",\"details\":{\"bufferSize\":$size,\"maxBufferSize\":${s.buffer_mb * 1_048_576},\"provider\":\"$provider\",\"model\":\"$model\"}}"
         },
         _ => {},
     }
@@ -441,6 +443,7 @@ pub fn tool_calls(s: Stream) -> Option<str> {
         out.push_bytes(s.calls[at].head)
         match s.calls[at].state {
             .Text => gateway.js.push_bytes(mut out, s.calls[at].arguments),
+            .Json => out.push_bytes(s.calls[at].arguments),
             .Null => out.push_str("null"),
             .Absent | .Homeless | .Vacant => {},
         }
@@ -455,7 +458,7 @@ pub fn tool_text(s: Stream) -> str {
     let out = std.bytes.Bytes.new()
     for at in 0..s.calls.len() {
         out.push_bytes(s.calls[at].name)
-        out.push_bytes(s.calls[at].arguments)
+        out.push_str(text_of_arguments(s.calls[at]))
     }
     out.into_str_lossy()
 }

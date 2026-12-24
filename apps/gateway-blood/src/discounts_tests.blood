@@ -27,6 +27,7 @@ test "every golden rule table resolves like TypeScript" {
             )
             let want = at(at(item, 3)?, 0)?.as_str() ?? ""
             if discount.percent != want { std.test.assert_eq(std.bytes.to_str(item.raw_bytes())?, discount.percent, want) }
+            assert discount.spares_search == at(item, 3)?.at(1).is_some()
             checked += 1
         }
         assert checked == 272

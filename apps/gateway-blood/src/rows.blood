@@ -71,6 +71,8 @@ pub struct Organization {
     pub blocked: Option<gateway.auth.Refusal> = .None,
     /// Has no request window, a limit of its own for requests in flight, and no spend caps or holds.
     pub enterprise: bool = false,
+    /// Nobody chose which features of the plan it has, which means all of them unless this is the hosted service.
+    pub features_open: bool = false,
     /// What a developer may spend when nobody set a budget for them.
     pub developer_budget: gateway.budget.Budget = gateway.budget.Budget {},
     /// `provider_access_restriction`, the first thing [[gateway.choose]] narrows the providers by.
@@ -362,6 +364,7 @@ pub fn organization(rows: std.json.DocNode) -> Read<Organization> {
                     id,
                     blocked: organization_block(row),
                     enterprise,
+                    features_open: !is_set(row, ORG_FEATURES),
                     developer_budget,
                     access_restriction_json,
                     created_at_ms,

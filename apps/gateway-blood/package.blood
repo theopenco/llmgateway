@@ -3,6 +3,7 @@ Package {
     version: "0.1.0"
     src: "src"
     entry: "gateway.main"
+    ffi: Ffi { symbols: ["getrlimit", "setrlimit"] }
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "redis", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
