@@ -8,7 +8,13 @@ import {
 	listAirsideModelIds,
 	validateAirsideKey,
 } from "@/lib/airside-provider-key.js";
-import { findUncheckedRequestsRisk } from "@/lib/internal-check-coverage.js";
+import { getContentFilterSettings } from "@/lib/content-filter-settings.js";
+import {
+	type CoverageKey,
+	findUncheckedRequestsRisk,
+	lockCheckCoverage,
+	PROVIDER_KEY_VARIANTS,
+} from "@/lib/internal-check-coverage.js";
 import {
 	buildErrorTimeline,
 	errorTimelineSchema,
@@ -69,13 +75,16 @@ import {
 	validateProviderKey,
 	getInvalidManagedCredentialHostnameLabels,
 } from "@llmgateway/actions";
+import { logPlatformAuditEvent } from "@llmgateway/audit";
 import {
 	and,
 	asc,
 	cdb,
 	db,
 	desc,
+	drizzleCache,
 	eq,
+	getTableName,
 	gte,
 	deletedProviderKeyStatus,
 	inArray,
@@ -118,6 +127,7 @@ import { assertProviderBaseUrlAllowed } from "./keys-provider.js";
 
 import type { ServerTypes } from "@/vars.js";
 import type {
+	InferSelectModel,
 	ProviderKeyTrafficScope,
 	ProviderKeyVariant,
 } from "@llmgateway/db";
@@ -141,21 +151,19 @@ const uncheckedRequestsResponse = {
 		},
 	},
 	description:
-		"The change leaves the content filter without a credential. Repeat it with `allowUncheckedRequests` to go ahead.",
+		"The change leaves the content filter without a credential. With `code`, repeat it with `allowUncheckedRequests` to go ahead; without, only some kinds of organizations would go unchecked and it is always refused.",
 };
 
 export const adminProviderCredentials = new OpenAPIHono<ServerTypes>();
 
 adminProviderCredentials.use("/*", adminMiddleware);
 
-// Kept in lockstep with the schema's variant column via `satisfies`.
-const PROVIDER_KEY_VARIANTS = [
-	"default",
-	"enterprise",
-	"plans",
-] as const satisfies readonly ProviderKeyVariant[];
-
 const variantSchema = z.enum(PROVIDER_KEY_VARIANTS);
+/**
+ * Organization kinds the credential serves, exactly. Null = `variant` and its
+ * fallback decide.
+ */
+const audienceInputSchema = z.array(variantSchema).min(1).nullable().optional();
 const statusSchema = z.enum(["active", "inactive"]);
 const trafficScopeSchema = z.enum([
 	"all",
@@ -188,6 +196,11 @@ const credentialSchema = z.object({
 	provider: z.string(),
 	comment: z.string().nullable(),
 	variant: variantSchema,
+	/**
+	 * The organization kinds this credential serves, exactly: it is never used
+	 * for the others, not even as a fallback. Null when `variant` decides.
+	 */
+	audience: z.array(variantSchema).nullable(),
 	selectionStrategy: selectionStrategySchema,
 	region: z.string().nullable(),
 	status: z
@@ -471,15 +484,91 @@ async function normalizeDedicatedOrganizationIds(
 	return unique;
 }
 
+type Transaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
+
+/**
+ * Change credentials in one transaction. The cached client would evict inside
+ * it, before the commit, so a gateway could cache the old row again.
+ */
+async function writeCredential<T>(
+	write: (tx: Transaction) => Promise<T>,
+): Promise<T> {
+	const result = await db.transaction(write);
+	await drizzleCache.onMutate({
+		tables: [
+			getTableName(tables.providerKey),
+			getTableName(tables.providerClaim),
+		],
+	});
+	return result;
+}
+
+/** `findUncheckedRequestsRisk` with other saves held off until the write. */
+async function findRiskBeforeWrite(
+	tx: Transaction,
+	provider: string,
+	id: string,
+	next: CoverageKey | null,
+): Promise<string | null> {
+	await lockCheckCoverage(tx, provider);
+	return await findUncheckedRequestsRisk(
+		tx,
+		await getContentFilterSettings(tx),
+		provider,
+		id,
+		next,
+	);
+}
+
+/** Records who changed the kinds a credential serves; nothing when they stay. */
+async function auditAudienceChange(
+	actor: { id: string; email: string },
+	key: Pick<
+		InferSelectModel<typeof tables.providerKey>,
+		"id" | "provider" | "audience"
+	>,
+	previous: ProviderKeyVariant[] | null,
+	executor: Parameters<typeof logPlatformAuditEvent>[1],
+) {
+	if (key.audience?.join() === previous?.join()) {
+		return;
+	}
+	await logPlatformAuditEvent(
+		{
+			userId: actor.id,
+			action: "provider_key.audience_updated",
+			resourceType: "provider_key",
+			resourceId: key.id,
+			metadata: {
+				actorEmail: actor.email,
+				provider: key.provider,
+				old: previous,
+				new: key.audience,
+			},
+		},
+		executor,
+	);
+}
+
+/** Dedupes the submitted kinds into canonical order; null stays null. */
+function normalizeAudience(
+	audience: ProviderKeyVariant[] | null | undefined,
+): ProviderKeyVariant[] | null {
+	return audience
+		? PROVIDER_KEY_VARIANTS.filter((kind) => audience.includes(kind))
+		: null;
+}
+
 /**
  * A dedicated credential serves its organizations whatever their plan, so it
- * cannot also be scoped to a plan variant.
+ * cannot also be scoped to a plan variant or an audience.
  */
 function assertDedicatedVariant(
 	dedicatedOrganizationIds: string[] | null,
 	variant: ProviderKeyVariant,
+	audience: ProviderKeyVariant[] | null,
 ) {
-	if (dedicatedOrganizationIds && variant !== "default") {
+	if (dedicatedOrganizationIds && (variant !== "default" || audience)) {
 		throw new HTTPException(400, {
 			message:
 				'A credential dedicated to organizations must apply to "All organizations".',
@@ -497,6 +586,7 @@ function assertInternalOnlyScope(
 	trafficScope: ProviderKeyTrafficScope,
 	dedicatedOrganizationIds: string[] | null,
 	variant: ProviderKeyVariant,
+	audience: ProviderKeyVariant[] | null,
 ) {
 	if (trafficScope !== "internal") {
 		return;
@@ -506,7 +596,7 @@ function assertInternalOnlyScope(
 			message: "A custom carrier's credential cannot be for internal checks.",
 		});
 	}
-	if (dedicatedOrganizationIds || variant !== "default") {
+	if (dedicatedOrganizationIds || variant !== "default" || audience) {
 		throw new HTTPException(400, {
 			message:
 				'A credential for internal checks only must apply to "All organizations" and cannot be dedicated to organizations.',
@@ -522,6 +612,7 @@ function toCredential(row: CredentialRow, context: CredentialContext) {
 		provider: row.provider,
 		comment: row.comment,
 		variant: row.variant,
+		audience: row.audience,
 		selectionStrategy: row.selectionStrategy,
 		region: row.region,
 		status: row.status,
@@ -2488,6 +2579,7 @@ const createCredential = createRoute({
 						token: z.string().min(1),
 						comment: z.string().max(500).optional(),
 						variant: variantSchema.optional(),
+						audience: audienceInputSchema,
 						selectionStrategy: selectionStrategySchema.optional(),
 						region: z.string().max(64).optional(),
 						config: z.record(z.string(), z.string()).optional(),
@@ -2541,12 +2633,15 @@ adminProviderCredentials.openapi(createCredential, async (c) => {
 	const dedicatedOrganizationIds = await normalizeDedicatedOrganizationIds(
 		body.dedicatedOrganizationIds,
 	);
-	assertDedicatedVariant(dedicatedOrganizationIds, body.variant ?? "default");
+	const audience = normalizeAudience(body.audience);
+	const variant = audience?.[0] ?? body.variant ?? "default";
+	assertDedicatedVariant(dedicatedOrganizationIds, variant, audience);
 	assertInternalOnlyScope(
 		body.provider,
 		body.trafficScope ?? "all",
 		dedicatedOrganizationIds,
-		body.variant ?? "default",
+		variant,
+		audience,
 	);
 
 	await validateConfig(body.provider, config);
@@ -2567,16 +2662,27 @@ adminProviderCredentials.openapi(createCredential, async (c) => {
 	const id = shortid();
 	// A first managed credential retires the env vars, so even adding one can
 	// leave the filter without a credential.
-	const risk = await findUncheckedRequestsRisk(body.provider, id, {
+	const next: CoverageKey = {
 		id,
 		provider: body.provider,
 		status: "active",
-		variant: body.variant ?? "default",
+		variant,
+		audience,
 		trafficScope: body.trafficScope ?? "all",
 		dedicatedOrganizationIds,
-	});
-	if (risk && !body.allowUncheckedRequests) {
-		return c.json({ code: "unchecked_requests" as const, message: risk }, 409);
+	};
+	const earlyRisk = await findUncheckedRequestsRisk(
+		db,
+		await getContentFilterSettings(),
+		body.provider,
+		id,
+		next,
+	);
+	if (earlyRisk && !body.allowUncheckedRequests) {
+		return c.json(
+			{ code: "unchecked_requests" as const, message: earlyRisk },
+			409,
+		);
 	}
 
 	if (!body.skipValidation) {
@@ -2594,7 +2700,11 @@ adminProviderCredentials.openapi(createCredential, async (c) => {
 		body.provider === "custom"
 			? undefined
 			: await findActiveCustomCarrier(body.provider);
-	const created = await cdb.transaction(async (tx) => {
+	const result = await writeCredential(async (tx) => {
+		const risk = await findRiskBeforeWrite(tx, body.provider, id, next);
+		if (risk && !body.allowUncheckedRequests) {
+			return { refused: risk };
+		}
 		const [row] = await tx
 			.insert(tables.providerKey)
 			.values({
@@ -2610,7 +2720,8 @@ adminProviderCredentials.openapi(createCredential, async (c) => {
 				tokenMasked: maskToken(body.token),
 				tokenHash: getApiKeyFingerprint(body.token),
 				comment: body.comment?.trim() || null,
-				variant: body.variant ?? "default",
+				variant,
+				audience,
 				dedicatedOrganizationIds,
 				dedicatedFallback: body.dedicatedFallback ?? false,
 				trafficScope: body.trafficScope ?? "all",
@@ -2638,13 +2749,22 @@ adminProviderCredentials.openapi(createCredential, async (c) => {
 					.where(eq(tables.providerKey.id, carrier.providerKeyId));
 			}
 		}
-		return row;
+		await auditAudienceChange(user, row, null, tx);
+		return { created: row, risk };
 	});
+	if (result.refused !== undefined) {
+		return c.json(
+			{ code: "unchecked_requests" as const, message: result.refused },
+			409,
+		);
+	}
+	const { created, risk } = result;
 
 	logger.info("Managed provider credential created", {
 		credentialId: created.id,
 		provider: created.provider,
 		variant: created.variant,
+		audience: created.audience ?? undefined,
 		dedicatedOrganizationIds: created.dedicatedOrganizationIds ?? undefined,
 		dedicatedFallback: created.dedicatedOrganizationIds
 			? created.dedicatedFallback
@@ -2674,7 +2794,9 @@ const updateCredential = createRoute({
 					schema: z.object({
 						token: z.string().min(1).optional(),
 						comment: z.string().max(500).nullable().optional(),
+						/** Ignored while the credential has an `audience`. */
 						variant: variantSchema.optional(),
+						audience: audienceInputSchema,
 						selectionStrategy: selectionStrategySchema.optional(),
 						region: z.string().max(64).nullable().optional(),
 						status: statusSchema.optional(),
@@ -2754,13 +2876,14 @@ adminProviderCredentials.openapi(updateCredential, async (c) => {
 			body.config !== undefined ||
 			body.region !== undefined ||
 			body.variant !== undefined ||
+			body.audience !== undefined ||
 			body.dedicatedOrganizationIds !== undefined ||
 			body.trafficScope !== undefined ||
 			body.allowedModels !== undefined)
 	) {
 		throw new HTTPException(400, {
 			message:
-				"A credential pending deletion cannot change its token, config, region, variant, dedicated organizations, use or allowed models.",
+				"A credential pending deletion cannot change its token, config, region, variant, audience, dedicated organizations, use or allowed models.",
 		});
 	}
 
@@ -2866,8 +2989,16 @@ adminProviderCredentials.openapi(updateCredential, async (c) => {
 	if (body.comment !== undefined) {
 		updates.comment = body.comment?.trim() || null;
 	}
-	if (body.variant !== undefined) {
-		updates.variant = body.variant;
+	const audience =
+		body.audience !== undefined
+			? normalizeAudience(body.audience)
+			: existing.audience;
+	if (body.audience !== undefined) {
+		updates.audience = audience;
+	}
+	const variant = audience?.[0] ?? body.variant ?? existing.variant;
+	if (body.variant !== undefined || body.audience !== undefined) {
+		updates.variant = variant;
 	}
 	if (body.dedicatedOrganizationIds !== undefined) {
 		updates.dedicatedOrganizationIds = await normalizeDedicatedOrganizationIds(
@@ -2877,13 +3008,14 @@ adminProviderCredentials.openapi(updateCredential, async (c) => {
 	}
 	if (
 		body.dedicatedOrganizationIds !== undefined ||
-		body.variant !== undefined
+		updates.variant !== undefined
 	) {
 		assertDedicatedVariant(
 			updates.dedicatedOrganizationIds !== undefined
 				? updates.dedicatedOrganizationIds
 				: existing.dedicatedOrganizationIds,
-			updates.variant ?? existing.variant,
+			variant,
+			audience,
 		);
 	}
 	if (body.dedicatedFallback !== undefined) {
@@ -2895,7 +3027,7 @@ adminProviderCredentials.openapi(updateCredential, async (c) => {
 	if (
 		body.trafficScope !== undefined ||
 		body.dedicatedOrganizationIds !== undefined ||
-		body.variant !== undefined
+		updates.variant !== undefined
 	) {
 		assertInternalOnlyScope(
 			existing.provider,
@@ -2903,7 +3035,8 @@ adminProviderCredentials.openapi(updateCredential, async (c) => {
 			updates.dedicatedOrganizationIds !== undefined
 				? updates.dedicatedOrganizationIds
 				: existing.dedicatedOrganizationIds,
-			updates.variant ?? existing.variant,
+			variant,
+			audience,
 		);
 	}
 	if (body.selectionStrategy !== undefined) {
@@ -2955,35 +3088,33 @@ adminProviderCredentials.openapi(updateCredential, async (c) => {
 		);
 	}
 
-	const risk = await findUncheckedRequestsRisk(existing.provider, id, {
-		...existing,
-		...updates,
-	});
-	if (risk && !body.allowUncheckedRequests) {
-		return c.json({ code: "unchecked_requests" as const, message: risk }, 409);
-	}
-
-	// A dedicated credential must keep the default variant. When only one of the
-	// two is written, pin the other to a compatible value so a concurrent
-	// update of it cannot commit the combination validated against above.
+	// A dedicated credential must keep the default variant and no audience. When
+	// only one side is written, pin the other to a compatible value so a
+	// concurrent update of it cannot commit the combination validated above.
+	const limitsKinds =
+		Boolean(updates.audience) ||
+		(updates.variant !== undefined && updates.variant !== "default");
+	const servesAllKinds = and(
+		updates.variant === undefined
+			? eq(tables.providerKey.variant, "default")
+			: undefined,
+		updates.audience === undefined
+			? isNull(tables.providerKey.audience)
+			: undefined,
+	);
 	const dedicationGuard =
-		updates.variant !== undefined &&
-		updates.variant !== "default" &&
-		updates.dedicatedOrganizationIds === undefined
+		limitsKinds && updates.dedicatedOrganizationIds === undefined
 			? isNull(tables.providerKey.dedicatedOrganizationIds)
-			: updates.dedicatedOrganizationIds && updates.variant === undefined
-				? eq(tables.providerKey.variant, "default")
+			: updates.dedicatedOrganizationIds
+				? servesAllKinds
 				: undefined;
 	// The same for an internal-only credential, which allows neither.
 	const narrowsAudience =
-		Boolean(updates.dedicatedOrganizationIds) ||
-		(updates.variant !== undefined && updates.variant !== "default");
+		Boolean(updates.dedicatedOrganizationIds) || limitsKinds;
 	const internalScopeGuard =
 		updates.trafficScope === "internal"
 			? and(
-					updates.variant === undefined
-						? eq(tables.providerKey.variant, "default")
-						: undefined,
+					servesAllKinds,
 					updates.dedicatedOrganizationIds === undefined
 						? isNull(tables.providerKey.dedicatedOrganizationIds)
 						: undefined,
@@ -2996,24 +3127,50 @@ adminProviderCredentials.openapi(updateCredential, async (c) => {
 	// The status predicate pins the deleted-or-not state the read saw, so a
 	// concurrent delete cannot have this write resurrect (or rotate the token
 	// of) a row soft-deleted between the read above and this statement.
-	const [updated] = await cdb
-		.update(tables.providerKey)
-		.set(updates)
-		.where(
-			and(
-				eq(tables.providerKey.id, id),
-				eq(tables.providerKey.managed, true),
-				wasDeleted
-					? inArray(tables.providerKey.status, [
-							...REMOVED_PROVIDER_KEY_STATUSES,
-						])
-					: notInArray(tables.providerKey.status, [
-							...REMOVED_PROVIDER_KEY_STATUSES,
-						]),
-				scopeGuard,
-			),
-		)
-		.returning();
+	const result = await writeCredential(async (tx) => {
+		await lockCheckCoverage(tx, existing.provider);
+		const [current = existing] = await tx
+			.select()
+			.from(tables.providerKey)
+			.where(eq(tables.providerKey.id, id))
+			.for("update");
+		const risk = await findRiskBeforeWrite(tx, existing.provider, id, {
+			...current,
+			...updates,
+		});
+		if (risk && !body.allowUncheckedRequests) {
+			return { refused: risk };
+		}
+		const [row] = await tx
+			.update(tables.providerKey)
+			.set(updates)
+			.where(
+				and(
+					eq(tables.providerKey.id, id),
+					eq(tables.providerKey.managed, true),
+					wasDeleted
+						? inArray(tables.providerKey.status, [
+								...REMOVED_PROVIDER_KEY_STATUSES,
+							])
+						: notInArray(tables.providerKey.status, [
+								...REMOVED_PROVIDER_KEY_STATUSES,
+							]),
+					scopeGuard,
+				),
+			)
+			.returning();
+		if (row) {
+			await auditAudienceChange(user, row, current.audience, tx);
+		}
+		return { updated: row, previousAudience: current.audience, risk };
+	});
+	if (result.refused !== undefined) {
+		return c.json(
+			{ code: "unchecked_requests" as const, message: result.refused },
+			409,
+		);
+	}
+	const { updated, previousAudience, risk } = result;
 
 	if (!updated) {
 		if (scopeGuard) {
@@ -3030,6 +3187,10 @@ adminProviderCredentials.openapi(updateCredential, async (c) => {
 		provider: updated.provider,
 		fields: Object.keys(updates),
 		trafficScope: updates.trafficScope,
+		...(updated.audience?.join() !== previousAudience?.join() && {
+			audience: updated.audience,
+			previousAudience,
+		}),
 		leavesRequestsUnchecked: risk ? true : undefined,
 		userId: user.id,
 	});
@@ -3546,27 +3707,38 @@ adminProviderCredentials.openapi(deleteCredential, async (c) => {
 	if (!existing) {
 		throw new HTTPException(404, { message: "Credential not found" });
 	}
-	const risk = await findUncheckedRequestsRisk(existing.provider, id, null);
-	if (risk && c.req.valid("query").allowUncheckedRequests !== "true") {
-		return c.json({ code: "unchecked_requests" as const, message: risk }, 409);
-	}
+	const confirmed = c.req.valid("query").allowUncheckedRequests === "true";
 	const status = deletedProviderKeyStatus(existing);
-	const [deleted] = await cdb
-		.update(tables.providerKey)
-		.set({
-			status,
-			deletionRequestedAt: status === "pending_deletion" ? new Date() : null,
-		})
-		.where(
-			and(
-				eq(tables.providerKey.id, id),
-				eq(tables.providerKey.managed, true),
-				notInArray(tables.providerKey.status, [
-					...REMOVED_PROVIDER_KEY_STATUSES,
-				]),
-			),
-		)
-		.returning({ id: tables.providerKey.id });
+	const result = await writeCredential(async (tx) => {
+		const risk = await findRiskBeforeWrite(tx, existing.provider, id, null);
+		if (risk && !confirmed) {
+			return { refused: risk };
+		}
+		const [row] = await tx
+			.update(tables.providerKey)
+			.set({
+				status,
+				deletionRequestedAt: status === "pending_deletion" ? new Date() : null,
+			})
+			.where(
+				and(
+					eq(tables.providerKey.id, id),
+					eq(tables.providerKey.managed, true),
+					notInArray(tables.providerKey.status, [
+						...REMOVED_PROVIDER_KEY_STATUSES,
+					]),
+				),
+			)
+			.returning({ id: tables.providerKey.id });
+		return { deleted: row, risk };
+	});
+	if (result.refused !== undefined) {
+		return c.json(
+			{ code: "unchecked_requests" as const, message: result.refused },
+			409,
+		);
+	}
+	const { deleted, risk } = result;
 
 	if (!deleted) {
 		throw new HTTPException(404, { message: "Credential not found" });

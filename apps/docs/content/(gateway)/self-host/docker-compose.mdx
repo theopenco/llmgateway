@@ -192,7 +192,15 @@ Managed credentials cover the same axes as the environment variables they replac
 - Several credentials per provider, selected with the same health-aware routing
   as the comma-separated env lists.
 - A per-credential audience (all organizations / enterprise plans / DevPass and
-  Chat plans), mirroring the `__ENTERPRISE` and `__PLANS` suffixes below.
+  Chat plans), mirroring the `__ENTERPRISE` and `__PLANS` suffixes below. An
+  "all organizations" credential also serves a plan that has no credential of
+  its own. To rule that out, choose **Selected kinds** and tick any of pay
+  as you go, enterprise plans and DevPass and Chat plans: the credential then
+  serves exactly those, next to their other credentials, and is never a fallback
+  for the rest. A kind left without a credential cannot use the provider, and its
+  environment variables stay unused. Set it once every gateway runs a release
+  that has the setting; older releases ignore it, so deactivate such a credential
+  before rolling back to one.
 - A region, mirroring the `{ENV_VAR}__{REGION}` overrides. Required for
   providers with no global region, optional otherwise.
 - An optional list of allowed models, for accounts that only have part of the

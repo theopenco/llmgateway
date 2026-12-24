@@ -92,6 +92,17 @@ export const contentFilterModerationCacheTotal = new Counter({
 	labelNames: ["result"] as const,
 	registers: [metricsRegistry],
 });
+
+// Content checks skipped because the classifier has no credential for the
+// organization: the request goes out unchecked. check is the part skipped: the
+// deciding classifier or the images delegated to OpenAI; organization_kind is
+// default, enterprise, plans or unknown.
+export const contentFilterChecksSkippedTotal = new Counter({
+	name: "content_filter_checks_skipped_total",
+	help: "Content checks skipped for lack of a credential, by organization kind",
+	labelNames: ["classifier", "check", "organization_kind"] as const,
+	registers: [metricsRegistry],
+});
 // pod-wide backpressure cap (HTTP 529); scope="org" is a per-organization
 // in-flight limit (HTTP 429). Lets us alert on dropped traffic and see how
 // often limits are hit, rather than inferring it from the gauge riding the cap.
