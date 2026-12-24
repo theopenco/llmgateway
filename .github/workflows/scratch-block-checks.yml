@@ -12,51 +12,17 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6]
+        shard: [1, 2, 3, 4, 5, 6, 7]
     steps:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup
       - run: pnpm run setup
-      - run: node scratch/mutants.mjs ${{ matrix.shard }}/6
+      - run: node scratch/mutants.mjs ${{ matrix.shard }}/7
       - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: mutants-${{ matrix.shard }}
           path: mutant-results/
-          retention-days: 14
-  shots:
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    env:
-      API_URL: http://localhost:4002
-      API_BACKEND_URL: http://localhost:4002
-      ADMIN_URL: http://localhost:3006
-      ORIGIN_URLS: http://localhost:3002,http://localhost:3006,http://localhost:4002
-      ADMIN_FULL_ACCESS_EMAILS: admin@example.com
-    steps:
-      - uses: actions/checkout@v7.0.1
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/setup
-      - run: pnpm exec playwright install --with-deps chromium
-      - run: pnpm exec turbo run build --filter=api --filter=admin --env-mode=loose
-      - run: pnpm setup:db
-      - name: Take the screenshots
-        run: |
-          set -eu
-          NODE_ENV=development DOTENV_CONFIG_PATH=/dev/null node apps/api/dist/serve.js > api.log 2>&1 &
-          NODE_ENV=production PORT=3006 HOSTNAME=127.0.0.1 node ee/admin/.next/standalone/ee/admin/server.js > admin.log 2>&1 &
-          for i in $(seq 1 60); do curl -sf -o /dev/null http://localhost:4002 && curl -s -o /dev/null http://localhost:3006/login && break; sleep 2; done
-          cp scratch/seed.mjs apps/api/scratch-seed.mjs
-          node apps/api/scratch-seed.mjs
-          node scratch/shots.mjs
-      - if: always()
-        run: tail -n 60 api.log
-      - uses: actions/upload-artifact@v7
-        if: always()
-        with:
-          name: shots
-          path: shots/
           retention-days: 14

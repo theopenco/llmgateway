@@ -12,6 +12,7 @@ const LIB = "apps/api/src/lib/organization-blocks.ts";
 const DB = "packages/db/src/organization-block.ts";
 const CASES = "packages/db/src/child-safety-review.ts";
 const ADMIN = "apps/api/src/routes/admin.ts";
+const WORKER = "apps/worker/src/services/sign-in-record-retention.ts";
 
 const MUTANTS = [
 	["control", null],
@@ -132,6 +133,34 @@ const MUTANTS = [
 		"for (const id of result.closedOrganizationIds) {",
 		"for (const id of [organizationId]) {",
 	],
+	[
+		"delist-on-reason-change",
+		LIB,
+		"where ${inArray(sql`listed.id`, userIds)}",
+		"where true",
+		[
+			"\t\t\t\t\t\t: [],\n\t\t\t\t})\n",
+			"\t\t\t\t\t\t: sql`${b.deactivatedUserIds}`,\n\t\t\t\t})\n",
+		],
+	],
+	[
+		"retention-from-first-block",
+		WORKER,
+		"and coalesce(earlier.unblocked_at, 'infinity') > ${b.createdAt}",
+		"and false",
+	],
+	[
+		"hold-by-list",
+		DB,
+		"for (const { listedUserIds, ...entry } of byList) {",
+		"for (const { listedUserIds, ...entry } of byList.slice(0, 0)) {",
+	],
+	[
+		"restore-listed-who-left",
+		LIB,
+		"listedUserIds.length ? inArray(u.id, listedUserIds) : undefined,",
+		"listedUserIds.length < 0 ? inArray(u.id, listedUserIds) : undefined,",
+	],
 ];
 
 const [shard, total] = (process.argv[2] ?? "1/1").split("/").map(Number);
@@ -147,7 +176,7 @@ const run = (cmd, env = {}) =>
 const strip = (s) => s.replace(/\x1b\[[0-9;]*m/g, "");
 
 const results = [];
-for (const [index, [name, file, find, replace]] of MUTANTS.entries()) {
+for (const [index, [name, file, find, replace, second]] of MUTANTS.entries()) {
 	if (only ? !only.includes(name) : index % total !== shard - 1) {
 		continue;
 	}
@@ -157,10 +186,14 @@ for (const [index, [name, file, find, replace]] of MUTANTS.entries()) {
 		if (count !== 1) {
 			throw new Error(`${name}: anchor found ${count} times`);
 		}
-		writeFileSync(
-			file,
-			text.replace(find, () => replace),
-		);
+		let mutated = text.replace(find, () => replace);
+		if (second) {
+			if (mutated.split(second[0]).length !== 2) {
+				throw new Error(`${name}: second anchor`);
+			}
+			mutated = mutated.replace(second[0], () => second[1]);
+		}
+		writeFileSync(file, mutated);
 	}
 	const diff = execSync("git diff -U0 -- apps packages").toString();
 	const result = { name, file, diff };
@@ -211,13 +244,23 @@ for (const [index, [name, file, find, replace]] of MUTANTS.entries()) {
 			: ["no result file"];
 	result.model.failedTests = failed("model.json");
 	const others = run(
-		"pnpm exec vitest run apps/api/src/routes/admin-org-unblock.spec.ts apps/api/src/routes/admin-org-block-race.spec.ts apps/api/src/routes/admin-org-block-notes.spec.ts apps/api/src/routes/admin-org-delete-credits.spec.ts --reporter=json --outputFile=others.json",
+		"pnpm exec vitest run apps/api/src/routes/admin-org-unblock.spec.ts apps/api/src/routes/admin-org-block-race.spec.ts apps/api/src/routes/admin-org-block-notes.spec.ts apps/api/src/routes/admin-org-delete-credits.spec.ts apps/worker/src/services/sign-in-record-retention.spec.ts --reporter=json --outputFile=others.json",
 	);
 	writeFileSync(
 		`${out}/${name}.others.log`,
 		strip(others.stdout + others.stderr),
 	);
 	result.others = { status: others.status, failed: failed("others.json") };
+	if (/^control|^row-lock$|^advisory-lock$|^cascade-parent-check$/.test(name)) {
+		result.ordered = [];
+		for (let i = 0; i < 5; i++) {
+			const o = run(
+				'pnpm exec vitest run apps/api/src/routes/admin-org-block-race.spec.ts -t "waits for|ends the cascade" --reporter=json --outputFile=ordered.json',
+			);
+			result.ordered.push([o.status, failed("ordered.json").length]);
+			rmSync("ordered.json", { force: true });
+		}
+	}
 	rmSync("model.json", { force: true });
 	rmSync("others.json", { force: true });
 	results.push(result);

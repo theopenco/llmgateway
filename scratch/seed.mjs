@@ -7,34 +7,28 @@ import {
 } from "@llmgateway/db";
 
 const org = (id, name, values = {}) =>
-	db
-		.insert(tables.organization)
-		.values({
-			id,
-			name,
-			billingEmail: `billing@${id}.example`,
-			credits: "0",
-			...values,
-		});
+	db.insert(tables.organization).values({
+		id,
+		name,
+		billingEmail: `billing@${id}.example`,
+		credits: "0",
+		...values,
+	});
 const user = async (id, organizationIds, values = {}) => {
-	await db
-		.insert(tables.user)
-		.values({
-			id,
-			name: id,
-			email: `${id}@northwind.example`,
-			emailVerified: true,
-			...values,
-		});
-	await db
-		.insert(tables.userOrganization)
-		.values(
-			organizationIds.map((organizationId) => ({
-				userId: id,
-				organizationId,
-				role: "owner",
-			})),
-		);
+	await db.insert(tables.user).values({
+		id,
+		name: id,
+		email: `${id}@northwind.example`,
+		emailVerified: true,
+		...values,
+	});
+	await db.insert(tables.userOrganization).values(
+		organizationIds.map((organizationId) => ({
+			userId: id,
+			organizationId,
+			role: "owner",
+		})),
+	);
 };
 await org("shot-northwind", "Northwind Labs");
 await org("shot-workspace", "Ada's Workspace");
