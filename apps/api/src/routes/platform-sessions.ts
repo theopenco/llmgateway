@@ -3,6 +3,7 @@ import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
 import { platformSecretAuth } from "@/lib/platform-secret-auth.js";
+import { updateWalletHolds } from "@/lib/wallet-holds.js";
 import { createRoute } from "@/utils/create-route.js";
 
 import { publishCreditChanges } from "@llmgateway/cache";
@@ -485,6 +486,7 @@ platformSessions.openapi(creditWallet, async (c) => {
 
 		return row;
 	});
+	void updateWalletHolds(id);
 	if (wallet.mode === "live") {
 		void publishCreditChanges([wallet.organizationId]);
 	}

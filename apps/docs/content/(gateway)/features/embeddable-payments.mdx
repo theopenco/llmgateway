@@ -140,7 +140,11 @@ the [Terms of Use](https://llmgateway.io/legal/terms).
 	onboarding/payouts (both return `403` — use a live secret key).
 </Callout>
 
-Session tokens can use speech generation, but charges come only from the bound end-user wallet; project BYOK settings, organization credits, and chat-plan allowances do not subsidize that wallet. Session expiry, customer/wallet state, allowed origin, model scope, and sandbox restrictions are checked before provider dispatch.
+Session tokens can use speech generation, but charges come from the bound end-user wallet; project BYOK settings, organization credits, and chat-plan allowances are not used to admit a request. Session expiry, customer/wallet state, allowed origin, model scope, and sandbox restrictions are checked before provider dispatch.
+
+A video is refused with `402` before it is submitted when the wallet cannot cover its estimated cost plus the videos and other requests it still has in progress. In the same way, a video leaves less of the wallet for its other requests. A finished video counts until the wallet has paid for it, for at most two hours after it was created. A wallet pays at most its balance and does not go below zero through usage. If a request costs more than the wallet holds, the rest is charged to your organization: to its plan allowance first, then to its credits.
+
+That rest counts toward your organization's [spend caps](/resources/rate-limits) like its own requests; what the wallet pays does not. A chat, messages, responses or image request whose estimated cost the wallet does not cover is refused with a retryable `429` once a cap is reached. The response names neither the cap nor your organization.
 
 For `/v1/responses`, end-user sessions must provide direct input. Their responses are never stored and always report `store: false`, whatever the request sets, so zero data retention does not reject a session request that omits `store`. SDK requests to `/v1/responses/compact` are also direct-input only and never persist compaction state; that endpoint does not accept a `store` option. Session tokens cannot retrieve stored responses or use `previous_response_id` or `item_reference` inputs, because stored Responses state is project-scoped rather than wallet-scoped. Keep conversation history in your app and resend it as direct input.
 
