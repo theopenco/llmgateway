@@ -45,7 +45,7 @@
  * BLOCK_MODEL_SEEDS (comma-separated) and BLOCK_MODEL_SEQUENCES (per seed)
  * override the defaults. BLOCK_MODEL_REPORT=<file.json> collects the first
  * violation of every sequence (<file>-<seed>.json) instead of failing at the
- * first:
+ * first, and how often each kind of step ran (<file>-steps.json):
  *   BLOCK_MODEL_SEEDS=7 BLOCK_MODEL_SEQUENCES=200 pnpm exec vitest run apps/api/src/routes/admin-org-block-model.spec.ts
  */
 import { writeFileSync } from "node:fs";
@@ -584,9 +584,15 @@ async function deactivateByHand(ctx: Ctx) {
 	if (candidates.length === 0) {
 		return "by hand: nobody left";
 	}
-	const key = pick(ctx, candidates);
-	const active =
-		users.find((u) => u.id === userId(ctx, key))?.status === "active";
+	const isActive = (k: UserKey) =>
+		users.find((u) => u.id === userId(ctx, k))?.status === "active";
+	// Mostly one a block deactivated.
+	const blocked = candidates.filter((k) => !isActive(k));
+	const key = pick(
+		ctx,
+		blocked.length > 0 && ctx.rand() < 0.7 ? blocked : candidates,
+	);
+	const active = isActive(key);
 	await db
 		.update(tables.user)
 		.set({ status: "deactivated", blockReason: DISPUTE })
@@ -1157,7 +1163,7 @@ const OPS: Op[] = [
 			return `confirm ${under ? "under a block" : "anew"} ${org}: ${await decide(ctx, org, "suspend")}`;
 		},
 	],
-	[1, async (ctx) => await deactivateByHand(ctx)],
+	[2, async (ctx) => await deactivateByHand(ctx)],
 	[1, async (ctx) => await customerDelete(ctx, pick(ctx, ORG_KEYS))],
 	[2, async (ctx) => await raceDecision(ctx)],
 	[2, async (ctx) => await raceAdmin(ctx)],
@@ -1317,10 +1323,16 @@ describe("organization blocks, model-based", () => {
 	);
 
 	it.skipIf(SEEDS.length * SEQUENCES < 300)("took every kind of step", () => {
-		expect(
-			COVERED.filter(([, step]) => !steps.some((s) => step.test(s))).map(
-				([name]) => name,
-			),
-		).toEqual([]);
+		const counts = COVERED.map(
+			([name, step]) =>
+				[name, steps.filter((s) => step.test(s)).length] as const,
+		);
+		if (REPORT) {
+			writeFileSync(
+				REPORT.replace(/(\.json)?$/, "-steps.json"),
+				JSON.stringify(Object.fromEntries(counts), null, 2),
+			);
+		}
+		expect(counts.filter(([, count]) => count === 0)).toEqual([]);
 	});
 });
