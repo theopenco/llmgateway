@@ -148,9 +148,9 @@ end
 local hold = change.hold
 if hold then
   local stored = redis.call('HGET', KEYS[1], hold.field)
-  local _, expires = nil, nil
+  local before, expires = nil, nil
   if stored then
-    _, expires = read(KEYS[1], hold.field, stored)
+    before, expires = read(KEYS[1], hold.field, stored)
   end
   if hold.keepMs then
     expires = now + hold.keepMs
@@ -162,7 +162,9 @@ if hold then
   if whole then
     local amount, wholeExpires = read(KEYS[1], hold.partOf, whole)
     if amount then
-      write(KEYS[1], hold.partOf, math.max(0, amount - hold.amount), wholeExpires)
+      -- Less what an earlier try of the same change has taken out already.
+      local part = hold.amount - (before or 0)
+      write(KEYS[1], hold.partOf, math.max(0, amount - part), wholeExpires)
     end
   end
 end
@@ -221,15 +223,20 @@ export function walletVersion({ updatedAt }: WalletBalance): number {
 	return new Date(updatedAt).getTime();
 }
 
-/** Fail-open, like the spend counters: a Redis error never breaks a request. */
+/**
+ * Fail-open, like the spend counters: a Redis error never breaks a request.
+ * Returns whether Redis confirmed the change.
+ */
 export async function changeWalletHolds(
 	owner: WalletOwner,
 	change: WalletHoldChange,
-): Promise<void> {
+): Promise<boolean> {
 	try {
 		await redisClient.eval(...walletHoldArgs(owner, change));
+		return true;
 	} catch (error) {
 		logger.error("Error changing wallet holds:", error as Error);
+		return false;
 	}
 }
 
@@ -252,15 +259,16 @@ export function isWalletVideoHold(field: string): boolean {
 
 /**
  * Keeps the cost of a finished request until `settleWalletSpend`. It is taken
- * out of `runningField`, the hold of the request.
+ * out of `runningField`, the hold of the request, once however often this runs.
+ * Returns whether Redis confirmed it.
  */
 export async function holdUnbilledCost(
 	owner: WalletOwner,
 	logId: string,
 	costUsd: number,
 	runningField?: string,
-): Promise<void> {
-	await changeWalletHolds(owner, {
+): Promise<boolean> {
+	return await changeWalletHolds(owner, {
 		hold: {
 			field: unbilledField(logId),
 			usd: costUsd,

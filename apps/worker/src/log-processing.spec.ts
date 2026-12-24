@@ -183,7 +183,13 @@ describe("Log Processing", () => {
 		});
 
 		describe("end-user wallets", () => {
-			const addUsage = async (balance: string, costs: number[]) => {
+			const VIDEO = "google-vertex/veo-3.1-generate-preview";
+			const PREMIUM = "anthropic/claude-fable-5";
+			const addUsage = async (
+				balance: string,
+				costs: number[],
+				models: string[] = [],
+			) => {
 				const owner = { organizationId: testOrg.id, projectId: testProject.id };
 				const [customer] = await db
 					.insert(tables.endCustomer)
@@ -194,7 +200,7 @@ describe("Log Processing", () => {
 					.values({ ...owner, endCustomerId: customer.id, balance })
 					.returning();
 				await db.insert(log).values(
-					costs.map((cost) => ({
+					costs.map((cost, index) => ({
 						...owner,
 						requestId: randomUUID(),
 						apiKeyId: testApiKey.id,
@@ -204,7 +210,7 @@ describe("Log Processing", () => {
 						duration: 1,
 						requestedModel: "veo-3.1-generate-preview",
 						requestedProvider: "google-vertex",
-						usedModel: "google-vertex/veo-3.1-generate-preview",
+						usedModel: models[index] ?? VIDEO,
 						usedProvider: "google-vertex",
 						responseSize: 0,
 						mode: "credits" as const,
@@ -340,6 +346,85 @@ describe("Log Processing", () => {
 					balance: 0,
 					credits: 97,
 					ledger: [["usage_debit", -1, 0]],
+				});
+			});
+
+			describe("of a DevPass organization", () => {
+				const bill = async (
+					balance: string,
+					usage: [string, number][],
+					plan: Partial<typeof organization.$inferInsert> = {},
+				) => {
+					await db
+						.update(organization)
+						.set({
+							kind: "devpass",
+							devPlan: "pro",
+							devPlanCreditsLimit: "158",
+							devPlanCreditsUsed: "50",
+							devPlanPremiumCreditsUsed: "0",
+							devPlanPremiumWeekStart: new Date(),
+							...plan,
+						})
+						.where(eq(organization.id, testOrg.id));
+					await addUsage(
+						balance,
+						usage.map(([, cost]) => cost),
+						usage.map(([model]) => model),
+					);
+					await batchProcessLogs();
+					const org = await db.query.organization.findFirst({
+						where: { id: { eq: testOrg.id } },
+					});
+					return {
+						plan: Number(org!.devPlanCreditsUsed) - 50,
+						premium: Number(org!.devPlanPremiumCreditsUsed),
+						credits: Number(org!.credits),
+					};
+				};
+
+				test.each<[string, string, [string, number][], number, number]>([
+					["premium usage", "1", [[PREMIUM, 3]], 2, 2],
+					["other usage", "1", [[VIDEO, 3]], 2, 0],
+					[
+						"both, the premium part first from the wallet",
+						"1",
+						[
+							[VIDEO, 2],
+							[PREMIUM, 3],
+							[PREMIUM, 0.5],
+						],
+						4.5,
+						2.5,
+					],
+					[
+						"both, with the premium part covered",
+						"4",
+						[
+							[PREMIUM, 3],
+							[VIDEO, 2],
+						],
+						1,
+						0,
+					],
+					["nothing", "5", [[PREMIUM, 3]], 0, 0],
+				])(
+					"counts a shortfall from %s towards the premium allowance",
+					async (_, balance, usage, planCost, premium) => {
+						const billed = await bill(balance, usage);
+						expect(billed.plan).toBeCloseTo(planCost, 6);
+						expect(billed.premium).toBeCloseTo(premium, 6);
+						expect(billed.credits).toBe(100);
+					},
+				);
+
+				test("charges a premium shortfall past the allowance to the credits", async () => {
+					const premium = getDevPlanPremiumWeeklyLimit("pro");
+					const billed = await bill("1", [[PREMIUM, 3]], {
+						devPlanPremiumCreditsUsed: premium.toString(),
+						devPlanPaygEnabled: true,
+					});
+					expect(billed).toEqual({ plan: 0, premium, credits: 98 });
 				});
 			});
 

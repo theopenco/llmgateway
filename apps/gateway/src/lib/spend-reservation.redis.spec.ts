@@ -33,7 +33,7 @@ import {
 	releaseInflightScope,
 	runInInflightScope,
 } from "./inflight-scope.js";
-import { holdWalletCost, insertLog } from "./logs.js";
+import { holdWalletCost, holdWalletCostEarly, insertLog } from "./logs.js";
 import { requestLogContext } from "./request-log-context.js";
 import {
 	assertSpendHold,
@@ -54,6 +54,8 @@ type LogData = Parameters<typeof insertLog>[0];
 // The wallets of these tests have no row: what a read without the longer cache
 // returns, or undefined for the wallet as the request has it.
 let current: { balance: string; updatedAt: Date } | undefined;
+/** Runs after the wallet was read, before the request goes on. */
+let afterRead: (() => Promise<void>) | undefined;
 const findWalletByIdFresh = vi.hoisted(() => vi.fn());
 vi.mock("./cached-queries.js", async (importOriginal) => ({
 	...(await importOriginal<object>()),
@@ -387,6 +389,7 @@ describe("assertSpendHold with an end-user wallet", () => {
 	beforeEach(async () => {
 		vi.stubEnv("GATEWAY_SPEND_CAPS_ENABLED", "true");
 		current = undefined;
+		afterRead = undefined;
 		gatewaySpendHoldsTotal.reset();
 		await redisClient.del(...keys, HITS_KEY);
 	});
@@ -403,6 +406,7 @@ describe("assertSpendHold with an end-user wallet", () => {
 	}
 
 	afterEach(async () => {
+		vi.restoreAllMocks();
 		scopes.splice(0).forEach(releaseInflightScope);
 		await redisClient.del(...keys);
 	});
@@ -418,6 +422,7 @@ describe("assertSpendHold with an end-user wallet", () => {
 			org?: { kind?: string; plan?: string };
 			/** `null` runs without an in-flight scope. */
 			scope?: ReturnType<typeof createInflightScope> | null;
+			readError?: Error;
 		} = {},
 	) {
 		const wallet = {
@@ -425,11 +430,14 @@ describe("assertSpendHold with an end-user wallet", () => {
 			balance,
 			updatedAt: options.updatedAt ?? readAt,
 		};
-		findWalletByIdFresh.mockImplementation(async (id: string) => ({
-			...wallet,
-			id,
-			...current,
-		}));
+		findWalletByIdFresh.mockImplementation(async (id: string) => {
+			if (options.readError) {
+				throw options.readError;
+			}
+			const row = { ...wallet, id, ...current };
+			await afterRead?.();
+			return row;
+		});
 		const newScope = createInflightScope({
 			organizationId: ORG,
 			endpointKey: "chat_completions",
@@ -769,6 +777,214 @@ describe("assertSpendHold with an end-user wallet", () => {
 			expect(await counts()).toEqual(
 				mode === "enforce" ? {} : { "shadow_cap_reached daily": 2 },
 			);
+		},
+	);
+
+	it("covers an exact fit without a hold at a reached cap", async () => {
+		await redisClient.set(DAILY_KEY, "1000000");
+		const wallet = { balance: "0.3", updatedAt: readAt };
+		await holdWalletVideo(owner, wallet, "video-1", 0.1, 60_000);
+		// In floats, 0.3 - 0.1 is less than 0.2.
+		expect((await request(0.2, "0.3", { tier: 3 })).refusal).toBeUndefined();
+		expect((await request(0.200001, "0.3", { tier: 3 })).refusal?.status).toBe(
+			429,
+		);
+		// And 0.1 + 0.2 is more than 0.3, in the holds and in an estimate.
+		await holdWalletVideo(owner, wallet, "video-2", 0.2, 60_000);
+		current = { balance: "0.6", updatedAt: new Date(readAt.getTime() + 1) };
+		for (const usd of [0.3, 0.1 + 0.2]) {
+			expect((await request(usd, "0.6", { tier: 3 })).refusal).toBeUndefined();
+		}
+	});
+
+	describe("without a hold, while the worker bills another request", () => {
+		const debited = { balance: "1", updatedAt: new Date(readAt.getTime() + 1) };
+		const settle = async () =>
+			await settleWalletSpend(
+				owner,
+				{ logIds: ["log-1"] },
+				new Decimal(0),
+				debited,
+			);
+		const judge = async (mode: string, usd: number, fits: boolean) => {
+			gatewaySpendHoldsTotal.reset();
+			await redisClient.del(HITS_KEY);
+			const { refusal } = await request(usd, "5", { tier: 3 });
+			const refused = !fits && mode === "enforce";
+			expect(refusal?.status).toBe(refused ? 429 : undefined);
+			expect(await redisClient.exists(HITS_KEY)).toBe(refused ? 1 : 0);
+			expect(await counts()).toEqual(
+				!fits && mode === "shadow" ? { "shadow_cap_reached daily": 1 } : {},
+			);
+		};
+		const cases = ["enforce", "shadow"].flatMap((mode) => [
+			{ mode, usd: 1, fits: true },
+			{ mode, usd: 1.01, fits: false },
+		]);
+
+		// $4 of the wallet's $5 wait for the worker.
+		beforeEach(async () => {
+			await redisClient.set(DAILY_KEY, "1000000");
+			const wallet = { balance: "5", updatedAt: readAt };
+			await changeWalletHolds(owner, { wallet });
+			await holdUnbilledCost(owner, "log-1", 4);
+		});
+
+		it.each(cases)(
+			"counts the cost once when billed between the two reads ($mode, $usd)",
+			async ({ mode, usd, fits }) => {
+				vi.stubEnv("GATEWAY_SPEND_HOLD_MODE", mode);
+				let billed = false;
+				afterRead = async () => {
+					if (!billed) {
+						billed = true;
+						await settle();
+						current = debited;
+					}
+				};
+				const read = redisClient.hgetall.bind(redisClient);
+				const holds = vi
+					.spyOn(redisClient, "hgetall")
+					.mockImplementation((async (key: string) => {
+						const before = await read(key);
+						await afterRead?.();
+						return before;
+					}) as typeof redisClient.hgetall);
+				await judge(mode, usd, fits);
+				holds.mockRestore();
+				expect(billed).toBe(true);
+			},
+		);
+
+		it.each(cases)(
+			"counts the cost once before and after its hold ends ($mode, $usd)",
+			async ({ mode, usd, fits }) => {
+				vi.stubEnv("GATEWAY_SPEND_HOLD_MODE", mode);
+				current = debited;
+				await judge(mode, usd, fits);
+				await settle();
+				await judge(mode, usd, fits);
+			},
+		);
+
+		it("has no more left than a refund leaves", async () => {
+			current = { ...debited, balance: "0.5" };
+			await judge("enforce", 0.51, false);
+			// Once the refund reached the holds, nothing is left.
+			await changeWalletHolds(owner, { wallet: current });
+			await judge("enforce", 0.01, false);
+		});
+	});
+
+	describe("when the read of the current wallet fails", () => {
+		const down = new Error("The database is down");
+		const ways = [
+			["with a hold", 0],
+			["without a hold", 3],
+		] as const;
+
+		it.each(ways)("runs and logs it in shadow mode %s", async (_, tier) => {
+			vi.stubEnv("GATEWAY_SPEND_HOLD_MODE", "shadow");
+			const log = vi.spyOn(logger, "error").mockReturnValue(undefined);
+			await redisClient.set(DAILY_KEY, "1000000");
+			for (const [id, balance] of [
+				[WALLETS[0], "1"],
+				[WALLETS[1], "2"],
+			]) {
+				const { refusal } = await request(2, balance, {
+					id,
+					tier,
+					readError: down,
+				});
+				expect(refusal).toBeUndefined();
+			}
+			expect(log).toHaveBeenCalledWith(expect.any(String), down);
+			log.mockRestore();
+			// Judged by the wallet as the request has it.
+			expect(await counts()).toEqual({
+				"shadow_cap_reached daily": 1,
+				...(tier === 0 && { admitted: 1 }),
+			});
+		});
+
+		it("runs a shortfall below the caps in shadow mode", async () => {
+			vi.stubEnv("GATEWAY_SPEND_HOLD_MODE", "shadow");
+			const log = vi.spyOn(logger, "error").mockReturnValue(undefined);
+			const { refusal } = await request(2, "1", { readError: down });
+			log.mockRestore();
+			expect(refusal).toBeUndefined();
+			expect(await counts()).toEqual({ admitted: 1 });
+		});
+
+		it.each(ways)("fails with enforce %s", async (_, tier) => {
+			await redisClient.set(DAILY_KEY, "1000000");
+			const { refusal } = await request(2, "2", { tier, readError: down });
+			expect(refusal).toBe(down);
+		});
+	});
+
+	it.each([
+		["the reservation and the cap check", 0, ["eval", "mget"]],
+		["the cap check", 3, ["mget"]],
+		["the read of the holds", 3, ["hgetall"]],
+	] as const)(
+		"runs when Redis does not answer %s",
+		async (_, tier, commands) => {
+			await redisClient.set(DAILY_KEY, "1000000");
+			const spies = commands.map((command) =>
+				vi
+					.spyOn(redisClient, command)
+					.mockImplementation((() => new Promise(() => undefined)) as never),
+			);
+			const { refusal } = await request(2, "2", { tier });
+			spies.forEach((spy) => spy.mockRestore());
+			expect(refusal).toBeUndefined();
+		},
+		5_000,
+	);
+
+	it.each(["before", "after"])(
+		"holds a cost once when its first write fails %s it is done",
+		async (moment) => {
+			const { scope } = await request(5, "3");
+			const row = {
+				id: "log-1",
+				organizationId: ORG,
+				endCustomerWalletId: WALLET,
+				usedMode: "credits",
+				cost: 2,
+			} as LogData;
+			const evaluate = redisClient.eval.bind(redisClient);
+			const log = vi.spyOn(logger, "error").mockReturnValue(undefined);
+			const run = vi.spyOn(redisClient, "eval").mockImplementationOnce((async (
+				...args: Parameters<typeof evaluate>
+			) => {
+				if (moment === "after") {
+					await evaluate(...args);
+				}
+				throw new Error("Connection lost");
+			}) as never);
+			await runInInflightScope(scope, async () => {
+				await holdWalletCostEarly(row, "log-1");
+				expect(await redisClient.hexists(WALLET_KEY, "log:log-1")).toBe(
+					moment === "after" ? 1 : 0,
+				);
+				await insertLog(row);
+				await holdWalletCost(row, "log-1");
+			});
+			// The confirmed write is the last one.
+			expect(
+				run.mock.calls.filter((args) => String(args).includes("log:log-1")),
+			).toHaveLength(2);
+			run.mockRestore();
+			log.mockRestore();
+			await redisClient.ltrim(LOG_QUEUE, 1, -1);
+			expect(await redisClient.hget(WALLET_KEY, "log:log-1")).toMatch(
+				/^2000000\|/,
+			);
+			// The estimate of $5 holds the cost and what may still follow.
+			expect(await heldUsd(WALLET_KEY)).toBe(5);
+			expect(await heldUsd(KEY)).toBe(2);
 		},
 	);
 
