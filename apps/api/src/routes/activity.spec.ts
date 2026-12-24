@@ -481,6 +481,23 @@ describe("activity endpoint", () => {
 		expect(dates).toHaveLength(2557);
 	});
 
+	test("GET /activity leaves out a day the time zone skipped", async () => {
+		const res = await app.request(
+			"/activity?from=2011-12-28&to=2012-01-01&timezone=Pacific/Apia",
+			{ headers: { Cookie: token } },
+		);
+
+		const { activity } = (await res.json()) as {
+			activity: { date: string }[];
+		};
+		expect(activity.map((day) => day.date)).toEqual([
+			"2011-12-28",
+			"2011-12-29",
+			"2011-12-31",
+			"2012-01-01",
+		]);
+	});
+
 	test("GET /activity keeps covering the all-time range after ten years", async () => {
 		vi.useFakeTimers({
 			toFake: ["Date"],

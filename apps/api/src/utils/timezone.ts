@@ -130,7 +130,12 @@ export function generateDaySlots(
 		`${formatInTimeZone(firstHour, timeZone, false)}T00:00:00Z`,
 	);
 	while (cur <= last) {
-		slots.push(cur.toISOString().slice(0, 10));
+		const day = cur.toISOString().slice(0, 10);
+		// A zone that moved across the date line skipped a calendar day.
+		const noon = zonedTimeToUtc(`${day}T12:00:00.000`, timeZone);
+		if (formatInTimeZone(noon, timeZone, false) === day) {
+			slots.push(day);
+		}
 		cur.setUTCDate(cur.getUTCDate() + 1);
 	}
 	return slots;
