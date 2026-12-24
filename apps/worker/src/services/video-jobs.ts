@@ -74,6 +74,10 @@ import {
 	getVideoStorageExpiryDate,
 	parseGcsUri,
 } from "@llmgateway/shared/gcs";
+import {
+	cutResponseBody,
+	limitResponseBody,
+} from "@llmgateway/shared/limit-response";
 import { fetchSafeUserUrl } from "@llmgateway/shared/url-safety-node";
 import { buildSignedGatewayVideoLogContentUrl } from "@llmgateway/shared/video-access";
 import {
@@ -107,16 +111,23 @@ const VIDEO_JOB_PUBLIC_ERROR_STATUS_CODE = 502;
 const VIDEO_JOB_PUBLIC_ERROR_STATUS_TEXT = "Bad Gateway";
 const VIDEO_JOB_PUBLIC_ERROR_TEXT = `Upstream provider error (${VIDEO_JOB_PUBLIC_ERROR_STATUS_CODE} ${VIDEO_JOB_PUBLIC_ERROR_STATUS_TEXT})`;
 
+const MAX_TENANT_RESPONSE_BYTES = 50 * 1024 * 1024;
+// Room for the characters kept of a webhook response, at four bytes each.
+const MAX_WEBHOOK_RESPONSE_CHARS = 4000;
+const MAX_WEBHOOK_RESPONSE_BYTES = 4 * MAX_WEBHOOK_RESPONSE_CHARS;
+
 /**
  * `tenantControlled` marks a URL a customer can point anywhere (BYOK base URL,
  * webhook target): it then gets the SSRF guard — https, public addresses
- * checked at connect time, no redirects.
+ * checked at connect time, no redirects — and a bounded body: a larger one
+ * fails, or keeps only its first `keptBytes` if given.
  */
-function fetchWithSignals(
+async function fetchWithSignals(
 	url: string,
 	init: RequestInit,
 	timeoutMs: number,
 	tenantControlled = false,
+	keptBytes?: number,
 ): Promise<Response> {
 	const stopSignal = getStopSignal();
 	const timeoutSignal = AbortSignal.timeout(timeoutMs);
@@ -124,9 +135,15 @@ function fetchWithSignals(
 		...init,
 		signal: AbortSignal.any([stopSignal, timeoutSignal]),
 	};
-	return tenantControlled && isProviderUrlGuardEnabled()
-		? fetchSafeUserUrl(url, requestInit)
-		: fetch(url, requestInit);
+	if (!tenantControlled) {
+		return await fetch(url, requestInit);
+	}
+	const response = isProviderUrlGuardEnabled()
+		? await fetchSafeUserUrl(url, requestInit)
+		: await fetch(url, requestInit);
+	return keptBytes
+		? cutResponseBody(response, keptBytes)
+		: limitResponseBody(response, MAX_TENANT_RESPONSE_BYTES);
 }
 
 function isShutdownAbort(error: unknown): boolean {
@@ -2701,6 +2718,7 @@ async function fetchUpstreamContentMetadata(
 	);
 	const contentType = response.headers.get("Content-Type") ?? "";
 	if (!contentType.toLowerCase().includes("application/json")) {
+		await response.body?.cancel();
 		return null;
 	}
 	const text = await response.text();
@@ -3192,10 +3210,11 @@ async function deliverWebhook(
 			},
 			WEBHOOK_DELIVERY_TIMEOUT_MS,
 			true,
+			MAX_WEBHOOK_RESPONSE_BYTES,
 		);
 		const responseText = (await response.text())
 			.replaceAll("\0", "")
-			.slice(0, 4000);
+			.slice(0, MAX_WEBHOOK_RESPONSE_CHARS);
 
 		if (response.ok) {
 			await db.transaction(async (tx) => {
