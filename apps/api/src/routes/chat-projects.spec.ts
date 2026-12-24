@@ -3,6 +3,7 @@ import { get } from "node:http";
 import { crc32 } from "node:zlib";
 
 import { serve } from "@hono/node-server";
+import { generateText } from "ai";
 import { getDocumentProxy } from "unpdf";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
@@ -1397,5 +1398,253 @@ describe("knowledge file upload limits", () => {
 				expect(embed).not.toHaveBeenCalled();
 			},
 		);
+	});
+});
+
+describe("project memories that overlap", () => {
+	// What the stubbed model finds, without its duplicate.
+	const found = ["Hiring for the Stockholm team", "Prefers concise answers"];
+
+	let token: string;
+
+	beforeEach(async () => {
+		token = await createTestUser();
+	});
+
+	afterEach(async () => {
+		vi.restoreAllMocks();
+		await deleteAll();
+	});
+
+	async function post(path: string, body: Record<string, string>) {
+		const res = await app.request(`/chat-projects/${path}`, {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Cookie: token,
+				"x-llmgateway-key": "test-token",
+			},
+			body: JSON.stringify(body),
+		});
+		return { status: res.status, json: await res.json() };
+	}
+
+	async function add(projectId: string, content: string) {
+		return await post(`${projectId}/memories`, { content });
+	}
+
+	async function extract(projectId: string) {
+		const { status, json } = await post(`${projectId}/memories/extract`, {
+			userMessage: "We're hiring for Stockholm. Keep answers short.",
+			assistantMessage: "Noted.",
+		});
+		const memories = json.memories as { content: string }[] | undefined;
+		return {
+			status,
+			message: json.message as string | undefined,
+			saved: memories?.map(({ content }) => content),
+		};
+	}
+
+	async function storeMemories(projectId: string, amount: number) {
+		await db.insert(tables.chatProjectMemory).values(
+			Array.from({ length: amount }, (_, i) => ({
+				projectId,
+				content: `Existing fact ${i}`,
+			})),
+		);
+	}
+
+	async function storedMemories(projectId: string) {
+		const rows = await db.query.chatProjectMemory.findMany({
+			where: { projectId: { eq: projectId } },
+		});
+		return rows.map(({ content }) => content);
+	}
+
+	/** Holds the next model calls, which follow the early read. */
+	function holdModel(calls: number) {
+		const model = vi.mocked(generateText);
+		const answer = model.getMockImplementation()!;
+		let release = () => {};
+		const released = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		const arrived = new Promise<void>((resolve) => {
+			let waiting = 0;
+			for (let i = 0; i < calls; i++) {
+				model.mockImplementationOnce(async (options) => {
+					waiting++;
+					if (waiting === calls) {
+						resolve();
+					}
+					await released;
+					return await answer(options);
+				});
+			}
+		});
+		return { arrived, release };
+	}
+
+	/** Locks the project's row until every started request waits for it. */
+	async function withProjectLocked<T>(
+		projectId: string,
+		start: () => Promise<T>[],
+		whileLocked: () => Promise<void> = async () => {},
+	) {
+		const { requests } = await db.transaction(async (tx) => {
+			await tx
+				.select()
+				.from(tables.chatProject)
+				.where(eq(tables.chatProject.id, projectId))
+				.for("update");
+			const pending = start();
+			await vi.waitFor(
+				async () => {
+					const { rows } = await db.execute<{ count: number }>(
+						sql`select count(*)::int as count from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'`,
+					);
+					expect(rows[0]?.count).toBe(pending.length);
+				},
+				{ timeout: 5000, interval: 10 },
+			);
+			await whileLocked();
+			return { requests: pending };
+		});
+		return await Promise.all(requests);
+	}
+
+	test("only one added by hand takes the last place", async () => {
+		const project = await createProject(token);
+		await storeMemories(project.id, 49);
+
+		const answers = await withProjectLocked(project.id, () =>
+			["a", "b", "c", "d"].map((content) => add(project.id, content)),
+		);
+
+		const saved = answers.filter(({ status }) => status === 201);
+		expect(saved).toHaveLength(1);
+		const refused = answers.filter(({ status }) => status !== 201);
+		expect(
+			refused.map(({ status, json }) => ({ status, message: json.message })),
+		).toEqual(
+			Array.from({ length: 3 }, () => ({
+				status: 400,
+				message: "Projects can hold at most 50 memories",
+			})),
+		);
+		const stored = await storedMemories(project.id);
+		expect(stored).toHaveLength(50);
+		expect(stored).toContain(saved[0]?.json.memory.content);
+	});
+
+	test.each([
+		{
+			label: "what still fits, in the model's order",
+			before: 47,
+			added: ["Added 1", "Added 2"],
+			saved: found.slice(0, 1),
+		},
+		{
+			label: "nothing once the project is full",
+			before: 47,
+			added: ["Added 1", "Added 2", "Added 3"],
+			saved: [],
+		},
+		{
+			label: "no fact added by hand meanwhile",
+			before: 0,
+			added: [found[0]!.toUpperCase()],
+			saved: found.slice(1),
+		},
+	])("an extraction saves $label", async ({ before, added, saved }) => {
+		const project = await createProject(token);
+		if (before) {
+			await storeMemories(project.id, before);
+		}
+		const { arrived, release } = holdModel(1);
+
+		const extraction = extract(project.id);
+		await arrived;
+		for (const content of added) {
+			expect((await add(project.id, content)).status).toBe(201);
+		}
+		release();
+
+		expect(await extraction).toEqual({ status: 200, saved });
+		const stored = await storedMemories(project.id);
+		expect(stored).toHaveLength(before + added.length + saved.length);
+		expect(stored).toEqual(expect.arrayContaining([...added, ...saved]));
+	});
+
+	test("two extractions that find the same facts save them once", async () => {
+		const project = await createProject(token);
+		const { arrived, release } = holdModel(2);
+
+		const extractions = [extract(project.id), extract(project.id)];
+		await arrived;
+		release();
+
+		const answers = await Promise.all(extractions);
+		expect(answers.map(({ status }) => status)).toEqual([200, 200]);
+		expect(answers.flatMap(({ saved }) => saved)).toEqual(found);
+		expect((await storedMemories(project.id)).sort()).toEqual(found);
+	});
+
+	test.each([
+		{
+			change: "deleted",
+			refusal: { status: 404, message: "Project not found" },
+		},
+		{
+			change: "given to another user",
+			refusal: { status: 403, message: "Forbidden" },
+		},
+	])(
+		"a project $change during the model call saves nothing",
+		async ({ change, refusal }) => {
+			const project = await createProject(token);
+			const { arrived, release } = holdModel(1);
+
+			const extraction = extract(project.id);
+			await arrived;
+			if (change === "deleted") {
+				const res = await app.request(`/chat-projects/${project.id}`, {
+					method: "DELETE",
+					headers: { Cookie: token },
+				});
+				expect(res.status).toBe(200);
+			} else {
+				await db.insert(tables.user).values({
+					id: "second-user",
+					name: "Second",
+					email: "second@example.com",
+					emailVerified: true,
+				});
+				await db
+					.update(tables.chatProject)
+					.set({ userId: "second-user" })
+					.where(eq(tables.chatProject.id, project.id));
+			}
+			release();
+
+			expect(await extraction).toEqual(refusal);
+			expect(await db.query.chatProjectMemory.findMany()).toEqual([]);
+		},
+	);
+
+	test("an extraction does not wait for one in another project", async () => {
+		const busy = await createProject(token);
+		const other = await createProject(token);
+
+		const answers = await withProjectLocked(
+			busy.id,
+			() => [extract(busy.id)],
+			async () => {
+				expect(await extract(other.id)).toEqual({ status: 200, saved: found });
+				expect(await storedMemories(busy.id)).toEqual([]);
+			},
+		);
+		expect(answers).toEqual([{ status: 200, saved: found }]);
 	});
 });
