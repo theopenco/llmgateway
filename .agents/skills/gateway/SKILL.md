@@ -146,6 +146,16 @@ normalized by `toEuContentFilterSettings`: only the in-cluster internal
 classifier runs, with no shadows, image moderation, flagged payload copies or
 stored fingerprints; the OpenAI and Jev call sites refuse in EU mode.
 
+`blockGroups` (`csam`, `sexual`, `cyber`; null blocks every violation) and
+`additionalBlockGroups` select what blocks. Names and groups map in
+`packages/shared/src/content-filter.ts`; the admin form builds its hints from
+it. Internal rule names stay in that mapping, never in the form, tests or docs.
+Never move a name into another group: that changes what stored settings
+block. Add new groups only to `CONTENT_FILTER_ADDITIONAL_BLOCK_GROUPS`, stored
+under their own keys (`additionalBlockGroups`, `matchedAdditionalGroups`),
+because older pods reject an unknown value in the original ones. They never
+feed payload preservation, the fallback or the customer message.
+
 Shadow classifiers (`shadowClassifiers` setting) score the same requests
 detached from the client and, the fallback below aside, never block or delay a
 request; the log row waits for them. Their verdicts land in the evaluation's `shadows` and in the hourly

@@ -310,6 +310,10 @@ export {
 } from "./onboarding.js";
 
 export {
+	ADDITIONAL_BLOCK_GROUP_NAMES,
+	BLOCK_GROUP_CATEGORIES,
+	BLOCK_GROUP_RULE_PREFIXES,
+	CONTENT_FILTER_ADDITIONAL_BLOCK_GROUPS,
 	CONTENT_FILTER_BLOCK_GROUPS,
 	CONTENT_FILTER_CLASSIFIERS,
 	CONTENT_FILTER_CSAM_CATEGORY,
@@ -324,7 +328,10 @@ export {
 	euContentFilterSettingsInputSchema,
 	GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE,
 	GATEWAY_CONTENT_FILTER_MESSAGE,
+	getContentFilterCategoryAdditionalGroup,
 	getContentFilterCategoryGroup,
+	getContentFilterGroupCoverage,
+	getContentFilterRuleAdditionalGroup,
 	getContentFilterRuleGroup,
 	getGatewayContentFilterMessage,
 	INTERNAL_CLASSIFIER_MODEL,
@@ -332,6 +339,7 @@ export {
 	parseContentFilterSettings,
 	parseEuContentFilterSettings,
 	toEuContentFilterSettings,
+	type ContentFilterAdditionalBlockGroup,
 	type ContentFilterBlockGroup,
 	type ContentFilterClassifier,
 	type ContentFilterFallbackMode,

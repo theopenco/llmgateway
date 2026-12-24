@@ -6329,6 +6329,10 @@ function videoDraftPolicyFingerprint(
 						? { csamBlockScoreThreshold: plan.csamBlockScoreThreshold }
 						: {}),
 					groups: plan.blockGroups ? [...plan.blockGroups].sort() : null,
+					// Only when set, so existing fingerprints stay valid.
+					...(plan.additionalBlockGroups
+						? { additionalGroups: [...plan.additionalBlockGroups].sort() }
+						: {}),
 				}
 			: null,
 	};

@@ -203,6 +203,7 @@ import {
 	MIN_BULK_BLOCK_SEARCH_LENGTH,
 	CONTENT_FILTER_CLASSIFIERS,
 	CONTENT_FILTER_FALLBACK_MODES,
+	CONTENT_FILTER_ADDITIONAL_BLOCK_GROUPS,
 	CONTENT_FILTER_BLOCK_GROUPS,
 	CONTENT_FILTER_INTERNAL_SCOPES,
 	CHILD_SAFETY_MIN_THRESHOLD,
@@ -6715,6 +6716,9 @@ const contentFilterSettingsResponseSchema = z
 		moderateImages: z.boolean(),
 		moderateEmbeddings: z.boolean(),
 		blockGroups: z.array(z.enum(CONTENT_FILTER_BLOCK_GROUPS)).nullable(),
+		additionalBlockGroups: z.array(
+			z.enum(CONTENT_FILTER_ADDITIONAL_BLOCK_GROUPS),
+		),
 		csamScoreThreshold: z.number(),
 		// Null: same as `csamScoreThreshold`.
 		csamBlockScoreThreshold: z.number().nullable(),
@@ -6777,6 +6781,9 @@ const updateContentFilterSettingsRoute = createRoute({
 						decidingFailureFallbackGroups: z
 							.array(z.enum(CONTENT_FILTER_BLOCK_GROUPS))
 							.optional(),
+						additionalBlockGroups: z
+							.array(z.enum(CONTENT_FILTER_ADDITIONAL_BLOCK_GROUPS))
+							.optional(),
 						preserveFlaggedPayloadsEnterprise: z.boolean().optional(),
 						preserveFlaggedGroups: z
 							.array(z.enum(CONTENT_FILTER_BLOCK_GROUPS))
@@ -6837,6 +6844,7 @@ function contentFilterSettingsResponse(settings: ContentFilterSettings) {
 		moderateImages: settings.moderateImages,
 		moderateEmbeddings: settings.moderateEmbeddings,
 		blockGroups: settings.blockGroups,
+		additionalBlockGroups: settings.additionalBlockGroups,
 		csamScoreThreshold: settings.csamScoreThreshold,
 		csamBlockScoreThreshold: settings.csamBlockScoreThreshold ?? null,
 		lowTrustImageMinorsThreshold: settings.lowTrustImageMinorsThreshold ?? null,
@@ -6878,6 +6886,8 @@ admin.openapi(updateContentFilterSettingsRoute, async (c) => {
 		decidingFailureFallbackGroups:
 			input.decidingFailureFallbackGroups ??
 			stored.decidingFailureFallbackGroups,
+		additionalBlockGroups:
+			input.additionalBlockGroups ?? stored.additionalBlockGroups,
 		preserveFlaggedPayloadsEnterprise:
 			input.preserveFlaggedPayloadsEnterprise ??
 			stored.preserveFlaggedPayloadsEnterprise,
