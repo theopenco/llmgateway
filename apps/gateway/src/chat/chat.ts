@@ -106,7 +106,7 @@ import {
 } from "@/lib/eu-mode.js";
 import { extractApiToken } from "@/lib/extract-api-token.js";
 import { createFailedKeyTracker } from "@/lib/failed-key-tracker.js";
-import { fetchProvider } from "@/lib/fetch-provider.js";
+import { fetchProvider, getMaxBufferedBytes } from "@/lib/fetch-provider.js";
 import {
 	getVertexAnthropicProjectId,
 	usesServiceAccountAccessToken,
@@ -2777,8 +2777,7 @@ chat.openapi(completions, async (c) => {
 	// Constants for raw data logging
 	const MAX_RAW_DATA_SIZE = 1 * 1024 * 1024; // 1MB limit for raw logging data
 	// Maximum buffer size for streaming responses (configurable via env var, default 50MB)
-	const MAX_BUFFER_SIZE =
-		(Number(process.env.MAX_STREAMING_BUFFER_MB) || 50) * 1024 * 1024;
+	const MAX_BUFFER_SIZE = getMaxBufferedBytes();
 	// Only skip buffer rescans once the buffer is large enough for the rescan
 	// cost to matter; below this the O(n²) accumulation cost is negligible
 	const SSE_SCAN_SKIP_MIN_BUFFER = 64 * 1024;
@@ -11773,6 +11772,7 @@ chat.openapi(completions, async (c) => {
 									: fetchSignal,
 							},
 							providerKey?.baseUrl ?? airsideCustomBaseUrl,
+							"long",
 						);
 						upstreamRequestId = getUpstreamRequestId(
 							transportProvider,

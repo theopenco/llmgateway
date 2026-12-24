@@ -338,6 +338,12 @@ key's own settings (such as an Azure resource) applied. Set
 default. [Custom providers](/features/custom-providers) are unaffected — their
 base URL defines them.
 
+The gateway refuses an answer from such a base URL, or from a custom provider,
+past `MAX_STREAMING_BUFFER_MB` (default `50`), which in a stream is the limit for
+one event. Raise it for a server of your own that returns more, such as large
+embedding batches. A stream, audio or the status of a video job can hold 128 MB
+in total, whatever the setting. Video downloads have no limit.
+
 Where the override is disallowed, a key that already stores one is skipped by
 routing rather than redirected to the published endpoint, whose host the key's
 token may not be meant for. Another key for the provider, another provider, or
