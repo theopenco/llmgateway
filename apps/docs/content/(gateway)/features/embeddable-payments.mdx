@@ -371,6 +371,10 @@ const status = await lg.connect.status(); // { onboarded, payoutsEnabled, margin
 const payout = await lg.connect.payout(); // transfer the accrued margin out
 ```
 
+Payouts, automatic ones included, are made only while the organization is active and not under review. During a review the margin stays on its balance. Pay out the remaining margin before deleting the organization; afterwards it can no longer be paid out.
+
+If Stripe does not confirm a transfer, `payout()` fails with `502` and the amount stays reserved. The payout is then retried for up to 23 hours while payouts are allowed. After about a day it is checked with Stripe: if the transfer was made, the payout is completed, otherwise the amount returns to the margin balance.
+
 ## Security model
 
 - **Ephemeral tokens** (`es_…`) are short-lived and revocable; mint them per-user from your backend. While end-user sessions are turned off for a project, its outstanding tokens are rejected. Platform secrets and ephemeral tokens are stored only as keyed fingerprints, never as retrievable plaintext.
