@@ -38,6 +38,26 @@ describe("provider key selection positions", () => {
 			["c", 2],
 		]);
 	});
+	test("counts a key per kind it serves, apart from dedicated ones", () => {
+		const everyone = ["default", "enterprise", "plans"];
+		expect(
+			Array.from(
+				providerKeySelectionPositions([
+					{ ...key("dedicated"), dedicatedOrganizations: [{ id: "org" }] },
+					{ ...key("first"), audience: everyone },
+					{ ...key("no-ent"), audience: ["default", "plans"] },
+					{ ...key("last"), audience: everyone },
+					{ ...key("ent"), audience: ["enterprise"] },
+				]),
+			),
+		).toEqual([
+			["dedicated", 1],
+			["first", 1],
+			["no-ent", 2],
+			["last", "2–3"],
+			["ent", 3],
+		]);
+	});
 	test("does not pool round-robin keys that serve different kinds", () => {
 		const keys = [
 			{ ...key("a", "round_robin"), audience: ["default", "enterprise"] },

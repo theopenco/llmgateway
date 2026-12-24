@@ -11,6 +11,8 @@ import {
 import { and, cdb, db, eq, isNull, shortid, tables } from "@llmgateway/db";
 import { maskToken } from "@llmgateway/shared/mask-token";
 
+import { PROVIDER_KEY_VARIANTS } from "./internal-check-coverage.js";
+
 import type { ProviderModelVerificationTarget } from "@llmgateway/db";
 
 type ProviderClaimRow = typeof tables.providerClaim.$inferSelect;
@@ -258,6 +260,7 @@ async function storeCarrierProviderKey(
 			status: "inactive",
 			comment: "Submitted by the carrier in Airside",
 			carrierSubmitted: true,
+			audience: [...PROVIDER_KEY_VARIANTS],
 			...encryptProviderKeyForStorage(apiKey, id, null),
 			tokenMasked: maskToken(apiKey, 6, 4),
 		})

@@ -44,6 +44,9 @@ import type { ProviderModelMapping } from "@llmgateway/models";
 // validateCredentialToken can be asserted without real upstream calls. The
 // default implementation stays the real one; tests that exercise the live
 // path queue a one-shot resolved value instead.
+/** Every kind of organization, in stored order. */
+const ALL_KINDS = ["default", "enterprise", "plans"];
+
 const validateProviderKeyMock = vi.hoisted(() => vi.fn());
 const runProviderKeySmokeTestMock = vi.hoisted(() => vi.fn());
 vi.mock("@llmgateway/actions", async (importOriginal) => {
@@ -198,7 +201,8 @@ describe("admin provider credentials", () => {
 		expect((await patch({ comment: "unrelated edit" })).status).toBe(200);
 		expect((await list())[0].trafficScope).toBe("internal");
 		// Internal checks run for no plan and no organization.
-		expect((await patch({ variant: "enterprise" })).status).toBe(400);
+		expect((await list())[0].audience).toBeNull();
+		expect((await patch({ audience: ["enterprise"] })).status).toBe(400);
 		await db.insert(tables.organization).values({
 			id: "org-scope",
 			name: "Scope Org",
@@ -210,16 +214,20 @@ describe("admin provider credentials", () => {
 		expect((await patch({ trafficScope: "everything" })).status).toBe(400);
 		// Both fields in one save are checked against each other, not the old row.
 		expect(
-			(await patch({ trafficScope: "internal", variant: "default" })).status,
-		).toBe(200);
+			(
+				await patch({
+					trafficScope: "internal",
+					dedicatedOrganizationIds: ["org-scope"],
+				})
+			).status,
+		).toBe(400);
 		expect(
-			(await patch({ trafficScope: "customer", variant: "enterprise" })).status,
+			(await patch({ trafficScope: "customer", audience: ["enterprise"] }))
+				.status,
 		).toBe(200);
-		expect((await patch({ trafficScope: "internal" })).status).toBe(400);
-		const row = await db.query.providerKey.findFirst({
-			where: { id: { eq: credential.id } },
-		});
-		expect(row?.trafficScope).toBe("customer");
+		expect(await list()).toMatchObject([
+			{ trafficScope: "customer", audience: ["enterprise"] },
+		]);
 
 		const internal = await create({
 			provider: "openai",
@@ -234,11 +242,40 @@ describe("admin provider credentials", () => {
 					provider: "openai",
 					token: "test-scope-token-plans",
 					trafficScope: "internal",
-					variant: "plans",
+					audience: ["plans"],
 					skipValidation: true,
 				})
 			).status,
 		).toBe(400);
+	});
+
+	test("keeps the old rule of an unconverted credential until a list is saved", async () => {
+		await db.insert(tables.providerKey).values({
+			id: "old-rule",
+			provider: "mistral",
+			managed: true,
+			organizationId: null,
+			variant: "enterprise",
+			...encryptProviderKeyForStorage("test-old-rule-token", "old-rule", null),
+		});
+		const patch = async (body: Record<string, unknown>) =>
+			(
+				await app.request("/admin/provider-credentials/old-rule", {
+					method: "PATCH",
+					headers: { Cookie: cookie, "Content-Type": "application/json" },
+					body: JSON.stringify({ skipValidation: true, ...body }),
+				})
+			).status;
+		// The form sends these with every save.
+		const untouched = { trafficScope: "all", dedicatedOrganizationIds: [] };
+		expect(await patch({ ...untouched, comment: "renamed" })).toBe(200);
+		expect(await list()).toMatchObject([
+			{ comment: "renamed", variant: "enterprise", audience: null },
+		]);
+		expect(await patch({ ...untouched, audience: ["plans"] })).toBe(200);
+		expect(await list()).toMatchObject([
+			{ variant: "plans", audience: ["plans"] },
+		]);
 	});
 
 	test("limits a credential to the kinds of organizations it lists", async () => {
@@ -249,7 +286,8 @@ describe("admin provider credentials", () => {
 		});
 		expect(res.status).toBe(201);
 		const { credential } = (await res.json()) as { credential: Credential };
-		expect(credential.audience).toBeNull();
+		// Nobody named a kind: every kind, as "All organizations" was.
+		expect(credential.audience).toEqual(ALL_KINDS);
 		const patch = async (body: Record<string, unknown>) =>
 			await app.request(`/admin/provider-credentials/${credential.id}`, {
 				method: "PATCH",
@@ -269,11 +307,17 @@ describe("admin provider credentials", () => {
 				)
 				.at(-1)?.[1];
 
-		// Edits that leave the setting alone change nothing, for any variant.
-		for (const variant of ["enterprise", "plans", "default"]) {
-			expect((await patch({ variant, audience: null })).status).toBe(200);
-			expect((await patch({ comment: "unrelated edit" })).status).toBe(200);
-			expect(await stored()).toEqual({ variant, audience: null });
+		// Edits that leave the setting alone change nothing.
+		for (const body of [
+			{ comment: "unrelated edit" },
+			// A form from before the list, on a credential it left alone.
+			{ variant: "default", audience: null },
+		]) {
+			expect((await patch(body)).status).toBe(200);
+			expect(await stored()).toEqual({
+				variant: "default",
+				audience: ALL_KINDS,
+			});
 			expect(logged()).not.toHaveProperty("audience");
 		}
 
@@ -283,7 +327,7 @@ describe("admin provider credentials", () => {
 		).toBe(200);
 		expect(logged()).toMatchObject({
 			audience: ["default", "plans"],
-			previousAudience: null,
+			previousAudience: ALL_KINDS,
 		});
 		const audited = async (id = credential.id) =>
 			(
@@ -301,11 +345,20 @@ describe("admin provider credentials", () => {
 				new: next,
 			},
 		});
-		// None for the edits above that left it unset.
-		expect(await audited()).toEqual([auditEntry(null, ["default", "plans"])]);
+		// None for the edits above that left it alone.
+		expect(await audited()).toEqual([
+			auditEntry(null, ALL_KINDS),
+			auditEntry(ALL_KINDS, ["default", "plans"]),
+		]);
 		expect((await list())[0].audience).toEqual(["default", "plans"]);
-		// A form that does not know the setting keeps it.
-		expect((await patch({ variant: "enterprise" })).status).toBe(200);
+		// The retired options are refused, not ignored.
+		for (const variant of ["enterprise", "plans"]) {
+			const refused = await patch({ variant, audience: null });
+			expect(refused.status).toBe(400);
+			expect(((await refused.json()) as { message: string }).message).toContain(
+				"Reload the page",
+			);
+		}
 		expect(await stored()).toEqual({
 			variant: "default",
 			audience: ["default", "plans"],
@@ -314,28 +367,33 @@ describe("admin provider credentials", () => {
 		expect((await patch({ audience: [] })).status).toBe(400);
 		expect((await patch({ audience: ["everyone"] })).status).toBe(400);
 		// Internal-only and dedicated credentials ignore the plan altogether.
-		expect((await patch({ trafficScope: "internal" })).status).toBe(400);
+		expect(
+			(await patch({ trafficScope: "internal", audience: ["default"] })).status,
+		).toBe(400);
 		await db.insert(tables.organization).values({
 			id: "org-audience",
 			name: "Audience Org",
 			billingEmail: "a@audience.test",
 		});
 		expect(
-			(await patch({ dedicatedOrganizationIds: ["org-audience"] })).status,
-		).toBe(400);
-		expect(
 			(
 				await patch({
-					audience: null,
+					audience: ["default"],
 					dedicatedOrganizationIds: ["org-audience"],
 				})
 			).status,
+		).toBe(400);
+		expect(
+			(await patch({ dedicatedOrganizationIds: ["org-audience"] })).status,
 		).toBe(200);
 		expect(logged()).toMatchObject({
 			audience: null,
 			previousAudience: ["default", "plans"],
 		});
 		expect((await patch({ audience: ["default"] })).status).toBe(400);
+		// Shared again, it serves every kind unless told otherwise.
+		expect((await patch({ dedicatedOrganizationIds: [] })).status).toBe(200);
+		expect(await stored()).toEqual({ variant: "default", audience: ALL_KINDS });
 
 		const created = await create({
 			provider: "mistral",
@@ -352,8 +410,10 @@ describe("admin provider credentials", () => {
 			audience: ["enterprise", "plans"],
 		});
 		expect(await audited()).toEqual([
-			auditEntry(null, ["default", "plans"]),
+			auditEntry(null, ALL_KINDS),
+			auditEntry(ALL_KINDS, ["default", "plans"]),
 			auditEntry(["default", "plans"], null),
+			auditEntry(null, ALL_KINDS),
 		]);
 		expect(await audited(createdCredential.id)).toEqual([
 			auditEntry(null, ["enterprise", "plans"]),
@@ -411,7 +471,6 @@ describe("admin provider credentials", () => {
 		const removals = [
 			["made customer-only", { trafficScope: "customer" }],
 			["deactivated", { status: "inactive" }],
-			["limited to a plan", { variant: "enterprise" }],
 			["deleted", null],
 		] as const;
 
@@ -497,7 +556,7 @@ describe("admin provider credentials", () => {
 					where: { id: { eq: id } },
 					columns: { audience: true, variant: true },
 				}),
-			).toEqual({ audience: null, variant: "default" });
+			).toEqual({ audience: ALL_KINDS, variant: "default" });
 
 			const internal = await add("internal");
 			expect(
@@ -700,14 +759,14 @@ describe("admin provider credentials", () => {
 		expect(
 			(await patch({ dedicatedOrganizationIds: ["org-missing"] })).status,
 		).toBe(400);
-		expect((await patch({ variant: "enterprise" })).status).toBe(400);
+		expect((await patch({ audience: ["enterprise"] })).status).toBe(400);
 
 		expect((await patch({ dedicatedOrganizationIds: [] })).status).toBe(200);
 		const cleared = await db.query.providerKey.findFirst({
 			where: { id: { eq: credential.id } },
 		});
 		expect(cleared?.dedicatedOrganizationIds).toBeNull();
-		expect((await patch({ variant: "enterprise" })).status).toBe(200);
+		expect((await patch({ audience: ["enterprise"] })).status).toBe(200);
 	});
 
 	test("dedicated organization search escapes LIKE wildcards and hides deleted orgs", async () => {
@@ -770,7 +829,7 @@ describe("admin provider credentials", () => {
 					provider: "openai",
 					token: "test-dedicated-token",
 					skipValidation: true,
-					variant: "enterprise",
+					audience: ["enterprise"],
 					dedicatedOrganizationIds: ["org-keep"],
 				})
 			).status,
@@ -994,7 +1053,7 @@ describe("admin provider credentials", () => {
 			provider: "openai",
 			token: "sk-two",
 			comment: "account two",
-			variant: "enterprise",
+			audience: ["enterprise"],
 		});
 
 		const credentials = await list();
@@ -1005,7 +1064,7 @@ describe("admin provider credentials", () => {
 		]);
 	});
 
-	test("updates the note, variant and settings", async () => {
+	test("updates the note, kinds and settings", async () => {
 		await create({
 			provider: "google-vertex",
 			token: "vertex-key",
@@ -1020,7 +1079,7 @@ describe("admin provider credentials", () => {
 				headers: { Cookie: cookie, "Content-Type": "application/json" },
 				body: JSON.stringify({
 					comment: "moved to the new project",
-					variant: "plans",
+					audience: ["plans"],
 					config: { project: "new-project" },
 				}),
 			},
@@ -1029,7 +1088,7 @@ describe("admin provider credentials", () => {
 
 		const [updated] = await list();
 		expect(updated.comment).toBe("moved to the new project");
-		expect(updated.variant).toBe("plans");
+		expect(updated.audience).toEqual(["plans"]);
 		expect(updated.config).toEqual({ project: "new-project" });
 	});
 

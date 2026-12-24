@@ -191,16 +191,16 @@ Managed credentials cover the same axes as the environment variables they replac
 
 - Several credentials per provider, selected with the same health-aware routing
   as the comma-separated env lists.
-- A per-credential audience (all organizations / enterprise plans / DevPass and
-  Chat plans), mirroring the `__ENTERPRISE` and `__PLANS` suffixes below. An
-  "all organizations" credential also serves a plan that has no credential of
-  its own. To rule that out, choose **Selected kinds** and tick any of pay
-  as you go, enterprise plans and DevPass and Chat plans: the credential then
+- The kinds of organizations a credential **applies to**: pay as you go,
+  enterprise plans, DevPass and Chat plans; all of them unless you pick. It
   serves exactly those, next to their other credentials, and is never a fallback
   for the rest. A kind left without a credential cannot use the provider, and its
-  environment variables stay unused. Set it once every gateway runs a release
-  that has the setting; older releases ignore it, so deactivate such a credential
-  before rolling back to one.
+  environment variables stay unused. This differs from the `__ENTERPRISE` and
+  `__PLANS` suffixes below, which fall back to the base variable.
+- Credentials for all organizations from before this list get all kinds when you
+  upgrade. Only a provider that also has a credential for a single kind keeps the
+  old rule, where the others stand in when that one cannot serve. Admin marks
+  its credentials **Not converted**: tick the kinds on each and save.
 - A region, mirroring the `{ENV_VAR}__{REGION}` overrides. Required for
   providers with no global region, optional otherwise.
 - An optional list of allowed models, for accounts that only have part of the
@@ -221,7 +221,7 @@ Managed credentials cover the same axes as the environment variables they replac
   dedicated credentials for a provider is locked, the provider stays locked for
   it. No other organization uses a dedicated credential, and a dedicated
   credential does not supersede the provider's environment variables for them.
-  Dedicated credentials apply to all plans, so they take no audience.
+  Dedicated credentials apply to all plans, so they take no kinds.
 - What it is **used for**. **Everything** is the default. **Customer traffic
   only** keeps it out of the gateway's own calls (content filter, request
   classifier, gateway web search). **Internal checks only** keeps customers off

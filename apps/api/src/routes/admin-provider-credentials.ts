@@ -160,8 +160,9 @@ adminProviderCredentials.use("/*", adminMiddleware);
 
 const variantSchema = z.enum(PROVIDER_KEY_VARIANTS);
 /**
- * Organization kinds the credential serves, exactly. Null = `variant` and its
- * fallback decide.
+ * Organization kinds the credential serves, exactly. Left out or null, a new
+ * credential serves every kind and a stored one keeps its list. Not accepted for
+ * a credential that is dedicated or for internal checks only.
  */
 const audienceInputSchema = z.array(variantSchema).min(1).nullable().optional();
 const statusSchema = z.enum(["active", "inactive"]);
@@ -195,10 +196,14 @@ const credentialSchema = z.object({
 	updatedAt: z.date(),
 	provider: z.string(),
 	comment: z.string().nullable(),
+	/** First kind of `audience`; decides alone only while that is null. */
 	variant: variantSchema,
 	/**
 	 * The organization kinds this credential serves, exactly: it is never used
-	 * for the others, not even as a fallback. Null when `variant` decides.
+	 * for the others, not even as a fallback. Null for a credential that is
+	 * dedicated or for internal checks only, and for one stored before lists
+	 * whose provider has a credential for a single kind: that one still falls
+	 * back by `variant`.
 	 */
 	audience: z.array(variantSchema).nullable(),
 	selectionStrategy: selectionStrategySchema,
@@ -560,18 +565,44 @@ function normalizeAudience(
 }
 
 /**
- * A dedicated credential serves its organizations whatever their plan, so it
- * cannot also be scoped to a plan variant or an audience.
+ * A form loaded before the list was the only setting can still send a single
+ * kind as `variant`. Ignoring that would leave the credential serving more
+ * organizations than the admin picked.
  */
-function assertDedicatedVariant(
-	dedicatedOrganizationIds: string[] | null,
-	variant: ProviderKeyVariant,
-	audience: ProviderKeyVariant[] | null,
-) {
-	if (dedicatedOrganizationIds && (variant !== "default" || audience)) {
+function refuseRetiredVariant(body: {
+	variant?: ProviderKeyVariant;
+	audience?: ProviderKeyVariant[] | null;
+}) {
+	if (body.variant && body.variant !== "default" && !body.audience) {
 		throw new HTTPException(400, {
 			message:
-				'A credential dedicated to organizations must apply to "All organizations".',
+				'"Applies to" is now a list of kinds. Reload the page and try again.',
+		});
+	}
+}
+
+/** A dedicated or internal-only credential is chosen whatever the kind. */
+function takesAudience(
+	key: Pick<
+		InferSelectModel<typeof tables.providerKey>,
+		"dedicatedOrganizationIds" | "trafficScope"
+	>,
+): boolean {
+	return !key.dedicatedOrganizationIds && key.trafficScope !== "internal";
+}
+
+/**
+ * A dedicated credential serves its organizations whatever their plan, so it
+ * takes no list of kinds.
+ */
+function assertDedicatedAudience(
+	dedicatedOrganizationIds: string[] | null,
+	audience: ProviderKeyVariant[] | null,
+) {
+	if (dedicatedOrganizationIds && audience) {
+		throw new HTTPException(400, {
+			message:
+				"A credential dedicated to organizations serves them whatever their plan, so it takes no kinds.",
 		});
 	}
 }
@@ -585,7 +616,6 @@ function assertInternalOnlyScope(
 	provider: string,
 	trafficScope: ProviderKeyTrafficScope,
 	dedicatedOrganizationIds: string[] | null,
-	variant: ProviderKeyVariant,
 	audience: ProviderKeyVariant[] | null,
 ) {
 	if (trafficScope !== "internal") {
@@ -596,10 +626,10 @@ function assertInternalOnlyScope(
 			message: "A custom carrier's credential cannot be for internal checks.",
 		});
 	}
-	if (dedicatedOrganizationIds || variant !== "default" || audience) {
+	if (dedicatedOrganizationIds || audience) {
 		throw new HTTPException(400, {
 			message:
-				'A credential for internal checks only must apply to "All organizations" and cannot be dedicated to organizations.',
+				"A credential for internal checks only takes no kinds and cannot be dedicated to organizations.",
 		});
 	}
 }
@@ -2578,6 +2608,7 @@ const createCredential = createRoute({
 						provider: z.string(),
 						token: z.string().min(1),
 						comment: z.string().max(500).optional(),
+						/** Retired, see `refuseRetiredVariant`. */
 						variant: variantSchema.optional(),
 						audience: audienceInputSchema,
 						selectionStrategy: selectionStrategySchema.optional(),
@@ -2627,22 +2658,26 @@ const createCredential = createRoute({
 adminProviderCredentials.openapi(createCredential, async (c) => {
 	const user = c.get("user")!;
 	const body = c.req.valid("json");
+	refuseRetiredVariant(body);
 	const config = normalizeConfig(body.config);
 	const allowedModels = normalizeAllowedModels(body.allowedModels);
 	const region = body.region?.trim() || null;
 	const dedicatedOrganizationIds = await normalizeDedicatedOrganizationIds(
 		body.dedicatedOrganizationIds,
 	);
-	const audience = normalizeAudience(body.audience);
-	const variant = audience?.[0] ?? body.variant ?? "default";
-	assertDedicatedVariant(dedicatedOrganizationIds, variant, audience);
+	const trafficScope = body.trafficScope ?? "all";
+	const submittedAudience = normalizeAudience(body.audience);
+	assertDedicatedAudience(dedicatedOrganizationIds, submittedAudience);
 	assertInternalOnlyScope(
 		body.provider,
-		body.trafficScope ?? "all",
+		trafficScope,
 		dedicatedOrganizationIds,
-		variant,
-		audience,
+		submittedAudience,
 	);
+	const audience = takesAudience({ dedicatedOrganizationIds, trafficScope })
+		? (submittedAudience ?? [...PROVIDER_KEY_VARIANTS])
+		: null;
+	const variant = audience?.[0] ?? "default";
 
 	await validateConfig(body.provider, config);
 	validateRegion(body.provider, region, { required: true });
@@ -2668,7 +2703,7 @@ adminProviderCredentials.openapi(createCredential, async (c) => {
 		status: "active",
 		variant,
 		audience,
-		trafficScope: body.trafficScope ?? "all",
+		trafficScope,
 		dedicatedOrganizationIds,
 	};
 	const earlyRisk = await findUncheckedRequestsRisk(
@@ -2724,7 +2759,7 @@ adminProviderCredentials.openapi(createCredential, async (c) => {
 				audience,
 				dedicatedOrganizationIds,
 				dedicatedFallback: body.dedicatedFallback ?? false,
-				trafficScope: body.trafficScope ?? "all",
+				trafficScope,
 				selectionStrategy: body.selectionStrategy ?? "ordered",
 				region,
 				config,
@@ -2794,7 +2829,7 @@ const updateCredential = createRoute({
 					schema: z.object({
 						token: z.string().min(1).optional(),
 						comment: z.string().max(500).nullable().optional(),
-						/** Ignored while the credential has an `audience`. */
+						/** Retired, see `refuseRetiredVariant`. */
 						variant: variantSchema.optional(),
 						audience: audienceInputSchema,
 						selectionStrategy: selectionStrategySchema.optional(),
@@ -2856,6 +2891,7 @@ adminProviderCredentials.openapi(updateCredential, async (c) => {
 	if (!existing) {
 		throw new HTTPException(404, { message: "Credential not found" });
 	}
+	refuseRetiredVariant(body);
 	const region =
 		body.region !== undefined ? body.region?.trim() || null : existing.region;
 
@@ -2875,7 +2911,6 @@ adminProviderCredentials.openapi(updateCredential, async (c) => {
 		(body.token !== undefined ||
 			body.config !== undefined ||
 			body.region !== undefined ||
-			body.variant !== undefined ||
 			body.audience !== undefined ||
 			body.dedicatedOrganizationIds !== undefined ||
 			body.trafficScope !== undefined ||
@@ -2883,7 +2918,7 @@ adminProviderCredentials.openapi(updateCredential, async (c) => {
 	) {
 		throw new HTTPException(400, {
 			message:
-				"A credential pending deletion cannot change its token, config, region, variant, audience, dedicated organizations, use or allowed models.",
+				"A credential pending deletion cannot change its token, config, region, audience, dedicated organizations, use or allowed models.",
 		});
 	}
 
@@ -2989,33 +3024,10 @@ adminProviderCredentials.openapi(updateCredential, async (c) => {
 	if (body.comment !== undefined) {
 		updates.comment = body.comment?.trim() || null;
 	}
-	const audience =
-		body.audience !== undefined
-			? normalizeAudience(body.audience)
-			: existing.audience;
-	if (body.audience !== undefined) {
-		updates.audience = audience;
-	}
-	const variant = audience?.[0] ?? body.variant ?? existing.variant;
-	if (body.variant !== undefined || body.audience !== undefined) {
-		updates.variant = variant;
-	}
 	if (body.dedicatedOrganizationIds !== undefined) {
 		updates.dedicatedOrganizationIds = await normalizeDedicatedOrganizationIds(
 			body.dedicatedOrganizationIds,
 			existing.dedicatedOrganizationIds,
-		);
-	}
-	if (
-		body.dedicatedOrganizationIds !== undefined ||
-		updates.variant !== undefined
-	) {
-		assertDedicatedVariant(
-			updates.dedicatedOrganizationIds !== undefined
-				? updates.dedicatedOrganizationIds
-				: existing.dedicatedOrganizationIds,
-			variant,
-			audience,
 		);
 	}
 	if (body.dedicatedFallback !== undefined) {
@@ -3024,20 +3036,34 @@ adminProviderCredentials.openapi(updateCredential, async (c) => {
 	if (body.trafficScope !== undefined) {
 		updates.trafficScope = body.trafficScope;
 	}
+	const submittedAudience = normalizeAudience(body.audience);
 	if (
+		submittedAudience ||
 		body.trafficScope !== undefined ||
-		body.dedicatedOrganizationIds !== undefined ||
-		updates.variant !== undefined
+		body.dedicatedOrganizationIds !== undefined
 	) {
+		const scope = {
+			trafficScope: updates.trafficScope ?? existing.trafficScope,
+			dedicatedOrganizationIds:
+				updates.dedicatedOrganizationIds !== undefined
+					? updates.dedicatedOrganizationIds
+					: existing.dedicatedOrganizationIds,
+		};
+		assertDedicatedAudience(scope.dedicatedOrganizationIds, submittedAudience);
 		assertInternalOnlyScope(
 			existing.provider,
-			updates.trafficScope ?? existing.trafficScope,
-			updates.dedicatedOrganizationIds !== undefined
-				? updates.dedicatedOrganizationIds
-				: existing.dedicatedOrganizationIds,
-			variant,
-			audience,
+			scope.trafficScope,
+			scope.dedicatedOrganizationIds,
+			submittedAudience,
 		);
+		if (!takesAudience(scope)) {
+			updates.audience = null;
+			updates.variant = "default";
+		} else if (submittedAudience || !takesAudience(existing)) {
+			// One that joins the shared fleet serves every kind, as a new one does.
+			updates.audience = submittedAudience ?? [...PROVIDER_KEY_VARIANTS];
+			updates.variant = updates.audience[0];
+		}
 	}
 	if (body.selectionStrategy !== undefined) {
 		updates.selectionStrategy = body.selectionStrategy;
@@ -3088,41 +3114,19 @@ adminProviderCredentials.openapi(updateCredential, async (c) => {
 		);
 	}
 
-	// A dedicated credential must keep the default variant and no audience. When
-	// only one side is written, pin the other to a compatible value so a
-	// concurrent update of it cannot commit the combination validated above.
-	const limitsKinds =
-		Boolean(updates.audience) ||
-		(updates.variant !== undefined && updates.variant !== "default");
-	const servesAllKinds = and(
-		updates.variant === undefined
-			? eq(tables.providerKey.variant, "default")
+	// Kinds, dedicated organizations and internal checks only exclude each other.
+	// A save that sets one clears the kinds itself; pin the others it does not
+	// write, so a concurrent update of them cannot commit a refused combination.
+	const scopeGuard = and(
+		(updates.audience || updates.trafficScope === "internal") &&
+			updates.dedicatedOrganizationIds === undefined
+			? isNull(tables.providerKey.dedicatedOrganizationIds)
 			: undefined,
-		updates.audience === undefined
-			? isNull(tables.providerKey.audience)
+		(updates.audience || updates.dedicatedOrganizationIds) &&
+			updates.trafficScope === undefined
+			? ne(tables.providerKey.trafficScope, "internal")
 			: undefined,
 	);
-	const dedicationGuard =
-		limitsKinds && updates.dedicatedOrganizationIds === undefined
-			? isNull(tables.providerKey.dedicatedOrganizationIds)
-			: updates.dedicatedOrganizationIds
-				? servesAllKinds
-				: undefined;
-	// The same for an internal-only credential, which allows neither.
-	const narrowsAudience =
-		Boolean(updates.dedicatedOrganizationIds) || limitsKinds;
-	const internalScopeGuard =
-		updates.trafficScope === "internal"
-			? and(
-					servesAllKinds,
-					updates.dedicatedOrganizationIds === undefined
-						? isNull(tables.providerKey.dedicatedOrganizationIds)
-						: undefined,
-				)
-			: narrowsAudience && updates.trafficScope === undefined
-				? ne(tables.providerKey.trafficScope, "internal")
-				: undefined;
-	const scopeGuard = and(dedicationGuard, internalScopeGuard);
 
 	// The status predicate pins the deleted-or-not state the read saw, so a
 	// concurrent delete cannot have this write resurrect (or rotate the token
