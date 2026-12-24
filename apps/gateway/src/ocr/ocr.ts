@@ -773,6 +773,7 @@ ocr.openapi(createOcr, async (c): Promise<any> => {
 			});
 
 			let upstreamResponse: Response;
+			let upstreamText = "";
 			let fetchError: Error | null = null;
 			try {
 				const fetchSignal = createCombinedSignal(controller);
@@ -795,6 +796,7 @@ ocr.openapi(createOcr, async (c): Promise<any> => {
 					},
 					attempt.tenantBaseUrl,
 				);
+				upstreamText = await upstreamResponse.text();
 			} catch (error) {
 				const isCanceled =
 					error instanceof Error && error.name === "AbortError";
@@ -955,7 +957,6 @@ ocr.openapi(createOcr, async (c): Promise<any> => {
 				);
 			}
 
-			const upstreamText = await upstreamResponse.text();
 			const duration = Date.now() - startedAt;
 			const responseSize = upstreamText.length;
 

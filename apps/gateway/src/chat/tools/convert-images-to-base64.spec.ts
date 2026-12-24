@@ -1,19 +1,182 @@
 import { execFile } from "node:child_process";
 import { once } from "node:events";
-import { createServer } from "node:http";
+import { createServer, type RequestListener } from "node:http";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
-import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+	afterAll,
+	afterEach,
+	beforeAll,
+	beforeEach,
+	describe,
+	expect,
+	it,
+	vi,
+} from "vitest";
 
 import {
 	convertImagesToBase64,
 	resolveImageFetchTimeoutMs,
 } from "./convert-images-to-base64.js";
 
+import type { AddressInfo } from "node:net";
+
 function image(url: string) {
 	return { type: "image_url" as const, image_url: { url } };
 }
+
+describe("convertImagesToBase64 limits", () => {
+	const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+	const JPEG = Buffer.from([0xff, 0xd8, 0xff, 0xe0]);
+	let answer: RequestListener;
+	let requests: string[];
+	let closed: Promise<unknown>[];
+	let host: string;
+	const server = createServer((request, response) => {
+		requests.push(request.url!);
+		closed.push(once(response, "close"));
+		answer(request, response);
+	});
+
+	beforeAll(async () => {
+		server.listen(0, "127.0.0.1");
+		await once(server, "listening");
+		host = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+	});
+
+	afterAll(async () => {
+		server.closeAllConnections();
+		await new Promise((resolve) => server.close(resolve));
+	});
+
+	beforeEach(() => {
+		vi.stubEnv("ALLOW_INSECURE_PROVIDER_URLS", "true");
+		requests = [];
+		closed = [];
+	});
+
+	afterEach(() => {
+		vi.unstubAllEnvs();
+	});
+
+	const at = (...paths: string[]) =>
+		paths.map((path) => image(`${host}/${path}`));
+
+	const sends =
+		(bytes: number): RequestListener =>
+		(_request, response) => {
+			response.writeHead(200, { "content-type": "image/png" });
+			response.end(Buffer.alloc(bytes));
+		};
+
+	it("downloads a few images at a time and keeps their order", async () => {
+		let active = 0;
+		let most = 0;
+		answer = (request, response) => {
+			most = Math.max(most, ++active);
+			setTimeout(() => {
+				active--;
+				response.writeHead(200, { "content-type": "image/png" });
+				response.end(request.url);
+			}, 10);
+		};
+		const paths = Array.from({ length: 30 }, (_, index) => `${index}`);
+		const result = await convertImagesToBase64(at(...paths));
+		expect(most).toBe(8);
+		expect(result.map(({ image_url }) => image_url.url)).toEqual(
+			paths.map(
+				(path) =>
+					`data:image/png;base64,${Buffer.from(`/${path}`).toString("base64")}`,
+			),
+		);
+	});
+
+	it.each([
+		{
+			what: "an endless image",
+			send: ((_request, response) => {
+				response.writeHead(200, { "content-type": "image/png" });
+				const send = () => {
+					while (!response.destroyed && response.write(Buffer.alloc(4096))) {
+						// Fills the socket buffer.
+					}
+				};
+				response.on("drain", send);
+				send();
+			}) satisfies RequestListener,
+		},
+		{
+			what: "an image declared too large",
+			send: ((_request, response) => {
+				response.writeHead(200, {
+					"content-type": "image/png",
+					"content-length": "1001",
+				});
+				response.flushHeaders();
+			}) satisfies RequestListener,
+		},
+	])("hangs up on $what and does not ask again", async ({ send }) => {
+		answer = send;
+		const images = at("large");
+		expect(await convertImagesToBase64(images, 1000)).toEqual(images);
+		await Promise.all(closed);
+		expect(requests).toEqual(["/large"]);
+	});
+
+	it("takes the images that fit together", async () => {
+		answer = sends(900);
+		const paths = Array.from({ length: 8 }, (_, index) => `${index}`);
+		const result = await convertImagesToBase64(at(...paths), 2000);
+		expect(
+			result.filter(({ image_url }) => image_url.url.startsWith("data:")),
+		).toHaveLength(2);
+	});
+
+	it("asks for nothing once there is no room", async () => {
+		answer = sends(1000);
+		const paths = Array.from({ length: 30 }, (_, index) => `${index}`);
+		await convertImagesToBase64(at(...paths), 1000);
+		expect(requests).toHaveLength(8);
+	});
+
+	it.each([
+		["image/webp; charset=binary", PNG, "image/webp"],
+		["application/octet-stream", PNG, "image/png"],
+		["text/plain", JPEG, "image/jpeg"],
+		["text/html", Buffer.from("<html></html>"), null],
+		[null, JPEG, "image/jpeg"],
+		[null, Buffer.from("<html></html>"), null],
+	])(
+		"reads %s as an image only when it is one",
+		async (type, body, expected) => {
+			answer = (_request, response) => {
+				response.writeHead(200, type ? { "content-type": type } : {});
+				response.end(body);
+			};
+			const [result] = await convertImagesToBase64(at("image"));
+			expect(result.image_url.url).toBe(
+				expected
+					? `data:${expected};base64,${body.toString("base64")}`
+					: `${host}/image`,
+			);
+			expect(requests).toHaveLength(1);
+		},
+	);
+
+	it("gives the bytes of a page that is no image to the next ones", async () => {
+		answer = (request, response) => {
+			const isPage = request.url!.endsWith("page");
+			response.writeHead(200, {
+				"content-type": isPage ? "text/html" : "image/png",
+			});
+			response.end(Buffer.alloc(900));
+		};
+		const paths = Array.from({ length: 8 }, (_, index) => `${index}/page`);
+		const result = await convertImagesToBase64(at(...paths, "last"), 7200);
+		expect(result.at(-1)!.image_url.url).toMatch(/^data:/);
+	});
+});
 
 describe("convertImagesToBase64 URL safety", () => {
 	afterEach(() => {
@@ -255,7 +418,11 @@ it("clears the deadline timer after a successful download", async () => {
 	let signal: AbortSignal | null | undefined;
 	vi.spyOn(globalThis, "fetch").mockImplementation((_url, init) => {
 		signal = init?.signal;
-		return Promise.resolve(new Response(new Uint8Array([1, 2, 3])));
+		return Promise.resolve(
+			new Response(new Uint8Array([1, 2, 3]), {
+				headers: { "content-type": "image/png" },
+			}),
+		);
 	});
 	try {
 		const result = await convertImagesToBase64([

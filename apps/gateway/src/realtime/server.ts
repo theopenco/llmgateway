@@ -9,6 +9,7 @@ import {
 	reportTrackedKeySuccess,
 } from "@/lib/api-key-health.js";
 import { logRealtimeClientError } from "@/lib/client-error-log.js";
+import { getRetryAfter } from "@/lib/error-response.js";
 import { parseApiTokenFromHeaders } from "@/lib/extract-api-token.js";
 import { getClientSafetyIdentifierParams } from "@/lib/safety-identifier.js";
 
@@ -94,6 +95,7 @@ function writeHttpError(
 	code: string,
 	message: string,
 	requestId?: string,
+	retryAfter?: string,
 ): void {
 	const statusText: Record<number, string> = {
 		400: "Bad Request",
@@ -110,7 +112,7 @@ function writeHttpError(
 	const body = JSON.stringify({
 		error: {
 			message,
-			type: "invalid_request_error",
+			type: status >= 500 ? "api_error" : "invalid_request_error",
 			param: null,
 			code,
 		},
@@ -124,6 +126,7 @@ function writeHttpError(
 			`HTTP/1.1 ${status} ${statusText[status] ?? "Error"}\r\n` +
 				"Content-Type: application/json\r\n" +
 				(requestId ? `x-request-id: ${requestId}\r\n` : "") +
+				(retryAfter ? `Retry-After: ${retryAfter}\r\n` : "") +
 				`Content-Length: ${Buffer.byteLength(body)}\r\n` +
 				"Connection: close\r\n" +
 				"\r\n" +
@@ -284,7 +287,12 @@ export function attachRealtimeServer(server: Server): RealtimeServer {
 			}).safety_identifier;
 			// Client errors are logged against the caller's key once it is known,
 			// like HTTP rejections; 5xx responses are gateway faults.
-			const reject = async (status: number, code: string, message: string) => {
+			const reject = async (
+				status: number,
+				code: string,
+				message: string,
+				cause?: unknown,
+			) => {
 				if (status >= 400 && status < 500) {
 					await logRealtimeClientError({
 						apiOrigin: "realtime",
@@ -304,7 +312,14 @@ export function attachRealtimeServer(server: Server): RealtimeServer {
 								: undefined,
 					});
 				}
-				writeHttpError(socket, status, code, message, requestId);
+				writeHttpError(
+					socket,
+					status,
+					code,
+					message,
+					requestId,
+					getRetryAfter(cause),
+				);
 			};
 			// Kill switch: stop new sessions while existing sessions drain.
 			if (
@@ -446,7 +461,7 @@ export function attachRealtimeServer(server: Server): RealtimeServer {
 				});
 			} catch (error) {
 				if (error instanceof RealtimeConnectError) {
-					await reject(error.status, error.code, error.message);
+					await reject(error.status, error.code, error.message, error.cause);
 					return;
 				}
 				logger.error("Realtime preflight failed", error as Error);
