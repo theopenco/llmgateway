@@ -1,12 +1,13 @@
 import { hasFeatureAccessDeniedError } from "@llmgateway/actions";
 import {
+	hasBlockedSafetyIdentifierError,
+	hasExhaustedProviderAccountError,
+	hasInvalidProviderCredentialError,
+} from "@llmgateway/shared/provider-errors";
+import {
 	calculateUptimePenalty as calculateRoutingUptimePenalty,
 	DEFAULT_ROUTING_THRESHOLDS,
 } from "@llmgateway/shared/routing-config";
-
-import { hasInvalidProviderCredentialError } from "./provider-auth-errors.js";
-import { hasExhaustedProviderAccountError } from "./provider-funding-errors.js";
-import { hasBlockedSafetyIdentifierError } from "./safety-identifier-errors.js";
 
 /**
  * In-memory API key health tracking for uptime-aware routing

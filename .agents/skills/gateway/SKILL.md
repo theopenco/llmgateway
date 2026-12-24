@@ -67,7 +67,9 @@ every key of a variant falls back to the `default` ones.
 
 ## Errors
 
-Keep `apps/gateway/src/chat/tools/get-finish-reason-from-error.ts` conservative.
+Keep `getFinishReasonFromError` conservative. It lives with the neutral texts and
+account wording in `packages/shared/src/provider-errors/`, shared by the gateway
+and the worker.
 
 A provider's 409 or 429 should never reach the customer as 409/429; only LLM
 Gateway's own limits answer 429. In chat a provider 409 or 429 is
@@ -100,6 +102,15 @@ own shape for those passes a reader (`readMinimaxVideoError`). The route writes
 the log row itself, because the rejection log skips 5xx answers. Fal and Kling
 preview submissions rotate only on 401, 403 or our own key cap, since any other
 failure may already be charged.
+
+A job that fails after submission gets its `error` from the worker
+(`clientFacingVideoJobError` in `apps/worker/src/services/video-jobs.ts`). On a
+platform key the provider's text survives, without `details`, only when a code or
+a moderation block says the request was refused (`platformVideoJobError`);
+everything else, unknown codes and wording included, becomes the neutral text. A
+provider with its own codes needs them mapped there, or its request errors read
+as neutral. The provider's answer stays in `upstreamStatusResponse` and on the
+log row.
 
 Generic 4xx wording such as "X is not supported for this model" or
 `unsupported_content_type` stays a client error: users sending wrong requests

@@ -82,6 +82,10 @@ import {
 import { getVideoOutputTokenPrice } from "@llmgateway/shared/video-token-pricing";
 
 import { readMp4DurationSeconds } from "./mp4-duration.js";
+import {
+	PLATFORM_VIDEO_JOB_ERROR,
+	platformVideoJobError,
+} from "./video-job-errors.js";
 
 const VIDEO_JOB_MAX_BILLING_DEFERRALS = 12;
 
@@ -757,17 +761,38 @@ function extractError(body: Record<string, unknown>): VideoJobRecord["error"] {
 	};
 }
 
+type VideoJobFailureCause = "provider" | "poll_error_limit" | "timeout";
+
+/**
+ * The error the customer reads from the API and in callbacks. The provider's
+ * own answer stays in `upstreamStatusResponse` and on the log row.
+ */
 function clientFacingVideoJobError(
-	providerId: string,
-	error: VideoJobRecord["error"],
+	job: VideoJobRecord,
+	status: VideoJobRecord["status"],
+	upstream: Record<string, unknown>,
+	cause: VideoJobFailureCause,
 ): VideoJobRecord["error"] {
-	if (!error || !isStealthProvider(providerId as ProviderId)) {
+	const error = extractError(upstream);
+	if (!error) {
 		return error;
 	}
-
-	return {
-		message: VIDEO_JOB_PUBLIC_ERROR_TEXT,
-	};
+	if (isStealthProvider(job.usedProvider as ProviderId)) {
+		return {
+			message: VIDEO_JOB_PUBLIC_ERROR_TEXT,
+		};
+	}
+	if (job.usedMode === "api-keys" || cause === "timeout") {
+		return error;
+	}
+	if (cause === "poll_error_limit") {
+		return PLATFORM_VIDEO_JOB_ERROR;
+	}
+	// Some providers send an error object with every status: nothing failed yet.
+	if (status === "completed" || !TERMINAL_VIDEO_STATUSES.has(status)) {
+		return null;
+	}
+	return platformVideoJobError(error, job.usedProvider, upstream);
 }
 
 function toUnixTimestamp(value: Date | null): number | null {
@@ -2807,8 +2832,10 @@ export async function processPendingVideoJobs(): Promise<void> {
 					status,
 					progress,
 					error: clientFacingVideoJobError(
-						job.usedProvider,
-						extractError(enrichedUpstreamStatus),
+						job,
+						status,
+						enrichedUpstreamStatus,
+						isTimedOut ? "timeout" : "provider",
 					),
 					contentUrl:
 						extractContentUrl(enrichedUpstreamStatus) ?? job.contentUrl,
@@ -2929,7 +2956,8 @@ export async function processPendingVideoJobs(): Promise<void> {
 				hasVideoJobTimedOut(job, now) ||
 				nextErrorCount >= VIDEO_JOB_MAX_POLL_ERROR_COUNT
 			) {
-				const failedResponse = hasVideoJobTimedOut(job, now)
+				const isTimedOut = hasVideoJobTimedOut(job, now);
+				const failedResponse = isTimedOut
 					? buildVideoJobTimeoutResponse(job, now, currentStatusResponse)
 					: addRequestedVideoMetadata(job, {
 							...currentStatusResponse,
@@ -2955,8 +2983,10 @@ export async function processPendingVideoJobs(): Promise<void> {
 							status: "failed",
 							progress: 100,
 							error: clientFacingVideoJobError(
-								job.usedProvider,
-								extractError(failedResponse),
+								job,
+								"failed",
+								failedResponse,
+								isTimedOut ? "timeout" : "poll_error_limit",
 							),
 							completedAt: now,
 							lastPolledAt: now,
