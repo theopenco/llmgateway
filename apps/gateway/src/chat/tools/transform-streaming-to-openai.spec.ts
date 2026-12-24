@@ -62,8 +62,8 @@ describe("transformStreamingToOpenai", () => {
 			const streamNotices = {};
 			for (let i = 0; i < 3; i++) {
 				const result = transformStreamingToOpenai(
-					"tencent",
-					"tencent/some-model",
+					"cohere",
+					"cohere/some-model",
 					chunk(),
 					[],
 					undefined,
@@ -80,7 +80,7 @@ describe("transformStreamingToOpenai", () => {
 		expect(warn).toHaveBeenCalledTimes(1);
 		expect(warn).toHaveBeenCalledWith(
 			"[streaming] Unknown provider using OpenAI fallback",
-			expect.objectContaining({ provider: "tencent" }),
+			expect.objectContaining({ provider: "cohere" }),
 		);
 		stream();
 		expect(warn).toHaveBeenCalledTimes(2);

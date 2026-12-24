@@ -9,6 +9,25 @@ import { db, tables } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 
+import { transformStreamingToOpenai } from "./tools/transform-streaming-to-openai.js";
+
+import type * as TransformStreaming from "./tools/transform-streaming-to-openai.js";
+
+// Which providers have no case of their own changes, so the test picks none by
+// its model: the real transform runs on the arguments `chat.ts` passes, only
+// under the name of a provider without streaming models.
+vi.mock("./tools/transform-streaming-to-openai.js", async (importOriginal) => {
+	const original = await importOriginal<typeof TransformStreaming>();
+	return {
+		...original,
+		transformStreamingToOpenai: vi.fn(
+			(
+				...[, ...args]: Parameters<typeof original.transformStreamingToOpenai>
+			) => original.transformStreamingToOpenai("cohere", ...args),
+		),
+	};
+});
+
 describe("streaming notices", () => {
 	const harness = createGatewayApiTestHarness();
 
@@ -20,11 +39,11 @@ describe("streaming notices", () => {
 			description: "Test API Key",
 			createdBy: "user-id",
 		});
-		const id = "provider-key-tencent";
+		const id = "provider-key-mistral";
 		await db.insert(tables.providerKey).values({
 			id,
 			...encryptProviderKeyForStorage("test-token", id, "org-id"),
-			provider: "tencent",
+			provider: "mistral",
 			organizationId: "org-id",
 			baseUrl: harness.mockServerUrl,
 		});
@@ -34,9 +53,10 @@ describe("streaming notices", () => {
 		vi.restoreAllMocks();
 	});
 
-	it("logs the unknown provider fallback once per stream", async () => {
+	it("passes one notices object per stream and a new one for the next", async () => {
 		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
 		const stream = async () => {
+			vi.mocked(transformStreamingToOpenai).mockClear();
 			const res = await app.request("/v1/chat/completions", {
 				method: "POST",
 				headers: {
@@ -45,7 +65,7 @@ describe("streaming notices", () => {
 					"x-no-fallback": "true",
 				},
 				body: JSON.stringify({
-					model: "tencent/hy4",
+					model: "mistral/mistral-small-2506",
 					messages: [{ role: "user", content: "Hello!" }],
 					stream: true,
 				}),
@@ -53,6 +73,10 @@ describe("streaming notices", () => {
 			expect(res.status).toBe(200);
 			const { chunks } = await readAll(res.body);
 			expect(chunks.length).toBeGreaterThan(2);
+			// Several chunks could have logged it.
+			expect(
+				vi.mocked(transformStreamingToOpenai).mock.calls.length,
+			).toBeGreaterThan(1);
 		};
 		const notices = () =>
 			warn.mock.calls.filter(
