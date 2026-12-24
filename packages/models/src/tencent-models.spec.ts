@@ -21,6 +21,7 @@ describe("Tencent Singapore catalogue", () => {
 		["mimo-v2.6-pro", "0.435e-6", "0.87e-6", "0.0036e-6"],
 		["mimo-v2.6-flash", "0.14e-6", "0.28e-6", "0.0028e-6"],
 		["step-5-preview", "1e-6", "2.7e-6", "0.1e-6"],
+		["hy4.1-flash", "0.07e-6", "0.281e-6", "0.003e-6"],
 	])(
 		"uses Singapore token rates for %s",
 		(id, inputPrice, outputPrice, cachedInputPrice) => {
@@ -58,6 +59,23 @@ describe("Tencent Singapore catalogue", () => {
 		expect(live).toEqual(["deepseek-v4.1-flash-1214"]);
 		expect(tencentMapping("deepseek-v4.1-flash-1017")?.deactivatedAt).toEqual(
 			new Date("2026-12-22"),
+		);
+	});
+
+	it("serves hy4-flash as Hy4.1 Flash only", () => {
+		const live = catalogue
+			.filter((model) =>
+				model.providers.some(
+					(mapping) =>
+						mapping.providerId === "tencent" &&
+						mapping.externalId === "hy4-flash" &&
+						!mapping.deactivatedAt,
+				),
+			)
+			.map((model) => model.id);
+		expect(live).toEqual(["hy4.1-flash"]);
+		expect(tencentMapping("hy4-flash")?.deactivatedAt).toEqual(
+			new Date("2026-12-24T06:00:00Z"),
 		);
 	});
 

@@ -289,6 +289,9 @@ export const tencentModels = [
 			{
 				providerId: "tencent",
 				externalId: "hy4-flash",
+				// TokenHub serves Hy4.1 Flash under this id since 2026-12-24 14:00
+				// Beijing time; requests for it belong to hy4.1-flash.
+				deactivatedAt: new Date("2026-12-24T06:00:00Z"),
 				inputPrice: "0.07e-6",
 				cachedInputPrice: "0.003e-6",
 				outputPrice: "0.281e-6",
@@ -361,6 +364,41 @@ export const tencentModels = [
 				vision: true,
 				tools: true,
 				supportedToolChoices: ["auto", "none", "required", "function"],
+				jsonOutput: true,
+				jsonOutputSchema: true,
+			},
+		],
+	},
+	{
+		id: "hy4.1-flash",
+		name: "Hy4.1 Flash",
+		description:
+			"Tencent's fast, low-cost Hy4.1 tier and the successor to Hy4 Flash, with reasoning, image understanding and a 1M context window for high-volume coding, agentic and everyday workloads.",
+		family: "tencent",
+		releasedAt: new Date("2026-12-24"),
+		providers: [
+			{
+				providerId: "tencent",
+				externalId: "hy4-flash",
+				inputPrice: "0.07e-6",
+				cachedInputPrice: "0.003e-6",
+				outputPrice: "0.281e-6",
+				requestPrice: "0",
+				contextSize: 1000000,
+				maxOutput: 65536,
+				streaming: true,
+				reasoning: true,
+				reasoningEfforts: [
+					"none",
+					"minimal",
+					"low",
+					"medium",
+					"high",
+					"xhigh",
+					"max",
+				],
+				vision: true,
+				tools: true,
 				jsonOutput: true,
 				jsonOutputSchema: true,
 			},
