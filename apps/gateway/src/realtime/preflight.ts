@@ -154,6 +154,7 @@ function toConnectError(error: unknown): RealtimeConnectError {
 			error.status,
 			error instanceof CodedHTTPException ? error.code : "request_rejected",
 			error.message,
+			{ cause: error.cause },
 		);
 	}
 	throw error;
