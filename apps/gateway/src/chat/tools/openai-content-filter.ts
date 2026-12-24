@@ -1,6 +1,11 @@
 import { setTimeout as sleep } from "node:timers/promises";
 
 import { isEuGatewayMode } from "@/lib/eu-mode.js";
+import {
+	getRateLimitedModerationKeyIds,
+	isModerationKeySpreadEnabled,
+	markModerationKeyRateLimited,
+} from "@/lib/moderation-key-spread.js";
 import { isCancellationError, isTimeoutError } from "@/lib/timeout-config.js";
 
 import { getProviderHeaders } from "@llmgateway/actions";
@@ -76,7 +81,22 @@ export interface OpenAIModerationResult {
 	rules?: string[];
 }
 
+/**
+ * A classifier's text scoring on its own, without any image result: how many of
+ * its text chunks it scored, and the scores.
+ */
+export interface ContentFilterTextCheck {
+	expected: number;
+	scored: number;
+	results: OpenAIModerationResult[];
+}
+
 export interface OpenAIContentFilterCheckResult {
+	/**
+	 * Absent when the request had no text to read. Kept when the check as a
+	 * whole ran out of time and `results` is empty.
+	 */
+	textCheck?: ContentFilterTextCheck;
 	flagged: boolean;
 	model: string;
 	upstreamRequestId: string | null;
@@ -607,7 +627,11 @@ async function runOpenAIContentFilterRequest(
 	/** Internal-only credentials the provider refused in this call. */
 	const rejectedIds = new Set<string>();
 	const retriesLeft = { rateLimit: 2, transient: 1 };
-	let credential = await resolveOpenAIModerationCredential(new Set());
+	const spreadKeys = await isModerationKeySpreadEnabled();
+	let credential = await resolveOpenAIModerationCredential(
+		spreadKeys,
+		new Set(),
+	);
 	for (let attempt = 1; ; attempt++) {
 		const result = await attemptOpenAIContentFilterRequest(
 			request,
@@ -634,6 +658,7 @@ async function runOpenAIContentFilterRequest(
 				credential.id,
 				result.retryAfterMs,
 			);
+			markModerationKeyRateLimited(credential.id, result.retryAfterMs);
 			retryAt.set(credential.id, Date.now() + (result.retryAfterMs ?? 0));
 		}
 		let next: ContentFilterCredential | undefined;
@@ -646,6 +671,7 @@ async function runOpenAIContentFilterRequest(
 			next =
 				rateLimited || rejected
 					? await resolveRetryCredential(
+							spreadKeys,
 							new Set([...retryAt.keys(), ...rejectedIds]),
 							context,
 							signal,
@@ -704,12 +730,13 @@ async function runOpenAIContentFilterRequest(
  * call then ends with its 429 instead of failing its sibling calls.
  */
 async function resolveRetryCredential(
+	spreadKeys: boolean,
 	avoidIds: ReadonlySet<string>,
 	context: GatewayContentFilterContext,
 	signal: AbortSignal,
 ): Promise<ContentFilterCredential | undefined> {
 	try {
-		return await resolveOpenAIModerationCredential(avoidIds);
+		return await resolveOpenAIModerationCredential(spreadKeys, avoidIds);
 	} catch (error) {
 		if (signal.aborted || isCancellationError(error)) {
 			throw error;
@@ -730,6 +757,7 @@ async function resolveRetryCredential(
  * filter fails open.
  */
 async function resolveOpenAIModerationCredential(
+	spreadKeys: boolean,
 	avoidIds: ReadonlySet<string>,
 ): Promise<ContentFilterCredential> {
 	return await resolveContentFilterCredential(
@@ -737,6 +765,7 @@ async function resolveOpenAIModerationCredential(
 		OPENAI_MODERATION_PATH,
 		OPENAI_MODERATION_MODEL,
 		avoidIds,
+		spreadKeys ? { spreadPastIds: getRateLimitedModerationKeyIds() } : {},
 	);
 }
 
@@ -888,7 +917,11 @@ async function attemptOpenAIContentFilterRequest(
 		upstreamText = await upstreamResponse.text();
 	} catch (error) {
 		if (!isCancellationError(error)) {
-			reportContentFilterCredentialResult(credential, 0);
+			reportContentFilterCredentialResult(
+				credential,
+				OPENAI_MODERATION_MODEL,
+				0,
+			);
 		}
 		if (signal.aborted || isCancellationError(error)) {
 			throw error;
@@ -913,6 +946,7 @@ async function attemptOpenAIContentFilterRequest(
 
 	reportContentFilterCredentialResult(
 		credential,
+		OPENAI_MODERATION_MODEL,
 		upstreamResponse.status,
 		upstreamText,
 	);
@@ -968,6 +1002,13 @@ async function attemptOpenAIContentFilterRequest(
 	};
 }
 
+/** Results that carry a score; an entry without one judged nothing. */
+function countScoredResults(results: OpenAIModerationResult[]): number {
+	return results.filter((result) =>
+		Object.values(result.category_scores ?? {}).some(Number.isFinite),
+	).length;
+}
+
 export async function checkOpenAIContentFilter(
 	messages: BaseMessage[],
 	context: GatewayContentFilterContext,
@@ -980,6 +1021,11 @@ export async function checkOpenAIContentFilter(
 		kinds?: ("text" | "image")[];
 		/** What the text check reads. Images are always read whole. */
 		scope?: ContentFilterInternalScope;
+		/**
+		 * Called with the text scoring as soon as it is in, images or not; null
+		 * when there is no text to read.
+		 */
+		onTextCheck?: (check: ContentFilterTextCheck | null) => void;
 	},
 ): Promise<OpenAIContentFilterCheckResult> {
 	// Last line of defence: request content never leaves the EU.
@@ -1016,6 +1062,9 @@ export async function checkOpenAIContentFilter(
 		return createFailedOpenAIContentFilterResult();
 	}
 
+	const expectedText =
+		moderationRequests.find((request) => request.kind === "text")?.input
+			.length ?? 0;
 	const signal = requestSignal
 		? AbortSignal.any([
 				AbortSignal.timeout(OPENAI_MODERATION_TIMEOUT_MS),
@@ -1026,6 +1075,10 @@ export async function checkOpenAIContentFilter(
 	const deadline = startTime + OPENAI_MODERATION_TIMEOUT_MS;
 	let cacheHits = 0;
 	let cacheMisses = 0;
+	let textCheck: ContentFilterTextCheck | undefined;
+	if (expectedText === 0) {
+		options?.onTextCheck?.(null);
+	}
 
 	try {
 		const moderationResults = await Promise.all(
@@ -1047,6 +1100,12 @@ export async function checkOpenAIContentFilter(
 				);
 				cacheHits = result.cacheHits;
 				cacheMisses = result.cacheMisses;
+				textCheck = {
+					expected: expectedText,
+					scored: countScoredResults(result.response.results),
+					results: result.response.results,
+				};
+				options?.onTextCheck?.(textCheck);
 				return result;
 			}),
 		);
@@ -1089,9 +1148,7 @@ export async function checkOpenAIContentFilter(
 			requestCount: moderationRequests.length,
 			imageRequestCount: imageInputs.length,
 			scope,
-			textChunkCount: moderationRequests.find(
-				(request) => request.kind === "text",
-			)?.input.length,
+			textChunkCount: expectedText || undefined,
 			cacheHits,
 			cacheMisses,
 			flaggedCategories: getFlaggedCategories(results),
@@ -1105,6 +1162,7 @@ export async function checkOpenAIContentFilter(
 			results,
 			responses,
 			errors,
+			...(textCheck ? { textCheck } : {}),
 		};
 	} catch (error) {
 		if (requestSignal?.aborted || isCancellationError(error)) {
@@ -1127,6 +1185,19 @@ export async function checkOpenAIContentFilter(
 			error,
 		);
 
-		return createFailedOpenAIContentFilterResult(null, [moderationError]);
+		// Out of budget: the check's results are dropped, the text's included.
+		// `textCheck` still tells a text that was scored from one that was not.
+		return {
+			...createFailedOpenAIContentFilterResult(null, [moderationError]),
+			...(expectedText > 0
+				? {
+						textCheck: textCheck ?? {
+							expected: expectedText,
+							scored: 0,
+							results: [],
+						},
+					}
+				: {}),
+		};
 	}
 }

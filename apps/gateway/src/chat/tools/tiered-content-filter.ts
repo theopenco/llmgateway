@@ -5,7 +5,9 @@ import {
 	CONTENT_FILTER_CSAM_CATEGORY,
 	DEFAULT_CONTENT_FILTER_SETTINGS,
 	DEFAULT_CONTENT_FILTER_TIER_THRESHOLDS,
+	getContentFilterCategoryAdditionalGroup,
 	getContentFilterCategoryGroup,
+	getContentFilterRuleAdditionalGroup,
 	getContentFilterRuleGroup,
 	getGatewayContentFilterMessage,
 	getOrgContentFilterTier,
@@ -33,8 +35,10 @@ import type {
 } from "@llmgateway/db";
 import type {
 	ChildSafetyReviewSettings,
+	ContentFilterAdditionalBlockGroup,
 	ContentFilterBlockGroup,
 	ContentFilterClassifier,
+	ContentFilterFallbackMode,
 	ContentFilterInternalScope,
 	ContentFilterLevel,
 	ContentFilterSettings,
@@ -63,8 +67,17 @@ export interface TieredContentFilterPlan {
 	exemptReason?: GatewayContentFilterEvaluation["exemptReason"];
 	/** Classifier whose scores decide the outcome. */
 	classifier: ContentFilterClassifier;
-	/** Classifiers that also score the request in the background, never blocking. */
+	/** Classifiers that also score the request in the background; see `fallback`. */
 	shadowClassifiers: ContentFilterClassifier[];
+	/**
+	 * Set when a shadow verdict stands in for a missing deciding one. `enforce`
+	 * only on a plan that enforces; elsewhere the setting acts like `monitor`.
+	 */
+	fallback?: {
+		mode: Exclude<ContentFilterFallbackMode, "off">;
+		/** Groups a fallback verdict may block, on top of `blockGroups`. */
+		groups: ContentFilterBlockGroup[];
+	};
 	/** What the internal classifier reads; ignored by the others. */
 	internalScope: ContentFilterInternalScope;
 	/** What OpenAI moderation reads of the text; ignored by the others. */
@@ -73,6 +86,8 @@ export interface TieredContentFilterPlan {
 	moderateImages: boolean;
 	/** Groups whose matches block; null blocks every match. */
 	blockGroups: ContentFilterBlockGroup[] | null;
+	/** Further groups whose matches block; set only next to `blockGroups`. */
+	additionalBlockGroups?: ContentFilterAdditionalBlockGroup[];
 	/** `sexual/minors` score that matches `csam` at every level. */
 	csamScoreThreshold: number;
 	/**
@@ -100,6 +115,8 @@ export interface TieredContentFilterEvaluation {
 	flagged: boolean;
 	matchedCategories: string[];
 	matchedGroups: ContentFilterBlockGroup[];
+	/** Absent when none matched. */
+	matchedAdditionalGroups?: ContentFilterAdditionalBlockGroup[];
 	categoryScores: Record<string, number>;
 	/** Inputs whose results matched, overall and per matched category. */
 	matchedInputTypes?: ContentFilterInputType[];
@@ -250,6 +267,18 @@ export async function resolveTieredContentFilterPlan(
 	}
 
 	// Optional: settings cached by the previous release lack this field.
+	// A plan that exists only for the low-trust gate runs no shadows: they
+	// would skew the per-classifier rates of sampled traffic.
+	const shadowClassifiers = sampled
+		? [...new Set(settings.shadowClassifiers ?? [])].filter(
+				(classifier) => classifier !== settings.classifier,
+			)
+		: [];
+	const enforce = exemptReason === undefined;
+	// Optional: settings cached by the previous release lack these fields.
+	const fallbackMode = settings.decidingFailureFallback ?? "off";
+
+	// Optional: settings cached by the previous release lack this field.
 	const csamScoreThreshold =
 		settings.csamScoreThreshold ??
 		DEFAULT_CONTENT_FILTER_SETTINGS.csamScoreThreshold;
@@ -258,17 +287,23 @@ export async function resolveTieredContentFilterPlan(
 		tier,
 		overridden,
 		level,
-		enforce: exemptReason === undefined,
+		enforce,
 		...(exemptReason ? { exemptReason } : {}),
 		classifier: settings.classifier,
-		// Optional: settings cached by the previous release lack this field.
-		// A plan that exists only for the low-trust gate runs no shadows: they
-		// would skew the per-classifier rates of sampled traffic.
-		shadowClassifiers: sampled
-			? [...new Set(settings.shadowClassifiers ?? [])].filter(
-					(classifier) => classifier !== settings.classifier,
-				)
-			: [],
+		shadowClassifiers,
+		...(fallbackMode !== "off" && shadowClassifiers.length > 0
+			? {
+					fallback: {
+						mode:
+							fallbackMode === "enforce" && enforce
+								? ("enforce" as const)
+								: ("monitor" as const),
+						groups: settings.decidingFailureFallbackGroups ?? [
+							...DEFAULT_CONTENT_FILTER_SETTINGS.decidingFailureFallbackGroups,
+						],
+					},
+				}
+			: {}),
 		internalScope: settings.internalScope,
 		// Optional: settings cached by the previous release lack this field.
 		openaiScope:
@@ -277,6 +312,9 @@ export async function resolveTieredContentFilterPlan(
 		moderateImages: settings.moderateImages || lowTrustImageGate !== null,
 		// Optional: settings cached by the previous release lack these fields.
 		blockGroups: settings.blockGroups ?? null,
+		...(settings.blockGroups && settings.additionalBlockGroups?.length
+			? { additionalBlockGroups: settings.additionalBlockGroups }
+			: {}),
 		csamScoreThreshold,
 		csamBlockScoreThreshold:
 			settings.csamBlockScoreThreshold ?? csamScoreThreshold,
@@ -324,15 +362,22 @@ export function evaluateTieredContentFilter(
 	const categoryScores: Record<string, number> = {};
 	const matched = new Set<string>();
 	const groups = new Set<ContentFilterBlockGroup>();
+	const additionalGroups = new Set<ContentFilterAdditionalBlockGroup>();
 	const inputTypes = new Set<ContentFilterInputType>();
 	const categoryInputTypes: Record<string, ContentFilterInputType[]> = {};
 	let flagged = false;
 	let resultViolation = false;
 	let blockingViolation = false;
 
-	const addGroup = (group: ContentFilterBlockGroup | null) => {
+	const addGroup = (
+		group: ContentFilterBlockGroup | null,
+		additionalGroup: ContentFilterAdditionalBlockGroup | null,
+	) => {
 		if (group) {
 			groups.add(group);
+		}
+		if (additionalGroup) {
+			additionalGroups.add(additionalGroup);
 		}
 	};
 
@@ -394,12 +439,18 @@ export function evaluateTieredContentFilter(
 		// its rules name what triggered it, so a block without one has no group.
 		if (result.rules) {
 			for (const rule of result.rules) {
-				addGroup(getContentFilterRuleGroup(rule));
+				addGroup(
+					getContentFilterRuleGroup(rule),
+					getContentFilterRuleAdditionalGroup(rule),
+				);
 			}
 			continue;
 		}
 		for (const category of [...resultMatched, ...flaggedCategories]) {
-			addGroup(getContentFilterCategoryGroup(category));
+			addGroup(
+				getContentFilterCategoryGroup(category),
+				getContentFilterCategoryAdditionalGroup(category),
+			);
 		}
 	}
 
@@ -408,6 +459,9 @@ export function evaluateTieredContentFilter(
 		flagged,
 		matchedCategories: [...matched],
 		matchedGroups: [...groups],
+		...(additionalGroups.size > 0
+			? { matchedAdditionalGroups: [...additionalGroups] }
+			: {}),
 		categoryScores,
 		...(resultViolation
 			? { matchedInputTypes: [...inputTypes], categoryInputTypes }
@@ -466,6 +520,9 @@ export function buildContentFilterShadowVerdict(
 		flagged: evaluation.flagged,
 		matchedCategories: evaluation.matchedCategories,
 		matchedGroups: evaluation.matchedGroups,
+		...(evaluation.matchedAdditionalGroups
+			? { matchedAdditionalGroups: evaluation.matchedAdditionalGroups }
+			: {}),
 		categoryScores: evaluation.categoryScores,
 		moderationFailed,
 		durationMs,
@@ -490,7 +547,10 @@ export function buildGatewayContentFilterEvaluation(
 		(plan.blockGroups === null ||
 			evaluation.matchedGroups.some((group) =>
 				plan.blockGroups?.includes(group),
-			));
+			) ||
+			evaluation.matchedAdditionalGroups?.some((group) =>
+				plan.additionalBlockGroups?.includes(group),
+			) === true);
 	return {
 		sampled: true,
 		classifier: plan.classifier,
@@ -505,6 +565,9 @@ export function buildGatewayContentFilterEvaluation(
 		flagged: evaluation.flagged,
 		matchedCategories: evaluation.matchedCategories,
 		matchedGroups: evaluation.matchedGroups,
+		...(evaluation.matchedAdditionalGroups
+			? { matchedAdditionalGroups: evaluation.matchedAdditionalGroups }
+			: {}),
 		categoryScores: evaluation.categoryScores,
 		...(evaluation.violation && evaluation.matchedInputTypes
 			? {
@@ -522,6 +585,46 @@ export function buildGatewayContentFilterEvaluation(
 			? { internalScope: plan.internalScope }
 			: {}),
 	};
+}
+
+/** Whether the deciding verdict, or the fallback verdict standing in, blocks. */
+export function isContentFilterBlocked(
+	evaluation:
+		| Pick<GatewayContentFilterEvaluation, "action" | "fallback">
+		| null
+		| undefined,
+): boolean {
+	return (
+		evaluation?.action === "blocked" ||
+		evaluation?.fallback?.action === "blocked"
+	);
+}
+
+/** Groups a fallback verdict may block under this plan. */
+export function getFallbackBlockGroups(
+	plan: Pick<TieredContentFilterPlan, "blockGroups" | "fallback">,
+): ContentFilterBlockGroup[] {
+	return (plan.fallback?.groups ?? []).filter(
+		(group) => plan.blockGroups === null || plan.blockGroups.includes(group),
+	);
+}
+
+/** Message for a blocked evaluation, whichever verdict blocked it. */
+export function getContentFilterEvaluationMessage(
+	plan: TieredContentFilterPlan | null,
+	evaluation: GatewayContentFilterEvaluation,
+): string {
+	if (evaluation.action !== "blocked" && plan && evaluation.fallback) {
+		return getContentFilterBlockMessage(
+			{ blockGroups: getFallbackBlockGroups(plan) },
+			evaluation.fallback.matchedGroups,
+		);
+	}
+	return getContentFilterBlockMessage(
+		plan,
+		evaluation.matchedGroups,
+		evaluation.lowTrustImageBlock,
+	);
 }
 
 /**

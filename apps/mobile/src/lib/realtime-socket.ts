@@ -19,6 +19,6 @@ export function connectRealtime(
 	socket.onopen = () => connection.onopen?.();
 	socket.onmessage = ({ data }) => connection.onmessage?.({ data });
 	socket.onerror = () => connection.onerror?.();
-	socket.onclose = () => connection.onclose?.();
+	socket.onclose = ({ code, reason }) => connection.onclose?.({ code, reason });
 	return connection;
 }

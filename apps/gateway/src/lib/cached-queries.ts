@@ -1148,10 +1148,13 @@ export interface FindManagedProviderKeyOptions {
 	advanceRoundRobin?: boolean;
 	/**
 	 * Rotate over every eligible credential on each call, whatever its
-	 * selection strategy. Gateway-internal calls (moderation) only; customer
-	 * traffic keeps the configured strategy.
+	 * selection strategy. Gateway-internal calls and, while
+	 * `spreadModerationKeys` is on, `/v1/moderations`; other customer traffic
+	 * keeps the configured strategy.
 	 */
 	rotateEveryCall?: boolean;
+	/** With `rotateEveryCall`: equal shares for the keys left after exclusions. */
+	spreadEvenly?: boolean;
 	/**
 	 * Organization the request serves. Selection is scoped to its dedicated
 	 * credentials when it has any (followed by the shared fleet when they all
@@ -1448,6 +1451,10 @@ async function selectManagedCandidate(
 			...rateLimited,
 		]),
 		advanceRoundRobin: options.advanceRoundRobin,
+		spreadEvenly: options.spreadEvenly,
+		// The content filter shares its request with chat, whose order it must
+		// not change.
+		degradeRequest: options.spreadEvenly && options.traffic !== "internal",
 	};
 	const selectOrdered = (items: ProviderKey[]) =>
 		selectProviderKeyWithFailover(items, options.selectionScope);

@@ -4946,7 +4946,14 @@ export const CONTENT_FILTER_STATS_ALL_CATEGORY = "all";
 // Whose verdict a content filter stats row counts: the classifier that decided
 // the request, or a shadow classifier that scored it in the background and
 // never blocked. Compare classifiers by grouping on classifier, not role.
-export const contentFilterStatsRoles = ["deciding", "shadow"] as const;
+// "fallback" counts requests a shadow verdict decided because the deciding
+// classifier had none; the same verdict is in the "shadow" rows, so leave the
+// fallback rows out when summing across roles.
+export const contentFilterStatsRoles = [
+	"deciding",
+	"shadow",
+	"fallback",
+] as const;
 
 // Hourly rollup of log.gatewayContentFilterEvaluation, so abuse rates can be
 // read per organization without scanning `log`. The "all" category row carries
@@ -5266,6 +5273,8 @@ export const contentFilterFlaggedPayload = snakeCase.table(
 		endpoint: text().notNull(),
 		provider: text().notNull(),
 		model: text(),
+		// Prefixed "fallback:" when a fallback verdict flagged it; read it with
+		// parsePayloadClassifier.
 		classifier: text().notNull(),
 		tier: integer().notNull(),
 		level: text().notNull(),
@@ -6662,9 +6671,9 @@ export const airsideInviteCode = snakeCase.table(
 	(table) => [uniqueIndex("airside_invite_code_code_uidx").on(table.code)],
 );
 
-// A crew invite: an owner invites a teammate by email. If no account with
-// that email exists yet, the row waits; the invitee is attached as a member
-// the first time they open the portal with that (verified) email.
+// A crew invite: an owner invites a teammate by email. Without an account whose
+// email is confirmed, the row waits; the invitee is attached as a member the
+// first time they open the portal with that email confirmed.
 export const providerCompanyInvite = snakeCase.table(
 	"provider_company_invite",
 	{
@@ -8029,6 +8038,39 @@ export const providerKeyHourlyStats = snakeCase.table(
 		),
 		index("provider_key_hourly_stats_hour_timestamp_idx").on(
 			table.hourTimestamp,
+		),
+	],
+);
+
+// Calls the gateway makes for itself (content filter, request classifier, web
+// search) per credential, hour and model. They write no `log` row with a
+// providerKeyId, so providerKeyHourlyStats never includes them. Counted in Redis
+// and added here by the worker (`flushInternalCredentialCalls`). Cost is
+// not attributed to the credential here.
+export const providerKeyInternalHourlyStats = snakeCase.table(
+	"provider_key_internal_hourly_stats",
+	{
+		id: text().primaryKey().notNull().$defaultFn(shortid),
+		createdAt: timestamp().notNull().defaultNow(),
+		updatedAt: timestamp()
+			.notNull()
+			.defaultNow()
+			.$onUpdate(() => new Date()),
+		providerKeyId: text().notNull(),
+		hourTimestamp: timestamp().notNull(),
+		// Upstream model without the provider, which is the credential's.
+		model: text().notNull(),
+		requestCount: integer().notNull().default(0),
+		clientErrorCount: integer().notNull().default(0),
+		gatewayErrorCount: integer().notNull().default(0),
+		upstreamErrorCount: integer().notNull().default(0),
+	},
+	(table) => [
+		// Also serves the per-credential window reads.
+		unique("provider_key_internal_hourly_stats_key_hour_model_unique").on(
+			table.providerKeyId,
+			table.hourTimestamp,
+			table.model,
 		),
 	],
 );

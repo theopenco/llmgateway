@@ -1,510 +1,176 @@
-import { useMutation, useQuery } from "@tanstack/react-query";
-import { useEffect, useRef, useState } from "react";
+import { useRef } from "react";
+import { useState } from "react";
 import {
 	FlatList,
-	Keyboard,
-	KeyboardAvoidingView,
+	Pressable,
 	ScrollView,
+	StyleSheet,
 	Text,
 	View,
-	Alert,
+	useWindowDimensions,
 } from "react-native";
-import { useSafeAreaInsets } from "react-native-safe-area-context";
 
-import { refreshChatHistory } from "@/api/chat-history";
-import { client, queryClient } from "@/api/client";
-import {
-	completeComparisonPanel,
-	createComparison,
-	loadComparison,
-} from "@/api/comparison";
-import { continueComparison } from "@/api/comparison-tools";
-import { ApiError } from "@/api/errors";
-import { saveReply } from "@/api/reply";
-import { pendingTool, ToolClaimRejectedError } from "@/api/tool-parts";
-import { ChatSettings } from "@/components/ChatSettings";
-import { Markdown } from "@/components/Markdown";
+import { withReply } from "@/api/reply-messages";
+import { Composer } from "@/components/Composer";
 import { MessageBubble } from "@/components/MessageBubble";
-import { ModelPicker } from "@/components/ModelPicker";
-import { Sources } from "@/components/Sources";
-import { ToolCalls } from "@/components/ToolCalls";
-import { Button, ErrorNotice, Field, Loading, styles } from "@/components/ui";
-import { pickChatAttachment } from "@/lib/chat-files";
-import { defaultChatSettings, usePreferences } from "@/lib/preferences";
+import { ModelPicker, ModelSheet } from "@/components/ModelPicker";
+import { Thinking } from "@/components/Thinking";
+import {
+	Button,
+	Card,
+	colors,
+	ErrorNotice,
+	Icon,
+	KeyboardFrame,
+	Loading,
+	ModelMark,
+	styles,
+} from "@/components/ui";
+import { useAttachments } from "@/hooks/use-attachments";
+import { localMessage } from "@/hooks/use-chat-session";
+import { useComparison } from "@/hooks/use-comparison";
+import { useModels } from "@/hooks/use-models";
+import { useTurnOptions } from "@/hooks/use-turn-options";
+import { attachmentLimit } from "@/lib/chat-files";
+import { usePalette } from "@/lib/colors";
+import { findModel, modelName } from "@/lib/models";
+import { radius, readingWidth, splitViewWidth } from "@/lib/theme";
 import { useFollowingList } from "@/lib/use-following-list";
 
-import type { Attachment, ChatMessage } from "@/api/chat-messages";
+import type { ChatMessage } from "@/api/chat-messages";
 import type { ComparisonPanel } from "@/api/comparison";
-import type { ComparisonToolAnswer } from "@/api/comparison-tools";
-import type { Reply } from "@/api/reply";
 
-export function Comparison({
-	chatId,
-	organizationId,
-	projectId,
-	onOpenChat,
-	onDraftChange,
+type Comparing = ReturnType<typeof useComparison>;
+
+function PanelTab({
+	panel,
+	index,
+	selected,
+	attention,
+	onPress,
 }: {
-	onDraftChange?: (pending: boolean) => void;
-	chatId?: string;
-	organizationId: string;
-	projectId: string;
-	onOpenChat: (id: string, exit?: boolean) => void;
+	panel: ComparisonPanel;
+	index: number;
+	selected: boolean;
+	attention: boolean;
+	/** Shows this model, or changes it when it is already shown. */
+	onPress: () => void;
 }) {
-	const insets = useSafeAreaInsets();
-	const preferences = usePreferences();
-	const [id, setId] = useState(chatId);
-	const [models, setModels] = useState(["auto", "auto"]);
-	const [configuring, setConfiguring] = useState(!chatId);
-	const [created, setCreated] = useState<ComparisonPanel[]>();
-	const [active, setActive] = useState(0);
-	const [prompt, setPrompt] = useState("");
-	const [attachments, setAttachments] = useState<Attachment[]>([]);
-	const [drafts, setDrafts] = useState<Record<string, Reply>>({});
-	const [errors, setErrors] = useState<Record<string, Error>>({});
-	const [unsaved, setUnsaved] = useState<string[]>([]);
-	const [toolMessages, setToolMessages] = useState<Record<string, ChatMessage>>(
-		{},
-	);
-	const [continuingId, setContinuingId] = useState<string>();
-	const abortRef = useRef<AbortController | null>(null);
-	const following = useFollowingList<ChatMessage>(!configuring);
-	useEffect(() => () => abortRef.current?.abort(), []);
-	const snapshot = useQuery({
-		queryKey: ["comparison-session", id],
-		queryFn: () => loadComparison(id!),
-		enabled: !!id,
-		refetchOnMount: "always",
-	});
-	const panels =
-		created ??
-		snapshot.data?.map((item) => ({
-			id: item.chat.id,
-			model: item.chat.model,
-		})) ??
-		[];
-	const panel = panels[active] ?? panels[0];
-	const history = snapshot.data?.find((item) => item.chat.id === panel?.id);
-	const draft = panel ? drafts[panel.id] : undefined;
-	const panelError = panel ? errors[panel.id] : undefined;
-	const continuing = !!continuingId && panel?.id === panels[0]?.id;
-	const conflict =
-		panelError instanceof ApiError &&
-		panelError.status === 409 &&
-		(!continuing ||
-			!history ||
-			!matchesContinuation(history.messages, continuingId, draft?.replyToId));
-	const messages =
-		history?.messages.map((message) => toolMessages[message.id] ?? message) ??
-		[];
-	const primaryMessages =
-		snapshot.data?.[0]?.messages.map(
-			(message) => toolMessages[message.id] ?? message,
-		) ?? [];
-	const primaryPending = primaryMessages.some((message) =>
-		message.toolParts?.some(pendingTool),
-	);
-	const primarySelected = panel?.id === panels[0]?.id;
-	const settings = preferences.data?.chat ?? defaultChatSettings;
-	const refresh = async (rootId = id) => {
-		await queryClient.invalidateQueries({
-			queryKey: ["comparison-session", rootId],
-		});
-		await queryClient.invalidateQueries({ queryKey: ["get", "/chats/{id}"] });
-		await refreshChatHistory();
-	};
-	const send = useMutation({
-		mutationFn: async (retry: boolean) => {
-			if (primaryPending && (!retry || primarySelected)) {
-				throw new Error("Review the requests in Model 1 before continuing.");
-			}
-			toolAction.reset();
-			Keyboard.dismiss();
-			const controller = new AbortController();
-			abortRef.current = controller;
-			following.startFollowing();
-			let current = panels;
-			let latest: Awaited<ReturnType<typeof loadComparison>> | undefined;
-			if (configuring) {
-				current = await createComparison({
-					models,
-					panels: created ?? [],
-					organizationId,
-					title: prompt.trim() || attachments[0]?.name || "Model comparison",
-					onCreated: (items) => {
-						setId(items[0].id);
-						setCreated(items);
-					},
-				});
-				setConfiguring(false);
-			} else {
-				latest = (await snapshot.refetch({ throwOnError: true })).data;
-				if (
-					!latest?.[0]?.chat.comparisonEnabled ||
-					latest.length !== current.length ||
-					latest.some((item, index) => item.chat.id !== current[index].id)
-				) {
-					await queryClient.invalidateQueries({
-						queryKey: ["get", "/chats/{id}"],
-					});
-					throw new Error(
-						"Comparison changed. Reopen this chat before sending.",
-					);
-				}
-			}
-			if (controller.signal.aborted) {
-				await refresh(current[0]?.id);
-				return;
-			}
-			const targets = retry
-				? current.filter((item) => item.id === panel?.id)
-				: current;
-			const responses: Record<string, Reply> = {};
-			const persisted = new Set<string>();
-			const failures: Record<string, Error> = {};
-			setErrors((value) =>
-				retry
-					? Object.fromEntries(
-							Object.entries(value).filter(
-								([key]) => !targets.some((target) => target.id === key),
-							),
-						)
-					: {},
-			);
-			setDrafts({});
-			const results = await Promise.allSettled(
-				targets.map(async (target) => {
-					await completeComparisonPanel({
-						panel: target,
-						snapshot: latest?.find((item) => item.chat.id === target.id),
-						primary: target.id === current[0].id,
-						projectId,
-						prompt,
-						attachments,
-						settings,
-						signal: controller.signal,
-						retry,
-						onReply: (reply) => {
-							if (reply.replyToId) {
-								responses[target.id] = reply;
-							}
-							setDrafts((value) => ({ ...value, [target.id]: reply }));
-						},
-						onSaved: () => {
-							persisted.add(target.id);
-						},
-					});
-				}),
-			);
-			results.forEach((result, index) => {
-				if (result.status === "rejected") {
-					failures[targets[index].id] =
-						result.reason instanceof Error
-							? result.reason
-							: new Error("This model could not respond.");
-				}
-			});
-			setErrors((value) => (retry ? { ...value, ...failures } : failures));
-			const pendingSaves = Object.keys(responses).filter(
-				(key) => !persisted.has(key),
-			);
-			setUnsaved(pendingSaves);
-			if (pendingSaves.length) {
-				setCreated(current);
-			}
-			await refresh(current[0]?.id);
-			setToolMessages({});
-			if (!pendingSaves.length) {
-				setCreated(undefined);
-			}
-			setDrafts(
-				Object.fromEntries(pendingSaves.map((key) => [key, responses[key]])),
-			);
-			if (!retry && persisted.size) {
-				setPrompt("");
-				setAttachments([]);
-			}
-		},
-	});
-	const toolAction = useMutation({
-		mutationFn: async (answer?: ComparisonToolAnswer) => {
-			const rootId = panels[0]?.id;
-			if (!rootId) {
-				throw new Error("Reload this comparison before continuing.");
-			}
-			const controller = new AbortController();
-			abortRef.current = controller;
-			let pendingReply: Reply | undefined;
-			following.startFollowing();
-			try {
-				await continueComparison({
-					chatId: rootId,
-					projectId,
-					settings,
-					answer,
-					signal: controller.signal,
-					onStored: (message) => {
-						pendingReply = undefined;
-						setToolMessages((current) => ({
-							...current,
-							[message.id]: message,
-						}));
-					},
-					onReply: (reply, messageId) => {
-						pendingReply = reply;
-						setContinuingId(messageId);
-						setDrafts((current) => ({ ...current, [rootId]: reply }));
-					},
-				});
-			} catch (error) {
-				if (pendingReply && error instanceof Error) {
-					setErrors((current) => ({ ...current, [rootId]: error }));
-				}
-				if (error instanceof ToolClaimRejectedError && answer?.messageId) {
-					setToolMessages((current) =>
-						Object.fromEntries(
-							Object.entries(current).filter(
-								([key]) => key !== answer.messageId,
-							),
-						),
-					);
-				}
-				throw error;
-			} finally {
-				if (pendingReply) {
-					setUnsaved((current) => [...new Set([...current, rootId])]);
-				} else {
-					setContinuingId(undefined);
-					setDrafts((current) =>
-						Object.fromEntries(
-							Object.entries(current).filter(([key]) => key !== rootId),
-						),
-					);
-				}
-				await refresh(rootId);
-			}
-		},
-	});
-	const attach = useMutation({
-		mutationFn: async () => {
-			const file = await pickChatAttachment();
-			if (file) {
-				setAttachments((items) => [...items, file]);
-			}
-		},
-	});
-	const changeModel = useMutation({
-		mutationFn: async (model: string) => {
-			if (!panel) {
-				return;
-			}
-			await client.PATCH("/chats/{id}", {
-				params: { path: { id: panel.id } },
-				body: { model },
-			});
-			await refresh();
-			setCreated(undefined);
-		},
-	});
-	const clearDraft = (panelId: string) => {
-		if (unsaved.length === 1) {
-			setCreated(undefined);
-		}
-		if (panelId === panels[0]?.id) {
-			setToolMessages({});
-			setContinuingId(undefined);
-			toolAction.reset();
-		}
-		setUnsaved((items) => items.filter((key) => key !== panelId));
-		setDrafts((items) =>
-			Object.fromEntries(
-				Object.entries(items).filter(([key]) => key !== panelId),
-			),
-		);
-		setErrors((items) =>
-			Object.fromEntries(
-				Object.entries(items).filter(([key]) => key !== panelId),
-			),
-		);
-	};
-	const save = useMutation({
-		mutationFn: async (panelId: string) => {
-			const reply = drafts[panelId];
-			if (!reply) {
-				return;
-			}
-			if (continuingId && panelId === panels[0]?.id) {
-				const current = (await snapshot.refetch({ throwOnError: true }))
-					.data?.[0];
-				if (
-					!current ||
-					current.chat.id !== panelId ||
-					!matchesContinuation(current.messages, continuingId, reply.replyToId)
-				) {
-					throw new ApiError(
-						"The conversation changed before the reply was saved.",
-						409,
-					);
-				}
-				if (!current.messages.at(-1)?.metadata?.toolContinuation) {
-					throw new Error(
-						"This response is not ready to continue. Try saving again after the connector finishes.",
-					);
-				}
-			}
-			await saveReply(
-				panelId,
-				reply,
-				reply.replyId ?? (panelId === panels[0]?.id ? continuingId : undefined),
-				reply.replyToId,
-			);
-			clearDraft(panelId);
-			await refresh();
-		},
-		onError: (error, panelId) =>
-			setErrors((current) => ({ ...current, [panelId]: error })),
-	});
-	const discard = (panelId: string) =>
-		Alert.alert(
-			"Discard this response?",
-			"Only this unsaved response will be removed. Saved messages will stay in history.",
-			[
-				{ text: "Cancel", style: "cancel" },
-				{
-					text: "Discard",
-					style: "destructive",
-					onPress: () => {
-						clearDraft(panelId);
-						void refresh();
-					},
-				},
-			],
-		);
-	const exitComparison = useMutation({
-		mutationFn: async () => {
-			const root = panels[0]?.id;
-			if (!root) {
-				throw new Error("Reload this comparison before exiting.");
-			}
-			const result = await client.PATCH("/chats/{id}", {
-				params: { path: { id: root } },
-				body: { comparisonEnabled: false },
-			});
-			if (
-				result.data?.chat.id !== root ||
-				result.data.chat.comparisonEnabled !== false
-			) {
-				throw new Error("Could not turn off comparison. Please try again.");
-			}
-			return root;
-		},
-		onSuccess: (root) => {
-			onOpenChat(root, true);
-			void refresh(root);
-		},
-	});
-	const busy =
-		exitComparison.isPending ||
-		send.isPending ||
-		save.isPending ||
-		changeModel.isPending ||
-		toolAction.isPending;
-	const hasDraft = send.isPending || toolAction.isPending || unsaved.length > 0;
-	useEffect(() => {
-		onDraftChange?.(hasDraft);
-	}, [hasDraft, onDraftChange]);
-	const archived = snapshot.data?.[0]?.chat.status === "archived";
+	const palette = usePalette();
+	const models = useModels();
 	return (
-		<KeyboardAvoidingView
-			style={styles.screen}
-			behavior="padding"
-			keyboardVerticalOffset={insets.top + 44}
+		<Pressable
+			role="button"
+			aria-label={`Model ${index + 1}`}
+			aria-selected={selected}
+			accessibilityValue={{ text: modelName(models.data?.models, panel.model) }}
+			accessibilityHint={selected ? "Changes the model" : undefined}
+			onPress={onPress}
+			style={({ pressed }) => ({
+				flexDirection: "row",
+				alignItems: "center",
+				gap: 8,
+				minHeight: 42,
+				paddingLeft: 7,
+				paddingRight: 13,
+				borderRadius: radius.pill,
+				backgroundColor: selected ? colors.goldSoft : colors.surface,
+				borderWidth: StyleSheet.hairlineWidth,
+				borderColor: selected ? palette.goldFill : palette.subtle,
+				opacity: pressed ? 0.6 : 1,
+			})}
 		>
-			<View style={{ padding: 18, gap: 10 }}>
-				<Text style={styles.heading} numberOfLines={1}>
-					{snapshot.data?.[0]?.chat.title ?? "Compare models"}
-				</Text>
-				{!configuring && (
-					<>
-						<ScrollView horizontal contentContainerStyle={{ gap: 8 }}>
-							{panels.map((item, index) => (
-								<Button
-									key={item.id}
-									title={`Model ${index + 1}`}
-									secondary={item.id !== panel?.id}
-									onPress={() => setActive(index)}
-								/>
-							))}
-						</ScrollView>
-						{panel && (
-							<ModelPicker
-								value={panel.model}
-								disabled={
-									busy ||
-									unsaved.length > 0 ||
-									(primarySelected && primaryPending)
-								}
-								onChange={(model) => changeModel.mutate(model)}
-							/>
-						)}
-					</>
-				)}
-				<ChatSettings />
-			</View>
+			<ModelMark
+				auto={panel.model === "auto"}
+				family={findModel(models.data?.models, panel.model)?.family}
+				size={28}
+			/>
+			<Text
+				numberOfLines={1}
+				style={{
+					maxWidth: 140,
+					fontSize: 14,
+					fontWeight: "600",
+					color: selected ? colors.gold : colors.text,
+				}}
+			>
+				{modelName(models.data?.models, panel.model)}
+			</Text>
+			{attention && <Icon name="warning" size={14} color="error" />}
+			{selected && (
+				<Icon name="chevron-down" size={11} color="gold" weight="semibold" />
+			)}
+		</Pressable>
+	);
+}
+
+/** One model's side of the comparison. */
+function Panel({
+	comparing,
+	panel,
+	index,
+	dock,
+	titled,
+	register,
+	onOpenChat,
+}: {
+	comparing: Comparing;
+	panel: ComparisonPanel;
+	index: number;
+	dock: number;
+	/** Names its model above the messages, for columns side by side. */
+	titled: boolean;
+	register: (index: number, follow: () => void) => void;
+	onOpenChat: (id: string) => void;
+}) {
+	const following = useFollowingList<ChatMessage>();
+	register(index, following.startFollowing);
+	const state = comparing.describe(panel.id);
+	const { busy, archived, primaryPending, ready } = comparing;
+	const blocked = busy || archived || comparing.unsaved.length > 0 || !ready;
+	return (
+		<View style={{ flex: 1 }}>
+			{titled && (
+				<View style={{ paddingHorizontal: 16, paddingBottom: 6 }}>
+					<ModelPicker
+						output="writing"
+						value={panel.model}
+						leading={`Model ${index + 1}`}
+						disabled={
+							busy ||
+							comparing.unsaved.length > 0 ||
+							(state.primary && primaryPending)
+						}
+						onChange={(model) =>
+							comparing.changeModel.mutate({ panelId: panel.id, model })
+						}
+					/>
+				</View>
+			)}
 			<FlatList
 				{...following.listProps}
-				data={messages.filter(
-					(message) => !(draft && message.id === continuingId),
-				)}
+				data={state.messages}
 				keyExtractor={(message) => message.id}
-				contentContainerStyle={{ padding: 18, gap: 14 }}
 				keyboardShouldPersistTaps="handled"
-				ListHeaderComponent={
-					configuring ? (
-						<View style={{ gap: 12 }}>
-							<Text style={styles.muted}>
-								Send the same message to up to three models. Each model keeps
-								its own conversation. Connected apps are available to Model 1,
-								with your approval.
-							</Text>
-							{models.map((model, index) => (
-								<ModelPicker
-									key={index}
-									label={`Model ${index + 1}`}
-									value={model}
-									disabled={busy || !!created?.length}
-									onChange={(value) =>
-										setModels((items) =>
-											items.map((item, at) => (at === index ? value : item)),
-										)
-									}
-								/>
-							))}
-							{models.length < 3 && (
-								<Button
-									title="Add a third model"
-									secondary
-									disabled={busy || !!created?.length}
-									onPress={() => setModels([...models, "auto"])}
-								/>
-							)}
-						</View>
-					) : undefined
-				}
+				keyboardDismissMode="interactive"
+				scrollIndicatorInsets={{ bottom: dock }}
+				contentContainerStyle={{
+					paddingHorizontal: 16,
+					paddingTop: 8,
+					paddingBottom: dock + 14,
+					gap: 18,
+					width: "100%",
+					maxWidth: readingWidth,
+					alignSelf: "center",
+				}}
 				renderItem={({ item }) => (
 					<MessageBubble
 						message={item}
-						busy={
-							busy ||
-							archived ||
-							unsaved.length > 0 ||
-							preferences.isPending ||
-							preferences.isError
-						}
+						busy={blocked}
 						onToolAnswer={
-							primarySelected
+							state.primary
 								? (toolCallId, approved) =>
-										toolAction.mutate({
+										comparing.toolAction.mutate({
 											messageId: item.id,
 											toolCallId,
 											approved,
@@ -514,210 +180,377 @@ export function Comparison({
 					/>
 				)}
 				ListFooterComponent={
-					draft ? (
-						<View style={styles.card}>
-							<Text style={styles.eyebrow}>{draft.model}</Text>
-							{!!draft.reasoning && (
-								<Text selectable style={styles.muted}>
-									{draft.reasoning}
-								</Text>
-							)}
-							{!!draft.content && <Markdown>{draft.content}</Markdown>}
-							<ToolCalls parts={draft.tools ?? []} busy />
-							<Sources sources={draft.sources} />
-						</View>
-					) : !configuring && snapshot.isPending ? (
-						<Loading />
-					) : undefined
-				}
-			/>
-			<View
-				style={{
-					padding: 16,
-					paddingBottom: Math.max(16, insets.bottom),
-					gap: 10,
-				}}
-			>
-				<ErrorNotice
-					error={
-						exitComparison.error ??
-						send.error ??
-						toolAction.error ??
-						snapshot.error ??
-						attach.error ??
-						changeModel.error ??
-						preferences.error ??
-						panelError
-					}
-				/>
-				{unsaved.length > 0 ? (
-					<Text style={styles.muted}>
-						{panels
-							.flatMap((item, index) =>
-								unsaved.includes(item.id) ? ["Model " + (index + 1)] : [],
-							)
-							.join(", ")}
-						: unsaved response. Select the model to review it.
-					</Text>
-				) : (
-					Object.keys(errors).length > 0 && (
-						<Text style={styles.muted}>
-							Some models need attention. Select a model to review its result.
-						</Text>
-					)
-				)}
-				{archived && (
-					<Text style={styles.muted}>
-						Restore this comparison in history to continue.
-					</Text>
-				)}
-				{primaryPending && (
-					<Text style={styles.muted}>
-						Review the requests in Model 1 before sending another message.
-					</Text>
-				)}
-				{primarySelected &&
-					!primaryPending &&
-					primaryMessages.at(-1)?.metadata?.toolContinuation === true && (
-						<Button
-							title="Continue response"
-							secondary
-							disabled={
-								busy ||
-								archived ||
-								unsaved.length > 0 ||
-								preferences.isPending ||
-								preferences.isError
-							}
-							onPress={() => toolAction.mutate(undefined)}
-						/>
-					)}
-				{attachments.map((item) => (
-					<View key={item.id} style={styles.row}>
-						<Text style={[styles.muted, { flex: 1 }]} numberOfLines={1}>
-							{item.name}
-						</Text>
-						<Button
-							title={`Remove ${item.name}`}
-							secondary
-							disabled={busy}
-							onPress={() =>
-								setAttachments((items) =>
-									items.filter((file) => file.id !== item.id),
-								)
-							}
-						/>
-					</View>
-				))}
-				<Field
-					label="Message to all models"
-					multiline
-					value={prompt}
-					onChangeText={setPrompt}
-					editable={!busy && !archived}
-				/>
-				{send.isPending || toolAction.isPending ? (
-					<Button
-						title={toolAction.isPending ? "Stop response" : "Stop all models"}
-						onPress={() => abortRef.current?.abort()}
-					/>
-				) : (
-					<>
-						<Button
-							title={
-								configuring && created?.length
-									? "Retry comparison setup"
-									: "Send to all models"
-							}
-							disabled={
-								busy ||
-								primaryPending ||
-								archived ||
-								unsaved.length > 0 ||
-								preferences.isPending ||
-								preferences.isError ||
-								(!configuring && !panels.length) ||
-								(!prompt.trim() && !attachments.length)
-							}
-							onPress={() => send.mutate(false)}
-						/>
-						<View style={[styles.row, { flexWrap: "wrap" }]}>
+					<View style={{ gap: 12 }}>
+						{state.draft ? (
+							<Card>
+								<MessageBubble
+									message={{
+										...withReply(
+											{
+												...localMessage("assistant", ""),
+												id: state.draftId,
+											},
+											state.draft,
+										),
+										...(!state.unsaved && {
+											metadata: { model: state.draft.model },
+										}),
+									}}
+									busy
+									reportable={state.unsaved}
+								/>
+							</Card>
+						) : comparing.loading ? (
+							<Loading />
+						) : (
+							comparing.answering && !state.error && <Thinking />
+						)}
+						<ErrorNotice error={state.error} />
+						{state.canContinue && (
 							<Button
-								title="Attach a file"
+								title="Continue response"
 								secondary
-								busy={attach.isPending}
-								disabled={busy || archived}
-								onPress={() => attach.mutate()}
+								disabled={blocked}
+								onPress={() => comparing.toolAction.mutate(undefined)}
 							/>
-							{panel && unsaved.includes(panel.id) ? (
-								<>
-									{!conflict && (
+						)}
+						{!comparing.answering && (
+							<View style={styles.wrap}>
+								{state.unsaved ? (
+									<>
+										{!state.conflict && (
+											<Button
+												title="Retry saving response"
+												compact
+												busy={comparing.save.isPending}
+												disabled={busy}
+												onPress={() => comparing.save.mutate(panel.id)}
+											/>
+										)}
 										<Button
-											title="Retry saving response"
-											busy={save.isPending}
+											title="Discard response"
+											secondary
+											compact
 											disabled={busy}
-											onPress={() => save.mutate(panel.id)}
+											onPress={() => comparing.discard(panel.id)}
 										/>
-									)}
-									<Button
-										secondary
-										title="Discard response"
-										disabled={busy}
-										onPress={() => discard(panel.id)}
-									/>
-								</>
-							) : (
-								panel && (
+									</>
+								) : (
 									<Button
 										title="Retry this model"
+										icon="retry"
 										secondary
+										compact
 										disabled={
-											busy ||
-											(primarySelected && primaryPending) ||
-											archived ||
-											unsaved.length > 0 ||
-											!history?.messages.some(
-												(message) => message.role === "user",
-											)
+											blocked ||
+											(state.primary && primaryPending) ||
+											!state.canRetry
 										}
-										onPress={() => send.mutate(true)}
+										onPress={() => comparing.send.mutate(panel.id)}
 									/>
-								)
-							)}
-							{!configuring && panels.length > 0 && (
+								)}
+								{!state.primary && (
+									<Button
+										title="Open this conversation"
+										icon="chat"
+										secondary
+										compact
+										disabled={busy || comparing.unsaved.length > 0}
+										onPress={() => onOpenChat(panel.id)}
+									/>
+								)}
+							</View>
+						)}
+					</View>
+				}
+			/>
+		</View>
+	);
+}
+
+function Setup({ comparing, dock }: { comparing: Comparing; dock: number }) {
+	const { models, setModels, busy, created } = comparing;
+	const locked = busy || !!created?.length;
+	return (
+		<ScrollView
+			keyboardShouldPersistTaps="handled"
+			keyboardDismissMode="interactive"
+			contentContainerStyle={{
+				padding: 20,
+				paddingBottom: dock + 20,
+				gap: 14,
+				width: "100%",
+				maxWidth: readingWidth,
+				alignSelf: "center",
+			}}
+		>
+			<View style={{ gap: 8, paddingBottom: 6 }}>
+				<Text role="heading" style={styles.display}>
+					One question, several minds
+				</Text>
+				<Text style={[styles.muted, { fontSize: 16, lineHeight: 23 }]}>
+					Send the same message to up to three models. Each keeps its own
+					conversation. Connected apps are available to Model 1, with your
+					approval.
+				</Text>
+			</View>
+			{models.map((model, index) => (
+				<ModelPicker
+					output="writing"
+					key={index}
+					label={`Model ${index + 1}`}
+					value={model}
+					disabled={locked}
+					onChange={(value) =>
+						setModels((items) =>
+							items.map((item, at) => (at === index ? value : item)),
+						)
+					}
+					onRemove={
+						index === 2
+							? () => setModels((items) => items.slice(0, 2))
+							: undefined
+					}
+				/>
+			))}
+			{models.length < 3 && (
+				<Button
+					title="Add a third model"
+					icon="plus"
+					secondary
+					disabled={locked}
+					onPress={() => setModels([...models, "auto"])}
+				/>
+			)}
+			{comparing.answering && <Thinking />}
+		</ScrollView>
+	);
+}
+
+export function Comparison({
+	chatId,
+	organizationId,
+	projectId,
+	onOpenChat,
+	onManageSkills,
+	onDraftChange,
+}: {
+	onDraftChange?: (pending: boolean) => void;
+	onManageSkills?: () => void;
+	chatId?: string;
+	organizationId: string;
+	projectId: string;
+	onOpenChat: (id: string, exit?: boolean) => void;
+}) {
+	const { width } = useWindowDimensions();
+	const [dock, setDock] = useState(120);
+	const [changing, setChanging] = useState(false);
+	const followers = useRef<Record<number, () => void>>({});
+	const comparing = useComparison({
+		chatId,
+		organizationId,
+		projectId,
+		onOpenChat,
+		onDraftChange,
+		onTurn: () =>
+			Object.values(followers.current).forEach((follow) => follow()),
+	});
+	const {
+		panels,
+		panel,
+		configuring,
+		created,
+		busy,
+		archived,
+		primaryPending,
+		attachments,
+		prompt,
+		unsaved,
+	} = comparing;
+	const turn = useTurnOptions(comparing, onManageSkills);
+	const wide = width >= splitViewWidth;
+	const canChange = (panelId: string) =>
+		!busy &&
+		!unsaved.length &&
+		!(primaryPending && comparing.describe(panelId).primary);
+	const { abilities } = comparing;
+	const attach = useAttachments({
+		room: attachmentLimit - attachments.length,
+		takes: {
+			pictures: abilities.vision,
+			audio: abilities.audio,
+			documents: abilities.document,
+		},
+		onAdd: (items) =>
+			comparing.setAttachments((current) => [...current, ...items]),
+	});
+	const register = (index: number, follow: () => void) => {
+		followers.current[index] = follow;
+	};
+	return (
+		<KeyboardFrame>
+			{configuring ? (
+				<Setup comparing={comparing} dock={dock} />
+			) : (
+				<>
+					<View style={{ paddingHorizontal: 16, paddingBottom: 10, gap: 10 }}>
+						<View style={[styles.row, { justifyContent: "space-between" }]}>
+							<Text
+								numberOfLines={1}
+								style={[styles.heading, { flexShrink: 1 }]}
+							>
+								{comparing.title ?? "Compare models"}
+							</Text>
+							{panels.length > 0 && (
 								<Button
 									title="Exit comparison"
 									secondary
-									busy={exitComparison.isPending}
+									compact
+									busy={comparing.exitComparison.isPending}
 									disabled={busy || unsaved.length > 0}
-									onPress={() => exitComparison.mutate()}
-								/>
-							)}
-							{panel && !primarySelected && (
-								<Button
-									title="Open this conversation"
-									secondary
-									disabled={busy || unsaved.length > 0}
-									onPress={() => onOpenChat(panel.id)}
+									onPress={() => comparing.exitComparison.mutate()}
 								/>
 							)}
 						</View>
+						{!wide && (
+							<ScrollView
+								horizontal
+								showsHorizontalScrollIndicator={false}
+								style={{ marginHorizontal: -16 }}
+								contentContainerStyle={{ gap: 8, paddingHorizontal: 16 }}
+							>
+								{panels.map((item, index) => (
+									<PanelTab
+										key={item.id}
+										panel={item}
+										index={index}
+										selected={item.id === panel?.id}
+										attention={
+											!!comparing.describe(item.id).error ||
+											unsaved.includes(item.id)
+										}
+										onPress={() => {
+											if (item.id !== panel?.id) {
+												comparing.setActive(index);
+											} else if (canChange(item.id)) {
+												setChanging(true);
+											}
+										}}
+									/>
+								))}
+							</ScrollView>
+						)}
+					</View>
+					<View style={{ flex: 1, flexDirection: "row" }}>
+						{panels.map((item, index) =>
+							wide || item.id === panel?.id ? (
+								<Panel
+									key={item.id}
+									comparing={comparing}
+									panel={item}
+									index={index}
+									dock={dock}
+									titled={wide}
+									register={register}
+									onOpenChat={onOpenChat}
+								/>
+							) : null,
+						)}
+						{comparing.loading && !panels.length && (
+							<View style={{ flex: 1 }}>
+								<Loading />
+							</View>
+						)}
+					</View>
+				</>
+			)}
+			{panel && (
+				<ModelSheet
+					visible={changing}
+					output="writing"
+					value={panel.model}
+					onClose={() => setChanging(false)}
+					onChange={(model) =>
+						comparing.changeModel.mutate({ panelId: panel.id, model })
+					}
+				/>
+			)}
+			<Composer
+				label="Message to all models"
+				placeholder="Ask every model"
+				value={prompt}
+				onChangeText={comparing.setPrompt}
+				editable={!busy && !archived}
+				attachments={attachments}
+				onRemoveAttachment={(id) =>
+					comparing.setAttachments((items) =>
+						items.filter((file) => file.id !== id),
+					)
+				}
+				options={turn.chips.length ? turn.chips : undefined}
+				menu={[
+					...attach.actions,
+					!attach.actions.length && {
+						title: "These models read text only",
+						section: "attach",
+						disabled: true,
+						onPress: () => undefined,
+					},
+					...turn.menu,
+				]}
+				menuBusy={attach.busy || busy || archived}
+				working={comparing.answering}
+				stopLabel={comparing.continuing ? "Stop response" : "Stop all models"}
+				onStop={comparing.stop}
+				sendLabel={
+					configuring && created?.length
+						? "Retry comparison setup"
+						: "Send to all models"
+				}
+				canSend={
+					!busy &&
+					!primaryPending &&
+					!archived &&
+					!unsaved.length &&
+					comparing.ready &&
+					(configuring || panels.length > 0) &&
+					(!!prompt.trim() || attachments.length > 0)
+				}
+				onSend={() => comparing.send.mutate(undefined)}
+				onHeight={setDock}
+				notice={
+					<>
+						<ErrorNotice error={comparing.error ?? attach.error} />
+						{unsaved.length > 0 ? (
+							<Text style={[styles.muted, { textAlign: "center" }]}>
+								{panels
+									.flatMap((item, index) =>
+										unsaved.includes(item.id) ? ["Model " + (index + 1)] : [],
+									)
+									.join(", ")}
+								: unsaved response. Select the model to review it.
+							</Text>
+						) : (
+							comparing.failed && (
+								<Text style={[styles.muted, { textAlign: "center" }]}>
+									Some models need attention. Select a model to review its
+									result.
+								</Text>
+							)
+						)}
+						{archived && (
+							<Text style={[styles.muted, { textAlign: "center" }]}>
+								Restore this comparison in history to continue.
+							</Text>
+						)}
+						{primaryPending && (
+							<Text style={[styles.muted, { textAlign: "center" }]}>
+								Review the requests in Model 1 before sending another message.
+							</Text>
+						)}
 					</>
-				)}
-			</View>
-		</KeyboardAvoidingView>
-	);
-}
-function matchesContinuation(
-	messages: ChatMessage[],
-	id: string | undefined,
-	prompt: string | undefined,
-) {
-	return (
-		!!id &&
-		!!prompt &&
-		messages.at(-1)?.id === id &&
-		[...messages].reverse().find((message) => message.role === "user")?.id ===
-			prompt
+				}
+			/>
+		</KeyboardFrame>
 	);
 }

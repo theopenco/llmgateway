@@ -1,6 +1,7 @@
 import { Decimal } from "decimal.js";
 
 import { getAirsideRoutingSnapshot } from "@/lib/airside-routing-snapshot.js";
+import { toStoredFinishReason } from "@/lib/logs.js";
 import { normalizeLogSource } from "@/lib/normalize-log-source.js";
 import { recordSpend } from "@/lib/spend-limit.js";
 
@@ -10,6 +11,7 @@ import {
 	cdb,
 	db,
 	eq,
+	fitLogColumns,
 	getTableName,
 	isNotNull,
 	isNull,
@@ -272,7 +274,7 @@ async function insertRealtimeUsageRow(
 	const inserted = await db.transaction(async (tx) => {
 		const rows = await tx
 			.insert(log)
-			.values(values)
+			.values(fitLogColumns(values))
 			.onConflictDoNothing({
 				target: [log.realtimeSessionId, log.realtimeUsageKey],
 				// Pinning the arbiter keeps any other unique violation loud rather
@@ -360,7 +362,7 @@ export async function recordRealtimeResponse(
 			usedProvider: preflight.match.mapping.providerId,
 			...airsideRoutingSnapshot,
 			responseSize: input.responseSizeBytes,
-			finishReason: input.responseStatus,
+			finishReason: toStoredFinishReason(input.responseStatus),
 			unifiedFinishReason: unifiedFinishReasonForStatus(input.responseStatus),
 			promptTokens: usage.inputTokens.toString(),
 			completionTokens: usage.outputTokens.toString(),

@@ -321,11 +321,11 @@ describe("native fal video queue", () => {
 	});
 
 	test.each([
-		{ code: "identifier_blocked", posts: 1 },
-		{ code: "forbidden", posts: 2 },
+		{ code: "identifier_blocked", posts: 1, status: 403 },
+		{ code: "forbidden", posts: 2, status: 502 },
 	])(
 		"a 403 $code submission tries $posts fal key(s)",
-		async ({ code, posts }) => {
+		async ({ code, posts, status }) => {
 			await db.insert(tables.providerKey).values({
 				id: "other-fal-key",
 				...encryptProviderKeyForStorage(
@@ -342,7 +342,7 @@ describe("native fal video queue", () => {
 				body: { error: { code, message: "Request rejected" } },
 			};
 			const response = await submit();
-			expect(response.status).toBe(403);
+			expect(response.status).toBe(status);
 			expect(
 				requests.filter((request) => request.method === "POST"),
 			).toHaveLength(posts);

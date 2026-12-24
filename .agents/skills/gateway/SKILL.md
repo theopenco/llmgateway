@@ -55,11 +55,25 @@ gateway's own calls. `listManagedProviderKeys` hides internal-only rows unless
 internal-only credentials first, then the shared ones, because an unchecked
 request is worse than sharing. A caller reports the upstream answer with
 `reportContentFilterCredentialResult`, because no customer traffic tracks the
-health of an internal-only credential.
+health of an internal-only credential. The same call (or `countInternalCall`, for
+an attempt that must not affect health) counts it per
+credential and model (`provider_key_internal_hourly_stats`, flushed from Redis by
+the worker): these calls carry no `log.provider_key_id`, so without it the
+credential dashboard misses them.
+
+`spreadModerationKeys` (admin content filter setting, off by default) spreads
+OpenAI moderation, `/v1/moderations` included, over the eligible managed keys
+(`lib/moderation-key-spread.ts`). It changes only who goes first: tiers
+(internal-only, dedicated) and eligibility stay, a key is passed over while its
+429's `retry-after` runs and a healthy one is free, and with none free the usual
+order applies. Exclude a key with `excludedKeyIds`, never `filter`: filtering out
+every key of a variant falls back to the `default` ones.
 
 ## Errors
 
-Keep `apps/gateway/src/chat/tools/get-finish-reason-from-error.ts` conservative.
+Keep `getFinishReasonFromError` conservative. It lives with the neutral texts and
+account wording in `packages/shared/src/provider-errors/`, shared by the gateway
+and the worker.
 
 A provider's 409 or 429 should never reach the customer as 409/429; only LLM
 Gateway's own limits answer 429. In chat a provider 409 or 429 is
@@ -82,8 +96,25 @@ provider's text. Real client errors pass through, as does a 403 for a raw voice
 id the customer sent. `Retry-After` on the 502 means throttled: the batch worker
 requeues without counting the attempt, so keep it off other 502s.
 `x-should-retry: false` stops pointless SDK retries. New endpoints call the
-helper the same way. Not yet aligned: `/v1/videos` (`fetchUpstreamJson`), and
-chat, which still returns the provider's text on platform keys.
+helper the same way. Not yet aligned: chat, which still returns the provider's
+text on platform keys.
+
+`/v1/videos` does the same once key rotation and provider fallback are
+exhausted. `fetchUpstreamJson` throws `UpstreamVideoError` with the upstream
+headers and raw body, also for an error inside an HTTP 200; a provider with its
+own shape for those passes a reader (`readMinimaxVideoError`). The route writes
+the log row itself, because the rejection log skips 5xx answers. Fal and Kling
+preview submissions rotate only on 401, 403 or our own key cap, since any other
+failure may already be charged.
+
+A job that fails after submission gets its `error` from the worker
+(`clientFacingVideoJobError` in `apps/worker/src/services/video-jobs.ts`). On a
+platform key the provider's text survives, without `details`, only when a code or
+a moderation block says the request was refused (`platformVideoJobError`);
+everything else, unknown codes and wording included, becomes the neutral text. A
+provider with its own codes needs them mapped there, or its request errors read
+as neutral. The provider's answer stays in `upstreamStatusResponse` and on the
+log row.
 
 Generic 4xx wording such as "X is not supported for this model" or
 `unsupported_content_type` stays a client error: users sending wrong requests
@@ -119,11 +150,31 @@ normalized by `toEuContentFilterSettings`: only the in-cluster internal
 classifier runs, with no shadows, image moderation, flagged payload copies or
 stored fingerprints; the OpenAI and Jev call sites refuse in EU mode.
 
+`blockGroups` (`csam`, `sexual`, `cyber`; null blocks every violation) and
+`additionalBlockGroups` select what blocks. Names and groups map in
+`packages/shared/src/content-filter.ts`; the admin form builds its hints from
+it. Internal rule names stay in that mapping, never in the form, tests or docs.
+Never move a name into another group: that changes what stored settings
+block. Add new groups only to `CONTENT_FILTER_ADDITIONAL_BLOCK_GROUPS`, stored
+under their own keys (`additionalBlockGroups`, `matchedAdditionalGroups`),
+because older pods reject an unknown value in the original ones. They never
+feed payload preservation, the fallback or the customer message.
+
 Shadow classifiers (`shadowClassifiers` setting) score the same requests
-detached from the client and never block or delay a request; the log row waits
-for them. Their verdicts land in the evaluation's `shadows` and in the hourly
+detached from the client and, the fallback below aside, never block or delay a
+request; the log row waits for them. Their verdicts land in the evaluation's `shadows` and in the hourly
 stats under role `shadow`. Compare classifiers by grouping on `classifier`,
-not role.
+not role, and leave out role `fallback`.
+
+`decidingFailureFallback` (`off` | `monitor` | `enforce`) lets the first shadow
+with a verdict decide when the deciding classifier left the text without one
+(`chat/tools/content-filter-fallback.ts`). It lands in `evaluation.fallback`;
+the evaluation's own `violation` and `action` stay the deciding classifier's,
+so check a block with `isContentFilterBlocked`, never `action`. It reads text
+scores only and must not feed child-safety review, suspension, child-safety
+stats or the low-trust image gate. Hourly stats count it under role `fallback`,
+on top of the same verdict's `shadow` row; flagged payloads store it as
+classifier `fallback:<name>` (`parsePayloadClassifier`).
 
 With `preserveFlaggedPayloads` on, a deciding verdict matching a `preserveFlaggedGroups` group (default `csam`, `sexual`; only `csam` under ZDR; Enterprise
 orgs only with `preserveFlaggedPayloadsEnterprise`, since their agreements

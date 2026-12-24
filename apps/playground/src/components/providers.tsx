@@ -3,8 +3,9 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { ReactQueryDevtools } from "@tanstack/react-query-devtools";
 import { ThemeProvider } from "next-themes";
-import { useEffect, useState } from "react";
+import { Suspense, useEffect, useState } from "react";
 
+import { SignupMethodTracker } from "@/components/signup-method-tracker";
 import { Toaster } from "@/components/ui/sonner";
 import { AppConfigProvider } from "@/lib/config";
 
@@ -82,6 +83,9 @@ export function Providers({ children, config }: ProvidersProps) {
 					<ProviderMarksProvider apiUrl={config.apiUrl}>
 						{children}
 					</ProviderMarksProvider>
+					<Suspense>
+						<SignupMethodTracker />
+					</Suspense>
 					{process.env.NODE_ENV === "development" && (
 						<ReactQueryDevtools buttonPosition="top-right" />
 					)}

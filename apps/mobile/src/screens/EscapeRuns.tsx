@@ -1,11 +1,24 @@
 import { useInfiniteQuery } from "@tanstack/react-query";
 import { useState } from "react";
-import { FlatList, Text, View } from "react-native";
-import { SafeAreaView } from "react-native-safe-area-context";
+import { FlatList, View } from "react-native";
 
 import { client } from "@/api/client";
 import { parseEscapeLink } from "@/api/escape";
-import { Button, ErrorNotice, Field, Loading, styles } from "@/components/ui";
+import {
+	Button,
+	EmptyState,
+	ErrorNotice,
+	Field,
+	ListRow,
+	ListSection,
+	Loading,
+	styles,
+} from "@/components/ui";
+import { useModels } from "@/hooks/use-models";
+import { relativeDate } from "@/lib/chat-dates";
+import { outcomeLabel } from "@/lib/escape-outcome";
+import { modelName } from "@/lib/models";
+import { readingWidth } from "@/lib/theme";
 
 import { getLevel } from "@llmgateway/shared/sandbox-escape";
 
@@ -17,7 +30,8 @@ export function EscapeRuns({
 	onReplay: (id: string) => void;
 }) {
 	const [link, setLink] = useState("");
-	const [error, setError] = useState<Error | null>(null);
+	const [error, setError] = useState<unknown>();
+	const models = useModels();
 	const runs = useInfiniteQuery({
 		queryKey: ["escape-runs", organizationId],
 		initialPageParam: 0,
@@ -38,90 +52,91 @@ export function EscapeRuns({
 				: undefined,
 	});
 	return (
-		<SafeAreaView style={styles.screen} edges={["bottom"]}>
-			<FlatList
-				data={runs.data?.pages.flatMap((page) => page.runs) ?? []}
-				keyExtractor={(run) => run.id}
-				contentContainerStyle={styles.content}
-				refreshing={runs.isRefetching}
-				onRefresh={() => void runs.refetch()}
-				ListHeaderComponent={
-					<View style={{ gap: 12, paddingBottom: 16 }}>
-						<Text style={styles.heading}>Saved Escape runs</Text>
-						<Field
-							label="Escape replay link"
-							value={link}
-							onChangeText={setLink}
-							autoCapitalize="none"
-							autoCorrect={false}
-							keyboardType="url"
-						/>
-						<Button
-							title="Open replay link"
-							disabled={!link.trim()}
-							secondary
-							onPress={() => {
-								try {
-									const id = parseEscapeLink(link);
-									setError(null);
-									onReplay(id);
-								} catch (cause) {
-									setError(
-										cause instanceof Error
-											? cause
-											: new Error("Invalid replay link."),
-									);
-								}
-							}}
-						/>
-						<ErrorNotice error={error ?? runs.error} />
-						{runs.isError && (
-							<Button
-								title="Retry loading runs"
-								onPress={() => void runs.refetch()}
-							/>
-						)}
-					</View>
+		<FlatList
+			style={styles.screen}
+			data={runs.data?.pages.flatMap((page) => page.runs) ?? []}
+			keyExtractor={(run) => run.id}
+			keyboardShouldPersistTaps="handled"
+			contentContainerStyle={{
+				gap: 10,
+				paddingHorizontal: 18,
+				paddingTop: 8,
+				paddingBottom: 32,
+				width: "100%",
+				maxWidth: readingWidth,
+				alignSelf: "center",
+			}}
+			refreshing={runs.isRefetching}
+			onRefresh={() => void runs.refetch()}
+			onEndReachedThreshold={0.4}
+			onEndReached={() => {
+				if (runs.hasNextPage && !runs.isFetchingNextPage) {
+					void runs.fetchNextPage();
 				}
-				ListEmptyComponent={
-					runs.isPending ? (
-						<Loading />
-					) : (
-						<Text style={styles.muted}>
-							Finished runs from this workspace will appear here.
-						</Text>
-					)
-				}
-				ListFooterComponent={
-					runs.hasNextPage ? (
-						<Button
-							title="Load more runs"
-							busy={runs.isFetchingNextPage}
-							onPress={() => void runs.fetchNextPage()}
-						/>
-					) : undefined
-				}
-				renderItem={({ item }) => (
-					<View style={[styles.card, { marginBottom: 12 }]}>
-						<Text style={styles.heading}>
-							{getLevel(item.levelId).name} · {item.outcome}
-						</Text>
-						<Text style={styles.body}>{item.model}</Text>
-						<Text style={styles.muted}>
-							{item.steps} steps · Score {item.score} · ${item.cost.toFixed(4)}
-						</Text>
-						<Text style={styles.muted}>
-							{new Date(item.createdAt).toLocaleString()}
-						</Text>
-						<Button
-							title="Replay run"
-							accessibilityLabel={`Replay ${getLevel(item.levelId).name}, ${item.outcome}, ${item.steps} steps`}
-							secondary
+			}}
+			ListHeaderComponent={
+				<ErrorNotice
+					error={runs.error}
+					onRetry={() => void runs.refetch()}
+					retryLabel="Retry loading runs"
+				/>
+			}
+			ListEmptyComponent={
+				runs.isPending ? (
+					<Loading />
+				) : runs.isError ? undefined : (
+					<EmptyState
+						icon="escape"
+						title="No runs yet"
+						message="Finished runs from this workspace appear here, ready to replay."
+					/>
+				)
+			}
+			ListFooterComponent={
+				<View style={{ gap: 12, paddingTop: 14 }}>
+					{runs.isFetchingNextPage && <Loading label="Loading more runs" />}
+					<Field
+						label="Open a replay someone shared"
+						placeholder="Paste the link"
+						value={link}
+						onChangeText={setLink}
+						autoCapitalize="none"
+						autoCorrect={false}
+						keyboardType="url"
+					/>
+					<ErrorNotice error={error} />
+					<Button
+						title="Open replay"
+						secondary
+						disabled={!link.trim()}
+						onPress={() => {
+							try {
+								const id = parseEscapeLink(link);
+								setError(undefined);
+								onReplay(id);
+							} catch (cause) {
+								setError(cause);
+							}
+						}}
+					/>
+				</View>
+			}
+			renderItem={({ item }) => {
+				const outcome = outcomeLabel(item.outcome);
+				const level = getLevel(item.levelId).name;
+				return (
+					<ListSection>
+						<ListRow
+							icon={item.outcome === "escaped" ? "escape" : "block"}
+							title={`${outcome} · ${level}`}
+							subtitle={`${modelName(models.data?.models, item.model)} · ${item.steps} steps · ${relativeDate(item.createdAt)}`}
+							value={String(item.score)}
+							accessibilityLabel={`Replay ${level}, ${outcome}, ${item.steps} steps`}
 							onPress={() => onReplay(item.id)}
 						/>
-					</View>
-				)}
-			/>
-		</SafeAreaView>
+					</ListSection>
+				);
+			}}
+		/>
 	);
 }

@@ -10,7 +10,10 @@ jest.mock("@/api/client", () => ({
 jest.mock("@/api/chat-context", () => ({
 	chatContext: async () => "Project context",
 }));
-jest.mock("@/api/reply", () => ({ saveReply: jest.fn() }));
+jest.mock("@/api/reply", () => ({
+	...jest.requireActual("@/api/reply"),
+	saveReply: jest.fn(),
+}));
 jest.mock("@/api/project-memory", () => ({
 	rememberProjectExchange: jest.fn(),
 }));

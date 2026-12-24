@@ -28,7 +28,8 @@ import {
 	type TieredContentFilterOutcome,
 } from "@/chat/tools/run-tiered-content-filter.js";
 import {
-	getContentFilterBlockMessage,
+	getContentFilterEvaluationMessage,
+	isContentFilterBlocked,
 	resolveTieredContentFilterPlan,
 } from "@/chat/tools/tiered-content-filter.js";
 import { validateSource } from "@/chat/tools/validate-source.js";
@@ -82,6 +83,7 @@ import { assertOrganizationUsable } from "@/lib/organization-access.js";
 import { parseBufferedResponse } from "@/lib/parse-buffered-response.js";
 import { trackPendingWork } from "@/lib/pending-work.js";
 import { providerAccountErrorResponse } from "@/lib/provider-account-errors.js";
+import { markRequestLogged } from "@/lib/request-log-context.js";
 import { clientSafetyIdentifierFields } from "@/lib/safety-identifier.js";
 import { assertSpendLimit } from "@/lib/spend-limit.js";
 import { createCombinedSignal, isTimeoutError } from "@/lib/timeout-config.js";
@@ -1516,6 +1518,7 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 		}
 		// Never hold the response for a background evaluation: publish the row
 		// once it settles.
+		markRequestLogged(logData.id);
 		void trackPendingWork(
 			pendingTieredContentFilter
 				.then((tiered) => publishLog(tiered, logData, options))
@@ -1528,10 +1531,13 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 		);
 	};
 
-	if (tieredContentFilter?.evaluation.action === "blocked") {
-		const blockMessage = getContentFilterBlockMessage(
+	if (
+		tieredContentFilter &&
+		isContentFilterBlocked(tieredContentFilter.evaluation)
+	) {
+		const blockMessage = getContentFilterEvaluationMessage(
 			tieredContentFilterPlan,
-			tieredContentFilter.evaluation.matchedGroups,
+			tieredContentFilter.evaluation,
 		);
 		const blocked = describeAttempt(attempt);
 		try {
