@@ -97,6 +97,7 @@ describe("content filter image calls", () => {
 	let imageCalls: ImageCall[];
 	let textCalls: number;
 	let images: Record<string, Respond>;
+	let textScores: Record<string, number>;
 
 	const sent = () => imageCalls.map((call) => call.url).sort();
 
@@ -111,6 +112,7 @@ describe("content filter image calls", () => {
 		imageCalls = [];
 		textCalls = 0;
 		images = {};
+		textScores = { hate: 0.02 };
 
 		await db.insert(tables.apiKey).values({
 			id: "token-id",
@@ -143,7 +145,7 @@ describe("content filter image calls", () => {
 				const [first] = parts;
 				if (typeof first !== "object") {
 					textCalls += 1;
-					return answer("modr-text", { hate: 0.02 });
+					return answer("modr-text", textScores);
 				}
 				const imageUrl = first.image_url.url;
 				const call: ImageCall = {
@@ -333,6 +335,26 @@ describe("content filter image calls", () => {
 			await configure(setup);
 			await finishReason(await chat(`once env ${name}`, [CAT]));
 			await checksOf(`once env ${name}`);
+			expect(sent()).toEqual([CAT]);
+		});
+
+		test("when the env filter ran out of time on it, and still blocks the text", async () => {
+			vi.stubEnv("LLM_CONTENT_FILTER_MODE", "monitor");
+			vi.stubEnv("LLM_CONTENT_FILTER_METHOD", "internal");
+			shortenTimeout();
+			images[CAT] = hanging;
+			textScores = { violence: 0.95 };
+			await configure({ classifier: "openai", shadowClassifiers: [] });
+			const res = await chat("once-env-timeout", [CAT]);
+			expect(await finishReason(res)).toBe("content_filter");
+			const { checks } = await checksOf("once-env-timeout");
+			expect(checks).toMatchObject([
+				{
+					violation: true,
+					moderationFailed: true,
+					moderationErrors: [{ source: "openai", kind: "timeout" }],
+				},
+			]);
 			expect(sent()).toEqual([CAT]);
 		});
 

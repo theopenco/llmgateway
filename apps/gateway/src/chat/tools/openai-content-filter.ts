@@ -1092,17 +1092,41 @@ export async function checkOpenAIContentFilter(
 		const moderationResults = await Promise.all(
 			moderationRequests.map(async (request) => {
 				if (request.kind === "image") {
-					return await imageModeration.moderate(
-						request.input[0].image_url.url,
-						async (callSignal, remainingMs) =>
-							await runOpenAIContentFilterRequest(
-								request,
+					return await imageModeration
+						.moderate(
+							request.input[0].image_url.url,
+							async (callSignal, remainingMs) =>
+								await runOpenAIContentFilterRequest(
+									request,
+									context,
+									callSignal,
+									remainingMs,
+								),
+							{ signal, deadline },
+						)
+						.catch((error: unknown) => {
+							// An earlier check ran out of time on this image. This one has
+							// not: it keeps its text and its other images.
+							if (signal.aborted || !isTimeoutError(error)) {
+								throw error;
+							}
+							const moderationError = classifyContentFilterError({
+								source: "openai",
+								error,
+							});
+							logModerationError(
 								context,
-								callSignal,
-								remainingMs,
-							),
-						{ signal, deadline },
-					);
+								moderationError,
+								{ inputType: "image", timeout: true },
+								error,
+							);
+							return {
+								success: false,
+								response: createFailedOpenAIContentFilterResult(null, [
+									moderationError,
+								]),
+							};
+						});
 				}
 				const result = await runCachedTextModeration(
 					request.input,

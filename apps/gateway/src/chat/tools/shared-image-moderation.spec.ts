@@ -145,6 +145,30 @@ describe("shared image moderation", () => {
 		expect(calls).toHaveLength(1);
 	});
 
+	it("loses only the image an earlier check ran out of time on", async () => {
+		const expire = manualBudgets();
+		const shared = createOpenAIImageModeration();
+		const first = check(shared);
+		await waitForCalls(1);
+		expire(0);
+		const { errors } = await first;
+
+		const later = check(
+			shared,
+			undefined,
+			messages("https://x.test/a.png", "https://x.test/b.png"),
+		);
+		await waitForCalls(2);
+		expect(calls[1].url).toBe("https://x.test/b.png");
+		calls[1].answer(verdict());
+		const result = await later;
+		expect(result.results).toMatchObject([
+			{ category_scores: { violence: 0.9 } },
+		]);
+		expect(result.flagged).toBe(true);
+		expect(result.errors).toEqual(errors);
+	});
+
 	it("ends each check on its own budget and keeps the call for the other", async () => {
 		const expire = manualBudgets();
 		const shared = createOpenAIImageModeration();

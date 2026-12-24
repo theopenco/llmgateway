@@ -24,7 +24,7 @@ export class SharedImageModeration<T> {
 	 * goes on for the others and is cancelled when the last one leaves.
 	 *
 	 * `start` gets the call's own signal and the time left of the tightest
-	 * waiting budget, so no retry outlasts a caller.
+	 * waiting budget.
 	 */
 	public async moderate(
 		imageUrl: string,
