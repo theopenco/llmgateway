@@ -90,6 +90,7 @@ import {
 import {
 	clientFacingVideoJobError,
 	extractVideoJobError,
+	getReportedVideoError,
 	TERMINAL_VIDEO_STATUS_VALUES,
 	TERMINAL_VIDEO_STATUSES,
 	VIDEO_JOB_PUBLIC_ERROR_STATUS_CODE,
@@ -1722,12 +1723,10 @@ async function finalizeVideoJob(job: VideoJobRecord): Promise<void> {
 				.limit(1)
 				.then((rows) => rows[0]);
 			organizationIsCapped = !!organization && isCappedOrg(organization);
-			const videoOutputCost =
-				jobToLog.status === "completed" ? getVideoOutputCost(jobToLog) : 0;
-			const imageInputCost =
-				jobToLog.status === "completed" ? getVideoImageInputCost(jobToLog) : 0;
-			const tokenCosts =
-				jobToLog.status === "completed" ? getVideoTokenCosts(jobToLog) : null;
+			const isBilled = isBilledVideoJob(jobToLog);
+			const videoOutputCost = isBilled ? getVideoOutputCost(jobToLog) : 0;
+			const imageInputCost = isBilled ? getVideoImageInputCost(jobToLog) : 0;
+			const tokenCosts = isBilled ? getVideoTokenCosts(jobToLog) : null;
 			const totalCost = getVideoBilledCost(jobToLog);
 			const estimatedCost =
 				jobToLog.status === "completed" &&
@@ -3927,8 +3926,42 @@ function getVideoTokenCosts(job: VideoJobRecord): VideoTokenCosts | null {
 			.toNumber(),
 	};
 }
-function getVideoBilledCost(job: VideoJobRecord): number {
+
+/**
+ * xAI can call a job done that has an error or no video. It reports what the
+ * job cost: an explicit zero means nobody was charged, a missing cost does not.
+ */
+function isUnchargedXaiVideoJob(
+	job: VideoJobRecord,
+	status: Record<string, unknown>,
+): boolean {
+	return (
+		getUpstreamVideoUsage(job)?.cost_in_usd_ticks === 0 &&
+		(getReportedVideoError(status) !== null || !job.contentUrl)
+	);
+}
+
+/**
+ * Per provider, the completed jobs it does not charge us for, so the customer
+ * is not charged either. Every other completed job is charged.
+ */
+const UNCHARGED_COMPLETED_VIDEO_JOBS: Partial<
+	Record<string, typeof isUnchargedXaiVideoJob>
+> = {
+	xai: isUnchargedXaiVideoJob,
+};
+
+function isBilledVideoJob(job: VideoJobRecord): boolean {
 	if (job.status !== "completed") {
+		return false;
+	}
+	const status = getVideoStatusResponse(job);
+	const isUncharged = UNCHARGED_COMPLETED_VIDEO_JOBS[job.usedProvider];
+	return !(status && isUncharged?.(job, status));
+}
+
+function getVideoBilledCost(job: VideoJobRecord): number {
+	if (!isBilledVideoJob(job)) {
 		return 0;
 	}
 	const tokenCosts = getVideoTokenCosts(job);
