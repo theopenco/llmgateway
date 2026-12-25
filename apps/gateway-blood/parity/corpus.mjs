@@ -27,6 +27,7 @@ import "./corpus/routes.mjs";
 import "./corpus/wires.mjs";
 import "./corpus/names.mjs";
 import "./corpus/tenants.mjs";
+import "./corpus/managed.mjs";
 import "./corpus/refusals.mjs";
 import "./corpus/retries.mjs";
 import "./corpus/images.mjs";

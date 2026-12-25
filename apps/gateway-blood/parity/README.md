@@ -147,8 +147,11 @@ tenants of four account ages, because the trust tier decides limits, spend holds
 | `format` `params/<parameter>/<api>` `tools` | `wires.mjs`    | every API, and hosts with their own habits  |
 | `name` `auto`                               | `names.mjs`    | names, aliases, regions, scoring            |
 | `mode` `iam` `limits`                       | `tenants.mjs`  | own keys, access rules, provider limits     |
+| `managed`                                   | `managed.mjs`  | the platform's keys in the database         |
 | `refusal`                                   | `refusals.mjs` | what a model lacks, budgets, bad bodies     |
 | `retry`                                     | `retries.mjs`  | the next provider, the next key, nobody     |
+| `images` `images-deferred`                  | `images.mjs`   | Gemini models that answer with images       |
+| `video`                                     | `videos.mjs`   | downloads of finished videos                |
 
 Models and prices come from `packages/models/dist`, so a new model gets its cases by itself. `FOUR` is
 the first model with four interchangeable providers, `MANY` the one with the most.
