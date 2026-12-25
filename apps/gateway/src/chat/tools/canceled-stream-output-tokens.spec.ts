@@ -150,6 +150,35 @@ describe("nextStreamedOutputCount", () => {
 		});
 	});
 
+	test.each<[string, number, number]>([
+		["the same", 500, 500],
+		["a higher", 600, 600],
+		["a lower", 300, 500],
+	])(
+		"%s count of reasoning alone renews one that covered no output",
+		(_name, tokens, expected) => {
+			const first = nextStreamedOutputCount(null, event(500), output(0, 0, 80));
+			expect(
+				nextStreamedOutputCount(first, event(tokens, tokens), output(0, 0, 80)),
+			).toEqual({
+				tokens: expected,
+				reasoningTokens: tokens,
+				covered: output(0, 0, 80),
+				isOpening: false,
+			});
+		},
+	);
+
+	test.each([
+		["text", output(400)],
+		["an image", output(0, 300)],
+	])("reasoning adds to a count that covered %s", (_name, delivered) => {
+		const first = nextStreamedOutputCount(null, event(500), delivered);
+		expect(
+			nextStreamedOutputCount(first, event(500, 500), delivered),
+		).toMatchObject({ tokens: 1000 });
+	});
+
 	test("a count replaces the opening value", () => {
 		const opening = nextStreamedOutputCount(
 			null,
