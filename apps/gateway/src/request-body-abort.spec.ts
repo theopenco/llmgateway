@@ -105,7 +105,10 @@ describe("client disconnects before its body is read", () => {
 		const error = vi.spyOn(logger, "error").mockImplementation(() => {});
 		const request = new Request("http://localhost/v1/embeddings", {
 			method: "POST",
-			headers: { "Content-Type": "application/json" },
+			headers: {
+				"Content-Type": "application/json",
+				"Content-Length": String(json.length),
+			},
 			body: json,
 		});
 		vi.spyOn(request, "text").mockRejectedValue(
