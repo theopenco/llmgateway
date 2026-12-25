@@ -614,6 +614,8 @@ export function getGatewayContentFilterMessage(
  *   safety check`
  * - Meta Muse Image and Muse Video (a 400 on the request, or a failed video
  *   job's error code): `content_policy_violation`
+ * - Google video generation (a failed job's error): `prompt contains sensitive
+ *   words that violate`
  */
 const CONTENT_FILTER_ERROR_SIGNALS = [
 	"ResponsibleAIPolicyViolation",
@@ -631,6 +633,7 @@ const CONTENT_FILTER_ERROR_SIGNALS = [
 	"failed safety check",
 	"failed content safety check",
 	"content_policy_violation",
+	"prompt contains sensitive words that violate",
 ];
 
 /**

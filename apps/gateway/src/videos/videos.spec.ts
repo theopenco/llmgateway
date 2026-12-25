@@ -5969,6 +5969,50 @@ describe("videos", () => {
 			},
 		);
 
+		test.each([
+			{ key: "platform", seed: seedPlatformKeys },
+			{ key: "own", seed: seedOwnKey },
+		])(
+			"a video prompt refused by Google reads as a content filter block on a $key key",
+			async ({ key, seed }) => {
+				const text =
+					"Input blocked: The prompt could not be submitted. The prompt contains sensitive words that violate Google's Generative AI Prohibited Use policy. Try rephrasing the prompt.";
+				await seed("google-ai-studio");
+				mockUpstream(200, { id: "interaction", status: "in_progress" });
+				const created = await submit({
+					model: "google-ai-studio/gemini-omni-1.1-flash",
+					seconds: 5,
+				});
+				expect(created.status).toBe(200);
+				const { id } = await created.json();
+				const error = { code: 13, message: text };
+				mockUpstream(200, { id: "interaction", status: "failed", error });
+
+				await processPendingVideoJobs();
+
+				const response = await app.request(`/v1/videos/${id}`, { headers });
+				expect(response.status).toBe(200);
+				const body = await response.json();
+				expect(body.status).toBe("failed");
+				expect(body.error).toEqual({
+					code: "13",
+					message: text,
+					...(key === "own" && {
+						details: { code: "13", message: text, details: error },
+					}),
+				});
+				expect(JSON.stringify(body)).not.toContain("retry later");
+				const logs = await db.query.log.findMany();
+				expect(logs).toHaveLength(1);
+				expect(logs[0]).toMatchObject({
+					finishReason: "content_filter",
+					unifiedFinishReason: "content_filter",
+					cost: 0,
+				});
+				expect(toCustomerLog(logs[0]).errorDetails?.responseText).toBe(text);
+			},
+		);
+
 		describe("guards", () => {
 			test.each([
 				{ status: 400, attempts: 1 },

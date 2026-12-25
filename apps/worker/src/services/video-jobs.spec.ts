@@ -1737,6 +1737,57 @@ describe("error of a failed video job", () => {
 		expect(JSON.stringify(log.upstreamResponse)).toContain("cost_in_usd_ticks");
 	});
 
+	describe.each([{ usedMode: "credits" }, { usedMode: "api-keys" }] as const)(
+		"a Google video job, usedMode $usedMode",
+		({ usedMode }) => {
+			const refusal =
+				"Input blocked: The prompt could not be submitted. The prompt contains sensitive words that violate Google's Generative AI Prohibited Use policy. Try rephrasing the prompt.";
+
+			async function failGoogleJob(error: { code?: number; message: string }) {
+				await createFailingJob({
+					usedMode,
+					provider: "google-ai-studio",
+					model: "gemini-omni-1.1-flash",
+				});
+				return await failJob([
+					() => Response.json({ id: "interaction", status: "failed", error }),
+				]);
+			}
+
+			test.each([{}, { code: 3 }, { code: 13 }])(
+				"a refused prompt is a content filter block, %j",
+				async (code) => {
+					const { job, log } = await failGoogleJob({
+						...code,
+						message: refusal,
+					});
+
+					expect(job.error?.message).toBe(refusal);
+					expect(log).toMatchObject({
+						finishReason: "content_filter",
+						unifiedFinishReason: "content_filter",
+						hasError: true,
+						cost: 0,
+						// Only the gateway's own filter fills these.
+						internalContentFilter: null,
+						gatewayContentFilterEvaluation: null,
+					});
+					expect(toCustomerLog(log).errorDetails?.responseText).toBe(refusal);
+				},
+			);
+
+			test("a prompt that was not refused stays a provider failure", async () => {
+				const message = "The prompt could not be submitted. Try again.";
+				const { job, log } = await failGoogleJob({ code: 13, message });
+
+				expect(job.error?.message).toBe(
+					usedMode === "credits" ? PLATFORM_PROVIDER_ERROR_MESSAGE : message,
+				);
+				expect(log.unifiedFinishReason).toBe("upstream_error");
+			});
+		},
+	);
+
 	test.each([{ usedMode: "credits" }, { usedMode: "api-keys" }] as const)(
 		"a failure whose details name the account, usedMode $usedMode",
 		async ({ usedMode }) => {
