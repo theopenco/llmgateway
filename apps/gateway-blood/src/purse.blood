@@ -22,6 +22,8 @@ pub struct Purse {
     /// When the time of the step is up, if it has one.
     priv until_ns: u64 = 0,
     priv turns_left: u64 = 0,
+    /// How often the platform's keys were read to choose this one.
+    priv looks: u64 = 0,
     /// The caps being looked at, in the order they were asked for, and how many answers are in.
     priv windows: Vec<(str, gateway.credentials.Window)> = [],
     priv answered: u64 = 0,
@@ -57,6 +59,9 @@ pub fn Purse.new() -> Purse { Purse {} }
 
 /// How often a request asks for the turn of keys that take turns.
 priv const MOST_TURNS: u64 = 4
+/// TypeScript reads the platform's keys once to find a healthy one, again when there is none, and once more to say why
+/// it has to refuse.
+priv const LAST_LOOK: u64 = 3
 /// How many pins are looked up with one command.
 priv const PINS_PER_READ: u64 = 64
 
@@ -345,6 +350,12 @@ priv fn ask_own_keys(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f:
 }
 
 priv fn ask_platform_keys(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, step: gateway.chat.Step) {
+    c.purse.looks = 0
+    look_again(mut r, mut c, f, step)
+}
+
+priv fn look_again(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, step: gateway.chat.Step) {
+    c.purse.looks += 1
     gateway.chat.to(r, mut c, step)
     gateway.chat.read(mut r, f, gateway.queries.managed_provider_keys(gateway.attempt.provider_of(r, c)), gateway.chat.KEY_ROWS)
 }
@@ -384,11 +395,14 @@ pub fn advance(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) 
             after_caps(mut r, mut c, f)
         },
         .SpendCaps => after_caps(mut r, mut c, f),
-        .PlatformKeys => ask_platform_keys(mut r, mut c, f, .PlatformKeysAgain),
-        .PlatformKeysAgain => {
+        .PlatformKeys => {
             if c.purse.first.is_empty() { c.purse.first = gateway.attempt.provider_of(r, c) }
             if ask_windows(mut r, mut c, f, managed_of(r, c, []), gateway.attempt.model_of(r, c), .All, true) { return }
             c.purse.turns_left = MOST_TURNS
+            take_platform_key(mut r, mut c, f)
+        },
+        .PlatformKeysAgain => {
+            if c.purse.looks == LAST_LOOK && ask_windows(mut r, mut c, f, managed_of(r, c, []), gateway.attempt.model_of(r, c), .All, true) { return }
             take_platform_key(mut r, mut c, f)
         },
         .Turn => {
@@ -469,10 +483,13 @@ pub fn advance(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) 
             if ask_windows(mut r, mut c, f, candidates_of(r, c, failed_ids(r, c)), gateway.attempt.model_of(r, c), .All, true) { return }
             found_again(mut r, mut c, f)
         },
-        .RetryPlatform => ask_platform_keys(mut r, mut c, f, .RetryPlatformAgain),
-        .RetryPlatformAgain => {
+        .RetryPlatform => {
             if ask_windows(mut r, mut c, f, managed_of(r, c, failed_ids(r, c)), gateway.attempt.model_of(r, c), .All, true) { return }
             c.purse.turns_left = MOST_TURNS
+            take_platform_key_again(mut r, mut c, f)
+        },
+        .RetryPlatformAgain => {
+            if c.purse.looks == LAST_LOOK && ask_windows(mut r, mut c, f, managed_of(r, c, failed_ids(r, c)), gateway.attempt.model_of(r, c), .All, true) { return }
             take_platform_key_again(mut r, mut c, f)
         },
         .RetryTurn => {
@@ -593,7 +610,7 @@ priv fn take_own_key(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f:
 }
 
 /// What came of the search for a key of the platform.
-priv enum Found { Key(Key), Turn, Nothing }
+priv enum Found { Key(Key), Turn, Again, Nothing }
 
 priv fn wanted_of(r: gateway.server.Reactor, c: gateway.chat.Chat) -> gateway.credentials.Wanted {
     gateway.credentials.Wanted {
@@ -619,7 +636,15 @@ priv fn platform_key(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat) ->
     let failed = c.attempt.run.failed_ids(provider, zone)
     let indexes = c.attempt.run.failed_indexes(provider, zone)
     let states = standings(mut r, rows, gateway.credentials.managed_candidates(rows, found, wanted), wanted.model, limited(c), failed)
-    match gateway.credentials.platform(rows, found, states, c.purse.turns, wanted, r.cfg.hash_secrets[0]) {
+    let way = gateway.credentials.platform(rows, found, states, c.purse.turns, wanted, r.cfg.hash_secrets[0])
+    let looks: u64 = match way {
+        .Row(i) => if states[i].healthy { 1 } else { 2 },
+        .Rotate(_) => 1,
+        .Environment | .EnvironmentOr(_) => 2,
+        .Limited(_) | .Refuse(_) => LAST_LOOK,
+    }
+    if c.purse.looks < looks { return .Again }
+    match move way {
         .Row(i) => stored_key(r, mut c, rows[i], wanted.variant),
         .Rotate(rotation) => {
             c.purse.rotation = .Some(rotation.clone())
@@ -739,6 +764,10 @@ priv fn take_platform_key(mut r: gateway.server.Reactor, mut c: gateway.chat.Cha
             return
         },
         .Turn => if ask_turn(mut r, mut c, f, .Turn) { return },
+        .Again => {
+            look_again(mut r, mut c, f, .PlatformKeysAgain)
+            return
+        },
         .Nothing => if c.stop is .None && c.purse.problem.clone() is .Some(refusal) { gateway.chat.refuse(mut c, refusal) },
     }
     if c.refusal is .None { gateway.chat.stop(mut c, "no key for the provider") }
@@ -765,6 +794,10 @@ priv fn take_platform_key_again(mut r: gateway.server.Reactor, mut c: gateway.ch
     match platform_key(mut r, mut c) {
         .Key(key) => c.attempt.spare = .Some(key.clone()),
         .Turn => if ask_turn(mut r, mut c, f, .RetryTurn) { return },
+        .Again => {
+            look_again(mut r, mut c, f, .RetryPlatformAgain)
+            return
+        },
         .Nothing => {},
     }
     found_again(mut r, mut c, f)
