@@ -14,7 +14,7 @@ export async function whileSwitchingOff<T>(
 	provider: string,
 	keyId: string,
 	request: () => Promise<T>,
-	beforeCommit?: (tx: Pick<typeof db, "select">) => Promise<unknown>,
+	beforeCommit?: (tx: Pick<typeof db, "select" | "update">) => Promise<unknown>,
 ): Promise<T> {
 	const { result } = await db.transaction(async (tx) => {
 		await lockCheckCoverage(tx, provider);

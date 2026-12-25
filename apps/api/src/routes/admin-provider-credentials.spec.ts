@@ -134,6 +134,24 @@ describe("admin provider credentials", () => {
 		expect(res.status).toBe(400);
 	});
 
+	async function linkCarrier(
+		providerId: string,
+		keys: { providerKeyId?: string; pendingProviderKeyId?: string },
+	) {
+		const [{ id }] = await db
+			.insert(tables.providerCompany)
+			.values({ name: "Carrier" })
+			.returning({ id: tables.providerCompany.id });
+		await db.insert(tables.providerClaim).values({
+			providerCompanyId: id,
+			providerId,
+			kind: "catalogue",
+			status: "active",
+			matchedDomain: "example.com",
+			...keys,
+		});
+	}
+
 	async function create(body: Record<string, unknown>) {
 		return await app.request("/admin/provider-credentials", {
 			method: "POST",
@@ -446,6 +464,22 @@ describe("admin provider credentials", () => {
 			});
 		});
 
+		test("does not follow a carrier's key that awaits its approval", async () => {
+			await db
+				.insert(tables.providerKey)
+				.values([
+					row("enterprise-only", "mistral", { audience: ["enterprise"] }),
+					row("waiting", "mistral", { status: "inactive" }),
+				]);
+			const { id, audience } = await added({ provider: "mistral" });
+			expect(audience).toBeNull();
+			await db.delete(tables.providerKey).where(eq(tables.providerKey.id, id));
+			await linkCarrier("mistral", { pendingProviderKeyId: "waiting" });
+			expect((await added({ provider: "mistral" })).audience).toEqual(
+				ALL_KINDS,
+			);
+		});
+
 		test("gets the kinds that are right when it is written", async () => {
 			await db
 				.insert(tables.providerKey)
@@ -521,10 +555,6 @@ describe("admin provider credentials", () => {
 	});
 
 	test("settles the kinds of a carrier's key that is switched on by hand", async () => {
-		await db.insert(tables.providerCompany).values({
-			id: "carrier-company",
-			name: "Carrier",
-		});
 		const every = ["default", "enterprise", "plans"] as const;
 		const row = (
 			id: string,
@@ -545,12 +575,7 @@ describe("admin provider credentials", () => {
 				row("filed", { ...filed, audience: [...every] }),
 				row("approved", { ...filed, audience: [...every] }),
 			]);
-		await db.insert(tables.providerClaim).values({
-			providerCompanyId: "carrier-company",
-			providerId: "mistral",
-			kind: "catalogue",
-			status: "active",
-			matchedDomain: "example.com",
+		await linkCarrier("mistral", {
 			providerKeyId: "approved",
 			pendingProviderKeyId: "filed",
 		});
@@ -865,6 +890,24 @@ describe("admin provider credentials", () => {
 				expect(res.status).toBe(200);
 			},
 		);
+
+		test("does not count the last one while a new one replaces it", async () => {
+			await linkCarrier("openai", { providerKeyId: await add("all") });
+			const replace = async (allowUncheckedRequests: boolean) =>
+				await create({
+					provider: "openai",
+					token: "test-replacement-token",
+					trafficScope: "customer",
+					carrierKey: true,
+					allowUncheckedRequests,
+				});
+			const refused = await replace(false);
+			expect(refused.status).toBe(409);
+			expect(((await refused.json()) as { code: string }).code).toBe(
+				"unchecked_requests",
+			);
+			expect((await replace(true)).status).toBe(201);
+		});
 
 		test("refuses to leave only some kinds unchecked, whatever was confirmed", async () => {
 			const id = await add("all");
@@ -4129,6 +4172,46 @@ describe("managed credential allowed models", () => {
 		});
 		expect(row && readProviderKey(row) === token).toBe(true);
 		expect(JSON.stringify(await updated.json())).not.toContain("obsolete-mask");
+	});
+
+	test("judges a replacement without the credential it retires", async () => {
+		const { providerId } = await createCustomCarrier();
+		const add = async (body: Record<string, unknown>) => {
+			const res = await create({
+				provider: providerId,
+				token: `carrier-${crypto.randomUUID()}`,
+				skipValidation: true,
+				...body,
+			});
+			expect(res.status).toBe(201);
+			return ((await res.json()) as { credential: Credential }).credential;
+		};
+		const linked = await add({ audience: ALL_KINDS });
+		const id = "carrier-old";
+		await db.insert(tables.providerKey).values({
+			id,
+			provider: providerId,
+			managed: true,
+			...encryptProviderKeyForStorage("carrier-old-token", id, null),
+		});
+		expect((await add({ carrierKey: true })).audience).toBeNull();
+
+		// Another save links a key meanwhile: it is that one which is retired.
+		const later = await add({ carrierKey: false, audience: ALL_KINDS });
+		const last = await whileSwitchingOff(
+			providerId,
+			linked.id,
+			async () => await add({ carrierKey: true }),
+			async (tx) =>
+				await tx
+					.update(tables.providerClaim)
+					.set({ providerKeyId: later.id })
+					.where(eq(tables.providerClaim.providerId, providerId)),
+		);
+		expect(last.audience).toBeNull();
+		expect(
+			await db.query.providerKey.findFirst({ where: { id: { eq: later.id } } }),
+		).toMatchObject({ status: "deleted" });
 	});
 
 	test("stores model restrictions for custom carriers", async () => {

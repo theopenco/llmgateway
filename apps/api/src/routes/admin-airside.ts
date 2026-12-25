@@ -88,6 +88,7 @@ import {
 	inArray,
 	isNotNull,
 	isNull,
+	isRemovedProviderKeyStatus,
 	ne,
 	REMOVED_PROVIDER_KEY_STATUSES,
 	sql,
@@ -1160,6 +1161,9 @@ async function promotePendingProviderKey(
 			and(
 				eq(tables.providerClaim.id, claim.id),
 				eq(tables.providerClaim.pendingProviderKeyId, pendingId),
+				claim.providerKeyId
+					? eq(tables.providerClaim.providerKeyId, claim.providerKeyId)
+					: isNull(tables.providerClaim.providerKeyId),
 			),
 		)
 		.returning({ id: tables.providerClaim.id });
@@ -1181,13 +1185,18 @@ async function promotePendingProviderKey(
 		.where(eq(tables.providerKey.id, pendingId))
 		.for("update")
 		.$withCache(false);
+	if (!pending || isRemovedProviderKeyStatus(pending.status)) {
+		throw new HTTPException(409, {
+			message: "The provider key was deleted in the meantime — reload.",
+		});
+	}
 	// A carrier picks no kinds, so its key gets the default of the provider as
 	// it is now. Kinds an admin picked meanwhile stay.
 	await tx
 		.update(tables.providerKey)
 		.set({
 			status: "active",
-			...(pending && picksNoKinds(pending)
+			...(picksNoKinds(pending)
 				? { audience: await defaultAudience(tx, claim.providerId, pendingId) }
 				: {}),
 		})

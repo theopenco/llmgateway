@@ -10,6 +10,10 @@ interface SelectionKey {
 	allowedModels?: readonly string[] | null;
 	/** Requests the gateway skips the key for before it looks at the kinds. */
 	skippedFor?: readonly string[];
+	/** The key a carrier's claim points at. */
+	carrierKey?: boolean;
+	/** A carrier's key that awaits its approval, which settles its kinds. */
+	kindsUnsettled?: boolean;
 }
 
 /**
@@ -44,15 +48,22 @@ function isShared(key: SelectionKey): boolean {
  * Providers where a key without a list follows the old rule, as the API's
  * `defaultAudience` decides: one of their shared keys has no list, and active
  * lists do not hold enterprise and DevPass for everything it serves yet. Input
- * is all keys not deleted.
+ * is all keys not deleted. A carrier's key that awaits its approval does not
+ * count, nor does its current one for a new key that replaces it.
  */
 export function oldKindRuleProviders(
 	keys: readonly (SelectionKey & {
 		status: string | null;
 		skippedFor: readonly string[];
 	})[],
+	replacesCarrierKey = false,
 ): Set<string> {
-	const shared = keys.filter(isShared);
+	const shared = keys.filter(
+		(key) =>
+			isShared(key) &&
+			!key.kindsUnsettled &&
+			!(replacesCarrierKey && key.carrierKey),
+	);
 	const standsIn = (listed: (typeof keys)[number]) =>
 		!listed.allowedModels?.length &&
 		listed.skippedFor.every((requests) =>

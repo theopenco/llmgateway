@@ -162,6 +162,13 @@ describe("provider key selection positions", () => {
 		expect(providersOf(old, listed)).toBe(0);
 		expect(providersOf(listed)).toBe(0);
 		expect(providersOf({ ...old, trafficScope: "internal" })).toBe(0);
+		// A carrier's key that awaits its approval has no kinds yet.
+		const waiting = { ...old, status: "inactive", kindsUnsettled: true };
+		expect(providersOf(waiting, { ...listed, audience: ["plans"] })).toBe(0);
+		// A new key that replaces the carrier's does not count that one.
+		const replaced = [old, { ...listed, carrierKey: true }];
+		expect(oldKindRuleProviders(replaced).size).toBe(0);
+		expect(oldKindRuleProviders(replaced, true).size).toBe(1);
 	});
 	test("numbers and pools dedicated keys apart from shared ones", () => {
 		const dedicated = { dedicatedOrganizations: [{ id: "org" }] };

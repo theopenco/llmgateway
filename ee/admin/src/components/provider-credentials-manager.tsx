@@ -1025,6 +1025,10 @@ export function ProviderCredentialsManager({
 		() => oldKindRuleProviders(liveCredentials),
 		[liveCredentials],
 	);
+	const oldRuleProvidersOnReplace = useMemo(
+		() => oldKindRuleProviders(liveCredentials, true),
+		[liveCredentials],
+	);
 
 	const regionsInUse = useMemo(
 		() =>
@@ -1680,6 +1684,7 @@ export function ProviderCredentialsManager({
 					catalog={catalog}
 					credentialCounts={credentialCounts}
 					oldRuleProviders={oldRuleProviders}
+					oldRuleProvidersOnReplace={oldRuleProvidersOnReplace}
 					regionsInUse={regionsInUse}
 					onClose={() => setCreating(false)}
 					saving={createMutation.isPending}
@@ -2036,6 +2041,7 @@ function CredentialDialog({
 	catalogEntry,
 	credentialCounts,
 	oldRuleProviders,
+	oldRuleProvidersOnReplace = oldRuleProviders,
 	regionsInUse,
 	onClose,
 	onSubmit,
@@ -2050,6 +2056,8 @@ function CredentialDialog({
 	credentialCounts: Map<string, VariantCounts>;
 	/** Providers where a credential without a list follows the old kind rule. */
 	oldRuleProviders: ReadonlySet<string>;
+	/** The same once a new credential has replaced the carrier's. */
+	oldRuleProvidersOnReplace?: ReadonlySet<string>;
 	/** Provider/region pairs already claimed, for annotating the region options. */
 	regionsInUse: { provider: string; region: string | null }[];
 	onClose: () => void;
@@ -2068,8 +2076,11 @@ function CredentialDialog({
 	const [comment, setComment] = useState(credential?.comment ?? "");
 	const [kinds, setKinds] = useState<Variant[]>(reachableKinds(credential));
 	const [kindsChanged, setKindsChanged] = useState(false);
+	const [carrierKey, setCarrierKey] = useState(true);
 	// A credential without a list joins the rule of its provider.
-	const providerHasOldRule = oldRuleProviders.has(provider);
+	const providerHasOldRule = (
+		carrierKey ? oldRuleProvidersOnReplace : oldRuleProviders
+	).has(provider);
 	const canKeepOldKindRule =
 		(!credential?.audience || credential.kindsUnsettled) &&
 		(providerHasOldRule ||
@@ -2111,7 +2122,6 @@ function CredentialDialog({
 	// upstream request to re-learn what we know. Unchecking forces the check —
 	// worth it when the token, config or region changes.
 	const [skipValidation, setSkipValidation] = useState(isEdit);
-	const [carrierKey, setCarrierKey] = useState(true);
 	const [dedicatedOrganizations, setDedicatedOrganizations] = useState<
 		DedicatedOrganization[]
 	>(credential?.dedicatedOrganizations ?? []);
@@ -2432,7 +2442,11 @@ function CredentialDialog({
 			provider,
 			token,
 			comment,
-			audience: takesKinds && !keepsOldKindRule ? kinds : undefined,
+			// Kinds nobody picked are worked out by the API as it saves.
+			audience:
+				takesKinds && !keepsOldKindRule && (isEdit || kindsChanged)
+					? kinds
+					: undefined,
 			selectionStrategy,
 			region: effectiveRegion,
 			status,

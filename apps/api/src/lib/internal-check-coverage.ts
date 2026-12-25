@@ -192,7 +192,8 @@ export async function lockCheckCoverage(
  * Why a credential change must not go through unconfirmed: it takes away the
  * last credential the content filter can check requests with, and the filter
  * fails open. Null when it does not. `next` is the credential after the
- * change, null when it is deleted. Throws a 409 for a change that leaves only
+ * change, null when it is deleted; `replacedId` one the same change retires.
+ * Throws a 409 for a change that leaves only
  * some kinds of organizations unchecked: that one cannot be confirmed.
  */
 export async function findUncheckedRequestsRisk(
@@ -201,13 +202,14 @@ export async function findUncheckedRequestsRisk(
 	provider: string,
 	id: string,
 	next: CoverageKey | null,
+	replacedId?: string | null,
 ): Promise<string | null> {
 	const used: string[] = contentFilterProviders(settings);
 	if (!used.includes(provider)) {
 		return null;
 	}
 	const { keys, hasEnvKey } = await loadCoverage(executor, provider);
-	const others = keys.filter((key) => key.id !== id);
+	const others = keys.filter((key) => key.id !== id && key.id !== replacedId);
 	const { gap, losesAll } = judgeCoverageChange(
 		keys,
 		next ? [...others, next] : others,

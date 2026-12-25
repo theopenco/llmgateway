@@ -16,9 +16,10 @@ import {
 	PROVIDER_KEY_VARIANTS,
 } from "@/lib/internal-check-coverage.js";
 import {
+	awaitsKinds,
 	defaultAudience,
 	listsEveryKind,
-	picksNoKinds,
+	pendingCarrierKeyIds,
 	SKIPPED_REQUESTS,
 	skippedRequests,
 	takesAudience,
@@ -96,7 +97,6 @@ import {
 	gte,
 	deletedProviderKeyStatus,
 	inArray,
-	isNotNull,
 	isRemovedProviderKeyStatus,
 	lt,
 	notInArray,
@@ -458,7 +458,7 @@ async function loadCredentialContext(
 ): Promise<CredentialContext> {
 	const [carrierKeyIds, pendingIds, organizations] = await Promise.all([
 		linkedCarrierKeyIds(),
-		pendingCarrierKeyIds(),
+		pendingCarrierKeyIds(db),
 		findDedicatedOrganizations([
 			...new Set(rows.flatMap((row) => row.dedicatedOrganizationIds ?? [])),
 		]),
@@ -530,6 +530,7 @@ async function findRiskBeforeWrite(
 	provider: string,
 	id: string,
 	next: CoverageKey | null,
+	replacedId?: string | null,
 ): Promise<string | null> {
 	await lockCheckCoverage(tx, provider);
 	return await findUncheckedRequestsRisk(
@@ -538,6 +539,7 @@ async function findRiskBeforeWrite(
 		provider,
 		id,
 		next,
+		replacedId,
 	);
 }
 
@@ -665,10 +667,7 @@ function toCredential(row: CredentialRow, context: CredentialContext) {
 		comment: row.comment,
 		variant: row.variant,
 		audience: row.audience,
-		kindsUnsettled:
-			context.pendingCarrierKeyIds.has(row.id) &&
-			row.status === "inactive" &&
-			picksNoKinds(row),
+		kindsUnsettled: awaitsKinds(row, context.pendingCarrierKeyIds),
 		skippedFor: skippedRequests(row),
 		selectionStrategy: row.selectionStrategy,
 		region: row.region,
@@ -848,8 +847,11 @@ function isCredentialTestEnv(): boolean {
 
 /** The active custom-carrier registration for a non-catalogue provider id,
  *  if any — these accept managed credentials like catalogue providers do. */
-async function findActiveCustomCarrier(providerId: string) {
-	return await db.query.providerClaim.findFirst({
+async function findActiveCustomCarrier(
+	providerId: string,
+	executor: Pick<typeof db, "query"> = db,
+) {
+	return await executor.query.providerClaim.findFirst({
 		where: {
 			providerId: { eq: providerId },
 			status: { eq: "active" },
@@ -868,18 +870,6 @@ async function linkedCarrierKeyIds(): Promise<Set<string>> {
 			claim.providerKeyId ? [claim.providerKeyId] : [],
 		),
 	);
-}
-
-/** Credentials a carrier filed that still await their approval. */
-async function pendingCarrierKeyIds(
-	executor: Pick<typeof db, "select"> = db,
-): Promise<Set<string>> {
-	const { pendingProviderKeyId } = tables.providerClaim;
-	const claims = await executor
-		.select({ id: pendingProviderKeyId })
-		.from(tables.providerClaim)
-		.where(isNotNull(pendingProviderKeyId));
-	return new Set(claims.flatMap(({ id }) => id ?? []));
 }
 
 interface CustomCarrierTarget {
@@ -2734,10 +2724,11 @@ adminProviderCredentials.openapi(createCredential, async (c) => {
 	// leave the filter without a credential.
 	const credentialToAdd = async (
 		executor: Pick<typeof db, "select">,
+		...replacedIds: string[]
 	): Promise<CoverageKey> => {
 		const audience = takesAudience({ dedicatedOrganizationIds, trafficScope })
 			? (submittedAudience ??
-				(await defaultAudience(executor, body.provider, id)))
+				(await defaultAudience(executor, body.provider, id, ...replacedIds)))
 			: null;
 		return {
 			id,
@@ -2774,15 +2765,23 @@ adminProviderCredentials.openapi(createCredential, async (c) => {
 		);
 	}
 
-	const carrier =
-		body.provider === "custom"
-			? undefined
-			: await findActiveCustomCarrier(body.provider);
 	const result = await writeCredential(async (tx) => {
 		await lockCheckCoverage(tx, body.provider);
-		// Again under the lock: the other credentials may have changed since.
-		const next = await credentialToAdd(tx);
-		const risk = await findRiskBeforeWrite(tx, body.provider, id, next);
+		// Read under the lock, and the kinds again: another save may have linked
+		// or changed a credential since.
+		const carrier =
+			body.provider === "custom"
+				? undefined
+				: await findActiveCustomCarrier(body.provider, tx);
+		const replacedId = body.carrierKey ? carrier?.providerKeyId : null;
+		const next = await credentialToAdd(tx, ...(replacedId ? [replacedId] : []));
+		const risk = await findRiskBeforeWrite(
+			tx,
+			body.provider,
+			id,
+			next,
+			replacedId,
+		);
 		if (risk && !body.allowUncheckedRequests) {
 			return { refused: risk };
 		}
@@ -3192,9 +3191,7 @@ adminProviderCredentials.openapi(updateCredential, async (c) => {
 			submittedAudience ||
 			!takesAudience(current) ||
 			(next.status === "active" &&
-				current.status !== "active" &&
-				picksNoKinds(current) &&
-				(await pendingCarrierKeyIds(tx)).has(id))
+				awaitsKinds(current, await pendingCarrierKeyIds(tx)))
 		) {
 			// One that joins the shared fleet serves what a new one does, and so
 			// does a carrier's key put into service here, not by its approval.

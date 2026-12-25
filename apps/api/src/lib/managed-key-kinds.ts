@@ -5,7 +5,7 @@ import {
 import {
 	and,
 	eq,
-	ne,
+	isNotNull,
 	notInArray,
 	REMOVED_PROVIDER_KEY_STATUSES,
 	tables,
@@ -47,6 +47,29 @@ export function picksNoKinds(
 	);
 }
 
+/** Credentials a carrier filed that still await their approval. */
+export async function pendingCarrierKeyIds(
+	executor: Pick<typeof db, "select">,
+): Promise<Set<string>> {
+	const { pendingProviderKeyId } = tables.providerClaim;
+	const claims = await executor
+		.select({ id: pendingProviderKeyId })
+		.from(tables.providerClaim)
+		.where(isNotNull(pendingProviderKeyId));
+	return new Set(claims.flatMap(({ id }) => id ?? []));
+}
+
+/** Its kinds are settled when it goes into service: nobody picked them yet. */
+export function awaitsKinds(
+	key: Pick<ProviderKeyRow, "id" | "status"> &
+		Parameters<typeof picksNoKinds>[0],
+	pendingIds: ReadonlySet<string>,
+): boolean {
+	return (
+		pendingIds.has(key.id) && key.status === "inactive" && picksNoKinds(key)
+	);
+}
+
 export const SKIPPED_REQUESTS = ["eu", "service_tier"] as const;
 
 /**
@@ -75,16 +98,20 @@ export function skippedRequests(
  * credentials for every model list those, the old ones have lost them anyway,
  * and a peer would serve pay as you go only. A list does not count while an old
  * one still serves what it is skipped for: other models, the EU gateway, or flex
- * and priority requests. Call it with `lockCheckCoverage` held.
+ * and priority requests. A carrier's key that awaits its approval does not count.
+ * Leave out the credential itself and one it replaces. Call it with
+ * `lockCheckCoverage` held.
  */
 export async function defaultAudience(
 	executor: Pick<typeof db, "select">,
 	provider: string,
-	id: string,
+	...leftOut: string[]
 ): Promise<ProviderKeyVariant[] | null> {
 	// Uncached: callers read their own writes inside a transaction.
 	const others = await executor
 		.select({
+			id: tables.providerKey.id,
+			variant: tables.providerKey.variant,
 			audience: tables.providerKey.audience,
 			status: tables.providerKey.status,
 			dedicatedOrganizationIds: tables.providerKey.dedicatedOrganizationIds,
@@ -98,7 +125,7 @@ export async function defaultAudience(
 		.from(tables.providerKey)
 		.where(
 			and(
-				ne(tables.providerKey.id, id),
+				notInArray(tables.providerKey.id, leftOut),
 				eq(tables.providerKey.managed, true),
 				eq(tables.providerKey.provider, provider),
 				notInArray(tables.providerKey.status, [
@@ -107,7 +134,10 @@ export async function defaultAudience(
 			),
 		)
 		.$withCache(false);
-	const shared = others.filter(takesAudience);
+	const pendingIds = await pendingCarrierKeyIds(executor);
+	const shared = others.filter(
+		(key) => takesAudience(key) && !awaitsKinds(key, pendingIds),
+	);
 	const unconverted = shared
 		.filter((key) => !key.audience)
 		.map(skippedRequests);

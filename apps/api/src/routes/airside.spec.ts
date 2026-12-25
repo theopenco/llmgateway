@@ -641,6 +641,8 @@ describe("airside provider portal", () => {
 					"kinds-replaced-list",
 					"kinds-picked",
 					"kinds-locked",
+					"kinds-relinked",
+					"kinds-discarded",
 				]),
 			);
 		await deleteAll();
@@ -4667,6 +4669,8 @@ describe("airside provider portal", () => {
 				submitted?: Audience;
 				replaced?: Audience;
 				switchingOff?: string;
+				/** What the save that holds the lock does to the claim or its key. */
+				meanwhile?: Parameters<typeof whileSwitchingOff>[3];
 			} = {},
 		) => {
 			await db
@@ -4715,8 +4719,16 @@ describe("airside provider portal", () => {
 					json(cookie, {}),
 				);
 			const res = options.switchingOff
-				? await whileSwitchingOff(providerId, options.switchingOff, send)
+				? await whileSwitchingOff(
+						providerId,
+						options.switchingOff,
+						send,
+						options.meanwhile,
+					)
 				: await send();
+			if (options.meanwhile) {
+				return res.status;
+			}
 			expect(res.status).toBe(200);
 			const key = await db.query.providerKey.findFirst({
 				where: { id: { eq: pendingId } },
@@ -4755,6 +4767,34 @@ describe("airside provider portal", () => {
 				{ switchingOff: "kinds-locked-1" },
 			),
 		).toBeNull();
+		// An admin sets another key meanwhile: approving would leave that one in
+		// service, unlinked and counted.
+		expect(
+			await approve(
+				"kinds-relinked",
+				[{ audience: null }, { audience: [...everyKind] }],
+				{
+					replaced: [...everyKind],
+					switchingOff: "kinds-relinked-replaced",
+					meanwhile: async (tx) =>
+						await tx
+							.update(tables.providerClaim)
+							.set({ providerKeyId: "kinds-relinked-1" })
+							.where(eq(tables.providerClaim.providerId, "kinds-relinked")),
+				},
+			),
+		).toBe(409);
+		// Or deletes the filed key: approving would put it back into service.
+		expect(
+			await approve("kinds-discarded", [{ audience: null }], {
+				switchingOff: "kinds-discarded-0",
+				meanwhile: async (tx) =>
+					await tx
+						.update(tables.providerKey)
+						.set({ status: "deleted" })
+						.where(eq(tables.providerKey.id, "kinds-discarded-pending")),
+			}),
+		).toBe(409);
 	});
 
 	it("preserves catalogue-owned credentials and identity after removal and revocation", async () => {
