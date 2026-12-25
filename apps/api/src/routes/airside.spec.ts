@@ -7426,6 +7426,108 @@ describe("airside provider portal", () => {
 		expect(remaining.map((k) => k.id)).toEqual([pending.id]);
 	});
 
+	it.each([
+		{
+			first: "approval",
+			approval: 200,
+			filing: 409,
+			after: { serving: "deleted", filed: "active", refiled: "deleted" },
+			linked: "filed",
+			pending: null,
+		},
+		{
+			first: "filing",
+			approval: 409,
+			filing: 200,
+			after: { serving: "active", filed: "deleted", refiled: "inactive" },
+			linked: "serving",
+			pending: "refiled",
+		},
+	])(
+		"refuses the later one when a key is approved while the carrier files another ($first first)",
+		async ({ first, approval, filing, after, linked, pending }) => {
+			const { company, claim } = await approvedCarrier();
+			stubCarrierUpstream(
+				new Set(["sk-sky-serving", "sk-sky-filed", "sk-sky-refiled"]),
+			);
+			const file = async (apiKey: string) =>
+				await app.request(
+					`/airside/claims/${claim.id}/provider-key`,
+					json(cookie, { apiKey }, "PUT"),
+				);
+			const approve = async () =>
+				await app.request(
+					`/admin/airside/claims/${claim.id}/provider-key/approve`,
+					json(cookie),
+				);
+			const { model } = await (
+				await createModel(
+					cookie,
+					company.id,
+					sky("sky-large", "sk-sky-serving"),
+				)
+			).json();
+			await app.request(
+				`/admin/airside/filings/${model.pendingFiling.id}/approve`,
+				json(cookie),
+			);
+			expect((await file("sk-sky-filed")).status).toBe(200);
+
+			// Both queue for the claim, in this order, until it is let go.
+			const { running } = await db.transaction(async (tx) => {
+				await tx
+					.select({ id: tables.providerClaim.id })
+					.from(tables.providerClaim)
+					.where(eq(tables.providerClaim.id, claim.id))
+					.for("update")
+					.$withCache(false);
+				const waiting = async (count: number) =>
+					await vi.waitUntil(
+						async () => {
+							// Not on `tx`: a transaction keeps the first list it reads.
+							const { rows } = await db.execute<{ pid: number }>(
+								sql`SELECT pid FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'`,
+							);
+							return rows.length === count;
+						},
+						{ timeout: 5000, interval: 20 },
+					);
+				const refile = async () => await file("sk-sky-refiled");
+				const approving = first === "approval" ? approve() : undefined;
+				const filingAgain = first === "filing" ? refile() : undefined;
+				await waiting(1);
+				const both = [approving ?? approve(), filingAgain ?? refile()];
+				await waiting(2);
+				// Wrapped, so the transaction does not wait for them.
+				return { running: both };
+			});
+			const responses = await Promise.all(running);
+			expect(responses.map((response) => response.status)).toEqual([
+				approval,
+				filing,
+			]);
+
+			const keys = await db.query.providerKey.findMany({
+				where: { provider: { eq: "acme-sky" } },
+			});
+			const byName = new Map(
+				keys.map((key) => [readProviderKey(key).replace("sk-sky-", ""), key]),
+			);
+			expect(
+				Object.fromEntries(
+					[...byName].map(([name, key]) => [name, key.status]),
+				),
+			).toEqual(after);
+			const saved = await db.query.providerClaim.findFirst({
+				where: { id: { eq: claim.id } },
+			});
+			expect(saved).toMatchObject({
+				providerKeyId: byName.get(linked)!.id,
+				pendingProviderKeyId: pending ? byName.get(pending)!.id : null,
+			});
+		},
+	);
+
 	it("smoke-tests a replacement provider key against a listing in service", async () => {
 		const { company, claim } = await approvedCarrier();
 		const upstream = stubCarrierUpstream(
