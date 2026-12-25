@@ -26,6 +26,7 @@ import {
 	type LiveUsage,
 	type LiveUsageIncrement,
 } from "./live-pricing.js";
+import { getRealtimeCreditBalance } from "./preflight.js";
 import { logRealtimeTurnDenial } from "./turn-denial-log.js";
 import { getRealtimeUpstreamModel } from "./upstream-model.js";
 
@@ -45,6 +46,10 @@ const backpressureTimeoutMs = () =>
 	Number(process.env.REALTIME_BACKPRESSURE_TIMEOUT_MS) || 30_000;
 const pingIntervalMs = () =>
 	Number(process.env.REALTIME_PING_INTERVAL_MS) || 15_000;
+/** The gates run on their own too: usage reports come at the provider's pace. */
+const GATE_INTERVAL_MS = 5000;
+/** A session ends once its account could not be read for this long. */
+const MAX_UNREAD_ACCOUNT_MS = 30_000;
 
 /**
  * Client events the gateway forwards once the session has started. Anything
@@ -147,6 +152,10 @@ export class LiveProxySession {
 	private bytesIn = 0;
 	private bytesOut = 0;
 	private sessionSpend = new Decimal(0);
+	/** Charges not checked against the rate limit yet. */
+	private uncheckedCharges = 0;
+	/** When the gates last read the account. */
+	private accountReadAt = Date.now();
 
 	private startSent = false;
 	/** Wall-clock time of session.started; null until the session runs. */
@@ -274,6 +283,19 @@ export class LiveProxySession {
 			setInterval(() => {
 				void renewRealtimeLease(this.lease);
 			}, LEASE_HEARTBEAT_INTERVAL_MS),
+		);
+		this.timers.push(
+			setInterval(() => {
+				// Here, because a check that hangs never gets to its end.
+				if (Date.now() - this.accountReadAt > MAX_UNREAD_ACCOUNT_MS) {
+					this.refuse(
+						"gate_unavailable",
+						"Unable to verify account state. Reconnect to start a new session.",
+					);
+					return;
+				}
+				this.runGates();
+			}, GATE_INTERVAL_MS),
 		);
 	}
 
@@ -495,21 +517,29 @@ export class LiveProxySession {
 			this.shutdown(pending.code, pending.reason);
 			return;
 		}
-		if (event.type === "session.usage.updated" && !this.gateRunning) {
-			// Off the upstream queue, so the account reads never stall audio.
-			this.gateRunning = true;
-			void this.enforceLimits()
-				.catch((error: unknown) => {
-					logger.error(
-						"Live post-billing gate failed; closing session",
-						error as Error,
-					);
-					this.endSession(1011, "internal_error");
-				})
-				.finally(() => {
-					this.gateRunning = false;
-				});
+		if (event.type === "session.usage.updated") {
+			this.uncheckedCharges++;
+			this.runGates();
 		}
+	}
+
+	/** Off the upstream queue, so the account reads never stall audio. */
+	private runGates(): void {
+		if (this.gateRunning) {
+			return;
+		}
+		this.gateRunning = true;
+		void this.enforceLimits()
+			.catch((error: unknown) => {
+				logger.error(
+					"Live account gate failed; closing session",
+					error as Error,
+				);
+				this.endSession(1011, "internal_error");
+			})
+			.finally(() => {
+				this.gateRunning = false;
+			});
 	}
 
 	/**
@@ -581,7 +611,7 @@ export class LiveProxySession {
 
 	/**
 	 * Re-run the account gates after each charge. Live bills for as long as
-	 * the session is open, so every failure ends it.
+	 * the session is open, so every failure ends it. A timer runs them too.
 	 */
 	private async enforceLimits(): Promise<void> {
 		if (this.finalized || this.pendingClose) {
@@ -607,11 +637,18 @@ export class LiveProxySession {
 			return;
 		}
 		if (this.preflight.usedMode === "credits") {
-			const available = await availableCredits(
-				this.preflight.project.organizationId,
-				authorization.organization,
-			);
-			if (available !== null && available.lessThanOrEqualTo(0)) {
+			// Between charges the balance is enough: it follows within seconds, and
+			// what is not settled yet takes a read of the log.
+			const available = this.uncheckedCharges
+				? await availableCredits(
+						this.preflight.project.organizationId,
+						authorization.organization,
+					)
+				: getRealtimeCreditBalance(authorization.organization);
+			if (available === null) {
+				return;
+			}
+			if (available.lessThanOrEqualTo(0)) {
 				this.refuse(
 					"insufficient_credits",
 					"Organization has insufficient credits to continue this session.",
@@ -619,20 +656,29 @@ export class LiveProxySession {
 				return;
 			}
 		}
-		const rateLimit = await checkProviderRateLimit(
-			this.preflight.project.organizationId,
-			this.preflight.match.mapping.providerId,
-			this.preflight.match.modelId,
-		);
-		if (!rateLimit.allowed) {
-			this.refuse(
-				"rate_limit_exceeded",
-				`Provider rate limit exceeded${rateLimit.retryAfter ? `; retry after ${rateLimit.retryAfter}s` : ""}.`,
+		this.accountReadAt = Date.now();
+		// Each charge counts as one request. Between charges a session makes none.
+		while (this.uncheckedCharges > 0 && !this.finalized && !this.pendingClose) {
+			this.uncheckedCharges--;
+			const rateLimit = await checkProviderRateLimit(
+				this.preflight.project.organizationId,
+				this.preflight.match.mapping.providerId,
+				this.preflight.match.modelId,
 			);
+			if (!rateLimit.allowed) {
+				this.refuse(
+					"rate_limit_exceeded",
+					`Provider rate limit exceeded${rateLimit.retryAfter ? `; retry after ${rateLimit.retryAfter}s` : ""}.`,
+				);
+				return;
+			}
 		}
 	}
 
 	private refuse(code: string, message: string): void {
+		if (this.finalized || this.pendingClose) {
+			return;
+		}
 		this.sendError(code, message);
 		void logRealtimeTurnDenial({
 			gatewayToken: this.gatewayToken,
