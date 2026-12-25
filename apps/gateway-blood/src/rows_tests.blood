@@ -108,7 +108,7 @@ test "every column is refused, deferred, used or proven harmless" {
             assert used || "$name ${changed.len()}" == "$name 0"
         }
         assert deferred == DEFERRED
-        assert checked == 210
+        assert checked == 211
     }
 }
 

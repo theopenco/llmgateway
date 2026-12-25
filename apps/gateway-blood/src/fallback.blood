@@ -36,6 +36,8 @@ pub fn send(mut r: gateway.server.Reactor, f: u64) needs { std.sys.Net, std.sys.
     r.flights[f].is_last = !r.conns[c].keep
     r.links[l].tx.push_bytes(request[..line])
     r.links[l].tx.push_str(r.flights[f].ids)
+    // The TypeScript gateway sends some organizations' requests here and must not send this one back.
+    r.links[l].tx.push_str("${gateway.chat.PASSED_ON}: blood\r\n")
     r.links[l].tx.push_bytes(request[line..])
     r.links[l].ends = r.conns[c].is_half
     if !gateway.server.send_link(mut r, l) {

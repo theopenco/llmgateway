@@ -254,6 +254,8 @@ priv struct Heads {
 
 priv const SESSION_HEADERS: [str; 4] = ["x-session-id", "x-session-affinity", "session_id", "session-id"]
 priv const CUSTOM_PREFIX: str = "x-llmgateway-"
+/// Set by this gateway on what it passes on, so it is nothing the caller says about the request.
+pub const PASSED_ON: str = "x-llmgateway-passed-on"
 
 priv fn is(name: [u8], want: str) -> bool {
     name.len() == want.len() && std.bytes.eq_ignore_ascii_case(name, 0, name.len(), want)
@@ -311,7 +313,7 @@ priv fn read_heads(rx: [u8], head: http.RequestHead, client_ip_header: str) -> H
                 once(mut h.other_title, span, mut h.defers)
             } else if gateway.chat_request.header_defers(name) {
                 if !is(name, "content-encoding") || !is(rx[from..to], "identity") { h.defers = true }
-            } else if name.len() >= CUSTOM_PREFIX.len() && is(name[..CUSTOM_PREFIX.len()], CUSTOM_PREFIX) {
+            } else if name.len() >= CUSTOM_PREFIX.len() && is(name[..CUSTOM_PREFIX.len()], CUSTOM_PREFIX) && !is(name, PASSED_ON) {
                 let start = at + CUSTOM_PREFIX.len()
                 h.custom.push((std.bytes.Span { off: start.to_u32(), len: (colon - start).to_u32() }, span))
             }

@@ -7,7 +7,7 @@ namespace gateway.rows
 
 const API_KEY_COLUMNS: [str; 22] = gateway.queries.API_KEY_COLUMNS
 const PROJECT_COLUMNS: [str; 26] = gateway.queries.PROJECT_COLUMNS
-const ORGANIZATION_COLUMNS: [str; 97] = gateway.queries.ORGANIZATION_COLUMNS
+const ORGANIZATION_COLUMNS: [str; 98] = gateway.queries.ORGANIZATION_COLUMNS
 
 pub enum Read<T> {
     Plain(T),
