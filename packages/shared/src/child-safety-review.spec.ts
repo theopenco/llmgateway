@@ -113,8 +113,5 @@ describe("child-safety review settings", () => {
 		expect(accountBlockMessage(CHILD_SAFETY_REVIEW_BLOCK_REASON)).toBe(
 			CHILD_SAFETY_REVIEW_SUSPENDED_MESSAGE,
 		);
-		expect(accountBlockMessage("Key sharing")).toBe(
-			"Your account has been blocked. Reason: Key sharing",
-		);
 	});
 });

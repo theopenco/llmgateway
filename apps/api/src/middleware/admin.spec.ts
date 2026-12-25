@@ -193,6 +193,21 @@ describe("isAdminRequestAllowed", () => {
 			}
 		},
 	);
+	test.each(["support", "viewer"] as const)(
+		"%s cannot read block notes, sign-in flags or their settings",
+		(role) => {
+			for (const path of [
+				"/organizations/o1/notes",
+				"/organizations/o1/unblock-preview",
+				"/sign-in-flags",
+				"/sign-in-flags/f1/review",
+				"/settings/sign-in-records",
+				"/settings/blocked-address-flag",
+			]) {
+				expect(isAdminRequestAllowed(role, "GET", path), path).toBe(false);
+			}
+		},
+	);
 	test("support can refund but cannot read platform financials", () => {
 		expect(isAdminRequestAllowed("support", "POST", "/devpass/o1/refund")).toBe(
 			true,

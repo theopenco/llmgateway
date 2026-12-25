@@ -1,4 +1,4 @@
-import { getUserProjectIds } from "@llmgateway/actions";
+import { getApiKeyScope, getUserProjectIds } from "@llmgateway/actions";
 import { db } from "@llmgateway/db";
 
 export {
@@ -31,6 +31,26 @@ export async function userHasProjectAccess(
 ): Promise<boolean> {
 	const projectIds = await getUserProjectIds(userId);
 	return projectIds.includes(projectId);
+}
+
+/**
+ * Check whether a user may read one request, its payload and generated media
+ * included. The user needs access to its project, and a developer reads only
+ * the requests of keys they created.
+ */
+export async function userCanReadRequest(
+	userId: string,
+	request: { projectId: string; apiKeyId: string },
+): Promise<boolean> {
+	const { projectId, apiKeyId } = request;
+	if (!(await userHasProjectAccess(userId, projectId))) {
+		return false;
+	}
+	const scope = await getApiKeyScope(userId, [projectId]);
+	return (
+		!scope.restrictedProjectIds.includes(projectId) ||
+		scope.ownApiKeyIds.includes(apiKeyId)
+	);
 }
 
 /**

@@ -25,6 +25,7 @@ import {
 	findProjectById,
 } from "@/lib/cached-queries.js";
 import { isZeroDataRetentionEnabled } from "@/lib/compliance.js";
+import { setRetryAfter } from "@/lib/error-response.js";
 import { parseApiToken } from "@/lib/extract-api-token.js";
 import { getAuthenticatedReadAccess } from "@/lib/gateway-read-access.js";
 import { internalPrincipalHeaders } from "@/lib/internal-principal-headers.js";
@@ -1263,17 +1264,19 @@ export async function mcpHandler(c: Context): Promise<Response> {
 			await assertMemberProjectAccess(apiKeyRecord, mcpProject.organizationId);
 		}
 	} catch (error) {
-		// Preserve project-access denials as 403 rather than invalid-key errors.
-		const status = error instanceof HTTPException ? error.status : 401;
+		// A refusal keeps its status. Anything else is a failed read of ours, which
+		// says nothing about the key.
+		const status = error instanceof HTTPException ? error.status : 503;
+		setRetryAfter(c, error instanceof HTTPException ? error.cause : error);
 		return c.json(
 			{
 				jsonrpc: "2.0",
 				error: {
-					code: -32001,
+					code: status < 500 ? -32001 : -32603,
 					message:
 						error instanceof HTTPException
 							? error.message
-							: "LLMGateway API key cannot be used.",
+							: "Unable to verify this API key. Please retry shortly.",
 				},
 				id: null,
 			},

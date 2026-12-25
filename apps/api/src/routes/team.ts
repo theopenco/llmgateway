@@ -29,7 +29,10 @@ import {
 	saveMemberBudget,
 } from "@/lib/member-budgets.js";
 import { recordMemberRemoval } from "@/lib/member-removals.js";
-import { revokeMemberApiKeys } from "@/lib/revoke-member-api-keys.js";
+import {
+	evictMemberAccess,
+	revokeMemberApiKeys,
+} from "@/lib/revoke-member-api-keys.js";
 import { resolveSeatLimit } from "@/lib/seat-limit.js";
 import { recomputeUserTeam } from "@/lib/sso-teams.js";
 import { createRoute } from "@/utils/create-route.js";
@@ -40,7 +43,9 @@ import {
 	and,
 	cdb,
 	db,
+	drizzleCache,
 	eq,
+	getTableName,
 	tables,
 	type OrgDefaultDeveloperBudget,
 } from "@llmgateway/db";
@@ -1014,7 +1019,7 @@ team.openapi(updateMember, async (c) => {
 		}
 	}
 
-	const updatedMember = await cdb.transaction(async (tx) => {
+	const updatedMember = await db.transaction(async (tx) => {
 		const [member] = await tx
 			.update(tables.userOrganization)
 			.set({
@@ -1036,6 +1041,13 @@ team.openapi(updateMember, async (c) => {
 			tx,
 		);
 		return member;
+	});
+	// After the commit: until then the gateway can cache the old grants again.
+	await drizzleCache.onMutate({
+		tables: [
+			getTableName(tables.userOrganization),
+			getTableName(tables.userProject),
+		],
 	});
 
 	// A demoted member starts team-less; pick up the SCIM-mapped or default
@@ -1451,11 +1463,9 @@ team.openapi(removeMember, async (c) => {
 		await tx
 			.delete(tables.userOrganization)
 			.where(eq(tables.userOrganization.id, memberId));
+		await revokeMemberApiKeys(tx, targetMember.userId, organizationId);
 	});
-
-	// Revoke the removed member's API keys so their access actually stops; the
-	// gateway does not re-check org membership on each request.
-	await revokeMemberApiKeys(targetMember.userId, organizationId);
+	await evictMemberAccess();
 
 	await logAuditEvent({
 		organizationId,

@@ -37,7 +37,6 @@ import { Separator } from "@/components/ui/separator";
 import { SidebarProvider, SidebarTrigger } from "@/components/ui/sidebar";
 import { Textarea } from "@/components/ui/textarea";
 import {
-	PROJECT_BINARY_FILE_MAX_BYTES,
 	PROJECT_DESCRIPTION_MAX,
 	PROJECT_FILE_MAX_BYTES,
 	PROJECT_MEMORY_MAX,
@@ -57,6 +56,13 @@ import {
 import { useOrganization } from "@/hooks/useOrganization";
 import { cn, withOrgParam } from "@/lib/utils";
 
+import {
+	isPdfFile,
+	knowledgeFileRefusal,
+	MAX_KNOWLEDGE_PDF_BYTES,
+	pdfTooLargeMessage,
+} from "@llmgateway/shared/knowledge-file";
+
 import type {
 	ChatProject,
 	ChatProjectFile,
@@ -64,12 +70,15 @@ import type {
 } from "@/hooks/useChatProjects";
 import type { Organization } from "@/lib/types";
 
-// Text-based formats are read client-side; PDF and Excel files are sent as
-// base64 and their text is extracted server-side.
+// Text-based formats are read client-side; PDF files are sent as base64
+// and their text is extracted server-side.
 const ACCEPTED_FILE_EXTENSIONS =
-	".txt,.md,.markdown,.mdx,.csv,.tsv,.json,.yaml,.yml,.xml,.html,.log,.js,.jsx,.ts,.tsx,.py,.rb,.go,.rs,.java,.c,.cpp,.h,.css,.pdf,.xlsx";
+	".txt,.md,.markdown,.mdx,.csv,.tsv,.json,.yaml,.yml,.xml,.html,.log,.js,.jsx,.ts,.tsx,.py,.rb,.go,.rs,.java,.c,.cpp,.h,.css,.pdf";
 
-const BINARY_FILE_EXTENSIONS = [".pdf", ".xlsx"];
+const BINARY_FILE_EXTENSIONS = [".pdf"];
+
+// Enough to tell the file type; the API checks the whole file.
+const FILE_TYPE_BYTES = 64 * 1024;
 
 function isBinaryKnowledgeFile(name: string) {
 	const lower = name.toLowerCase();
@@ -312,12 +321,37 @@ function ProjectPanel({ project, onDelete, withOrg }: ProjectPanelProps) {
 			return;
 		}
 		for (const file of Array.from(fileList)) {
+			let refusal = knowledgeFileRefusal(file.name, file.type);
+			if (!refusal) {
+				try {
+					const start = await file.slice(0, FILE_TYPE_BYTES).arrayBuffer();
+					refusal = knowledgeFileRefusal(
+						file.name,
+						file.type,
+						new Uint8Array(start),
+					);
+				} catch {
+					toast.error(`Could not read ${file.name}`);
+					continue;
+				}
+			}
+			if (refusal) {
+				toast.error(refusal);
+				continue;
+			}
+			if (
+				isPdfFile(file.name, file.type) &&
+				file.size > MAX_KNOWLEDGE_PDF_BYTES
+			) {
+				toast.error(pdfTooLargeMessage(file.name));
+				continue;
+			}
+
 			const isBinary = isBinaryKnowledgeFile(file.name);
-			const maxBytes = isBinary
-				? PROJECT_BINARY_FILE_MAX_BYTES
-				: PROJECT_FILE_MAX_BYTES;
-			if (file.size > maxBytes) {
-				toast.error(`${file.name} is larger than ${formatBytes(maxBytes)}`);
+			if (!isBinary && file.size > PROJECT_FILE_MAX_BYTES) {
+				toast.error(
+					`${file.name} is larger than ${formatBytes(PROJECT_FILE_MAX_BYTES)}`,
+				);
 				continue;
 			}
 
@@ -539,8 +573,8 @@ function ProjectPanel({ project, onDelete, withOrg }: ProjectPanelProps) {
 						>
 							<FileTextIcon className="mx-auto mb-2 h-8 w-8 text-muted-foreground/50" />
 							<p className="text-sm text-muted-foreground">
-								Upload PDF, spreadsheet, text, or markdown files to build the
-								knowledge base
+								Upload PDF, CSV, text, or markdown files to build the knowledge
+								base
 							</p>
 						</button>
 					) : (

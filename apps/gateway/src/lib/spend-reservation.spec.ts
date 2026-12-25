@@ -27,7 +27,8 @@ vi.mock("@llmgateway/instrumentation", () => ({
 	gatewaySpendHoldsActive: { set: vi.fn() },
 }));
 
-vi.mock("@llmgateway/actions", () => ({
+vi.mock("@llmgateway/actions", async (importOriginal) => ({
+	...(await importOriginal<object>()),
 	calculateCosts: vi.fn(),
 	recordLimitHit: vi.fn(),
 }));
@@ -45,9 +46,9 @@ const {
 	renewSpendHoldsForTests,
 	resetSpendHoldsForTests,
 	resolveMaxOutputTokens,
-	spendHoldKey,
 	UNKNOWN_MAX_OUTPUT_TOKENS,
 } = await import("./spend-reservation.js");
+const { spendHoldKey } = await import("@llmgateway/shared");
 
 function tier(n: number) {
 	return {

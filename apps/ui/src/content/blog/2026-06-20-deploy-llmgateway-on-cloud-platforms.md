@@ -71,10 +71,10 @@ For a single low-traffic instance, Docker Compose on one VM is fine, and we docu
 To make this a one-step install, we publish an official **Helm chart**. It deploys the gateway, API, UI, and worker with sane defaults and lets you wire in your managed Postgres and Redis through values:
 
 ```bash
-helm install llmgateway oci://ghcr.io/theopenco/charts/llmgateway
+helm install llmgateway oci://ghcr.io/theopenco/charts/llmgateway -f values.yaml
 ```
 
-Point the chart at your managed database and cache, set your secrets, and you have a production deployment on any Kubernetes cluster.
+Your [`values.yaml`](https://docs.llmgateway.io/self-host/kubernetes#configure-with-values) points the chart at your managed database and cache and holds your secrets. That gives you a production deployment on any Kubernetes cluster.
 
 ## Configure it for your cloud
 

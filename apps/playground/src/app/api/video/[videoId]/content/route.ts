@@ -40,9 +40,9 @@ export async function GET(
 			: "";
 
 	// Resolve the signed, keyless content URL through the session-authorized API
-	// (org-scoped access) rather than the project-scoped gateway API key, so
-	// playback works for any video the user can access regardless of which
-	// playground API key is currently active.
+	// rather than the project-scoped gateway API key, so playback works for any
+	// video the user can access regardless of which playground API key is
+	// currently active.
 	const { apiBackendUrl } = getConfig();
 	let statusResponse: Response;
 	try {

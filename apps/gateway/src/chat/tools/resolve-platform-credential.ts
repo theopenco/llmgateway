@@ -21,6 +21,7 @@ import {
 	resolveAzureBaseUrl,
 } from "@llmgateway/actions";
 import { providerKeyAllowsModel } from "@llmgateway/db";
+import { logger } from "@llmgateway/logger";
 import { getProviderEnvValue, providers } from "@llmgateway/models";
 
 import {
@@ -48,6 +49,23 @@ export interface PlatformCredential {
 	token: string;
 	configIndex: number;
 	envVarName: string | undefined;
+}
+
+/** What a customer reads when no platform credential can serve the request. */
+export const PROVIDER_UNAVAILABLE_MESSAGE =
+	"This provider is currently not available. Please try another provider or contact support.";
+
+/** Keeps the reason, which names our credential setup, in the logs only. */
+function noCredentialError(
+	status: 400 | 500,
+	reason: string,
+	organizationId: string | undefined,
+): HTTPException {
+	logger.warn(reason, { organizationId });
+	return new HTTPException(status, {
+		message: PROVIDER_UNAVAILABLE_MESSAGE,
+		cause: new Error(reason),
+	});
 }
 
 function combineFilters(
@@ -229,18 +247,22 @@ export async function resolvePlatformCredential(
 				rateLimited,
 			);
 		}
-		throw new HTTPException(500, {
-			message: `No managed credential available for provider: ${provider} (${scope})`,
-		});
+		throw noCredentialError(
+			500,
+			`No managed credential available for provider: ${provider} (${scope})`,
+			options.organizationId,
+		);
 	}
 
 	// A provider that exists only in the DB (a custom Airside carrier) has no
 	// LLM_* env vars to fall back to — a managed credential is the only way
 	// the platform can serve it, so say that instead of an env-var error.
 	if (!providers.some((p) => p.id === provider)) {
-		throw new HTTPException(400, {
-			message: `No platform credential is configured for provider: ${provider}. Add a managed credential in the admin dashboard.`,
-		});
+		throw noCredentialError(
+			400,
+			`No platform credential is configured for provider: ${provider}. Add a managed credential in the admin dashboard.`,
+			options.organizationId,
+		);
 	}
 
 	return resolveEnvCredential(provider, options);
