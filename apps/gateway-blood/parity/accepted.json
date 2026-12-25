@@ -101,6 +101,8 @@
 		"area": "redis",
 		"path": "main commands",
 		"served": "blood",
+		"a": "(mget drizzle:cache:\\S+ drizzle:tables:(discount|provider_routing_settings)\\n?){2}",
+		"b": "\\(absent\\)",
 		"reason": "TypeScript prices a prompt that a filter refused once more for the client of a stream, and asks for the discount again. Blood uses the price it has."
 	},
 	{

@@ -332,12 +332,10 @@ export async function startGateway(
 			`${path.join(DEV, path.basename(script))} does not exist yet`,
 		);
 	}
-	const sandbox = path.join(SCRATCH, "localhost-only.sb");
-	writeFileSync(sandbox, LOCALHOST_ONLY);
 	return await processes.spawn(
 		label,
 		"sandbox-exec",
-		["-f", sandbox, "bash", script],
+		["-p", LOCALHOST_ONLY, "bash", script],
 		{
 			port,
 			env: {

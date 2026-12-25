@@ -494,6 +494,18 @@ const isConcurrent = (line) =>
 	isCache(line) ||
 	(CAP_KEY.test(line) && !/^\s*(?:zadd|hincrby|p?expire) /i.test(line));
 
+/** What of `lines` the other side did not send. Cache traffic that only came at another place was sent. */
+function unmatched(lines, others) {
+	const rest = [...others];
+	return lines.filter((line) => {
+		const at = isConcurrent(line) ? rest.indexOf(line) : -1;
+		if (at !== -1) {
+			rest.splice(at, 1);
+		}
+		return at === -1;
+	});
+}
+
 /**
  * TypeScript starts several lookups at once, one per candidate, so in a cold run the order in which
  * their fills reach Redis depends on which Postgres answer lands first. Lines may only swap when they
@@ -564,11 +576,13 @@ function compareCommands(out, a, b, excused) {
 		const [gone, added] = [marked("-"), marked("+")];
 		const sameSet =
 			[...gone].sort().join("\n") === [...added].sort().join("\n");
+		const told = sameSet
+			? [gone, added]
+			: [unmatched(gone, added), unmatched(added, gone)];
 		out.add(
 			area,
 			`${name} ${sameSet ? "command order" : "commands"}`,
-			gone.join("\n") || undefined,
-			added.join("\n") || undefined,
+			...told.map((list) => list.join("\n") || undefined),
 			renderDiff(left, right),
 		);
 		return "different";

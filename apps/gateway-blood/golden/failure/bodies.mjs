@@ -968,6 +968,14 @@ export const openings = [
 		data({ error: { message: "held" } }),
 	],
 	[
+		'data: {"type":"message_start",\ndata: "pad":"',
+		"x".repeat(300_000),
+		'",\n',
+		'data: "z":1',
+		"}\n\n",
+		data({ error: { message: "late" } }),
+	],
+	[
 		...Array(3).fill(`data: {"type":"ping","pad":"${"x".repeat(100_000)}"}\n`),
 		'data: {"error":{"message":"late"}}\n\n',
 	],

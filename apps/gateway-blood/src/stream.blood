@@ -377,7 +377,9 @@ priv fn take(mut s: Stream, chunk: [u8], at_end: bool, mut out: std.bytes.Bytes)
         s.fault = .Some(.Overflow)
         return
     }
-    if s.pending.len() > SCAN_ALWAYS && !at_end && chunk.len() > 0 && !may_complete(chunk) { return }
+    // Another line with data can end the wait for an event, see [[is_here]].
+    let has_line = !s.opened && std.bytes.find(s.pending, before.saturating_sub(5), s.pending.len(), b"\ndata:") < s.pending.len()
+    if s.pending.len() > SCAN_ALWAYS && !at_end && chunk.len() > 0 && !has_line && !may_complete(chunk) { return }
     let pending = std.mem.replace(mut s.pending, std.bytes.Bytes.new())
     let used = scan(mut s, pending, before, at_end, mut out)
     pending.consume(used)
