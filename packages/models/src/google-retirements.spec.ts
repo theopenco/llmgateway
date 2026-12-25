@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 
+import { deepseekModels } from "./models/deepseek.js";
 import { googleModels } from "./models/google.js";
 import { isLiveMapping } from "./providers.js";
 
@@ -93,5 +94,32 @@ describe("Google Vertex Lyria retirements", () => {
 
 		expect(lyria3).toBeDefined();
 		expect(lyria3?.deactivatedAt).toBeUndefined();
+	});
+});
+
+describe("Vertex AI DeepSeek retirements", () => {
+	const model = (deepseekModels as readonly ModelDefinition[]).find(
+		(entry) => entry.id === "deepseek-v4.1-flash-1017",
+	);
+	const deactivatedAt = new Date("2026-12-25");
+
+	it("retires vertex-openai/deepseek-v4.1-flash-1017 on December 25, 2026", () => {
+		const vertex = model?.providers.find(
+			(entry) => entry.providerId === "vertex-openai",
+		);
+
+		expect(vertex?.externalId).toBe(
+			"deepseek-ai/deepseek-v4.1-flash-1017-maas",
+		);
+		expect(vertex?.deactivatedAt).toEqual(deactivatedAt);
+		expect(isLiveMapping(vertex!, new Date("2026-12-24"))).toBe(true);
+		expect(isLiveMapping(vertex!, deactivatedAt)).toBe(false);
+	});
+
+	it("keeps the model live on other providers", () => {
+		expect(
+			model?.providers.filter((entry) => isLiveMapping(entry, deactivatedAt))
+				.length,
+		).toBeGreaterThan(0);
 	});
 });
