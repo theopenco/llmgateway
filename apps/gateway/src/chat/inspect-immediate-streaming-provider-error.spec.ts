@@ -143,6 +143,85 @@ describe("inspectImmediateStreamingProviderError", () => {
 		);
 	});
 
+	it("frames CRLF events that arrive one byte at a time", async () => {
+		const bytes = new TextEncoder().encode(
+			': ping\r\n\r\nevent: response.created\r\ndata: {"type":"response.created",\r\ndata: "note":"é"}\r\n\r\ndata: {"type":"error","code":"server_error","message":"failed"}\r\n\r\n',
+		);
+		const result = await inspectImmediateStreamingProviderError(
+			new Response(
+				new ReadableStream<Uint8Array>({
+					start(controller) {
+						for (const byte of bytes) {
+							controller.enqueue(Uint8Array.of(byte));
+						}
+						controller.close();
+					},
+				}),
+			),
+			"openai",
+		);
+		expect(result.immediateError).toMatchObject({
+			errorCode: "server_error",
+			errorMessage: "failed",
+		});
+	});
+
+	it("releases a large stream without blank lines between events", async () => {
+		const line = `data: ${JSON.stringify({ type: "response.in_progress", pad: "x".repeat(100_000) })}\n`;
+		const chunk = new TextEncoder().encode(line);
+		let sent = 0;
+		const result = await inspectImmediateStreamingProviderError(
+			new Response(
+				new ReadableStream<Uint8Array>(
+					{
+						pull(controller) {
+							sent++;
+							controller.enqueue(chunk.slice());
+							if (sent === 30) {
+								controller.close();
+							}
+						},
+					},
+					{ highWaterMark: 0 },
+				),
+			),
+			"openai",
+		);
+		expect(result.immediateError).toBeNull();
+		expect(sent).toBeLessThan(6);
+		expect(await result.response.text()).toBe(line.repeat(30));
+	});
+
+	it("stops holding a stream of lifecycle events at 4 MB", async () => {
+		const chunk = new TextEncoder().encode(
+			`data: ${JSON.stringify({ type: "response.in_progress", pad: "x".repeat(64 * 1024) })}\n\n`,
+		);
+		const limit = 4 * 1024 * 1024;
+		let sent = 0;
+		const result = await inspectImmediateStreamingProviderError(
+			new Response(
+				new ReadableStream<Uint8Array>(
+					{
+						pull(controller) {
+							sent += chunk.byteLength;
+							controller.enqueue(chunk.slice());
+							if (sent > 2 * limit) {
+								controller.close();
+							}
+						},
+					},
+					{ highWaterMark: 0 },
+				),
+			),
+			"openai",
+		);
+		expect(result.immediateError).toBeNull();
+		expect(sent).toBeGreaterThanOrEqual(limit);
+		// The bound, the last chunk, and the first read of the replay.
+		expect(sent - limit).toBeLessThan(3 * chunk.byteLength);
+		await result.response.body?.cancel();
+	});
+
 	it.each([
 		new Error("stream read failed"),
 		new DOMException("stream read failed", "AbortError"),
