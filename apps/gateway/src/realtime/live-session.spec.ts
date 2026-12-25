@@ -111,7 +111,7 @@ async function flush(): Promise<void> {
 	}
 }
 
-function createSession() {
+function createSession(authorizedAt = Date.now()) {
 	const client = new FakeSocket();
 	const upstream = new FakeSocket();
 	const onClosed = vi.fn();
@@ -119,6 +119,7 @@ function createSession() {
 		clientSocket: client as unknown as WebSocket,
 		upstreamSocket: upstream as unknown as WebSocket,
 		preflight: buildPreflight(),
+		authorizedAt,
 		gatewayToken: "llmgtwy_test",
 		requestedModel: "gpt-live-1.2",
 		sessionRecordId: "rts_live",
@@ -356,6 +357,565 @@ describe("LiveProxySession", () => {
 		await flush();
 		expect(errorCodes()).toEqual(["api_key_revoked"]);
 		expect(upstreamEvents().at(-1)?.type).toBe("session.close");
+	});
+
+	it("rechecks the account before content reaches the provider", async () => {
+		const { clientSends, upstreamSends, upstreamEvents, errorCodes, client } =
+			await startedSession();
+		const append = { type: "session.input_audio.append", audio: "AAAA" };
+		const start = Date.now();
+		const now = vi.spyOn(Date, "now").mockReturnValue(start);
+		try {
+			clientSends(append);
+			clientSends(append);
+			await flush();
+			expect(authorizeAccount).not.toHaveBeenCalled();
+
+			now.mockReturnValue(start + 10_000);
+			clientSends(append);
+			clientSends(append);
+			await flush();
+			expect(authorizeAccount).toHaveBeenCalledOnce();
+			expect(upstreamEvents()).toHaveLength(5);
+
+			vi.mocked(authorizeAccount).mockResolvedValueOnce({
+				ok: false,
+				code: "api_key_revoked",
+				message: "refused",
+				severity: "close",
+			});
+			now.mockReturnValue(start + 20_000);
+			clientSends(append);
+			clientSends(append);
+			await flush();
+		} finally {
+			now.mockRestore();
+		}
+		expect(errorCodes()).toEqual(["api_key_revoked"]);
+		expect(upstreamEvents().slice(5)).toEqual([
+			expect.objectContaining({ type: "session.close" }),
+		]);
+		// What ran until then is still billed.
+		upstreamSends({ type: "session.closed", usage: { seconds: 15 } });
+		await flush();
+		expect(billedCalls().map((call) => call.seconds)).toEqual([15]);
+		expect(client.closed).toEqual([{ code: 1008, reason: "api_key_revoked" }]);
+	});
+
+	it("does not start a session refused before its first event", async () => {
+		const { clientSends, upstream, errorCodes, client } = createSession();
+		vi.mocked(authorizeAccount).mockResolvedValueOnce({
+			ok: false,
+			code: "api_key_revoked",
+			message: "refused",
+			severity: "close",
+		});
+		const now = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 60_000);
+		try {
+			clientSends({ type: "session.start" });
+			clientSends({ type: "session.start" });
+			await flush();
+		} finally {
+			now.mockRestore();
+		}
+		expect(upstream.sent).toEqual([]);
+		expect(errorCodes()).toEqual(["api_key_revoked"]);
+		expect(client.closed).toEqual([{ code: 1008, reason: "api_key_revoked" }]);
+	});
+
+	it("rechecks the account for content but not for the client's own close", async () => {
+		const closed = await startedSession();
+		const continued = await startedSession();
+		const now = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 60_000);
+		try {
+			closed.clientSends({ type: "session.close" });
+			await flush();
+			expect(authorizeAccount).not.toHaveBeenCalled();
+			expect(closed.upstreamEvents().at(-1)?.type).toBe("session.close");
+			continued.clientSends({
+				type: "session.input_audio.append",
+				audio: "AAAA",
+			});
+			await flush();
+			expect(authorizeAccount).toHaveBeenCalledOnce();
+		} finally {
+			now.mockRestore();
+		}
+		closed.session.shutdown(1000, "test");
+		continued.session.shutdown(1000, "test");
+	});
+
+	it.each(["session.close", "disconnect", "JSON-escaped close"])(
+		"does not let a stalled account check hold back a %s",
+		async (way) => {
+			const { client, clientSends, upstream, upstreamEvents, session } =
+				await startedSession();
+			let answer: () => void = () => undefined;
+			vi.mocked(authorizeAccount).mockReturnValueOnce(
+				new Promise((resolve) => {
+					answer = () =>
+						resolve({ ok: true, organization: {} } as Awaited<
+							ReturnType<typeof authorizeAccount>
+						>);
+				}),
+			);
+			const now = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 60_000);
+			try {
+				clientSends({ type: "session.input_audio.append", audio: "AAAA" });
+				await flush();
+				expect(upstream.sent).toHaveLength(1);
+				if (way === "disconnect") {
+					client.readyState = 3;
+					client.emit("close");
+				} else if (way === "JSON-escaped close") {
+					client.emit(
+						"message",
+						Buffer.from('{"type":"session\\u002e\\u0063lose"}'),
+						false,
+					);
+				} else {
+					clientSends({ type: "session.close", event_id: "evt_close" });
+				}
+				await flush();
+				expect(upstream.sent).toHaveLength(2);
+				expect(upstreamEvents().at(-1)?.type).toBe("session.close");
+
+				// Nothing follows the close once the check answers.
+				answer();
+				await flush();
+				expect(upstream.sent).toHaveLength(2);
+			} finally {
+				now.mockRestore();
+			}
+			session.shutdown(1000, "test");
+		},
+	);
+
+	it.each(["session.close", "disconnect"])(
+		"does not start an account check once a %s is queued behind the content",
+		async (way) => {
+			const { client, clientSends, upstream, upstreamEvents, session } =
+				await startedSession();
+			vi.mocked(authorizeAccount).mockReturnValueOnce(
+				new Promise(() => undefined),
+			);
+			const now = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 60_000);
+			try {
+				clientSends({ type: "session.input_audio.append", audio: "AAAA" });
+				if (way === "disconnect") {
+					client.readyState = 3;
+					client.emit("close");
+				} else {
+					clientSends({ type: "session.close", event_id: "evt_close" });
+				}
+				await flush();
+				expect(upstreamEvents().at(-1)?.type).toBe("session.close");
+				expect(upstream.sent).toHaveLength(2);
+			} finally {
+				now.mockRestore();
+				vi.mocked(authorizeAccount).mockReset();
+				vi.mocked(authorizeAccount).mockResolvedValue({
+					ok: true,
+					organization: {},
+				} as Awaited<ReturnType<typeof authorizeAccount>>);
+			}
+			session.shutdown(1000, "test");
+		},
+	);
+
+	it.each([true, false])(
+		"lets a session.close cancel a session.start that needs a check (running: %s)",
+		async (running) => {
+			const { clientSends, upstream, client } = createSession();
+			let answer: () => void = () => undefined;
+			vi.mocked(authorizeAccount).mockReturnValueOnce(
+				new Promise((resolve) => {
+					answer = () =>
+						resolve({ ok: true, organization: {} } as Awaited<
+							ReturnType<typeof authorizeAccount>
+						>);
+				}),
+			);
+			const now = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 60_000);
+			try {
+				clientSends({ type: "session.start" });
+				if (running) {
+					await flush();
+				}
+				clientSends({ type: "session.input_audio.append", audio: "AAAA" });
+				clientSends({ type: "session.close" });
+				await flush();
+				expect(client.closed).toEqual([
+					{ code: 1000, reason: "client_closed" },
+				]);
+				answer();
+				await flush();
+				expect(upstream.sent).toEqual([]);
+			} finally {
+				now.mockRestore();
+				vi.mocked(authorizeAccount)
+					.mockReset()
+					.mockResolvedValue({ ok: true, organization: {} } as Awaited<
+						ReturnType<typeof authorizeAccount>
+					>);
+			}
+		},
+	);
+
+	it.each(["session.close", "disconnect"])(
+		"does not start a session with a %s already behind the start",
+		async (end) => {
+			const { clientSends, upstream, client } = createSession();
+			clientSends({ type: "session.start" });
+			clientSends({ type: "session.input_audio.append", audio: "AAAA" });
+			if (end === "disconnect") {
+				client.emit("close");
+			} else {
+				clientSends({ type: end });
+			}
+			await flush();
+			expect(upstream.sent).toEqual([]);
+			expect(client.sent).toEqual([]);
+			expect(client.closed).toHaveLength(1);
+		},
+	);
+
+	it("ends the connection on a close although no session runs", async () => {
+		const { clientSends, upstream, client, errorCodes } = createSession(0);
+		vi.mocked(authorizeAccount).mockResolvedValueOnce({
+			ok: false,
+			code: "gate_unavailable",
+			message: "try again",
+			severity: "transient",
+		});
+		clientSends({ type: "session.start" });
+		await flush();
+		clientSends({ type: "session.close" });
+		await flush();
+		expect(errorCodes()).toEqual(["gate_unavailable"]);
+		expect(upstream.sent).toEqual([]);
+		expect(client.closed).toEqual([{ code: 1000, reason: "client_closed" }]);
+	});
+
+	it("refuses once when two checks fail together", async () => {
+		const { clientSends, upstreamSends, errorCodes, session } =
+			await startedSession();
+		let noCredits: () => void = () => undefined;
+		vi.mocked(availableCredits).mockReturnValueOnce(
+			new Promise((resolve) => {
+				noCredits = () => resolve(new Decimal(0));
+			}),
+		);
+		upstreamSends({ type: "session.usage.updated", usage: { seconds: 5 } });
+		await flush();
+		vi.mocked(authorizeAccount).mockResolvedValueOnce({
+			ok: false,
+			code: "api_key_revoked",
+			message: "refused",
+			severity: "close",
+		});
+		const now = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 60_000);
+		try {
+			clientSends({ type: "session.input_audio.append", audio: "AAAA" });
+			await flush();
+			noCredits();
+			await flush();
+		} finally {
+			now.mockRestore();
+		}
+		expect(errorCodes()).toEqual(["api_key_revoked"]);
+		session.shutdown(1000, "test");
+	});
+
+	it("forwards nothing once a refusal overtakes a check that passed", async () => {
+		// The refusal may land in any step between the check and the forwarding.
+		for (let steps = 0; steps <= 10; steps++) {
+			const { clientSends, upstreamSends, upstreamEvents, session } =
+				await startedSession();
+			let noCredits: () => void = () => undefined;
+			vi.mocked(availableCredits).mockReturnValueOnce(
+				new Promise((resolve) => {
+					noCredits = () => resolve(new Decimal(0));
+				}),
+			);
+			upstreamSends({ type: "session.usage.updated", usage: { seconds: 5 } });
+			await flush();
+			let pass: () => void = () => undefined;
+			vi.mocked(authorizeAccount).mockReturnValueOnce(
+				new Promise((resolve) => {
+					pass = () =>
+						resolve({ ok: true, organization: {} } as Awaited<
+							ReturnType<typeof authorizeAccount>
+						>);
+				}),
+			);
+			const now = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 60_000);
+			try {
+				clientSends({ type: "session.input_audio.append", audio: "AAAA" });
+				await flush();
+				pass();
+				for (let step = 0; step < steps; step++) {
+					await Promise.resolve();
+				}
+				noCredits();
+				await flush();
+			} finally {
+				now.mockRestore();
+			}
+			expect(upstreamEvents().at(-1)?.type).toBe("session.close");
+			session.shutdown(1000, "test");
+		}
+	});
+
+	it("checks the first event when connecting took too long", async () => {
+		const { clientSends, session } = createSession(Date.now() - 6000);
+		clientSends({ type: "session.start" });
+		await flush();
+		expect(authorizeAccount).toHaveBeenCalledOnce();
+		session.shutdown(1000, "test");
+	});
+
+	it("rejects an invalid session.start without an account check", async () => {
+		const { clientSends, errorCodes, session } = createSession(
+			Date.now() - 6000,
+		);
+		clientSends({ type: "session.start", session: { store: true } });
+		await flush();
+		expect(errorCodes()).toEqual(["unsupported_store"]);
+		expect(authorizeAccount).not.toHaveBeenCalled();
+		session.shutdown(1000, "test");
+	});
+
+	it.each([
+		{
+			state: "account",
+			fail: () =>
+				Promise.resolve({
+					ok: false as const,
+					code: "gate_unavailable",
+					message: "try again",
+					severity: "transient" as const,
+				}),
+		},
+		{
+			state: "access rules",
+			fail: () => Promise.reject(new Error("db down")),
+		},
+	])(
+		"holds back content whose $state cannot be read and checks again",
+		async ({ fail }) => {
+			const { clientSends, upstreamEvents, clientEvents, client, session } =
+				await startedSession();
+			vi.mocked(authorizeAccount).mockImplementationOnce(fail);
+			const now = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 60_000);
+			const append = { type: "session.input_audio.append", audio: "AAAA" };
+			try {
+				clientSends({ ...append, event_id: "evt_held" });
+				await flush();
+				expect(upstreamEvents()).toHaveLength(1);
+				expect(clientEvents().at(-1)).toMatchObject({
+					type: "error",
+					error: { code: "gate_unavailable" },
+				});
+				expect(JSON.stringify(clientEvents().at(-1))).toContain("evt_held");
+				expect(client.closed).toEqual([]);
+
+				clientSends({ ...append, event_id: "evt_next" });
+				await flush();
+				expect(authorizeAccount).toHaveBeenCalledTimes(2);
+				expect(upstreamEvents().slice(1)).toEqual([
+					{ ...append, event_id: "evt_next" },
+				]);
+			} finally {
+				now.mockRestore();
+			}
+			session.shutdown(1000, "test");
+		},
+	);
+
+	it.each([
+		[{ type: "session.start" }, "session_already_started"],
+		[{ type: "response.create" }, "unsupported_event"],
+		[{ type: { toString: null, valueOf: null } }, "unsupported_event"],
+		[{ type: ["session.update"] }, "unsupported_event"],
+		[{ type: "session.update", session: { store: true } }, "unsupported_store"],
+	])("rejects %j without an account check", async (event, code) => {
+		const { clientSends, clientEvents, session } = await startedSession();
+		const now = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 60_000);
+		try {
+			clientSends(event);
+			await flush();
+			expect(clientEvents().at(-1)).toMatchObject({ error: { code } });
+			expect(authorizeAccount).not.toHaveBeenCalled();
+		} finally {
+			now.mockRestore();
+		}
+		session.shutdown(1000, "test");
+	});
+
+	it("delivers no more model output when a close overtakes the refusal", async () => {
+		const { clientSends, upstreamSends, clientEvents } = await startedSession();
+		let refuse: () => void = () => undefined;
+		vi.mocked(authorizeAccount).mockReturnValueOnce(
+			new Promise((resolve) => {
+				refuse = () =>
+					resolve({
+						ok: false,
+						code: "api_key_revoked",
+						message: "refused",
+						severity: "close",
+					});
+			}),
+		);
+		const now = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 60_000);
+		try {
+			clientSends({ type: "session.input_audio.append", audio: "AAAA" });
+			await flush();
+			clientSends({ type: "session.close" });
+			refuse();
+			await flush();
+			upstreamSends({ type: "session.output_audio.delta", delta: "AAAA" });
+			upstreamSends({ type: "session.closed", usage: { seconds: 60 } });
+			await flush();
+		} finally {
+			now.mockRestore();
+		}
+		expect(clientEvents().map(({ type }) => type)).toEqual([
+			"session.started",
+			"session.closed",
+		]);
+		expect(billedCalls().at(-1)?.seconds).toBe(60);
+	});
+
+	it("ends the session when too much content waits for an account check", async () => {
+		const { clientSends, upstream, upstreamEvents, session } =
+			await startedSession();
+		vi.mocked(authorizeAccount).mockReturnValueOnce(
+			new Promise(() => undefined),
+		);
+		const now = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 60_000);
+		const audio = "A".repeat(1024 * 1024);
+		try {
+			for (let sent = 0; sent < 15; sent++) {
+				clientSends({ type: "session.input_audio.append", audio });
+				await flush();
+			}
+			expect(upstream.sent).toHaveLength(1);
+			clientSends({ type: "session.input_audio.append", audio });
+			await flush();
+			expect(upstreamEvents().at(-1)?.type).toBe("session.close");
+			expect(upstream.sent).toHaveLength(2);
+		} finally {
+			now.mockRestore();
+		}
+		session.shutdown(1000, "test");
+	});
+
+	it("bounds how many small messages wait for an account check", async () => {
+		const { client, upstreamEvents, session } = await startedSession();
+		vi.mocked(authorizeAccount).mockReturnValueOnce(
+			new Promise(() => undefined),
+		);
+		const now = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 60_000);
+		try {
+			client.emit(
+				"message",
+				Buffer.from('{"type":"session.input_audio.mute"}'),
+				false,
+			);
+			await flush();
+			for (let sent = 0; sent < 16 * 1024; sent++) {
+				client.emit("message", Buffer.alloc(0), false);
+			}
+			expect(upstreamEvents().at(-1)?.type).toBe("session.close");
+		} finally {
+			now.mockRestore();
+		}
+		session.shutdown(1000, "test");
+	});
+
+	it("lets one message of the configured size wait for an account check", async () => {
+		vi.stubEnv("REALTIME_MAX_MESSAGE_BYTES", String(32 * 1024 * 1024));
+		const { clientSends, upstream, session } = await startedSession();
+		vi.mocked(authorizeAccount).mockReturnValueOnce(
+			new Promise(() => undefined),
+		);
+		const now = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 60_000);
+		try {
+			const audio = "A".repeat(17 * 1024 * 1024);
+			clientSends({ type: "session.input_audio.append", audio });
+			await flush();
+			clientSends({ type: "session.input_audio.append", audio: "AAAA" });
+			await flush();
+			expect(authorizeAccount).toHaveBeenCalledOnce();
+			expect(upstream.sent).toHaveLength(1);
+		} finally {
+			now.mockRestore();
+			vi.unstubAllEnvs();
+		}
+		session.shutdown(1000, "test");
+	});
+
+	it("lets a small message wait whatever the configured size", async () => {
+		vi.stubEnv("REALTIME_MAX_MESSAGE_BYTES", "256");
+		const { clientSends, upstream, client, session } = createSession(0);
+		try {
+			clientSends({ type: "session.start" });
+			await flush();
+		} finally {
+			vi.unstubAllEnvs();
+		}
+		expect(client.closed).toEqual([]);
+		expect(upstream.sent).toHaveLength(1);
+		session.shutdown(1000, "test");
+	});
+
+	it("counts the recheck interval from when the account was read", async () => {
+		const { clientSends, session } = await startedSession();
+		const append = { type: "session.input_audio.append", audio: "AAAA" };
+		const start = Date.now();
+		const now = vi.spyOn(Date, "now").mockReturnValue(start + 6000);
+		try {
+			vi.mocked(authorizeAccount).mockImplementationOnce(async () => {
+				now.mockReturnValue(start + 12_000);
+				return { ok: true, organization: {} } as Awaited<
+					ReturnType<typeof authorizeAccount>
+				>;
+			});
+			clientSends(append);
+			await flush();
+			clientSends(append);
+			await flush();
+			expect(authorizeAccount).toHaveBeenCalledTimes(2);
+		} finally {
+			now.mockRestore();
+		}
+		session.shutdown(1000, "test");
+	});
+
+	it("delivers no more model output to a refused account but bills it", async () => {
+		const { upstreamSends, clientEvents, client } = await startedSession();
+		vi.mocked(authorizeAccount).mockResolvedValueOnce({
+			ok: false,
+			code: "api_key_revoked",
+			message: "refused",
+			severity: "close",
+		});
+		upstreamSends({ type: "session.usage.updated", usage: { seconds: 5 } });
+		await flush();
+		upstreamSends({ type: "session.output_audio.delta", delta: "AAAA" });
+		upstreamSends({ type: "session.usage.updated", usage: { seconds: 8 } });
+		upstreamSends({ type: "session.closed", usage: { seconds: 9 } });
+		await flush();
+		expect(clientEvents().map(({ type }) => type)).toEqual([
+			"session.started",
+			"session.usage.updated",
+			"error",
+			"session.usage.updated",
+			"session.closed",
+		]);
+		expect(billedCalls().at(-1)?.seconds).toBe(9);
+		expect(client.closed).toEqual([{ code: 1008, reason: "api_key_revoked" }]);
 	});
 
 	it("closes upstream on client disconnect and bills the final usage", async () => {
