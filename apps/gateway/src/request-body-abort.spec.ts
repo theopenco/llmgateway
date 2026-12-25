@@ -9,7 +9,14 @@ import { logger } from "@llmgateway/logger";
 
 import { app } from "./app.js";
 
+import type * as OrgRateLimit from "./lib/org-rate-limit.js";
 import type { HttpBindings, ServerType } from "@hono/node-server";
+
+vi.mock("./lib/org-rate-limit.js", async (importOriginal) => ({
+	...(await importOriginal<typeof OrgRateLimit>()),
+	resolveOrganizationIdForToken: async (token: string) =>
+		token === "usable-key" ? "org-id" : null,
+}));
 
 const json = JSON.stringify({ model: "m", input: "a".repeat(9_000) });
 
@@ -90,7 +97,7 @@ describe("client disconnects before its body is read", () => {
 		[
 			"a partial compressed body",
 			[json.slice(0, 4_000)],
-			["Content-Encoding: gzip"],
+			["Content-Encoding: gzip", "Authorization: Bearer usable-key"],
 		],
 	])("answers 499 to %s", async (_, chunks, headers) => {
 		const error = vi.spyOn(logger, "error");
@@ -105,7 +112,10 @@ describe("client disconnects before its body is read", () => {
 		const error = vi.spyOn(logger, "error").mockImplementation(() => {});
 		const request = new Request("http://localhost/v1/embeddings", {
 			method: "POST",
-			headers: { "Content-Type": "application/json" },
+			headers: {
+				"Content-Type": "application/json",
+				"Content-Length": String(json.length),
+			},
 			body: json,
 		});
 		vi.spyOn(request, "text").mockRejectedValue(

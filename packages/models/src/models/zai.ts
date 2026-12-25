@@ -7,6 +7,7 @@ export const zaiModels = [
 		description:
 			"Zhipu GLM-5.4 flagship model with native vision and a Loop Transformer architecture for deeper reasoning and generalized coding, with a 1M context window.",
 		family: "zai",
+		openWeights: true,
 		releasedAt: new Date("2026-12-02"),
 		output: ["text"],
 		providers: [
@@ -333,9 +334,9 @@ export const zaiModels = [
 			{
 				providerId: "inference.net",
 				externalId: "glm-5.3-flash",
-				inputPrice: "0.09e-6",
-				cachedInputPrice: "0.02e-6",
-				outputPrice: "0.28e-6",
+				inputPrice: "0.1e-6",
+				cachedInputPrice: "0.026e-6",
+				outputPrice: "0.4e-6",
 				requestPrice: "0",
 				contextSize: 1048576,
 				maxOutput: 128000,
@@ -669,9 +670,9 @@ export const zaiModels = [
 			{
 				providerId: "inference.net",
 				externalId: "glm-5.3",
-				inputPrice: "0.9e-6",
-				cachedInputPrice: "0.15e-6",
-				outputPrice: "3e-6",
+				inputPrice: "0.32e-6",
+				cachedInputPrice: "0.085e-6",
+				outputPrice: "2.8e-6",
 				requestPrice: "0",
 				contextSize: 1048576,
 				maxOutput: 131072,

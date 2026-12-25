@@ -9,6 +9,12 @@ export const errorDetails = z.object({
 	statusText: z.string(),
 	responseText: z.string(),
 	cause: z.string().optional(),
+	/**
+	 * What the API told the customer about a failed video job on a platform
+	 * credential: this text, the rejection message or the neutral one. Read and
+	 * removed by `toCustomerLog`.
+	 */
+	customerText: z.enum(["stored", "rejection", "neutral"]).optional(),
 });
 
 export const toolFunction = z.object({

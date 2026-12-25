@@ -60,6 +60,7 @@ import {
 	isBlankContent,
 } from "./drop-empty-assistant-turns.js";
 import { dropUnnamedToolCalls } from "./drop-unnamed-tool-calls.js";
+import { toGoogleImageSize } from "./google-image-size.js";
 import { liftToolResultImages } from "./lift-tool-result-images.js";
 import { orderToolResultReminders } from "./order-tool-result-reminders.js";
 import { parseDataUrl } from "./parse-data-url.js";
@@ -1301,14 +1302,6 @@ function isRefusedRaise(
 		rank(effort) < rank(lowest) &&
 		rank(lowest) > rank(HIGHEST_RAISED_TO)
 	);
-}
-
-function mapGoogleImageSize(imageSize: string): string {
-	if (imageSize === "0.5K") {
-		return "512";
-	}
-
-	return imageSize;
 }
 
 /**
@@ -5858,7 +5851,7 @@ export async function prepareRequestBody(
 				}
 				if (image_config?.image_size !== undefined) {
 					requestBody.generationConfig.imageConfig.imageSize =
-						mapGoogleImageSize(image_config.image_size);
+						toGoogleImageSize(image_config.image_size);
 				}
 				if (googleBackground !== undefined) {
 					requestBody.generationConfig.imageConfig.background =

@@ -1,9 +1,11 @@
 import { STATUS_CODES } from "node:http";
 
 import { isStealthProvider } from "@llmgateway/models";
+import { isOwnMessage } from "@llmgateway/shared/customer-log";
 
 import type { errorDetails } from "@llmgateway/db";
 import type { ProviderId } from "@llmgateway/models";
+import type { RoutingCredentialSource } from "@llmgateway/shared/routing-telemetry";
 import type { z } from "zod";
 
 type ErrorDetails = z.infer<typeof errorDetails>;
@@ -54,15 +56,18 @@ export function redactErrorDetails(details: ErrorDetails): ErrorDetails {
 /**
  * Client-facing message for a network-level upstream failure (timeout,
  * connection refused, socket reset). Node/undici error messages can embed the
- * upstream hostname, which for stealth providers is the secret base URL, so
- * only the generic prefix is returned for them.
+ * upstream hostname, so only the customer's own key at a provider that is not
+ * stealth gets them; everyone else gets the prefix, plus a message the gateway
+ * wrote itself on a platform key.
  */
 export function clientFacingUpstreamFailureMessage(
 	provider: string,
 	prefix: string,
 	errorMessage: string,
+	credentialSource: RoutingCredentialSource,
 ): string {
-	return shouldRedactProviderError(provider)
+	return shouldRedactProviderError(provider) ||
+		(credentialSource !== "byok" && !isOwnMessage(502, errorMessage))
 		? prefix
 		: `${prefix}: ${errorMessage}`;
 }

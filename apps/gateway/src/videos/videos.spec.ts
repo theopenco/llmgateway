@@ -53,6 +53,7 @@ import {
 	hashApiKeyForStorage,
 	getApiKeyHashSecret,
 } from "@llmgateway/shared/api-key-hash";
+import { toCustomerLog } from "@llmgateway/shared/customer-log";
 import {
 	buildSignedGatewayVideoJobContentUrl,
 	createVideoJobContentAccessToken,
@@ -5398,6 +5399,9 @@ describe("videos", () => {
 				provider,
 				organizationId: "org-id",
 				baseUrl: mockServerUrl,
+				...(provider === "google-vertex" && {
+					options: { google_vertex_project_id: "own-video-project" },
+				}),
 			});
 		}
 
@@ -5523,6 +5527,58 @@ describe("videos", () => {
 			await expectNeutral(await submit(alibaba.body), 503);
 			await expectOnlyLog(503, "projects/our-project");
 		});
+
+		test.each([
+			{ key: "platform", seed: seedPlatformKeys, attempts: [500, 500] },
+			{ key: "own", seed: seedOwnKey, attempts: [500] },
+		])(
+			"logs a content filter block the provider sent as a 5xx on a $key key",
+			async ({ seed, attempts }) => {
+				const text =
+					"The prompt contains sensitive words that violate Google's Generative AI Prohibited Use policy.";
+				await seed("google-ai-studio");
+				mockUpstream(500, { error: { code: 13, message: text } });
+
+				const response = await submit({
+					model: "google-ai-studio/gemini-omni-1.1-flash",
+					seconds: 5,
+				});
+
+				expect(response.status).toBe(500);
+				expect(await response.text()).toContain(text);
+				const log = await expectOnlyLog(500, text);
+				expect(log).toMatchObject({
+					finishReason: "content_filter",
+					unifiedFinishReason: "content_filter",
+				});
+				expect(
+					log.routingMetadata?.routing?.map((attempt) => attempt.status_code),
+				).toEqual(attempts);
+				expect(toCustomerLog(log).errorDetails?.responseText).toContain(text);
+			},
+		);
+
+		test.each([400, 403])(
+			"logs a content filter block sent as a %i once",
+			async (status) => {
+				const text =
+					"The prompt contains sensitive words that violate a policy.";
+				await seedPlatformKeys("google-ai-studio");
+				const calls = mockUpstream(status, { error: { message: text } });
+
+				const response = await submit({
+					model: "google-ai-studio/gemini-omni-1.1-flash",
+					seconds: 5,
+				});
+
+				expect(calls).toHaveLength(1);
+				expect(response.status).toBe(status);
+				await waitForLogs(1);
+				const logs = await db.query.log.findMany();
+				expect(logs).toHaveLength(1);
+				expect(logs[0].errorDetails?.responseText).toContain(text);
+			},
+		);
 
 		test.each([
 			{
@@ -5664,6 +5720,10 @@ describe("videos", () => {
 				for (const log of logs) {
 					expect(log.errorDetails?.statusCode).toBe(status);
 					expect(log.errorDetails?.responseText).toContain(text);
+					// The customer's log says what the API said.
+					expect(toCustomerLog(log).errorDetails?.responseText).toBe(
+						JSON.parse(body).error.message,
+					);
 				}
 			},
 		);
@@ -5696,6 +5756,90 @@ describe("videos", () => {
 				log.routingMetadata?.routing?.map((attempt) => attempt.status_code),
 			).toEqual([400, 429]);
 		});
+
+		// The customer's key fails first, then ours, then another provider answers.
+		test.each([
+			{ name: "same code", ownStatus: 429 },
+			{ name: "other code", ownStatus: 401 },
+		])(
+			"a provider's score follows its last failed attempt, $name",
+			async ({ ownStatus }) => {
+				const mappings = models.find(({ id }) => id === "wan-3-0-video")!
+					.providers as ProviderModelMapping[];
+				const xai = models.find(({ id }) => id === "grok-imagine-video-1-5")!
+					.providers[0] as ProviderModelMapping;
+				await seedPlatformKeys("alibaba");
+				await seedOwnKey("alibaba");
+				await db.insert(tables.providerKey).values({
+					id: "own-key-xai",
+					...encryptProviderKeyForStorage("xai-token", "own-key-xai", "org-id"),
+					provider: "xai",
+					organizationId: "org-id",
+					baseUrl: mockServerUrl,
+				});
+				await harness.setProjectMode("hybrid");
+				const original = globalThis.fetch;
+				let calls = 0;
+				vi.spyOn(globalThis, "fetch").mockImplementation(
+					async (input, init) => {
+						const url = input instanceof Request ? input.url : String(input);
+						if (!url.includes("video-synthesis")) {
+							return await original(input, init);
+						}
+						return Response.json(
+							{ code: "Refused", message: "Account problem" },
+							{ status: ++calls === 1 ? ownStatus : 429 },
+						);
+					},
+				);
+
+				mappings.push(xai);
+				let response: Response;
+				try {
+					response = await submit({
+						model: "wan-3-0-video",
+						size: "1280x720",
+						seconds: 6,
+						image: readFixtureImageDataUrl(),
+					});
+				} finally {
+					mappings.splice(mappings.indexOf(xai), 1);
+				}
+				expect(response.status, await response.clone().text()).toBe(200);
+				const { id } = await response.json();
+				const job = await db.query.videoJob.findFirst({ where: { id } });
+				setMockVideoStatus(job!.upstreamId, "completed");
+				await processPendingVideoJobs();
+
+				const [log] = await db.query.log.findMany();
+				const alibabaScore = (row: typeof log) =>
+					row.routingMetadata?.providerScores?.find(
+						(score) => score.providerId === "alibaba",
+					);
+				expect(
+					log.routingMetadata?.routing?.map((attempt) => [
+						attempt.provider,
+						attempt.credentialSource,
+						attempt.status_code,
+					]),
+				).toEqual([
+					["alibaba", "byok", ownStatus],
+					["alibaba", "platform", 429],
+					["alibaba", "platform", 429],
+					["xai", "byok", 200],
+				]);
+				expect(alibabaScore(log)).toMatchObject({
+					failed: true,
+					status_code: 429,
+				});
+				// That attempt was on our key, so the customer reads no 429.
+				const shown = toCustomerLog(log);
+				expect(alibabaScore(shown)).toMatchObject({
+					status_code: 502,
+					error_type: "upstream_error",
+				});
+			},
+		);
 
 		test.each([404, 503])(
 			"keeps and logs an upstream %s on the customer's own key",
@@ -5877,6 +6021,290 @@ describe("videos", () => {
 				expect(logs[0].errorDetails?.responseText).toContain(
 					`failed with status 429: {"error":"${text}"}`,
 				);
+			},
+		);
+
+		describe("an accepted job whose create answer reports an error", () => {
+			const accountError = {
+				code: "QuotaExceeded",
+				message: "Quota exceeded for projects/our-cloud-project",
+			};
+			const requestError = {
+				code: "InvalidParameter",
+				message: "The duration is not supported",
+			};
+			const mixedError = {
+				code: "InvalidParameter",
+				message: "Not allowed for projects/our-cloud-project",
+			};
+			const cases = [
+				{
+					name: "an account error",
+					status: "failed",
+					error: accountError,
+					platform: {
+						code: "upstream_error",
+						message: PLATFORM_PROVIDER_ERROR_MESSAGE,
+					},
+				},
+				{
+					name: "a refused request",
+					status: "failed",
+					error: requestError,
+					platform: requestError,
+				},
+				{
+					name: "a refused request with account wording",
+					status: "failed",
+					error: mixedError,
+					platform: {
+						code: "invalid_request_error",
+						message: PLATFORM_PROVIDER_REJECTION_MESSAGE,
+					},
+				},
+				{
+					name: "an error of a job still running",
+					status: "running",
+					error: accountError,
+					platform: null,
+				},
+			];
+
+			async function submitFailed(status: string, error: object) {
+				mockUpstream(200, { id: "upstream-job", status, error });
+				const created = await submit({
+					model: "bytedance/seedance-2-5",
+					seconds: 5,
+					audio: false,
+				});
+				const text = await created.text();
+				expect(created.status, text).toBe(200);
+				const answer = JSON.parse(text);
+				const read = await app.request(`/v1/videos/${answer.id}`, { headers });
+				expect((await read.json()).error).toEqual(answer.error);
+				const job = await db.query.videoJob.findFirst({
+					where: { id: answer.id },
+				});
+				// The provider's answer stays on the job for us.
+				expect(job?.upstreamCreateResponse).toMatchObject({ error });
+				expect(job?.upstreamStatusResponse).toMatchObject({ error });
+				return answer.error;
+			}
+
+			test.each(cases)(
+				"shows no account text on a platform key: $name",
+				async ({ status, error, platform }) => {
+					await seedPlatformKeys("bytedance");
+
+					expect(await submitFailed(status, error)).toEqual(platform);
+
+					if (status !== "failed") {
+						return;
+					}
+					await processPendingVideoJobs();
+					const [log] = await waitForLogs(1);
+					expect(log.errorDetails?.responseText).toBe(error.message);
+					expect(toCustomerLog(log).errorDetails?.responseText).toBe(
+						platform?.message,
+					);
+				},
+			);
+
+			test.each(cases)(
+				"keeps the provider's error on an own key: $name",
+				async ({ status, error }) => {
+					await seedOwnKey("bytedance");
+
+					expect(await submitFailed(status, error)).toEqual({
+						...error,
+						details: error,
+					});
+				},
+			);
+		});
+
+		test.each([
+			{
+				key: "platform",
+				seed: seedPlatformKeys,
+				error: { code: 3, message: "The prompt is too long" },
+				answer: { message: "The prompt is too long" },
+			},
+			{
+				key: "platform",
+				seed: seedPlatformKeys,
+				error: { code: 8, message: "Quota of projects/our-cloud-project" },
+				answer: {
+					code: "upstream_error",
+					message: PLATFORM_PROVIDER_ERROR_MESSAGE,
+				},
+			},
+			{
+				key: "own",
+				seed: seedOwnKey,
+				error: { code: 3, message: "The prompt is too long" },
+				answer: {
+					message: "The prompt is too long",
+					details: { code: 3, message: "The prompt is too long" },
+				},
+			},
+		])(
+			"reports a Google operation that is done with error $error.code on a $key key",
+			async ({ seed, error, answer }) => {
+				vi.stubEnv("LLM_GOOGLE_VERTEX_BASE_URL", mockServerUrl);
+				vi.stubEnv("GOOGLE_CLOUD_PROJECT", "managed-video-project");
+				vi.stubEnv("LLM_GOOGLE_VERTEX_REGION", "us-central1");
+				await seed("google-vertex");
+				mockUpstream(200, { name: "operations/failed-1", done: true, error });
+
+				const response = await submit({
+					model: "google-vertex/veo-3.1-generate-preview",
+					size: "1920x1080",
+					seconds: 8,
+				});
+
+				const text = await response.text();
+				expect(response.status, text).toBe(200);
+				expect(JSON.parse(text).error).toEqual(answer);
+			},
+		);
+
+		describe("a refused request inside an HTTP 200", () => {
+			const accountText = "Not allowed for projects/our-cloud-project";
+			const requestText = "The duration is not supported";
+			const refusals = [
+				{
+					target: minimax,
+					reply: (text: string) => ({
+						base_resp: { status_code: 2013, status_msg: text },
+					}),
+				},
+				{
+					target: alibaba,
+					reply: (text: string) => ({
+						code: "InvalidParameter",
+						message: text,
+					}),
+				},
+			];
+
+			test.each(refusals)(
+				"shows no account wording on a $target.provider platform key",
+				async ({ target, reply }) => {
+					await seedPlatformKeys(target.provider);
+					mockUpstream(200, reply(accountText));
+
+					const response = await submit(target.body);
+
+					const text = await response.text();
+					expect(response.status, text).toBe(502);
+					expect(JSON.parse(text).error).toEqual({
+						message: PLATFORM_PROVIDER_REJECTION_MESSAGE,
+						type: "invalid_request_error",
+						param: null,
+						code: null,
+					});
+					const log = await expectOnlyLog(502, accountText);
+					expect(toCustomerLog(log).errorDetails?.responseText).toBe(
+						PLATFORM_PROVIDER_REJECTION_MESSAGE,
+					);
+				},
+			);
+
+			test.each(refusals)(
+				"is neutral on a $target.provider platform key that is out of funds",
+				async ({ target, reply }) => {
+					await seedPlatformKeys(target.provider);
+					mockUpstream(200, reply("insufficient balance"));
+
+					await expectNeutral(await submit(target.body));
+					await expectOnlyLog(502, "insufficient balance");
+				},
+			);
+
+			test.each(
+				refusals.flatMap((refusal) => [
+					{ ...refusal, key: "own", text: "insufficient balance" },
+					{ ...refusal, key: "platform", text: requestText },
+					{ ...refusal, key: "own", text: requestText },
+					{ ...refusal, key: "own", text: accountText },
+				]),
+			)(
+				"keeps the reason on a $target.provider $key key: $text",
+				async ({ target, reply, key, text }) => {
+					await (key === "own" ? seedOwnKey : seedPlatformKeys)(
+						target.provider,
+					);
+					mockUpstream(200, reply(text));
+
+					const response = await submit(target.body);
+
+					expect(response.status).toBe(502);
+					expect((await response.json()).error.message).toContain(text);
+				},
+			);
+		});
+
+		test.each([
+			{ key: "platform", seed: seedPlatformKeys },
+			{ key: "own", seed: seedOwnKey },
+		])("names no host in a network error on a $key key", async ({ seed }) => {
+			await seed(alibaba.provider);
+			const original = globalThis.fetch;
+			vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+				const url = input instanceof Request ? input.url : String(input);
+				if (!url.startsWith(mockServerUrl)) {
+					return await original(input, init);
+				}
+				throw new TypeError("connect ECONNREFUSED relay.invented.example:443");
+			});
+
+			const response = await submit(alibaba.body);
+
+			expect(response.status).toBe(500);
+			expect(await response.text()).not.toContain("invented");
+		});
+		test.each([
+			{ key: "platform", seed: seedPlatformKeys },
+			{ key: "own", seed: seedOwnKey },
+		])(
+			"a video prompt refused by Google reads as a content filter block on a $key key",
+			async ({ key, seed }) => {
+				const text =
+					"Input blocked: The prompt could not be submitted. The prompt contains sensitive words that violate Google's Generative AI Prohibited Use policy. Try rephrasing the prompt.";
+				await seed("google-ai-studio");
+				mockUpstream(200, { id: "interaction", status: "in_progress" });
+				const created = await submit({
+					model: "google-ai-studio/gemini-omni-1.1-flash",
+					seconds: 5,
+				});
+				expect(created.status).toBe(200);
+				const { id } = await created.json();
+				const error = { code: 13, message: text };
+				mockUpstream(200, { id: "interaction", status: "failed", error });
+
+				await processPendingVideoJobs();
+
+				const response = await app.request(`/v1/videos/${id}`, { headers });
+				expect(response.status).toBe(200);
+				const body = await response.json();
+				expect(body.status).toBe("failed");
+				expect(body.error).toEqual({
+					code: "13",
+					message: text,
+					...(key === "own" && {
+						details: { code: "13", message: text, details: error },
+					}),
+				});
+				expect(JSON.stringify(body)).not.toContain("retry later");
+				const logs = await db.query.log.findMany();
+				expect(logs).toHaveLength(1);
+				expect(logs[0]).toMatchObject({
+					finishReason: "content_filter",
+					unifiedFinishReason: "content_filter",
+					cost: 0,
+				});
+				expect(toCustomerLog(logs[0]).errorDetails?.responseText).toBe(text);
 			},
 		);
 

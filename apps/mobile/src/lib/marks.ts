@@ -192,6 +192,7 @@ export const familyMarks: Record<string, string> = {
 	atlascloud: "atlascloud",
 	"black-forest-labs": "black-forest-labs",
 	bytedance: "bytedance",
+	cloudflare: "cloudflare",
 	deepseek: "deepseek",
 	elevenlabs: "elevenlabs",
 	google: "google",

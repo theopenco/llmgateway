@@ -87,13 +87,19 @@ import {
 	estimateVideoInputDurationSeconds,
 	videoPerSecondPriceKeys,
 } from "@llmgateway/shared/video-generation-config";
+import {
+	clientFacingVideoJobError,
+	extractVideoJobError,
+	TERMINAL_VIDEO_STATUS_VALUES,
+	TERMINAL_VIDEO_STATUSES,
+	VIDEO_JOB_PUBLIC_ERROR_STATUS_CODE,
+	VIDEO_JOB_PUBLIC_ERROR_STATUS_TEXT,
+	VIDEO_JOB_PUBLIC_ERROR_TEXT,
+	videoLogCustomerText,
+} from "@llmgateway/shared/video-job-errors";
 import { getVideoOutputTokenPrice } from "@llmgateway/shared/video-token-pricing";
 
 import { readMp4DurationSeconds } from "./mp4-duration.js";
-import {
-	PLATFORM_VIDEO_JOB_ERROR,
-	platformVideoJobError,
-} from "./video-job-errors.js";
 
 const VIDEO_JOB_MAX_BILLING_DEFERRALS = 12;
 
@@ -103,14 +109,6 @@ const UPSTREAM_FETCH_TIMEOUT_MS = 30_000;
 const WEBHOOK_DELIVERY_TIMEOUT_MS = 30_000;
 const WEBHOOK_DELIVERY_CLAIM_TTL_MS = WEBHOOK_DELIVERY_TIMEOUT_MS * 2;
 const WEBHOOK_DELIVERY_BATCH_SIZE = 25;
-// A failed video job is reported by an upstream status poll that itself
-// returned 200, so there is no real upstream status code to surface. 502 is a
-// stand-in that matches the status this path has always stamped on the log
-// row's errorDetails — do not "fix" it to the poll's actual status.
-const VIDEO_JOB_PUBLIC_ERROR_STATUS_CODE = 502;
-const VIDEO_JOB_PUBLIC_ERROR_STATUS_TEXT = "Bad Gateway";
-const VIDEO_JOB_PUBLIC_ERROR_TEXT = `Upstream provider error (${VIDEO_JOB_PUBLIC_ERROR_STATUS_CODE} ${VIDEO_JOB_PUBLIC_ERROR_STATUS_TEXT})`;
-
 // A finished job can hold its video, as base64.
 const MAX_TENANT_RESPONSE_BYTES = 128 * 1024 * 1024;
 // Room for the characters kept of a webhook response, at four bytes each.
@@ -186,13 +184,6 @@ const GOOGLE_AI_STUDIO_FILE_TTL_MS = 48 * 60 * 60 * 1000;
 const VIDEO_RESOLUTION_768P = "768p";
 const VIDEO_DEFAULT_RESOLUTION = "default";
 const ACTIVE_VIDEO_STATUSES = ["queued", "in_progress"] as const;
-const TERMINAL_VIDEO_STATUS_VALUES: Array<VideoJobRecord["status"]> = [
-	"completed",
-	"failed",
-	"canceled",
-	"expired",
-];
-const TERMINAL_VIDEO_STATUSES = new Set<string>(TERMINAL_VIDEO_STATUS_VALUES);
 
 const REQUESTED_VIDEO_RESOLUTIONS = [
 	"360p",
@@ -761,60 +752,6 @@ function extractStorageUri(body: Record<string, unknown>): string | null {
 	return firstVideo && typeof firstVideo.gcsUri === "string"
 		? firstVideo.gcsUri
 		: null;
-}
-
-function extractError(body: Record<string, unknown>): VideoJobRecord["error"] {
-	const candidate =
-		body.error && typeof body.error === "object"
-			? (body.error as Record<string, unknown>)
-			: undefined;
-
-	if (!candidate) {
-		return null;
-	}
-
-	return {
-		code: typeof candidate.code === "string" ? candidate.code : undefined,
-		message:
-			typeof candidate.message === "string"
-				? candidate.message
-				: "Video generation failed",
-		details: candidate,
-	};
-}
-
-type VideoJobFailureCause = "provider" | "poll_error_limit" | "timeout";
-
-/**
- * The error the customer reads from the API and in callbacks. The provider's
- * own answer stays in `upstreamStatusResponse` and on the log row.
- */
-function clientFacingVideoJobError(
-	job: VideoJobRecord,
-	status: VideoJobRecord["status"],
-	upstream: Record<string, unknown>,
-	cause: VideoJobFailureCause,
-): VideoJobRecord["error"] {
-	const error = extractError(upstream);
-	if (!error) {
-		return error;
-	}
-	if (isStealthProvider(job.usedProvider as ProviderId)) {
-		return {
-			message: VIDEO_JOB_PUBLIC_ERROR_TEXT,
-		};
-	}
-	if (job.usedMode === "api-keys" || cause === "timeout") {
-		return error;
-	}
-	if (cause === "poll_error_limit") {
-		return PLATFORM_VIDEO_JOB_ERROR;
-	}
-	// Some providers send an error object with every status: nothing failed yet.
-	if (status === "completed" || !TERMINAL_VIDEO_STATUSES.has(status)) {
-		return null;
-	}
-	return platformVideoJobError(error, job.usedProvider, upstream);
 }
 
 function toUnixTimestamp(value: Date | null): number | null {
@@ -1811,7 +1748,7 @@ async function finalizeVideoJob(job: VideoJobRecord): Promise<void> {
 				jobToLog.upstreamStatusResponse &&
 				typeof jobToLog.upstreamStatusResponse === "object" &&
 				!Array.isArray(jobToLog.upstreamStatusResponse)
-					? extractError(
+					? extractVideoJobError(
 							jobToLog.upstreamStatusResponse as Record<string, unknown>,
 						)
 					: jobToLog.error;
@@ -1884,7 +1821,18 @@ async function finalizeVideoJob(job: VideoJobRecord): Promise<void> {
 						? UnifiedFinishReason.COMPLETED
 						: failureUnifiedFinishReason,
 				hasError: jobToLog.status !== "completed",
-				errorDetails: publicErrorDetails,
+				errorDetails:
+					publicErrorDetails &&
+					jobToLog.status !== "completed" &&
+					jobToLog.usedMode !== "api-keys"
+						? {
+								...publicErrorDetails,
+								customerText: videoLogCustomerText(
+									publicErrorDetails.responseText,
+									jobToLog.error,
+								),
+							}
+						: publicErrorDetails,
 				internalErrorDetails: redactStealthProviderError
 					? rawErrorDetails
 					: undefined,
@@ -2353,7 +2301,7 @@ async function fetchMinimaxV2Status(
 		mime_type: videoUrl ? "video/mp4" : undefined,
 		error:
 			normalizedStatus === "failed"
-				? (extractError(task) ?? {
+				? (extractVideoJobError(task) ?? {
 						message: "MiniMax video generation failed",
 					})
 				: null,
@@ -2496,7 +2444,7 @@ async function fetchBytedanceStatus(
 		mime_type: videoUrl ? "video/mp4" : undefined,
 		error:
 			rawStatus === "failed"
-				? (extractError(data) ?? {
+				? (extractVideoJobError(data) ?? {
 						message: "ByteDance video generation failed",
 					})
 				: null,

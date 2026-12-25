@@ -63,6 +63,7 @@ import { assertOrganizationUsable } from "@/lib/organization-access.js";
 import { providerAccountErrorResponse } from "@/lib/provider-account-errors.js";
 import { clientSafetyIdentifierFields } from "@/lib/safety-identifier.js";
 import { assertSpendLimit } from "@/lib/spend-limit.js";
+import { clientFacingUpstreamFailureMessage } from "@/lib/stealth-provider-errors.js";
 import { createCombinedSignal, isTimeoutError } from "@/lib/timeout-config.js";
 import { usageWithCostSchema, withUsageCost } from "@/lib/usage-cost.js";
 
@@ -867,13 +868,14 @@ moderations.openapi(createModeration, async (c): Promise<any> => {
 				return c.json(
 					{
 						error: {
-							message: isTimeout
-								? `Upstream provider timeout: ${
-										error instanceof Error ? error.message : String(error)
-									}`
-								: `Failed to connect to provider: ${
-										error instanceof Error ? error.message : String(error)
-									}`,
+							message: clientFacingUpstreamFailureMessage(
+								"openai",
+								isTimeout
+									? "Upstream provider timeout"
+									: "Failed to connect to provider",
+								error instanceof Error ? error.message : String(error),
+								providerKey ? "byok" : "platform",
+							),
 							type: isTimeout ? "upstream_timeout" : "upstream_error",
 							param: null,
 							code: isTimeout ? "timeout" : "fetch_failed",

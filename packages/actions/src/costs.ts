@@ -20,6 +20,7 @@ import {
 	estimateTokensFromText,
 } from "@llmgateway/shared";
 
+import { fromGoogleImageSize } from "./google-image-size.js";
 import {
 	mapFalImageResolution,
 	mapXaiImageQuality,
@@ -266,10 +267,12 @@ export function resolveByResolution<T>(
 	}
 	const own = (key: string) =>
 		Object.hasOwn(byResolution, key) ? byResolution[key] : undefined;
-	// Tier keys are uppercase ("2K"); requests may send "2k".
+	// Tier keys are uppercase ("2K"); requests may send "2k". Only Google's
+	// tables have the tier its "512" names.
 	return (
 		own(size ?? "default") ??
 		(size ? own(size.toUpperCase()) : undefined) ??
+		(size ? own(fromGoogleImageSize(size)) : undefined) ??
 		own("default")
 	);
 }

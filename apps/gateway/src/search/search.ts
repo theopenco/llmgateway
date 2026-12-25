@@ -1012,6 +1012,7 @@ search.openapi(createSearch, async (c): Promise<any> => {
 									? "Upstream provider timeout"
 									: "Failed to connect to provider",
 								fetchError.message,
+								credentialSource,
 							),
 							type: isTimeout ? "upstream_timeout" : "upstream_error",
 							param: null,

@@ -466,6 +466,32 @@ describe("validateProviderKey model-specific probes", () => {
 		});
 	});
 
+	it("probes a key restricted to Clef on its Cloudflare account", async () => {
+		const fetchMock = mockSuccess();
+		const accountId = "0123456789abcdef".repeat(2);
+
+		const result = await validateProviderKey(
+			"cloudflare",
+			"cf-test",
+			undefined,
+			false,
+			{ cloudflare_account_id: accountId },
+			"clef-2",
+		);
+
+		expect(result).toEqual({ valid: true, model: "clef-2" });
+		expect(fetchMock.mock.calls[0][0]).toBe(
+			`https://api.cloudflare.com/client/v4/accounts/${accountId}/ai/run/@cf/cloudflare/clef-2`,
+		);
+		expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toEqual({
+			model: "clef-2",
+			state: "Hello",
+			questions: {
+				greeting: { type: "noul", instructions: "Is this a greeting?" },
+			},
+		});
+	});
+
 	it("validates a key restricted to Gemini Decision with a native authenticated predicate", async () => {
 		const fetchMock = mockSuccess();
 		const token = crypto.randomUUID();
