@@ -22,6 +22,8 @@ export interface CountReply {
 	least: number;
 	/** What this tokenizer counts. */
 	all: number;
+	/** The standard deviation of `least`, were the pieces picked by chance. */
+	deviation: number;
 }
 
 const encoder = new Tiktoken(
@@ -62,6 +64,7 @@ function countPieces({ text, ends, cuts, tokenizer }: CountRequest) {
 	let least = 0;
 	let all = 0;
 	let start = 0;
+	const leasts: number[] = [];
 	for (const [index, end] of ends.entries()) {
 		const piece = text.slice(start, end);
 		const counted = count(piece);
@@ -70,10 +73,19 @@ function countPieces({ text, ends, cuts, tokenizer }: CountRequest) {
 				? counted
 				: leastTokens(piece, counted, tokenizer === "dense");
 		all += counted;
-		least += Math.max(0, pieceLeast - cuts[index]);
+		leasts.push(Math.max(0, pieceLeast - cuts[index]));
+		least += leasts[index];
 		start = end;
 	}
-	return { least, all };
+	const perChar = least / text.length;
+	let squares = 0;
+	start = 0;
+	for (const [index, end] of ends.entries()) {
+		const expected = (end - start) * perChar;
+		squares += (leasts[index] - expected) ** 2;
+		start = end;
+	}
+	return { least, all, deviation: Math.sqrt(squares) };
 }
 
 parentPort?.on("message", (request: CountRequest) => {

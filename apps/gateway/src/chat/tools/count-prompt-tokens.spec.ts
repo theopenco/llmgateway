@@ -2,12 +2,12 @@ import { once } from "node:events";
 import { inspect } from "node:util";
 import { Worker } from "node:worker_threads";
 
-import { afterEach, describe, expect, test, vi } from "vitest";
+import { afterEach, beforeAll, describe, expect, test, vi } from "vitest";
 
 import { logger } from "@llmgateway/logger";
 
 import {
-	createTokenCounter,
+	countTokens,
 	hasPublishedTokenizer,
 	toolTexts,
 } from "./count-prompt-tokens.js";
@@ -19,10 +19,12 @@ const OPENAI = "gpt-5";
 const ANTHROPIC = "claude-opus-4-8";
 const OTHER = "deepseek-v3.1";
 
-const tokens = async (texts: string | Iterable<string>, modelId: string) => {
-	const countTokens = createTokenCounter(modelId, createPause());
-	return (await countTokens(typeof texts === "string" ? [texts] : texts)).least;
+const count = async (texts: string | Iterable<string>, modelId: string) => {
+	const group = typeof texts === "string" ? [texts] : texts;
+	return (await countTokens([group], modelId, createPause()))[0];
 };
+const tokens = async (texts: string | Iterable<string>, modelId: string) =>
+	(await count(texts, modelId)).least;
 
 /**
  * What public tokenizers count: OpenAI's, the last one published for Claude,
@@ -234,24 +236,29 @@ describe("counting the tokens of a prompt", () => {
 			await workers[0].terminate();
 		});
 
-		test("a request waits once, and estimates all its texts the same way", async () => {
+		test("a worker that hangs is replaced, however short the wait was", async () => {
 			fakeTime();
+			const exits: Promise<unknown>[] = [];
+			const post = Worker.prototype.postMessage;
 			const posted = vi
 				.spyOn(Worker.prototype, "postMessage")
-				.mockImplementation(() => {});
-			const countTokens = createTokenCounter(OPENAI, createPause());
-			const first = countTokens([text]);
+				.mockImplementationOnce(function (this: Worker, request) {
+					// Answers after six of the ten seconds, then never again.
+					setTimeout(() => post.call(this, request), 6_000);
+				})
+				.mockImplementationOnce(function (this: Worker) {
+					exits.push(once(this, "exit"));
+				});
+			const counting = countTokens([[text], [text]], OPENAI, createPause());
 			await vi.waitFor(() => expect(posted).toHaveBeenCalledTimes(1));
-			const late = createTokenCounter(OPENAI, createPause());
-			await vi.advanceTimersByTimeAsync(10_000);
+			await vi.advanceTimersByTimeAsync(6_000);
+			await vi.waitFor(() => expect(exits).toHaveLength(1));
+			await vi.advanceTimersByTimeAsync(4_000);
+			// What was counted before does not mix with what was not.
 			const estimate = { least: low, most: text.length };
-			expect(await first).toEqual(estimate);
-			posted.mockClear();
-			posted.mockRestore();
-			const later = vi.spyOn(Worker.prototype, "postMessage");
-			expect(await countTokens([text])).toEqual(estimate);
-			expect(await late([text])).toEqual(estimate);
-			expect(later).not.toHaveBeenCalled();
+			expect(await counting).toEqual([estimate, estimate]);
+			await vi.advanceTimersByTimeAsync(5_000);
+			await Promise.all(exits);
 		});
 
 		test("nothing of the prompt is logged", async () => {
@@ -284,18 +291,17 @@ describe("counting the tokens of a prompt", () => {
 	test("the most is never below a public tokenizer", async () => {
 		for (const { text, counts } of Object.values(SAMPLES)) {
 			for (const model of [OPENAI, ANTHROPIC, OTHER] as const) {
-				const countTokens = createTokenCounter(model, createPause());
-				const { most } = await countTokens([text]);
+				const { most } = await count(text, model);
 				expect(most).toBeGreaterThanOrEqual(counts[model]);
 			}
 		}
 	});
 
 	test("the most stays closer where the tokenizer is known", async () => {
-		const { most, least } = await createTokenCounter(
+		const { most, least } = await count(
+			SAMPLES.English.text.repeat(10),
 			OPENAI,
-			createPause(),
-		)([SAMPLES.English.text.repeat(10)]);
+		);
 		expect(most).toBe(Math.ceil(least * 1.5));
 	});
 
@@ -304,6 +310,69 @@ describe("counting the tokens of a prompt", () => {
 		const each = await tokens("internationalization", OPENAI);
 		const counted = await tokens(words, OPENAI);
 		expect(counted).toBeLessThanOrEqual(each * words.length);
+	});
+
+	describe("a long prompt of very different parts is not counted above its tokens", () => {
+		const { Chinese, English } = SAMPLES;
+		const dense = Chinese.text.repeat(200);
+		const sparse = `${"-".repeat(127)}\n`.repeat(200);
+		/** Adding the counts of the parts is exact, up to a token for each. */
+		async function check(parts: { text: string; is: string }[]) {
+			let real = 0;
+			for (const { is, text } of parts) {
+				real += (await perChar[is]) * text.length;
+			}
+			const counted = await tokens(
+				parts.map(({ text }) => text).join(""),
+				OPENAI,
+			);
+			expect(counted).toBeLessThanOrEqual(real);
+			expect(counted).toBeGreaterThan(0);
+		}
+		const ratio = async (text: string) =>
+			(await tokens(text, OPENAI)) / text.length;
+		const perChar: Record<string, Promise<number>> = {};
+		beforeAll(() => {
+			perChar.dense = ratio(dense);
+			perChar.sparse = ratio(sparse);
+			perChar.English = ratio(` ${English.text}`.repeat(200));
+		});
+
+		test("in a fixed rhythm", async () => {
+			// 512 characters of each kind of text, as often as pieces are taken.
+			await check(
+				Array.from({ length: 512 }, () => [
+					{ is: "dense", text: dense.slice(0, 512) },
+					{ is: "sparse", text: sparse.slice(0, 1536) },
+				]).flat(),
+			);
+		});
+
+		test("with long gaps between words", async () => {
+			const row = `word${" ".repeat(396)}`;
+			const real = (await tokens(row.repeat(100), OPENAI)) / 100;
+			const counted = await tokens(row.repeat(2000), OPENAI);
+			expect(counted).toBeLessThanOrEqual(real * 2000);
+			expect(counted).toBeGreaterThan(real * 2000 * 0.5);
+		});
+
+		test("in parts of any length", async () => {
+			let seed = 7;
+			const random = () => (seed = (seed * 48271) % 2147483647) / 2147483647;
+			for (let round = 0; round < 12; round++) {
+				const kinds = [
+					{ is: "dense", text: dense },
+					{ is: "sparse", text: sparse },
+					{ is: "English", text: ` ${English.text}`.repeat(200) },
+				];
+				await check(
+					Array.from({ length: 150 }, () => {
+						const { is, text } = kinds[Math.floor(random() * 3)];
+						return { is, text: text.slice(0, 8000 * random()) };
+					}),
+				);
+			}
+		});
 	});
 
 	test("tools count with what each provider has to write", () => {

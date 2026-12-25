@@ -13,8 +13,10 @@ type Message = CompletionsRequest["messages"][number];
 const PIECE_CHARS = 512;
 /** A longer prompt is counted in pieces spread evenly over it. */
 const MAX_COUNTED_CHARS = 256 * 1024;
-/** What the pieces say about the rest may be too high by this much. */
-const SAMPLE_RATIO = 0.9;
+/** What the pieces say about the rest may be too high by this much, */
+const SAMPLE_MARGIN = 0.1;
+/** or by this many standard deviations where the pieces differ a lot. */
+const SAMPLE_DEVIATIONS = 4;
 /** For all counts of a canceled request together. */
 const COUNT_TIMEOUT_MS = 10_000;
 /** The longest count takes three seconds, most take milliseconds. */
@@ -127,6 +129,8 @@ async function countPieces(
 			timer = setTimeout(() => {
 				reject(new Error("Counting tokens timed out"));
 				stopStuckWorker();
+				// It may not have had the time to answer yet.
+				setTimeout(stopStuckWorker, STUCK_MS).unref();
 			}, remaining);
 		});
 	} finally {
@@ -135,13 +139,14 @@ async function countPieces(
 }
 
 /** Where to end a piece so that it does not split a token, if possible. */
-function pieceEnd(text: string, start: number) {
+function pieceEnd(text: string, start: number, isSampled: boolean) {
 	const end = start + PIECE_CHARS;
 	if (end >= text.length) {
 		return { end: text.length, splits: false };
 	}
-	// A new token starts at the space after a word.
-	const words = /^[^]*\S(?= )/.exec(text.slice(start, end + 1));
+	// A new token starts at the space after a word. A sample must not end there:
+	// it would leave out the longest gaps between words.
+	const words = !isSampled && /^[^]*\S(?= )/.exec(text.slice(start, end + 1));
 	if (words) {
 		return { end: start + words[0].length, splits: false };
 	}
@@ -157,41 +162,42 @@ export interface TokenCount {
 	most: number;
 }
 
+/** Evenly spread, but in no rhythm that a text could have too. */
+const spread = (index: number) => (index * 0.618034) % 1;
+
 async function countTexts(
 	texts: readonly string[],
 	chars: number,
-	modelId: string,
+	tokenizer: CountRequest["tokenizer"],
 	pause: Pause,
 	deadline: number,
 ): Promise<TokenCount> {
 	const isSampled = chars > MAX_COUNTED_CHARS;
 	const pieceCount = MAX_COUNTED_CHARS / PIECE_CHARS;
 	const gap = isSampled ? (chars - MAX_COUNTED_CHARS) / pieceCount : 0;
+	const nextGap = () => gap * 2 * spread(ends.length + 1);
 	// Copying one string to the worker is faster than copying many.
 	let sent = "";
 	const ends: number[] = [];
 	const cuts: number[] = [];
 	// Skipped characters carry over, so that many short texts are sampled too.
-	let skip = 0;
+	let skip = nextGap() / 2;
 	for (const text of texts) {
 		let start = skip;
 		while (start < text.length) {
 			const from = Math.floor(start);
-			const { end, splits } = pieceEnd(text, from);
+			const { end, splits } = pieceEnd(text, from, isSampled);
 			sent += text.slice(from, end);
-			// What a sampled piece starts with can be the rest of a word.
-			const startsInWord =
-				isSampled && from > 0 && /^\S\S/.test(text.slice(from - 1, from + 1));
-			// A token cut in two is up to two more than it was.
-			cuts.push((splits ? 2 : 0) + (startsInWord ? 1 : 0));
+			// A token cut in two is up to two more than it was. What a sampled
+			// piece starts with can be the rest of one.
+			cuts.push((splits ? 2 : 0) + (isSampled && from > 0 ? 1 : 0));
 			ends.push(sent.length);
-			start = end + gap;
+			start = end + nextGap();
 			await pause();
 		}
 		skip = start - text.length;
 	}
-	const tokenizer = tokenizerOf(modelId);
-	const { least, all } = await countPieces(
+	const { least, all, deviation } = await countPieces(
 		{
 			text: sent,
 			ends: Uint32Array.from(ends),
@@ -201,50 +207,60 @@ async function countTexts(
 		deadline,
 	);
 	const perCounted = chars / sent.length;
+	const margin = isSampled
+		? Math.max(least * SAMPLE_MARGIN, deviation * SAMPLE_DEVIATIONS)
+		: 0;
 	const mostRatio = tokenizer === "o200k" ? MOST_RATIO : MOST_RATIO_OTHERS;
-	const leastOfAll = isSampled ? least * perCounted * SAMPLE_RATIO : least;
 	return {
 		// Adding fractions can end just below a whole number.
-		least: Math.floor(leastOfAll + 1e-6),
+		least: isSampled
+			? Math.max(0, Math.floor((least - margin) * perCounted))
+			: Math.floor(least + 1e-6),
 		most: Math.ceil(all * perCounted * mostRatio),
 	};
 }
 
-export type TokenCounter = (texts: Iterable<string>) => Promise<TokenCount>;
-
 /**
- * Use one counter per request: when a count fails, the later ones are estimated
- * the same way, since their differences are priced.
+ * Counts each group of texts. When one count fails, all are estimated from
+ * their length: their differences are priced.
  */
-export function createTokenCounter(
+export async function countTokens(
+	groups: readonly Iterable<string>[],
 	modelId: string,
 	pause: Pause,
-): TokenCounter {
+): Promise<TokenCount[]> {
 	const deadline = performance.now() + COUNT_TIMEOUT_MS;
-	let failed = false;
-	return async (texts) => {
-		const counted: string[] = [];
+	const collected: { texts: string[]; chars: number }[] = [];
+	for (const group of groups) {
+		const texts: string[] = [];
 		let chars = 0;
-		for (const text of texts) {
+		for (const text of group) {
 			if (text) {
-				counted.push(text);
+				texts.push(text);
 				chars += text.length;
 			}
 			await pause();
 		}
-		if (chars > 0 && !failed) {
-			try {
-				return await countTexts(counted, chars, modelId, pause, deadline);
-			} catch (error) {
-				failed = true;
-				logger.warn("Failed to count a prompt's tokens", toError(error));
-			}
+		collected.push({ texts, chars });
+	}
+	const tokenizer = tokenizerOf(modelId);
+	const counts: TokenCount[] = [];
+	try {
+		for (const { texts, chars } of collected) {
+			counts.push(
+				chars > 0
+					? await countTexts(texts, chars, tokenizer, pause, deadline)
+					: { least: 0, most: 0 },
+			);
 		}
-		return {
+		return counts;
+	} catch (error) {
+		logger.warn("Failed to count a prompt's tokens", toError(error));
+		return collected.map(({ chars }) => ({
 			least: Math.floor(chars / FALLBACK_CHARS_PER_TOKEN),
 			most: chars,
-		};
-	};
+		}));
+	}
 }
 
 /** Text the provider reads from messages, tool call arguments included. */

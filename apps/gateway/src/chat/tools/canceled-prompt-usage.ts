@@ -11,12 +11,10 @@ import { estimateChatMessageTokens } from "@llmgateway/shared";
 import { getApiKeyHashSecret } from "@llmgateway/shared/api-key-hash";
 
 import {
-	createTokenCounter,
+	countTokens,
 	hasPublishedTokenizer,
 	messageTexts,
 	promptTexts,
-	type TokenCount,
-	type TokenCounter,
 } from "./count-prompt-tokens.js";
 import {
 	createPause,
@@ -391,9 +389,8 @@ async function cacheWriteScope(
 	requestBody: unknown,
 	explicitCacheUsed: boolean,
 	pause: Pause,
-	countTokens: TokenCounter,
 ): Promise<{
-	unwritten: TokenCount;
+	unwritten: string[];
 	unwrittenImages: boolean;
 	oneHour: boolean;
 } | null> {
@@ -411,11 +408,7 @@ async function cacheWriteScope(
 		supportsOpenAIExplicitPromptCache(scope.model) &&
 		options?.mode !== "explicit"
 	) {
-		return {
-			unwritten: { least: 0, most: 0 },
-			unwrittenImages: false,
-			oneHour: false,
-		};
+		return { unwritten: [], unwrittenImages: false, oneHour: false };
 	}
 	// In the order the provider reads them.
 	const items = [
@@ -452,7 +445,7 @@ async function cacheWriteScope(
 		await pause();
 	}
 	return {
-		unwritten: await countTokens(unwritten),
+		unwritten,
 		unwrittenImages,
 		oneHour: markers.every(({ ttl }) => ttl === "1h"),
 	};
@@ -473,13 +466,11 @@ export async function estimateCanceledPromptUsage(
 	const pause = createPause();
 	const boundaries = await promptBoundaries(prompt, pause);
 	const end = boundaries.at(-1);
-	const countTokens = createTokenCounter(scope.model, pause);
 	const written = await cacheWriteScope(
 		scope,
 		requestBody,
 		explicitCacheUsed,
 		pause,
-		countTokens,
 	);
 	const withWrites = (
 		promptTokens: number,
@@ -500,16 +491,20 @@ export async function estimateCanceledPromptUsage(
 				? estimateChatMessageTokens([...prompt.messages], scope.model) -
 					estimateChatMessageTokens([...prompt.messages])
 				: 0;
-		const text = await countTokens(promptTexts(prompt.tools, prompt.messages));
+		const [text, unwritten] = await countTokens(
+			[promptTexts(prompt.tools, prompt.messages), written?.unwritten ?? []],
+			scope.model,
+			pause,
+		);
 		const promptTokens = Math.max(1, text.least + images);
 		const mostTokens = text.most + images;
 		const minimum = minimumTokens(scope);
 		const unwrittenImages = written?.unwrittenImages ? images : 0;
 		const writable = written
-			? promptTokens - written.unwritten.least - unwrittenImages
+			? promptTokens - unwritten.least - unwrittenImages
 			: 0;
 		const mostWritable = written
-			? mostTokens - written.unwritten.most - unwrittenImages
+			? mostTokens - unwritten.most - unwrittenImages
 			: 0;
 		const usage = withWrites(
 			promptTokens,
@@ -542,25 +537,28 @@ export async function estimateCanceledPromptUsage(
 	const next = boundaries.indexOf(at) + 1;
 	// Added images are left out: their size is unknown, and a canceled request
 	// must not cost more than the completed one.
-	const counted = await countTokens(messageTexts(prompt.messages.slice(next)));
-	const countedBefore =
-		counted.least > 0 && at.textOnly && !hasPublishedTokenizer(scope.model)
-			? (
-					await countTokens(
-						promptTexts(prompt.tools, prompt.messages.slice(0, next)),
-					)
-				).least
-			: 0;
+	const needsRatio = at.textOnly && !hasPublishedTokenizer(scope.model);
+	const [counted, unwritten, before] = await countTokens(
+		[
+			messageTexts(prompt.messages.slice(next)),
+			written?.unwritten ?? [],
+			needsRatio && next < prompt.messages.length
+				? promptTexts(prompt.tools, prompt.messages.slice(0, next))
+				: [],
+		],
+		scope.model,
+		pause,
+	);
 	// Lowered where the provider counted less than this for the earlier turn.
 	const ratio =
-		countedBefore >= MIN_RATIO_TOKENS
-			? Math.min(1, Math.max(0.25, turn.promptTokens / countedBefore))
+		before.least >= MIN_RATIO_TOKENS
+			? Math.min(1, Math.max(0.25, turn.promptTokens / before.least))
 			: 1;
 	const added = Math.floor(counted.least * ratio);
 	const marked = written
-		? Math.max(0, added - Math.ceil(written.unwritten.least * ratio))
+		? Math.max(0, added - Math.ceil(unwritten.least * ratio))
 		: 0;
-	const mostMarked = written ? counted.most - written.unwritten.most : 0;
+	const mostMarked = written ? counted.most - unwritten.most : 0;
 	// The minimum counts from the start of the prompt.
 	const writable =
 		turn.coveredTokens + marked >= minimumTokens(scope) ? marked : 0;

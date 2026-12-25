@@ -155,13 +155,13 @@ provider's whole cached prefix belongs in `Prompt`. An estimate never replaces a
 reported count, and cache writes end at the last marked block of the sent body.
 A completed request that will be remembered (prompt count reported, not free)
 hashes its whole prompt for this, through `digestMessage`: it gives the event
-loop back after a millisecond and only samples images and files. A
-token counter (`createTokenCounter`) tokenizes in a worker thread, and only what
-a canceled request has to estimate, never a completed one. Price with its
-`least`: the ratios are the lowest that public tokenizers reach per script. Use
-its `most` to tell whether the provider may have cached the prompt, so that a
-repeat is not charged in full. Add a model to `PUBLISHED` only when OpenAI's own
-`tiktoken` maps it.
+loop back after a millisecond and only samples images and files. `countTokens`
+tokenizes in a worker thread, and only what a canceled request has to estimate,
+never a completed one. Price with `least`: its ratios are the lowest that public
+tokenizers reach per script. Use `most` to tell whether the provider may have
+cached the prompt, so that a repeat is not charged in full. Count everything one
+charge depends on in one call: when a count fails, all are estimated. Add a
+model to `PUBLISHED` only when OpenAI's own `tiktoken` maps it.
 
 `abandonedResponseMiddleware` cancels the body of a response whose client is
 gone, so that its writer finishes. It has to stay the outermost middleware.
