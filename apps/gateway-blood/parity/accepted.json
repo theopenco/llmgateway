@@ -97,7 +97,7 @@
 		"reason": "TypeScript prices the model it settled on for the log and for the ranking at the same time. When Postgres is slower than Redis, as on a cold cache, it asks for the discount twice; Blood asks once."
 	},
 	{
-		"case": "limits/tokens/filtered-stream",
+		"case": "(limits/tokens/filtered|filtered/.*)-stream",
 		"area": "redis",
 		"path": "main commands",
 		"served": "blood",

@@ -306,7 +306,11 @@ priv fn advance(mut s: Stream, chunk: [u8], at_end: bool, mut out: std.bytes.Byt
             s.fault = .Some(.Error)
             return .Defer
         }
-        if s.peeked >= PEEK_LIMIT { s.opened = true }
+        if !s.opened && s.peeked >= PEEK_LIMIT && s.fault is .None {
+            s.opened = true
+            // What was waited for can be read now.
+            receive(mut s, b"", at_end, mut held)
+        }
         if !s.opened && !at_end && !s.saw_done && s.fault is .None {
             s.held = move held
             return .More
@@ -362,19 +366,20 @@ priv fn receive(mut s: Stream, chunk: [u8], at_end: bool, mut out: std.bytes.Byt
 priv fn take(mut s: Stream, chunk: [u8], at_end: bool, mut out: std.bytes.Bytes) {
     let plain = s.started && !s.after_cr && s.pending.len() == 0 && std.bytes.find_byte_opt(chunk, '\r') is .None
     if plain && !at_end {
-        let used = scan(mut s, chunk, false, mut out)
+        let used = scan(mut s, chunk, 0, false, mut out)
         s.pending.push_bytes(chunk[used..])
         return
     }
+    let before = s.pending.len()
     normalize(mut s, chunk)
     if !s.started && !start(mut s, at_end) { return }
     if is_over_limit(mut s) {
         s.fault = .Some(.Overflow)
         return
     }
-    if s.pending.len() > SCAN_ALWAYS && !at_end && !may_complete(chunk) { return }
+    if s.pending.len() > SCAN_ALWAYS && !at_end && chunk.len() > 0 && !may_complete(chunk) { return }
     let pending = std.mem.replace(mut s.pending, std.bytes.Bytes.new())
-    let used = scan(mut s, pending, at_end, mut out)
+    let used = scan(mut s, pending, before, at_end, mut out)
     pending.consume(used)
     if pending.cap() > SPARE_ROOM && pending.len() < SCAN_ALWAYS {
         // A picture has gone through. Its room is not kept while the model draws the next one.
@@ -432,9 +437,9 @@ priv fn start(mut s: Stream, at_end: bool) -> bool {
     true
 }
 
-/// Handles every whole event in `data` and returns how many bytes it is done with. Lines that belong to
-/// no event stay: they may be an error the provider writes before it hangs up.
-priv fn scan(mut s: Stream, data: [u8], at_end: bool, mut out: std.bytes.Bytes) -> u64 {
+/// Handles every whole event in `data` and returns how many bytes it is done with. Those from `fresh` on have just
+/// come. Lines that belong to no event stay: they may be an error the provider writes before it hangs up.
+priv fn scan(mut s: Stream, data: [u8], fresh: u64, at_end: bool, mut out: std.bytes.Bytes) -> u64 {
     let at: u64 = 0
     let done: u64 = 0
     let size = data.len()
@@ -454,7 +459,7 @@ priv fn scan(mut s: Stream, data: [u8], at_end: bool, mut out: std.bytes.Bytes) 
             done = at
             continue
         }
-        if !s.opened && !at_end && !is_here(mut s, data, done, value, line_end) { break }
+        if !s.opened && !at_end && !is_here(mut s, data, done, fresh, value, line_end) { break }
         if looks_whole(value) && event(mut s, value, at_end, mut out) {
             at = line_end
             done = at
@@ -477,14 +482,18 @@ priv fn scan(mut s: Stream, data: [u8], at_end: bool, mut out: std.bytes.Bytes) 
 
 /// Whether the event with the line `value` is all here. Until the client gets something, TypeScript looks at an event
 /// only then, and at all its lines together: two that are JSON by themselves are none, and the answer has begun.
-priv fn is_here(mut s: Stream, data: [u8], from: u64, value: [u8], line_end: u64) -> bool {
+priv fn is_here(mut s: Stream, data: [u8], from: u64, fresh: u64, value: [u8], line_end: u64) -> bool {
+    let size = data.len()
     let blank = find_blank_line(data, line_end)
-    let has_more = has_data(data[line_end..blank])
-    if blank < data.len() {
-        if has_more && gateway.heal.is_json(value) { s.opened = true }
+    if blank < size {
+        if has_data(data[line_end..blank]) && gateway.heal.is_json(value) { s.opened = true }
         return true
     }
-    if has_more && data.len() - from > START_LIMIT && gateway.js.utf16_len(data[from..]) > START_LIMIT { s.opened = true }
+    // A provider that leaves the empty lines out is not waited for once its events are long enough.
+    if size - from > START_LIMIT && gateway.js.utf16_len(data[from..]) > START_LIMIT {
+        let recent = std.num.max(line_end, fresh.saturating_sub(5))
+        s.opened = std.bytes.find(data, recent, size, b"\ndata:") < size
+    }
     s.opened
 }
 
@@ -534,6 +543,8 @@ priv fn joined_event(mut s: Stream, data: [u8], at: u64, blank: u64, at_end: boo
         }
         from = line_end + 1
     }
+    // TypeScript reads JSON over lines without a field name only once it holds nothing back.
+    if raw { s.opened = true }
     let whole = gateway.completion.trimmed(frame[5..])
     if raw && whole.len() > 0 && looks_whole(whole) && event(mut s, whole, at_end, mut out) { return true }
     if s.fault is .Some(_) { return true }

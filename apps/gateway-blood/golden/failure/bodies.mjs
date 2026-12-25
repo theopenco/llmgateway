@@ -958,6 +958,19 @@ export const openings = [
 			]),
 	),
 	[data({ error: { message: "one" } }) + data({ error: { message: "two" } })],
+	['data: {\n  "error": {"message": "raw"}\n}\n\n'],
+	['data: {\n  "type": "ping"\n}\n\n', data({ error: { message: "late" } })],
+	// An event over two lines, and events without an empty line between them, both over 256 KB.
+	[
+		'data: {"type":"message_start",\ndata: "pad":"',
+		...Array(3).fill("x".repeat(100_000)),
+		'"}\n\n',
+		data({ error: { message: "held" } }),
+	],
+	[
+		...Array(3).fill(`data: {"type":"ping","pad":"${"x".repeat(100_000)}"}\n`),
+		'data: {"error":{"message":"late"}}\n\n',
+	],
 	// Up to 4 MB are held back.
 	...[419_000, 419_500].map((size) => [
 		...Array(10).fill(`: ${"x".repeat(size)}\n\n`),

@@ -1,4 +1,4 @@
-// format/*, params/* and tools/*: what a request can ask and how a provider can answer, over every API
+// format/*, params/*, tools/* and filtered/*: what a request can ask and how a provider can answer, over every API
 // the providers speak.
 import { completion, reply, stream } from "../lib/answers.mjs";
 import {
@@ -503,4 +503,25 @@ for (const [name, body] of Object.entries(CONVERSATIONS)) {
 			},
 		);
 	}
+}
+
+// What a content filter's refusal costs, also in a region without a listed price -----------------
+
+const FILTERED = "rejected: content_policy_violation";
+for (const model of [
+	...Object.values(APIS),
+	"alibaba/glm-5",
+	"aws-bedrock/mistral-large-2512",
+]) {
+	both(`filtered/${model}`, { model }, { upstream: fail(400, FILTERED) });
+	chat(
+		`filtered/${model}/in-the-middle`,
+		{ model, stream: true },
+		{
+			upstream: speak(
+				{ text: TEXT },
+				{ breakWith: { after: 5, status: 400, message: FILTERED } },
+			),
+		},
+	);
 }

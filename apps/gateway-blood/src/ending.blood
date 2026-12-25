@@ -77,6 +77,13 @@ priv fn multiplier(c: gateway.chat.Chat) -> gateway.costs.Multiplier {
     gateway.costs.Multiplier.from_discount(c.bill.discount) ?? gateway.costs.Multiplier.full()
 }
 
+/// What a content filter's refusal costs. Where no price is listed, nothing is said about it.
+priv fn refusal(r: gateway.server.Reactor, c: gateway.chat.Chat, prompt_tokens: u64, terms: gateway.costs.Terms) -> gateway.costs.Settled {
+    let settled = gateway.costs.refused(r.prices[c.attempt.route], prompt_tokens, multiplier(c), terms)
+    if r.unbilled[c.attempt.route] { settled.costs = gateway.types.Costs {} }
+    settled
+}
+
 /// Works out what the request costs and which counts are logged. `tells` is for the event that tells a client
 /// what its stream cost: TypeScript leaves the fee of a content filter out of that one, and an output the
 /// provider counted as zero is guessed from the tool calls as well.
@@ -107,8 +114,7 @@ priv fn price(r: gateway.server.Reactor, mut c: gateway.chat.Chat, tells: bool =
     }
     if tells && c.attempt.stream.is_blocked {
         // The client hears of the prompt's estimate, whatever the provider had counted.
-        let told = gateway.costs.refused(r.prices[route], c.attempt.stream.prompt_estimate, multiplier(c), terms)
-        if r.unbilled[route] { told.costs = gateway.types.Costs {} }
+        let told = refusal(r, c, c.attempt.stream.prompt_estimate, terms)
         told.costs.data_storage = gateway.costs.storage_cost(.Some(std.num.max(c.attempt.stream.prompt_estimate, 1)), .Some(0), retains(c))
         c.bill.settled = .Some(told)
         return
@@ -476,7 +482,7 @@ priv fn write_log(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u6
 pub fn count_failure(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     let settled = gateway.costs.Settled.nothing()
     if c.attempt.failed is .Some(failed) && failed.reason is .ContentFilter && failed.stage is .Status {
-        settled = gateway.costs.refused(r.prices[c.attempt.route], c.request.prompt_tokens_estimate, multiplier(c), gateway.costs.Terms {
+        settled = refusal(r, c, c.request.prompt_tokens_estimate, gateway.costs.Terms {
             now_ms: r.now_ms,
             explicit_cache: c.request.has_cache_markers,
             content_filtered: true,
