@@ -5526,6 +5526,58 @@ describe("videos", () => {
 		});
 
 		test.each([
+			{ key: "platform", seed: seedPlatformKeys, attempts: [500, 500] },
+			{ key: "own", seed: seedOwnKey, attempts: [500] },
+		])(
+			"logs a content filter block the provider sent as a 5xx on a $key key",
+			async ({ seed, attempts }) => {
+				const text =
+					"The prompt contains sensitive words that violate Google's Generative AI Prohibited Use policy.";
+				await seed("google-ai-studio");
+				mockUpstream(500, { error: { code: 13, message: text } });
+
+				const response = await submit({
+					model: "google-ai-studio/gemini-omni-1.1-flash",
+					seconds: 5,
+				});
+
+				expect(response.status).toBe(500);
+				expect(await response.text()).toContain(text);
+				const log = await expectOnlyLog(500, text);
+				expect(log).toMatchObject({
+					finishReason: "content_filter",
+					unifiedFinishReason: "content_filter",
+				});
+				expect(
+					log.routingMetadata?.routing?.map((attempt) => attempt.status_code),
+				).toEqual(attempts);
+				expect(toCustomerLog(log).errorDetails?.responseText).toContain(text);
+			},
+		);
+
+		test.each([400, 403])(
+			"logs a content filter block sent as a %i once",
+			async (status) => {
+				const text =
+					"The prompt contains sensitive words that violate a policy.";
+				await seedPlatformKeys("google-ai-studio");
+				const calls = mockUpstream(status, { error: { message: text } });
+
+				const response = await submit({
+					model: "google-ai-studio/gemini-omni-1.1-flash",
+					seconds: 5,
+				});
+
+				expect(calls).toHaveLength(1);
+				expect(response.status).toBe(status);
+				await waitForLogs(1);
+				const logs = await db.query.log.findMany();
+				expect(logs).toHaveLength(1);
+				expect(logs[0].errorDetails?.responseText).toContain(text);
+			},
+		);
+
+		test.each([
 			{
 				name: "AtlasCloud code 401",
 				target: atlascloud,
