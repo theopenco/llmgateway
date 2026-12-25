@@ -21,6 +21,7 @@ import {
 
 import { app } from "./app.js";
 import { assertKeyCreatorVerified } from "./lib/unverified-account.js";
+import { MAX_BODY_BYTES } from "./middleware/request-body.js";
 import { authorizeAccount } from "./realtime/account-gate.js";
 import { createClientSecret } from "./realtime/client-secrets.js";
 import { runRealtimePreflight } from "./realtime/preflight.js";
@@ -182,6 +183,46 @@ describe("model requests on keys of an unverified account", () => {
 			async () => expect((await complete("regular")).status).toBe(200),
 			{ timeout: 10_000, interval: 500 },
 		);
+	});
+
+	test("are refused before their body is read, and the size limit stays behind that", async () => {
+		const body = JSON.stringify({
+			api_key: "regular-token",
+			redirect_uris: [],
+		});
+		const post = async (path: string, declaredBytes: number) => {
+			const request = new Request(`http://localhost${path}`, {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					"Content-Length": String(declaredBytes),
+					Authorization: "Bearer regular-token",
+				},
+				body,
+			});
+			return { request, response: await app.request(request) };
+		};
+		const tooLarge = MAX_BODY_BYTES + 1;
+		await setSetting({ unverifiedKeys: "enforce" });
+		for (const size of [body.length, tooLarge]) {
+			const { request, response } = await post("/v1/chat/completions", size);
+			await expectRefused(response);
+			expect(request.bodyUsed).toBe(false);
+		}
+
+		// Registration finds its key in the body, so there the limit comes first.
+		const registration = await post("/oauth/register", tooLarge);
+		expect(registration.response.status).toBe(413);
+		expect(registration.request.bodyUsed).toBe(false);
+		await expectRefused((await post("/oauth/register", body.length)).response);
+
+		await db
+			.update(tables.user)
+			.set({ emailVerified: true })
+			.where(eq(tables.user.id, "user-id"));
+		await clearCache();
+		const verified = await post("/v1/chat/completions", tooLarge);
+		expect(verified.response.status).toBe(413);
 	});
 
 	test("work once their organization has a verified owner", async () => {

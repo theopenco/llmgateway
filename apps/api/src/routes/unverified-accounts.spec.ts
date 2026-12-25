@@ -12,6 +12,7 @@ import {
 	UNVERIFIED_EXEMPT_KEY_ROUTES,
 	UNVERIFIED_EXEMPT_ROUTES,
 } from "@/lib/unverified-account-gate.js";
+import { MAX_BODY_BYTES } from "@/middleware/request-body.js";
 import { routes } from "@/routes/index.js";
 import {
 	codeOf,
@@ -171,6 +172,59 @@ describe("account actions before the email is verified", () => {
 				where: { name: { eq: "New project" } },
 			}),
 		).toHaveLength(0);
+	});
+
+	test("are refused before their body is read, and no exemption is earned past the size limit", async () => {
+		await setSignInProtection({ unverifiedActions: "all" });
+		/** Sends JSON, padded with spaces to a size, and counts what is read. */
+		const sendPadded = async (
+			method: string,
+			path: string,
+			json: object,
+			bytes = 0,
+		) => {
+			const text = Buffer.from(JSON.stringify(json));
+			const padding = Buffer.alloc(1024 * 1024, " ");
+			let read = 0;
+			const body = new ReadableStream<Uint8Array>(
+				{
+					pull(controller) {
+						if (read > 0 && read >= bytes) {
+							controller.close();
+							return;
+						}
+						const chunk = read === 0 ? text : padding;
+						read += chunk.byteLength;
+						controller.enqueue(chunk);
+					},
+				},
+				{ highWaterMark: 0 },
+			);
+			const response = await app.request(path, {
+				method,
+				headers: { "Content-Type": "application/json", Cookie: cookie },
+				body,
+				duplex: "half",
+			} as RequestInit);
+			return { response, read };
+		};
+		const tooLarge = MAX_BODY_BYTES + 1;
+
+		for (const bytes of [0, tooLarge]) {
+			const refused = await sendPadded("POST", "/orgs", { name: "Two" }, bytes);
+			await expectRefused(refused.response);
+			expect(refused.read).toBe(0);
+		}
+
+		// Switching charges off is exempt, which only the body can say.
+		const stop = { autoTopUpEnabled: false };
+		const small = await sendPadded("PATCH", "/orgs/none", stop);
+		expect(small.response.status).toBe(404);
+		const large = await sendPadded("PATCH", "/orgs/none", stop, tooLarge);
+		expect(large.response.status).toBe(413);
+		await expectRefused(
+			(await sendPadded("PATCH", "/orgs/none", { name: "Two" })).response,
+		);
 	});
 
 	test("`new` covers only accounts created after it was switched on", async () => {
