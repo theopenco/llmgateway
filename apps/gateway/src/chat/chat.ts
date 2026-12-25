@@ -398,6 +398,7 @@ import {
 import { buildRoutingAttempt } from "./tools/build-routing-attempt.js";
 import {
 	estimateCanceledPromptUsage,
+	type Prompt,
 	type PromptUsage,
 	type PromptUsageScope,
 	rememberPromptUsage,
@@ -8183,6 +8184,12 @@ chat.openapi(completions, async (c) => {
 		model: usedInternalModel,
 		mapping: customPricingMapping ?? getUsedProviderMapping(),
 	});
+	const sentPrompt = (): Prompt => ({
+		messages,
+		tools,
+		responseFormat: response_format,
+		webSearchTool: webSearchTool ?? cachedOnlyWebSearchTool,
+	});
 	const rememberReportedPrompt = (
 		usage: PromptUsage,
 		searches: number | null,
@@ -8190,7 +8197,7 @@ chat.openapi(completions, async (c) => {
 		if (!isImageGeneration && shouldBillCancelledRequests()) {
 			rememberPromptUsage(
 				promptUsageScope(),
-				{ messages, tools },
+				sentPrompt(),
 				usage,
 				!!searches,
 				explicitCacheUsed,
@@ -8200,7 +8207,7 @@ chat.openapi(completions, async (c) => {
 	const estimateCanceledPrompt = async () =>
 		await estimateCanceledPromptUsage(
 			promptUsageScope(),
-			{ messages, tools },
+			sentPrompt(),
 			requestBody,
 			explicitCacheUsed,
 			!!webSearchTool,

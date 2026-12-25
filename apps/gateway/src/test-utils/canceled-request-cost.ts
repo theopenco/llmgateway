@@ -409,6 +409,43 @@ export function describeCanceledRequestCost(path: Path) {
 				expect(log).toMatchObject({ cost: 0.030095, estimatedCost: false });
 			});
 
+			test("another response format is not used, the same one is", async () => {
+				const format = (field: string) => {
+					const schema = {
+						type: "object",
+						properties: { [field]: { type: "string" } },
+					};
+					const named = { name: "answer", schema };
+					return path === "/v1/messages"
+						? { output_config: { format: { type: "json_schema", schema } } }
+						: path === "/v1/responses"
+							? { text: { format: { type: "json_schema", ...named } } }
+							: {
+									response_format: { type: "json_schema", json_schema: named },
+								};
+				};
+				await complete({ ...opening, extra: format("a") }, FIRST_USAGE);
+				expect(
+					await cancel({ ...call, extra: format("b") }, "opening"),
+				).toMatchObject(fresh);
+				expect(
+					await cancel({ ...call, extra: format("a") }, "opening"),
+				).toMatchObject({ promptTokens: "15000", cachedTokens: "11990" });
+			});
+
+			test("a turn without the web search tool is not used with it", async () => {
+				const extra = {
+					tools:
+						path === "/v1/messages"
+							? [{ type: "web_search_20250305", name: "web_search" }]
+							: [{ type: "web_search" }],
+				};
+				await complete(opening, FIRST_USAGE);
+				expect(await cancel({ ...call, extra }, "opening")).toMatchObject(
+					fresh,
+				);
+			});
+
 			test("another session is not used", async () => {
 				await complete({ ...opening, session: "one" }, FIRST_USAGE);
 				expect(

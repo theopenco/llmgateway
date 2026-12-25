@@ -118,7 +118,7 @@ data: [DONE]
 
 When you cancel a chat, messages or responses request, the gateway stops the provider call and bills what the provider had processed: the prompt and the output delivered so far. A request canceled before the provider was called is free.
 
-Token counts the provider reported are used as they are. If it reported none before the cancel, the gateway estimates them and marks the cost of the log as estimated. The prompt is then priced from the last turn of the same conversation:
+Token counts the provider reported are used as they are. If it reported none before the cancel, the gateway estimates them and marks the cost of the log as estimated. The prompt is then priced from the last turn of the same conversation, sent with the same tools and response format:
 
 - What that turn left in the provider's prompt cache costs the cached input price. The rest is new input.
 - Without an earlier turn, or once the provider's cache has expired, the whole prompt is new input.

@@ -6,6 +6,7 @@ import { redisClient } from "@llmgateway/cache";
 
 import {
 	estimateCanceledPromptUsage,
+	type Prompt,
 	type PromptUsage,
 	type PromptUsageScope,
 	rememberPromptUsage,
@@ -15,6 +16,7 @@ import type { CompletionsRequest } from "@/chat/schemas/completions.js";
 import type { ProviderModelMapping } from "@llmgateway/models";
 
 type Messages = CompletionsRequest["messages"];
+type Fields = Partial<Pick<Prompt, "responseFormat" | "webSearchTool">>;
 
 const prices = { inputPrice: "2e-6", cachedInputPrice: "1e-7" };
 const mapping = (extra: Partial<ProviderModelMapping>) =>
@@ -80,8 +82,15 @@ describe("canceled prompt usage", () => {
 		messages: Messages,
 		reported: PromptUsage,
 		tools?: unknown[],
+		fields?: Fields,
 	) {
-		rememberPromptUsage(scope, { messages, tools }, reported, false, false);
+		rememberPromptUsage(
+			scope,
+			{ messages, tools, ...fields },
+			reported,
+			false,
+			false,
+		);
 		await new Promise((resolve) => setTimeout(resolve, 30));
 	}
 
@@ -91,10 +100,11 @@ describe("canceled prompt usage", () => {
 		body: unknown = {},
 		tools?: unknown[],
 		searches = false,
+		fields?: Fields,
 	) {
 		return await estimateCanceledPromptUsage(
 			scope,
-			{ messages, tools },
+			{ messages, tools, ...fields },
 			body,
 			false,
 			searches,
@@ -496,6 +506,64 @@ describe("canceled prompt usage", () => {
 			];
 			expect(await found(later(100), [{ name: "a" }])).toBe(false);
 			expect(await found(later(64), [{ name: "a" }])).toBe(true);
+		});
+
+		test("is not found with another response format or web search tool", async () => {
+			const schema = (field: string): Fields => ({
+				responseFormat: {
+					type: "json_schema",
+					json_schema: {
+						name: "answer",
+						schema: { properties: { [field]: { type: "string" } } },
+					},
+				},
+			});
+			const search = (domain: string): Fields => ({
+				webSearchTool: { type: "web_search", allowed_domains: [domain] },
+			});
+			const variants: Fields[] = [
+				{},
+				schema("a"),
+				schema("b"),
+				// A field of the answer, not a cache marker.
+				schema("cache_control"),
+				{ responseFormat: { type: "json_object" } },
+				search("a.com"),
+				search("b.com"),
+			];
+			for (const [index, variant] of variants.entries()) {
+				const scope = { ...openai, sessionId: `session-${index}` };
+				await remember(scope, opening, usage(2000), undefined, variant);
+				const results = await Promise.all(
+					variants.map(
+						async (other) =>
+							(
+								await estimate(
+									scope,
+									[...opening, user(1)],
+									{},
+									undefined,
+									true,
+									other,
+								)
+							).fromEarlierTurn,
+					),
+				);
+				expect(results).toEqual(variants.map((_, other) => other === index));
+			}
+		});
+
+		test("is found when the response format is plain text, named or not", async () => {
+			await remember(openai, opening, usage(2000));
+			const later = await estimate(
+				openai,
+				[...opening, user(1)],
+				{},
+				undefined,
+				false,
+				{ responseFormat: { type: "text" } },
+			);
+			expect(later.fromEarlierTurn).toBe(true);
 		});
 
 		test("is the longest one", async () => {

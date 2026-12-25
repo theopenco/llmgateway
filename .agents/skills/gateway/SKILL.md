@@ -148,7 +148,9 @@ conversation's last reported turn, kept in Redis as counts (`prompt_usage:*`).
 The invariants, tested in `test-utils/canceled-request-cost.ts` per endpoint: a
 canceled request never costs more than the same request completed when a turn is
 remembered, never 0 once the provider was called, and is one log row. Its
-`estimatedCost` is false only when the provider counted everything. Every
+`estimatedCost` is false only when the provider counted everything. The
+key covers the messages, tools, native web search tool and response format; a new
+field that changes the provider's whole cached prefix belongs in `Prompt`. Every
 completed request hashes its whole prompt for this, through `digestMessage`: it
 gives the event loop back after a millisecond and only samples images and files.
 

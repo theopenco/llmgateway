@@ -5,6 +5,7 @@ import { logger, toError } from "@llmgateway/logger";
 import {
 	supportsOpenAIExplicitPromptCache,
 	type ProviderModelMapping,
+	type WebSearchTool,
 } from "@llmgateway/models";
 import { estimateChatMessageTokens } from "@llmgateway/shared";
 import { getApiKeyHashSecret } from "@llmgateway/shared/api-key-hash";
@@ -64,9 +65,12 @@ export interface PromptUsageScope {
 
 type Message = CompletionsRequest["messages"][number];
 
-interface Prompt {
+export interface Prompt {
 	messages: readonly Message[];
 	tools: readonly unknown[] | undefined;
+	responseFormat?: CompletionsRequest["response_format"];
+	/** The native search tool, which is not part of `tools`. */
+	webSearchTool?: WebSearchTool;
 }
 
 /** `promptTokens` is the whole prompt; the other counts are parts of it. */
@@ -119,11 +123,22 @@ function isTextOnly({ content }: Message): boolean {
 
 /** One boundary per message: the prompt up to and including it. */
 async function promptBoundaries(
-	{ messages, tools }: Prompt,
+	{ messages, tools, responseFormat, webSearchTool }: Prompt,
 	pause: Pause,
 ): Promise<Boundary[]> {
 	const toolText = tools?.length ? JSON.stringify(tools, withoutMarkers) : "";
-	let digest = createHash("sha256").update(toolText).digest("hex");
+	let digest = createHash("sha256")
+		.update(toolText)
+		.update("\n")
+		.update(
+			JSON.stringify([
+				// Plain text is what a provider answers in anyway.
+				responseFormat?.type === "text" ? null : responseFormat,
+				// Demanding a search changes the tool choice, not the tool.
+				webSearchTool && { ...webSearchTool, forced: undefined },
+			]),
+		)
+		.digest("hex");
 	let chars = toolText.length;
 	let textOnly = true;
 	const boundaries: Boundary[] = [];
