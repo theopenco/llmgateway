@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto";
 
+import { isUsableApiKeyRecord } from "@/mcp/oauth.js";
+
 import { recordLimitHit } from "@llmgateway/actions";
 import { redisClient, swrWrap } from "@llmgateway/cache";
 import {
@@ -94,10 +96,10 @@ export async function resolveOrganizationIdForToken(
 	token: string,
 ): Promise<string | null> {
 	const apiKey = await findApiKeyByToken(token);
-	// Inactive/revoked keys must not consume the organization's buckets:
-	// downstream handlers reject them with a 401 anyway, and counting them
-	// would let anyone holding a revoked token throttle the org's valid keys.
-	if (!apiKey || apiKey.status !== "active") {
+	// Inactive, revoked and expired keys must not consume the organization's
+	// buckets: downstream handlers reject them with a 401 anyway, and counting
+	// them would let anyone holding one throttle the org's valid keys.
+	if (!apiKey || !isUsableApiKeyRecord(apiKey)) {
 		return null;
 	}
 	// Same for end-user session tokens whose session can no longer serve

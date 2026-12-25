@@ -21,6 +21,7 @@ const JSON_TYPE = "application/json";
 const FORM_TYPE = "application/x-www-form-urlencoded";
 const MULTIPART_TYPE = "multipart/form-data; boundary=x";
 const CHUNK = new Uint8Array(16 * 1024).fill(0x61);
+const UNUSABLE_KEYS = ["unknown-key", "inactive-key", "expired-key"];
 
 describe("request body limits", () => {
 	createGatewayApiTestHarness();
@@ -28,13 +29,16 @@ describe("request body limits", () => {
 	beforeEach(async () => {
 		await redisClient.del(LOG_QUEUE);
 		await db.insert(tables.apiKey).values(
-			(["active", "inactive"] as const).map((status) => ({
-				id: `${status}-key-id`,
-				...hashApiKeyForStorage(`${status}-key`),
+			[
+				{ id: "active-key" },
+				{ id: "inactive-key", status: "inactive" as const },
+				{ id: "expired-key", expiresAt: new Date(0) },
+			].map((key) => ({
+				...key,
+				...hashApiKeyForStorage(key.id),
 				projectId: "project-id",
 				createdBy: "user-id",
 				description: "Test API Key",
-				status,
 			})),
 		);
 	});
@@ -98,7 +102,7 @@ describe("request body limits", () => {
 		["/v1/images/edits", MULTIPART_TYPE],
 		["/v1/audio/transcriptions", MULTIPART_TYPE],
 	])("%s takes 64 KiB without a usable key", async (path, contentType) => {
-		for (const key of [undefined, "unknown-key", "inactive-key"]) {
+		for (const key of [undefined, ...UNUSABLE_KEYS]) {
 			expect(
 				await sendTooMuch(path, contentType, MAX_BODY_BYTES_WITHOUT_KEY, key),
 			).toEqual([401, 401, 401, 401]);
@@ -107,7 +111,7 @@ describe("request body limits", () => {
 
 	test("a compressed body needs a usable key, whatever its size", async () => {
 		const statuses = [];
-		for (const key of ["unknown-key", "inactive-key", "active-key"]) {
+		for (const key of [...UNUSABLE_KEYS, "active-key"]) {
 			const response = await app.request("/v1/chat/completions", {
 				method: "POST",
 				headers: {
@@ -119,7 +123,7 @@ describe("request body limits", () => {
 			});
 			statuses.push(response.status);
 		}
-		expect(statuses).toEqual([401, 401, 400]);
+		expect(statuses).toEqual([401, 401, 401, 400]);
 	});
 
 	test.each([true, false])(
