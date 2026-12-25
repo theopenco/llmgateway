@@ -59,12 +59,15 @@ describe("request bodies", () => {
 		headers?: Record<string, string>,
 	) {
 		let read = 0;
-		const body = new ReadableStream<Uint8Array>({
-			pull(controller) {
-				read += 64 * 1024;
-				controller.enqueue(new Uint8Array(64 * 1024).fill(0x61));
+		const body = new ReadableStream<Uint8Array>(
+			{
+				pull(controller) {
+					read += 64 * 1024;
+					controller.enqueue(new Uint8Array(64 * 1024).fill(0x61));
+				},
 			},
-		});
+			{ highWaterMark: 0 },
+		);
 		const response = await app.request(path, {
 			method: "POST",
 			headers: { "Content-Type": "application/json", ...headers },
@@ -74,11 +77,12 @@ describe("request bodies", () => {
 		return { status: response.status, read };
 	}
 
-	test("a request without a session is answered before its body is read", async () => {
-		const { status, read } = await readBeforeAnswer("/orgs/any/skills");
-		expect(status).toBe(401);
-		expect(read).toBeLessThan(1024 * 1024);
-	});
+	test.each(["/orgs/any/skills", "/scim/v2/Groups"])(
+		"%s answers an unknown caller before it reads the body",
+		async (path) => {
+			expect(await readBeforeAnswer(path)).toEqual({ status: 401, read: 0 });
+		},
+	);
 
 	test("a route's size limit applies while the body is read", async () => {
 		const { status, read } = await readBeforeAnswer("/orgs/any/skills", {

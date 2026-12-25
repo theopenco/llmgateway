@@ -9,7 +9,10 @@ import {
 import type { ServerTypes } from "@/vars.js";
 import type { MiddlewareHandler } from "hono";
 
-/** Most a signed-in user may send to a route without its own limit. */
+/**
+ * Most a signed-in user, or an identity provider with a SCIM token, may send to
+ * a route without its own limit.
+ */
 export const MAX_BODY_BYTES = 100 * 1024 * 1024;
 
 /**
@@ -110,9 +113,10 @@ export const requestBodyMiddleware: MiddlewareHandler<ServerTypes> = async (
 					return;
 				}
 				bytes += chunk.byteLength;
-				const maxBytes = c.get("user")
-					? MAX_BODY_BYTES
-					: MAX_BODY_BYTES_SIGNED_OUT;
+				const maxBytes =
+					c.get("user") || c.get("scimOrgId")
+						? MAX_BODY_BYTES
+						: MAX_BODY_BYTES_SIGNED_OUT;
 				if (bytes > maxBytes) {
 					refusal = new HTTPException(413, {
 						message: `Request body exceeds ${maxBytes} bytes`,
