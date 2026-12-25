@@ -186,6 +186,11 @@ export function isUpstreamTermination(error: unknown): boolean {
 	);
 }
 
+function trailingStatusCode(error: Record<string, unknown> | null): number {
+	const code = error?.code;
+	return typeof code === "number" && code >= 400 && code <= 599 ? code : 502;
+}
+
 export function normalizeStreamingError(
 	options: NormalizeStreamingErrorOptions,
 ): NormalizedStreamingError {
@@ -219,18 +224,18 @@ export function normalizeStreamingError(
 	// the generic termination text so callers see the real, retryable cause.
 	const trailingUpstreamError =
 		terminated && fullBuffer ? parseTrailingUpstreamError(fullBuffer) : null;
-	const trailingStatusCode =
-		trailingUpstreamError &&
-		typeof trailingUpstreamError.code === "number" &&
-		trailingUpstreamError.code >= 400 &&
-		trailingUpstreamError.code <= 599
-			? trailingUpstreamError.code
-			: undefined;
 	const trailingMessage =
 		trailingUpstreamError && typeof trailingUpstreamError.message === "string"
 			? trailingUpstreamError.message
 			: undefined;
-	const statusCode = terminated ? (trailingStatusCode ?? 502) : 500;
+	const statusCode = terminated
+		? trailingStatusCode(trailingUpstreamError)
+		: 500;
+	// The logged status drives key health, which reads only the snapshot.
+	const loggedStatusCode =
+		terminated && fullBuffer !== bufferSnapshot
+			? trailingStatusCode(parseTrailingUpstreamError(bufferSnapshot ?? ""))
+			: statusCode;
 	const statusText = terminated
 		? "Upstream Stream Terminated"
 		: "Streaming Read Error";
@@ -317,7 +322,7 @@ export function normalizeStreamingError(
 			type: "streaming_error",
 			code: "streaming_error",
 			details: {
-				statusCode,
+				statusCode: loggedStatusCode,
 				statusText,
 				responseText,
 				...(cause ? { cause } : {}),

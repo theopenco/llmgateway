@@ -371,4 +371,31 @@ describe("isUpstreamTermination", () => {
 		expect(isUpstreamTermination("terminated")).toBe(false);
 		expect(isUpstreamTermination(undefined)).toBe(false);
 	});
+
+	it.each([
+		[400, 400],
+		[401, 502],
+	])(
+		"keeps the logged status, which drives key health, for a long trailing %s",
+		(code, shown) => {
+			const fullBuffer = JSON.stringify({
+				error: { code, message: "x".repeat(6000) },
+			});
+
+			const result = normalizeStreamingError({
+				error: new TypeError("terminated", {
+					cause: new Error("other side closed"),
+				}),
+				provider: "openai",
+				model: "gpt-4o-mini",
+				phase: "upstream_read",
+				bufferSnapshot: fullBuffer.slice(0, 5000),
+				fullBuffer,
+				platformKey: true,
+			});
+
+			expect(result.client.details.statusCode).toBe(shown);
+			expect(result.log.details.statusCode).toBe(502);
+		},
+	);
 });
