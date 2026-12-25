@@ -23,6 +23,8 @@ import { createGatewayApiTestHarness } from "./test-utils/gateway-api-test-harne
 const TOKEN = "real-token-vertex-flash";
 const MODEL = "deepseek-v4.1-flash-1017";
 const VERTEX_ORIGIN = "https://aiplatform.googleapis.com";
+const LAST_SECOND = "2027-01-02T23:59:59Z";
+const RETIRED = "2027-01-03T00:00:01Z";
 const RETIRED_TEXT =
 	'Provider vertex-openai no longer serves model deepseek-v4.1-flash-1017: the mapping has been deactivated. Request "deepseek-v4.1-flash-1017" without a provider prefix to route to an active provider.';
 
@@ -48,7 +50,7 @@ const cases = endpoints.flatMap((endpoint) =>
 	[false, true].map((stream) => ({ ...endpoint, stream })),
 );
 
-describe("the retired vertex-openai mapping of DeepSeek V4.1 Flash 1017", () => {
+describe("the retiring vertex-openai mapping of DeepSeek V4.1 Flash 1017", () => {
 	const harness = createGatewayApiTestHarness();
 	let mockServerUrl = "";
 	let privateKey = "";
@@ -103,6 +105,7 @@ describe("the retired vertex-openai mapping of DeepSeek V4.1 Flash 1017", () => 
 	});
 
 	afterEach(() => {
+		vi.useRealTimers();
 		vi.restoreAllMocks();
 	});
 
@@ -120,7 +123,12 @@ describe("the retired vertex-openai mapping of DeepSeek V4.1 Flash 1017", () => 
 		});
 	}
 
-	async function send(path: string, body: Record<string, unknown>) {
+	async function sendAt(
+		now: string,
+		path: string,
+		body: Record<string, unknown>,
+	) {
+		vi.useFakeTimers({ toFake: ["Date"], now: new Date(now) });
 		const res = await app.request(path, {
 			method: "POST",
 			headers: {
@@ -133,14 +141,30 @@ describe("the retired vertex-openai mapping of DeepSeek V4.1 Flash 1017", () => 
 	}
 
 	test.each(cases)(
-		"$path answers a pin with 410 (stream: $stream)",
+		"$path still serves a pin until the date (stream: $stream)",
+		async ({ path, body, stream }) => {
+			await seedLiveProvider();
+			const { status, text } = await sendAt(LAST_SECOND, path, {
+				...body(`vertex-openai/${MODEL}`),
+				stream,
+			});
+			expect(status, text).toBe(200);
+			expect(vertexCalls).toHaveLength(1);
+		},
+	);
+
+	test.each(cases)(
+		"$path answers a pin with 410 after it (stream: $stream)",
 		async ({ path, body, stream }) => {
 			await seedLiveProvider();
 			for (const pin of [
 				`vertex-openai/${MODEL}`,
 				`vertex-openai/${MODEL}:global`,
 			]) {
-				const { status, text } = await send(path, { ...body(pin), stream });
+				const { status, text } = await sendAt(RETIRED, path, {
+					...body(pin),
+					stream,
+				});
 				expect(status, text).toBe(410);
 				expect(JSON.parse(text).error.message).toBe(RETIRED_TEXT);
 			}
@@ -149,19 +173,25 @@ describe("the retired vertex-openai mapping of DeepSeek V4.1 Flash 1017", () => 
 	);
 
 	test.each(cases)(
-		"$path without a pin is served by a live provider (stream: $stream)",
+		"$path without a pin is served by a live provider after it (stream: $stream)",
 		async ({ path, body, stream }) => {
 			await seedLiveProvider();
-			const { status, text } = await send(path, { ...body(MODEL), stream });
+			const { status, text } = await sendAt(RETIRED, path, {
+				...body(MODEL),
+				stream,
+			});
 			expect(status, text).toBe(200);
 			expect(vertexCalls).toEqual([]);
 		},
 	);
 
 	test.each(cases)(
-		"$path without a pin never falls to it, even as the only key (stream: $stream)",
+		"$path without a pin never falls to it afterwards, even as the only key (stream: $stream)",
 		async ({ path, body, stream }) => {
-			const { status, text } = await send(path, { ...body(MODEL), stream });
+			const { status, text } = await sendAt(RETIRED, path, {
+				...body(MODEL),
+				stream,
+			});
 			expect(vertexCalls).toEqual([]);
 			expect(status, text).toBe(400);
 			expect(JSON.parse(text).error.message).toContain(

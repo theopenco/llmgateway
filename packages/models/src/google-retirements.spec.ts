@@ -101,9 +101,9 @@ describe("Vertex AI DeepSeek retirements", () => {
 	const model = (deepseekModels as readonly ModelDefinition[]).find(
 		(entry) => entry.id === "deepseek-v4.1-flash-1017",
 	);
-	const deactivatedAt = new Date("2026-12-25");
+	const deactivatedAt = new Date("2027-01-03");
 
-	it("retires vertex-openai/deepseek-v4.1-flash-1017 on December 25, 2026", () => {
+	it("retires vertex-openai/deepseek-v4.1-flash-1017 on January 3, 2027", () => {
 		const vertex = model?.providers.find(
 			(entry) => entry.providerId === "vertex-openai",
 		);
@@ -111,8 +111,16 @@ describe("Vertex AI DeepSeek retirements", () => {
 		expect(vertex?.externalId).toBe(
 			"deepseek-ai/deepseek-v4.1-flash-1017-maas",
 		);
+		expect(vertex?.deprecatedAt).toEqual(new Date("2026-12-25"));
 		expect(vertex?.deactivatedAt).toEqual(deactivatedAt);
 		expect(isLiveMapping(vertex!, new Date("2026-12-24"))).toBe(true);
+		// Deprecation only steers routing; requests naming it work until the date.
+		expect(
+			isLiveMapping(
+				{ ...vertex!, deprecatedAt: undefined },
+				new Date(deactivatedAt.getTime() - 1),
+			),
+		).toBe(true);
 		expect(isLiveMapping(vertex!, deactivatedAt)).toBe(false);
 	});
 
