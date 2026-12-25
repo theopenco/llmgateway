@@ -13,7 +13,7 @@ import { buildPdf } from "@/testing-pdf.js";
 import { createTestUser, deleteAll } from "@/testing.js";
 import * as playgroundKey from "@/utils/playground-key.js";
 
-import { db, eq, tables } from "@llmgateway/db";
+import { db, eq, sql, tables } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 import {
 	getClientIpFromHeaders,
@@ -1183,5 +1183,219 @@ describe("knowledge file upload limits", () => {
 			);
 		expect(allows("192.0.2.0/24")).toBe(true);
 		expect(allows("198.51.100.0/24")).toBe(false);
+	});
+
+	describe("uploads that overlap", () => {
+		const names = ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"];
+
+		function deferred<T = undefined>() {
+			let resolve: (value: T) => void = () => {};
+			const promise = new Promise<T>((settle) => {
+				resolve = settle;
+			});
+			return { promise, resolve };
+		}
+
+		/** Holds uploads at the text extraction, which follows the early checks. */
+		function holdExtraction(uploads: number) {
+			const arrived = deferred();
+			const released = deferred();
+			let waiting = 0;
+			vi.spyOn(fileExtract, "extractFileText").mockImplementation(
+				async (name) => {
+					waiting++;
+					if (waiting === uploads) {
+						arrived.resolve(undefined);
+					}
+					await released.promise;
+					return `Text of ${name}`;
+				},
+			);
+			return {
+				arrived: arrived.promise,
+				release: () => released.resolve(undefined),
+			};
+		}
+
+		async function storeFiles(projectId: string, amount: number) {
+			const statuses = ["ready", "processing", "error"] as const;
+			await db.insert(tables.chatProjectFile).values(
+				Array.from({ length: amount }, (_, i) => ({
+					projectId,
+					name: `file-${i}.txt`,
+					mimeType: "text/plain",
+					size: 1,
+					content: "a",
+					status: statuses[i % statuses.length],
+				})),
+			);
+		}
+
+		async function answer(res: Response) {
+			const { message } = await res.json();
+			return { status: res.status, message };
+		}
+
+		const full = {
+			status: 400,
+			message: "Projects can hold at most 20 files",
+		};
+
+		test("only one of them takes the last place in a project", async () => {
+			const embed = mockIndexing();
+			const project = await createProject(token);
+			await storeFiles(project.id, 19);
+			const { arrived, release } = holdExtraction(names.length);
+
+			const uploads = names.map((name) => upload(project.id, { name }));
+			await arrived;
+			release();
+			const answers = await Promise.all(
+				(await Promise.all(uploads)).map(answer),
+			);
+
+			expect(answers.filter(({ status }) => status === 201)).toHaveLength(1);
+			expect(answers.filter(({ status }) => status !== 201)).toEqual(
+				Array.from({ length: names.length - 1 }, () => full),
+			);
+			expect(await db.query.chatProjectFile.findMany()).toHaveLength(20);
+			expect(await db.query.chatProjectFileChunk.findMany()).toHaveLength(1);
+			expect(embed).toHaveBeenCalledTimes(1);
+		});
+
+		test("all of them are stored in an empty project", async () => {
+			mockIndexing();
+			const project = await createProject(token);
+			const { arrived, release } = holdExtraction(names.length);
+
+			const uploads = names.map((name) => upload(project.id, { name }));
+			await arrived;
+			release();
+
+			for (const res of await Promise.all(uploads)) {
+				expect(res.status).toBe(201);
+			}
+			const files = await db.query.chatProjectFile.findMany({
+				where: { projectId: { eq: project.id } },
+				orderBy: { name: "asc" },
+			});
+			expect(files.map(({ name, status }) => ({ name, status }))).toEqual(
+				names.map((name) => ({ name, status: "ready" })),
+			);
+			expect(await db.query.chatProjectFileChunk.findMany()).toHaveLength(
+				names.length,
+			);
+		});
+
+		test("a file refused after it was read leaves nothing behind", async () => {
+			const embed = mockIndexing();
+			const project = await createProject(token);
+			await storeFiles(project.id, 19);
+			const { arrived, release } = holdExtraction(1);
+
+			const refused = upload(project.id, { name: "refused.txt" });
+			await arrived;
+			await storeFiles(project.id, 1);
+			release();
+
+			expect(await answer(await refused)).toEqual(full);
+			const files = await db.query.chatProjectFile.findMany();
+			expect(files).toHaveLength(20);
+			expect(files.map(({ name }) => name)).not.toContain("refused.txt");
+			expect(await db.query.chatProjectFileChunk.findMany()).toEqual([]);
+			expect(embed).not.toHaveBeenCalled();
+		});
+
+		test("an upload does not wait for one to another project", async () => {
+			mockIndexing();
+			const busy = await createProject(token);
+			const other = await createProject(token);
+
+			const { waiting } = await db.transaction(async (tx) => {
+				await tx
+					.select()
+					.from(tables.chatProject)
+					.where(eq(tables.chatProject.id, busy.id))
+					.for("update");
+				const pending = upload(busy.id);
+				await vi.waitFor(
+					async () => {
+						const { rows } = await db.execute<{ count: number }>(
+							sql`select count(*)::int as count from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'`,
+						);
+						expect(rows[0]?.count).toBe(1);
+					},
+					{ timeout: 5000, interval: 10 },
+				);
+
+				expect((await upload(other.id)).status).toBe(201);
+				expect(
+					await db.query.chatProjectFile.findMany({
+						where: { projectId: { eq: busy.id } },
+					}),
+				).toEqual([]);
+				return { waiting: { pending } };
+			});
+			expect((await waiting.pending).status).toBe(201);
+		});
+
+		test("an upload does not wait for the embeddings of another", async () => {
+			const embed = mockIndexing();
+			const requested = deferred();
+			const embedded = deferred<Response>();
+			embed.mockImplementationOnce(async () => {
+				requested.resolve(undefined);
+				return await embedded.promise;
+			});
+			const project = await createProject(token);
+
+			const slow = upload(project.id, { name: "slow.txt" });
+			await requested.promise;
+			expect((await upload(project.id)).status).toBe(201);
+
+			embedded.resolve(
+				Response.json({ data: [{ index: 0, embedding: [1, 0] }] }),
+			);
+			expect((await slow).status).toBe(201);
+		});
+
+		test.each([
+			{
+				change: "deleted",
+				refusal: { status: 404, message: "Project not found" },
+			},
+			{
+				change: "given to another user",
+				refusal: { status: 403, message: "Forbidden" },
+			},
+		])(
+			"a project $change while its file is read refuses the file",
+			async ({ change, refusal }) => {
+				const embed = mockIndexing();
+				const project = await createProject(token);
+				const { arrived, release } = holdExtraction(1);
+
+				const refused = upload(project.id);
+				await arrived;
+				if (change === "deleted") {
+					const res = await app.request(`/chat-projects/${project.id}`, {
+						method: "DELETE",
+						headers: { Cookie: token },
+					});
+					expect(res.status).toBe(200);
+				} else {
+					await signInAs("second-user");
+					await db
+						.update(tables.chatProject)
+						.set({ userId: "second-user" })
+						.where(eq(tables.chatProject.id, project.id));
+				}
+				release();
+
+				expect(await answer(await refused)).toEqual(refusal);
+				expect(await db.query.chatProjectFile.findMany()).toEqual([]);
+				expect(embed).not.toHaveBeenCalled();
+			},
+		);
 	});
 });

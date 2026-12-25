@@ -184,10 +184,10 @@ function formatFile(file: {
 	};
 }
 
-async function getOwnedProject(projectId: string, userId: string) {
-	const project = await db.query.chatProject.findFirst({
-		where: { id: { eq: projectId } },
-	});
+function assertProjectOwner<T extends { userId: string }>(
+	project: T | undefined,
+	userId: string,
+): T {
 	if (!project) {
 		throw new HTTPException(404, { message: "Project not found" });
 	}
@@ -195,6 +195,13 @@ async function getOwnedProject(projectId: string, userId: string) {
 		throw new HTTPException(403, { message: "Forbidden" });
 	}
 	return project;
+}
+
+async function getOwnedProject(projectId: string, userId: string) {
+	const project = await db.query.chatProject.findFirst({
+		where: { id: { eq: projectId } },
+	});
+	return assertProjectOwner(project, userId);
 }
 
 // List user's chat projects
@@ -501,9 +508,11 @@ chatProjects.openapi(deleteProject, async (c) => {
 	return c.json({ success: true });
 });
 
-async function assertProjectTakesFile(projectId: string, userId: string) {
-	await getOwnedProject(projectId, userId);
-	const [existingFiles] = await db
+async function assertRoomForFile(
+	database: Pick<typeof db, "select">,
+	projectId: string,
+) {
+	const [existingFiles] = await database
 		.select({ count: count() })
 		.from(tables.chatProjectFile)
 		.where(eq(tables.chatProjectFile.projectId, projectId));
@@ -512,6 +521,32 @@ async function assertProjectTakesFile(projectId: string, userId: string) {
 			message: `Projects can hold at most ${MAX_FILES_PER_PROJECT} files`,
 		});
 	}
+}
+
+async function assertProjectTakesFile(projectId: string, userId: string) {
+	await getOwnedProject(projectId, userId);
+	await assertRoomForFile(db, projectId);
+}
+
+/** Uploads to one project take turns here, so they cannot pass its cap together. */
+async function insertProjectFile(
+	userId: string,
+	values: typeof tables.chatProjectFile.$inferInsert,
+) {
+	return await db.transaction(async (tx) => {
+		const [project] = await tx
+			.select({ userId: tables.chatProject.userId })
+			.from(tables.chatProject)
+			.where(eq(tables.chatProject.id, values.projectId))
+			.for("update");
+		assertProjectOwner(project, userId);
+		await assertRoomForFile(tx, values.projectId);
+		const [file] = await tx
+			.insert(tables.chatProjectFile)
+			.values(values)
+			.returning();
+		return file;
+	});
 }
 
 /** The address counts only uploads that the user's own limit let through. */
@@ -645,17 +680,14 @@ chatProjects.openapi(uploadFile, async (c) => {
 		});
 	}
 
-	const [file] = await db
-		.insert(tables.chatProjectFile)
-		.values({
-			projectId: id,
-			name: body.name,
-			mimeType: body.mimeType,
-			size: fileSize,
-			content: textContent,
-			status: "processing",
-		})
-		.returning();
+	const file = await insertProjectFile(user.id, {
+		projectId: id,
+		name: body.name,
+		mimeType: body.mimeType,
+		size: fileSize,
+		content: textContent,
+		status: "processing",
+	});
 
 	try {
 		const token =
