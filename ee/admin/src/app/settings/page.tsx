@@ -127,7 +127,8 @@ export default async function SettingsPage() {
 					<CardDescription>
 						Defences against credential stuffing on email and password sign-in.
 						Devices and addresses that signed in to an account before are never
-						slowed or blocked. Environment variables override each switch.
+						slowed or blocked. Unverified accounts can be held back until they
+						verify their email. Environment variables override most switches.
 					</CardDescription>
 				</CardHeader>
 				<CardContent>

@@ -645,7 +645,7 @@ describe("user accounts and email editability", () => {
 		expect(json.user.emailVerified).toBe(true);
 	});
 
-	it("PATCH /user/me should reject a case variant of another account's email", async () => {
+	it("PATCH /user/me should not take a case variant of another account's email", async () => {
 		await db.insert(tables.user).values({
 			id: "taken-user-id",
 			name: "Taken",
@@ -665,7 +665,9 @@ describe("user accounts and email editability", () => {
 			}),
 		});
 
-		expect(res.status).toBe(400);
+		// The same answer as for a free address, so it does not tell.
+		expect(res.status).toBe(200);
+		expect(await db.query.verification.findMany()).toEqual([]);
 
 		const stored = await db.query.user.findFirst({
 			where: { id: { eq: "test-user-id" } },
@@ -675,7 +677,7 @@ describe("user accounts and email editability", () => {
 		await db.delete(tables.user).where(eq(tables.user.id, "taken-user-id"));
 	});
 
-	it("PATCH /user/me should reject an email already used by another account", async () => {
+	it("PATCH /user/me should not take an email already used by another account", async () => {
 		await db.insert(tables.user).values({
 			id: "taken-user-id",
 			name: "Taken",
@@ -695,7 +697,9 @@ describe("user accounts and email editability", () => {
 			}),
 		});
 
-		expect(res.status).toBe(400);
+		// The same answer as for a free address, so it does not tell.
+		expect(res.status).toBe(200);
+		expect(await db.query.verification.findMany()).toEqual([]);
 
 		const stored = await db.query.user.findFirst({
 			where: { id: { eq: "test-user-id" } },

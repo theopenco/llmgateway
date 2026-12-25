@@ -14,6 +14,8 @@ import {
 	type MicrophoneCaptureHandles,
 } from "@/lib/realtime-audio";
 
+import { reportEmailNotVerified } from "@llmgateway/shared/unverified-accounts-client";
+
 export type RealtimeCallStatus =
 	| "idle"
 	| "preparing-audio"
@@ -640,6 +642,7 @@ export function useRealtimeCall({
 							: {}),
 					}),
 				});
+				await reportEmailNotVerified(response);
 				if (!response.ok) {
 					const data = (await response.json().catch(() => null)) as {
 						error?: string;

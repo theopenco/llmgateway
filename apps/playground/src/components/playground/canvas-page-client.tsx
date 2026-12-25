@@ -72,6 +72,7 @@ import { registry } from "@/lib/canvas/registry-web";
 import { readCanvasStream } from "@/lib/canvas-stream";
 import { playgroundProjectHeaders } from "@/lib/constants";
 import { downloadText } from "@/lib/download-text";
+import { requestEnsuredKey } from "@/lib/ensure-key-request";
 import { canvasSuggestions, sampleSuggestions } from "@/lib/hero-suggestions";
 import {
 	CANVAS_MODEL_COOKIE,
@@ -82,6 +83,7 @@ import {
 import { getErrorMessage } from "@/lib/utils";
 
 import { emptySpec, templates } from "@llmgateway/canvas/templates";
+import { reportEmailNotVerified } from "@llmgateway/shared/unverified-accounts-client";
 
 import type { ApiModel, ApiProvider } from "@/lib/fetch-models";
 import type { Organization, Project } from "@/lib/types";
@@ -449,12 +451,10 @@ export default function CanvasPageClient({
 		enabled: isAuthenticated && !!selectedOrganization && !!selectedProject,
 		staleTime: 0,
 		queryFn: async ({ signal }) => {
-			const response = await fetch("/api/ensure-playground-key", {
-				method: "POST",
-				headers: { "Content-Type": "application/json" },
-				body: JSON.stringify({ projectId: selectedProject?.id }),
+			const response = await requestEnsuredKey(
+				selectedProject?.id ?? "",
 				signal,
-			});
+			);
 			if (!response.ok) {
 				throw new Error("Could not prepare your project for generation.");
 			}
@@ -540,6 +540,7 @@ export default function CanvasPageClient({
 					}),
 					signal: controller.signal,
 				});
+				await reportEmailNotVerified(response);
 
 				if (!response.ok) {
 					throw new Error(await getResponseErrorMessage(response));

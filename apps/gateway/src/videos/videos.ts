@@ -234,7 +234,10 @@ import {
 	isKling45Preview,
 	KLING_DRAFT_TTL_MS,
 } from "@llmgateway/shared/video-generation-config";
-import { clientFacingVideoJobError } from "@llmgateway/shared/video-job-errors";
+import {
+	clientFacingVideoJobError,
+	getReportedVideoError,
+} from "@llmgateway/shared/video-job-errors";
 
 import type { ProviderKeyRateLimitExemption } from "@/lib/provider-key-rate-limit.js";
 import type { ServerTypes } from "@/vars.js";
@@ -3193,8 +3196,7 @@ function normalizeVideoStatus(value: unknown): VideoJobRecord["status"] {
 
 /**
  * The error of a create answer that is already finished. Its status can still
- * say it succeeded, so the error decides. Some providers send an empty error
- * with every status, which is none.
+ * say it succeeded, so the error decides.
  */
 function getFinishedVideoError(
 	answer: Record<string, unknown>,
@@ -3202,13 +3204,7 @@ function getFinishedVideoError(
 	const isFinished =
 		answer.done === true ||
 		["completed", "failed"].includes(normalizeVideoStatus(answer.status));
-	const reported: unknown =
-		(Array.isArray(answer.errors) && answer.errors[0]) || answer.error;
-	const error =
-		typeof reported === "string"
-			? { message: reported }
-			: (reported as Record<string, unknown> | null | undefined);
-	return isFinished && (error?.code || error?.message) ? error : null;
+	return isFinished ? getReportedVideoError(answer) : null;
 }
 
 function parseTimestamp(value: unknown): Date | null {

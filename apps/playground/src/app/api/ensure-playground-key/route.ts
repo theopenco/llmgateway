@@ -40,7 +40,7 @@ export async function POST(req: NextRequest) {
 	);
 	if (!ensured.ok) {
 		return NextResponse.json(
-			{ error: "Failed to ensure key" },
+			{ error: "Failed to ensure key", code: ensured.code },
 			{ status: ensured.status },
 		);
 	}

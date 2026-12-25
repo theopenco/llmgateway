@@ -14,7 +14,12 @@ import { createGatewayApiTestHarness } from "@/test-utils/gateway-api-test-harne
 import { clearCache } from "@/test-utils/test-helpers.js";
 
 import { db, eq, getEffectiveProviders, tables } from "@llmgateway/db";
+import { logger } from "@llmgateway/logger";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
+import {
+	EMAIL_NOT_VERIFIED_CODE,
+	SIGN_IN_PROTECTION_SETTING_ID,
+} from "@llmgateway/shared/unverified-accounts";
 
 import { authorizeAccount } from "./account-gate.js";
 import { attachRealtimeServer } from "./server.js";
@@ -272,6 +277,51 @@ describe("an open live session", () => {
 			expect(events.at(-2)?.error?.code).toBe("gate_unavailable");
 		},
 	);
+
+	test("of an unverified account is warned about once, and its refusal is logged", async () => {
+		vi.stubEnv("HOSTED", "true");
+		vi.stubEnv("ALLOW_PROVIDER_BASE_URL_OVERRIDE", "true");
+		const setKeys = async (unverifiedKeys: "monitor" | "enforce") => {
+			const value = JSON.stringify({ unverifiedKeys });
+			await db
+				.insert(tables.systemSetting)
+				.values({ id: SIGN_IN_PROTECTION_SETTING_ID, enabled: true, value })
+				.onConflictDoUpdate({
+					target: tables.systemSetting.id,
+					set: { value },
+				});
+			await clearCache();
+		};
+		const warn = vi.spyOn(logger, "warn");
+		const refused = () =>
+			warn.mock.calls
+				.filter(([text]) => text === "API key of an unverified account used")
+				.map(([, details]) => (details as { refused: boolean }).refused);
+
+		await setKeys("monitor");
+		const { client, events, expectOpen, providerSends } = await startSession();
+		for (let seconds = 1; seconds <= 3; seconds++) {
+			await check();
+			vi.mocked(authorizeAccount).mockClear();
+			providerSends({ type: "session.usage.updated", usage: { seconds } });
+			await finishCheck();
+		}
+		await expectOpen();
+		expect(refused()).toEqual([false]);
+
+		const second = await startSession();
+		await check();
+		await second.expectOpen();
+		expect(refused()).toEqual([false, false]);
+		second.client.send(JSON.stringify({ type: "session.close" }));
+		await once(second.client, "close");
+
+		await setKeys("enforce");
+		await startCheck();
+		await vi.waitFor(() => expect(client.readyState).toBe(WebSocket.CLOSED));
+		expect(events.at(-2)?.error?.code).toBe(EMAIL_NOT_VERIFIED_CODE);
+		expect(refused()).toEqual([false, false, true]);
+	});
 
 	test("counts every charge against a rate limit, and nothing else", async () => {
 		const target = ["org-id", "openai", "gpt-live-1.2"] as const;

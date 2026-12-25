@@ -23,12 +23,13 @@ import {
 	updateResendContact,
 } from "@/lib/resend-contacts.js";
 import { evictMemberAccess } from "@/lib/revoke-member-api-keys.js";
+import { assertMayAct } from "@/lib/unverified-account-gate.js";
 import { getAdminRole } from "@/middleware/admin.js";
 import { createRoute } from "@/utils/create-route.js";
 import { notifyUserAccountDeleted } from "@/utils/discord.js";
 import { computeProfileData, profileSchema } from "@/utils/profile.js";
 
-import { and, db, eq, tables } from "@llmgateway/db";
+import { and, db, eq, isNotNull, tables, type SQL } from "@llmgateway/db";
 import { getEnterpriseLicenseStatus } from "@llmgateway/shared/enterprise-license";
 
 import type { AdminRole } from "@/middleware/admin.js";
@@ -411,8 +412,36 @@ user.openapi(updateUser, async (c) => {
 		});
 	}
 
-	// Block email changes for users without password authentication
-	if (email && !authInfo.hasCredentialAccount) {
+	// Forms resend the other fields as they are. Those are not written, as they
+	// may have changed since, except to take the profile or its picture down.
+	const changes = Object.fromEntries(
+		Object.entries(updateData).filter(
+			([field, value]) =>
+				(field === "profilePublic" && value === false) ||
+				(field === "profileHidePicture" && value === true) ||
+				(value || null) !==
+					(userRecord[field as keyof typeof updateData] || null),
+		),
+	) as Partial<typeof updateData>;
+
+	// Before verification only the email itself may change, and a public profile
+	// or its picture may be taken down.
+	const { profilePublic, profileHidePicture, ...otherChanges } = changes;
+	if (
+		profilePublic ||
+		profileHidePicture === false ||
+		Object.keys(otherChanges).length > 0
+	) {
+		await assertMayAct(c, userRecord);
+	}
+
+	// Without a password the email comes from the sign-in provider. It can only
+	// be corrected while nobody has proven it, and never for a company's SSO.
+	if (
+		email &&
+		!authInfo.hasCredentialAccount &&
+		(userRecord.emailVerified || authInfo.isSsoUser)
+	) {
 		throw new HTTPException(400, {
 			message:
 				"Email cannot be changed for accounts without password authentication",
@@ -459,17 +488,32 @@ user.openapi(updateUser, async (c) => {
 			email,
 			currentPassword,
 			c.req.raw.headers,
+			c.get("session")?.id,
 		);
+	}
+
+	// A save in between must not leave a public profile without a username.
+	let publicity: { username?: string; profilePublic?: SQL | boolean } = {};
+	if (changes.profilePublic) {
+		publicity = updateData.username
+			? { username: updateData.username }
+			: { profilePublic: isNotNull(tables.user.username) };
+	} else if ("username" in changes && !changes.username) {
+		publicity = { profilePublic: false };
 	}
 
 	const [updatedUser] = await db
 		.update(tables.user)
-		.set({ ...updateData, updatedAt: new Date() })
+		.set({
+			...changes,
+			...publicity,
+			updatedAt: new Date(),
+		})
 		.where(eq(tables.user.id, authUser.id))
 		.returning();
 
-	if (updateData.name !== undefined) {
-		await updateResendContact(updatedUser, { name: updateData.name });
+	if (changes.name !== undefined) {
+		await updateResendContact(updatedUser, { name: changes.name });
 	}
 
 	const adminRole = getAdminRole(updatedUser);

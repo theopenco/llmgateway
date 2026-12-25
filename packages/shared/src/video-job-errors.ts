@@ -266,6 +266,20 @@ export function extractVideoJobError(
 	};
 }
 
+/**
+ * The error a provider's answer reports, whatever its status says. Some
+ * providers send an empty error with every status, which is none.
+ */
+export function getReportedVideoError(
+	answer: Record<string, unknown>,
+): Record<string, unknown> | null {
+	const reported: unknown =
+		(Array.isArray(answer.errors) && answer.errors[0]) || answer.error;
+	const error =
+		typeof reported === "string" ? { message: reported } : asRecord(reported);
+	return error?.code || error?.message ? error : null;
+}
+
 type VideoJobFailureCause = "provider" | "poll_error_limit" | "timeout";
 
 /**

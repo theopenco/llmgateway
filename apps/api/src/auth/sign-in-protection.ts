@@ -24,7 +24,7 @@ import {
 	isReservedDomain,
 	isReservedSignupEmail,
 } from "@/auth/signup-domain-guard.js";
-import { sendTransactionalEmail } from "@/utils/email.js";
+import { EmailTimeoutError, sendTransactionalEmail } from "@/utils/email.js";
 import { getCountryFromHeaders } from "@/utils/request-country.js";
 
 import {
@@ -52,6 +52,7 @@ import {
 	SIGN_IN_CHALLENGE_HEADER,
 	SIGN_IN_CHALLENGE_REQUIRED_CODE,
 } from "@llmgateway/shared/sign-in-challenge";
+import { coversUnverifiedAccount } from "@llmgateway/shared/unverified-accounts";
 
 import type { BetterAuthPlugin } from "better-auth";
 import type { Redis } from "ioredis";
@@ -630,17 +631,11 @@ export function requiresEmailVerification(
 	>,
 	user: { emailVerified: boolean; createdAt: Date | string },
 ): boolean {
-	if (user.emailVerified || settings.verification === "off") {
-		return false;
-	}
-	if (settings.verification === "all") {
-		return true;
-	}
-	const since = settings.verificationSince
-		? Date.parse(settings.verificationSince)
-		: Number.NaN;
-	// `new` without a recorded start (set only by env) covers every account.
-	return Number.isNaN(since) || new Date(user.createdAt).getTime() >= since;
+	return coversUnverifiedAccount(
+		settings.verification,
+		settings.verificationSince,
+		user,
+	);
 }
 
 function jsonResponse(
@@ -654,26 +649,49 @@ function jsonResponse(
 	});
 }
 
+/** Takes a slot: how long its window still runs, or null when none is left. */
 async function consumeQuota(
 	redis: Redis,
 	key: string,
 	limit: number,
 	windowSeconds: number,
-): Promise<boolean> {
+): Promise<number | null> {
 	try {
 		const results = await redis
 			.multi()
 			.set(key, 0, "EX", windowSeconds, "NX")
 			.incr(key)
+			.pttl(key)
 			.exec();
 		const count = Number(results?.[1]?.[1] ?? 0);
-		return count <= limit;
+		return count <= limit ? Number(results?.[2]?.[1] ?? 0) : null;
 	} catch (error) {
 		logger.error(
 			"Sign-in email quota check failed",
 			error instanceof Error ? error : new Error(String(error)),
 		);
-		return false;
+		return null;
+	}
+}
+
+/** Gives a slot back, unless its window has ended: a later one runs longer. */
+async function refundQuota(
+	redis: Redis,
+	key: string,
+	windowLeftMs: number,
+): Promise<void> {
+	try {
+		await redis.eval(
+			"local left = redis.call('pttl', KEYS[1]) if left >= 0 and left <= tonumber(ARGV[1]) then redis.call('decr', KEYS[1]) end",
+			1,
+			key,
+			windowLeftMs,
+		);
+	} catch (error) {
+		logger.error(
+			"Sign-in email quota refund failed",
+			error instanceof Error ? error : new Error(String(error)),
+		);
 	}
 }
 
@@ -1130,18 +1148,29 @@ export function signInProtection(
 								newSession.session.token,
 							);
 							deleteSessionCookie(ctx);
-							if (
-								await consumeQuota(
-									redis,
-									`auth:sign-in:verification-email:${hashSignInEmail(user.email.toLowerCase())}`,
-									VERIFICATION_EMAILS_PER_HOUR,
-									60 * 60,
-								)
-							) {
+							// No attempt was made: the quota is used up or unreadable.
+							let link =
+								"Use the latest link in your inbox, or try again later for a new one.";
+							const quotaKey = `auth:sign-in:verification-email:${hashSignInEmail(user.email.toLowerCase())}`;
+							const windowLeftMs = await consumeQuota(
+								redis,
+								quotaKey,
+								VERIFICATION_EMAILS_PER_HOUR,
+								60 * 60,
+							);
+							if (windowLeftMs !== null) {
 								try {
 									await sendVerificationEmailFn(ctx, user);
+									link = "We sent a verification link to your inbox.";
 								} catch (error) {
 									// Still answer 403: the session is gone either way.
+									link =
+										"We could not send the verification link. Please try again in a few minutes.";
+									// Or a used-up quota would claim mails nobody got. One that
+									// timed out may still arrive, so it keeps its slot.
+									if (!(error instanceof EmailTimeoutError)) {
+										await refundQuota(redis, quotaKey, windowLeftMs);
+									}
 									logger.error(
 										"Failed to send sign-in verification email",
 										error instanceof Error ? error : new Error(String(error)),
@@ -1150,8 +1179,7 @@ export function signInProtection(
 							}
 							throw APIError.from("FORBIDDEN", {
 								code: "EMAIL_NOT_VERIFIED",
-								message:
-									"Please verify your email address to sign in. We sent a verification link to your inbox.",
+								message: `Please verify your email address to sign in. ${link}`,
 							});
 						}
 
@@ -1223,7 +1251,7 @@ export function signInProtection(
 								`auth:sign-in:new-device-alert:${emailHash}:${ip ? getIpRateLimitBucket(ip) : "unknown"}`,
 								1,
 								DAY_SECONDS,
-							))
+							)) !== null
 						) {
 							void sendTransactionalEmail({
 								to: user.email,

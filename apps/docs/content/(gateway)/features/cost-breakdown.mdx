@@ -151,7 +151,7 @@ Every billed reply carries `usage.cost`, what the request was billed in USD, wit
 
 Speech returned as binary audio (the default) has no body to carry a cost. Request `stream_format: "sse"` to receive the audio as `speech.audio.delta` events followed by `speech.audio.done` with its usage and cost; this works for every speech model.
 
-A video job reports `usage` once it reached a terminal status and was billed: a job that failed, was canceled or expired reports a cost of `0`. If a terminal job has no `usage` yet, poll again.
+A video job reports `usage` once it reached a terminal status and was billed: a job that failed, was canceled or expired reports a cost of `0`. So does an xAI job that completed with an error or without a video, if xAI reports a cost of zero for it. If a terminal job has no `usage` yet, poll again.
 
 ## Example: Tracking Costs in Code
 
