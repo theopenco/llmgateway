@@ -142,22 +142,25 @@ item and a role-only chat-completions chunk, although they carry no text yet.
 When the client leaves a held stream that reported usage or started a response,
 the held events replay into the normal parser and bill there.
 
-A canceled request without reported prompt usage goes through
-`estimateCanceledPromptUsage` on every path: it prices the prompt from the
-conversation's last reported turn, kept in Redis as counts (`prompt_usage:*`).
-The invariants, tested in `test-utils/canceled-request-cost.ts` per endpoint: a
-canceled request never costs more than the same request completed when a turn is
-remembered, never 0 once the provider was called, and is one log row. Its
-`estimatedCost` is false only when the provider counted everything. The
-key covers the messages, tools, native web search tool and response format; a new
-field that changes the provider's whole cached prefix belongs in `Prompt`. An
-estimate never replaces a reported count, and cache writes end at the last marked
-block of the sent body. Every
-completed request hashes its whole prompt for this, through `digestMessage`: it
-gives the event loop back after a millisecond and only samples images and files.
-`countTokens` tokenizes in a worker thread, and only what a canceled request has
-to estimate, never a completed one. Its ratios are the lowest that public
-tokenizers reach per script; add a model to `PUBLISHED` only when OpenAI's own
+A canceled request that reached the provider and has no reported prompt usage
+goes through `estimateCanceledPromptUsage`, streamed or not, unless
+`BILL_CANCELLED_REQUESTS` is off: it prices the prompt from the conversation's
+last reported turn, kept in Redis as counts (`prompt_usage:*`). The invariants,
+tested in `test-utils/canceled-request-cost.ts` per endpoint: a canceled request
+never costs more than the same request completed when a turn is remembered,
+never 0 once the provider was called, and is one log row. Its `estimatedCost` is
+false only when the provider counted everything. The key covers the messages,
+tools, native web search tool and response format; a new field that changes the
+provider's whole cached prefix belongs in `Prompt`. An estimate never replaces a
+reported count, and cache writes end at the last marked block of the sent body.
+A completed request that will be remembered (prompt count reported, not free)
+hashes its whole prompt for this, through `digestMessage`: it gives the event
+loop back after a millisecond and only samples images and files. A
+token counter (`createTokenCounter`) tokenizes in a worker thread, and only what
+a canceled request has to estimate, never a completed one. Price with its
+`least`: the ratios are the lowest that public tokenizers reach per script. Use
+its `most` to tell whether the provider may have cached the prompt, so that a
+repeat is not charged in full. Add a model to `PUBLISHED` only when OpenAI's own
 `tiktoken` maps it.
 
 `abandonedResponseMiddleware` cancels the body of a response whose client is

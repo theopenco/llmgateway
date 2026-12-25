@@ -118,14 +118,14 @@ data: [DONE]
 
 When you cancel a chat, messages or responses request, the gateway stops the provider call and bills what the provider had processed: the prompt and the output delivered so far. A request canceled before the provider was called is free.
 
-Token counts the provider reported are used as they are. If it reported none before the cancel, the gateway estimates them and marks the cost of the log as estimated. The prompt is then priced from the last turn of the same conversation, sent with the same tools and response format:
+Token counts the provider reported are used as they are. What it had not reported before the cancel, in full or in part, the gateway estimates, and it marks the cost of the log as estimated. A prompt without a reported count is priced from the last turn of the same conversation, sent with the same tools and response format:
 
 - What that turn left in the provider's prompt cache costs the cached input price. The rest is new input.
 - Without an earlier turn, when it cannot be read in time, or once the provider's cache has expired, the whole prompt is new input.
-- A canceled turn counts as an earlier turn too: canceling the same prompt again costs the cached input price for the part the provider can cache. A prompt without such a part is new input each time, for example one below the model's cache minimum, or without a cache marker where the provider needs one. So is a prompt with web search.
+- A canceled turn counts as an earlier turn too: canceling the same prompt again costs the cached input price for the part the provider can cache. A prompt without such a part is new input each time, for example one well below the model's cache minimum, or without a cache marker where the provider needs one. So is a prompt with web search.
 - New input costs the cache write price where the request makes the provider write a cache, else the input price.
 
-Estimated text is counted with OpenAI's public tokenizer. For models that do not use it, the count is lowered to the least that public tokenizers of other models find in such text. Very long prompts are counted in part, images and files by a fixed estimate.
+Estimated prompt text is counted with OpenAI's public tokenizer. For models that do not use it, the count is lowered to the least that public tokenizers of other models find in such text. Very long prompts are counted in part, images and files by a fixed estimate. If counting fails or takes too long, the text is estimated at 6 characters per token. Output the provider did not count is estimated at 4.
 
 For this, the gateway keeps the token counts of a turn, never its text, for as long as the provider keeps its cache: 5 to 60 minutes.
 
