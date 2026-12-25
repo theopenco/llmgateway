@@ -3,6 +3,7 @@ import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import { hashPassword } from "better-auth/crypto";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
+import { setSignInProtection } from "@/auth/sign-in-protection-settings.js";
 import { app } from "@/index.js";
 import { getApiBaseUrl } from "@/lib/api-url.js";
 import { isolatePasswordResetQuota } from "@/testing-password-reset.js";
@@ -11,6 +12,7 @@ import {
 	signedSamlResponse,
 	testIdp,
 } from "@/testing-saml.js";
+import { codeOf, expectRefused } from "@/testing-unverified.js";
 import { createTestUser, deleteAll } from "@/testing.js";
 import { checkIpAbuse } from "@/utils/abuse-ip.js";
 import { notifyUserSignup } from "@/utils/discord.js";
@@ -24,6 +26,8 @@ vi.hoisted(() => {
 	process.env.HOSTED = "true";
 	process.env.GITHUB_CLIENT_ID ??= "test-github-client";
 	process.env.GITHUB_CLIENT_SECRET ??= "test-github-secret";
+	process.env.GOOGLE_CLIENT_ID ??= "test-google-client";
+	process.env.GOOGLE_CLIENT_SECRET ??= "test-google-secret";
 });
 
 vi.mock(import("@/utils/email.js"), async (importOriginal) => ({
@@ -174,24 +178,74 @@ describe("password reset confirms the address", () => {
 		expect(notifyUserSignup).toHaveBeenCalledOnce();
 	});
 
-	test("the sign-in after a reset joins the organization of the address's domain once", async () => {
+	test("only a Google sign-in after the reset joins the organization of the address's domain, once", async () => {
 		await db
 			.update(tables.organization)
 			.set({ ssoAutoJoinDomain: "example.com" })
 			.where(eq(tables.organization.id, orgId));
 		await insertProvider({ enforced: false });
 
-		expect((await reset(await requestLink())).status).toBe(200);
 		await db
 			.insert(tables.account)
 			.values({ accountId: "google-erin", providerId: "google", userId });
+
+		expect((await reset(await requestLink())).status).toBe(200);
 		expect((await signIn(newPassword)).status).toBe(200);
-		expect((await signIn(newPassword)).status).toBe(200);
+		expect(await membership()).toBeUndefined();
+
+		// The reset removed the Google login; signing in with it links it again.
+		for (let i = 0; i < 2; i++) {
+			const signedIn = await signInWithSocial("google");
+			expect(signedIn.headers.get("location")).toBe(
+				"http://localhost:3002/dashboard",
+			);
+		}
 
 		expect((await membership())?.role).toBe("developer");
 		expect(
 			(await auditActions()).filter((a) => a === "team_member.auto_join"),
 		).toHaveLength(1);
+	});
+
+	test("the restriction of an unverified account ends with the reset", async () => {
+		await setSignInProtection({ unverifiedActions: "all" });
+		const createProject = async (signedIn: Response) =>
+			await post(
+				"/projects",
+				{ name: "Reset Project", organizationId: orgId },
+				{ Cookie: cookies(signedIn) },
+			);
+		await invite();
+		await expectRefused(await createProject(await signIn(oldPassword)));
+
+		expect((await reset(await requestLink())).status).toBe(200);
+
+		const allowed = await createProject(await signIn(newPassword));
+		expect(await codeOf(allowed)).toBeUndefined();
+		expect((await membership())?.role).toBe("developer");
+	});
+
+	test("a pending address change does not survive the reset", async () => {
+		const cookie = { Cookie: cookies(await signIn(oldPassword)) };
+		const requested = await app.request("/user/me", {
+			method: "PATCH",
+			headers: { "Content-Type": "application/json", ...cookie },
+			body: JSON.stringify({
+				email: changedAddress,
+				currentPassword: oldPassword,
+			}),
+		});
+		expect(requested.status).toBe(200);
+		const mail = vi.mocked(sendTransactionalEmail).mock.lastCall?.[0];
+		expect(mail?.to).toBe(changedAddress);
+		const token = mail?.text?.match(/#([a-f0-9]{64})/)?.[1];
+		expect(token).toBeTruthy();
+
+		expect((await reset(await requestLink())).status).toBe(200);
+
+		expect((await post("/user/email/confirm", { token })).status).toBe(400);
+		const user = await db.query.user.findFirst({ where: { id: userId } });
+		expect(user).toMatchObject({ email: address, emailVerified: true });
 	});
 
 	test("a link sent before the address changed does not confirm the new address", async () => {
@@ -540,8 +594,8 @@ async function registerPasskey(cookie: string) {
 	);
 }
 
-/** Signs in through GitHub, whose token and profile endpoints are stubbed. */
-async function signInWithGitHub() {
+/** Signs in through the provider, whose token and profile endpoints are stubbed. */
+async function signInWithSocial(provider: "github" | "google") {
 	const fetchMock = vi
 		.spyOn(globalThis, "fetch")
 		.mockImplementation(async (input) => {
@@ -555,20 +609,40 @@ async function signInWithGitHub() {
 					return Response.json([
 						{ email: "erin@example.net", primary: true, verified: true },
 					]);
+				case "https://oauth2.googleapis.com/token":
+					return Response.json({
+						access_token: "test",
+						token_type: "bearer",
+						id_token: [
+							{ alg: "none" },
+							{
+								sub: "google-erin",
+								email: address,
+								email_verified: true,
+								name: "Erin",
+							},
+							{},
+						]
+							.map((part) =>
+								Buffer.from(JSON.stringify(part)).toString("base64url"),
+							)
+							.join("."),
+					});
 				default:
 					throw new Error(`Unexpected request to ${url}`);
 			}
 		});
 	try {
 		const started = await post("/auth/sign-in/social", {
-			provider: "github",
+			provider,
 			callbackURL: "http://localhost:3002/dashboard",
 		});
 		const { url } = (await started.json()) as { url: string };
 		const state = new URL(url).searchParams.get("state");
-		return await app.request(`/auth/callback/github?code=test&state=${state}`, {
-			headers: { Cookie: cookies(started) },
-		});
+		return await app.request(
+			`/auth/callback/${provider}?code=test&state=${state}`,
+			{ headers: { Cookie: cookies(started) } },
+		);
 	} finally {
 		fetchMock.mockRestore();
 	}
@@ -799,7 +873,7 @@ describe("sign-in methods after a password reset", () => {
 	const requests: [string, () => Promise<Response>, number][] = [
 		["a passkey sign-in", signInWithPasskey, 401],
 		["an approved device code", () => signInDevice(deviceCode), 400],
-		["a GitHub sign-in", signInWithGitHub, 302],
+		["a GitHub sign-in", () => signInWithSocial("github"), 302],
 		["an SSO sign-in", () => signInWithSso(otherProviderId), 302],
 		["a new passkey", () => registerPasskey(sessionCookie), 401],
 		["a password sign-in", () => signIn(oldPassword), 401],
@@ -855,7 +929,11 @@ describe("sign-in methods after a password reset", () => {
 			signInWithPasskey,
 			() => vi.spyOn(db.query.passkey, "findFirst"),
 		],
-		["GitHub", signInWithGitHub, () => vi.spyOn(db.query.account, "findFirst")],
+		[
+			"GitHub",
+			() => signInWithSocial("github"),
+			() => vi.spyOn(db.query.account, "findFirst"),
+		],
 		[
 			"SSO",
 			() => signInWithSso(otherProviderId),
