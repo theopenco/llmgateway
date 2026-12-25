@@ -32,14 +32,21 @@ export {
 export {
 	bodyContainsNul,
 	checkedBodyType,
+	createStorableBodyScanner,
 	JSON_DEPTH_MESSAGE,
 	jsonContainsNul,
 	jsonExceedsDepth,
 	MAX_JSON_DEPTH,
 	NUL_CHARACTER_MESSAGE,
+	type StorableBodyIssue,
 	toStorableJson,
 	toStorableRow,
 } from "./storable-text.js";
+
+export {
+	limitRequestBody,
+	MAX_REQUEST_BODY_BYTES,
+} from "./request-body-limit.js";
 
 export {
 	AUTO_TOP_UP_DEFAULT_AMOUNT,

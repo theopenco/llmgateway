@@ -1,8 +1,8 @@
 import { HTTPException } from "hono/http-exception";
 
 import {
-	bodyContainsNul,
 	checkedBodyType,
+	createStorableBodyScanner,
 	NUL_CHARACTER_MESSAGE,
 } from "@llmgateway/shared";
 
@@ -38,20 +38,16 @@ export const storableTextMiddleware: MiddlewareHandler<ServerTypes> = async (
 	}
 
 	let refused = false;
-	const chunks: Uint8Array[] = [];
+	const scan = createStorableBodyScanner(type);
 	const checked = raw.body.pipeThrough(
 		new TransformStream<Uint8Array, Uint8Array>({
 			transform(chunk, controller) {
-				chunks.push(chunk);
-				controller.enqueue(chunk);
-			},
-			flush(controller) {
-				// Only ASCII is looked for, so one character per byte is enough.
-				const text = Buffer.concat(chunks).toString("latin1");
-				refused = bodyContainsNul(text, type);
-				if (refused) {
+				if (scan(chunk) === "nul") {
+					refused = true;
 					controller.error(refusal);
+					return;
 				}
+				controller.enqueue(chunk);
 			},
 		}),
 	);

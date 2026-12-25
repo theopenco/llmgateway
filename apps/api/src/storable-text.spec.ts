@@ -4,7 +4,10 @@ import { app } from "@/index.js";
 import { createTestUser, deleteAll } from "@/testing.js";
 
 import { db } from "@llmgateway/db";
-import { NUL_CHARACTER_MESSAGE } from "@llmgateway/shared";
+import {
+	MAX_REQUEST_BODY_BYTES,
+	NUL_CHARACTER_MESSAGE,
+} from "@llmgateway/shared";
 
 describe("NUL characters in requests", () => {
 	let token: string;
@@ -40,6 +43,21 @@ describe("NUL characters in requests", () => {
 		expect(await response.json()).toMatchObject({
 			message: NUL_CHARACTER_MESSAGE,
 		});
+	});
+
+	test("an oversized declaration is rejected before parsing", async () => {
+		const request = new Request("http://localhost/auth/sign-up/email", {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				"Content-Length": String(MAX_REQUEST_BODY_BYTES + 1),
+			},
+			body: "{}",
+		});
+		const response = await app.request(request);
+
+		expect(response.status).toBe(413);
+		expect(request.bodyUsed).toBe(false);
 	});
 
 	// Counts how much of an endless body a route takes before it answers.

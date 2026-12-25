@@ -10,11 +10,13 @@ import {
 
 import { HTTPException } from "hono/http-exception";
 
+import { MAX_REQUEST_BODY_BYTES } from "@llmgateway/shared";
+
 import type { ServerTypes } from "@/vars.js";
 import type { MiddlewareHandler } from "hono";
 
 /** Size cap for both the encoded body and its decoded output (bomb guard). */
-export const MAX_DECOMPRESSED_BODY_BYTES = 100 * 1024 * 1024;
+export const MAX_DECOMPRESSED_BODY_BYTES = MAX_REQUEST_BODY_BYTES;
 
 function bodyTooLarge(): HTTPException {
 	return new HTTPException(413, {

@@ -28,6 +28,91 @@ export const MAX_JSON_DEPTH = 256;
 
 export const JSON_DEPTH_MESSAGE = `The request body is nested too deeply. At most ${MAX_JSON_DEPTH} levels of objects and arrays are supported.`;
 
+const BACKSLASH_BYTE = 0x5c;
+const DOUBLE_QUOTE_BYTE = 0x22;
+const JSON_NUL_BYTES = [BACKSLASH_BYTE, 0x75, 0x30, 0x30, 0x30, 0x30];
+const FORM_NUL_BYTES = [0x25, 0x30, 0x30];
+
+export type StorableBodyIssue = "json-depth" | "nul";
+
+/** Checks streamed body bytes without retaining or decoding their chunks. */
+export function createStorableBodyScanner(
+	type: "form" | "json",
+	options: { maxJsonDepth?: number } = {},
+): (chunk: Uint8Array) => StorableBodyIssue | undefined {
+	const { maxJsonDepth } = options;
+	let nulMatchLength = 0;
+	let nulCandidateEscaped = false;
+	let backslashRun = 0;
+	let depth = 0;
+	let inString = false;
+	let escapedInString = false;
+
+	return (chunk) => {
+		for (let index = 0; index < chunk.length; index++) {
+			const byte = chunk[index];
+			if (type === "form") {
+				if (byte === 0) {
+					return "nul";
+				}
+				if (byte === FORM_NUL_BYTES[nulMatchLength]) {
+					nulMatchLength++;
+					if (nulMatchLength === FORM_NUL_BYTES.length) {
+						return "nul";
+					}
+				} else {
+					nulMatchLength = byte === FORM_NUL_BYTES[0] ? 1 : 0;
+				}
+				continue;
+			}
+
+			let foundNul = false;
+			if (nulMatchLength > 0) {
+				if (byte === JSON_NUL_BYTES[nulMatchLength]) {
+					nulMatchLength++;
+					if (nulMatchLength === JSON_NUL_BYTES.length) {
+						foundNul = !nulCandidateEscaped;
+						nulMatchLength = 0;
+					}
+				} else {
+					nulMatchLength = 0;
+				}
+			}
+			if (!foundNul && nulMatchLength === 0 && byte === BACKSLASH_BYTE) {
+				nulCandidateEscaped = backslashRun % 2 === 1;
+				nulMatchLength = 1;
+			}
+			backslashRun = byte === BACKSLASH_BYTE ? backslashRun + 1 : 0;
+			if (foundNul) {
+				return "nul";
+			}
+
+			if (maxJsonDepth === undefined) {
+				continue;
+			}
+			if (inString) {
+				if (escapedInString) {
+					escapedInString = false;
+				} else if (byte === BACKSLASH_BYTE) {
+					escapedInString = true;
+				} else if (byte === DOUBLE_QUOTE_BYTE) {
+					inString = false;
+				}
+			} else if (byte === DOUBLE_QUOTE_BYTE) {
+				inString = true;
+			} else if (byte === 0x7b || byte === 0x5b) {
+				depth++;
+				if (depth > maxJsonDepth) {
+					return "json-depth";
+				}
+			} else if (byte === 0x7d || byte === 0x5d) {
+				depth--;
+			}
+		}
+		return undefined;
+	};
+}
+
 /** Whether a JSON document nests objects and arrays beyond the limit. */
 export function jsonExceedsDepth(json: string): boolean {
 	let depth = 0;

@@ -24,7 +24,12 @@ import {
 	createRequestLifecycleMiddleware,
 } from "@llmgateway/instrumentation";
 import { logger, toError } from "@llmgateway/logger";
-import { getAppVersion, HealthChecker } from "@llmgateway/shared";
+import {
+	getAppVersion,
+	HealthChecker,
+	limitRequestBody,
+	MAX_REQUEST_BODY_BYTES,
+} from "@llmgateway/shared";
 import {
 	getClientIpFromContext,
 	getClientIpHeaderName,
@@ -146,6 +151,20 @@ app.use("*", requestLifecycleMiddleware);
 app.use("*", honoRequestLogger);
 app.use("*", corsMiddleware);
 app.use("*", euRegionMiddleware);
+
+// Bound every streamed representation before decompression, inspection or
+// route parsing. Decompression separately caps each decoded representation.
+app.use("*", async (c, next) => {
+	c.req.raw = limitRequestBody(
+		c.req.raw,
+		MAX_REQUEST_BODY_BYTES,
+		() =>
+			new HTTPException(413, {
+				message: `Request body exceeds ${MAX_REQUEST_BODY_BYTES} bytes`,
+			}),
+	);
+	return await next();
+});
 
 // Shed excess inference load early so each pod fast-fails with a retryable
 // 529 instead of piling up unbounded connections. Only inference endpoints
