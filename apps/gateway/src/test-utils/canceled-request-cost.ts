@@ -587,6 +587,28 @@ export function describeCanceledRequestCost(path: Path) {
 				},
 			);
 
+			test.each([true, false])(
+				"a request canceled before its content was classified is one log row (streamed: %s)",
+				async (stream) => {
+					await harness.setContentFilterSettings({ providerIds: ["openai"] });
+					const originalFetch = globalThis.fetch;
+					vi.spyOn(globalThis, "fetch").mockImplementation(
+						async (input, init) => {
+							if (!String(input).endsWith("/moderations")) {
+								return await originalFetch(input, init);
+							}
+							await new Promise((resolve) => setTimeout(resolve, 400));
+							return Response.json({
+								results: [{ flagged: false, category_scores: {} }],
+							});
+						},
+					);
+					const log = await cancel({ ...call, stream }, "request");
+					expect(log.gatewayContentFilterEvaluation).not.toBeNull();
+					expect(log.cost).toBeGreaterThan(0);
+				},
+			);
+
 			test("without billing for canceled requests nothing is charged or stored", async () => {
 				vi.stubEnv("BILL_CANCELLED_REQUESTS", "false");
 				await complete(opening, FIRST_USAGE);

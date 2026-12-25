@@ -9214,7 +9214,8 @@ chat.openapi(completions, async (c) => {
 					error: toError(error),
 				});
 			});
-		if (modelChain && !logData.retried) {
+		// An error answer would otherwise be logged a second time meanwhile.
+		if (!logData.retried) {
 			markRequestLogged(logData.id);
 		}
 		// A background response waits for this row to learn what it billed.
