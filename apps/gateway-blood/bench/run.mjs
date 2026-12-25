@@ -896,10 +896,8 @@ async function long() {
 					await stopGateway(side);
 				}
 			}
-			// The provider alone does not change from round to round.
-			if (index === 0) {
-				await measureLong(name, direct, index);
-			}
+			// The delays vary as much without a gateway, so the provider alone has every round too.
+			await measureLong(name, direct, index);
 		}
 		save();
 	}

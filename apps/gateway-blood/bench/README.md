@@ -63,7 +63,7 @@ whether the tree was dirty. It exits with 1 if any run was invalid or the two si
   footprint: macOS compresses what a quiet process does not touch, and the resident size leaves that out. `delay`
   goes from when the provider begins to send a token, a picture or a block until the client has all of it.
   `question` is a small chat somebody else asks every 100 ms meanwhile: how long it takes shows what the long
-  answers cost everybody else. The provider alone is measured once.
+  answers cost everybody else. The provider alone has every round too.
 - **cpu**: user and system time of the gateway process per request at a fixed rate, from
   `proc_pid_rusage`. Instructions per request are next to it and suffer least from a busy machine.
 - **memory**: fresh process, idle, then at 64 connections, then after load. Resident size counts
@@ -121,6 +121,9 @@ core count before it.
 
 - One machine, localhost, no TLS, a mock provider that answers at once, and one short prompt. Real
   provider latency hides most of the gateway's overhead; large prompts and tool calls are not covered.
+- The 100 long answers begin 50 ms apart, so up to 25 tokens, or 20 blocks of a video, are due at nearly the same
+  moment. How nearly depends on how evenly a gateway passes the requests on. `delay_p99` is mostly the end of such a
+  burst: it varies a lot from round to round, also without a gateway.
 - Client, provider, Redis and Postgres share the CPU with the gateway. The report states how much
   faster the provider alone is; below 3x it says so.
 - Only warm-path requests that the port implements are measured.
