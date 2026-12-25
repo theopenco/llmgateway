@@ -84,6 +84,7 @@ import { parseBufferedResponse } from "@/lib/parse-buffered-response.js";
 import { trackPendingWork } from "@/lib/pending-work.js";
 import {
 	PLATFORM_PROVIDER_ERROR_MESSAGE,
+	platformEmbeddedErrorMessage,
 	providerAccountErrorResponse,
 } from "@/lib/provider-account-errors.js";
 import { markRequestLogged } from "@/lib/request-log-context.js";
@@ -99,6 +100,7 @@ import {
 	prepareSpeechStream,
 	isNonAudioSpeechResponse,
 	speechPayloadPrefix,
+	SpeechStreamError,
 } from "@/speech/speech-stream.js";
 
 import { RedirectError } from "@llmgateway/actions";
@@ -2280,13 +2282,23 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 					});
 				} catch (error) {
 					const { message } = toError(error);
+					const providerError =
+						error instanceof SpeechStreamError
+							? error.providerError
+							: undefined;
 					return c.json(
 						{
 							error: {
 								message:
 									credentialSource === "byok" || isOwnMessage(502, message)
 										? message
-										: PLATFORM_PROVIDER_ERROR_MESSAGE,
+										: providerError
+											? (platformEmbeddedErrorMessage({
+													error: providerError,
+													responseText: JSON.stringify(providerError),
+													credentialSource,
+												}) ?? message)
+											: PLATFORM_PROVIDER_ERROR_MESSAGE,
 								type: "upstream_error",
 								param: null,
 								code: "no_audio",
@@ -2549,10 +2561,15 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 												downloadError,
 												credentialSource,
 											)
-										: dashScopeJson.message && credentialSource !== "byok"
-											? PLATFORM_PROVIDER_ERROR_MESSAGE
-											: (dashScopeJson.message ??
-												"The model did not return any audio. The content may have been filtered."),
+										: ((dashScopeJson.message
+												? platformEmbeddedErrorMessage({
+														error: { ...dashScopeJson },
+														responseText: upstreamText,
+														credentialSource,
+													})
+												: null) ??
+											dashScopeJson.message ??
+											"The model did not return any audio. The content may have been filtered."),
 								type: redirectBlocked ? "client_error" : "upstream_error",
 								param: null,
 								code: redirectBlocked ? "unexpected_redirect" : "no_audio",

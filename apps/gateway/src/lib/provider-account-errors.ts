@@ -1,3 +1,4 @@
+import { inferStreamingErrorStatusCode } from "@/chat/tools/infer-streaming-error-status-code.js";
 import { parseRetryAfterMs } from "@/chat/tools/openai-content-filter.js";
 import {
 	buildUpstreamErrorClientPayload,
@@ -8,6 +9,7 @@ import {
 import { isOwnMessage } from "@llmgateway/shared/customer-log";
 import {
 	ACCOUNT_WORDING_PATTERN,
+	getFinishReasonFromError,
 	hasBlockedSafetyIdentifierError,
 	hasExhaustedProviderAccountError,
 	PLATFORM_PROVIDER_ERROR_MESSAGE,
@@ -62,7 +64,7 @@ function retryHeaders(opts: {
  * failure.
  */
 const REQUEST_ERROR_CODE_PATTERN =
-	/^(?:context_length_exceeded|string_above_max_length|invalid_(?:prompt|value|input_image|base64_image|image(?:_format|_mode|_url)?)|image_(?:generation_user_error|too_large|too_small|parse_error|file_too_large|file_not_found|content_policy_violation)|unsupported_image_media_type|empty_image_file|failed_to_download_image)$/;
+	/^(?:InvalidParameter|DataInspection)|^(?:context_length_exceeded|string_above_max_length|invalid_(?:prompt|value|input_image|base64_image|image(?:_format|_mode|_url)?)|image_(?:generation_user_error|too_large|too_small|parse_error|file_too_large|file_not_found|content_policy_violation)|unsupported_image_media_type|empty_image_file|failed_to_download_image)$/;
 
 /**
  * What a customer reads instead of the provider's text, or null when that text
@@ -95,6 +97,24 @@ export function platformErrorMessage(opts: {
 	return ACCOUNT_WORDING_PATTERN.test(opts.responseText)
 		? PLATFORM_PROVIDER_REJECTION_MESSAGE
 		: null;
+}
+
+/** `platformErrorMessage` for an error object that came without an HTTP status. */
+export function platformEmbeddedErrorMessage(opts: {
+	error: Record<string, unknown>;
+	responseText: string;
+	credentialSource: RoutingCredentialSource;
+}): string | null {
+	const { error, responseText, credentialSource } = opts;
+	return platformErrorMessage({
+		finishReason: getFinishReasonFromError(
+			inferStreamingErrorStatusCode(error, responseText),
+			responseText,
+		),
+		responseText,
+		credentialSource,
+		codes: [error.code, error.type],
+	});
 }
 
 /**

@@ -540,6 +540,41 @@ describe("provider errors on platform credentials", () => {
 		expectHidden(res.text);
 	});
 
+	it.each([
+		["a cut stream", undefined],
+		["a closed socket", socketError()],
+	])("knows a trailing request error of %s by its type", async (_, fault) => {
+		const error = {
+			type: "context_length_exceeded",
+			message: "Input exceeds the context window",
+		};
+		await mockProvider("openai", "platform", () =>
+			body([OUTPUT, JSON.stringify({ error })], fault),
+		);
+
+		const res = await chat(true);
+
+		expect(readError(res.text).message).toBe(error.message);
+	});
+
+	it("keeps the status of a trailing request error that names our account", async () => {
+		const error = {
+			code: 400,
+			message: "Invalid value for project 123456789012",
+		};
+		await mockProvider("openai", "platform", () =>
+			body([OUTPUT, JSON.stringify({ error })], socketError()),
+		);
+
+		const res = await chat(true);
+
+		expect(readError(res.text)).toMatchObject({
+			message: PLATFORM_PROVIDER_REJECTION_MESSAGE,
+			responseText: PLATFORM_PROVIDER_REJECTION_MESSAGE,
+			details: { statusCode: 400 },
+		});
+	});
+
 	const COMPLETION = {
 		id: "cmpl-1",
 		object: "chat.completion",
@@ -631,6 +666,25 @@ describe("provider errors on platform credentials", () => {
 			});
 		},
 	);
+
+	it("still marks a hidden provider code as a failure", async () => {
+		await mockProvider(
+			"minimax",
+			"platform",
+			json(200, {
+				...COMPLETION,
+				choices: null,
+				base_resp: { status_code: 1008, status_msg: NOTE },
+			}),
+		);
+
+		const res = await chat(false, "minimax/minimax-m3.1-flash");
+
+		expect(JSON.parse(res.text).base_resp).toEqual({
+			status_code: 1000,
+			status_msg: PLATFORM_PROVIDER_ERROR_MESSAGE,
+		});
+	});
 
 	it("keeps a provider code about the request inside an HTTP 200", async () => {
 		const answer = {
@@ -1004,6 +1058,60 @@ describe("provider errors on platform credentials", () => {
 				expect(await storedErrors()).toContain(own.split(": ").at(-1));
 			},
 		);
+
+		it.each([
+			[
+				"an error event",
+				"openai",
+				streamed,
+				(message: string) => () =>
+					body([
+						frame({
+							type: "error",
+							error: { type: "invalid_request_error", message },
+						}),
+					]),
+			],
+			[
+				"a message in place of the audio",
+				"alibaba",
+				synthesized,
+				(message: string) => json(200, { code: "InvalidParameter", message }),
+			],
+		] as const)(
+			"keeps the reason of a refused request: %s",
+			async (_, provider, request, reply) => {
+				await mockProvider(provider, "platform", reply("Input is too long"));
+
+				const res = await request();
+
+				expect(res.status, res.text).toBe(502);
+				expect(readError(res.text)).toMatchObject({
+					message: "Input is too long",
+					code: "no_audio",
+				});
+			},
+		);
+
+		it("hides a refused request that names our account", async () => {
+			await mockProvider("openai", "platform", () =>
+				body([
+					frame({
+						type: "error",
+						error: {
+							type: "invalid_request_error",
+							message: "Not allowed for project 123456789012",
+						},
+					}),
+				]),
+			);
+
+			const res = await streamed();
+
+			expect(readError(res.text).message).toBe(
+				PLATFORM_PROVIDER_REJECTION_MESSAGE,
+			);
+		});
 
 		it("keeps the gateway's own message about missing audio", async () => {
 			await mockProvider("openai", "platform", () =>

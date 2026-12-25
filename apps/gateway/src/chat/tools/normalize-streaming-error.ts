@@ -1,13 +1,12 @@
 import {
 	PLATFORM_PROVIDER_ERROR_MESSAGE,
-	platformErrorMessage,
+	platformEmbeddedErrorMessage,
 } from "@/lib/provider-account-errors.js";
 import { redactedProviderErrorText } from "@/lib/stealth-provider-errors.js";
 
 import { ResponseTooLargeError } from "@llmgateway/shared/limit-response";
 
 import { extractErrorCause } from "./extract-error-cause.js";
-import { getFinishReasonFromError } from "./get-finish-reason-from-error.js";
 import { parseTrailingUpstreamError } from "./parse-trailing-upstream-error.js";
 
 interface ErrorWithCode extends Error {
@@ -230,20 +229,18 @@ export function normalizeStreamingError(
 
 	const platformMessage =
 		platformKey && trailingUpstreamError
-			? platformErrorMessage({
-					finishReason: getFinishReasonFromError(
-						trailingStatusCode ?? 502,
-						bufferSnapshot,
-					),
+			? platformEmbeddedErrorMessage({
+					error: trailingUpstreamError,
 					responseText: bufferSnapshot ?? "",
 					credentialSource: "platform",
-					codes: [trailingUpstreamError.code, trailingUpstreamError.type],
 				})
 			: terminated
 				? null
 				: PLATFORM_PROVIDER_ERROR_MESSAGE;
 	const isTrailingRequestError =
-		platformKey && trailingUpstreamError && !platformMessage;
+		platformKey &&
+		trailingUpstreamError &&
+		platformMessage !== PLATFORM_PROVIDER_ERROR_MESSAGE;
 	const redactedMessage =
 		platformKey && !(redact && isTrailingRequestError)
 			? (platformMessage ?? message)
@@ -259,7 +256,7 @@ export function normalizeStreamingError(
 					param: null,
 					code: "streaming_error",
 					responseText:
-						isTrailingRequestError && !redact
+						isTrailingRequestError && !redact && !platformMessage
 							? bufferSnapshot
 							: redactedMessage,
 					// Status only: errorName / errorCode / cause are all dropped so a stealth

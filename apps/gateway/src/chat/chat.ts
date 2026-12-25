@@ -154,6 +154,7 @@ import {
 } from "@/lib/prompt-template.js";
 import {
 	PLATFORM_PROVIDER_ERROR_MESSAGE,
+	platformEmbeddedErrorMessage,
 	platformErrorMessage,
 	streamErrorBody,
 } from "@/lib/provider-account-errors.js";
@@ -354,7 +355,6 @@ import {
 	isChatPlanModelAllowed,
 	isRecognizedCodingAgent,
 	normalizeSourceToAgentId,
-	isContentFilterErrorText,
 } from "@llmgateway/shared";
 import { getClientIpFromRequest } from "@llmgateway/shared/client-ip";
 import { isOwnMessage } from "@llmgateway/shared/customer-log";
@@ -464,6 +464,7 @@ import {
 	startImageSafetyScan,
 	type StartedImageSafetyScan,
 } from "./tools/image-safety.js";
+import { inferStreamingErrorStatusCode } from "./tools/infer-streaming-error-status-code.js";
 import {
 	addInternalWebSearchCost,
 	buildWebSearchQuery,
@@ -1645,91 +1646,6 @@ function isHiddenStreamEvent(parsedEvent: unknown): boolean {
 	}
 }
 
-function inferStreamingErrorStatusCode(
-	openAiCompatibleStreamError: Record<string, unknown>,
-	errorResponseText: string,
-): number {
-	if (typeof openAiCompatibleStreamError.status_code === "number") {
-		return openAiCompatibleStreamError.status_code;
-	}
-	if (typeof openAiCompatibleStreamError.status === "number") {
-		return openAiCompatibleStreamError.status;
-	}
-	// Google-style (google.rpc) error payloads carry the HTTP status as a
-	// numeric `code` (e.g. {"code": 503, "status": "UNAVAILABLE"}). Only trust
-	// it in the HTTP error range: other providers use numeric `code` for
-	// internal error catalogues.
-	if (
-		typeof openAiCompatibleStreamError.code === "number" &&
-		openAiCompatibleStreamError.code >= 400 &&
-		openAiCompatibleStreamError.code <= 599
-	) {
-		return openAiCompatibleStreamError.code;
-	}
-
-	const errorType =
-		typeof openAiCompatibleStreamError.type === "string"
-			? openAiCompatibleStreamError.type.toLowerCase()
-			: "";
-	const errorCode =
-		typeof openAiCompatibleStreamError.code === "string"
-			? openAiCompatibleStreamError.code.toLowerCase()
-			: "";
-	const errorMessage =
-		typeof openAiCompatibleStreamError.message === "string"
-			? openAiCompatibleStreamError.message.toLowerCase()
-			: "";
-	const errorText = errorResponseText.toLowerCase();
-	if (errorCode === "server_error" || errorType === "server_error") {
-		return 500;
-	}
-
-	if (
-		errorType === "authentication_error" ||
-		errorCode === "invalid_api_key" ||
-		errorMessage.includes("invalid api key") ||
-		errorMessage.includes("incorrect api key")
-	) {
-		return 401;
-	}
-	if (errorType === "permission_error" || errorCode === "forbidden") {
-		return 403;
-	}
-	if (
-		errorType === "rate_limit_error" ||
-		errorCode === "rate_limit_exceeded" ||
-		errorMessage.includes("rate limit") ||
-		errorText.includes("rate limit")
-	) {
-		return 429;
-	}
-	if (
-		errorCode === "model_not_found" ||
-		errorMessage.includes("does not exist") ||
-		errorMessage.includes("not found") ||
-		errorText.includes("model_not_found")
-	) {
-		return 404;
-	}
-	if (
-		errorType === "content_filter" ||
-		errorCode === "content_filter" ||
-		isContentFilterErrorText(errorText) ||
-		errorText.includes("content violates usage guidelines")
-	) {
-		return 400;
-	}
-	if (
-		errorType === "invalid_request_error" ||
-		errorType === "invalid_request" ||
-		errorType === "invalid_argument"
-	) {
-		return 400;
-	}
-
-	return 500;
-}
-
 const minimaxErrorSchema = z.object({ status_code: z.number() });
 
 /**
@@ -1757,14 +1673,10 @@ function hideProviderErrorFields<T extends object>(
 			? { ...error }
 			: { message: String(error) };
 		const responseText = JSON.stringify({ error });
-		const message = platformErrorMessage({
-			finishReason: getFinishReasonFromError(
-				inferStreamingErrorStatusCode(details, responseText),
-				responseText,
-			),
+		const message = platformEmbeddedErrorMessage({
+			error: details,
 			responseText,
 			credentialSource,
-			codes: [details.code, details.type],
 		});
 		if (!message) {
 			return part;
@@ -1790,7 +1702,11 @@ function hideProviderErrorFields<T extends object>(
 		if (code && !classifyMinimaxError(code).aboutRequest) {
 			result = {
 				...result,
-				base_resp: { status_msg: PLATFORM_PROVIDER_ERROR_MESSAGE },
+				// 1000 is MiniMax's code for an unknown error.
+				base_resp: {
+					status_code: 1000,
+					status_msg: PLATFORM_PROVIDER_ERROR_MESSAGE,
+				},
 			};
 		}
 	}
@@ -15326,14 +15242,10 @@ chat.openapi(completions, async (c) => {
 						// unredacted payload above still feeds the log row.
 						const onPlatformKey = currentCredentialSource() === "platform";
 						const platformText = trailingUpstreamError
-							? platformErrorMessage({
-									finishReason: getFinishReasonFromError(
-										statusCode,
-										responseText,
-									),
+							? platformEmbeddedErrorMessage({
+									error: trailingUpstreamError,
 									responseText,
 									credentialSource: currentCredentialSource(),
-									codes: [errorCode],
 								})
 							: PLATFORM_PROVIDER_ERROR_MESSAGE;
 						const hiddenText =
@@ -17639,14 +17551,10 @@ chat.openapi(completions, async (c) => {
 				const imageError = { ...collapsed.error };
 				const platformMessage = isOwnMessage(502, imageError.message)
 					? null
-					: platformErrorMessage({
-							finishReason: getFinishReasonFromError(
-								inferStreamingErrorStatusCode(imageError, sseErrorText),
-								sseErrorText,
-							),
+					: platformEmbeddedErrorMessage({
+							error: imageError,
 							responseText: sseErrorText,
 							credentialSource: currentCredentialSource(),
-							codes: [imageError.code, imageError.type],
 						});
 				return c.json(
 					{
