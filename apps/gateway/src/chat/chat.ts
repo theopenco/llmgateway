@@ -153,6 +153,11 @@ import {
 	promptResponseHeaders,
 } from "@/lib/prompt-template.js";
 import {
+	PLATFORM_PROVIDER_ERROR_MESSAGE,
+	platformErrorMessage,
+	streamErrorBody,
+} from "@/lib/provider-account-errors.js";
+import {
 	excludeRateLimitedProviderKeys,
 	getRateLimitedProviderKeyIds,
 	withModelRateLimitedProviderKeyIds,
@@ -352,6 +357,7 @@ import {
 	isContentFilterErrorText,
 } from "@llmgateway/shared";
 import { getClientIpFromRequest } from "@llmgateway/shared/client-ip";
+import { isOwnMessage } from "@llmgateway/shared/customer-log";
 import {
 	graphUsesClassifier,
 	parseCustomDynamicRouteModelRef,
@@ -12189,6 +12195,7 @@ chat.openapi(completions, async (c) => {
 											usedProvider,
 											"Upstream provider timeout",
 											errorMessage,
+											currentCredentialSource(),
 										),
 										type: "upstream_timeout",
 										code: "timeout",
@@ -12420,6 +12427,7 @@ chat.openapi(completions, async (c) => {
 											usedProvider,
 											"Failed to connect to provider",
 											errorMessage,
+											currentCredentialSource(),
 										),
 										type: "upstream_error",
 										code: "fetch_failed",
@@ -12808,6 +12816,7 @@ chat.openapi(completions, async (c) => {
 									requestedProvider,
 									requestedModel: initialRequestedModel,
 									usedInternalModel,
+									credentialSource: currentCredentialSource(),
 								});
 							} else {
 								const clientPayload = buildUpstreamErrorClientPayload(
@@ -12816,13 +12825,18 @@ chat.openapi(completions, async (c) => {
 									res.statusText,
 									errorResponseText,
 								);
+								const platformMessage = platformErrorMessage({
+									finishReason,
+									responseText: errorResponseText,
+									credentialSource: currentCredentialSource(),
+								});
 								errorData = {
 									error: {
-										message: clientPayload.message,
+										message: platformMessage ?? clientPayload.message,
 										type: finishReason,
 										param: null,
 										code: finishReason,
-										responseText: clientPayload.responseText,
+										responseText: platformMessage ?? clientPayload.responseText,
 										...reroutedPinError(),
 									},
 								};
@@ -13054,7 +13068,8 @@ chat.openapi(completions, async (c) => {
 									: {
 											statusCode: inferredStatusCode,
 											statusText,
-											responseText: errorResponseText,
+											// No body when the connection failed: keep its error.
+											responseText: errorResponseText || errorMessage,
 										},
 							cachedInputCost: null,
 							requestCost: null,
@@ -13112,7 +13127,6 @@ chat.openapi(completions, async (c) => {
 						}
 
 						{
-							const redactStreamError = shouldRedactProviderError(usedProvider);
 							await writeSSEAndCache({
 								event: "error",
 								data: JSON.stringify({
@@ -13126,21 +13140,14 @@ chat.openapi(completions, async (c) => {
 													usedInternalModel,
 												}).error
 											: {
-													message: redactStreamError
-														? redactedProviderErrorText(inferredStatusCode)
-														: errorMessage,
-													type: errorType,
-													// The provider-supplied error code can carry arbitrary
-													// vendor strings, so replace it with the gateway-derived
-													// error type for stealth providers.
-													code: redactStreamError ? errorType : errorCode,
-													param: null,
-													responseText: redactStreamError
-														? redactedProviderErrorText(inferredStatusCode)
-														: errorResponseText,
-													// Anthropic's machine-readable detail (e.g.
-													// `error_code`), kept like on an HTTP-level error.
-													...(!redactStreamError && {
+													...streamErrorBody({
+														provider: usedProvider,
+														credentialSource: currentCredentialSource(),
+														statusCode: inferredStatusCode,
+														errorType,
+														message: errorMessage,
+														code: errorCode,
+														responseText: errorResponseText,
 														details:
 															extractAnthropicErrorDetailsFromJson(
 																errorResponseText,
@@ -13981,8 +13988,6 @@ chat.openapi(completions, async (c) => {
 											},
 										};
 
-										const redactStreamError =
-											shouldRedactProviderError(usedProvider);
 										await writeSSEAndCache({
 											event: "error",
 											data: JSON.stringify({
@@ -13993,24 +13998,16 @@ chat.openapi(completions, async (c) => {
 															requestedModel: initialRequestedModel,
 															usedInternalModel,
 														}).error
-													: {
-															message: redactStreamError
-																? redactedProviderErrorText(inferredStatusCode)
-																: errorMessage,
-															type: errorType,
-															// The provider-supplied error code can carry arbitrary
-															// vendor strings, so replace it with the gateway-derived
-															// error type for stealth providers.
-															code: redactStreamError ? errorType : errorCode,
-															param:
-																!redactStreamError &&
-																"param" in openAiCompatibleStreamError
-																	? (openAiCompatibleStreamError.param ?? null)
-																	: null,
-															responseText: redactStreamError
-																? redactedProviderErrorText(inferredStatusCode)
-																: errorResponseText,
-														},
+													: streamErrorBody({
+															provider: usedProvider,
+															credentialSource: currentCredentialSource(),
+															statusCode: inferredStatusCode,
+															errorType,
+															message: errorMessage,
+															code: errorCode,
+															param: openAiCompatibleStreamError.param,
+															responseText: errorResponseText,
+														}),
 											}),
 											id: String(eventId++),
 										});
@@ -14050,13 +14047,15 @@ chat.openapi(completions, async (c) => {
 									await writeSSEAndCache({
 										event: "error",
 										data: JSON.stringify({
-											error: {
+											error: streamErrorBody({
+												provider: usedProvider,
+												credentialSource: currentCredentialSource(),
+												statusCode: awsBedrockStreamError.statusCode,
+												errorType,
 												message: awsBedrockStreamError.message,
-												type: errorType,
 												code: awsBedrockStreamError.eventType,
-												param: null,
 												responseText: awsBedrockStreamError.responseText,
-											},
+											}),
 										}),
 										id: String(eventId++),
 									});
@@ -14939,6 +14938,7 @@ chat.openapi(completions, async (c) => {
 											usedProvider,
 											"Upstream provider timeout",
 											errorMessage,
+											currentCredentialSource(),
 										),
 										type: "upstream_timeout",
 										param: null,
@@ -14987,6 +14987,7 @@ chat.openapi(completions, async (c) => {
 							// the client SSE, matching the sibling redaction at
 							// chat.ts:8335 / chat.ts:9254. The internal log stays raw.
 							redact: shouldRedactProviderError(usedProvider),
+							platformKey: currentCredentialSource() === "platform",
 						});
 
 						const upstreamReadErrorMeta = {
@@ -15248,27 +15249,33 @@ chat.openapi(completions, async (c) => {
 						};
 						finishReason = "upstream_error";
 
-						// A stealth provider's raw error tail (and vocabulary) must not
-						// reach the client; the unredacted payload above still feeds the
-						// internal-only log columns.
-						const redactTruncationError =
-							shouldRedactProviderError(usedProvider);
+						// The raw error tail (and vocabulary) of a stealth provider, or of
+						// any provider on a platform key, must not reach the client; the
+						// unredacted payload above still feeds the log row.
+						const onPlatformKey = currentCredentialSource() === "platform";
+						const hiddenText = onPlatformKey
+							? PLATFORM_PROVIDER_ERROR_MESSAGE
+							: shouldRedactProviderError(usedProvider)
+								? redactedProviderErrorText(statusCode)
+								: null;
 						try {
 							await writeSSEAndCache({
 								event: "error",
 								data: JSON.stringify({
 									error: {
-										message: redactTruncationError
-											? redactedProviderErrorText(statusCode)
-											: errorMessage,
+										// Without a trailing error or a rest of the stream the
+										// texts are the gateway's own.
+										message:
+											hiddenText && (!onPlatformKey || trailingUpstreamError)
+												? hiddenText
+												: errorMessage,
 										type: "upstream_error",
-										code: redactTruncationError
-											? "stream_truncated"
-											: errorCode,
+										code: hiddenText ? "stream_truncated" : errorCode,
 										param: null,
-										responseText: redactTruncationError
-											? redactedProviderErrorText(statusCode)
-											: responseText,
+										responseText:
+											hiddenText && (!onPlatformKey || hasBufferedNonWhitespace)
+												? hiddenText
+												: responseText,
 									},
 								}),
 								id: String(eventId++),
@@ -16859,6 +16866,7 @@ chat.openapi(completions, async (c) => {
 								? "Upstream provider timeout"
 								: "Failed to connect to provider",
 							errorMessage,
+							currentCredentialSource(),
 						),
 						type: isTimeoutFetchError ? "upstream_timeout" : "upstream_error",
 						param: null,
@@ -17294,6 +17302,7 @@ chat.openapi(completions, async (c) => {
 						requestedProvider,
 						requestedModel: initialRequestedModel,
 						usedInternalModel,
+						credentialSource: currentCredentialSource(),
 					}),
 					res.status as 400,
 				);
@@ -17307,10 +17316,15 @@ chat.openapi(completions, async (c) => {
 					res.statusText,
 					errorResponseText,
 				);
+				const platformMessage = platformErrorMessage({
+					finishReason,
+					responseText: errorResponseText,
+					credentialSource: currentCredentialSource(),
+				});
 				return c.json(
 					{
 						error: {
-							message: clientPayload.message,
+							message: platformMessage ?? clientPayload.message,
 							type: finishReason,
 							param: null,
 							code: finishReason,
@@ -17318,7 +17332,7 @@ chat.openapi(completions, async (c) => {
 							usedProvider,
 							requestedModel: initialRequestedModel,
 							usedInternalModel,
-							responseText: clientPayload.responseText,
+							responseText: platformMessage ?? clientPayload.responseText,
 							...reroutedPinError(),
 						},
 					},
@@ -17538,13 +17552,24 @@ chat.openapi(completions, async (c) => {
 					code: collapsed.error.code,
 					message: collapsed.error.message,
 				});
+				const imageError = { ...collapsed.error };
+				const platformMessage = isOwnMessage(502, imageError.message)
+					? null
+					: platformErrorMessage({
+							finishReason: getFinishReasonFromError(
+								inferStreamingErrorStatusCode(imageError, sseErrorText),
+								sseErrorText,
+							),
+							responseText: sseErrorText,
+							credentialSource: currentCredentialSource(),
+						});
 				return c.json(
 					{
 						error: {
-							message: collapsed.error.message,
-							type: collapsed.error.type ?? "upstream_error",
+							message: platformMessage ?? imageError.message,
+							type: (!platformMessage && imageError.type) || "upstream_error",
 							param: null,
-							code: collapsed.error.code ?? "upstream_error",
+							code: (!platformMessage && imageError.code) || "upstream_error",
 							requestedProvider,
 							usedProvider,
 							requestedModel: initialRequestedModel,
@@ -17756,6 +17781,7 @@ chat.openapi(completions, async (c) => {
 								? "Upstream provider timeout"
 								: "Failed to read response from provider",
 							errorMessage,
+							currentCredentialSource(),
 						),
 						type: bodyErrorType,
 						param: null,

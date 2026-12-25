@@ -1,0 +1,833 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import { encryptProviderKeyForStorage } from "@llmgateway/actions";
+import { db, tables } from "@llmgateway/db";
+import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
+
+import { app } from "./app.js";
+import { resetKeyHealth } from "./lib/api-key-health.js";
+import {
+	PLATFORM_PROVIDER_ERROR_MESSAGE,
+	PLATFORM_PROVIDER_REJECTION_MESSAGE,
+} from "./lib/provider-account-errors.js";
+import { createGatewayApiTestHarness } from "./test-utils/gateway-api-test-harness.js";
+import { buildAwsEventStreamMessage } from "./test-utils/mock-openai-server.js";
+import { waitForLogs } from "./test-utils/test-helpers.js";
+
+type Source = "platform" | "own";
+type Reply = () => Response | Promise<Response>;
+
+const TOKEN = "platform-errors-token";
+const HOST = "relay.invented-network.example";
+const ACCOUNT = "invented-account-77";
+const PROVIDER_CODE = "invented_quota_code";
+const ACCOUNT_ERROR = {
+	message: `Quota of ${ACCOUNT} exceeded on ${HOST}`,
+	type: PROVIDER_CODE,
+	code: PROVIDER_CODE,
+};
+const HIDDEN = [HOST, ACCOUNT, PROVIDER_CODE];
+
+const NETWORK_MESSAGE = `connect ECONNREFUSED ${HOST}:443`;
+const networkError = () =>
+	new TypeError(NETWORK_MESSAGE, {
+		cause: Object.assign(new Error(`getaddrinfo ENOTFOUND ${HOST}`), {
+			code: "ENOTFOUND",
+		}),
+	});
+const socketError = () =>
+	new TypeError("terminated", {
+		cause: Object.assign(new Error(`other side closed ${HOST}`), {
+			code: "UND_ERR_SOCKET",
+		}),
+	});
+
+const json =
+	(status: number, body: unknown): Reply =>
+	() =>
+		new Response(typeof body === "string" ? body : JSON.stringify(body), {
+			status,
+			headers: { "Content-Type": "application/json" },
+		});
+
+function body(chunks: string[], error?: Error, contentType?: string): Response {
+	const parts = [...chunks];
+	return new Response(
+		new ReadableStream<Uint8Array>({
+			pull(controller) {
+				const next = parts.shift();
+				if (next !== undefined) {
+					controller.enqueue(new TextEncoder().encode(next));
+				} else if (error) {
+					controller.error(error);
+				} else {
+					controller.close();
+				}
+			},
+		}),
+		{ headers: { "Content-Type": contentType ?? "text/event-stream" } },
+	);
+}
+
+const frame = (event: unknown) => `data: ${JSON.stringify(event)}\n\n`;
+const OUTPUT = frame({
+	id: "cmpl-1",
+	object: "chat.completion.chunk",
+	created: 1,
+	model: "gpt-4o-mini",
+	choices: [
+		{
+			index: 0,
+			delta: { role: "assistant", content: "hello" },
+			finish_reason: null,
+		},
+	],
+});
+
+interface ErrorBody {
+	error: Record<string, unknown> & { message: string };
+}
+
+/** The error of a JSON answer, or of the `error` event of a stream. */
+function readError(text: string): ErrorBody["error"] {
+	if (text.startsWith("{")) {
+		return (JSON.parse(text) as ErrorBody).error;
+	}
+	const data = text.match(/event: error\ndata: (.*)/)?.[1];
+	if (!data) {
+		throw new Error(`No error event in ${text}`);
+	}
+	return (JSON.parse(data) as ErrorBody).error;
+}
+
+describe("provider errors on platform credentials", () => {
+	const harness = createGatewayApiTestHarness();
+
+	beforeEach(async () => {
+		resetKeyHealth();
+		// Only the seeded key may serve these requests.
+		for (const name of Object.keys(process.env)) {
+			if (name.startsWith("LLM_")) {
+				vi.stubEnv(name, "");
+			}
+		}
+		vi.stubEnv("ALLOW_INSECURE_PROVIDER_URLS", "true");
+		await db.insert(tables.apiKey).values({
+			id: "platform-errors-api-key",
+			...hashApiKeyForStorage(TOKEN),
+			projectId: "project-id",
+			description: "Platform provider error test key",
+			createdBy: "user-id",
+		});
+	});
+
+	afterEach(() => {
+		vi.restoreAllMocks();
+		vi.unstubAllEnvs();
+	});
+
+	async function mockProvider(provider: string, source: Source, reply: Reply) {
+		const own = source === "own";
+		const id = `${source}-${provider}`;
+		const key = `token-${id}`;
+		await harness.setProjectMode(own ? "api-keys" : "credits");
+		await harness.setOrganizationCredits("100");
+		await db.insert(tables.providerKey).values({
+			id,
+			provider,
+			...(own
+				? { organizationId: "org-id", baseUrl: harness.mockServerUrl }
+				: {
+						organizationId: null,
+						managed: true,
+						config: { baseUrl: harness.mockServerUrl },
+					}),
+			...encryptProviderKeyForStorage(key, id, own ? "org-id" : null),
+		});
+		const originalFetch = globalThis.fetch;
+		vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+			const url = input instanceof Request ? input.url : String(input);
+			if (url.includes(HOST)) {
+				throw networkError();
+			}
+			const headers = [...new Headers(init?.headers).values()].join(" ");
+			return headers.includes(key) || url.includes(key)
+				? await reply()
+				: await originalFetch(input, init);
+		});
+	}
+
+	async function send(
+		path: string,
+		payload: Record<string, unknown> | FormData,
+	) {
+		const isForm = payload instanceof FormData;
+		const res = await app.request(path, {
+			method: "POST",
+			headers: {
+				Authorization: `Bearer ${TOKEN}`,
+				"x-no-fallback": "true",
+				...(!isForm && { "Content-Type": "application/json" }),
+			},
+			body: isForm ? payload : JSON.stringify(payload),
+		});
+		return { status: res.status, text: await res.text() };
+	}
+
+	const chat = (stream: boolean, model = "openai/gpt-4o-mini") =>
+		send("/v1/chat/completions", {
+			model,
+			stream,
+			messages: [{ role: "user", content: "hi" }],
+		});
+
+	async function storedErrors() {
+		return JSON.stringify(
+			(await waitForLogs(1)).map((log) => log.errorDetails),
+		);
+	}
+
+	function expectHidden(text: string) {
+		for (const hidden of HIDDEN) {
+			expect(text).not.toContain(hidden);
+		}
+	}
+
+	interface FailureCase {
+		name: string;
+		stream: boolean;
+		reply: Reply;
+		status: number;
+		/** What a platform customer reads. */
+		message: string;
+		code: string;
+		/** What stays readable on the customer's own key and on the log row. */
+		raw?: string;
+	}
+
+	const NEUTRAL = {
+		message: PLATFORM_PROVIDER_ERROR_MESSAGE,
+		code: "upstream_error",
+		raw: ACCOUNT,
+	};
+	const TRUNCATED = "Upstream stream terminated unexpectedly before completion";
+
+	const FAILURES: FailureCase[] = [
+		...[false, true].flatMap((stream): FailureCase[] => [
+			{
+				name: "HTTP 503",
+				stream,
+				reply: json(503, { error: ACCOUNT_ERROR }),
+				status: stream ? 200 : 500,
+				...NEUTRAL,
+			},
+			{
+				name: "HTTP 429",
+				stream,
+				reply: json(429, { error: ACCOUNT_ERROR }),
+				status: stream ? 200 : 500,
+				...NEUTRAL,
+			},
+			{
+				name: "HTTP 401",
+				stream,
+				reply: json(401, { error: ACCOUNT_ERROR }),
+				status: stream ? 200 : 500,
+				...NEUTRAL,
+				code: "gateway_error",
+			},
+			{
+				name: "a network error",
+				stream,
+				reply: () => Promise.reject(networkError()),
+				status: stream ? 200 : 502,
+				message: "Failed to connect to provider",
+				code: "fetch_failed",
+				raw: NETWORK_MESSAGE,
+			},
+			{
+				name: "a timeout",
+				stream,
+				reply: () =>
+					Promise.reject(new DOMException(NETWORK_MESSAGE, "TimeoutError")),
+				status: stream ? 200 : 504,
+				message: "Upstream provider timeout",
+				code: "timeout",
+				raw: NETWORK_MESSAGE,
+			},
+		]),
+		{
+			name: "a lost connection while reading the answer",
+			stream: false,
+			reply: () => body(['{"id":'], networkError(), "application/json"),
+			status: 502,
+			message: "Failed to read response from provider",
+			code: "fetch_failed",
+			raw: NETWORK_MESSAGE,
+		},
+		{
+			name: "an answer that is not JSON",
+			stream: false,
+			reply: json(200, ACCOUNT),
+			status: 502,
+			message: "Failed to read response from provider",
+			code: "fetch_failed",
+			raw: "is not valid JSON",
+		},
+		{
+			name: "an error as the first event",
+			stream: true,
+			reply: () => body([frame({ error: ACCOUNT_ERROR })]),
+			status: 200,
+			...NEUTRAL,
+		},
+		{
+			name: "a lost connection before the first event",
+			stream: true,
+			reply: () => body([], networkError()),
+			status: 200,
+			...NEUTRAL,
+			code: "stream_read_error",
+			raw: NETWORK_MESSAGE,
+		},
+		{
+			name: "an error after output",
+			stream: true,
+			reply: () => body([OUTPUT, frame({ error: ACCOUNT_ERROR })]),
+			status: 200,
+			...NEUTRAL,
+		},
+		{
+			name: "a lost connection after output",
+			stream: true,
+			reply: () => body([OUTPUT, `data: {"note":"${ACCOUNT}`], networkError()),
+			status: 200,
+			...NEUTRAL,
+			code: "streaming_error",
+			raw: HOST,
+		},
+		{
+			name: "a closed socket after output",
+			stream: true,
+			reply: () => body([OUTPUT, `data: {"note":"${ACCOUNT}`], socketError()),
+			status: 200,
+			message: TRUNCATED,
+			code: "streaming_error",
+			raw: HOST,
+		},
+		{
+			name: "a closed socket after a trailing error",
+			stream: true,
+			reply: () =>
+				body(
+					[OUTPUT, JSON.stringify({ error: { ...ACCOUNT_ERROR, code: 429 } })],
+					socketError(),
+				),
+			status: 200,
+			...NEUTRAL,
+			code: "streaming_error",
+			raw: HOST,
+		},
+		{
+			name: "a timeout after output",
+			stream: true,
+			reply: () =>
+				body([OUTPUT], new DOMException(NETWORK_MESSAGE, "TimeoutError")),
+			status: 200,
+			message: "Upstream provider timeout",
+			code: "timeout",
+			raw: NETWORK_MESSAGE,
+		},
+		{
+			name: "a trailing error after output",
+			stream: true,
+			reply: () => body([OUTPUT, JSON.stringify({ error: ACCOUNT_ERROR })]),
+			status: 200,
+			...NEUTRAL,
+			code: "stream_truncated",
+		},
+		{
+			name: "a stream cut inside an event",
+			stream: true,
+			reply: () => body([OUTPUT, `data: {"note":"${ACCOUNT}`]),
+			status: 200,
+			message: TRUNCATED,
+			code: "stream_truncated",
+			raw: ACCOUNT,
+		},
+	];
+
+	describe.each(FAILURES)(
+		"chat, stream $stream: $name",
+		({ stream, reply, status, message, code, raw }) => {
+			it("answers without the provider's text on a platform key", async () => {
+				await mockProvider("openai", "platform", reply);
+
+				const res = await chat(stream);
+
+				expect(res.status, res.text).toBe(status);
+				expect(readError(res.text)).toMatchObject({ message, code });
+				expectHidden(res.text);
+				expect(res.text).not.toMatch(/ENOTFOUND|UND_ERR|is not valid JSON/);
+				expect(await storedErrors()).toContain(raw);
+			});
+
+			it("keeps the provider's text on the customer's own key", async () => {
+				await mockProvider("openai", "own", reply);
+
+				const res = await chat(stream);
+
+				expect(res.status, res.text).toBe(status);
+				expect(res.text).toContain(raw);
+				expect(await storedErrors()).toContain(raw);
+			});
+		},
+	);
+
+	describe.each([false, true])("chat, stream %s", (stream) => {
+		const status = (code: number) => (stream ? 200 : code);
+
+		it.each(["platform", "own"] as const)(
+			"keeps an error about the request itself on a %s key",
+			async (source) => {
+				const error = {
+					message: "Invalid value for 'temperature': must be at most 2",
+					type: "invalid_request_error",
+					param: "temperature",
+					code: "invalid_value",
+				};
+				await mockProvider("openai", source, json(400, { error }));
+
+				const res = await chat(stream);
+
+				expect(res.status, res.text).toBe(status(400));
+				expect(readError(res.text)).toEqual(error);
+			},
+		);
+
+		it("hides the text of a refused request that names our account", async () => {
+			const error = {
+				...ACCOUNT_ERROR,
+				message: `Request refused for projects/${ACCOUNT}`,
+			};
+			await mockProvider("openai", "platform", json(400, { error }));
+
+			const res = await chat(stream);
+
+			expect(res.status, res.text).toBe(status(400));
+			expect(readError(res.text)).toMatchObject({
+				message: PLATFORM_PROVIDER_REJECTION_MESSAGE,
+				type: "client_error",
+				responseText: PLATFORM_PROVIDER_REJECTION_MESSAGE,
+			});
+			expectHidden(res.text);
+		});
+
+		it("keeps a content filter result", async () => {
+			await mockProvider(
+				"openai",
+				"platform",
+				json(400, {
+					error: {
+						message: "Your request was rejected by the safety system.",
+						code: "moderation_blocked",
+					},
+				}),
+			);
+
+			const res = await chat(stream);
+
+			expect(res.status, res.text).toBe(200);
+			expect(res.text).toContain('"finish_reason":"content_filter"');
+			expect(res.text).not.toContain('"error"');
+		});
+	});
+
+	it.each([
+		["as the first event", []],
+		["after output", [OUTPUT]],
+	])("keeps a request error in a stream %s", async (_, before) => {
+		const error = {
+			message: "Invalid value for 'messages'",
+			type: "invalid_request_error",
+			param: null,
+			code: "invalid_value",
+		};
+		await mockProvider("openai", "platform", () =>
+			body([...before, frame({ error })]),
+		);
+
+		const res = await chat(true);
+
+		expect(readError(res.text)).toMatchObject({
+			message: error.message,
+			type: "client_error",
+			code: error.code,
+			responseText: JSON.stringify({ error }),
+		});
+	});
+
+	it.each([
+		["platform", PLATFORM_PROVIDER_ERROR_MESSAGE, "upstream_error"],
+		["own", ACCOUNT_ERROR.message, "throttlingException"],
+	] as const)(
+		"reports a Bedrock exception in a stream on a %s key",
+		async (source, message, code) => {
+			await mockProvider(
+				"aws-bedrock",
+				source,
+				() =>
+					new Response(
+						buildAwsEventStreamMessage("throttlingException", {
+							message: ACCOUNT_ERROR.message,
+						}).slice(),
+						{
+							headers: { "Content-Type": "application/vnd.amazon.eventstream" },
+						},
+					),
+			);
+
+			const res = await chat(true, "aws-bedrock/claude-sonnet-4-5");
+
+			expect(readError(res.text)).toMatchObject({ message, code });
+			if (source === "platform") {
+				expectHidden(res.text);
+			}
+			expect(await storedErrors()).toContain(ACCOUNT);
+		},
+	);
+
+	it("keeps the gateway's own message about an empty stream", async () => {
+		await mockProvider(
+			"openai",
+			"platform",
+			() =>
+				new Response(null, {
+					headers: { "Content-Type": "text/event-stream" },
+				}),
+		);
+
+		const res = await chat(true);
+
+		expect(readError(res.text)).toMatchObject({
+			message: "No response body from provider",
+			code: "missing_response_body",
+		});
+	});
+
+	it("keeps the gateway's own message about an unusable answer", async () => {
+		await mockProvider("openai", "platform", json(200, "[]"));
+
+		const res = await chat(false);
+
+		expect(res.status, res.text).toBe(502);
+		expect(readError(res.text).message).toBe(
+			"Failed to read response from provider: Provider response body must be a JSON object",
+		);
+	});
+
+	it.each(["platform", "own"] as const)(
+		"answers an error inside an HTTP 200 on a %s key without its text",
+		async (source) => {
+			await mockProvider("openai", source, json(200, { error: ACCOUNT_ERROR }));
+
+			const res = await chat(false);
+
+			expect(res.status, res.text).toBe(502);
+			expect(readError(res.text).message).toBe(
+				"Failed to read response from provider: Provider returned an error instead of a completion",
+			);
+			expectHidden(res.text);
+		},
+	);
+
+	const SURFACES = [
+		{
+			name: "messages",
+			path: "/v1/messages",
+			payload: {
+				model: "openai/gpt-4o-mini",
+				max_tokens: 64,
+				messages: [{ role: "user", content: "hi" }],
+			},
+		},
+		{
+			name: "responses",
+			path: "/v1/responses",
+			payload: { model: "openai/gpt-4o-mini", input: "hi" },
+		},
+	];
+
+	describe.each(SURFACES)("$name", ({ path, payload }) => {
+		it.each([
+			["an HTTP error", false, json(503, { error: ACCOUNT_ERROR })],
+			["an HTTP error", true, json(503, { error: ACCOUNT_ERROR })],
+			[
+				"an error after output",
+				true,
+				() => body([OUTPUT, frame({ error: ACCOUNT_ERROR })]),
+			],
+		] as [string, boolean, Reply][])(
+			"answers %s (stream %s) with the neutral text",
+			async (_, stream, reply) => {
+				await mockProvider("openai", "platform", reply);
+
+				const res = await send(path, { ...payload, stream });
+
+				expect(res.text).toContain(PLATFORM_PROVIDER_ERROR_MESSAGE);
+				expectHidden(res.text);
+			},
+		);
+	});
+
+	describe("images", () => {
+		const image = () =>
+			send("/v1/images/generations", {
+				model: "openai/gpt-image-2",
+				prompt: "a quiet lake",
+			});
+
+		it.each([
+			["with", ACCOUNT_ERROR],
+			["without", { ...ACCOUNT_ERROR, message: undefined }],
+		])(
+			"hides an error event %s a message on a platform key",
+			async (_, error) => {
+				await mockProvider("openai", "platform", () =>
+					body([frame({ type: "error", error })]),
+				);
+
+				const res = await image();
+
+				expect(res.status, res.text).toBe(502);
+				expect(readError(res.text).message).toBe(
+					PLATFORM_PROVIDER_ERROR_MESSAGE,
+				);
+				expectHidden(res.text);
+				expect(await storedErrors()).toContain(error.message ?? PROVIDER_CODE);
+			},
+		);
+
+		it.each([
+			["on the customer's own key", "own", ACCOUNT_ERROR],
+			[
+				"about the request itself",
+				"platform",
+				{ message: "Invalid value for 'size'", type: "invalid_request_error" },
+			],
+		] as const)("keeps an error event %s", async (_, source, error) => {
+			await mockProvider("openai", source, () =>
+				body([frame({ type: "error", error })]),
+			);
+
+			const res = await image();
+
+			expect(res.status, res.text).toBe(502);
+			expect(readError(res.text).message).toBe(error.message);
+		});
+	});
+
+	const audioForm = () => {
+		const form = new FormData();
+		form.append("model", "xai/grok-stt-2-0");
+		form.append(
+			"file",
+			new File([Buffer.from("MOCK_AUDIO_BYTES")], "audio.mp3", {
+				type: "audio/mpeg",
+			}),
+		);
+		return form;
+	};
+	const ENDPOINTS: {
+		path: string;
+		provider: string;
+		payload: () => Record<string, unknown> | FormData;
+	}[] = [
+		{
+			path: "/v1/moderations",
+			provider: "openai",
+			payload: () => ({ input: "hello" }),
+		},
+		{
+			path: "/v1/embeddings",
+			provider: "openai",
+			payload: () => ({ model: "openai/text-embedding-3-small", input: "hi" }),
+		},
+		{
+			path: "/v1/audio/speech",
+			provider: "openai",
+			payload: () => ({ model: "openai/tts-1", voice: "alloy", input: "Hi" }),
+		},
+		{
+			path: "/v1/audio/transcriptions",
+			provider: "xai",
+			payload: audioForm,
+		},
+		{
+			path: "/v1/ocr",
+			provider: "mistral",
+			payload: () => ({
+				model: "mistral/mistral-ocr-latest",
+				document: {
+					type: "image_url",
+					image_url: "https://example.com/doc.png",
+				},
+			}),
+		},
+		{
+			path: "/v1/rerank",
+			provider: "deepinfra",
+			payload: () => ({
+				model: "deepinfra/qwen3-reranker-0.6b",
+				query: "query",
+				documents: ["first", "second"],
+			}),
+		},
+		{
+			path: "/v1/search",
+			provider: "perplexity",
+			payload: () => ({ model: "perplexity/perplexity-search", query: "q" }),
+		},
+		{
+			path: "/v1/decisions",
+			provider: "openai",
+			payload: () => ({
+				model: "openai/gpt-6-luna-decisions",
+				input: "Our integration returns 500s.",
+				questions: [
+					{
+						type: "predicate",
+						name: "urgent",
+						instructions: "Is the request urgent?",
+					},
+				],
+			}),
+		},
+	];
+
+	const SOURCES: Source[] = ["platform", "own"];
+
+	describe.each(ENDPOINTS)("$path", ({ path, provider, payload }) => {
+		it.each(
+			SOURCES.flatMap((source) => [
+				{
+					source,
+					name: "a network error",
+					message: "Failed to connect to provider",
+					status: 502,
+					error: networkError,
+				},
+				{
+					source,
+					name: "a timeout",
+					message: "Upstream provider timeout",
+					status: 504,
+					error: () => new DOMException(NETWORK_MESSAGE, "TimeoutError"),
+				},
+			]),
+		)(
+			"answers $name on a key of type $source",
+			async ({ source, message, status, error }) => {
+				await mockProvider(provider, source, () => Promise.reject(error()));
+
+				const res = await send(path, payload());
+
+				expect(res.status, res.text).toBe(status);
+				expect(readError(res.text).message).toBe(
+					source === "own" ? `${message}: ${NETWORK_MESSAGE}` : message,
+				);
+				if (source === "platform") {
+					expectHidden(res.text);
+				}
+				expect(await storedErrors()).toContain(NETWORK_MESSAGE);
+			},
+		);
+	});
+
+	describe("speech answers that fail after the headers", () => {
+		const streamed = () =>
+			send("/v1/audio/speech", {
+				model: "openai/gpt-4o-mini-tts",
+				voice: "alloy",
+				input: "Hi",
+				stream_format: "sse",
+			});
+		const synthesized = () =>
+			send("/v1/audio/speech", {
+				model: "alibaba/qwen-audio-3.0-tts-plus",
+				voice: "longanlingxin",
+				input: "Hi",
+			});
+		const cases = [
+			{
+				name: "an error event",
+				provider: "openai",
+				request: streamed,
+				reply: () => body([frame({ type: "error", error: ACCOUNT_ERROR })]),
+				platform: PLATFORM_PROVIDER_ERROR_MESSAGE,
+				own: ACCOUNT_ERROR.message,
+			},
+			{
+				name: "a lost connection",
+				provider: "openai",
+				request: streamed,
+				reply: () => body([], networkError()),
+				platform: PLATFORM_PROVIDER_ERROR_MESSAGE,
+				own: NETWORK_MESSAGE,
+			},
+			{
+				name: "a failed download",
+				provider: "alibaba",
+				request: synthesized,
+				reply: json(200, {
+					output: { audio: { url: `https://${HOST}/audio.wav` } },
+				}),
+				platform: "Failed to download synthesized audio",
+				own: `Failed to download synthesized audio: ${NETWORK_MESSAGE}`,
+			},
+			{
+				name: "a message in place of the audio",
+				provider: "alibaba",
+				request: synthesized,
+				reply: json(200, { message: ACCOUNT_ERROR.message }),
+				platform: PLATFORM_PROVIDER_ERROR_MESSAGE,
+				own: ACCOUNT_ERROR.message,
+			},
+		];
+
+		it.each(
+			cases.flatMap((entry) =>
+				SOURCES.map((source) => ({ ...entry, source, message: entry[source] })),
+			),
+		)(
+			"answers $name on a key of type $source",
+			async ({ source, message, provider, request, reply, own }) => {
+				await mockProvider(provider, source, reply);
+
+				const res = await request();
+
+				expect(res.status, res.text).toBe(502);
+				expect(readError(res.text)).toMatchObject({
+					message,
+					code: "no_audio",
+				});
+				if (source === "platform") {
+					expectHidden(res.text);
+				}
+				expect(await storedErrors()).toContain(own.split(": ").at(-1));
+			},
+		);
+
+		it("keeps the gateway's own message about missing audio", async () => {
+			await mockProvider("openai", "platform", () =>
+				body([frame({ type: "speech.audio.done" })]),
+			);
+
+			const res = await streamed();
+
+			expect(readError(res.text).message).toBe(
+				"The model did not return any audio. The content may have been filtered.",
+			);
+		});
+	});
+});

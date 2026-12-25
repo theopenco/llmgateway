@@ -68,7 +68,12 @@ const OWN_MESSAGES = new Set([
 	"Response finished successfully but returned no content or tool calls",
 	"Stream ended before a terminal finish reason or [DONE] event",
 	"Upstream sent a malformed AWS EventStream frame",
+	"No response body from provider",
+	"URL redirects are not allowed for security reasons. Use the final URL directly.",
 	"Provider response body must be a JSON object",
+	"Provider returned an error instead of a completion",
+	"Upstream image stream ended without a completed event",
+	"Upstream completed event missing b64_json field",
 	"The operation was aborted due to timeout",
 	"Internal inference upstream failed",
 	"Speech event exceeded size limit",
@@ -90,6 +95,7 @@ const OWN_MESSAGE_PATTERNS = [
 	/^Video generation timed out after \d+ seconds without reaching a terminal state$/,
 	/^Audio download failed with status \d+$/,
 	/^Streaming buffer exceeded \d+MB limit$/,
+	/^Response body is larger than \d+ MB$/,
 	/^(?:The provider answered \d+ but ended the response early with|Upstream provider terminated the stream with) finish_reason "(?:abort|error|network_error|timeout|upstream_error|gateway_error)"\.?$/,
 ];
 
@@ -107,7 +113,8 @@ function unwrapMessage(text: string): string {
 	}
 }
 
-function isOwnMessage(statusCode: number, text: string): boolean {
+/** Whether the gateway or worker wrote this text, so customers may read it. */
+export function isOwnMessage(statusCode: number, text: string): boolean {
 	if (ACCOUNT_STATUS_PATTERN.test(text)) {
 		return false;
 	}

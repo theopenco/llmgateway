@@ -10,6 +10,7 @@ const ctx = {
 	requestedProvider: "aws-bedrock",
 	requestedModel: "aws-bedrock/llama-4-scout-17b-instruct",
 	usedInternalModel: "llama-4-scout-17b-instruct",
+	credentialSource: "platform" as const,
 };
 
 describe("normalizeClientErrorBody", () => {

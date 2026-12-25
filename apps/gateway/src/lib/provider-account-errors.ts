@@ -1,6 +1,11 @@
 import { parseRetryAfterMs } from "@/chat/tools/openai-content-filter.js";
-import { buildUpstreamErrorClientPayload } from "@/lib/stealth-provider-errors.js";
+import {
+	buildUpstreamErrorClientPayload,
+	redactedProviderErrorText,
+	shouldRedactProviderError,
+} from "@/lib/stealth-provider-errors.js";
 
+import { isOwnMessage } from "@llmgateway/shared/customer-log";
 import {
 	ACCOUNT_WORDING_PATTERN,
 	hasBlockedSafetyIdentifierError,
@@ -52,6 +57,83 @@ function retryHeaders(opts: {
 }
 
 /**
+ * What a customer reads instead of the provider's text, or null when that text
+ * may stay: on their own key, for a content filter block or a blocked safety
+ * identifier, and for a refused request that does not name our account.
+ */
+export function platformErrorMessage(opts: {
+	finishReason: string;
+	responseText: string;
+	credentialSource: RoutingCredentialSource;
+}): string | null {
+	if (
+		opts.credentialSource === "byok" ||
+		opts.finishReason === "content_filter" ||
+		hasBlockedSafetyIdentifierError(opts.responseText)
+	) {
+		return null;
+	}
+	if (opts.finishReason !== "client_error") {
+		return PLATFORM_PROVIDER_ERROR_MESSAGE;
+	}
+	return ACCOUNT_WORDING_PATTERN.test(opts.responseText)
+		? PLATFORM_PROVIDER_REJECTION_MESSAGE
+		: null;
+}
+
+/**
+ * The `error` chat sends when the provider reports a failure inside a stream.
+ * `responseText` is empty for a failure the gateway noticed itself, whose code
+ * is then its own.
+ */
+export function streamErrorBody(opts: {
+	provider: string;
+	credentialSource: RoutingCredentialSource;
+	statusCode: number;
+	errorType: string;
+	message: string;
+	code: string;
+	param?: unknown;
+	responseText: string;
+	/** Anthropic's machine-readable detail, e.g. `error_code`. */
+	details?: Record<string, unknown>;
+}) {
+	const { message, code, responseText, errorType: type } = opts;
+	const platformMessage = platformErrorMessage({
+		...opts,
+		finishReason: type,
+	});
+	if (platformMessage && (responseText || !isOwnMessage(502, message))) {
+		return {
+			message: platformMessage,
+			type,
+			code: responseText ? type : code,
+			param: null,
+			responseText: responseText && platformMessage,
+		};
+	}
+	if (shouldRedactProviderError(opts.provider)) {
+		const redacted = redactedProviderErrorText(opts.statusCode);
+		// The provider's code can carry its name.
+		return {
+			message: redacted,
+			type,
+			code: type,
+			param: null,
+			responseText: redacted,
+		};
+	}
+	return {
+		message,
+		type,
+		code,
+		param: opts.param ?? null,
+		responseText,
+		...(opts.details && { details: opts.details }),
+	};
+}
+
+/**
  * Client response for a terminal upstream error (retries and alternate keys
  * exhausted) that is not about the request, or null to keep the endpoint's own
  * response (real client errors, content filter blocks, a blocked safety
@@ -93,6 +175,10 @@ export function providerAccountErrorResponse(opts: {
 		opts.finishReason === "upstream_error";
 
 	if (opts.credentialSource === "platform") {
+		const message = platformErrorMessage(opts);
+		if (!message) {
+			return null;
+		}
 		if (isProviderFailure) {
 			return {
 				status: (opts.status >= 500
@@ -100,7 +186,7 @@ export function providerAccountErrorResponse(opts: {
 					: PROVIDER_ACCOUNT_ERROR_HTTP_STATUS) as ProviderAccountErrorResponse["status"],
 				body: {
 					error: {
-						message: PLATFORM_PROVIDER_ERROR_MESSAGE,
+						message,
 						type: "upstream_error",
 						param: null,
 						code: "upstream_error",
@@ -109,21 +195,18 @@ export function providerAccountErrorResponse(opts: {
 				headers,
 			};
 		}
-		if (ACCOUNT_WORDING_PATTERN.test(opts.responseText)) {
-			return {
-				status: opts.status as ProviderAccountErrorResponse["status"],
-				body: {
-					error: {
-						message: PLATFORM_PROVIDER_REJECTION_MESSAGE,
-						type: "invalid_request_error",
-						param: null,
-						code: null,
-					},
+		return {
+			status: opts.status as ProviderAccountErrorResponse["status"],
+			body: {
+				error: {
+					message,
+					type: "invalid_request_error",
+					param: null,
+					code: null,
 				},
-				headers: {},
-			};
-		}
-		return null;
+			},
+			headers: {},
+		};
 	}
 
 	// A 404 or 405 tells the customer which model their own account lacks.
