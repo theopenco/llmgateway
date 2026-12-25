@@ -14,7 +14,7 @@ import { waitForLogs } from "./test-utils/test-helpers.js";
 // request carries more than 30 images across its messages. Routing must send
 // such a request to a provider that takes it, and move a sticky session that
 // crosses the limit mid-conversation.
-const MODEL = "hy4-flash";
+const MODEL = "deepseek-v4.1-flash-1214";
 const PIXEL =
 	"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
 
