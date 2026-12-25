@@ -105,7 +105,11 @@ export async function authorizeAccount(
 		};
 	}
 	try {
-		await assertKeyCreatorVerified(input.gatewayToken, "/v1/realtime");
+		await assertKeyCreatorVerified(
+			input.gatewayToken,
+			"/v1/realtime",
+			preflight.unverifiedWarning,
+		);
 	} catch (error) {
 		// The next check words an expired key.
 		if (!(error instanceof HTTPException && error.status === 401)) {

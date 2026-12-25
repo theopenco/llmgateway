@@ -332,7 +332,8 @@ them on: an older worker fails batch requests that should wait.
   `Action of an unverified account` with the user ID, organization ID, method
   and route.
 - **Requests on their existing API keys**: refuses model requests on keys an
-  unverified account created, or only logs them with the key's organization ID.
+  unverified account created, or only logs them with the key's organization ID,
+  once per realtime session.
   A key keeps working when an owner of its organization is verified.
   A realtime session that is already open ends at its next response, a GPT-Live
   one after its next usage report.

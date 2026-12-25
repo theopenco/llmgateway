@@ -21,7 +21,9 @@ import {
 
 import { app } from "./app.js";
 import { assertKeyCreatorVerified } from "./lib/unverified-account.js";
+import { authorizeAccount } from "./realtime/account-gate.js";
 import { createClientSecret } from "./realtime/client-secrets.js";
+import { runRealtimePreflight } from "./realtime/preflight.js";
 import { attachRealtimeServer } from "./realtime/server.js";
 import { createGatewayApiTestHarness } from "./test-utils/gateway-api-test-harness.js";
 import { inferencePaths } from "./test-utils/gateway-security-paths.js";
@@ -106,6 +108,7 @@ describe("model requests on keys of an unverified account", () => {
 	});
 
 	afterEach(() => {
+		vi.restoreAllMocks();
 		vi.unstubAllEnvs();
 	});
 
@@ -346,6 +349,100 @@ describe("model requests on keys of an unverified account", () => {
 				body: expect.stringContaining(EMAIL_NOT_VERIFIED_CODE),
 			});
 		}
+	});
+
+	/** The `refused` of every line logged about an unverified account. */
+	function watchWarnings() {
+		const warn = vi.spyOn(logger, "warn");
+		return () =>
+			warn.mock.calls
+				.filter(([text]) => text === "API key of an unverified account used")
+				.map(([, details]) => (details as { refused: boolean }).refused);
+	}
+
+	test("every request is logged when only monitored", async () => {
+		await setSetting({ unverifiedKeys: "monitor" });
+		const refused = watchWarnings();
+		await complete("regular");
+		await complete("regular");
+		expect(refused()).toEqual([false, false]);
+	});
+
+	test.each([
+		{ model: REALTIME_MODEL },
+		{ model: "gpt-live-1.2", live: true },
+		{ model: "gpt-live-transcribe", intent: "transcription" },
+		{ model: "gemini-3.8-live" },
+		{ model: "scribe-v3-live", intent: "transcription" },
+	])(
+		"an open session is logged once when monitored, each refusal always: $model",
+		async ({ model, ...connection }) => {
+			vi.stubEnv("LLM_OPENAI_API_KEY", "test-provider-key");
+			vi.stubEnv("LLM_GOOGLE_AI_STUDIO_API_KEY", "test-provider-key");
+			vi.stubEnv("LLM_ELEVENLABS_API_KEY", "test-provider-key");
+			await db
+				.update(tables.project)
+				.set({ mode: "credits" })
+				.where(eq(tables.project.id, "project-id"));
+			await setSetting({ unverifiedKeys: "monitor" });
+			const refused = watchWarnings();
+			const open = async () => {
+				const preflight = await runRealtimePreflight({
+					token: "regular-token",
+					requestedModel: model,
+					...connection,
+				});
+				return async () =>
+					await authorizeAccount({
+						preflight,
+						gatewayToken: "regular-token",
+						requestedModel: model,
+						match: preflight.match,
+					});
+			};
+			const check = await open();
+			for (let i = 0; i < 3; i++) {
+				expect(await check()).toMatchObject({ ok: true });
+			}
+			expect(refused()).toEqual([false]);
+
+			const checkOther = await open();
+			await checkOther();
+			expect(refused()).toEqual([false, false]);
+
+			await setSetting({ unverifiedKeys: "enforce" });
+			for (let i = 0; i < 2; i++) {
+				expect(await check()).toMatchObject({
+					ok: false,
+					code: EMAIL_NOT_VERIFIED_CODE,
+					severity: "close",
+				});
+			}
+			expect(refused()).toEqual([false, false, true, true]);
+		},
+	);
+
+	test("a session that opened before monitoring is logged once it starts", async () => {
+		await db
+			.update(tables.project)
+			.set({ mode: "credits" })
+			.where(eq(tables.project.id, "project-id"));
+		vi.stubEnv("LLM_OPENAI_API_KEY", "test-provider-key");
+		const refused = watchWarnings();
+		const preflight = await runRealtimePreflight({
+			token: "regular-token",
+			requestedModel: REALTIME_MODEL,
+		});
+		await setSetting({ unverifiedKeys: "monitor" });
+		for (let i = 0; i < 2; i++) {
+			await authorizeAccount({
+				preflight,
+				gatewayToken: "regular-token",
+				requestedModel: REALTIME_MODEL,
+				match: preflight.match,
+			});
+		}
+		expect(refused()).toEqual([false]);
 	});
 
 	/** Lets a session complete one response, then checks that it gets no other. */

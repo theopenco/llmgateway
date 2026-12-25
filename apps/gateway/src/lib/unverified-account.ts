@@ -26,6 +26,11 @@ interface Restriction {
 	message: string;
 }
 
+/** Whether an open session already logged that its account is unverified. */
+export interface UnverifiedWarning {
+	logged: boolean;
+}
+
 async function loadRestriction(token: string): Promise<Restriction | null> {
 	const { unverifiedActions, unverifiedActionsSince, unverifiedKeys } =
 		await getUnverifiedAccountSettings();
@@ -84,10 +89,14 @@ async function loadRestriction(token: string): Promise<Restriction | null> {
  * the key's organization, or a creator who only signs in through their company,
  * lets it through. Hosted only, since other deployments send no verification
  * mail. Fails open: a lookup outage must not refuse valid keys.
+ *
+ * An open session is checked again and again. It passes its `sessionWarning`, so
+ * that only its first use is logged. A refusal always is.
  */
 export async function assertKeyCreatorVerified(
 	token: string,
 	path: string,
+	sessionWarning?: UnverifiedWarning,
 ): Promise<void> {
 	if (process.env.HOSTED !== "true") {
 		return;
@@ -102,12 +111,17 @@ export async function assertKeyCreatorVerified(
 	if (!restriction) {
 		return;
 	}
-	logger.warn("API key of an unverified account used", {
-		apiKeyId: restriction.key.id,
-		organizationId: restriction.organizationId,
-		refused: restriction.refuse,
-		path,
-	});
+	if (restriction.refuse || !sessionWarning?.logged) {
+		logger.warn("API key of an unverified account used", {
+			apiKeyId: restriction.key.id,
+			organizationId: restriction.organizationId,
+			refused: restriction.refuse,
+			path,
+		});
+		if (sessionWarning) {
+			sessionWarning.logged = true;
+		}
+	}
 	if (restriction.refuse) {
 		// Verifying does not bring an expired key back, so that answer comes first.
 		assertApiKeyNotExpired(restriction.key);
