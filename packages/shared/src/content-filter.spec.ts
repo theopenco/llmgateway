@@ -339,6 +339,33 @@ describe("isContentFilterErrorText", () => {
 		).toBe(true);
 	});
 
+	const googleVideoBlock =
+		"Input blocked: The prompt could not be submitted. The prompt contains sensitive words that violate Google's Generative AI Prohibited Use policy. Try rephrasing the prompt.";
+
+	test.each([
+		googleVideoBlock,
+		googleVideoBlock.toUpperCase(),
+		googleVideoBlock.replace("Google's", "Google\u2019s"),
+		JSON.stringify({
+			code: "13",
+			message: googleVideoBlock,
+			details: { code: 13, message: googleVideoBlock },
+		}),
+	])("detects a video prompt refused by Google: %s", (text) => {
+		expect(isContentFilterErrorText(text)).toBe(true);
+	});
+
+	test.each([
+		"The prompt could not be submitted. Try again.",
+		"Input blocked: the image could not be read. Try another image.",
+		"The prompt contains words that are not supported. Try rephrasing the prompt.",
+		"The prompt contains sensitive words",
+		"Usage is subject to Google's Generative AI Prohibited Use policy.",
+		"This model is not available to accounts that violate Google's Generative AI Prohibited Use policy.",
+	])("does not read a similar text as a refused prompt: %s", (text) => {
+		expect(isContentFilterErrorText(text)).toBe(false);
+	});
+
 	test("returns false for generic upstream errors and empty input", () => {
 		expect(isContentFilterErrorText("Internal server error")).toBe(false);
 		expect(isContentFilterErrorText("the task id was not found")).toBe(false);
