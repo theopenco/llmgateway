@@ -31,12 +31,12 @@ describe("getOrganizationBlockReason", () => {
 			getOrganizationBlockReason({
 				status: "deleted",
 				riskFlagged: false,
-				blockReason: "Key sharing violates our terms.",
+				blockReason: "Sharing or reselling of account access",
 			}),
 		).toEqual({
 			status: 410,
 			message:
-				"Your account has been blocked. Reason: Key sharing violates our terms.",
+				"Your account has been blocked. Reason: Sharing or reselling of account access",
 		});
 	});
 

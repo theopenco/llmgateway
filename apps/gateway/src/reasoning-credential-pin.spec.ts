@@ -296,6 +296,26 @@ describe("reasoning credential pinning", () => {
 		]);
 	});
 
+	test("drops a pin to a managed credential that excludes the organization", async () => {
+		await harness.setProjectMode("credits");
+		await harness.setOrganizationPlan("enterprise");
+		await seedKey({ id: "managed-a", token: "sk-managed-a", managed: true });
+		const authorizations = mockUpstream();
+		const reasoning = await firstTurnReasoning();
+
+		await seedKey({ id: "managed-b", token: "sk-managed-b", managed: true });
+		await cdb
+			.update(tables.providerKey)
+			.set({ audience: ["default", "plans"] })
+			.where(eq(tables.providerKey.id, "managed-a"));
+
+		expect((await turn(reasoning)).status).toBe(200);
+		expect(authorizations).toEqual([
+			"Bearer sk-managed-a",
+			"Bearer sk-managed-b",
+		]);
+	});
+
 	test("keeps an organization key through its grace period only", async () => {
 		await harness.setProjectMode("api-keys");
 		await seedKey({ id: "byok-a", token: "sk-byok-a", managed: false });

@@ -1,6 +1,8 @@
 import { createHmac } from "node:crypto";
 
 import { isProviderUrlGuardEnabled } from "@llmgateway/shared";
+import { customerAuditMetadata } from "@llmgateway/shared/account-block";
+import { cutResponseBody } from "@llmgateway/shared/limit-response";
 import {
 	decryptProviderKey,
 	encryptProviderKey,
@@ -80,7 +82,7 @@ export function formatAuditEvent(row: AuditLogRow): DataStreamEvent {
 		action: row.action,
 		resourceType: row.resourceType,
 		resourceId: row.resourceId,
-		metadata: row.metadata ?? null,
+		metadata: customerAuditMetadata(row.metadata) ?? null,
 	};
 }
 
@@ -255,7 +257,7 @@ export async function deliverDataStreamBatch(
 		? await fetchSafeUserUrl(url, init)
 		: await fetchNoRedirect(url, init);
 	if (!res.ok) {
-		const text = (await res.text()).slice(0, 300);
+		const text = (await cutResponseBody(res, 1200).text()).slice(0, 300);
 		throw new DataStreamDeliveryError(
 			`Destination responded ${res.status}: ${text}`,
 			res.status,

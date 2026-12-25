@@ -204,6 +204,8 @@ export {
 	VIDEO_PROXY_REDIS_TTL_SECONDS,
 } from "./video-proxy.js";
 
+export { VIDEO_WALLET_DEBIT_PENDING_KEY } from "./video-wallet-debit.js";
+
 export { selectLoadBalancedItem } from "./load-balance.js";
 
 export {
@@ -532,9 +534,11 @@ export {
 	resolveTrustTierOverride,
 	SPEND_TIER_DEFAULTS,
 	spendDailyKey,
+	spendHoldKey,
 	spendMonthlyKey,
 	spendUtcDateKey,
 	spendUtcMonthKey,
+	walletHoldKey,
 	TOPUP_VELOCITY_RESERVATION_TTL_SECONDS,
 	TOPUP_VELOCITY_WINDOW_MS,
 	topUpVelocityKey,

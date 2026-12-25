@@ -208,6 +208,12 @@ const navItems: NavItem[] = [
 		match: "prefix",
 	},
 	{
+		href: "/sign-in-flags",
+		label: "Sign-in Flags",
+		icon: ShieldAlert,
+		match: "prefix",
+	},
+	{
 		href: "/limit-hits",
 		label: "Limit Hits",
 		icon: ShieldAlert,

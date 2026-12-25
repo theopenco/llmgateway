@@ -1,6 +1,33 @@
 import type { ImageObject } from "./types.js";
 import type { Provider } from "@llmgateway/models";
 
+/** More than any provider generates for one request. */
+const MAX_REMOTE_IMAGES = 16;
+
+function isImageObject(value: unknown): value is ImageObject {
+	const url = (value as Partial<ImageObject> | null)?.image_url?.url;
+	return typeof url === "string";
+}
+
+/**
+ * The usable images of a provider answer. A customer's own server writes the
+ * list itself and every remote image in it is downloaded and screened, so only
+ * the first ones count, and each gets the type by which image safety finds it.
+ */
+export function readResponseImages(images: unknown): ImageObject[] {
+	if (!Array.isArray(images)) {
+		return [];
+	}
+	let remote = 0;
+	return images
+		.filter(isImageObject)
+		.filter(
+			({ image_url }) =>
+				image_url.url.startsWith("data:") || ++remote <= MAX_REMOTE_IMAGES,
+		)
+		.map((image) => ({ ...image, type: "image_url" }));
+}
+
 /**
  * Whether a Google response part is a final output image. Vertex returns
  * Gemini 3 Pro Image's interim "thought" images (`thought: true`) even

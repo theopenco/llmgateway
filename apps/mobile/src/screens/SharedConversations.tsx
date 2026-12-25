@@ -148,7 +148,12 @@ function Snapshot({
 				onRetry={snapshot.isError ? () => void snapshot.refetch() : undefined}
 			/>
 			{shown?.messages.map((message) => (
-				<MessageBubble key={message.id} message={message} reportable={false} />
+				<MessageBubble
+					key={message.id}
+					message={message}
+					reportable={false}
+					isPublic={!link.organizationId}
+				/>
 			))}
 			<ReportSheet
 				subject={
