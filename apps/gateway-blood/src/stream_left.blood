@@ -53,7 +53,7 @@ pub fn note_count(mut s: Stream, tokens: Option<u64>, thought: Option<u64>, imag
         })
         return
     }
-    // A count of reasoning alone renews that part and covers nothing else.
+    // A count of reasoning alone covers nothing else.
     if last.opens {
         last = Count {}
         for call in mut s.calls {
@@ -61,7 +61,10 @@ pub fn note_count(mut s: Stream, tokens: Option<u64>, thought: Option<u64>, imag
             call.is_counted = false
         }
     }
-    s.last_count = .Some(Count { tokens: (last.tokens + reasoning).saturating_sub(last.thought), thought: reasoning, reasoning: s.reasoning.len(), ..last })
+    // It renews that part of a count that covered some, and replaces a lower one that did not.
+    let covers = last.content > 0 || last.refusal > 0 || last.image_tokens > 0 || s.calls.any({ call => call.counted > 0 || (call.is_counted && call.name.len() > 0) })
+    let renewed = if covers { (last.tokens + reasoning).saturating_sub(last.thought) } else { std.num.max(last.tokens, reasoning) }
+    s.last_count = .Some(Count { tokens: renewed, thought: reasoning, reasoning: s.reasoning.len(), ..last })
 }
 
 /// The client is gone. Estimates what no count covers and closes the texts, see [[close_texts]].
