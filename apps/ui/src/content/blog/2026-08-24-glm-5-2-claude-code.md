@@ -23,7 +23,7 @@ image:
   height: 1024
 ---
 
-GLM-5.2 has quietly become the workhorse of the open-coder wave: Zhipu's flagship for long-horizon agentic engineering, a 1M-token context, reasoning support, and output listed at $4.40 per million tokens (Z.ai's list rate — [several gateway providers](https://llmgateway.io/models) serve it for less) — a fraction of frontier rates. It anchors [Z.ai's own coding plan](https://devpass.llmgateway.io/compare/z-ai-glm-coding-plan) and sits in the uncapped tier of [OpenCode Go's catalog](/blog/opencode-go-pricing). But Zhipu doesn't ship a coding agent, and your coding agent doesn't ship GLM-5.2.
+GLM-5.2 has quietly become the workhorse of the open-coder wave: Zhipu's flagship for long-horizon agentic engineering, a 1M-token context, reasoning support, and output listed at $4.40 per million tokens (Z.ai's list rate — [several gateway providers](https://llmgateway.io/models) serve it for less) — a fraction of frontier rates. It anchors [Z.ai's own coding plan](https://devpass.llmgateway.io/compare/z-ai-glm-coding-plan). But Zhipu doesn't ship a coding agent, and your coding agent doesn't ship GLM-5.2.
 
 **LLM Gateway** bridges that gap. It speaks both the Anthropic and OpenAI API formats, so the tools you already use can run GLM-5.2 — or any of [200+ models](https://llmgateway.io/models) — with a base-URL change. Here is the exact setup for each tool.
 
