@@ -546,7 +546,7 @@ Once a job reaches a terminal status and has been billed, the response (and the 
 }
 ```
 
-Failed, canceled, and expired jobs report a cost of `0`.
+Failed, canceled, and expired jobs report a cost of `0`. So does an xAI job that completes with an error or without a video, if xAI reports a cost of zero for it.
 
 `google-vertex` follows Vertex AI's long-running operation flow. The gateway submits Veo generation with `predictLongRunning`, polls with `fetchPredictOperation`, and streams the final bytes through the gateway content endpoint once the operation is done.
 

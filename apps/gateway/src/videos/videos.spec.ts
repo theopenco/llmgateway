@@ -6514,6 +6514,237 @@ describe("videos", () => {
 					expect(charged).toEqual(nothing);
 				},
 			);
+
+			test("without a video is charged once as before: google-ai-studio", async () => {
+				await seedKey("platform", omni.model);
+				mockUpstream(200, { id: "int-1", status: "completed" });
+
+				const created = await submitWithWebhook(omni);
+				expect(created.status).toBe("completed");
+
+				const { job, events, charged } = await settle(created.id);
+				expect(job).toMatchObject({ status: "completed" });
+				expect(events).toEqual(["video.completed"]);
+				expect(charged).toEqual({
+					cost: 0.5068,
+					credits: 0.5068,
+					apiKey: 0.5068,
+					providerKeys: 0.5068,
+					spendCounter: 0.5068,
+				});
+			});
+
+			describe("a status check that calls a job done", () => {
+				const xaiRunning = { request_id: "xai-1", status: "pending" };
+				const xaiVideo = { url: "https://example.com/v.mp4", duration: 6 };
+				const xaiNoVideo = { url: "", duration: 6, respect_moderation: false };
+				const veoRunning = { name: "operations/1", done: false };
+				const free = { usage: { cost_in_usd_ticks: 0 } };
+				const keys = ["platform", "own"] as const;
+				const firstFrame = "data:image/png;base64,aGVsbG8=";
+
+				async function runJob(
+					key: "platform" | "own",
+					body: { model: string; image?: { image_url: string } },
+					running: Record<string, unknown>,
+					done: Record<string, unknown>,
+				) {
+					await seedKey(key, body.model);
+					mockUpstream(200, running);
+					const created = await submitWithWebhook(body);
+					expect(created.status).toBe("queued");
+
+					vi.restoreAllMocks();
+					mockUpstream(200, done);
+					return await settle(created.id);
+				}
+
+				test.each(
+					[
+						{ name: "an error", answer: { error, video: xaiVideo } },
+						{ name: "an error as a text", answer: { error: accountText } },
+						{ name: "an empty video", answer: { video: xaiNoVideo } },
+						{ name: "no video at all", answer: {} },
+					].flatMap((entry) => keys.map((key) => ({ ...entry, key }))),
+				)(
+					"charges nothing when xAI reports a cost of zero for $name, $key key",
+					async ({ key, answer }) => {
+						const { job, log, events, charged } = await runJob(
+							key,
+							{ ...grok, image: { image_url: firstFrame } },
+							xaiRunning,
+							{ ...answer, ...free, status: "done" },
+						);
+						expect(job).toMatchObject({ status: "completed" });
+						expect(events).toEqual(["video.completed"]);
+						expect(charged).toEqual(nothing);
+						expect(log).toMatchObject({
+							videoOutputCost: 0,
+							imageInputCost: 0,
+						});
+					},
+				);
+
+				test.each([
+					{
+						name: "xai with a video, cost zero",
+						body: grok,
+						running: xaiRunning,
+						done: { status: "done", video: xaiVideo, ...free },
+						price: 0.18,
+					},
+					{
+						name: "xai with a video and an empty error, cost zero",
+						body: grok,
+						running: xaiRunning,
+						done: {
+							status: "done",
+							video: xaiVideo,
+							error: { code: "", message: "" },
+							...free,
+						},
+						price: 0.18,
+					},
+					{
+						name: "xai with a video from an earlier answer, cost zero",
+						body: grok,
+						running: { ...xaiRunning, video: xaiVideo },
+						done: { status: "done", ...free },
+						price: 0.18,
+					},
+					{
+						name: "xai no video with a cost and a first frame",
+						body: { ...grok, image: { image_url: firstFrame } },
+						running: xaiRunning,
+						done: { status: "done", usage: { cost_in_usd_ticks: 1 } },
+						price: 0.19,
+					},
+					...[
+						{ name: "with a cost", usage: { cost_in_usd_ticks: 1 } },
+						{ name: "without a cost", usage: {} },
+						{ name: "with an empty cost", usage: { cost_in_usd_ticks: null } },
+						{ name: "without usage", usage: undefined },
+					].flatMap(({ name, usage }) => [
+						{
+							name: `xai error ${name}`,
+							body: grok,
+							running: xaiRunning,
+							done: { status: "done", error, usage },
+							price: 0.18,
+						},
+						{
+							name: `xai no video ${name}`,
+							body: grok,
+							running: xaiRunning,
+							done: { status: "done", video: xaiNoVideo, usage },
+							price: 0.18,
+						},
+					]),
+					{
+						name: "meta error",
+						body: muse,
+						running: { id: "video_1", status: "queued" },
+						done: { id: "video_1", status: "completed", error, ...free },
+						price: 0.32,
+					},
+					{
+						name: "google-vertex filtered",
+						body: veo,
+						running: veoRunning,
+						done: {
+							name: "operations/1",
+							done: true,
+							response: {
+								raiMediaFilteredCount: 1,
+								raiMediaFilteredReasons: ["Blocked. Support codes: 1"],
+							},
+						},
+						price: 3.2,
+					},
+					{
+						name: "google-vertex without a video",
+						body: veo,
+						running: veoRunning,
+						done: { name: "operations/1", done: true, response: {} },
+						price: 3.2,
+					},
+					{
+						name: "bytedance without a video",
+						body: {
+							model: "bytedance/seedance-2-5",
+							size: "1280x720",
+							seconds: 5,
+							audio: false,
+						},
+						running: { id: "task-1", status: "queued" },
+						done: {
+							id: "task-1",
+							status: "succeeded",
+							content: {},
+							usage: { completion_tokens: 108_000 },
+						},
+						price: 1.1556,
+					},
+					{
+						name: "alibaba without a video",
+						body: alibaba.body,
+						running: { output: { task_id: "task-1", task_status: "PENDING" } },
+						done: { output: { task_id: "task-1", task_status: "SUCCEEDED" } },
+						price: 0.2,
+					},
+					{
+						name: "atlascloud without a video",
+						body: atlascloud.body,
+						running: { code: 200, data: { id: "task-1", status: "created" } },
+						done: {
+							code: 200,
+							data: { id: "task-1", status: "completed", outputs: [] },
+						},
+						price: 0.42,
+					},
+					{
+						name: "minimax hailuo without a video",
+						body: minimax.body,
+						running: { task_id: "task-1", base_resp: { status_code: 0 } },
+						done: {
+							task_id: "task-1",
+							status: "Success",
+							base_resp: { status_code: 0 },
+						},
+						price: 0.2802,
+					},
+					{
+						name: "minimax h3 without a video",
+						body: {
+							model: "minimax/minimax-h3",
+							size: "1366x768",
+							seconds: 5,
+						},
+						running: { id: "task-1" },
+						done: { task: { id: "task-1", status: "succeeded" } },
+						price: 0.4,
+					},
+				])(
+					"is charged once as before: $name",
+					async ({ body, running, done, price }) => {
+						const { job, events, charged } = await runJob(
+							"platform",
+							body,
+							running,
+							done,
+						);
+						expect(job).toMatchObject({ status: "completed" });
+						expect(events).toEqual(["video.completed"]);
+						expect(charged).toEqual({
+							cost: price,
+							credits: price,
+							apiKey: price,
+							providerKeys: price,
+							spendCounter: price,
+						});
+					},
+				);
+			});
 		});
 
 		describe("a refused request inside an HTTP 200", () => {
