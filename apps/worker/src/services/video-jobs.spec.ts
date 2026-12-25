@@ -1426,6 +1426,81 @@ test.each(staleErrorCases)(
 	testStalePollError,
 );
 
+describe("a customer's server that never stops answering", () => {
+	const cancel = vi.fn();
+	const callbackUrl = "https://example.com/endless";
+	let headers: Record<string, string>;
+
+	beforeEach(() => {
+		vi.stubEnv("ALLOW_INSECURE_PROVIDER_URLS", "true");
+		headers = {};
+		cancel.mockReset();
+		fetchMock.mockImplementation(async () => {
+			const body = new ReadableStream<Uint8Array>({
+				pull(controller) {
+					controller.enqueue(new Uint8Array(1024 * 1024).fill(97));
+				},
+				cancel,
+			});
+			return new Response(body, { headers });
+		});
+	});
+
+	afterEach(() => {
+		vi.unstubAllEnvs();
+	});
+
+	test.each([
+		["", {}],
+		[" that declares its size", { "content-length": String(1024 ** 3) }],
+	])(
+		"a webhook is delivered with the start of an answer%s",
+		async (_, sent) => {
+			headers = sent as Record<string, string>;
+			await createJob();
+			await db
+				.update(tables.videoJob)
+				.set({
+					status: "completed",
+					callbackUrl,
+					callbackSecret: "test-secret",
+					callbackStatus: "pending",
+				})
+				.where(eq(tables.videoJob.id, jobId));
+			await db.insert(tables.webhookDeliveryLog).values({
+				videoJobId: jobId,
+				eventId: "evt_endless_answer",
+				eventType: "video.completed",
+				targetUrl: callbackUrl,
+				attempt: 1,
+				status: "pending",
+				nextRetryAt: new Date(0),
+			});
+			await processPendingWebhookDeliveries();
+			expect(
+				await db.query.webhookDeliveryLog.findFirst({
+					where: { videoJobId: jobId },
+				}),
+			).toMatchObject({ status: "delivered", responseBody: "a".repeat(4000) });
+			expect(cancel).toHaveBeenCalledOnce();
+		},
+	);
+
+	test("a status read from a custom base URL fails and is tried again", async () => {
+		await createJob();
+		await db
+			.update(tables.providerKey)
+			.set({ baseUrl: "https://provider.example.com" })
+			.where(eq(tables.providerKey.id, providerKeyId));
+		const { job } = await pollAndRead();
+		expect(job).toMatchObject({
+			status: "queued",
+			upstreamStatusResponse: { llmgateway_poll_error_count: 1 },
+		});
+		expect(cancel).toHaveBeenCalledOnce();
+	});
+});
+
 test("concurrent webhook delivery runs POST a due delivery once", async () => {
 	vi.stubEnv("ALLOW_INSECURE_PROVIDER_URLS", "true");
 	try {

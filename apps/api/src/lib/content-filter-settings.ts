@@ -4,6 +4,7 @@ import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
 import { listAdminProviders } from "@/lib/admin-providers.js";
+import { assertSettingsCoverEveryKind } from "@/lib/internal-check-coverage.js";
 
 import { logPlatformAuditEvent } from "@llmgateway/audit";
 import {
@@ -23,8 +24,10 @@ import {
 	type EuContentFilterSettingsInput,
 } from "@llmgateway/shared";
 
-export async function getContentFilterSettings(): Promise<ContentFilterSettings> {
-	const setting = await db.query.systemSetting.findFirst({
+export async function getContentFilterSettings(
+	executor: Pick<typeof db, "query"> = db,
+): Promise<ContentFilterSettings> {
+	const setting = await executor.query.systemSetting.findFirst({
 		where: { id: CONTENT_FILTER_SETTING_ID },
 	});
 	return parseContentFilterSettings(setting?.value);
@@ -207,6 +210,10 @@ async function saveContentFilterSettings(
 		const settings = cleanContentFilterSettings(
 			editProviderLists(stored, merge(stored), providerEdits, knownIds),
 		);
+		// The EU gateway calls neither OpenAI nor TypeSafe, whatever is stored.
+		if (id !== EU_CONTENT_FILTER_SETTING_ID) {
+			await assertSettingsCoverEveryKind(tx, stored, settings);
+		}
 		await storeContentFilterSettings(id, settings, tx);
 		await logPlatformAuditEvent(
 			{

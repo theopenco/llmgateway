@@ -9,7 +9,9 @@ import {
 	type ContentFilterSettingsAuditMetadata,
 	type FlaggedPayloadAuditMetadata,
 	type LegalHoldAuditMetadata,
+	type OrganizationBlockAuditMetadata,
 	type PlatformAuditLogAction,
+	type ProviderKeyAudienceAuditMetadata,
 } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 
@@ -53,8 +55,10 @@ export interface LogPlatformAuditEventParams {
 	metadata:
 		| FlaggedPayloadAuditMetadata
 		| LegalHoldAuditMetadata
+		| OrganizationBlockAuditMetadata
 		| AbuseReportAuditMetadata
-		| ContentFilterSettingsAuditMetadata;
+		| ContentFilterSettingsAuditMetadata
+		| ProviderKeyAudienceAuditMetadata;
 }
 
 /**
