@@ -1687,7 +1687,11 @@ function hideProviderErrorFields<T extends object>(
 		if (!message) {
 			return part;
 		}
-		const { code, param } = hiddenErrorFields({
+		const {
+			code,
+			param,
+			details: kept,
+		} = hiddenErrorFields({
 			message,
 			error: details,
 			...context,
@@ -1700,6 +1704,7 @@ function hideProviderErrorFields<T extends object>(
 						type: "upstream_error",
 						code: code ?? "upstream_error",
 						...(param && { param }),
+						...(kept && { details: kept }),
 					}
 				: message,
 		};
@@ -15312,6 +15317,7 @@ chat.openapi(completions, async (c) => {
 											hiddenText && (!onPlatformKey || hasBufferedNonWhitespace)
 												? hiddenText
 												: responseText,
+										...(kept.details && { details: kept.details }),
 									},
 								}),
 								id: String(eventId++),

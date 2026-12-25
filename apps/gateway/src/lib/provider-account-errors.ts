@@ -232,7 +232,7 @@ export function streamErrorBody(opts: {
 			error: {
 				code,
 				param: opts.param ?? error?.param,
-				details: opts.details,
+				details: opts.details ?? error?.details,
 			},
 			request,
 		});

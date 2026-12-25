@@ -63,6 +63,8 @@ export interface NormalizedStreamingError {
 			statusText: string;
 			errorName?: string;
 			errorCode?: string;
+			/** Anthropic's code of a refused request, next to a hidden text. */
+			error_code?: string;
 			cause?: string;
 		};
 	};
@@ -289,6 +291,7 @@ export function normalizeStreamingError(
 								? 502
 								: statusCode,
 						statusText,
+						...kept.details,
 					},
 				}
 			: {

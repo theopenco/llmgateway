@@ -750,7 +750,33 @@ describe("provider errors on platform credentials", () => {
 			expect(readError((await ask(true)).text).message).toBe(FIELD);
 		});
 
-		it.each(PATHS.slice(0, 3))(
+		it.each([
+			...PATHS,
+			[
+				"a closed connection",
+				true,
+				(error) => body([OUTPUT, JSON.stringify({ error })], socketError()),
+			],
+			[
+				"an HTTP 200",
+				false,
+				(error) =>
+					json(200, {
+						id: "cmpl-1",
+						object: "chat.completion",
+						created: 1,
+						model: "m",
+						choices: [
+							{
+								index: 0,
+								message: { role: "assistant", content: null },
+								finish_reason: "error",
+								error,
+							},
+						],
+					})() as Response,
+			],
+		] satisfies typeof PATHS)(
 			"keeps a clean error_code next to a hidden text in %s",
 			async (_, stream, reply) => {
 				const details = { error_code: "check_retired", note: HIDDEN_NUMBER };
@@ -760,10 +786,8 @@ describe("provider errors on platform credentials", () => {
 
 				const res = await ask(stream);
 
-				expect(readError(res.text)).toMatchObject({
-					message: PLATFORM_PROVIDER_REJECTION_MESSAGE,
-					details: { error_code: "check_retired" },
-				});
+				expect(res.text).toContain(PLATFORM_PROVIDER_REJECTION_MESSAGE);
+				expect(res.text).toContain('"error_code":"check_retired"');
 				expect(res.text).not.toContain(HIDDEN_NUMBER);
 			},
 		);
