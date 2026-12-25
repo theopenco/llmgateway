@@ -9,7 +9,13 @@ import { orgId, upsert } from "../lib/seed.mjs";
 import { WORKTREE } from "../lib/stack.mjs";
 
 const { chat } = casesWith({ env: "all", model: FOUR.id, upstream: speak() });
-const [FIRST, SECOND, THIRD, FOURTH] = FOUR_PROVIDERS;
+/** Those of the models `auto` chooses from. */
+const AUTO_PROVIDERS = [
+	"anthropic",
+	"aws-bedrock",
+	"azure-anthropic",
+	"vertex-anthropic",
+];
 const firstOf = (provider) =>
 	`${provider}/${textRoutes.find((route) => route.provider === provider).model.id}`;
 
@@ -71,16 +77,22 @@ function managed(
 	});
 }
 
-/** The same keys, asked for by the provider's name, by the model's and by none. */
+/**
+ * The same keys, asked for by the provider's name, by the model's and by none. A key names its provider by the
+ * place it has among those that serve the model.
+ */
 function asked(name, keys, options) {
-	managed(`${name}/named`, keys, { model: `${FIRST}/${FOUR.id}` }, options);
-	managed(`${name}/bare`, keys, {}, options);
-	managed(`${name}/auto`, keys, { model: "auto" }, options);
+	const of = (providers) =>
+		keys.map((key) => ({ ...key, provider: providers[key.provider] }));
+	const model = `${FOUR_PROVIDERS[0]}/${FOUR.id}`;
+	managed(`${name}/named`, of(FOUR_PROVIDERS), { model }, options);
+	managed(`${name}/bare`, of(FOUR_PROVIDERS), {}, options);
+	managed(`${name}/auto`, of(AUTO_PROVIDERS), { model: "auto" }, options);
 }
 
-const KEY = { provider: FIRST };
+const KEY = { provider: 0 };
 const everywhere = (columns) =>
-	FOUR_PROVIDERS.map((provider) => ({ provider, ...columns }));
+	FOUR_PROVIDERS.map((_, provider) => ({ provider, ...columns }));
 
 // Whom a key serves ----------------------------------------------------------------------------
 
@@ -105,10 +117,10 @@ for (const [name, keys] of Object.entries({
 		{ ...KEY, ...ALSO_MINE },
 	],
 	"audience-across-providers": [
-		{ provider: FIRST, ...NOT_MINE },
-		{ provider: SECOND },
-		{ provider: THIRD, ...ALSO_MINE },
-		{ provider: FOURTH, variant: "enterprise" },
+		{ provider: 0, ...NOT_MINE },
+		{ provider: 1 },
+		{ provider: 2, ...ALSO_MINE },
+		{ provider: 3, variant: "enterprise" },
 	],
 	"other-model": [{ ...KEY, allowed_models: ["gpt-4o-mini"] }],
 	internal: [{ ...KEY, traffic_scope: "internal" }],

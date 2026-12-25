@@ -489,6 +489,10 @@ export async function seed(client, upstreamPort, { isPrivate }) {
 		kept: new Map(existing.map((row) => [row.id, row.token_ciphertext])),
 	};
 	await client.query("begin");
+	// What a run that was stopped left behind would serve every tenant.
+	await client.query(
+		"delete from provider_key where id like 'parity-managed-%'",
+	);
 	for (const [index, [name, tenant]] of Object.entries(tenants).entries()) {
 		// Postgres prints .5, .123456 or no fraction at all, and each form must survive the caches.
 		const fraction = ["", ".5", ".123456", ".120000", ".000001"][index % 5];

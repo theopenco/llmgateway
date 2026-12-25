@@ -31,14 +31,15 @@ async function settle(stores, upstream, { logsNothing, settleMs = 0 }) {
  * `filled` is the earlier run whose cache entries this one finds. `hasToken` is kept on the side: a
  * process that exchanged its service account for an access token uses it for the next hour.
  */
-export async function observe({
-	side,
-	testCase,
-	filled,
-	stores,
-	upstream,
-	database,
-}) {
+export async function observe(run) {
+	try {
+		return await record(run);
+	} finally {
+		await run.testCase.after?.(run.stores.main, run.database);
+	}
+}
+
+async function record({ side, testCase, filled, stores, upstream, database }) {
 	upstream.dropConnections();
 	upstream.begin(testCase.upstream, testCase.token ?? accessToken);
 	if (testCase.refuseUpstream) {
@@ -81,7 +82,6 @@ export async function observe({
 		await (reopened ?? upstream.start());
 	}
 	const changed = await testCase.inspect?.(database);
-	await testCase.after?.(stores.main, database);
 	const { requests, tokens } = upstream.take();
 	const hadToken = side.hasToken;
 	// `blood`, or `deferred; <why Blood left it to TypeScript>`.
