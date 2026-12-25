@@ -768,10 +768,10 @@ pub fn on_broken(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64
         failed(mut r, mut c, f, gateway.retry.answered(status, c.attempt.status_text, text, r.routes[c.attempt.route].mapping.wire is .Converse, c.attempt.lines))
     } else if !c.request.stream {
         failed(mut r, mut c, f, gateway.failure.unfinished(cause, status))
-    } else if r.flights[f].sent is .Body {
-        break_off(mut r, mut c, f, cause)
-    } else {
+    } else if c.attempt.stream.is_held() {
         failed(mut r, mut c, f, gateway.failure.unopened(cause))
+    } else {
+        break_off(mut r, mut c, f, cause)
     }
 }
 

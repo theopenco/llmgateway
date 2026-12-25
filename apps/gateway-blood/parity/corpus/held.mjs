@@ -149,6 +149,36 @@ for (const kilobytes of [200, 300, 3000, 4200]) {
 	});
 }
 
+// Lines behind the data belong to the event as well.
+chat(
+	"held/lines-behind/overloaded",
+	{ model: "anthropic/claude-haiku-4-5", stream: true },
+	{
+		upstream: [
+			stream(
+				textOf(failing(ERRORS.overloaded)).replace("\n\n", "\nid: 5\n\n"),
+				{ holdMs: 1000 },
+			),
+			speak(),
+		],
+	},
+);
+// Nothing of Amazon's is held, and nothing after a line that makes no sense.
+const headers = { "content-type": "application/vnd.amazon.eventstream" };
+for (const [name, model, begun, options] of [
+	["amazon", "aws-bedrock/mistral-large-2512", "", { headers }],
+	["no-json", "anthropic/claude-haiku-4-5", "data: not json\n\n", {}],
+]) {
+	const asked = { model, stream: true };
+	chat(`held/${name}/breaks`, asked, {
+		upstream: [stream(begun, { ...options, cutAfter: begun.length }), speak()],
+	});
+	chat(`held/${name}/late`, asked, {
+		upstream: [stream(begun, { ...options, holdMs: 4000 }), speak()],
+		timeoutMs: 30_000,
+	});
+}
+
 // Events without an empty line between them are one event, and that is no JSON.
 const tight = textOf([["ping"], ["ping"]]).replaceAll("\n\n", "\n");
 chat(

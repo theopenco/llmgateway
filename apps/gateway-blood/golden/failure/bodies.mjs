@@ -945,6 +945,19 @@ export const openings = [
 		data({ type: "ping" }).replace("\n\n", "\n") + data({ type: "ping" }),
 		data({ error: { message: "late" } }),
 	],
+	// Lines behind the data.
+	...["id: 5", ": comment", "retry: 10", "data:", 'data: {"a":1}'].flatMap(
+		(line) =>
+			[
+				[],
+				[data({ type: "message_start" }), data({ type: "content_block_stop" })],
+			].map((events) => [
+				...events,
+				data({ error: { message: "early" } }).replace("\n\n", `\n${line}\n\n`),
+				data({ error: { message: "late" } }),
+			]),
+	),
+	[data({ error: { message: "one" } }) + data({ error: { message: "two" } })],
 	// Up to 4 MB are held back.
 	...[419_000, 419_500].map((size) => [
 		...Array(10).fill(`: ${"x".repeat(size)}\n\n`),

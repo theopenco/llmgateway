@@ -94,9 +94,6 @@ pub struct Stream {
     /// or to write.
     priv accepted: bool = false,
     priv working: bool = false,
-    priv frame: Frame = .Between,
-    /// An error at the start that may not be complete yet.
-    priv waits: bool = false,
     priv template: Template,
     /// Whether an event brought tool calls, even ones too bare to keep.
     priv saw_calls: bool = false,
@@ -178,16 +175,6 @@ priv fn Units.count(mut u: Units, text: [u8], has_halves: bool) -> u64 {
     u.units
 }
 
-/// Where the reader is among the lines of an event, which an empty one ends.
-@derive(Copy, Eq)
-priv enum Frame {
-    Between,
-    /// At the end of a line that was an event by itself.
-    Line,
-    /// Behind it, but still in the same event.
-    Inside,
-}
-
 /// An event that was no JSON, as logged.
 priv struct Damage {
     /// Its first 5000 characters.
@@ -233,7 +220,7 @@ priv const SPARE_ROOM: u64 = 524_288
 
 /// After this much without anything to read the client gets what there is.
 priv const PEEK_LIMIT: u64 = 4_194_304
-/// After this much the provider counts as at work.
+/// After this much the provider counts as at work, and events without an empty line between them are not waited for.
 priv const START_LIMIT: u64 = 262_144
 
 /// The line TypeScript writes every 15 seconds while a stream is open.
@@ -278,6 +265,9 @@ pub fn Stream.for_route(req: gateway.types.ChatRequest, route: gateway.types.Rou
 
 /// Whether the provider is at work. A client that leaves then pays for what it has counted.
 pub fn Stream.is_underway(s: Stream) -> bool { s.opened || s.accepted || s.working || s.peeked >= START_LIMIT }
+
+/// Whether the request can still go elsewhere when the stream breaks. TypeScript holds none of Amazon's back.
+pub fn Stream.is_held(s: Stream) -> bool { !s.opened && !(s.wire is .Converse) }
 
 /// Whether a choice has ended in failure.
 pub fn Stream.has_failed(s: Stream) -> bool { s.failed_reason is .Some(_) }
@@ -448,13 +438,11 @@ priv fn scan(mut s: Stream, data: [u8], at_end: bool, mut out: std.bytes.Bytes) 
     let at: u64 = 0
     let done: u64 = 0
     let size = data.len()
-    while at < size && !s.saw_done && !s.is_blocked && s.fault is .None {
+    while at < size && !s.saw_done && !s.is_blocked && s.fault is .None && s.rejection is .None {
         let line_end = std.bytes.find_byte(data, at, size, '\n')
         if !std.bytes.starts_with(data[at..], b"data:") {
             if line_end == size { break }
-            let is_empty = line_end == at
-            let is_quiet = data[at] == ':' || is_empty
-            if is_empty { s.frame = if s.frame is .Line { .Inside } else { .Between } }
+            let is_quiet = data[at] == ':' || line_end == at
             at = line_end + 1
             if is_quiet { done = at }
             continue
@@ -466,12 +454,8 @@ priv fn scan(mut s: Stream, data: [u8], at_end: bool, mut out: std.bytes.Bytes) 
             done = at
             continue
         }
-        // TypeScript joins the lines of an event before it looks at them. Two whole ones make no JSON.
-        if s.frame is .Inside { s.opened = true }
-        let closed = at_end || (line_end + 1 < size && data[line_end + 1] == '\n')
-        if looks_whole(value) && event(mut s, value, closed, at_end, mut out) {
-            if is_waiting(mut s) { break }
-            s.frame = .Line
+        if !s.opened && !at_end && !is_here(mut s, data, done, value, line_end) { break }
+        if looks_whole(value) && event(mut s, value, at_end, mut out) {
             at = line_end
             done = at
             continue
@@ -480,24 +464,40 @@ priv fn scan(mut s: Stream, data: [u8], at_end: bool, mut out: std.bytes.Bytes) 
         let blank = find_blank_line(data, line_end)
         if blank == line_end {
             settle_text(mut s, value, data, line_end, mut out)
-            s.frame = .Line
             at = line_end
             done = at
             continue
         }
-        if !joined_event(mut s, data, at, blank, at_end, mut out) || is_waiting(mut s) { break }
-        s.frame = .Line
+        if !joined_event(mut s, data, at, blank, at_end, mut out) { break }
         at = blank
         done = at
     }
     done
 }
 
-/// Whether the event just read has to be read again once more of the stream is here.
-priv fn is_waiting(mut s: Stream) -> bool {
-    let waits = s.waits
-    s.waits = false
-    waits
+/// Whether the event with the line `value` is all here. Until the client gets something, TypeScript looks at an event
+/// only then, and at all its lines together: two that are JSON by themselves are none, and the answer has begun.
+priv fn is_here(mut s: Stream, data: [u8], from: u64, value: [u8], line_end: u64) -> bool {
+    let blank = find_blank_line(data, line_end)
+    let has_more = has_data(data[line_end..blank])
+    if blank < data.len() {
+        if has_more && gateway.heal.is_json(value) { s.opened = true }
+        return true
+    }
+    if has_more && data.len() - from > START_LIMIT && gateway.js.utf16_len(data[from..]) > START_LIMIT { s.opened = true }
+    s.opened
+}
+
+/// Whether another line of `rest`, which starts with the end of one, has data.
+priv fn has_data(rest: [u8]) -> bool {
+    let at: u64 = 0
+    while at < rest.len() {
+        let start = at + 1
+        at = std.bytes.find_byte(rest, start, rest.len(), '\n')
+        let line = rest[start..at]
+        if std.bytes.starts_with(line, b"data:") && gateway.completion.trimmed(line[5..]).len() > 0 { return true }
+    }
+    false
 }
 
 /// Whether text starts and ends like a JSON object or array.
@@ -517,7 +517,6 @@ priv fn find_blank_line(data: [u8], from: u64) -> u64 {
 priv fn joined_event(mut s: Stream, data: [u8], at: u64, blank: u64, at_end: bool, mut out: std.bytes.Bytes) -> bool {
     let frame = data[at..blank]
     let open = blank == data.len()
-    let closed = at_end || !open
     let fields = std.bytes.Bytes.new()
     let raw = true
     let from: u64 = 0
@@ -536,10 +535,10 @@ priv fn joined_event(mut s: Stream, data: [u8], at: u64, blank: u64, at_end: boo
         from = line_end + 1
     }
     let whole = gateway.completion.trimmed(frame[5..])
-    if raw && whole.len() > 0 && looks_whole(whole) && event(mut s, whole, closed, at_end, mut out) { return true }
+    if raw && whole.len() > 0 && looks_whole(whole) && event(mut s, whole, at_end, mut out) { return true }
     if s.fault is .Some(_) { return true }
     let joined = gateway.completion.trimmed(fields)
-    if joined.len() > 0 && looks_whole(joined) && event(mut s, joined, closed, at_end, mut out) { return true }
+    if joined.len() > 0 && looks_whole(joined) && event(mut s, joined, at_end, mut out) { return true }
     if s.fault is .Some(_) { return true }
     if open { return false }
     settle_text(mut s, joined, data, blank, mut out)
@@ -555,7 +554,7 @@ priv fn settle_text(mut s: Stream, value: [u8], data: [u8], end: u64, mut out: s
         return
     }
     let .Some(why) = gateway.json_error.explain(value) else {
-        let _ = event(mut s, value, true, true, mut out)
+        let _ = event(mut s, value, true, mut out)
         return
     }
     s.damage = .Some(Damage {
@@ -567,34 +566,27 @@ priv fn settle_text(mut s: Stream, value: [u8], data: [u8], end: u64, mut out: s
     })
 }
 
-/// Handles one JSON payload. False when it is not JSON. `closed` tells whether the event it came in is
-/// complete.
-priv fn event(mut s: Stream, value: [u8], closed: bool, at_end: bool, mut out: std.bytes.Bytes) -> bool {
+/// Handles one JSON payload. False when it is not JSON.
+priv fn event(mut s: Stream, value: [u8], at_end: bool, mut out: std.bytes.Bytes) -> bool {
     if s.template.ready && copy_event(mut s, value, mut out) { return true }
-    if s.has_halves { return halved_event(mut s, value, closed, at_end, mut out) }
-    read_json(mut s, value, closed, at_end, mut out)
+    if s.has_halves { return halved_event(mut s, value, at_end, mut out) }
+    read_json(mut s, value, at_end, mut out)
 }
 
 /// [[event]], once it is known that no half of a character is in it or each has its stand-in.
-priv fn read_json(mut s: Stream, value: [u8], closed: bool, at_end: bool, mut out: std.bytes.Bytes) -> bool {
+priv fn read_json(mut s: Stream, value: [u8], at_end: bool, mut out: std.bytes.Bytes) -> bool {
     let doc = std.json.Doc.parse_bytes_with(value, gateway.completion.STRICT) catch {
         std.json.Bad { .. } => {
-            if !std.bytes.is_valid_utf8(value) { return read_json(mut s, std.text.from_utf8_lossy(value), closed, at_end, mut out) }
-            return !s.has_halves && halved_event(mut s, value, closed, at_end, mut out)
+            if !std.bytes.is_valid_utf8(value) { return read_json(mut s, std.text.from_utf8_lossy(value), at_end, mut out) }
+            return !s.has_halves && halved_event(mut s, value, at_end, mut out)
         }
     }
     let root = doc.root()
-    if !gateway.completion.is_tidy(root) { return read_json(mut s, gateway.completion.printed(root), closed, at_end, mut out) }
+    if !gateway.completion.is_tidy(root) { return read_json(mut s, gateway.completion.printed(root), at_end, mut out) }
     if gateway.retry.reported(root) is .Some(failed) {
         // What no retry helps ends the stream like an error in its middle once the provider is at work.
         let is_final = s.working && (failed.reason is .ContentFilter | .ClientError)
-        if !s.opened && !closed {
-            s.waits = true
-        } else if !s.opened && !at_end && !is_final {
-            s.rejection = .Some(move failed)
-        } else {
-            on_error(mut s, move failed)
-        }
+        if s.opened || at_end || is_final { on_error(mut s, move failed) } else { s.rejection = .Some(move failed) }
         return true
     }
     if !s.opened {
@@ -680,8 +672,8 @@ priv fn read_event(mut s: Stream, root: std.json.DocNode, mut out: std.bytes.Byt
 
 /// An event with half a character in it ([[gateway.halves]]), if it is one, or one that comes after such an
 /// event.
-priv fn halved_event(mut s: Stream, value: [u8], closed: bool, at_end: bool, mut out: std.bytes.Bytes) -> bool {
-    if !std.bytes.is_valid_utf8(value) { return halved_event(mut s, std.text.from_utf8_lossy(value), closed, at_end, mut out) }
+priv fn halved_event(mut s: Stream, value: [u8], at_end: bool, mut out: std.bytes.Bytes) -> bool {
+    if !std.bytes.is_valid_utf8(value) { return halved_event(mut s, std.text.from_utf8_lossy(value), at_end, mut out) }
     if !gateway.heal.is_json(value) { return false }
     let marked = gateway.halves.mark(value)
     if (try std.json.Doc.parse_bytes_with(marked, gateway.completion.STRICT)).is_err() {
@@ -693,7 +685,7 @@ priv fn halved_event(mut s: Stream, value: [u8], closed: bool, at_end: bool, mut
         s.has_halves = true
     }
     s.template.ready = false
-    read_json(mut s, marked, closed, at_end, mut out)
+    read_json(mut s, marked, at_end, mut out)
 }
 
 /// Completes the characters in everything the model has written. Call it when nothing more is read.

@@ -108,6 +108,7 @@ priv fn price(r: gateway.server.Reactor, mut c: gateway.chat.Chat, tells: bool =
     if tells && c.attempt.stream.is_blocked {
         // The client hears of the prompt's estimate, whatever the provider had counted.
         let told = gateway.costs.refused(r.prices[route], c.attempt.stream.prompt_estimate, multiplier(c), terms)
+        if r.unbilled[route] { told.costs = gateway.types.Costs {} }
         told.costs.data_storage = gateway.costs.storage_cost(.Some(std.num.max(c.attempt.stream.prompt_estimate, 1)), .Some(0), retains(c))
         c.bill.settled = .Some(told)
         return
