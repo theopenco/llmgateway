@@ -431,7 +431,9 @@ pub fn logged_content(s: Stream) -> str {
 pub fn ending(s: Stream) -> gateway.costs.Ending {
     if s.failed_reason is .Some(_) { return .Failed }
     if gateway.completion.is_upstream_failure(s.finish_reason ?? "") { return .Broken }
-    if s.finish_reason is .Some(_) && !s.assumed_reason { .Finished } else { .Unfinished }
+    // An error that ended the stream is no reason the model gave.
+    let gave = s.finish_reason is .Some(_) && !s.assumed_reason && s.reported is .None && !s.is_blocked
+    if gave { .Finished } else { .Unfinished }
 }
 
 /// The tool calls as JSON, or `None` when the stream had none.

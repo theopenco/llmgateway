@@ -105,8 +105,11 @@ priv fn price(r: gateway.server.Reactor, mut c: gateway.chat.Chat, tells: bool =
         searches: if !streamed && !early && c.attempt.reply is .Some(reply) { reply.web_searches } else { 0 },
         images: if early { 0 } else if streamed { c.attempt.stream.google.images } else if c.attempt.reply is .Some(reply) { reply.images } else { 0 },
     }
-    if streamed && c.attempt.stream.is_blocked {
-        c.bill.settled = .Some(gateway.costs.refused(r.prices[route], c.attempt.stream.prompt_estimate, multiplier(c), terms))
+    if tells && c.attempt.stream.is_blocked {
+        // The client hears of the prompt's estimate, whatever the provider had counted.
+        let told = gateway.costs.refused(r.prices[route], c.attempt.stream.prompt_estimate, multiplier(c), terms)
+        told.costs.data_storage = gateway.costs.storage_cost(.Some(std.num.max(c.attempt.stream.prompt_estimate, 1)), .Some(0), retains(c))
+        c.bill.settled = .Some(told)
         return
     }
     let usage: gateway.types.Usage = if early {
@@ -216,7 +219,9 @@ pub fn advance(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) 
 
 /// Prices the answer, and tells a streaming client what it cost.
 priv fn bill(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
-    price(r, mut c, c.request.stream && c.attempt.stream.is_done())
+    // TypeScript prices a stream that ended with `[DONE]`, or that a filter broke off, a second time for the log row.
+    let twice = c.request.stream && (c.attempt.stream.is_done() || c.attempt.stream.is_blocked)
+    price(r, mut c, twice)
     let outcome: str = "none"
     if c.attempt.verdict is .Some(verdict) && verdict.failed { outcome = verdict.unified.clone() }
     let status = c.attempt.status
@@ -242,8 +247,7 @@ priv fn bill(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) ne
         gateway.attempt.note(r, mut c, status, outcome, id)
     }
     gateway.choice.keep_fallback(mut r, c)
-    // TypeScript prices a stream that ended with `[DONE]` a second time for the log row.
-    if c.attempt.stream.is_done() { ask_discounts(mut r, mut c, f, .LogDiscounts) } else { ask_margins(mut r, mut c, f, .Margins) }
+    if twice { ask_discounts(mut r, mut c, f, .LogDiscounts) } else { ask_margins(mut r, mut c, f, .Margins) }
 }
 
 /// Notes the attempt of a stream that broke off. One that was canceled is not noted at all.

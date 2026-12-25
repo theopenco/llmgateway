@@ -338,7 +338,7 @@ priv fn check_stream(mut r: Report, what: str, case: Case, cuts: [u64], route: g
         healing: healing_text(s.healing)
         size: gateway.stream.response_size(s)
     })
-    if last is .Done && !s.is_blocked { check_counts(mut r, what, row, settled.usage) }
+    if last is .Done { check_counts(mut r, what, row, settled.usage) }
 }
 
 /// How the bytes of a stream arrive.
