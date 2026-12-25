@@ -11,7 +11,7 @@ competitorTagline: "Pay-as-you-go model access at cost"
 tagline: "Zen sells tokens at cost with card fees passed through. DevPass includes 2× its price in usage every month, with open models at LLM Gateway’s multi-provider rates."
 devpassPrice: "$29–$179/mo"
 competitorPrice: "Usage + card fees"
-verdict: "Choose Zen for light or irregular usage, or to try free limited-time models: there’s no subscription and you pay 1× plus card fees. Choose DevPass if you code most days: every plan includes 2× its price in usage, and open models cost less per token than on Zen: about 6% less on Kimi K3, 20% on Qwen3.8 Max and up to 75% on GLM, DeepSeek and MiniMax. Frontier models like Claude Opus and Sonnet are priced the same on both."
+verdict: "Choose Zen for light or irregular usage, or to try free limited-time models: there’s no subscription and you pay 1× plus card fees. Choose DevPass if you code most days: every plan includes 2× its price in usage, and several open models cost less per token than on Zen: about 6% less on Kimi K3, 20% on Qwen3.8 Max and, at our cheapest provider, up to 67% on GLM-5.3 and GLM-5.3-Flash. Frontier models like Claude Opus and Sonnet are priced the same on both."
 features:
   - label: "Pricing model"
     devpass: "Monthly subscription + optional overflow"
@@ -23,7 +23,7 @@ features:
     devpass: "None on top of the plan"
     competitor: "4.4% + $0.30 per card transaction (about 6% on a $20 top-up)"
   - label: "GLM-5.3 rate (per 1M in / out)"
-    devpass: "From $0.82 / $2.77"
+    devpass: "$0.45 / $1.80 at our cheapest provider (December 25, 2026)"
     competitor: "$1.40 / $4.40"
   - label: "DeepSeek V4.1 Flash rate (per 1M in / out)"
     devpass: "From $0.12 / $0.47"
@@ -44,7 +44,7 @@ faqs:
   - question: "Does Zen mark up model tokens?"
     answer: "No. OpenCode sells Zen tokens at cost and passes card processing through at 4.4% plus $0.30 per transaction. On the default $20 top-up that is $1.23, about 6%."
   - question: "Why are some models cheaper on DevPass than on Zen?"
-    answer: "Zen keeps each model on providers OpenCode has benchmarked and doesn’t route to cheaper ones. LLM Gateway lists several providers for popular open models and routes on price, uptime and speed, so GLM-5.3, DeepSeek V4.1 Flash and MiniMax M2.7 usually run 37–75% below Zen’s rates, and carrier discounts take 20% off Qwen3.8 Max and Kimi K2.7 Code. Claude Opus, Sonnet and Haiku rates are the same on both."
+    answer: "Zen keeps each model on providers OpenCode has benchmarked and doesn’t route to cheaper ones. LLM Gateway lists several providers for popular open models and routes on price, uptime and speed. At our cheapest provider, GLM-5.3 costs 59–67% less than on Zen, and carrier discounts take 20% off Qwen3.8 Max and Kimi K2.7 Code. Claude Opus, Sonnet and Haiku rates are the same on both."
   - question: "When is Zen cheaper than DevPass?"
     answer: "When you’d spend less than the plan price in a month. DevPass Lite costs $29 for $58 of usage, so if your monthly usage at Zen rates stays under about $27 after card fees, Zen costs less. Above that, DevPass includes more usage per dollar."
   - question: "Does Zen guarantee zero retention for every model?"
@@ -59,8 +59,8 @@ DevPass includes **2× its price** in usage each month, with no fee on top. Per-
 
 | Per 1M tokens, input / output | DevPass (lowest listed) | OpenCode Zen   |
 | ----------------------------- | ----------------------- | -------------- |
-| GLM-5.3-Flash                 | $0.07 / $0.20           | $0.15 / $0.50  |
-| GLM-5.3                       | $0.82 / $2.77           | $1.40 / $4.40  |
+| GLM-5.3-Flash                 | $0.05 / $0.20           | $0.15 / $0.50  |
+| GLM-5.3                       | $0.45 / $1.80           | $1.40 / $4.40  |
 | DeepSeek V4.1 Flash           | $0.12 / $0.47           | $0.30 / $1.20  |
 | DeepSeek V4 Pro               | $0.435 / $0.87          | $1.74 / $3.48  |
 | MiniMax M2.7                  | $0.08 / $0.32           | $0.30 / $1.20  |
@@ -70,12 +70,14 @@ DevPass includes **2× its price** in usage each month, with no fee on top. Per-
 | Claude Opus 5.5               | $4.00 / $20.00          | $4.00 / $20.00 |
 | Claude Sonnet 5.5             | $2.00 / $10.00          | $2.00 / $10.00 |
 
+The GLM rates are the lowest price among LLM Gateway’s providers after discounts. Each pair comes from one provider, the one with the lowest input and output price combined; another provider can be cheaper on input or output alone. They were read from the [live model list](https://api.llmgateway.io/v1/models) on December 25, 2026 at 07:09 UTC.
+
 Zen keeps each model on providers it has benchmarked rather than routing to the cheapest. LLM Gateway routes on price, uptime and speed, so a request can land above the lowest listed rate; check the live [coding catalog](/coding-models).
 
 ## When each one costs less
 
 - **Zen** costs less if your month stays under roughly $27 of usage at Zen rates. It also has about a dozen free models for a limited time.
-- **DevPass Lite** ($29 for $58) costs less above that, and the gap widens on open models where DevPass rates are lower. At GLM-5.3 rates, Lite’s allowance buys about as many tokens as $95 spent on Zen.
+- **DevPass Lite** ($29 for $58) costs less above that, and the gap widens on open models where DevPass rates are lower. At our cheapest GLM-5.3 provider, with three uncached input tokens for every output token, Lite’s allowance buys about as many tokens as $158 spent on Zen.
 
 ## Controls and privacy
 

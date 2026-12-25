@@ -26,7 +26,7 @@ features:
     devpass: true
     competitor: false
   - label: "GLM-5.3 rate (per 1M in / out)"
-    devpass: "From $0.82 / $2.77"
+    devpass: "$0.45 / $1.80 at our cheapest provider (December 25, 2026)"
     competitor: "$1.40 / $4.40"
   - label: "DeepSeek V4.1 Flash rate (per 1M in / out)"
     devpass: "From $0.12 / $0.47"
@@ -72,12 +72,14 @@ Both plans meter usage in dollars, so the per-token rate decides how many tokens
 
 | Per 1M tokens, input / output | DevPass (lowest listed) | OpenCode Go                                |
 | ----------------------------- | ----------------------- | ------------------------------------------ |
-| GLM-5.3-Flash                 | $0.07 / $0.20           | $0.15 / $0.50                              |
-| GLM-5.3                       | $0.82 / $2.77           | $1.40 / $4.40                              |
+| GLM-5.3-Flash                 | $0.05 / $0.20           | $0.15 / $0.50                              |
+| GLM-5.3                       | $0.45 / $1.80           | $1.40 / $4.40                              |
 | DeepSeek V4.1 Flash           | $0.12 / $0.47           | $0.15 / $0.60 off-peak, $0.30 / $1.20 peak |
 | MiniMax M2.7                  | $0.08 / $0.32           | $0.30 / $1.20                              |
 | Kimi K3                       | $2.80 / $14.13          | $3.00 / $15.00                             |
 | Qwen3.8 Max                   | $1.60 / $4.80           | $2.00 / $6.00                              |
+
+The GLM rates are the lowest price among LLM Gateway’s providers after discounts. Each pair comes from one provider, the one with the lowest input and output price combined; another provider can be cheaper on input or output alone. They were read from the [live model list](https://api.llmgateway.io/v1/models) on December 25, 2026 at 07:09 UTC.
 
 Routing weighs uptime and speed as well as price, so a request can land on a pricier provider. Compare the live [coding catalog](/coding-models) before deciding.
 
