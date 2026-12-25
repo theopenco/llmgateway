@@ -92,6 +92,7 @@ import {
 	mergeVisibleOrder,
 	providerKeySelectionPositions,
 	providerKeySelectionOrder,
+	reorderVisibleKeys,
 } from "@/lib/provider-key-selection";
 import { formatUsd, isInRotation } from "@/lib/provider-key-spend";
 import {
@@ -524,7 +525,11 @@ function RotationPosition({
 		return (
 			<span
 				className="text-xs tabular-nums text-muted-foreground"
-				title={`Step ${position} within this provider, audience and region. Round-robin members share one pool; ordered keys keep individual positions before or after it.`}
+				title={`Step ${position} within this provider, audience and region${
+					isDedicatedCredential(credential)
+						? ", among credentials dedicated to exactly the same organizations"
+						: ""
+				}. Round-robin members share one pool; ordered keys keep individual positions before or after it.`}
 			>
 				{position}
 				{credential.selectionStrategy === "round_robin" ? " · Pool" : ""}
@@ -1246,15 +1251,14 @@ export function ProviderCredentialsManager({
 			return;
 		}
 
-		const keys = mergeVisibleOrder(
-			snapshot.get(provider) ?? [],
-			visibleIds,
-		).flatMap((id) => {
+		const visibleKeys = visibleIds.flatMap((id) => {
 			const credential = credentialById.get(id);
 			return credential ? [credential] : [];
 		});
-		const groupedIds = providerKeySelectionOrder(keys, isInRotation).map(
-			({ id }) => id,
+		const groupedIds = reorderVisibleKeys(
+			snapshot.get(provider) ?? [],
+			visibleKeys,
+			isInRotation,
 		);
 		setOrder((current) => new Map(current).set(provider, groupedIds));
 		setSavingProvider(provider);
@@ -1332,10 +1336,10 @@ export function ProviderCredentialsManager({
 			<TabsContent value="credentials" className="flex flex-col gap-2">
 				<p className="text-xs text-muted-foreground">
 					Positions are per provider, audience and region, with dedicated
-					credentials numbered separately. Eligible round-robin keys share one
-					pool at their earliest member’s position. Ordered keys keep individual
-					positions before or after the pool. Model access, health and limits
-					can change eligibility.
+					credentials numbered separately for each set of organizations.
+					Eligible round-robin keys share one pool at their earliest member’s
+					position. Ordered keys keep individual positions before or after the
+					pool. Model access, health and limits can change eligibility.
 				</p>
 				<div className="flex flex-wrap items-center justify-between gap-3">
 					<EnvSourceNote

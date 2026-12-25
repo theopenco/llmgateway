@@ -81,3 +81,14 @@ export function mergeVisibleOrder(
 		visible.has(id) ? (next.next().value ?? id) : id,
 	);
 }
+/** The full order to save after reordering the visible keys: pools regrouped, hidden ids in their slots. */
+export function reorderVisibleKeys<T extends SelectionKey>(
+	fullOrder: readonly string[],
+	visibleKeys: readonly T[],
+	isEligible: (key: T) => boolean = () => true,
+): string[] {
+	return mergeVisibleOrder(
+		fullOrder,
+		providerKeySelectionOrder(visibleKeys, isEligible).map(({ id }) => id),
+	);
+}

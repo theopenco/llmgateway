@@ -4,6 +4,7 @@ import {
 	mergeVisibleOrder,
 	providerKeySelectionPositions,
 	providerKeySelectionOrder,
+	reorderVisibleKeys,
 } from "./provider-key-selection";
 
 const key = (
@@ -235,6 +236,22 @@ describe("merging a reorder of the visible keys", () => {
 		expect(
 			mergeVisibleOrder(["hidden1", "a", "hidden2", "b", "c"], ["c", "a", "b"]),
 		).toEqual(["hidden1", "c", "hidden2", "a", "b"]);
+	});
+	test("regroups pools without moving a hidden key", () => {
+		const full = ["a", "c", "hidden", "b"];
+		const visible = [
+			key("b"),
+			key("a", "round_robin"),
+			key("c", "round_robin"),
+		];
+		expect(reorderVisibleKeys(full, visible)).toEqual([
+			"b",
+			"a",
+			"hidden",
+			"c",
+		]);
+		const split = [key("a", "round_robin"), key("b"), key("c", "round_robin")];
+		expect(reorderVisibleKeys(full, split)).toEqual(["a", "c", "hidden", "b"]);
 	});
 	test("is the new order when nothing is hidden", () => {
 		expect(mergeVisibleOrder(["a", "b"], ["b", "a"])).toEqual(["b", "a"]);
