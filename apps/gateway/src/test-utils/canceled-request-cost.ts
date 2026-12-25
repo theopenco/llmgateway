@@ -652,63 +652,68 @@ export function describeCanceledRequestCost(path: Path) {
 				},
 			);
 
-			test("a message of several texts is found again without its marker", async () => {
-				const parts = (marker?: object) => [
-					{ type: "text", text: "a".repeat(16_000) },
-					{ type: "text", text: "b".repeat(16_000), ...marker },
-				];
-				const post = (content: unknown[], id: string, signal?: AbortSignal) =>
-					fetch(`${gatewayUrl}${path}`, {
-						method: "POST",
-						headers: {
-							"Content-Type": "application/json",
-							Authorization: "Bearer real-token",
-							"x-request-id": id,
-						},
-						body: JSON.stringify({
-							model: ANTHROPIC,
-							stream: true,
-							max_tokens: 1000,
-							messages: content,
-						}),
-						signal,
-					});
-				if (path === "/v1/responses") {
-					return;
-				}
-				const marker = { cache_control: { type: "ephemeral" } };
-				const first = crypto.randomUUID();
-				provider.next({ usage: FIRST_USAGE });
-				await (
-					await post([{ role: "user", content: parts(marker) }], first)
-				).text();
-				await logged(first);
-				await new Promise((resolve) => setTimeout(resolve, 60));
+			test.skipIf(path === "/v1/responses")(
+				"a message of several texts is found again without its marker",
+				async () => {
+					const parts = (marker?: object) => [
+						{ type: "text", text: "a".repeat(16_000) },
+						{ type: "text", text: "b".repeat(16_000), ...marker },
+					];
+					const post = (content: unknown[], id: string, signal?: AbortSignal) =>
+						fetch(`${gatewayUrl}${path}`, {
+							method: "POST",
+							headers: {
+								"Content-Type": "application/json",
+								Authorization: "Bearer real-token",
+								"x-request-id": id,
+							},
+							body: JSON.stringify({
+								model: ANTHROPIC,
+								stream: true,
+								max_tokens: 1000,
+								messages: content,
+							}),
+							signal,
+						});
+					const marker = { cache_control: { type: "ephemeral" } };
+					const first = crypto.randomUUID();
+					provider.next({ usage: FIRST_USAGE });
+					await (
+						await post([{ role: "user", content: parts(marker) }], first)
+					).text();
+					await logged(first);
+					await new Promise((resolve) => setTimeout(resolve, 60));
 
-				const second = crypto.randomUUID();
-				const abort = new AbortController();
-				const { held } = provider.next({ usage: LATER_USAGE, hold: "headers" });
-				const pending = post(
-					[
-						{ role: "user", content: parts() },
-						{ role: "assistant", content: "Noted it" },
-						{
-							role: "user",
-							content: [{ type: "text", text: "more".repeat(1998), ...marker }],
-						},
-					],
-					second,
-					abort.signal,
-				).catch(() => null);
-				await held;
-				abort.abort();
-				await pending;
-				expect(await logged(second)).toMatchObject({
-					promptTokens: "15000",
-					cachedTokens: "11990",
-					cacheWriteTokens: "3000",
-				});
-			});
+					const second = crypto.randomUUID();
+					const abort = new AbortController();
+					const { held } = provider.next({
+						usage: LATER_USAGE,
+						hold: "headers",
+					});
+					const pending = post(
+						[
+							{ role: "user", content: parts() },
+							{ role: "assistant", content: "Noted it" },
+							{
+								role: "user",
+								content: [
+									{ type: "text", text: "more".repeat(1998), ...marker },
+								],
+							},
+						],
+						second,
+						abort.signal,
+					).catch(() => null);
+					await held;
+					abort.abort();
+					await pending;
+					expect(await logged(second)).toMatchObject({
+						promptTokens: "15000",
+						cachedTokens: "11990",
+						cacheWriteTokens: "3000",
+					});
+				},
+			);
 
 			test("a prompt without text still costs something", async () => {
 				const log = await cancel(
