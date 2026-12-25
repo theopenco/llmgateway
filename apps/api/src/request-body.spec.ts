@@ -110,6 +110,26 @@ describe("request bodies", () => {
 		},
 	);
 
+	test.each([
+		[413, '{"name":"'.padEnd(MAX_BODY_BYTES_SIGNED_OUT + 1, "a")],
+		[400, '{"name":"a\\u0000"}'],
+	])(
+		"a body refused with %i on an auth route raises no error alert",
+		async (status, body) => {
+			const error = vi.spyOn(logger, "error");
+			const consoleError = vi.spyOn(console, "error");
+			const response = await app.request("/auth/sign-in/email", {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body,
+			});
+			expect(response.status).toBe(status);
+			expect(await response.json()).toMatchObject({ error: true, status });
+			expect(error).not.toHaveBeenCalled();
+			expect(consoleError).not.toHaveBeenCalled();
+		},
+	);
+
 	test("a Stripe event that is too large raises no error alert", async () => {
 		const error = vi.spyOn(logger, "error");
 		const { status, read } = await readBeforeAnswer("/stripe/webhook", {
