@@ -180,14 +180,35 @@ async function rejectProvisioning(
 	if (error) {
 		return scimError(409, error.message, "tooMany");
 	}
+	if (reason === "email_unverified") {
+		return scimError(409, await unconfirmedAddressAdvice(user.id));
+	}
 	return scimError(
 		409,
 		reason === "removed_member"
 			? "This person was removed on the Team page. Invite them there to add them again."
-			: reason === "email_unverified"
-				? "The email address of the existing account is not confirmed. See https://docs.llmgateway.io/features/sso/okta#troubleshooting"
-				: "User already provisioned in this organization",
+			: "User already provisioned in this organization",
 	);
+}
+
+async function unconfirmedAddressAdvice(
+	userId: string | undefined,
+): Promise<string> {
+	const problem = "The email address of the existing account is not confirmed";
+	const isHosted = process.env.HOSTED === "true";
+	const user = userId
+		? await db.query.user.findFirst({
+				where: { id: { eq: userId } },
+				columns: { status: true },
+			})
+		: undefined;
+	if (user?.status !== "active") {
+		return `${problem}, and a password reset does not confirm it. Contact ${isHosted ? "support" : "the operator"}, then retry.`;
+	}
+	const operator = isHosted
+		? ""
+		: " If the address is on an admin list or the deployment sends no email, the operator verifies it instead.";
+	return `${problem}. Ask the person to reset their password, then retry.${operator}`;
 }
 
 // Someone removed on the Team page is not added again by a directory sync that

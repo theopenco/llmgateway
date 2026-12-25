@@ -10,7 +10,7 @@ import { isolatePasswordResetQuota } from "@/testing-password-reset.js";
 import { createTestUser, deleteAll } from "@/testing.js";
 import * as email from "@/utils/email.js";
 
-import { db } from "@llmgateway/db";
+import { db, eq, tables } from "@llmgateway/db";
 
 const origin = process.env.UI_URL ?? "http://localhost:3002";
 
@@ -131,4 +131,61 @@ describe("password reset recipient limit", () => {
 		expect(counter).toHaveBeenCalledOnce();
 		expect(email.sendTransactionalEmail).toHaveBeenCalledOnce();
 	});
+});
+
+describe("password reset on a self-hosted install", () => {
+	isolatePasswordResetQuota("admin@example.com");
+
+	beforeEach(async () => {
+		await createTestUser();
+		await db
+			.update(tables.user)
+			.set({ emailVerified: false })
+			.where(eq(tables.user.id, "test-user-id"));
+	});
+
+	afterEach(async () => {
+		vi.restoreAllMocks();
+		vi.unstubAllEnvs();
+		await deleteAll();
+	});
+
+	test.each([
+		{ allowlist: "", confirmed: true },
+		{ allowlist: "admin@example.com", confirmed: false },
+	])(
+		"confirms the address and removes other sign-in methods: $confirmed (admin list: $allowlist)",
+		async ({ allowlist, confirmed }) => {
+			vi.stubEnv("ADMIN_FULL_ACCESS_EMAILS", allowlist);
+			await db.insert(tables.passkey).values({
+				userId: "test-user-id",
+				publicKey: "key",
+				credentialID: "credential",
+				counter: 0,
+			});
+			const send = vi
+				.spyOn(email, "sendTransactionalEmail")
+				.mockResolvedValue(true);
+			await requestReset("admin@example.com");
+			const text = send.mock.lastCall?.[0].text;
+			expect(text?.includes("add them again")).toBe(confirmed);
+			const token = text?.match(/\/reset-password\/([^?\s]+)/)?.[1];
+
+			const reset = await app.request("/auth/reset-password", {
+				method: "POST",
+				headers: { "Content-Type": "application/json", Origin: origin },
+				body: JSON.stringify({ token, newPassword: "new-test-password1A" }),
+			});
+
+			expect(reset.status).toBe(200);
+			const user = await db.query.user.findFirst({
+				where: { id: "test-user-id" },
+			});
+			expect(user?.emailVerified).toBe(confirmed);
+			const passkeys = await db.query.passkey.findMany({
+				where: { userId: "test-user-id" },
+			});
+			expect(passkeys).toHaveLength(confirmed ? 0 : 1);
+		},
+	);
 });

@@ -7699,7 +7699,7 @@ describe("airside provider portal", () => {
 			expect.objectContaining({
 				to: "pilot@mistral.ai",
 				text: expect.stringMatching(
-					/Sign in and verify your email[^]*\/login[^]*Reset its password first[^]*\/forgot-password/,
+					/Sign in and verify your email[^]*\/login[^]*Reset its password, which also verifies your email[^]*\/forgot-password/,
 				),
 			}),
 		);
@@ -7713,6 +7713,30 @@ describe("airside provider portal", () => {
 		const confirmed = await app.request(`/auth/verify-email?token=${token}`);
 		expect(confirmed.status).toBe(200);
 		expect(await teammateCompanies()).toHaveLength(1);
+	});
+
+	it("does not promise a blocked account that a reset verifies it", async () => {
+		vi.stubEnv("HOSTED", "true");
+		await setUserEmail("ops@mistral.ai");
+		const company = await createCompany(cookie);
+		await createSecondUser("pilot@mistral.ai");
+		await db
+			.update(tables.user)
+			.set({ emailVerified: false, status: "deactivated" })
+			.where(eq(tables.user.email, "pilot@mistral.ai"));
+
+		const invited = await app.request(
+			`/airside/companies/${company.id}/members`,
+			json(cookie, { email: "pilot@mistral.ai" }),
+		);
+
+		expect(invited.status).toBe(201);
+		expect(emailUtils.sendTransactionalEmail).toHaveBeenCalledWith(
+			expect.objectContaining({
+				to: "pilot@mistral.ai",
+				text: expect.stringContaining("Reset its password, then sign in:"),
+			}),
+		);
 	});
 
 	describe("crew invites on a self-hosted install", () => {
@@ -7747,6 +7771,10 @@ describe("airside provider portal", () => {
 			const { member, invite } = await invited.json();
 			expect(member?.email).toBe(joins ? email : undefined);
 			expect(invite?.email).toBe(joins ? undefined : email);
+			const mail = vi.mocked(emailUtils.sendTransactionalEmail).mock
+				.lastCall?.[0].text;
+			expect(mail?.includes("Reset its password, then sign in")).toBe(!joins);
+			expect(mail).not.toContain("also verifies");
 		});
 
 		it.each([
