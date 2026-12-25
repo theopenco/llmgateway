@@ -1,6 +1,6 @@
 import { describe, expect, test } from "vitest";
 
-import { raceClientAbort } from "./client-abort.js";
+import { raceClientAbort, raceStreamRead } from "./client-abort.js";
 
 describe("raceClientAbort", () => {
 	test("resolves with the body value when the client stays connected", async () => {
@@ -91,5 +91,109 @@ describe("raceClientAbort", () => {
 		// disconnect no longer tears down the upstream controller.
 		expect(value).toBe("body");
 		expect(upstream.signal.aborted).toBe(false);
+	});
+});
+
+describe("raceStreamRead", () => {
+	// Hands over one part per read, through `steps` streams without a queue.
+	function streamOf(
+		parts: string[],
+		steps: number,
+		end: (controller: ReadableStreamDefaultController<string>) => void,
+	) {
+		const remaining = parts.values();
+		let stream = new ReadableStream<string>(
+			{
+				pull(controller) {
+					const next = remaining.next();
+					if (next.done) {
+						end(controller);
+						return;
+					}
+					controller.enqueue(next.value);
+				},
+			},
+			{ highWaterMark: 0 },
+		);
+		for (let step = 1; step < steps; step++) {
+			stream = stream.pipeThrough(
+				new TransformStream(undefined, undefined, { highWaterMark: 0 }),
+			);
+		}
+		return stream.getReader();
+	}
+
+	async function readAfterAbort(
+		reader: ReadableStreamDefaultReader<string>,
+		upstream?: AbortController,
+	) {
+		const client = new AbortController();
+		client.abort();
+		const parts: string[] = [];
+		try {
+			while (true) {
+				const { done, value } = await raceStreamRead(
+					reader.read(),
+					client.signal,
+					upstream,
+				);
+				if (done) {
+					return { parts, error: null };
+				}
+				parts.push(value);
+			}
+		} catch (error) {
+			return { parts, error };
+		}
+	}
+
+	test.each([1, 2, 5])(
+		"reads what is held after an abort and ends when the stream hangs (%i steps)",
+		async (steps) => {
+			const upstream = new AbortController();
+			const result = await readAfterAbort(
+				streamOf(["a", "b", "c"], steps, () => {}),
+				upstream,
+			);
+			expect(result.parts).toEqual(["a", "b", "c"]);
+			expect(result.error).toMatchObject({ name: "AbortError" });
+			expect(upstream.signal.aborted).toBe(true);
+		},
+	);
+
+	test("passes on the error or end of the stream after an abort", async () => {
+		const failure = new TypeError("terminated");
+		const failed = streamOf(["a"], 1, (stream) => stream.error(failure));
+		await expect(
+			readAfterAbort(failed, new AbortController()),
+		).resolves.toEqual({ parts: ["a"], error: failure });
+		const ended = streamOf(["a"], 1, (stream) => stream.close());
+		await expect(readAfterAbort(ended, new AbortController())).resolves.toEqual(
+			{
+				parts: ["a"],
+				error: null,
+			},
+		);
+	});
+
+	test("ends a read that waits when the client leaves", async () => {
+		const client = new AbortController();
+		const read = raceStreamRead(
+			new Promise<string>(() => {}),
+			client.signal,
+			new AbortController(),
+		);
+		client.abort();
+		await expect(read).rejects.toMatchObject({ name: "AbortError" });
+	});
+
+	test("reads to the end when cancellation is not supported", async () => {
+		const reader = streamOf(["a", "b"], 2, (stream) => {
+			setTimeout(() => stream.close(), 20);
+		});
+		await expect(readAfterAbort(reader)).resolves.toEqual({
+			parts: ["a", "b"],
+			error: null,
+		});
 	});
 });
