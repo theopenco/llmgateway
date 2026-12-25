@@ -1507,7 +1507,9 @@ export const crmActivity = snakeCase.table(
 		dueAt: timestamp(),
 		completedAt: timestamp(),
 		// Idempotency key for activities created from another record:
-		// `gmail:<messageId>` for mail sent from the CRM, `gcal:<uid>` for
+		// `gmail:<messageId>` for mail sent from the CRM, `gmail-in:<messageId>`
+		// for a matched outreach reply, `resend:<id>` for admin transactional
+		// mail, `gcal:<uid>` for
 		// held meetings, `lead:<submissionId>` for an inquiry's follow-up, so
 		// repeated syncs never duplicate.
 		externalRef: text(),
@@ -1693,8 +1695,17 @@ export const growthTouch = snakeCase.table(
 		// events (bounces, complaints) map back to the prospect.
 		messageId: text(),
 		// Svix id of the Resend webhook delivery that recorded this touch, so a
-		// retried delivery is recorded once.
+		// retried delivery is recorded once, `gmail-reply:<id>` for a reply
+		// matched in a CRM mailbox, or `unconfirmed-send:<id>` for the note on a
+		// growth_send row that got no clear answer.
 		eventId: text(),
+		// CRM mailbox and Gmail thread of a send or reply, so later replies in
+		// that thread match the prospect.
+		mailbox: text(),
+		threadId: text(),
+		// The prospect's address when a send or reply happened; the prospect's
+		// own address may be edited later.
+		contactEmail: text(),
 	},
 	(table) => [
 		index("growth_touch_prospect_id_idx").on(table.prospectId, table.createdAt),
@@ -1708,14 +1719,21 @@ export const growthTouch = snakeCase.table(
 	],
 );
 
-export const GROWTH_SEND_MODES = ["live", "dry_run", "manual"] as const;
+export const GROWTH_SEND_MODES = [
+	"live",
+	"dry_run",
+	"manual",
+	"gmail",
+] as const;
 export type GrowthSendMode = (typeof GROWTH_SEND_MODES)[number];
 
 // Every outreach email: "live" through Resend, "dry_run" recorded without
-// mailing, "manual" sent by hand and logged. It outlives its prospect, so the
+// mailing, "manual" sent by hand and logged, "gmail" sent to an existing CRM
+// lead from a CRM mailbox. It outlives its prospect, so the
 // daily send cap and send totals stay right after a prospect is deleted. A
 // live row is written before Resend is called and holds a slot under the
-// daily cap; messageId is set once Resend accepts the email. createdAt is the
+// daily cap; messageId is set once the email is accepted, or an admin confirms
+// an unclear send. createdAt is the
 // first attempt; attemptedAt the latest, which the cap and totals count by.
 export const growthSend = snakeCase.table(
 	"growth_send",

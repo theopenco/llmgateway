@@ -45,6 +45,15 @@ import {
 	isCreditPurchaseBlockEnabled,
 	isCreditPurchaseBlockForcedByEnv,
 } from "@/lib/credit-purchase-guard.js";
+import { RESEND_SENT_REF } from "@/lib/crm-integrations.js";
+import {
+	CONTACT_ADDRESS,
+	logCrmMail,
+	noteUnconfirmedMail,
+	sendCrmMail,
+	SENT_NOT_LOGGED,
+	sharedMailbox,
+} from "@/lib/crm-mail.js";
 import {
 	EnterpriseSeatLimitError,
 	withEnterpriseSeatsForPromotion,
@@ -58,7 +67,9 @@ import {
 	errorScopeSchema,
 	listIgnoredErrorMatchers,
 } from "@/lib/error-filters.js";
+import { isDefiniteRejection } from "@/lib/growth-mail.js";
 import { buildLogErrorFilter } from "@/lib/log-error-filter.js";
+import { errorClass, withoutAddresses } from "@/lib/log-safe.js";
 import {
 	mappingErrorShapesSchema,
 	mappingErrorWindowSchema,
@@ -87,6 +98,15 @@ import {
 	organizationTimeseriesQuery,
 	organizationTimeseriesSchema,
 } from "@/lib/organization-timeseries.js";
+import {
+	draftShownFromToken,
+	enforceSendGuard,
+	growthProspectsFor,
+	issueDraftToken,
+	resolveOutreachAccounts,
+	sendGuardFields,
+	withOutreachLock,
+} from "@/lib/outreach-guard.js";
 import { managedProviderKeyName } from "@/lib/provider-key-label.js";
 import { PG_INTEGER_MAX } from "@/lib/provider-key-rate-limits.js";
 import { parseReferralBonusPercent } from "@/lib/referral-bonus.js";
@@ -132,6 +152,7 @@ import {
 	getBlockedSignupEmailDomains,
 	setBlockedSignupEmailDomains,
 } from "@/utils/email-domain-blocking.js";
+import { withTimeout } from "@/utils/email.js";
 import {
 	HOURLY_BUCKET_THRESHOLD_MINUTES,
 	fillIdleHistory,
@@ -148,6 +169,7 @@ import { resolveInvoiceBillingDetails } from "@/utils/plan-billing.js";
 import { scrubMessagesBase64 } from "@/utils/scrub-messages-base64.js";
 
 import { getOrgTierQualifyingSpendUsd } from "@llmgateway/actions";
+import { corporateDomain } from "@llmgateway/actions/crm";
 import { logAuditEvent } from "@llmgateway/audit";
 import { publishCreditChanges } from "@llmgateway/cache";
 import {
@@ -9754,10 +9776,10 @@ admin.openapi(manualCreditsRoute, async (c) => {
 			}),
 		);
 	} catch (error) {
-		logger.error(
-			"Invoice email failed (manual payment); credits were added",
-			error as Error,
-		);
+		logger.error("Invoice email failed (manual payment); credits were added", {
+			organizationId: org.id,
+			error: errorClass(error),
+		});
 	}
 
 	return c.json({
@@ -11438,9 +11460,9 @@ admin.openapi(bulkBlockOrganizationsRoute, async (c) => {
 					: error instanceof Error
 						? error.message
 						: "Unknown error";
-			logger.error(
-				`Bulk block failed for organization ${candidate.id}: ${message}`,
-			);
+			logger.error(`Bulk block failed for organization ${candidate.id}`, {
+				error: errorClass(error),
+			});
 			failed.push({ id: candidate.id, name: candidate.name, error: message });
 		}
 	}
@@ -15599,7 +15621,11 @@ const getContactSubmission = createRoute({
 		200: {
 			content: {
 				"application/json": {
-					schema: contactSubmissionSchema.openapi({}),
+					schema: contactSubmissionSchema
+						// Vouches for the inquiry this page shows, and nothing
+						// newer; pass it back on reply.
+						.extend({ draftToken: z.string().nullable() })
+						.openapi({}),
 				},
 			},
 			description: "Single enterprise contact submission.",
@@ -15642,6 +15668,8 @@ admin.openapi(getContactSubmission, async (c) => {
 		...submission,
 		createdAt: submission.createdAt.toISOString(),
 		archivedAt: submission.archivedAt?.toISOString() ?? null,
+		// Vouches for this inquiry, nothing else.
+		draftToken: issueDraftToken([[submission.email, submission.createdAt]]),
 	});
 });
 
@@ -15655,10 +15683,14 @@ const replyContactSubmission = createRoute({
 		body: {
 			content: {
 				"application/json": {
-					schema: z.object({
-						subject: z.string().min(1),
-						body: z.string().min(1),
-					}),
+					schema: z
+						.object({
+							subject: z.string().min(1),
+							body: z.string().min(1),
+							...sendGuardFields,
+						})
+						// No Bcc or other unknown recipient field slips past the guard.
+						.strict(),
 				},
 			},
 		},
@@ -15668,22 +15700,34 @@ const replyContactSubmission = createRoute({
 			content: {
 				"application/json": {
 					schema: z
-						.object({ success: z.boolean(), message: z.string() })
+						.object({
+							success: z.boolean(),
+							message: z.string(),
+							// Set when the reply went out but its CRM feed write failed.
+							warning: z.string().nullable(),
+						})
 						.openapi({}),
 				},
 			},
-			description: "Reply sent or failed.",
+			description:
+				"Reply sent from the shared CRM mailbox and logged on the lead's CRM account.",
 		},
 	},
 });
 
 admin.openapi(replyContactSubmission, async (c) => {
 	const { id } = c.req.valid("param");
-	const { subject, body: emailBody } = c.req.valid("json");
+	const {
+		subject,
+		body: emailBody,
+		draftToken,
+		override,
+	} = c.req.valid("json");
+	const actorEmail = c.get("user")?.email ?? null;
 	const t = tables.enterpriseContactSubmission;
 
 	const rows = await db
-		.select({ email: t.email })
+		.select({ email: t.email, name: t.name })
 		.from(t)
 		.where(eq(t.id, id))
 		.limit(1);
@@ -15692,31 +15736,78 @@ admin.openapi(replyContactSubmission, async (c) => {
 	if (!submission) {
 		throw new HTTPException(404, { message: "Submission not found" });
 	}
+	const email = submission.email.trim().toLowerCase();
 
-	const resend = getResendClient();
-	if (!resend) {
-		return c.json(
-			{ success: false, message: "Email service is not configured." },
-			200,
-		);
+	// A lead is a sales conversation: it goes out from the shared contact@
+	// inbox (Sent copy, thread, CRM feed), never a colleague's mailbox or the
+	// account-email domain.
+	const mailbox = await sharedMailbox(CONTACT_ADDRESS);
+	if (!mailbox) {
+		throw new HTTPException(409, {
+			message: `Connect ${CONTACT_ADDRESS} in CRM settings and share it first: replies to leads go out from that mailbox only.`,
+		});
 	}
+	const shown = draftShownFromToken(draftToken);
+	const accounts = await resolveOutreachAccounts(email);
+	const accountId =
+		accounts[0]?.id ?? corporateDomain(email) ?? `lead:${email}`;
+	const logged = await withOutreachLock(
+		[email],
+		[accountId, ...accounts.map((a) => a.id)],
+		async (renewLock) => {
+			await enforceSendGuard({
+				recipients: [email],
+				accounts,
+				// It answers the lead's own inquiry.
+				purpose: "reply",
+				shown,
+				override,
+				actorEmail,
+				channel: `contact form reply from ${mailbox.accountEmail}`,
+				noteOn: { accountId },
+			});
+			await renewLock();
+			const sent = await sendCrmMail(
+				mailbox,
+				{
+					from: { email: mailbox.accountEmail, name: mailbox.displayName },
+					to: [{ email, name: submission.name }],
+					cc: [],
+					subject,
+					text: emailBody,
+				},
+				{ accountId, authorEmail: actorEmail },
+			);
+			try {
+				await logCrmMail({
+					accountId,
+					mailbox: mailbox.accountEmail,
+					messageId: sent.id,
+					to: [{ email, name: submission.name }],
+					subject,
+					text: emailBody,
+					reply: true,
+					authorEmail: actorEmail,
+				});
+				return true;
+			} catch (error) {
+				// The reply is out; failing the request would invite a resend.
+				logger.error("Contact form reply sent but not logged on its account", {
+					submissionId: id,
+					accountId: withoutAddresses(accountId),
+					messageId: sent.id,
+					error: errorClass(error),
+				});
+				return false;
+			}
+		},
+	);
 
-	const { error } = await resend.emails.send({
-		from: fromEmail,
-		to: [submission.email],
-		replyTo: replyToEmail,
-		subject,
-		text: emailBody,
+	return c.json({
+		success: true,
+		message: "Reply sent successfully.",
+		warning: logged ? null : SENT_NOT_LOGGED,
 	});
-
-	if (error) {
-		return c.json(
-			{ success: false, message: `Failed to send: ${error.message}` },
-			200,
-		);
-	}
-
-	return c.json({ success: true, message: "Reply sent successfully." });
 });
 
 // ── Send Email to Any User ──────────────────────────────────────────────────
@@ -15728,17 +15819,21 @@ const sendEmail = createRoute({
 		body: {
 			content: {
 				"application/json": {
-					schema: z.object({
-						to: z.string().email(),
-						subject: z.string().min(1),
-						body: z.string().min(1),
-						/**
-						 * Admins compose the body, so only they can say what it is.
-						 * "marketing" honours the suppression list and adds an
-						 * unsubscribe footer and headers.
-						 */
-						category: z.enum(["transactional", "marketing"]),
-					}),
+					schema: z
+						.object({
+							to: z.string().email(),
+							subject: z.string().min(1),
+							body: z.string().min(1),
+							/**
+							 * Admins compose the body, so only they can say what it is.
+							 * "marketing" honours the suppression list and adds an
+							 * unsubscribe footer and headers.
+							 */
+							category: z.enum(["transactional", "marketing"]),
+							...sendGuardFields,
+						})
+						// No Bcc or other unknown recipient field slips past the guard.
+						.strict(),
 				},
 			},
 		},
@@ -15748,7 +15843,12 @@ const sendEmail = createRoute({
 			content: {
 				"application/json": {
 					schema: z
-						.object({ success: z.boolean(), message: z.string() })
+						.object({
+							success: z.boolean(),
+							message: z.string(),
+							// Set when the email went out but its CRM feed write failed.
+							warning: z.string().nullable(),
+						})
 						.openapi({}),
 				},
 			},
@@ -15758,48 +15858,184 @@ const sendEmail = createRoute({
 });
 
 admin.openapi(sendEmail, async (c) => {
-	const { to, subject, body: emailBody, category } = c.req.valid("json");
+	const {
+		to,
+		subject,
+		body: emailBody,
+		category,
+		override,
+	} = c.req.valid("json");
+	const actorEmail = c.get("user")?.email ?? null;
 
+	// Leads and Growth prospects hear from sales through the CRM (Gmail) or
+	// Growth (the outreach domain), never account email: an admin can label
+	// any copy "transactional", so the label cannot be what lets it through.
+	const [accounts, prospects] = await Promise.all([
+		resolveOutreachAccounts(to),
+		growthProspectsFor(to),
+	]);
+	const sales = [
+		...accounts
+			.filter((a) => a.stage !== "customer" || category === "marketing")
+			.map((a) => `${a.name} in the CRM`),
+		...prospects.map((p) => `${p.name} in Growth`),
+	];
+	if (sales.length > 0) {
+		throw new HTTPException(409, {
+			message: `${to} is a sales contact (${sales.join(", ")}). Email them from the CRM or Growth, which send through Gmail or the outreach domain, never account email.`,
+		});
+	}
+	// Customers' account email still passes the guard. Anyone else is unknown to
+	// sales (a self-serve user, say), so there is no conversation to guard.
+	if (accounts.length > 0) {
+		return await withOutreachLock(
+			[to],
+			accounts.map((a) => a.id),
+			async (renewLock) => {
+				await enforceSendGuard({
+					recipients: [to],
+					accounts,
+					purpose: "transactional",
+					override,
+					actorEmail,
+					channel: "admin transactional email",
+				});
+				await renewLock();
+				return c.json(
+					await sendAdminEmail({
+						to,
+						subject,
+						emailBody,
+						category,
+						accountIds: accounts.map((a) => a.id),
+						actorEmail,
+					}),
+				);
+			},
+		);
+	}
+	return c.json(
+		await sendAdminEmail({
+			to,
+			subject,
+			emailBody,
+			category,
+			accountIds: [],
+			actorEmail,
+		}),
+	);
+});
+
+const ACCOUNT_EMAIL_TIMEOUT_MS = 15_000;
+
+async function sendAdminEmail(input: {
+	to: string;
+	subject: string;
+	emailBody: string;
+	category: "transactional" | "marketing";
+	accountIds: string[];
+	actorEmail: string | null;
+}): Promise<{ success: boolean; message: string; warning: string | null }> {
+	const { to, subject, emailBody, category, actorEmail } = input;
 	const resend = getResendClient();
 	if (!resend) {
-		return c.json(
-			{ success: false, message: "Email service is not configured." },
-			200,
-		);
+		return {
+			success: false,
+			message: "Email service is not configured.",
+			warning: null,
+		};
 	}
 
 	const isMarketing = category === "marketing";
 	if (isMarketing && (await isEmailSuppressed(to, "marketing"))) {
-		return c.json({
+		return {
 			success: false,
 			message: "Recipient has unsubscribed from marketing email.",
-		});
+			warning: null,
+		};
 	}
 
 	const token = isMarketing
 		? signUnsubscribeToken({ email: to, category: "marketing" })
 		: null;
 
-	const { error } = await resend.emails.send({
-		from: fromEmail,
-		to: [to],
-		replyTo: replyToEmail,
-		subject,
-		text: token
-			? `${emailBody}${renderFooterText("marketing", token)}`
-			: `${emailBody}${renderFooterText("transactional")}`,
-		...(token ? { headers: buildUnsubscribeHeaders(token) } : {}),
+	const { data, error } = await withTimeout(
+		resend.emails.send({
+			from: fromEmail,
+			to: [to],
+			replyTo: replyToEmail,
+			subject,
+			text: token
+				? `${emailBody}${renderFooterText("marketing", token)}`
+				: `${emailBody}${renderFooterText("transactional")}`,
+			...(token ? { headers: buildUnsubscribeHeaders(token) } : {}),
+		}),
+		ACCOUNT_EMAIL_TIMEOUT_MS,
+		"Resend did not respond in time",
+	).catch((error: unknown) => {
+		// No answer at all reads like Resend's own server error: unclear.
+		logger.error("Admin email got no answer from Resend", {
+			error: errorClass(error),
+		});
+		return { data: null, error: null };
 	});
 
-	if (error) {
-		return c.json(
-			{ success: false, message: `Failed to send: ${error.message}` },
-			200,
-		);
+	if (!data) {
+		if (error && isDefiniteRejection(error)) {
+			return {
+				success: false,
+				message: `Failed to send: ${error.message}`,
+				warning: null,
+			};
+		}
+		await noteUnconfirmedMail({
+			accountIds: input.accountIds,
+			from: fromEmail,
+			recipients: [to],
+			subject,
+			text: emailBody,
+			authorEmail: actorEmail,
+		});
+		return {
+			success: false,
+			message:
+				"Resend did not confirm this email, so it may have gone out. Check the Resend logs before sending it again.",
+			warning: null,
+		};
 	}
 
-	return c.json({ success: true, message: "Email sent successfully." });
-});
+	// Logged on the account, so the send guard sees it next time. The email
+	// is out either way; failing the request would invite a resend.
+	try {
+		for (const accountId of input.accountIds) {
+			await db
+				.insert(tables.crmAccount)
+				.values({ id: accountId })
+				.onConflictDoNothing();
+			await db
+				.insert(tables.crmActivity)
+				.values({
+					accountId,
+					kind: "email",
+					subject,
+					body: `Sent from ${fromEmail} (transactional) to ${to}\n\n${emailBody}`,
+					contactEmail: to.toLowerCase(),
+					authorEmail: actorEmail,
+					externalRef: `${RESEND_SENT_REF}${data.id}:${accountId}`,
+				})
+				.onConflictDoNothing();
+		}
+	} catch (error) {
+		logger.error("Admin email sent but not logged on its CRM account", {
+			accountIds: input.accountIds.map(withoutAddresses),
+			messageId: data.id,
+			error: errorClass(error),
+		});
+		return { success: true, message: "Email sent.", warning: SENT_NOT_LOGGED };
+	}
+
+	return { success: true, message: "Email sent successfully.", warning: null };
+}
 
 // ── Chat Support Logs ───────────────────────────────────────────────────────
 

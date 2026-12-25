@@ -16,6 +16,10 @@ import Link from "next/link";
 import { useRef, useState } from "react";
 import { toast } from "sonner";
 
+import {
+	SendGuardOverride,
+	sendBlockedReason,
+} from "@/components/send-guard-override";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -29,6 +33,7 @@ import {
 import { Skeleton } from "@/components/ui/skeleton";
 import { Textarea } from "@/components/ui/textarea";
 import { useUser } from "@/hooks/useUser";
+import { apiErrorMessage } from "@/lib/api-error";
 import { useApi } from "@/lib/fetch-client";
 import {
 	channelLabel,
@@ -41,6 +46,7 @@ import {
 	trackedLink,
 	unfilledVariables,
 } from "@/lib/growth";
+import { mailConfigBlocker } from "@/lib/growth-send-blocker";
 
 import { GrowthLoadError } from "./growth-shell";
 import { StatusPill } from "./growth-status-pill";
@@ -92,7 +98,20 @@ function Composer({
 		null,
 	);
 	const [confirming, setConfirming] = useState<"send" | "next" | null>(null);
+	// Kept for a follow-up "send anyway" after a stale attempt, which needs
+	// both the override and force.
+	const [overrideReason, setOverrideReason] = useState<string | null>(null);
 	const openNextAfterSend = useRef(false);
+	// The token from when this step's draft started: a refused send refetches
+	// the prospect, and a newer token must not clear the draft it refused.
+	const [pinned, setPinned] = useState({
+		step: prospect.sequenceStep,
+		token: detail.draftToken,
+	});
+	if (pinned.step !== prospect.sequenceStep) {
+		setPinned({ step: prospect.sequenceStep, token: detail.draftToken });
+	}
+	const draftToken = pinned.token ?? undefined;
 	const sequence = campaign?.sequence ?? [];
 	const step = sequence[prospect.sequenceStep];
 	const context = {
@@ -108,29 +127,36 @@ function Composer({
 	const body = draft?.body ?? (step ? renderTemplate(step.body, context) : "");
 	const missing = unfilledVariables(`${subject}\n${body}`);
 	const config = mail.data;
-	// A retry of an unresolved attempt reuses the slot it already holds.
-	const limitReached =
-		config?.mode === "live" &&
-		config.sentToday >= config.dailyLimit &&
-		!detail.pendingSend;
+	const viaCrm = detail.sendsFrom === "crm";
 	const sendBlocker = !prospect.contactEmail
 		? "Add a contact email to send."
 		: CLOSED_STATUSES.has(prospect.status)
 			? `This target is ${prospect.status}.`
 			: missing.length > 0
 				? `Fill in before sending: ${missing.join(", ")}`
-				: config?.problem
-					? config.problem
-					: limitReached
-						? `Today's limit of ${config?.dailyLimit} emails is reached.`
-						: null;
+				: config
+					? mailConfigBlocker(config, {
+							viaCrm,
+							holdsSlot: detail.pendingSend,
+						})
+					: null;
 	const log = $api.useMutation("post", "/admin/growth/prospects/{id}/touches", {
 		meta: { errorMessage: "Could not log the email" },
 		onSuccess: async () => {
 			await invalidate();
 			setPersonalization("");
 			setDraft(null);
+			setOverrideReason(null);
+			send.reset();
 			toast.success("Logged. Next follow-up scheduled.");
+		},
+		// Refused when another admin settled the attempt; show where it is now.
+		// Not onError, which would turn off the error toast.
+		onSettled: async (_data, error) => {
+			if (error) {
+				send.reset();
+				await invalidate();
+			}
 		},
 	});
 	const send = $api.useMutation("post", "/admin/growth/prospects/{id}/send", {
@@ -139,11 +165,16 @@ function Composer({
 			await Promise.all([invalidate(), mail.refetch()]);
 			setPersonalization("");
 			setDraft(null);
-			toast.success(
-				result.mode === "live"
-					? `Sent to ${prospect.contactEmail}. Next follow-up scheduled.`
-					: "Dry run: recorded as sent, no email went out.",
-			);
+			setOverrideReason(null);
+			if (result.warning) {
+				toast.warning(result.warning);
+			} else {
+				toast.success(
+					result.mode === "dry_run"
+						? "Dry run: recorded as sent, no email went out."
+						: `Sent to ${prospect.contactEmail}${result.mode === "gmail" ? " from the CRM inbox" : ""}. Next follow-up scheduled.`,
+				);
+			}
 			if (openNextAfterSend.current) {
 				onNext?.();
 			}
@@ -153,10 +184,15 @@ function Composer({
 			await Promise.all([invalidate(), mail.refetch()]);
 		},
 	});
-	const markSent = () =>
+	const markSent = (confirmsAttempt?: string) =>
 		log.mutate({
 			params: { path: { id: prospect.id } },
-			body: { kind: "sent", subject: subject || null, body: body || null },
+			body: {
+				kind: "sent",
+				subject: subject || null,
+				body: body || null,
+				confirmsAttempt,
+			},
 		});
 	const sendNow = (next: boolean) => {
 		if (confirming !== (next ? "next" : "send")) {
@@ -168,15 +204,29 @@ function Composer({
 		openNextAfterSend.current = next;
 		send.mutate({
 			params: { path: { id: prospect.id } },
-			body: { subject, body, step: prospect.sequenceStep + 1 },
+			body: {
+				subject,
+				body,
+				step: prospect.sequenceStep + 1,
+				draftToken,
+			},
 		});
 	};
-	const sendLabel =
-		config?.mode === "dry_run" ? "Send (dry run)" : "Send via Resend";
-	// The API refused to retry an unresolved attempt older than a day; only
-	// the admin can tell whether it went out.
-	const staleAttempt =
-		(send.error as { status?: number } | null)?.status === 428;
+	// A refusal is about the step it was sent for; the target may have moved on.
+	const refusal =
+		send.variables?.body.step === prospect.sequenceStep + 1 ? send.error : null;
+	// The send guard refused: it names why, and an admin may override.
+	const blocked = sendBlockedReason(refusal);
+	// Companies already in the CRM hear from the shared Gmail inbox.
+	const sendLabel = viaCrm
+		? "Send from CRM inbox"
+		: config?.mode === "dry_run"
+			? "Send (dry run)"
+			: "Send via Resend";
+	// This send, or an earlier one at this step, got no clear answer; only the
+	// admin can tell whether it went out.
+	const unconfirmed =
+		refusal && "attemptId" in refusal && refusal.attemptId ? refusal : null;
 
 	if (!step) {
 		return (
@@ -191,7 +241,7 @@ function Composer({
 					variant="outline"
 					className="self-start"
 					disabled={log.isPending}
-					onClick={markSent}
+					onClick={() => markSent()}
 				>
 					<Send className="mr-1.5 h-4 w-4" /> Log outreach
 				</Button>
@@ -261,12 +311,15 @@ function Composer({
 				<p className="text-[11px] text-muted-foreground">
 					An unsubscribe link and our postal address are added below the
 					signature when sent.
+					{viaCrm
+						? " It goes out from the shared CRM inbox and is logged on the CRM account."
+						: ""}
 				</p>
 			</div>
 			{config ? (
 				<p className="text-xs text-muted-foreground">
 					{config.mode === "live"
-						? `From ${config.from} · replies to ${config.replyTo ?? "you"} · ${config.sentToday}/${config.dailyLimit} sent today`
+						? `From ${viaCrm ? "the shared CRM inbox" : config.from} · replies to ${config.replyTo ?? "you"} · ${config.sentToday}/${config.dailyLimit} sent today`
 						: "Dry run: GROWTH_RESEND_API_KEY is not set, so sends are recorded but no email goes out."}
 				</p>
 			) : null}
@@ -275,16 +328,40 @@ function Composer({
 					{sendBlocker}
 				</p>
 			) : null}
-			{staleAttempt ? (
+			{blocked ? (
+				<SendGuardOverride
+					reason={blocked}
+					pending={send.isPending}
+					onOverride={(reason) => {
+						setOverrideReason(reason);
+						send.mutate({
+							params: { path: { id: prospect.id } },
+							body: {
+								subject,
+								body,
+								step: prospect.sequenceStep + 1,
+								draftToken,
+								override: { reason },
+							},
+						});
+					}}
+				/>
+			) : null}
+			{unconfirmed ? (
 				<div className="flex flex-wrap items-center gap-2 rounded-md border border-amber-500/40 bg-amber-500/5 p-2 text-xs">
-					<span className="min-w-0 flex-1">
-						An earlier attempt at this step, over a day ago, may have gone out.
-						Check the Resend logs before sending it again.
-					</span>
+					<span className="min-w-0 flex-1 basis-60">{unconfirmed.message}</span>
+					<Button
+						size="sm"
+						variant="outline"
+						disabled={log.isPending || send.isPending}
+						onClick={() => markSent(unconfirmed.attemptId)}
+					>
+						It went out
+					</Button>
 					<Button
 						size="sm"
 						variant="destructive"
-						disabled={send.isPending}
+						disabled={log.isPending || send.isPending}
 						onClick={() =>
 							send.mutate({
 								params: { path: { id: prospect.id } },
@@ -292,7 +369,11 @@ function Composer({
 									subject,
 									body,
 									step: prospect.sequenceStep + 1,
-									force: true,
+									draftToken,
+									replacesAttempt: unconfirmed.attemptId,
+									override: overrideReason
+										? { reason: overrideReason }
+										: undefined,
 								},
 							})
 						}
@@ -300,6 +381,11 @@ function Composer({
 						Send anyway
 					</Button>
 				</div>
+			) : null}
+			{refusal && !blocked && !unconfirmed ? (
+				<p role="alert" className="text-xs text-destructive">
+					{apiErrorMessage(refusal, "Could not send the email")}
+				</p>
 			) : null}
 			<div className="flex flex-wrap gap-2">
 				<Button
@@ -352,7 +438,7 @@ function Composer({
 					size="sm"
 					variant="ghost"
 					disabled={log.isPending}
-					onClick={markSent}
+					onClick={() => markSent()}
 				>
 					Mark as sent elsewhere
 				</Button>
