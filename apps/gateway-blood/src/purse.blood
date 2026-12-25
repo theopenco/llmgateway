@@ -22,8 +22,9 @@ pub struct Purse {
     /// When the time of the step is up, if it has one.
     priv until_ns: u64 = 0,
     priv turns_left: u64 = 0,
-    /// How often the platform's keys were read to choose this one.
+    /// How often the platform's keys were read to choose this one, and those whose caps were looked at.
     priv looks: u64 = 0,
+    priv weighed: Vec<str> = [],
     /// The caps being looked at, in the order they were asked for, and how many answers are in.
     priv windows: Vec<(str, gateway.credentials.Window)> = [],
     priv answered: u64 = 0,
@@ -208,6 +209,19 @@ pub fn ask_windows(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u
     true
 }
 
+/// Asks for the caps of the platform's keys, without those in `failed`. The look between the first and the last only
+/// does so for a key that was not there before.
+priv fn weigh(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, failed: Vec<str>) -> bool {
+    let rows = managed_of(r, c, failed)
+    if !c.purse.known {
+        let is_new = rows.any { row => !c.purse.weighed.contains(row.id) }
+        if c.purse.looks > 1 && c.purse.looks < LAST_LOOK && !is_new { return false }
+        c.purse.weighed = []
+        for row in rows { c.purse.weighed.push(row.id.clone()) }
+    }
+    ask_windows(mut r, mut c, f, rows, gateway.attempt.model_of(r, c), .All, true)
+}
+
 /// Redis answers in the order it was asked.
 priv fn take_window(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, tape: redis.RespTape, root: u64) {
     let .Some(held) = c.purse.windows.get_cloned(c.purse.answered) else { return }
@@ -351,6 +365,7 @@ priv fn ask_own_keys(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f:
 
 priv fn ask_platform_keys(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, step: gateway.chat.Step) {
     c.purse.looks = 0
+    c.purse.weighed = []
     look_again(mut r, mut c, f, step)
 }
 
@@ -397,12 +412,12 @@ pub fn advance(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) 
         .SpendCaps => after_caps(mut r, mut c, f),
         .PlatformKeys => {
             if c.purse.first.is_empty() { c.purse.first = gateway.attempt.provider_of(r, c) }
-            if ask_windows(mut r, mut c, f, managed_of(r, c, []), gateway.attempt.model_of(r, c), .All, true) { return }
+            if weigh(mut r, mut c, f, []) { return }
             c.purse.turns_left = MOST_TURNS
             take_platform_key(mut r, mut c, f)
         },
         .PlatformKeysAgain => {
-            if c.purse.looks == LAST_LOOK && ask_windows(mut r, mut c, f, managed_of(r, c, []), gateway.attempt.model_of(r, c), .All, true) { return }
+            if weigh(mut r, mut c, f, []) { return }
             take_platform_key(mut r, mut c, f)
         },
         .Turn => {
@@ -484,12 +499,12 @@ pub fn advance(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) 
             found_again(mut r, mut c, f)
         },
         .RetryPlatform => {
-            if ask_windows(mut r, mut c, f, managed_of(r, c, failed_ids(r, c)), gateway.attempt.model_of(r, c), .All, true) { return }
+            if weigh(mut r, mut c, f, failed_ids(r, c)) { return }
             c.purse.turns_left = MOST_TURNS
             take_platform_key_again(mut r, mut c, f)
         },
         .RetryPlatformAgain => {
-            if c.purse.looks == LAST_LOOK && ask_windows(mut r, mut c, f, managed_of(r, c, failed_ids(r, c)), gateway.attempt.model_of(r, c), .All, true) { return }
+            if weigh(mut r, mut c, f, failed_ids(r, c)) { return }
             take_platform_key_again(mut r, mut c, f)
         },
         .RetryTurn => {
