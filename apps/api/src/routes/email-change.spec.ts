@@ -632,10 +632,13 @@ describe("email change confirmation", () => {
 			if (environment === "production") {
 				vi.stubEnv("RESEND_API_KEY", "test");
 			}
+			// Production refuses reserved domains such as example.com.
+			const email =
+				environment === "production"
+					? `changed-${Date.now()}@llmgateway.io`
+					: newEmail;
 			try {
-				expect((await patch({ email: newEmail, currentPassword })).status).toBe(
-					200,
-				);
+				expect((await patch({ email, currentPassword })).status).toBe(200);
 				const files = await readdir(directory);
 				if (environment === "production") {
 					expect(files).toHaveLength(0);
@@ -645,7 +648,7 @@ describe("email change confirmation", () => {
 					expect((await stat(path)).mode & 0o777).toBe(0o600);
 					const url = new URL((await readFile(path, "utf8")).trim());
 					expect((await confirm(url.hash.slice(1))).status).toBe(200);
-					expect((await storedUser())?.email).toBe(newEmail);
+					expect((await storedUser())?.email).toBe(email);
 				}
 			} finally {
 				await rm(directory, { recursive: true, force: true });
