@@ -463,9 +463,9 @@ stripeRoutes.openapi(webhookHandler, async (c) => {
 		});
 	}
 
-	try {
-		const body = await c.req.raw.text();
+	const body = await c.req.raw.text();
 
+	try {
 		// Verify against the live secret first, then the sandbox secret. Stripe
 		// signs test-mode events (from LLM SDK test secret keys topping up via the
 		// sandbox) with STRIPE_WEBHOOK_SECRET_TEST, delivered to the same endpoint.

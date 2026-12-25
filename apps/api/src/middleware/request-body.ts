@@ -88,7 +88,7 @@ export const requestBodyMiddleware: MiddlewareHandler<ServerTypes> = async (
 	if (!isStripeWebhook && raw.url.includes("%00")) {
 		throw new HTTPException(400, { message: NUL_CHARACTER_MESSAGE });
 	}
-	if (!raw.body) {
+	if (raw.method === "GET" || raw.method === "HEAD" || !raw.body) {
 		return await next();
 	}
 
@@ -131,8 +131,7 @@ export const requestBodyMiddleware: MiddlewareHandler<ServerTypes> = async (
 	);
 	c.req.raw = new Request(raw, { body, duplex: "half" } as RequestInit);
 	await next();
-	// Already the answer if the route let the failed read through.
-	if (refusal && c.error !== refusal) {
+	if (refusal) {
 		throw refusal;
 	}
 };

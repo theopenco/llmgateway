@@ -1,5 +1,5 @@
 import { Hono } from "hono";
-import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { app } from "@/index.js";
 import {
@@ -11,6 +11,7 @@ import {
 import { createTestUser, deleteAll } from "@/testing.js";
 
 import { db } from "@llmgateway/db";
+import { logger } from "@llmgateway/logger";
 import { NUL_CHARACTER_MESSAGE } from "@llmgateway/shared";
 
 import type { ServerTypes } from "@/vars.js";
@@ -23,6 +24,7 @@ describe("request bodies", () => {
 	});
 
 	afterEach(async () => {
+		vi.restoreAllMocks();
 		await deleteAll();
 	});
 
@@ -86,17 +88,23 @@ describe("request bodies", () => {
 		expect(read).toBeLessThan(8 * 1024 * 1024);
 	});
 
-	test.each([
-		"/auth/sign-up/email",
-		"/beacon",
-		"/public/contact/enterprise",
-		"/stripe/webhook",
-	])("%s reads 1 MiB without a session", async (path) => {
-		const { status, read } = await readBeforeAnswer(path, {
+	test.each(["/auth/sign-up/email", "/beacon", "/public/contact/enterprise"])(
+		"%s reads 1 MiB without a session",
+		async (path) => {
+			const { status, read } = await readBeforeAnswer(path);
+			expect(status).toBe(413);
+			expect(read - MAX_BODY_BYTES_SIGNED_OUT).toBeLessThan(256 * 1024);
+		},
+	);
+
+	test("a Stripe event that is too large raises no error alert", async () => {
+		const error = vi.spyOn(logger, "error");
+		const { status, read } = await readBeforeAnswer("/stripe/webhook", {
 			"stripe-signature": "t=1,v1=a",
 		});
 		expect(status).toBe(413);
 		expect(read - MAX_BODY_BYTES_SIGNED_OUT).toBeLessThan(256 * 1024);
+		expect(error).not.toHaveBeenCalled();
 	});
 
 	test("a signed-in user sends up to 100 MiB", async () => {
