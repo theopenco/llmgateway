@@ -1124,6 +1124,20 @@ export const PrimeIntellectIcon: React.FC<React.SVGProps<SVGSVGElement>> = (
 		<path d="M55.13 131.3c-1.07 7.15 1.66 13.27 12.83 13.19 9.53-.4 20.33-6.17 30.88-13.55 6.96-4.88 12.98-10.03 16.89-17.63 2.87-5.59 1.4-10.07-2.94-14-1.9-1.72-3.73-1.91-5.86.17-7.59 7.43-17.03 11.48-26.72 15.55-2.48 1.04-5.29 1.56-8.12 2.09-7.55 1.39-15.25 2.8-16.96 14.17" />
 	</svg>
 );
+export const QuiverIcon: React.FC<React.SVGProps<SVGSVGElement>> = (props) => (
+	<svg
+		xmlns="http://www.w3.org/2000/svg"
+		viewBox="0 0 325 325"
+		fill="currentColor"
+		{...props}
+	>
+		<path
+			fillRule="evenodd"
+			clipRule="evenodd"
+			d="M162.184 0C251.755 0 324.366 72.6125 324.366 162.184V324.366H162.184C72.6125 324.366 0 251.755 0 162.184C0 72.6123 72.6123 0 162.184 0ZM86.7959 77.1211C80.8505 75.1287 75.191 80.7986 77.1943 86.7402L143.065 282.081C145.811 290.223 157.844 288.249 157.844 279.656V157.267H279.43C288.03 157.266 289.995 145.217 281.84 142.484L86.7959 77.1211Z"
+		/>
+	</svg>
+);
 export const CohereIcon: React.FC<React.SVGProps<SVGSVGElement>> = (props) => (
 	<svg
 		xmlns="http://www.w3.org/2000/svg"
@@ -1310,17 +1324,6 @@ export const NvidiaIcon: React.FC<React.SVGProps<SVGSVGElement>> = (props) => (
 	</svg>
 );
 
-export const RunpodIcon: React.FC<React.SVGProps<SVGSVGElement>> = (props) => (
-	<svg {...props} xmlns="http://www.w3.org/2000/svg" viewBox="0 0 195 206">
-		<path
-			fill="currentColor"
-			fillRule="evenodd"
-			clipRule="evenodd"
-			d="M170.04 163.76C180.216 157.899 186.485 147.067 186.485 135.344L186.485 70.656C186.485 58.9334 180.216 48.1013 170.04 42.24L113.887 9.89597C103.71 4.03467 91.1731 4.03468 80.997 9.89598L24.8432 42.24C14.6671 48.1013 8.39844 58.9334 8.39844 70.656L8.39844 135.344C8.39844 147.067 14.6672 157.899 24.8432 163.76L80.997 196.104C91.1731 201.965 103.711 201.965 113.887 196.104L170.04 163.76ZM170.04 135.344C170.04 141.205 166.906 146.621 161.818 149.552L132.428 166.48C129.838 167.972 128.543 168.718 127.48 168.607C126.553 168.51 125.711 168.025 125.163 167.272C124.535 166.41 124.535 164.918 124.535 161.934L124.535 128.078C124.535 122.217 127.669 116.801 132.757 113.87L148.493 104.806C150.654 103.562 151.734 102.939 152.52 102.068C153.214 101.298 153.739 100.39 154.058 99.404C154.42 98.2895 154.418 97.0449 154.413 94.5556L154.412 93.8078C154.405 90.0844 154.402 88.2227 153.616 87.1465C152.931 86.2077 151.879 85.6029 150.721 85.4821C149.393 85.3436 147.777 86.2745 144.545 88.1362L124.535 99.662C114.359 105.523 108.09 116.355 108.09 128.078V177.704C108.09 179.434 107.165 181.031 105.664 181.896C100.576 184.827 94.3074 184.827 89.2194 181.896L33.0656 149.552C27.9776 146.621 24.8432 141.205 24.8432 135.344L24.8432 102.001C24.8432 99.0167 24.8432 97.5248 25.4713 96.6622C26.0192 95.9099 26.8613 95.4249 27.7883 95.3277C28.8511 95.2162 30.1462 95.9621 32.7366 97.454L61.518 114.031C66.6059 116.961 69.7403 122.378 69.7403 128.239L69.7403 145.503C69.7403 147.992 69.7403 149.237 70.1037 150.35C70.4253 151.336 70.9512 152.243 71.6472 153.012C72.4339 153.881 73.5155 154.502 75.6786 155.743L76.3283 156.115C79.5638 157.971 81.1816 158.9 82.5087 158.759C83.6663 158.636 84.7175 158.029 85.4012 157.089C86.1851 156.012 86.1851 154.15 86.1851 150.426L86.1851 128.239C86.1851 116.516 79.9164 105.684 69.7403 99.8227L27.7149 75.6181C25.9379 74.5947 24.8432 72.7031 24.8432 70.656C24.8432 64.7947 27.9775 59.3786 33.0656 56.448L89.2194 24.104C94.3074 21.1733 100.576 21.1733 105.664 24.104L134.734 40.8481C137.325 42.3402 138.62 43.0862 139.055 44.0601C139.434 44.9096 139.434 45.8798 139.055 46.7293C138.62 47.7032 137.325 48.4492 134.734 49.9413L105.21 66.9473C100.121 69.8779 93.8528 69.8779 88.7647 66.9473L72.2226 57.4192C70.576 56.4708 69.7527 55.9965 68.8765 55.8061C68.1011 55.6376 67.2992 55.6309 66.5211 55.7864C65.6419 55.962 64.8107 56.4224 63.1483 57.343L61.0974 58.4789C57.7726 60.3202 56.1103 61.2409 55.5478 62.4623C55.0574 63.5273 55.0471 64.7507 55.5195 65.8238C56.0613 67.0545 57.7079 68.0029 61.0011 69.8997L80.5424 81.1553C90.7184 87.0166 103.256 87.0166 113.432 81.1553L156.327 56.448C158.026 55.4695 160.119 55.4695 161.818 56.448C166.906 59.3786 170.04 64.7947 170.04 70.656V135.344Z"
-		/>
-	</svg>
-);
-
 // The TypeSafe AI mark, used for both the `typesafe` provider and the
 // `typesafe` model family. Extracted from TypeSafe AI's wordmark; the box is
 // squared up around the glyph's 98.82x144 bounds so it centres in a square slot.
@@ -1401,7 +1404,6 @@ export const ProviderIcons = {
 	deepinfra: DeepInfraIcon,
 	sakana: SakanaIcon,
 	fireworks: FireworksIcon,
-	runpod: RunpodIcon,
 	baidu: BaiduIcon,
 	atria: AtriaIcon,
 	tencent: TencentCloudIcon,
@@ -1409,6 +1411,7 @@ export const ProviderIcons = {
 	cloudflare: CloudflareIcon,
 	hetzner: HetznerIcon,
 	"prime-intellect": PrimeIntellectIcon,
+	quiver: QuiverIcon,
 	cohere: CohereIcon,
 	"fal-ai": FalIcon,
 } as const;
@@ -1488,7 +1491,6 @@ const bundledProviderLogos: Partial<
 	deepinfra: ProviderIcons.deepinfra,
 	sakana: ProviderIcons.sakana,
 	fireworks: ProviderIcons.fireworks,
-	runpod: ProviderIcons.runpod,
 	baidu: ProviderIcons.baidu,
 	atria: ProviderIcons.atria,
 	tencent: ProviderIcons.tencent,
@@ -1496,6 +1498,7 @@ const bundledProviderLogos: Partial<
 	cloudflare: ProviderIcons.cloudflare,
 	hetzner: ProviderIcons.hetzner,
 	"prime-intellect": ProviderIcons["prime-intellect"],
+	quiver: ProviderIcons.quiver,
 	cohere: ProviderIcons.cohere,
 	"fal-ai": ProviderIcons["fal-ai"],
 };
@@ -1545,6 +1548,7 @@ export const ModelFamilyIcons: Record<
 	atlascloud: AtlasCloudIcon,
 	"black-forest-labs": BlackForestLabsIcon,
 	bytedance: BytedanceIcon,
+	cloudflare: CloudflareIcon,
 	deepseek: DeepseekIcon,
 	elevenlabs: ElevenLabsIcon,
 	google: GeminiIcon,
@@ -1556,6 +1560,7 @@ export const ModelFamilyIcons: Record<
 	nvidia: NvidiaIcon,
 	openai: OpenAIIcon,
 	perplexity: PerplexityIcon,
+	quiver: QuiverIcon,
 	sakana: SakanaIcon,
 	tencent: TencentCloudIcon,
 	typesafe: TypeSafeIcon,
@@ -1583,7 +1588,6 @@ export const iconAspectRatios = new Map<
 	[GroqIcon, 200.18 / 69.76],
 	[InferenceNetIcon, 256 / 235.039],
 	[MistralIcon, 41 / 29],
-	[RunpodIcon, 195 / 206],
 	[XAIIcon, 759 / 290.2],
 	[ZaiIcon, 161 / 129],
 ]);

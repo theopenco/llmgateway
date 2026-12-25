@@ -191,6 +191,110 @@ test("uses active connectors and the selected project's key", async () => {
 	);
 });
 
+test("instructions travel inside the first question", async () => {
+	jest.mocked(client.GET).mockResolvedValue({
+		data: {
+			connectors: [
+				{ id: "gmail", available: true, connected: true, enabled: true },
+			],
+		},
+		response: new Response(),
+	});
+	jest
+		.mocked(client.POST)
+		.mockResolvedValue({ data: "", response: new Response() });
+	const text = (value: string) => ({ type: "text", text: value });
+	await generateLoungeReply({
+		projectId: "project",
+		model: "auto",
+		messages: [
+			{ id: "system", role: "system", parts: [text("Skill: Short answers")] },
+			{ id: "one", role: "user", parts: [text("Hi")] },
+			{ id: "two", role: "assistant", parts: [text("Hello")] },
+			{ id: "three", role: "user", parts: [text("Any mail?")] },
+		],
+		settings: { systemPrompt: "", reasoningEffort: "auto", webSearch: false },
+		signal: new AbortController().signal,
+		onReply: jest.fn(),
+	});
+	expect(client.POST).toHaveBeenCalledWith(
+		"/lounge/chat",
+		expect.objectContaining({
+			body: expect.objectContaining({
+				messages: [
+					{
+						id: "one",
+						role: "user",
+						parts: [
+							text("Follow these instructions in every reply:"),
+							text("Skill: Short answers"),
+							text("Hi"),
+						],
+					},
+					{ id: "two", role: "assistant", parts: [text("Hello")] },
+					{ id: "three", role: "user", parts: [text("Any mail?")] },
+				],
+			}),
+		}),
+	);
+});
+
+describe("a key renewed by another device", () => {
+	const refused = new Error(
+		"The model could not complete this response. Please try again.",
+	);
+	const turn = () =>
+		generateLoungeReply({
+			projectId: "project",
+			model: "auto",
+			messages: [
+				{ id: "user", role: "user", parts: [{ type: "text", text: "Hi" }] },
+			],
+			plainMessages: [{ role: "user", content: "Hi" }],
+			settings: { systemPrompt: "", reasoningEffort: "auto", webSearch: false },
+			signal: new AbortController().signal,
+			onReply: jest.fn(),
+		});
+	const keysSent = () =>
+		(jest.mocked(client.POST).mock.calls as unknown[][]).map(
+			(call) =>
+				(call[1] as { headers: Record<string, string> }).headers[
+					"x-llmgateway-key"
+				],
+		);
+	beforeEach(() => {
+		jest.mocked(client.GET).mockResolvedValue({
+			data: {
+				connectors: [
+					{ id: "gmail", available: true, connected: true, enabled: true },
+				],
+			},
+			response: new Response(),
+		});
+		jest.mocked(client.POST).mockReset();
+	});
+
+	test("sends the turn once more with the new one", async () => {
+		jest
+			.mocked(ensureGatewayKey)
+			.mockResolvedValueOnce("fixture-original")
+			.mockResolvedValueOnce("fixture-renewed");
+		jest
+			.mocked(client.POST)
+			.mockRejectedValueOnce(refused)
+			.mockResolvedValueOnce({ data: "", response: new Response() });
+		await turn();
+		expect(keysSent()).toEqual(["fixture-original", "fixture-renewed"]);
+	});
+
+	test("does not repeat a failure that has another cause", async () => {
+		jest.mocked(client.POST).mockRejectedValueOnce(refused);
+		const reply = await turn();
+		expect(keysSent()).toEqual(["test-token"]);
+		expect(reply.error).toBe(refused);
+	});
+});
+
 test("an interruption after reasoning is not replayed as assistant text", () => {
 	const stream = new LoungeReplyStream("auto");
 	stream.consume(

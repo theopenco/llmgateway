@@ -17,7 +17,9 @@ const credential = vi.hoisted(() => ({
 	resolve: vi.fn(),
 }));
 vi.mock("./content-filter-credential.js", () => ({
+	countInternalCall: vi.fn(),
 	hasContentFilterCredential: credential.has,
+	reportContentFilterCredentialResult: vi.fn(),
 	resolveContentFilterCredential: credential.resolve,
 }));
 
@@ -294,6 +296,7 @@ describe("runInternalWebSearch", () => {
 				user_location: { type: "approximate", country: "de" },
 			},
 			"req",
+			"org-id",
 		);
 
 		const body = JSON.parse(fetchMock.mock.calls[0][1].body);
@@ -338,6 +341,7 @@ describe("runInternalWebSearch", () => {
 				user_location: { type: "approximate", country: "us" },
 			},
 			"req",
+			"org-id",
 		);
 
 		const [url, init] = fetchMock.mock.calls[0];
@@ -366,7 +370,13 @@ describe("runInternalWebSearch", () => {
 		vi.stubGlobal("fetch", fetchMock);
 
 		await expect(
-			runInternalWebSearch("exa", ["q"], { type: "web_search" }, "req"),
+			runInternalWebSearch(
+				"exa",
+				["q"],
+				{ type: "web_search" },
+				"req",
+				"org-id",
+			),
 		).resolves.toBeNull();
 		expect(fetchMock).toHaveBeenCalledTimes(2);
 	});
@@ -388,10 +398,12 @@ describe("runInternalWebSearch", () => {
 			["q"],
 			{ type: "web_search" },
 			"req",
+			"org-id",
 		);
 
-		expect(credential.has).toHaveBeenCalledWith("perplexity");
+		expect(credential.has).toHaveBeenCalledWith("perplexity", "org-id");
 		expect(credential.resolve.mock.calls[0][1]).toBe("/search");
+		expect(credential.resolve.mock.calls[0][3]).toBe("org-id");
 		expect(fetchMock.mock.calls[0][0]).toBe("https://proxy.example.com/search");
 		expect(fetchMock.mock.calls[0][1].headers.authorization).toBe(
 			"Bearer platform",
@@ -406,7 +418,13 @@ describe("runInternalWebSearch", () => {
 		vi.stubGlobal("fetch", fetchMock);
 
 		await expect(
-			runInternalWebSearch("perplexity", ["q"], { type: "web_search" }, "req"),
+			runInternalWebSearch(
+				"perplexity",
+				["q"],
+				{ type: "web_search" },
+				"req",
+				"org-id",
+			),
 		).resolves.toBeNull();
 		expect(fetchMock).not.toHaveBeenCalled();
 	});
@@ -417,7 +435,13 @@ describe("runInternalWebSearch", () => {
 		vi.stubGlobal("fetch", fetchMock);
 
 		await expect(
-			runInternalWebSearch("exa", ["q"], { type: "web_search" }, "req"),
+			runInternalWebSearch(
+				"exa",
+				["q"],
+				{ type: "web_search" },
+				"req",
+				"org-id",
+			),
 		).resolves.toBeNull();
 		expect(fetchMock).not.toHaveBeenCalled();
 	});

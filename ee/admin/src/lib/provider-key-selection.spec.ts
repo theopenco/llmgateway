@@ -23,6 +23,34 @@ describe("provider key selection positions", () => {
 			["c", 3],
 		]);
 	});
+	test("gives an internal-only key no position among customer keys", () => {
+		expect(
+			Array.from(
+				providerKeySelectionPositions([
+					{ ...key("a"), trafficScope: "internal" },
+					{ ...key("b"), trafficScope: "all" },
+					{ ...key("c"), trafficScope: "customer" },
+				]),
+			),
+		).toEqual([
+			["a", 1],
+			["b", 1],
+			["c", 2],
+		]);
+	});
+	test("does not pool round-robin keys that serve different kinds", () => {
+		const keys = [
+			{ ...key("a", "round_robin"), audience: ["default", "enterprise"] },
+			{ ...key("b", "ordered", "plans"), audience: ["plans"] },
+			{ ...key("c", "round_robin"), audience: ["default", "plans"] },
+		];
+		// Moving c next to a would put it ahead of b for plans.
+		expect(providerKeySelectionOrder(keys).map(({ id }) => id)).toEqual([
+			"a",
+			"b",
+			"c",
+		]);
+	});
 	test("pools nonadjacent round-robin members at the earliest member", () => {
 		expect(
 			Array.from(

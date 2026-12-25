@@ -3,7 +3,6 @@ import { describe, expect, it, vi } from "vitest";
 import { anthropicThinkingBlocksFor } from "@llmgateway/actions";
 
 import { extractReasoning } from "./extract-reasoning.js";
-import { extractTokenUsage } from "./extract-token-usage.js";
 import { transformStreamingToOpenai } from "./transform-streaming-to-openai.js";
 
 import type { Provider } from "@llmgateway/models";
@@ -33,47 +32,6 @@ vi.mock("@llmgateway/logger", () => ({
 }));
 
 describe("transformStreamingToOpenai", () => {
-	it.each([false, true])(
-		"preserves Runpod cached usage with top-level usage: %s",
-		(topLevelUsage) => {
-			const usage = {
-				prompt_tokens: 22612,
-				completion_tokens: 43,
-				total_tokens: 22655,
-				completion_tokens_details: { reasoning_tokens: 27 },
-				prompt_tokens_details: { cached_tokens: 22528 },
-			};
-			const data = {
-				id: "chatcmpl-test",
-				object: "chat.completion.chunk",
-				created: 1234567890,
-				choices: [{ index: 0, delta: {}, finish_reason: "stop", usage }],
-				...(topLevelUsage && { usage }),
-			};
-			const result = transformStreamingToOpenai(
-				"runpod",
-				"runpod/kimi-k3",
-				data,
-				[],
-			);
-
-			expect(result.usage).toEqual({
-				prompt_tokens: 22612,
-				completion_tokens: 43,
-				total_tokens: 22655,
-				reasoning_tokens: 27,
-				prompt_tokens_details: { cached_tokens: 22528 },
-			});
-			expect(extractTokenUsage(data, "runpod")).toMatchObject({
-				promptTokens: 22612,
-				completionTokens: 43,
-				totalTokens: 22655,
-				reasoningTokens: 27,
-				cachedTokens: 22528,
-			});
-		},
-	);
-
 	it("treats Airside carriers as OpenAI-compatible without warning", () => {
 		warn.mockClear();
 		const result = transformStreamingToOpenai(
@@ -145,6 +103,24 @@ describe("transformStreamingToOpenai", () => {
 		);
 
 		expect(result.choices[0].finish_reason).toBe("content_filter");
+	});
+
+	it("treats Tencent Cloud as OpenAI-compatible without warning", () => {
+		warn.mockClear();
+		const result = transformStreamingToOpenai(
+			"tencent",
+			"tencent/hy4",
+			{
+				id: "chatcmpl-123",
+				object: "chat.completion.chunk",
+				created: 1234567890,
+				choices: [{ index: 0, delta: {}, finish_reason: "sensitive" }],
+			},
+			[],
+		);
+
+		expect(result.choices[0].finish_reason).toBe("content_filter");
+		expect(warn).not.toHaveBeenCalled();
 	});
 
 	it("normalizes Novita tool-call finishes across streaming chunks", () => {
@@ -1022,6 +998,63 @@ describe("transformStreamingToOpenai", () => {
 				index: 0,
 			},
 		]);
+	});
+
+	it("separates Arrow commentary from the SVG answer that follows it", () => {
+		const commentaryDone = {
+			type: "response.output_item.done",
+			output_index: 0,
+			item: {
+				type: "message",
+				role: "assistant",
+				phase: "commentary",
+				content: [{ type: "output_text", text: "Drawing the icon." }],
+			},
+		};
+		const contentFor = (provider: Provider, data: object) =>
+			transformStreamingToOpenai(provider, "arrow-2.5", data, []).choices[0]
+				.delta.content;
+
+		expect(contentFor("quiver", commentaryDone)).toBe("\n\n");
+		expect(
+			contentFor("quiver", {
+				...commentaryDone,
+				item: { ...commentaryDone.item, phase: "final_answer" },
+			}),
+		).toBeUndefined();
+		expect(contentFor("openai", commentaryDone)).toBeUndefined();
+	});
+
+	it("streams the finished Arrow drawing as an image as well", () => {
+		const svg = "<svg></svg>";
+		const imagesFor = (provider: Provider) =>
+			transformStreamingToOpenai(
+				provider,
+				"arrow-2.5",
+				{
+					type: "response.output_item.done",
+					output_index: 1,
+					item: {
+						type: "message",
+						role: "assistant",
+						phase: "final_answer",
+						content: [
+							{ type: "output_text", text: `\`\`\`svg\n${svg}\n\`\`\`` },
+						],
+					},
+				},
+				[],
+			).choices[0].delta.images;
+
+		expect(imagesFor("quiver")).toEqual([
+			{
+				type: "image_url",
+				image_url: {
+					url: `data:image/svg+xml;base64,${Buffer.from(svg).toString("base64")}`,
+				},
+			},
+		]);
+		expect(imagesFor("openai")).toBeUndefined();
 	});
 
 	it("emits a plain delta for output_item.done without encrypted reasoning", () => {

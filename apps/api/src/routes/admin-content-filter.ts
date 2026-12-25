@@ -3,6 +3,19 @@ import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
 import {
+	coverageSchema,
+	gapRanking,
+	loadMainFailures,
+	loadVerdictBreakdown,
+	mainFailureSchema,
+	RATE_MIN_SAMPLED,
+	shadowSchema,
+	sumCoverage,
+	toCoverage,
+	topCategories,
+	verdictColumns,
+} from "@/lib/content-filter-coverage.js";
+import {
 	getBucketUnitForWindow,
 	getWindowBucketTimestamps,
 	tokenWindowSchema,
@@ -43,7 +56,8 @@ export const adminContentFilter = new OpenAPIHono<ServerTypes>();
 adminContentFilter.use("/*", adminMiddleware);
 
 const violationsWindowSchema = z.enum(["24h", "7d", "30d"]);
-const violationsSortSchema = z.enum(["violations", "rate"]);
+const violationsSortSchema = z.enum(["violations", "rate", "failed", "shadow"]);
+const focusSortSchema = z.enum(["rate", "failed", "shadow"]);
 
 const WINDOW_HOURS: Record<z.infer<typeof violationsWindowSchema>, number> = {
 	"24h": 24,
@@ -56,33 +70,27 @@ const TOP_CATEGORIES = 5;
 const TOP_MODELS = 5;
 const TOP_PROVIDERS = 5;
 const TOP_ORGANIZATION_CATEGORIES = 10;
-const TOP_ORGANIZATION_MODELS = 10;
 const TOP_API_KEYS = 5;
 const TOP_ORGANIZATION_API_KEYS = 10;
 const TOP_GLOBAL_MODELS = 25;
 const FOCUS_ORGANIZATIONS = 50;
-// Sample floor for the per-slice rate ranking. Organizations under it are still
-// returned, flagged and ranked below, so a slice with little traffic is not an
-// empty panel and a single flagged request cannot claim the top spot.
-const FOCUS_RATE_MIN_SAMPLED = 20;
 
-const sampled = sql<number>`coalesce(sum(${contentFilterHourlyStats.sampledCount}), 0)::int`;
-const violations = sql<number>`coalesce(sum(${contentFilterHourlyStats.violationCount}), 0)::int`;
-const blocked = sql<number>`coalesce(sum(${contentFilterHourlyStats.blockedCount}), 0)::int`;
-// Zero rather than NULL for unsampled orgs so a DESC sort does not float
-// them to the top.
-const violationRate = sql<number>`coalesce(sum(${contentFilterHourlyStats.violationCount})::float / nullif(sum(${contentFilterHourlyStats.sampledCount}), 0), 0)`;
-
-const modelSampled = sql<number>`coalesce(sum(${contentFilterHourlyModelStats.sampledCount}), 0)::int`;
-const modelViolations = sql<number>`coalesce(sum(${contentFilterHourlyModelStats.violationCount}), 0)::int`;
-const modelBlocked = sql<number>`coalesce(sum(${contentFilterHourlyModelStats.blockedCount}), 0)::int`;
 // Shadow rows count a second classifier's verdict on the same requests; every
-// figure here is the deciding classifier's. The per-classifier comparison
-// lives in admin-content-filter-classifiers.ts.
+// figure here is the deciding classifier's, except the `shadows` entries. The
+// per-classifier comparison lives in admin-content-filter-classifiers.ts.
 const isDeciding = eq(contentFilterHourlyStats.role, "deciding");
 const isDecidingModel = eq(contentFilterHourlyModelStats.role, "deciding");
 
-const modelViolationRate = sql<number>`coalesce(sum(${contentFilterHourlyModelStats.violationCount})::float / nullif(sum(${contentFilterHourlyModelStats.sampledCount}), 0), 0)`;
+const verdicts = verdictColumns(contentFilterHourlyStats, "deciding");
+const modelVerdicts = verdictColumns(contentFilterHourlyModelStats, "deciding");
+const sampled = verdicts.sampledCount;
+const violations = verdicts.violationCount;
+const modelSampled = modelVerdicts.sampledCount;
+const modelViolations = modelVerdicts.violationCount;
+// Zero rather than NULL for unsampled orgs so a DESC sort does not float
+// them to the top.
+const violationRate = sql<number>`coalesce(${violations}::float / nullif(${sampled}, 0), 0)`;
+const modelViolationRate = sql<number>`coalesce(${modelViolations}::float / nullif(${modelSampled}, 0), 0)`;
 
 const apiKeySampled = sql<number>`coalesce(sum(${contentFilterHourlyApiKeyStats.sampledCount}), 0)::int`;
 const apiKeyViolations = sql<number>`coalesce(sum(${contentFilterHourlyApiKeyStats.violationCount}), 0)::int`;
@@ -159,6 +167,7 @@ const modelBreakdownSchema = z.object({
 	violationCount: z.number(),
 	blockedCount: z.number(),
 	violationRate: z.number(),
+	coverage: coverageSchema,
 });
 
 const providerBreakdownSchema = z.object({
@@ -167,6 +176,7 @@ const providerBreakdownSchema = z.object({
 	violationCount: z.number(),
 	blockedCount: z.number(),
 	violationRate: z.number(),
+	coverage: coverageSchema,
 });
 
 type ModelBreakdown = z.infer<typeof modelBreakdownSchema>;
@@ -178,26 +188,32 @@ type ProviderBreakdown = z.infer<typeof providerBreakdownSchema>;
  * already loaded, and a provider is just the sum of its models.
  */
 function toProviderBreakdowns(models: ModelBreakdown[]): ProviderBreakdown[] {
-	const byProvider = new Map<string, ProviderBreakdown>();
+	const byProvider = new Map<string, ModelBreakdown[]>();
 	for (const model of models) {
-		const entry = byProvider.get(model.usedProvider) ?? {
-			usedProvider: model.usedProvider,
-			sampledCount: 0,
-			violationCount: 0,
-			blockedCount: 0,
-			violationRate: 0,
-		};
-		entry.sampledCount += model.sampledCount;
-		entry.violationCount += model.violationCount;
-		entry.blockedCount += model.blockedCount;
-		byProvider.set(model.usedProvider, entry);
+		const list = byProvider.get(model.usedProvider) ?? [];
+		list.push(model);
+		byProvider.set(model.usedProvider, list);
 	}
-	return [...byProvider.values()]
-		.map((entry) => ({
-			...entry,
-			violationRate:
-				entry.sampledCount > 0 ? entry.violationCount / entry.sampledCount : 0,
-		}))
+	return [...byProvider]
+		.map(([usedProvider, rows]) => {
+			const sum = (count: "sampledCount" | "violationCount" | "blockedCount") =>
+				rows.reduce((total, row) => total + row[count], 0);
+			const sampledCount = sum("sampledCount");
+			const violationCount = sum("violationCount");
+			return {
+				usedProvider,
+				sampledCount,
+				violationCount,
+				blockedCount: sum("blockedCount"),
+				violationRate: sampledCount > 0 ? violationCount / sampledCount : 0,
+				coverage: sumCoverage(
+					rows.map((row) => ({
+						...row.coverage,
+						sampledCount: row.sampledCount,
+					})),
+				),
+			};
+		})
 		.sort((a, b) => b.violationCount - a.violationCount);
 }
 
@@ -207,6 +223,8 @@ function toModelBreakdown(row: {
 	sampledCount: number;
 	violationCount: number;
 	blockedCount: number;
+	checkedCount: number;
+	checkedCountExact: boolean;
 }): ModelBreakdown {
 	const sampledCount = Number(row.sampledCount);
 	const violationCount = Number(row.violationCount);
@@ -217,6 +235,7 @@ function toModelBreakdown(row: {
 		violationCount,
 		blockedCount: Number(row.blockedCount),
 		violationRate: sampledCount > 0 ? violationCount / sampledCount : 0,
+		coverage: toCoverage(row),
 	};
 }
 
@@ -349,6 +368,7 @@ const violationsResponseSchema = z
 			sampledCount: z.number(),
 			violationCount: z.number(),
 			blockedCount: z.number(),
+			coverage: coverageSchema,
 		}),
 		organizations: z.array(
 			z.object({
@@ -360,6 +380,11 @@ const violationsResponseSchema = z
 				violationCount: z.number(),
 				blockedCount: z.number(),
 				violationRate: z.number(),
+				coverage: coverageSchema,
+				// Null when no check failed or no error can be tied to a deciding
+				// check.
+				mainFailure: mainFailureSchema.nullable(),
+				shadows: z.array(shadowSchema),
 				topCategories: z.array(
 					z.object({ category: z.string(), violationCount: z.number() }),
 				),
@@ -391,6 +416,11 @@ const getViolations = createRoute({
 			window: violationsWindowSchema.default("24h").optional(),
 			// "rate" ranks by violations / sampled; pair it with minSampled so a
 			// single flagged request cannot put a one-request org at 100%.
+			// "failed" lists organizations with failed checks: the never scored
+			// first, then the ones without a usable rate. "shadow" lists the ones a
+			// shadow classifier flagged, those the deciding classifier never flagged
+			// first. Both put the models with that gap first, the others after them,
+			// and leave providers ranked by violations.
 			sort: violationsSortSchema.default("violations").optional(),
 			minSampled: z.coerce.number().int().min(0).default(0).optional(),
 		}),
@@ -420,6 +450,8 @@ adminContentFilter.openapi(getViolations, async (c) => {
 	const sort = query.sort ?? "violations";
 	const minSampled = query.minSampled ?? 0;
 	const windowStart = windowStartFor(window);
+	const inWindow = gte(contentFilterHourlyStats.hourTimestamp, windowStart);
+	const gaps = gapRanking(contentFilterHourlyStats, sort, inWindow);
 
 	const orgRowsQuery = db
 		.select({
@@ -427,18 +459,17 @@ adminContentFilter.openapi(getViolations, async (c) => {
 			organizationName: tables.organization.name,
 			billingEmail: tables.organization.billingEmail,
 			plan: tables.organization.plan,
-			sampledCount: sampled,
-			violationCount: violations,
-			blockedCount: blocked,
+			...verdicts,
 		})
 		.from(contentFilterHourlyStats)
 		.leftJoin(
 			tables.organization,
 			eq(tables.organization.id, contentFilterHourlyStats.organizationId),
 		)
+		.leftJoin(gaps.shadowRank, gaps.onShadowRank)
 		.where(
 			and(
-				gte(contentFilterHourlyStats.hourTimestamp, windowStart),
+				inWindow,
 				isDeciding,
 				eq(
 					contentFilterHourlyStats.category,
@@ -451,14 +482,33 @@ adminContentFilter.openapi(getViolations, async (c) => {
 			tables.organization.name,
 			tables.organization.billingEmail,
 			tables.organization.plan,
+			gaps.shadowViolations,
 		)
-		.having(minSampled > 0 ? gte(sampled, minSampled) : undefined)
+		.having(
+			and(
+				minSampled > 0 ? gte(sampled, minSampled) : undefined,
+				sort === "failed" || sort === "shadow" ? gaps[sort].having : undefined,
+			),
+		)
 		.orderBy(
-			...(sort === "rate"
-				? [desc(violationRate), desc(violations), desc(sampled)]
-				: [desc(violations), desc(sampled)]),
+			...(sort === "failed" || sort === "shadow" ? gaps[sort].orderBy : []),
+			...(sort === "rate" ? [desc(violationRate)] : []),
+			desc(violations),
+			desc(sampled),
 		)
 		.limit(TOP_ORGANIZATIONS);
+
+	// The failed and shadow rankings put the models with that gap first, so the
+	// cap cannot hide them; the rest follow by violations.
+	const modelGaps = gapRanking(
+		contentFilterHourlyModelStats,
+		sort,
+		gte(contentFilterHourlyModelStats.hourTimestamp, windowStart),
+		[
+			contentFilterHourlyModelStats.usedModel,
+			contentFilterHourlyModelStats.usedProvider,
+		],
+	);
 
 	// Cross-tenant model ranking, independent of the org list cap: which models
 	// the filter flags most across the whole platform.
@@ -466,11 +516,10 @@ adminContentFilter.openapi(getViolations, async (c) => {
 		.select({
 			usedModel: contentFilterHourlyModelStats.usedModel,
 			usedProvider: contentFilterHourlyModelStats.usedProvider,
-			sampledCount: modelSampled,
-			violationCount: modelViolations,
-			blockedCount: modelBlocked,
+			...modelVerdicts,
 		})
 		.from(contentFilterHourlyModelStats)
+		.leftJoin(modelGaps.shadowRank, modelGaps.onShadowRank)
 		.where(
 			and(
 				gte(contentFilterHourlyModelStats.hourTimestamp, windowStart),
@@ -484,9 +533,13 @@ adminContentFilter.openapi(getViolations, async (c) => {
 		.groupBy(
 			contentFilterHourlyModelStats.usedModel,
 			contentFilterHourlyModelStats.usedProvider,
+			modelGaps.shadowViolations,
 		)
 		.having(minSampled > 0 ? gte(modelSampled, minSampled) : undefined)
 		.orderBy(
+			...(sort === "failed" || sort === "shadow"
+				? modelGaps[sort].orderBy
+				: []),
 			...(sort === "rate"
 				? [desc(modelViolationRate), desc(modelViolations), desc(modelSampled)]
 				: [desc(modelViolations), desc(modelSampled)]),
@@ -499,9 +552,7 @@ adminContentFilter.openapi(getViolations, async (c) => {
 	const globalProviderRowsQuery = db
 		.select({
 			usedProvider: contentFilterHourlyModelStats.usedProvider,
-			sampledCount: modelSampled,
-			violationCount: modelViolations,
-			blockedCount: modelBlocked,
+			...modelVerdicts,
 		})
 		.from(contentFilterHourlyModelStats)
 		.where(
@@ -524,11 +575,7 @@ adminContentFilter.openapi(getViolations, async (c) => {
 
 	// Window-wide, independent of the ranked list cap and sample floor.
 	const globalTotalsQuery = db
-		.select({
-			sampledCount: sampled,
-			violationCount: violations,
-			blockedCount: blocked,
-		})
+		.select(verdicts)
 		.from(contentFilterHourlyStats)
 		.where(
 			and(
@@ -550,32 +597,6 @@ adminContentFilter.openapi(getViolations, async (c) => {
 		]);
 
 	const organizationIds = orgRows.map((row) => row.organizationId);
-	const categoryRowsQuery =
-		organizationIds.length > 0
-			? db
-					.select({
-						organizationId: contentFilterHourlyStats.organizationId,
-						category: contentFilterHourlyStats.category,
-						violationCount: violations,
-					})
-					.from(contentFilterHourlyStats)
-					.where(
-						and(
-							gte(contentFilterHourlyStats.hourTimestamp, windowStart),
-							isDeciding,
-							ne(
-								contentFilterHourlyStats.category,
-								CONTENT_FILTER_STATS_ALL_CATEGORY,
-							),
-							inArray(contentFilterHourlyStats.organizationId, organizationIds),
-						),
-					)
-					.groupBy(
-						contentFilterHourlyStats.organizationId,
-						contentFilterHourlyStats.category,
-					)
-			: [];
-
 	const modelRowsQuery =
 		organizationIds.length > 0
 			? db
@@ -583,9 +604,7 @@ adminContentFilter.openapi(getViolations, async (c) => {
 						organizationId: contentFilterHourlyModelStats.organizationId,
 						usedModel: contentFilterHourlyModelStats.usedModel,
 						usedProvider: contentFilterHourlyModelStats.usedProvider,
-						sampledCount: modelSampled,
-						violationCount: modelViolations,
-						blockedCount: modelBlocked,
+						...modelVerdicts,
 					})
 					.from(contentFilterHourlyModelStats)
 					.where(
@@ -706,30 +725,31 @@ adminContentFilter.openapi(getViolations, async (c) => {
 
 	const [
 		revenueByOrg,
-		categoryRows,
+		breakdown,
+		mainFailures,
 		modelRows,
 		providerCategoryRows,
 		apiKeyRows,
 	] = await Promise.all([
 		loadOrganizationRevenue(organizationIds),
-		categoryRowsQuery,
+		loadVerdictBreakdown(
+			contentFilterHourlyStats,
+			and(
+				inWindow,
+				inArray(contentFilterHourlyStats.organizationId, organizationIds),
+			),
+			TOP_CATEGORIES,
+		),
+		loadMainFailures(
+			orgRows
+				.filter((row) => toCoverage(row).failedCount > 0)
+				.map((row) => row.organizationId),
+			windowStart,
+		),
 		modelRowsQuery,
 		providerCategoryRowsQuery,
 		apiKeyRowsQuery,
 	]);
-
-	const categoriesByOrg = new Map<
-		string,
-		{ category: string; violationCount: number }[]
-	>();
-	for (const row of categoryRows) {
-		const list = categoriesByOrg.get(row.organizationId) ?? [];
-		list.push({
-			category: row.category,
-			violationCount: Number(row.violationCount),
-		});
-		categoriesByOrg.set(row.organizationId, list);
-	}
 
 	const modelsByOrg = new Map<string, ModelBreakdown[]>();
 	for (const row of modelRows) {
@@ -766,6 +786,7 @@ adminContentFilter.openapi(getViolations, async (c) => {
 		sampledCount: Number(globalTotals?.sampledCount ?? 0),
 		violationCount: Number(globalTotals?.violationCount ?? 0),
 		blockedCount: Number(globalTotals?.blockedCount ?? 0),
+		coverage: sumCoverage(globalTotals ? [globalTotals] : []),
 	};
 	const globalModels = globalModelRows.map(toModelBreakdown);
 	const organizations = orgRows.map((row) => {
@@ -783,9 +804,10 @@ adminContentFilter.openapi(getViolations, async (c) => {
 			violationCount,
 			blockedCount,
 			violationRate: sampledCount > 0 ? violationCount / sampledCount : 0,
-			topCategories: (categoriesByOrg.get(row.organizationId) ?? [])
-				.sort((a, b) => b.violationCount - a.violationCount)
-				.slice(0, TOP_CATEGORIES),
+			coverage: toCoverage(row),
+			mainFailure: mainFailures.get(row.organizationId) ?? null,
+			shadows: breakdown.shadows(row.organizationId),
+			topCategories: breakdown.decidingCategories(row.organizationId),
 			topModels: orgModels
 				.slice()
 				.sort((a, b) => b.violationCount - a.violationCount)
@@ -824,6 +846,7 @@ adminContentFilter.openapi(getViolations, async (c) => {
 				violationCount,
 				blockedCount: Number(row.blockedCount),
 				violationRate: sampledCount > 0 ? violationCount / sampledCount : 0,
+				coverage: toCoverage(row),
 			};
 		}),
 	});
@@ -834,12 +857,14 @@ const focusResponseSchema = z
 		window: violationsWindowSchema,
 		usedProvider: z.string(),
 		usedModel: z.string().nullable(),
+		sort: focusSortSchema,
 		minSampled: z.number(),
 		totals: z.object({
 			sampledCount: z.number(),
 			violationCount: z.number(),
 			blockedCount: z.number(),
 			violationRate: z.number(),
+			coverage: coverageSchema,
 		}),
 		organizations: z.array(
 			z.object({
@@ -851,6 +876,9 @@ const focusResponseSchema = z
 				blockedCount: z.number(),
 				violationRate: z.number(),
 				belowSampleFloor: z.boolean(),
+				// No main failure here: the error rollup has no model or provider.
+				coverage: coverageSchema,
+				shadows: z.array(shadowSchema),
 			}),
 		),
 	})
@@ -865,6 +893,8 @@ const getFocusOrganizations = createRoute({
 			usedProvider: z.string().min(1),
 			// Omit to summarize the whole provider rather than one of its models.
 			usedModel: z.string().min(1).optional(),
+			// "failed" and "shadow" as on /content-filter/violations.
+			sort: focusSortSchema.default("rate").optional(),
 		}),
 	},
 	responses: {
@@ -873,7 +903,7 @@ const getFocusOrganizations = createRoute({
 				"application/json": { schema: focusResponseSchema },
 			},
 			description:
-				"Organizations ranked by violation rate on one provider, or one of its models, over the window.",
+				"Organizations ranked by violation rate, failed checks or shadow violations on one provider, or one of its models, over the window.",
 		},
 	},
 });
@@ -881,24 +911,29 @@ const getFocusOrganizations = createRoute({
 adminContentFilter.openapi(getFocusOrganizations, async (c) => {
 	const query = c.req.valid("query");
 	const window = query.window ?? "24h";
+	const sort = query.sort ?? "rate";
 	const windowStart = windowStartFor(window);
 	const slice = and(
 		gte(contentFilterHourlyModelStats.hourTimestamp, windowStart),
-		isDecidingModel,
-		eq(
-			contentFilterHourlyModelStats.category,
-			CONTENT_FILTER_STATS_ALL_CATEGORY,
-		),
 		eq(contentFilterHourlyModelStats.usedProvider, query.usedProvider),
 		query.usedModel
 			? eq(contentFilterHourlyModelStats.usedModel, query.usedModel)
 			: undefined,
 	);
+	const decidingSlice = and(
+		slice,
+		isDecidingModel,
+		eq(
+			contentFilterHourlyModelStats.category,
+			CONTENT_FILTER_STATS_ALL_CATEGORY,
+		),
+	);
+	const gaps = gapRanking(contentFilterHourlyModelStats, sort, slice);
 
 	// Rate first, but only for organizations with enough traffic on this slice to
 	// mean anything; the rest keep their volume order underneath.
-	const meetsFloor = sql<boolean>`coalesce(sum(${contentFilterHourlyModelStats.sampledCount}), 0) >= ${FOCUS_RATE_MIN_SAMPLED}`;
-	const floorRate = sql<number>`case when coalesce(sum(${contentFilterHourlyModelStats.sampledCount}), 0) >= ${FOCUS_RATE_MIN_SAMPLED} then ${modelViolationRate} else 0 end`;
+	const meetsFloor = sql<boolean>`${modelSampled} >= ${RATE_MIN_SAMPLED}`;
+	const floorRate = sql<number>`case when ${meetsFloor} then ${modelViolationRate} else 0 end`;
 
 	const [orgRows, [totals]] = await Promise.all([
 		db
@@ -906,9 +941,7 @@ adminContentFilter.openapi(getFocusOrganizations, async (c) => {
 				organizationId: contentFilterHourlyModelStats.organizationId,
 				organizationName: tables.organization.name,
 				plan: tables.organization.plan,
-				sampledCount: modelSampled,
-				violationCount: modelViolations,
-				blockedCount: modelBlocked,
+				...modelVerdicts,
 				meetsFloor,
 			})
 			.from(contentFilterHourlyModelStats)
@@ -919,28 +952,38 @@ adminContentFilter.openapi(getFocusOrganizations, async (c) => {
 					contentFilterHourlyModelStats.organizationId,
 				),
 			)
-			.where(slice)
+			.leftJoin(gaps.shadowRank, gaps.onShadowRank)
+			.where(decidingSlice)
 			.groupBy(
 				contentFilterHourlyModelStats.organizationId,
 				tables.organization.name,
 				tables.organization.plan,
+				gaps.shadowViolations,
 			)
+			.having(sort === "rate" ? undefined : gaps[sort].having)
 			.orderBy(
-				desc(meetsFloor),
-				desc(floorRate),
+				...(sort === "rate"
+					? [desc(meetsFloor), desc(floorRate)]
+					: gaps[sort].orderBy),
 				desc(modelViolations),
 				desc(modelSampled),
 			)
 			.limit(FOCUS_ORGANIZATIONS),
 		db
-			.select({
-				sampledCount: modelSampled,
-				violationCount: modelViolations,
-				blockedCount: modelBlocked,
-			})
+			.select(modelVerdicts)
 			.from(contentFilterHourlyModelStats)
-			.where(slice),
+			.where(decidingSlice),
 	]);
+	const organizationIds = orgRows.map((row) => row.organizationId);
+	const breakdown = await loadVerdictBreakdown(
+		contentFilterHourlyModelStats,
+		and(
+			slice,
+			eq(contentFilterHourlyModelStats.role, "shadow"),
+			inArray(contentFilterHourlyModelStats.organizationId, organizationIds),
+		),
+		TOP_CATEGORIES,
+	);
 
 	const sampledCount = Number(totals?.sampledCount ?? 0);
 	const violationCount = Number(totals?.violationCount ?? 0);
@@ -949,12 +992,14 @@ adminContentFilter.openapi(getFocusOrganizations, async (c) => {
 		window,
 		usedProvider: query.usedProvider,
 		usedModel: query.usedModel ?? null,
-		minSampled: FOCUS_RATE_MIN_SAMPLED,
+		sort,
+		minSampled: RATE_MIN_SAMPLED,
 		totals: {
 			sampledCount,
 			violationCount,
 			blockedCount: Number(totals?.blockedCount ?? 0),
 			violationRate: sampledCount > 0 ? violationCount / sampledCount : 0,
+			coverage: sumCoverage(totals ? [totals] : []),
 		},
 		organizations: orgRows.map((row) => {
 			const orgSampled = Number(row.sampledCount);
@@ -968,6 +1013,8 @@ adminContentFilter.openapi(getFocusOrganizations, async (c) => {
 				blockedCount: Number(row.blockedCount),
 				violationRate: orgSampled > 0 ? orgViolations / orgSampled : 0,
 				belowSampleFloor: !row.meetsFloor,
+				coverage: toCoverage(row),
+				shadows: breakdown.shadows(row.organizationId),
 			};
 		}),
 	});
@@ -982,8 +1029,13 @@ const activityResponseSchema = z
 			violationCount: z.number(),
 			blockedCount: z.number(),
 			violationRate: z.number(),
+			coverage: coverageSchema,
+			// Null when no check failed or no error can be tied to a deciding check.
+			mainFailure: mainFailureSchema.nullable(),
 		}),
+		shadows: z.array(shadowSchema),
 		topCategories: z.array(categoryCountSchema),
+		// Every model with checks in the window, most violations first.
 		topModels: z.array(modelBreakdownSchema),
 		topApiKeys: z.array(organizationApiKeySchema),
 		data: z.array(
@@ -992,6 +1044,7 @@ const activityResponseSchema = z
 				sampledCount: z.number(),
 				violationCount: z.number(),
 				blockedCount: z.number(),
+				failedCount: z.number(),
 			}),
 		),
 	})
@@ -1012,7 +1065,7 @@ const getOrganizationActivity = createRoute({
 				"application/json": { schema: activityResponseSchema },
 			},
 			description:
-				"One organization's gateway content filter activity over time: sampled, violating and blocked requests per bucket, plus window totals, top categories, top models and top API keys.",
+				"One organization's gateway content filter activity over time: sampled, violating, blocked and unscored requests per bucket, plus window totals, shadow classifiers, top categories, every model and top API keys.",
 		},
 		404: {
 			description: "Organization not found.",
@@ -1040,7 +1093,6 @@ adminContentFilter.openapi(getOrganizationActivity, async (c) => {
 	const orgWindow = and(
 		eq(contentFilterHourlyStats.organizationId, orgId),
 		gte(contentFilterHourlyStats.hourTimestamp, startDate),
-		isDeciding,
 	);
 
 	const modelWindow = and(
@@ -1055,18 +1107,17 @@ adminContentFilter.openapi(getOrganizationActivity, async (c) => {
 		isDecidingApiKey,
 	);
 
-	const [series, categories, models, apiKeys] = await Promise.all([
+	const [series, breakdown, mainFailures, models, apiKeys] = await Promise.all([
 		db
 			.select({
 				bucket: bucketExpr,
-				sampledCount: sampled,
-				violationCount: violations,
-				blockedCount: blocked,
+				...verdicts,
 			})
 			.from(contentFilterHourlyStats)
 			.where(
 				and(
 					orgWindow,
+					isDeciding,
 					eq(
 						contentFilterHourlyStats.category,
 						CONTENT_FILTER_STATS_ALL_CATEGORY,
@@ -1074,31 +1125,17 @@ adminContentFilter.openapi(getOrganizationActivity, async (c) => {
 				),
 			)
 			.groupBy(bucketExpr),
-		db
-			.select({
-				category: contentFilterHourlyStats.category,
-				violationCount: violations,
-			})
-			.from(contentFilterHourlyStats)
-			.where(
-				and(
-					orgWindow,
-					ne(
-						contentFilterHourlyStats.category,
-						CONTENT_FILTER_STATS_ALL_CATEGORY,
-					),
-				),
-			)
-			.groupBy(contentFilterHourlyStats.category)
-			.orderBy(desc(violations))
-			.limit(TOP_ORGANIZATION_CATEGORIES),
+		loadVerdictBreakdown(
+			contentFilterHourlyStats,
+			orgWindow,
+			TOP_ORGANIZATION_CATEGORIES,
+		),
+		loadMainFailures([orgId], startDate),
 		db
 			.select({
 				usedModel: contentFilterHourlyModelStats.usedModel,
 				usedProvider: contentFilterHourlyModelStats.usedProvider,
-				sampledCount: modelSampled,
-				violationCount: modelViolations,
-				blockedCount: modelBlocked,
+				...modelVerdicts,
 			})
 			.from(contentFilterHourlyModelStats)
 			.where(
@@ -1114,8 +1151,12 @@ adminContentFilter.openapi(getOrganizationActivity, async (c) => {
 				contentFilterHourlyModelStats.usedModel,
 				contentFilterHourlyModelStats.usedProvider,
 			)
-			.orderBy(desc(modelViolations), desc(modelSampled))
-			.limit(TOP_ORGANIZATION_MODELS),
+			.orderBy(
+				desc(modelViolations),
+				desc(modelSampled),
+				asc(contentFilterHourlyModelStats.usedModel),
+				asc(contentFilterHourlyModelStats.usedProvider),
+			),
 		db
 			.select({ ...apiKeyColumns, projectName: tables.project.name })
 			.from(contentFilterHourlyApiKeyStats)
@@ -1197,6 +1238,7 @@ adminContentFilter.openapi(getOrganizationActivity, async (c) => {
 			sampledCount: Number(row?.sampledCount ?? 0),
 			violationCount: Number(row?.violationCount ?? 0),
 			blockedCount: Number(row?.blockedCount ?? 0),
+			failedCount: row ? toCoverage(row).failedCount : 0,
 		};
 		totals.sampledCount += point.sampledCount;
 		totals.violationCount += point.violationCount;
@@ -1213,22 +1255,19 @@ adminContentFilter.openapi(getOrganizationActivity, async (c) => {
 				totals.sampledCount > 0
 					? totals.violationCount / totals.sampledCount
 					: 0,
+			coverage: sumCoverage(series),
+			mainFailure: mainFailures.get(orgId) ?? null,
 		},
-		topCategories: categories.map((row) => ({
-			category: row.category,
-			violationCount: Number(row.violationCount),
-		})),
+		shadows: breakdown.shadows(orgId),
+		topCategories: breakdown.decidingCategories(orgId),
 		topModels: models.map(toModelBreakdown),
 		topApiKeys: apiKeys.map((row) => ({
 			...toApiKeyBreakdown(row),
 			projectName: row.projectName ?? null,
-			topCategories: (categoriesByApiKey.get(row.apiKeyId) ?? [])
-				.sort(
-					(a, b) =>
-						b.violationCount - a.violationCount ||
-						a.category.localeCompare(b.category),
-				)
-				.slice(0, TOP_CATEGORIES),
+			topCategories: topCategories(
+				categoriesByApiKey.get(row.apiKeyId) ?? [],
+				TOP_CATEGORIES,
+			),
 		})),
 		data,
 	});

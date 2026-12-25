@@ -10,8 +10,14 @@ import {
 	runShadowContentFilters,
 	withShadowVerdicts,
 } from "./content-filter-classifier.js";
+import {
+	lacksDecidingTextVerdict,
+	ShadowTextVerdicts,
+	withFallbackVerdict,
+} from "./content-filter-fallback.js";
 import { preserveFlaggedContentFilterPayload } from "./flagged-payload.js";
 import { applyLowTrustImageGate } from "./low-trust-sexual-images.js";
+import { createOpenAIImageModeration } from "./openai-content-filter.js";
 
 import type { FlaggedPayloadOrigin } from "./flagged-payload.js";
 import type { GatewayContentFilterResponse } from "@llmgateway/db";
@@ -22,8 +28,8 @@ export type TieredContentFilterOutcome = Awaited<
 
 export interface StartedTieredContentFilter {
 	/**
-	 * Deciding verdict; only set when the plan enforces or carries a low-trust
-	 * image gate (awaited inline).
+	 * Deciding verdict, with an enforced fallback verdict attached; only set
+	 * when the plan enforces or carries a low-trust image gate (awaited inline).
 	 */
 	outcome: TieredContentFilterOutcome;
 	/**
@@ -39,14 +45,23 @@ export interface StartedTieredContentFilter {
  * that can block is awaited; otherwise the classifier runs in the background,
  * detached from the client's signal so a hang-up does not cancel the
  * observation (each classifier's own timeout bounds it).
+ *
+ * With a fallback on the plan, a deciding check that left the text without a
+ * verdict takes the first shadow's: awaited briefly where it can block, else in
+ * the background.
  */
 export async function startTieredContentFilter(
-	options: Parameters<typeof evaluateContentFilterWithClassifiers>[0] & {
+	input: Parameters<typeof evaluateContentFilterWithClassifiers>[0] & {
 		signal: AbortSignal;
 		/** Recorded when a flagged payload is preserved. */
 		origin: FlaggedPayloadOrigin;
 	},
 ): Promise<StartedTieredContentFilter> {
+	// The deciding check and the shadows send each image upstream once.
+	const options = {
+		...input,
+		imageModeration: input.imageModeration ?? createOpenAIImageModeration(),
+	};
 	const { plan, context } = options;
 	const run = async (signal: AbortSignal | undefined) => {
 		const evaluated = await evaluateContentFilterWithClassifiers({
@@ -71,16 +86,19 @@ export async function startTieredContentFilter(
 		}
 		return outcome;
 	};
-	// Shadows start alongside the deciding classifier but are never awaited
-	// before the provider call; the log row waits for them instead. They are
-	// skipped when the deciding classifier cannot run: there would be no
-	// evaluation to record them on.
+	// Shadows start alongside the deciding classifier but, an enforced fallback
+	// aside, are never awaited before the provider call; the log row waits for
+	// them instead. They are skipped when the deciding classifier cannot run:
+	// there would be no evaluation to record them on.
+	const shadowTexts = plan.fallback ? new ShadowTextVerdicts(plan) : null;
 	const shadows =
 		plan.shadowClassifiers.length > 0
 			? trackPendingWork(
 					isDecidingClassifierAvailable(options)
 						.then(async (available) =>
-							available ? await runShadowContentFilters(options) : [],
+							available
+								? await runShadowContentFilters(options, shadowTexts?.report)
+								: [],
 						)
 						.catch((error: unknown) => {
 							logger.warn("Shadow content filters failed", {
@@ -88,9 +106,37 @@ export async function startTieredContentFilter(
 								error: toError(error),
 							});
 							return [];
-						}),
+						})
+						.finally(() => shadowTexts?.close()),
 				)
 			: null;
+	const attachFallback = async (
+		outcome: TieredContentFilterOutcome,
+		signal?: AbortSignal,
+	): Promise<TieredContentFilterOutcome> => {
+		if (
+			!plan.fallback ||
+			!shadowTexts ||
+			!outcome ||
+			!lacksDecidingTextVerdict(plan, outcome)
+		) {
+			return outcome;
+		}
+		const decided = await withFallbackVerdict(
+			plan,
+			plan.fallback,
+			outcome,
+			shadowTexts,
+			signal,
+		);
+		logger.debug("gateway_content_filter_fallback", {
+			requestId: context.requestId,
+			organizationId: context.organizationId,
+			provider: plan.provider,
+			fallback: decided.evaluation.fallback,
+		});
+		return decided;
+	};
 	const attachShadows = async (
 		outcome: TieredContentFilterOutcome,
 	): Promise<TieredContentFilterOutcome> =>
@@ -112,17 +158,38 @@ export async function startTieredContentFilter(
 			}),
 		);
 
+	const runInline = async (): Promise<StartedTieredContentFilter> => {
+		const deciding = await run(options.signal);
+		// Only a fallback verdict that can block holds the request.
+		const outcome =
+			plan.fallback?.mode === "enforce"
+				? await attachFallback(deciding, options.signal)
+				: deciding;
+		return {
+			outcome,
+			pending:
+				outcome && shadows
+					? track(
+							plan.fallback?.mode === "monitor"
+								? attachFallback(outcome)
+								: Promise.resolve(outcome),
+							outcome,
+						)
+					: null,
+		};
+	};
 	// The low-trust image gate blocks even where the general filter only logs.
 	const started: StartedTieredContentFilter =
 		plan.enforce || plan.lowTrustImageGate
-			? await run(options.signal).then((outcome) => ({
-					outcome,
-					pending:
-						outcome && shadows
-							? track(Promise.resolve(outcome), outcome)
-							: null,
-				}))
-			: { outcome: null, pending: track(run(undefined)) };
+			? await runInline()
+			: {
+					outcome: null,
+					pending: track(
+						run(undefined).then(
+							async (outcome) => await attachFallback(outcome),
+						),
+					),
+				};
 
 	// Shadow verdicts count too: a hit can need two classifiers to agree.
 	void (started.pending ?? Promise.resolve(started.outcome))

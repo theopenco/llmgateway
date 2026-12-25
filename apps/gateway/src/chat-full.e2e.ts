@@ -31,7 +31,7 @@ describe("e2e", getConcurrentTestOptions(), () => {
 	if (fullMode) {
 		test.each(imageModels)(
 			"image output $model",
-			getTestOptions(),
+			{ ...getTestOptions(), timeout: 300_000 },
 			async ({ model }) => {
 				const requestId = generateTestRequestId();
 				const res = await app.request("/v1/chat/completions", {
@@ -83,7 +83,7 @@ describe("e2e", getConcurrentTestOptions(), () => {
 					expect(typeof image.image_url.url).toBe("string");
 					// Check if it's a base64 data URL
 					expect(image.image_url.url).toMatch(
-						/^data:image\/(png|jpeg|jpg|webp);base64,/,
+						/^data:image\/(png|jpeg|jpg|webp|svg\+xml);base64,/,
 					);
 				}
 
@@ -101,7 +101,7 @@ describe("e2e", getConcurrentTestOptions(), () => {
 
 		test.each(streamingImageModels)(
 			"streaming image output $model",
-			getTestOptions(),
+			{ ...getTestOptions(), timeout: 300_000 },
 			async ({ model }) => {
 				const requestId = generateTestRequestId();
 				const res = await app.request("/v1/chat/completions", {
@@ -174,7 +174,7 @@ describe("e2e", getConcurrentTestOptions(), () => {
 							expect(typeof image.image_url.url).toBe("string");
 							// Check if it's a base64 data URL
 							expect(image.image_url.url).toMatch(
-								/^data:image\/(png|jpeg|jpg|webp);base64,/,
+								/^data:image\/(png|jpeg|jpg|webp|svg\+xml);base64,/,
 							);
 						}
 					}

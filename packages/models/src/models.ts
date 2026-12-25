@@ -9,6 +9,7 @@ import { baiduModels } from "./models/baidu.js";
 import { blackForestLabsModels } from "./models/black-forest-labs.js";
 import { bytedanceModels } from "./models/bytedance.js";
 import { canopylabsModels } from "./models/canopylabs.js";
+import { cloudflareModels } from "./models/cloudflare.js";
 import { cohereModels } from "./models/cohere.js";
 import { deepseekModels } from "./models/deepseek.js";
 import { elevenlabsModels } from "./models/elevenlabs.js";
@@ -28,8 +29,10 @@ import { openaiModels } from "./models/openai.js";
 import { openbmbModels } from "./models/openbmb.js";
 import { perplexityModels } from "./models/perplexity.js";
 import { primeIntellectModels } from "./models/prime-intellect.js";
+import { quiverModels } from "./models/quiver.js";
 import { recraftModels } from "./models/recraft.js";
 import { reflectionModels } from "./models/reflection.js";
+import { resembleModels } from "./models/resemble.js";
 import { sakanaModels } from "./models/sakana.js";
 import { stepfunModels } from "./models/stepfun.js";
 import { tencentModels } from "./models/tencent.js";
@@ -461,6 +464,12 @@ export interface ProviderModelMapping {
 	 */
 	imageOutputTokensByResolution?: Record<string, number>;
 	/**
+	 * Image output tokens the provider publishes per `<quality>/<size>`, for
+	 * models whose usage varies with quality. Shown as price estimates only:
+	 * billing uses the tokens each response reports.
+	 */
+	imageOutputTokenEstimates?: Record<string, number>;
+	/**
 	 * Resolution-based token counts for image input.
 	 * Maps resolution keys (e.g., "1K", "2K", "4K", "default") to tokens per image.
 	 * The per-token price comes from imageInputPrice.
@@ -883,13 +892,20 @@ export interface ProviderModelMapping {
 	 */
 	stability?: StabilityLevel;
 	/**
-	 * Date when the model mapping will be deprecated (still usable but filtered from selection algorithms)
+	 * Date from which selection algorithms skip the mapping: auto, smart routing
+	 * and dynamic routes, even when it is their only model. Requests naming the
+	 * model still work. Never set a past date while callers may rely on those.
 	 */
 	deprecatedAt?: Date;
 	/**
 	 * Date when the model mapping will be deactivated (returns error when requested)
 	 */
 	deactivatedAt?: Date;
+	/**
+	 * Model id that replaces this mapping on the same provider. The 410 for the
+	 * retired mapping names it; requests are never rerouted to it.
+	 */
+	replacedBy?: string;
 	/**
 	 * Whether this model uses a dedicated image generation API.
 	 * When true, requests are routed to a provider-specific image generation endpoint.
@@ -901,6 +917,12 @@ export interface ProviderModelMapping {
 	 * rejected up front for mappings without this flag.
 	 */
 	svgOutput?: boolean;
+	/**
+	 * Whether every image is an SVG document the model writes as text in a chat
+	 * answer. The images endpoints then return SVG by default and reject other
+	 * formats. Set together with `svgOutput`.
+	 */
+	svgOnly?: boolean;
 	/**
 	 * Image `size` values in `WIDTHxHEIGHT` form this mapping accepts. The
 	 * list is exhaustive unless `supportsCustomImageSize` is set, in which
@@ -933,6 +955,13 @@ export interface ProviderModelMapping {
 	 * declared separately). 0 when the mapping accepts none.
 	 */
 	maxInputImages?: number;
+	/**
+	 * Maximum images a chat request may carry, counted across every message.
+	 * Routing skips the mapping for requests with more, since the upstream
+	 * rejects them with a 400 ("Too many images"). Unset means no known limit.
+	 * Separate from `maxInputImages`, which limits generation reference images.
+	 */
+	maxChatInputImages?: number;
 	/**
 	 * Maximum images one request can return (`n`). Omitted when the provider
 	 * has no fixed limit.
@@ -1022,6 +1051,12 @@ export interface ProviderModelMapping {
 	 */
 	rerank?: boolean;
 	/**
+	 * Scale of the scores the upstream returns. `logit` scores are passed
+	 * through a sigmoid so `relevance_score` stays between 0 and 1; unset means
+	 * the upstream already returns probabilities.
+	 */
+	rerankScoreType?: "logit";
+	/**
 	 * Whether this model uses a dedicated typed-decision API (OpenAI Decisions,
 	 * TypeSafe System One). When true, requests are routed to the gateway's
 	 * /v1/decisions endpoint (TypeSafe models also on the legacy /v1/systemone),
@@ -1046,6 +1081,12 @@ export interface ProviderModelMapping {
 	 * used as the default when the caller does not specify a `voice`.
 	 */
 	supportedVoices?: string[];
+	/**
+	 * ISO 639-1 languages of a speech model that must be told the language of
+	 * the input (`language` on /v1/audio/speech). The first entry is the
+	 * default. Leave unset on models that detect the language themselves.
+	 */
+	supportedSpeechLanguages?: string[];
 	/**
 	 * Gemini TTS models that read `text` verbatim: speech `instructions` are sent
 	 * as `speechMetadata.style` instead of being prefixed to the input.
@@ -1260,12 +1301,15 @@ export const models = [
 	...zaiModels,
 	...elevenlabsModels,
 	...canopylabsModels,
+	...resembleModels,
 	...typesafeModels,
 	...thinkingmachinesModels,
 	...stepfunModels,
 	...ibmModels,
 	...reflectionModels,
 	...amazonModels,
+	...cloudflareModels,
 	...cohereModels,
 	...primeIntellectModels,
+	...quiverModels,
 ] as const satisfies ModelDefinition[];

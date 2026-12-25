@@ -76,10 +76,11 @@
 		"semantic-release-monorepo": "8.0.2",
 		"sort-package-json": "3.4.0",
 		"sql.js": "1.13.0",
-		"tsc-watch": "7.2.0",
+		"tsc-watch": "7.2.1",
 		"tsx": "4.22.4",
 		"turbo": "^2.9.14",
-		"typescript": "5.9.2",
+		"typescript": "7.1.2",
+		"typescript-legacy": "npm:typescript@5.9.3",
 		"vite": "^7.3.8",
 		"vite-tsconfig-paths": "^5.1.4",
 		"vitest": "^4.1.12",
@@ -165,12 +166,169 @@
 			"terser@>=5 <5.51.3": "^5.51.3",
 			"ws@>=6 <6.2.7": "^6.2.7",
 			"ws@>=7 <7.5.14": "^7.5.14",
-			"unzipper@<0.12.4": "^0.12.4"
+			"@eslint-react/ast>typescript@*": "-",
+			"@eslint-react/core>typescript@*": "-",
+			"@eslint-react/eslint-plugin>typescript@*": "-",
+			"@eslint-react/shared>typescript@*": "-",
+			"@eslint-react/var>typescript@*": "-",
+			"@typescript-eslint/eslint-plugin>typescript@*": "-",
+			"@typescript-eslint/parser>typescript@*": "-",
+			"@typescript-eslint/project-service>typescript@*": "-",
+			"@typescript-eslint/tsconfig-utils>typescript@*": "-",
+			"@typescript-eslint/type-utils>typescript@*": "-",
+			"@typescript-eslint/typescript-estree>typescript@*": "-",
+			"@typescript-eslint/utils>typescript@*": "-",
+			"@vitest/eslint-plugin>typescript@*": "-",
+			"eslint-config-next>typescript@*": "-",
+			"eslint-plugin-react-dom>typescript@*": "-",
+			"eslint-plugin-react-hooks-extra>typescript@*": "-",
+			"eslint-plugin-react-naming-convention>typescript@*": "-",
+			"eslint-plugin-react-rsc>typescript@*": "-",
+			"eslint-plugin-react-web-api>typescript@*": "-",
+			"eslint-plugin-react-x>typescript@*": "-",
+			"is-immutable-type>typescript@*": "-",
+			"openapi-typescript>typescript@*": "-",
+			"resolve-tspaths>typescript@*": "-",
+			"ts-api-utils>typescript@*": "-",
+			"ts-declaration-location>typescript@*": "-",
+			"typescript-eslint>typescript@*": "-",
+			"domutils@<4.1.0": "^4.1.2",
+			"es-toolkit@<1.53.1": "^1.53.1"
 		},
 		"packageExtensions": {
 			"@hookform/resolvers": {
 				"peerDependencies": {
 					"zod": "*"
+				}
+			},
+			"@eslint-react/ast": {
+				"dependencies": {
+					"typescript": "npm:typescript@5.9.3"
+				}
+			},
+			"@eslint-react/core": {
+				"dependencies": {
+					"typescript": "npm:typescript@5.9.3"
+				}
+			},
+			"@eslint-react/eslint-plugin": {
+				"dependencies": {
+					"typescript": "npm:typescript@5.9.3"
+				}
+			},
+			"@eslint-react/shared": {
+				"dependencies": {
+					"typescript": "npm:typescript@5.9.3"
+				}
+			},
+			"@eslint-react/var": {
+				"dependencies": {
+					"typescript": "npm:typescript@5.9.3"
+				}
+			},
+			"@typescript-eslint/eslint-plugin": {
+				"dependencies": {
+					"typescript": "npm:typescript@5.9.3"
+				}
+			},
+			"@typescript-eslint/parser": {
+				"dependencies": {
+					"typescript": "npm:typescript@5.9.3"
+				}
+			},
+			"@typescript-eslint/project-service": {
+				"dependencies": {
+					"typescript": "npm:typescript@5.9.3"
+				}
+			},
+			"@typescript-eslint/tsconfig-utils": {
+				"dependencies": {
+					"typescript": "npm:typescript@5.9.3"
+				}
+			},
+			"@typescript-eslint/type-utils": {
+				"dependencies": {
+					"typescript": "npm:typescript@5.9.3"
+				}
+			},
+			"@typescript-eslint/typescript-estree": {
+				"dependencies": {
+					"typescript": "npm:typescript@5.9.3"
+				}
+			},
+			"@typescript-eslint/utils": {
+				"dependencies": {
+					"typescript": "npm:typescript@5.9.3"
+				}
+			},
+			"@vitest/eslint-plugin": {
+				"dependencies": {
+					"typescript": "npm:typescript@5.9.3"
+				}
+			},
+			"eslint-config-next": {
+				"dependencies": {
+					"typescript": "npm:typescript@5.9.3"
+				}
+			},
+			"eslint-plugin-react-dom": {
+				"dependencies": {
+					"typescript": "npm:typescript@5.9.3"
+				}
+			},
+			"eslint-plugin-react-hooks-extra": {
+				"dependencies": {
+					"typescript": "npm:typescript@5.9.3"
+				}
+			},
+			"eslint-plugin-react-naming-convention": {
+				"dependencies": {
+					"typescript": "npm:typescript@5.9.3"
+				}
+			},
+			"eslint-plugin-react-rsc": {
+				"dependencies": {
+					"typescript": "npm:typescript@5.9.3"
+				}
+			},
+			"eslint-plugin-react-web-api": {
+				"dependencies": {
+					"typescript": "npm:typescript@5.9.3"
+				}
+			},
+			"eslint-plugin-react-x": {
+				"dependencies": {
+					"typescript": "npm:typescript@5.9.3"
+				}
+			},
+			"is-immutable-type": {
+				"dependencies": {
+					"typescript": "npm:typescript@5.9.3"
+				}
+			},
+			"openapi-typescript": {
+				"dependencies": {
+					"typescript": "npm:typescript@5.9.3"
+				}
+			},
+			"resolve-tspaths": {
+				"dependencies": {
+					"typescript": "npm:typescript@5.9.3"
+				}
+			},
+			"ts-api-utils": {
+				"dependencies": {
+					"typescript": "npm:typescript@5.9.3"
+				}
+			},
+			"ts-declaration-location": {
+				"dependencies": {
+					"typescript": "npm:typescript@5.9.3"
+				}
+			},
+			"typescript-eslint": {
+				"dependencies": {
+					"typescript": "npm:typescript@5.9.3"
 				}
 			}
 		},

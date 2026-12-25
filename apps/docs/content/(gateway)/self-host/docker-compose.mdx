@@ -114,21 +114,43 @@ installation, verification, expiry behavior, and key rotation.
 The admin organization page prefetches its tabs in the background for faster
 switching, preserving pagination and filters.
 
+## Content filter fallback
+
+The [content filter](/resources/error-handling#gateway-content-filter) has one deciding classifier; shadow classifiers score the same requests and only record their verdicts. When the deciding classifier returns no verdict on a request's text, a shadow classifier's can stand in. In the admin dashboard, under **Content filter**, set **When the deciding classifier returns no verdict**:
+
+- **Off** (default): nothing else decides. The request goes through and is recorded as having no verdict.
+- **Monitor**: the shadow verdict is recorded and counted as the fallback verdict. It never blocks or delays a request.
+- **Enforce**: the shadow verdict also blocks, wherever the deciding classifier would have: the same providers and sample rate, the same exemptions, the same response. Requests that are only logged behave as on **Monitor**.
+
+With **Enforce**, the deciding check can take up to its full timeout before the fallback decides: 60 seconds for OpenAI moderation, all retries together, 60 seconds for Jev, and 5 seconds for the internal classifier. A text-only deciding classifier also waits for the image check it hands to OpenAI, so a request with images can take up to OpenAI's timeout. A shadow verdict that is not in by then is awaited for up to 2 more seconds.
+
+How it decides:
+
+- It needs at least one shadow classifier. The first one, in the order they are configured, that returned a verdict counts.
+- "No verdict" means that part of the request's text was never scored, and nothing that was scored is a violation. A violation in the scored part stands as the deciding verdict. A failed image check alone does not count, and neither does a request without text.
+- **Groups the fallback may block** defaults to child safety and cyber abuse. If **Block only selected groups** is on, the group must be selected there too. Other matches are only recorded.
+- By default the internal classifier reads the whole conversation and OpenAI only the latest turn. With **Enforce**, a request can then be blocked for text in an earlier turn that OpenAI passed. To avoid this, set **Internal classifier input** to **Latest turn only**.
+- It reads text, never images. It does not open child-safety review cases, count toward automatic suspension or child-safety statistics, or decide for the low-trust image policy.
+- If no shadow classifier has a verdict either, the request goes through and is recorded as having no verdict.
+- Flagged requests are preserved under the same rules as the deciding classifier's, marked as decided by the fallback. **Content filter → Classifier comparison** lists what the fallback decided, flagged and blocked, separately from the deciding numbers.
+
+The EU gateway runs no shadow classifiers, so the setting has no effect there.
+
 ## Image safety
 
 The gateway can screen image inputs (Chat Completions, Messages, Responses, Images and Videos) and generated images for known and suspected child sexual abuse material (CSAM) before any other classifier or the provider sees them. It hashes each image (SHA-256, MD5 and [PDQ](https://github.com/facebook/ThreatExchange/tree/main/pdq)) and sends the hashes, and optionally the image, to a moderation service you run, which answers `allow` or `block` per request. The gateway holds no vendor credentials. Hash lists and image classifiers for this purpose are only available to approved organizations; configure them in that service.
 
 It is off by default and never screens organizations exempt from the content filter. To turn it on:
 
-1. Run a moderation service that implements `POST /v1/images/scan` (request: `requestId`, `organizationId`, `region`, `direction`, `lowTrust`, `zeroDataRetention`, and `images[]` with `index`, `sha256`, `pdq`, `pdqQuality`, `mimeType`, `bytes` and optional base64 `data`; response: `decision` of `allow` or `block`, `images[]` with `index`, a `verdict` of `match`, `suspected`, `clear` or `unknown`, an optional `score` (0–1) for `suspected`, and `incomplete`). Keep it internal to your cluster.
+1. Run a moderation service that implements `POST /v1/images/scan` (request: `requestId`, `organizationId`, `region`, `direction`, `lowTrust`, `zeroDataRetention`, and `images[]` with `index`, `sha256`, `pdq`, `pdqQuality`, `mimeType`, `bytes` and optional base64 `data`; response: `decision` of `allow` or `block`, `images[]` with `index`, a `verdict` of `match`, `suspected`, `clear` or `unknown`, an optional `score` (0–1) for `suspected` and `confirmedCsam` for `match`, and `incomplete`). Set `confirmedCsam: true` only for a match your service confirms as child sexual abuse material: without it a match still blocks and opens a review case, but never counts toward automatic suspension. Keep it internal to your cluster.
 2. Set `LLM_MODERATION_URL` (its base URL) in `.env`; the Compose files pass it to the gateway (recreate the gateway container after changing it). The gateway sends no credentials, so keep the service reachable only from the gateway (a private network or a network policy).
 3. In the admin dashboard, under **Content filter → Image safety**, turn on **Screen images**. **Block on the service's decision** awaits the check before the provider call; otherwise it runs in the background and only records findings. With blocking on, a failed check lets the request through, refuses it for strict-level organizations, or refuses every request, depending on **When screening fails**: input images get HTTP `503`, and a generated image is withheld from an HTTP `200` response with `finish_reason: "content_filter"`. While image safety is on, models that return images are not response-cached and answer streamed requests in one piece. The EU gateway calls the service only with **Allow on the EU gateway** on.
 
 **Send image bytes** is off by default: the gateway then sends only each image's hashes (SHA-256, MD5, PDQ), so checks in the service that need the image itself cannot run. Turned on, it sends the image with its hashes.
 
-Videos have their own switch, independent of image safety: under **Content filter → Video safety**, **Screen videos** (off by default) sends the video file to the service: source and reference videos on `/v1/videos`, base64 `data:video/*` file parts in chat requests, and generated videos the first time the gateway serves their content. Videos (up to 64 MiB per scan) go to `POST /v1/videos/scan` (request: the same fields with `videos[]` of `index`, `mimeType`, `bytes` and base64 `data`; response: `decision`, `videos[]` with the same verdict fields, and `incomplete`), with a 20-second deadline. How the service checks a video is up to it. With **Block on the service's decision** on: a blocked input video on `/v1/videos` refuses the request with HTTP `403`; in chat it returns HTTP `200` with `finish_reason: "content_filter"`, like a blocked image; a blocked generated video is refused with HTTP `403` and dropped from `GET /v1/videos/{id}`. With it off, nothing is refused; findings are only recorded. Video findings open review cases but never suspend an organization automatically. Video safety has its own **Block on the service's decision**, timeout and **When screening fails**, and on the EU gateway its own **Allow on the EU gateway**. Without **Screen videos**, videos are not screened.
+Videos have their own switch, independent of image safety: under **Content filter → Video safety**, **Screen videos** (off by default) covers source and reference videos on `/v1/videos`, base64 `data:video/*` file parts in chat requests, and generated videos the first time the gateway serves their content. The gateway hashes each video (up to 256 MiB) while it streams in and sends only the hashes to `POST /v1/videos/match` (request: the same fields with `videos[]` of `index`, `mimeType`, `bytes`, `sha256` and `md5`; response: `decision`, `videos[]` with the same verdict fields, and `incomplete`). File hashes match exact copies only. **Send video files** (off by default) sends the files instead (up to 64 MiB per scan, held in memory) to `POST /v1/videos/scan`, with base64 `data` in place of the hashes, so the service can also check the frames. Both have a 20-second deadline. With **Block on the service's decision** on: a blocked input video on `/v1/videos` refuses the request with HTTP `403`; in chat it returns HTTP `200` with `finish_reason: "content_filter"`, like a blocked image; a blocked generated video is refused with HTTP `403` and dropped from `GET /v1/videos/{id}`. With it off, nothing is refused; findings are only recorded. A video match opens the same review case as an image match, but never counts toward automatic suspension. Video safety has its own **Block on the service's decision**, timeout and **When screening fails**, and on the EU gateway its own **Allow on the EU gateway**. Without **Screen videos**, videos are not screened. **Store video hashes** is separate: it only records the hashes (see [flagged content](/features/data-retention#flagged-content)).
 
-A hash `match`, or a `suspected` verdict whose `score` is at least the child-safety image threshold (default `0.9`), opens a child-safety review case when **Open child-safety review cases** is on; a `suspected` verdict without a score opens none. A finding keeps the request with its images, encrypted in the flagged payload store (see [flagged content](/features/data-retention#flagged-content)), when **Preserve flagged payloads** and **Keep images on a high OpenAI minors score** are on (Enterprise organizations only with the Enterprise option). The EU gateway records neither. Flagged images are never sent to OpenAI moderation. Use an `https://` `LLM_MODERATION_URL` unless the service runs inside your cluster: the requests carry image hashes and, with **Send image bytes**, the images.
+A hash `match`, or a `suspected` verdict whose `score` is at least the child-safety image threshold (default `0.9`), opens a child-safety review case when **Open child-safety review cases** is on; a `suspected` verdict without a score opens none. A finding keeps the request with its images (or the flagged videos, up to 10 MiB), encrypted in the flagged payload store (see [flagged content](/features/data-retention#flagged-content)), when **Preserve flagged payloads** and **Keep images on a high OpenAI minors score** are on (Enterprise organizations only with the Enterprise option). The EU gateway records neither. Flagged images are never sent to OpenAI moderation. Use an `https://` `LLM_MODERATION_URL` unless the service runs inside your cluster: the requests carry image hashes and, with **Send image bytes**, the images.
 
 ## Management commands
 
@@ -160,7 +182,7 @@ progress always use all-time spend. Daily spend bars still cover the last seven
 UTC days.
 
 Resolution is per provider: as soon as a provider has at least one shared
-(not dedicated) managed credential, credits-mode requests to it use those
+(not dedicated, not internal-only) managed credential, credits-mode requests to it use those
 credentials and its `LLM_*` environment variables are ignored entirely.
 Providers with no shared managed credential keep reading the environment, so
 you can migrate one provider at a time.
@@ -170,7 +192,15 @@ Managed credentials cover the same axes as the environment variables they replac
 - Several credentials per provider, selected with the same health-aware routing
   as the comma-separated env lists.
 - A per-credential audience (all organizations / enterprise plans / DevPass and
-  Chat plans), mirroring the `__ENTERPRISE` and `__PLANS` suffixes below.
+  Chat plans), mirroring the `__ENTERPRISE` and `__PLANS` suffixes below. An
+  "all organizations" credential also serves a plan that has no credential of
+  its own. To rule that out, choose **Selected kinds** and tick any of pay
+  as you go, enterprise plans and DevPass and Chat plans: the credential then
+  serves exactly those, next to their other credentials, and is never a fallback
+  for the rest. A kind left without a credential cannot use the provider, and its
+  environment variables stay unused. Set it once every gateway runs a release
+  that has the setting; older releases ignore it, so deactivate such a credential
+  before rolling back to one.
 - A region, mirroring the `{ENV_VAR}__{REGION}` overrides. Required for
   providers with no global region, optional otherwise.
 - An optional list of allowed models, for accounts that only have part of the
@@ -192,6 +222,17 @@ Managed credentials cover the same axes as the environment variables they replac
   it. No other organization uses a dedicated credential, and a dedicated
   credential does not supersede the provider's environment variables for them.
   Dedicated credentials apply to all plans, so they take no audience.
+- What it is **used for**. **Everything** is the default. **Customer traffic
+  only** keeps it out of the gateway's own calls (content filter, request
+  classifier, gateway web search). **Internal checks only** keeps customers off
+  it: it is never picked for a customer request and does not supersede the
+  provider's environment variables for them. Internal checks try it first and
+  fall back to the credentials set to **Everything** (or, when no managed
+  credential serves customers, the environment) while it is unhealthy or rate
+  limited. With only customer-only credentials left, internal checks fail
+  rather than use the environment. A change that would leave the content filter
+  without a credential is refused until you confirm it. Give it a separate upstream project or account: credentials that
+  share a quota still compete.
 
 A request that resolves no region is served from the provider's default region,
 so it is served by a region-agnostic credential or by one pinned to that default

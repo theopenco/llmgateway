@@ -11,6 +11,7 @@ import {
 	CollapsibleContent,
 	CollapsibleTrigger,
 } from "@/components/ui/collapsible";
+import { publicRehypePlugins } from "@/lib/public-markdown";
 import { cn } from "@/lib/utils";
 
 import type { ComponentProps, ReactNode } from "react";
@@ -181,10 +182,12 @@ export type ReasoningContentProps = ComponentProps<
 	typeof CollapsibleContent
 > & {
 	children: string;
+	/** Anyone may have published it, see `publicRehypePlugins`. */
+	isPublic?: boolean;
 };
 
 export const ReasoningContent = memo(
-	({ className, children, ...props }: ReasoningContentProps) => (
+	({ className, children, isPublic, ...props }: ReasoningContentProps) => (
 		<CollapsibleContent
 			className={cn(
 				"mt-4 text-sm",
@@ -193,7 +196,11 @@ export const ReasoningContent = memo(
 			)}
 			{...props}
 		>
-			<Streamdown shikiTheme={shikiTheme} {...props}>
+			<Streamdown
+				shikiTheme={shikiTheme}
+				rehypePlugins={isPublic ? publicRehypePlugins : undefined}
+				{...props}
+			>
 				{children}
 			</Streamdown>
 		</CollapsibleContent>

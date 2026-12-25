@@ -40,12 +40,49 @@ interface FilingPrices {
  * worker's static catalogue sync does not overwrite carrier-managed rows.
  */
 
+/**
+ * The cap on images per chat request a listing serves with: the model
+ * catalogue's or an admin's first, then the carrier's own tested one.
+ */
+export function listingImageLimit(
+	model: Pick<DraftModelRow, "catalogueMetadata" | "carrierMaxChatInputImages">,
+): number | null {
+	return (
+		model.catalogueMetadata?.maxChatInputImages ??
+		model.carrierMaxChatInputImages
+	);
+}
+
 /** Active static mappings must be imported before a carrier can manage them. */
 export function staticCatalogueHasActiveMapping(
 	providerId: string,
 	modelName: string,
 ): boolean {
 	return staticCatalogueMapsModel(providerId, modelName, { activeOnly: true });
+}
+
+/**
+ * Create a carrier's provider row, or bring back one the catalogue sync
+ * deactivated. An existing row keeps its other fields. The separate UPDATE
+ * leaves an active row unlocked, which ON CONFLICT DO UPDATE would not.
+ */
+export async function activateAirsideProvider(
+	values: Pick<
+		typeof tables.provider.$inferInsert,
+		"id" | "name" | "description"
+	>,
+	tx: CatalogueTransaction,
+): Promise<void> {
+	await tx.insert(tables.provider).values(values).onConflictDoNothing();
+	await tx
+		.update(tables.provider)
+		.set({ status: "active" })
+		.where(
+			and(
+				eq(tables.provider.id, values.id),
+				eq(tables.provider.status, "inactive"),
+			),
+		);
 }
 
 export async function materializeAirsideModel(
@@ -56,14 +93,10 @@ export async function materializeAirsideModel(
 	const upsert = async (tx: CatalogueTransaction) => {
 		// The worker sync normally creates provider rows at boot; make the
 		// materialization self-sufficient for fresh installs and tests.
-		await tx
-			.insert(tables.provider)
-			.values({
-				id: model.providerId,
-				name: model.providerId,
-				description: "",
-			})
-			.onConflictDoNothing();
+		await activateAirsideProvider(
+			{ id: model.providerId, name: model.providerId, description: "" },
+			tx,
+		);
 		// Existence reads gate FK-dependent writes: a cached answer (cdb caches
 		// select-builder queries) can outlive an uncached delete and skip the
 		// insert the mapping rows depend on.
@@ -130,7 +163,10 @@ export async function materializeAirsideModel(
 			webSearch: model.webSearch,
 			webSearchFormat: model.webSearchFormat,
 			...catalogueMetadataColumns(model.catalogueMetadata),
+			maxChatInputImages: listingImageLimit(model),
 			status: model.pausedAt ? ("inactive" as const) : ("active" as const),
+			// The row may hold the catalogue's dates from before the takeover.
+			deprecatedAt: null,
 			deactivatedAt: null,
 		};
 		if (existingMapping.length > 0) {
@@ -230,6 +266,7 @@ export async function syncAirsideModelMetadata(
 				tools: model.tools,
 				supportedToolChoices: model.supportedToolChoices,
 				requiresBase64Images: model.requiresBase64Images,
+				maxChatInputImages: listingImageLimit(model),
 				jsonOutput: model.jsonOutput,
 				jsonOutputSchema: model.jsonOutputSchema,
 				reasoning: model.reasoning,

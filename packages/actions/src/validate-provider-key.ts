@@ -9,6 +9,7 @@ import {
 	providers,
 	resolveVertexTokenType,
 	expandProviderRegions,
+	getProviderDefinition,
 } from "@llmgateway/models";
 import { getModelImageConfig, getProviderModelKind } from "@llmgateway/shared";
 
@@ -18,12 +19,14 @@ import {
 } from "./gcp-access-token.js";
 import {
 	getAzureFoundryBaseUrl,
+	getCloudflareWorkersAiBaseUrl,
 	resolveAzureBaseUrl,
 	getDecisionsUpstreamPath,
 	getGoogleVertexPublisherModelPath,
 	getOpenAiV1Prefix,
 	getProviderDefaultBaseUrl,
 	getProviderEndpoint,
+	getSystemOneModel,
 	ProviderConfigError,
 	getDecisionWireFormat,
 } from "./get-provider-endpoint.js";
@@ -36,6 +39,7 @@ import {
 import { hasFeatureAccessDeniedError } from "./provider-key/feature-access.js";
 import { describeNetworkFailure } from "./provider-key/network-error.js";
 import { redactToken } from "./provider-key/redact.js";
+import { readProbeText } from "./read-probe-text.js";
 
 import type { ProviderKeyOptions } from "@llmgateway/db";
 import type { ProviderModelKind } from "@llmgateway/shared";
@@ -369,7 +373,12 @@ function getValidationBaseUrl(
 		(provider === "azure"
 			? resolveAzureBaseUrl({ providerKeyOptions, skipEnvVars: true })
 			: (providerKeyOptions?.env_config?.baseUrl ??
-				getProviderDefaultBaseUrl(provider)));
+				(provider === "cloudflare"
+					? getCloudflareWorkersAiBaseUrl(
+							providerKeyOptions?.env_config?.accountId ??
+								providerKeyOptions?.cloudflare_account_id,
+						)
+					: getProviderDefaultBaseUrl(provider))));
 	if (!resolved) {
 		throw new Error(`Provider ${provider} requires a base URL`);
 	}
@@ -521,7 +530,23 @@ export async function validateProviderKey(
 		let payload: unknown;
 		let vertexTokenType: ReturnType<typeof resolveVertexTokenType> | undefined;
 
-		if (validationModel.kind === "embedding") {
+		if (validationModel.kind === "embedding" && provider === "aws-bedrock") {
+			// Use the model's own region, not the key's: Bedrock serves embedding
+			// models from specific regions only.
+			const region =
+				providerMapping?.regions?.[0]?.id ?? providerMapping?.region;
+			const bedrockBaseUrl =
+				baseUrl ??
+				providerKeyOptions?.env_config?.baseUrl ??
+				(region
+					? getProviderDefinition(provider)?.regionConfig?.endpointMap[region]
+					: undefined);
+			endpoint = appendPath(
+				getValidationBaseUrl(provider, bedrockBaseUrl, providerKeyOptions),
+				`model/${validationModel.externalId}/invoke`,
+			);
+			payload = { inputText: "Hello" };
+		} else if (validationModel.kind === "embedding") {
 			const resolvedBaseUrl = getValidationBaseUrl(
 				provider,
 				baseUrl,
@@ -578,11 +603,15 @@ export async function validateProviderKey(
 				azureResource && !providerKeyOptions?.env_config?.baseUrl
 					? getAzureFoundryBaseUrl(azureResource)
 					: getValidationBaseUrl(provider, baseUrl, providerKeyOptions),
-				getDecisionsUpstreamPath(provider, decisionWireFormat),
+				getDecisionsUpstreamPath(
+					provider,
+					decisionWireFormat,
+					validationModel.externalId,
+				),
 			);
 			const instructions = "Is this a greeting?";
 			payload = {
-				model: validationModel.externalId,
+				model: getSystemOneModel(provider, validationModel.externalId),
 				[decisionWireFormat === "system-one" ? "state" : "input"]: "Hello",
 				questions:
 					decisionWireFormat === "openai"
@@ -735,7 +764,7 @@ export async function validateProviderKey(
 		});
 
 		if (!response.ok) {
-			const errorText = await response.text();
+			const errorText = await readProbeText(response);
 			let errorMessage = `${response.status} ${response.statusText}`;
 
 			try {
@@ -986,7 +1015,7 @@ async function probeWebSearchAccess(
 
 	let upstreamMessage = `${response.status} ${response.statusText}`;
 	try {
-		const errorJson = JSON.parse(await response.text());
+		const errorJson = JSON.parse(await readProbeText(response));
 		upstreamMessage =
 			errorJson.error?.message ?? errorJson.message ?? upstreamMessage;
 	} catch {}

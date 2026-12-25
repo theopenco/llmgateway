@@ -1,11 +1,23 @@
+import { randomBytes } from "node:crypto";
+
 import { Decimal } from "decimal.js";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { encryptProviderKeyForStorage } from "@llmgateway/actions";
-import { db, eq, tables } from "@llmgateway/db";
+import { db, eq, isNull, tables } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
-import { models } from "@llmgateway/models";
+import {
+	getProviderEnvConfig,
+	isStealthProvider,
+	models,
+	providers,
+} from "@llmgateway/models";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
+import { toCustomerLog } from "@llmgateway/shared/customer-log";
+import {
+	PLATFORM_PROVIDER_ERROR_MESSAGE,
+	PLATFORM_PROVIDER_REJECTION_MESSAGE,
+} from "@llmgateway/shared/provider-errors";
 import {
 	estimateVideoCostUsd,
 	estimateVideoInputDurationSeconds,
@@ -16,7 +28,7 @@ import {
 	processPendingWebhookDeliveries,
 } from "./video-jobs.js";
 
-import type { ModelDefinition } from "@llmgateway/models";
+import type { ModelDefinition, ProviderId } from "@llmgateway/models";
 
 const projectId = "video-billing-project";
 const organizationId = "video-billing-org";
@@ -30,7 +42,9 @@ async function cleanup() {
 	await db
 		.delete(tables.webhookDeliveryLog)
 		.where(eq(tables.webhookDeliveryLog.videoJobId, jobId));
-	await db.delete(tables.videoJob).where(eq(tables.videoJob.id, jobId));
+	await db
+		.delete(tables.videoJob)
+		.where(eq(tables.videoJob.projectId, projectId));
 	await db.delete(tables.log).where(eq(tables.log.projectId, projectId));
 	await db.delete(tables.apiKey).where(eq(tables.apiKey.id, apiKeyId));
 	await db
@@ -459,6 +473,93 @@ test.each(invalidUsage)(
 		expect(logs).toHaveLength(0);
 	},
 );
+
+/** Adds jobs like the one from `createJob`. */
+async function copyJob(ids: string[]) {
+	const job = await db.query.videoJob.findFirst({ where: { id: jobId } });
+	await db
+		.insert(tables.videoJob)
+		.values(ids.map((id) => ({ ...job!, id, upstreamId: id })));
+}
+
+test("skips a job that ended while others were polled", async () => {
+	await createJob();
+	await copyJob(["video-billing-job-2"]);
+	fetchMock.mockImplementation(async () => {
+		await db
+			.update(tables.videoJob)
+			.set({ status: "canceled" })
+			.where(eq(tables.videoJob.projectId, projectId));
+		return Response.json({ status: "running" });
+	});
+
+	await processPendingVideoJobs();
+
+	expect(fetchMock).toHaveBeenCalledTimes(1);
+	const logs = await db.query.log.findMany({ where: { projectId } });
+	expect(logs).toHaveLength(2);
+});
+
+test("finalizes each job in the state it has when its turn comes", async () => {
+	await createJob();
+	await copyJob(["video-billing-job-2"]);
+	await db
+		.update(tables.videoJob)
+		.set({
+			status: "completed",
+			upstreamStatusResponse: {
+				status: "succeeded",
+				usage: { completion_tokens: 100000 },
+			},
+		})
+		.where(eq(tables.videoJob.projectId, projectId));
+	const transaction = db.transaction.bind(db);
+	let calls = 0;
+	const spy = vi
+		.spyOn(db, "transaction")
+		.mockImplementation(async (callback, config) => {
+			const result = await transaction(callback, config);
+			// The first transaction claims jobs, the second one bills a job.
+			if (++calls === 2) {
+				await db
+					.update(tables.videoJob)
+					.set({ upstreamStatusResponse: { status: "succeeded" } })
+					.where(isNull(tables.videoJob.resultLoggedAt));
+			}
+			return result;
+		});
+
+	await processPendingVideoJobs();
+	spy.mockRestore();
+
+	const jobs = await db.query.videoJob.findMany({ where: { projectId } });
+	expect(jobs.map((job) => job.status).sort()).toEqual([
+		"completed",
+		// Waits for its usage.
+		"in_progress",
+	]);
+});
+
+test("goes on with the other jobs when one cannot be loaded", async () => {
+	await createJob();
+	await copyJob(["video-billing-job-2"]);
+	respond({ status: "running" });
+	const errors = vi.spyOn(logger, "error").mockReturnValue(undefined);
+	const select = vi.spyOn(db, "select").mockImplementationOnce(() => {
+		throw new Error("Row is too large");
+	});
+
+	await processPendingVideoJobs();
+	select.mockRestore();
+
+	expect(fetchMock).toHaveBeenCalledTimes(1);
+	expect(errors).toHaveBeenCalledWith(
+		"Error loading video job",
+		expect.any(Error),
+		{ videoJobId: expect.any(String) },
+	);
+	errors.mockRestore();
+});
 
 async function makeDue() {
 	const ageMs = 2 * 60 * 60 * 1000;
@@ -1329,6 +1430,81 @@ test.each(staleErrorCases)(
 	testStalePollError,
 );
 
+describe("a customer's server that never stops answering", () => {
+	const cancel = vi.fn();
+	const callbackUrl = "https://example.com/endless";
+	let headers: Record<string, string>;
+
+	beforeEach(() => {
+		vi.stubEnv("ALLOW_INSECURE_PROVIDER_URLS", "true");
+		headers = {};
+		cancel.mockReset();
+		fetchMock.mockImplementation(async () => {
+			const body = new ReadableStream<Uint8Array>({
+				pull(controller) {
+					controller.enqueue(new Uint8Array(1024 * 1024).fill(97));
+				},
+				cancel,
+			});
+			return new Response(body, { headers });
+		});
+	});
+
+	afterEach(() => {
+		vi.unstubAllEnvs();
+	});
+
+	test.each([
+		["", {}],
+		[" that declares its size", { "content-length": String(1024 ** 3) }],
+	])(
+		"a webhook is delivered with the start of an answer%s",
+		async (_, sent) => {
+			headers = sent as Record<string, string>;
+			await createJob();
+			await db
+				.update(tables.videoJob)
+				.set({
+					status: "completed",
+					callbackUrl,
+					callbackSecret: "test-secret",
+					callbackStatus: "pending",
+				})
+				.where(eq(tables.videoJob.id, jobId));
+			await db.insert(tables.webhookDeliveryLog).values({
+				videoJobId: jobId,
+				eventId: "evt_endless_answer",
+				eventType: "video.completed",
+				targetUrl: callbackUrl,
+				attempt: 1,
+				status: "pending",
+				nextRetryAt: new Date(0),
+			});
+			await processPendingWebhookDeliveries();
+			expect(
+				await db.query.webhookDeliveryLog.findFirst({
+					where: { videoJobId: jobId },
+				}),
+			).toMatchObject({ status: "delivered", responseBody: "a".repeat(4000) });
+			expect(cancel).toHaveBeenCalledOnce();
+		},
+	);
+
+	test("a status read from a custom base URL fails and is tried again", async () => {
+		await createJob();
+		await db
+			.update(tables.providerKey)
+			.set({ baseUrl: "https://provider.example.com" })
+			.where(eq(tables.providerKey.id, providerKeyId));
+		const { job } = await pollAndRead();
+		expect(job).toMatchObject({
+			status: "queued",
+			upstreamStatusResponse: { llmgateway_poll_error_count: 1 },
+		});
+		expect(cancel).toHaveBeenCalledOnce();
+	});
+});
+
 test("concurrent webhook delivery runs POST a due delivery once", async () => {
 	vi.stubEnv("ALLOW_INSECURE_PROVIDER_URLS", "true");
 	try {
@@ -1377,3 +1553,608 @@ test("concurrent webhook delivery runs POST a due delivery once", async () => {
 		vi.unstubAllEnvs();
 	}
 });
+
+describe("error of a failed video job", () => {
+	const callbackUrl = "https://example.com/failed-video";
+	const neutralError = {
+		code: "upstream_error",
+		message: PLATFORM_PROVIDER_ERROR_MESSAGE,
+	};
+	const accountText =
+		"Quota exceeded for projects/our-video-project, check your billing plan";
+	const statusError = (status: number) =>
+		Response.json({ error: { message: accountText } }, { status });
+
+	beforeEach(() => {
+		vi.stubEnv("ALLOW_INSECURE_PROVIDER_URLS", "true");
+	});
+
+	afterEach(() => {
+		vi.unstubAllEnvs();
+	});
+
+	async function createFailingJob({
+		usedMode,
+		provider = "xai",
+		model = "grok-imagine-video-1-5",
+		createdAt = new Date(),
+	}: {
+		usedMode: "credits" | "api-keys";
+		provider?: string;
+		model?: string;
+		createdAt?: Date;
+	}) {
+		await createJob({ provider, model });
+		if (usedMode === "credits") {
+			const env = getProviderEnvConfig(provider as ProviderId)!.required;
+			for (const [key, name] of Object.entries(env)) {
+				vi.stubEnv(
+					name!,
+					key === "baseUrl"
+						? "https://upstream.example.com"
+						: "platform-fixture",
+				);
+			}
+		}
+		await db
+			.update(tables.videoJob)
+			.set({
+				usedMode,
+				mode: usedMode,
+				createdAt,
+				...(usedMode === "credits" && {
+					providerKeyId: null,
+					providerConfigIndex: 0,
+				}),
+				callbackUrl,
+				callbackSecret: "test-secret",
+				callbackStatus: "pending",
+			})
+			.where(eq(tables.videoJob.id, jobId));
+	}
+
+	/** Polls until the job is terminal, then delivers and returns its callback. */
+	async function failJob(answers: Array<() => Response>) {
+		let callback: Record<string, unknown> | undefined;
+		let polls = 0;
+		fetchMock.mockImplementation(async (url, init) => {
+			if (String(url) === callbackUrl) {
+				callback = JSON.parse(String(init?.body)).data;
+				return new Response("ok");
+			}
+			return answers[polls++ % answers.length]();
+		});
+		for (let attempt = 0; attempt < 5; attempt++) {
+			await db
+				.update(tables.videoJob)
+				.set({ nextPollAt: new Date(0) })
+				.where(eq(tables.videoJob.id, jobId));
+			await processPendingVideoJobs();
+			const current = await db.query.videoJob.findFirst({
+				where: { id: jobId },
+			});
+			if (current?.status !== "queued") {
+				break;
+			}
+		}
+		await processPendingWebhookDeliveries();
+		const job = await db.query.videoJob.findFirst({ where: { id: jobId } });
+		const logs = await db.query.log.findMany({ where: { projectId } });
+		expect(job).toMatchObject({ status: "failed", cost: 0 });
+		expect(logs).toHaveLength(1);
+		expect(callback).toMatchObject({ status: "failed" });
+		// The API answers with the same stored error.
+		expect(callback?.error).toEqual(job?.error);
+		// So does the log, on our key without the provider's own answer.
+		const log = logs[0];
+		const shown = toCustomerLog(log);
+		expect(shown.errorDetails?.responseText).toBe(job?.error?.message);
+		expect(shown).toEqual(
+			log.usedMode === "api-keys"
+				? log
+				: {
+						...log,
+						errorDetails: {
+							statusCode: 502,
+							statusText: log.errorDetails?.statusText,
+							responseText: job?.error?.message,
+						},
+						upstreamResponse: null,
+					},
+		);
+		return { job: job!, log, polls };
+	}
+
+	test("our key: polling errors about our account stay out of the job error and the callback", async () => {
+		await createFailingJob({ usedMode: "credits" });
+		const warn = vi.spyOn(logger, "warn");
+		try {
+			const { job, log, polls } = await failJob([
+				() => statusError(429),
+				() => statusError(401),
+			]);
+
+			expect(polls).toBe(5);
+			expect(job.error).toEqual(neutralError);
+			for (const evidence of [
+				(job.upstreamStatusResponse as Record<string, unknown>)
+					.llmgateway_last_poll_error,
+				JSON.stringify(log.upstreamResponse),
+				log.errorDetails?.responseText,
+			]) {
+				expect(evidence).toContain("failed with status 429");
+				expect(evidence).toContain("our-video-project");
+			}
+			expect(JSON.stringify(warn.mock.calls)).toContain("status 401");
+			expect(JSON.stringify(log.rawResponse)).not.toContain("our-video");
+		} finally {
+			warn.mockRestore();
+		}
+	});
+
+	test("the customer's own key: polling errors keep the provider's text", async () => {
+		await createFailingJob({ usedMode: "api-keys" });
+		const { job } = await failJob([
+			() => statusError(401),
+			() => statusError(429),
+		]);
+
+		const lastError = `Upstream status request failed with status 401: ${JSON.stringify({ error: { message: accountText } })}`;
+		expect(job.error).toEqual({
+			code: "poll_error",
+			message: `Video generation failed after 5 consecutive polling errors: ${lastError}`,
+			details: {
+				code: "poll_error",
+				message: `Video generation failed after 5 consecutive polling errors: ${lastError}`,
+				details: {
+					reason: "poll_error_limit",
+					error_count: 5,
+					last_error: lastError,
+				},
+			},
+		});
+	});
+
+	test("our key: a content filter refusal keeps its reason", async () => {
+		await createFailingJob({ usedMode: "credits" });
+		const { job, log } = await failJob([
+			() =>
+				Response.json(
+					{
+						code: "imagine:content-moderated",
+						error: "Generated video rejected by content moderation.",
+						usage: { cost_in_usd_ticks: 0 },
+					},
+					{ status: 400 },
+				),
+		]);
+
+		expect(job.error).toEqual({
+			code: "imagine:content-moderated",
+			message: "Generated video rejected by content moderation.",
+		});
+		expect(log.unifiedFinishReason).toBe("content_filter");
+		expect(JSON.stringify(log.upstreamResponse)).toContain("cost_in_usd_ticks");
+	});
+
+	describe.each([{ usedMode: "credits" }, { usedMode: "api-keys" }] as const)(
+		"a Google video job, usedMode $usedMode",
+		({ usedMode }) => {
+			const refusal =
+				"Input blocked: The prompt could not be submitted. The prompt contains sensitive words that violate Google's Generative AI Prohibited Use policy. Try rephrasing the prompt.";
+
+			async function failGoogleJob(error: { code?: number; message: string }) {
+				await createFailingJob({
+					usedMode,
+					provider: "google-ai-studio",
+					model: "gemini-omni-1.1-flash",
+				});
+				return await failJob([
+					() => Response.json({ id: "interaction", status: "failed", error }),
+				]);
+			}
+
+			test.each([{}, { code: 3 }, { code: 13 }])(
+				"a refused prompt is a content filter block, %j",
+				async (code) => {
+					const { job, log } = await failGoogleJob({
+						...code,
+						message: refusal,
+					});
+
+					expect(job.error?.message).toBe(refusal);
+					expect(log).toMatchObject({
+						finishReason: "content_filter",
+						unifiedFinishReason: "content_filter",
+						hasError: true,
+						cost: 0,
+						// Only the gateway's own filter fills these.
+						internalContentFilter: null,
+						gatewayContentFilterEvaluation: null,
+					});
+					expect(toCustomerLog(log).errorDetails?.responseText).toBe(refusal);
+				},
+			);
+
+			test("a prompt that was not refused stays a provider failure", async () => {
+				const message = "The prompt could not be submitted. Try again.";
+				const { job, log } = await failGoogleJob({ code: 13, message });
+
+				expect(job.error?.message).toBe(
+					usedMode === "credits" ? PLATFORM_PROVIDER_ERROR_MESSAGE : message,
+				);
+				expect(log.unifiedFinishReason).toBe("upstream_error");
+			});
+		},
+	);
+
+	test.each([{ usedMode: "credits" }, { usedMode: "api-keys" }] as const)(
+		"a failure whose details name the account, usedMode $usedMode",
+		async ({ usedMode }) => {
+			await createFailingJob({ usedMode });
+			const error = {
+				message: "Video generation failed",
+				details: { reason: accountText },
+			};
+			const { job, log } = await failJob([
+				() => Response.json({ status: "failed", error }),
+			]);
+
+			expect(job.error).toEqual(
+				usedMode === "credits"
+					? neutralError
+					: { message: error.message, details: error },
+			);
+			expect(job.upstreamStatusResponse).toMatchObject({ error });
+			expect(log.upstreamResponse).toMatchObject({ error });
+			expect(log.errorDetails?.responseText).toBe(error.message);
+		},
+	);
+
+	test.each([
+		{ usedMode: "credits", code: 1041, message: "conn limit", kept: false },
+		{ usedMode: "credits", code: 2013, message: "invalid params", kept: true },
+		{ usedMode: "api-keys", code: 1041, message: "conn limit", kept: true },
+	] as const)(
+		"MiniMax status code $code on usedMode $usedMode, text kept: $kept",
+		async ({ usedMode, code, message, kept }) => {
+			await createFailingJob({
+				usedMode,
+				provider: "minimax",
+				model: "minimax-hailuo-2-3",
+			});
+			const base_resp = { status_code: code, status_msg: message };
+			const { job, log } = await failJob([
+				() => Response.json({ status: "Fail", base_resp }),
+			]);
+
+			if (!kept) {
+				expect(job.error).toEqual(neutralError);
+			} else if (usedMode === "credits") {
+				expect(job.error).toEqual({ message });
+			} else {
+				expect(job.error).toEqual({ message, details: { message } });
+			}
+			expect(job.upstreamStatusResponse).toMatchObject({ base_resp });
+			expect(log.errorDetails?.responseText).toBe(message);
+		},
+	);
+
+	test("our key: a refused request keeps its reason without stored payloads", async () => {
+		await createFailingJob({
+			usedMode: "credits",
+			provider: "minimax",
+			model: "minimax-hailuo-2-3",
+		});
+		await db
+			.update(tables.organization)
+			.set({ retentionLevel: "none" })
+			.where(eq(tables.organization.id, organizationId));
+		const base_resp = { status_code: 2013, status_msg: "invalid params" };
+		const { log } = await failJob([
+			() => Response.json({ status: "Fail", base_resp }),
+		]);
+
+		expect(log).toMatchObject({
+			rawResponse: null,
+			upstreamResponse: null,
+			unifiedFinishReason: "upstream_error",
+		});
+		expect(toCustomerLog(log).errorDetails?.responseText).toBe(
+			"invalid params",
+		);
+	});
+
+	test.each([
+		{
+			code: "InvalidParameter",
+			message: "The duration exceeds your plan quota",
+			shown: PLATFORM_PROVIDER_REJECTION_MESSAGE,
+			reason: "upstream_error",
+		},
+		{
+			code: "Throttling",
+			message: "Too many requests, flagged as content_policy_violation",
+			shown: PLATFORM_PROVIDER_ERROR_MESSAGE,
+			reason: "content_filter",
+		},
+	])(
+		"our key: the log hides what the API hides, $code",
+		async ({ code, message, shown, reason }) => {
+			await createFailingJob({
+				usedMode: "credits",
+				provider: "atlascloud",
+				model: "kling-v3-0",
+			});
+			const { log } = await failJob([
+				() =>
+					Response.json({
+						code: 200,
+						data: { status: "failed", error: { code, message } },
+					}),
+			]);
+
+			expect(log.unifiedFinishReason).toBe(reason);
+			expect(log.errorDetails?.responseText).toBe(message);
+			expect(toCustomerLog(log).errorDetails?.responseText).toBe(shown);
+		},
+	);
+
+	test.each([
+		{ loc: ["body", "duration"], type: "literal_error", kept: true },
+		{ loc: ["body", "prompt"], type: "downstream_service_error", kept: false },
+		{ loc: ["body"], type: "no_media_generated", kept: false },
+	])(
+		"our key: a fal $type at $loc, text kept: $kept",
+		async ({ kept, ...entry }) => {
+			await createFailingJob({
+				usedMode: "credits",
+				provider: "fal-ai",
+				model: "flux-3-max",
+			});
+			const msg = "Input should be 5 or 10";
+			const { job } = await failJob([
+				() => Response.json({ status: "COMPLETED" }),
+				() => Response.json({ detail: [{ ...entry, msg }] }, { status: 422 }),
+			]);
+			expect(job.error).toEqual(kept ? { message: msg } : neutralError);
+		},
+	);
+
+	test.each([
+		{ code: "InvalidParameter", kept: true },
+		{ code: "Throttling", kept: false },
+	])(
+		"our key: an AtlasCloud error object with code $code, text kept: $kept",
+		async ({ code, kept }) => {
+			await createFailingJob({
+				usedMode: "credits",
+				provider: "atlascloud",
+				model: "kling-v3-0",
+			});
+			const error = { code, message: "The image was refused" };
+			const { job } = await failJob([
+				() => Response.json({ code: 200, data: { status: "failed", error } }),
+			]);
+			expect(job.error).toEqual(
+				kept ? { message: error.message } : neutralError,
+			);
+		},
+	);
+
+	test("a stealth provider stays fully redacted", async () => {
+		const stealth = providers.find((provider) => isStealthProvider(provider))!;
+		await createFailingJob({ usedMode: "credits", provider: stealth.id });
+		const { job, log } = await failJob([
+			() =>
+				Response.json({
+					status: "failed",
+					error: { code: "invalid_parameter", message: "Bad frame rate" },
+				}),
+		]);
+
+		const redacted = "Upstream provider error (502 Bad Gateway)";
+		expect(job.error).toEqual({ message: redacted });
+		expect(log.errorDetails?.responseText).toBe(redacted);
+		expect(log.internalErrorDetails?.responseText).toBe("Bad frame rate");
+	});
+
+	test.each([
+		{
+			name: "still running",
+			answer: () => Response.json({ status: "queued" }),
+		},
+		{ name: "unreachable", answer: () => statusError(429) },
+	])("our key: a timeout keeps its own message, $name", async ({ answer }) => {
+		const ageMs = 2 * 60 * 60 * 1000;
+		await createFailingJob({
+			usedMode: "credits",
+			createdAt: new Date(Date.now() - ageMs),
+		});
+		const { job } = await failJob([answer]);
+
+		expect(job.error).toMatchObject({
+			code: "timeout",
+			message:
+				"Video generation timed out after 3600 seconds without reaching a terminal state",
+			details: { details: { reason: "video_job_timeout" } },
+		});
+		expect(JSON.stringify(job.error)).not.toContain("our-video");
+	});
+
+	const emptyError = { code: "", message: "" };
+	const billingError = { code: "Notice", message: "Billing warning" };
+
+	test.each([
+		{ name: "an empty error", answer: { error: emptyError }, kept: true },
+		{ name: "account wording", answer: { error: billingError }, kept: false },
+		{
+			name: "a code without a text",
+			answer: { error: { code: "Billing", message: "" } },
+			kept: false,
+		},
+		{
+			name: "other wording",
+			answer: { error: { message: "Low balance on the shared account" } },
+			kept: false,
+		},
+		{ name: "a plain text", answer: { error: "Billing warning" }, kept: false },
+		{
+			name: "account wording outside an error field",
+			answer: { error: emptyError, message: "Billing warning" },
+			kept: false,
+		},
+		{ name: "another message", answer: { message: "Success" }, kept: true },
+		{
+			name: "an error in a nested answer",
+			answer: { error: null, data: { error: billingError } },
+			kept: false,
+		},
+	])(
+		"our key: a completed job shows no error, $name",
+		async ({ answer, kept }) => {
+			await createFailingJob({ usedMode: "credits" });
+			respond({ status: "completed", ...answer });
+			const { job, logs } = await pollAndRead();
+
+			expect(job).toMatchObject({ status: "completed", error: null });
+			const [log] = logs;
+			expect(log).toMatchObject({
+				finishReason: "completed",
+				hasError: false,
+				rawResponse: { id: jobId, object: "video", status: "completed" },
+				upstreamResponse: answer,
+			});
+			if (
+				"error" in answer &&
+				typeof answer.error === "object" &&
+				answer.error
+			) {
+				expect(log.errorDetails?.responseText).toBe(answer.error.message);
+			}
+			expect(toCustomerLog(log)).toEqual({
+				...log,
+				errorDetails: null,
+				upstreamResponse: kept ? log.upstreamResponse : null,
+			});
+		},
+	);
+
+	test("the customer's own key: a completed job keeps the provider's error", async () => {
+		await createFailingJob({ usedMode: "api-keys" });
+		respond({ status: "completed", error: billingError });
+		const [log] = (await pollAndRead()).logs;
+
+		expect(log.errorDetails?.responseText).toBe(billingError.message);
+		expect(toCustomerLog(log)).toEqual(log);
+	});
+
+	test.each([
+		{ retentionLevel: "retain", answer: { status: "failed" } },
+		{
+			retentionLevel: "retain",
+			answer: { status: "failed", message: accountText },
+		},
+		{ retentionLevel: "none", answer: { status: "failed" } },
+	] as const)(
+		"our key: a failed job without an error keeps its answer, $retentionLevel",
+		async ({ retentionLevel, answer }) => {
+			await createFailingJob({ usedMode: "credits" });
+			await db
+				.update(tables.organization)
+				.set({ retentionLevel })
+				.where(eq(tables.organization.id, organizationId));
+			respond(answer);
+			const { job, logs } = await pollAndRead();
+
+			expect(job).toMatchObject({ status: "failed", error: null });
+			const [log] = logs;
+			expect(log).toMatchObject({ hasError: true, errorDetails: null });
+			const shown = toCustomerLog(log);
+			expect(shown).toEqual({ ...log, upstreamResponse: null });
+			if (retentionLevel === "none") {
+				expect(shown.rawResponse).toBeNull();
+			} else {
+				expect(shown.rawResponse).toMatchObject({
+					id: jobId,
+					object: "video",
+					status: "failed",
+					error: null,
+				});
+			}
+		},
+	);
+});
+
+test("logs a finished job with a long request id", async () => {
+	await createJob();
+	await db
+		.update(tables.videoJob)
+		.set({ requestId: randomBytes(6_000).toString("base64") })
+		.where(eq(tables.videoJob.id, jobId));
+	respond({ status: "succeeded", usage: { completion_tokens: 100000 } });
+	const { job, logs } = await pollAndRead();
+	expect(job).toMatchObject({ status: "completed" });
+	expect(logs).toHaveLength(1);
+	expect(logs[0].cost).toBeGreaterThan(0);
+});
+
+test("stores the result of a job whose provider answer holds NUL characters", async () => {
+	await createJob();
+	respond({
+		status: "succeeded",
+		usage: { completion_tokens: 100000 },
+		note: "a\0b",
+	});
+	const { job, logs } = await pollAndRead();
+	expect(job).toMatchObject({
+		status: "completed",
+		upstreamStatusResponse: { note: "ab" },
+	});
+	expect(logs).toHaveLength(1);
+});
+
+test.each([
+	{ responseStatus: 200, status: "delivered", attempts: 1 },
+	{ responseStatus: 500, status: "retrying", attempts: 2 },
+])(
+	"records a webhook answer of $responseStatus that holds NUL characters",
+	async ({ responseStatus, status, attempts }) => {
+		await createJob();
+		const callbackUrl = "https://example.com/webhook";
+		await db
+			.update(tables.videoJob)
+			.set({
+				status: "completed",
+				callbackUrl,
+				callbackSecret: "test-secret",
+				callbackStatus: "pending",
+			})
+			.where(eq(tables.videoJob.id, jobId));
+		await db.insert(tables.webhookDeliveryLog).values({
+			videoJobId: jobId,
+			eventId: "evt_answer",
+			eventType: "video.completed",
+			targetUrl: callbackUrl,
+			attempt: 1,
+			status: "pending",
+			nextRetryAt: new Date(Date.now() - 1000),
+		});
+		fetchMock.mockImplementation(
+			async () => new Response("a\0b", { status: responseStatus }),
+		);
+
+		await processPendingWebhookDeliveries();
+
+		const deliveries = await db.query.webhookDeliveryLog.findMany({
+			where: { videoJobId: jobId },
+			orderBy: { attempt: "asc" },
+		});
+		expect(deliveries).toHaveLength(attempts);
+		expect(deliveries[0]).toMatchObject({
+			status,
+			responseStatus,
+			responseBody: "ab",
+		});
+	},
+);

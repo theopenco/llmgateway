@@ -121,7 +121,11 @@ import {
 	type HeroSuggestionGroup,
 	type HeroSuggestions,
 } from "@/lib/hero-suggestions";
-import { getModelImageConfig, GPT_IMAGE_SIZES } from "@/lib/image-gen";
+import {
+	getModelImageConfig,
+	GPT_IMAGE_SIZES,
+	isSvgMediaType,
+} from "@/lib/image-gen";
 import { parseImagePartToDataUrl } from "@/lib/image-utils";
 import {
 	parsePlaygroundMessageMetadata,
@@ -647,6 +651,7 @@ const AssistantMessage = memo(
 		forkChat,
 		isForkingChat,
 		onToolApproval,
+		isPublic,
 	}: {
 		message: UIMessage;
 		modelNames?: Map<string, string>;
@@ -661,6 +666,7 @@ const AssistantMessage = memo(
 		forkChat?: () => void | Promise<void>;
 		isForkingChat?: boolean;
 		onToolApproval?: ToolApprovalHandler;
+		isPublic?: boolean;
 	}) => {
 		// useMemo for extracted parts to avoid recomputation
 		const { textParts, imageParts, toolParts, reasoningContent, sourceParts } =
@@ -686,7 +692,9 @@ const AssistantMessage = memo(
 						}
 					>
 						<ReasoningTrigger />
-						<ReasoningContent>{reasoningContent}</ReasoningContent>
+						<ReasoningContent isPublic={isPublic}>
+							{reasoningContent}
+						</ReasoningContent>
 					</Reasoning>
 				) : null}
 
@@ -736,7 +744,10 @@ const AssistantMessage = memo(
 				))}
 
 				{textContent ? (
-					<Response isStreaming={status === "streaming" && isLastMessage}>
+					<Response
+						isStreaming={status === "streaming" && isLastMessage}
+						isPublic={isPublic}
+					>
 						{textContent}
 					</Response>
 				) : null}
@@ -1269,7 +1280,10 @@ function ReplyImages({
 							alt={part.name ?? "Generated image"}
 							className={getMessageImageClass(
 								imageParts.length,
-								"max-h-[400px] object-contain",
+								// An icon's own size can be as small as 24px.
+								isSvgMediaType(mediaType)
+									? "h-[300px] p-4 object-contain"
+									: "max-h-[400px] object-contain",
 							)}
 						/>
 					</ImageZoom>
@@ -1310,7 +1324,13 @@ function PreviousReply({ reply }: { reply: SavedMessage }) {
 // In document flow, not virtualized: no caller windows this list, and a
 // virtualizer's estimated offsets overlap every row in the server HTML until
 // hydration measures them. A boundary keeps a failed hydration to its message.
-export function ReadOnlyChatMessages({ messages }: { messages: UIMessage[] }) {
+export function ReadOnlyChatMessages({
+	messages,
+	isPublic,
+}: {
+	messages: UIMessage[];
+	isPublic?: boolean;
+}) {
 	return (
 		<div className="h-full flex-1 overflow-y-auto" role="log">
 			<div className="mx-auto max-w-4xl">
@@ -1323,6 +1343,7 @@ export function ReadOnlyChatMessages({ messages }: { messages: UIMessage[] }) {
 								status="ready"
 								regenerate={() => {}}
 								finishReason={null}
+								isPublic={isPublic}
 							/>
 						) : (
 							<UserMessage
@@ -1412,6 +1433,7 @@ export const ChatUI = ({
 		usesPixelDimensions,
 		availableSizes,
 		supportsQuality,
+		svgOnly,
 		availableQualities: qualityOptions,
 		supportsModeration,
 		availableModerations: moderationOptions,
@@ -2526,23 +2548,42 @@ export const ChatUI = ({
 								</>
 							)}
 							{supportsImageGen && usesPixelDimensions && !isGptImage && (
-								<Select
-									value={alibabaImageSize}
-									onValueChange={setAlibabaImageSize}
-								>
-									<SelectTrigger size="sm" className="min-w-[130px]">
-										<SelectValue placeholder="Image Size" />
-									</SelectTrigger>
-									<SelectContent>
-										{availableSizes.map((size) => (
-											<SelectItem key={size} value={size}>
-												{size}
-											</SelectItem>
-										))}
-									</SelectContent>
-								</Select>
+								<>
+									<Select
+										value={alibabaImageSize}
+										onValueChange={setAlibabaImageSize}
+									>
+										<SelectTrigger size="sm" className="min-w-[130px]">
+											<SelectValue placeholder="Image Size" />
+										</SelectTrigger>
+										<SelectContent>
+											{availableSizes.map((size) => (
+												<SelectItem key={size} value={size}>
+													{size}
+												</SelectItem>
+											))}
+										</SelectContent>
+									</Select>
+									{supportsQuality && (
+										<Select
+											value={imageQuality}
+											onValueChange={setImageQuality}
+										>
+											<SelectTrigger size="sm" className="min-w-[100px]">
+												<SelectValue placeholder="Quality" />
+											</SelectTrigger>
+											<SelectContent>
+												{qualityOptions.map((q) => (
+													<SelectItem key={q} value={q}>
+														{q.charAt(0).toUpperCase() + q.slice(1)}
+													</SelectItem>
+												))}
+											</SelectContent>
+										</Select>
+									)}
+								</>
 							)}
-							{supportsImageGen && (
+							{supportsImageGen && !svgOnly && (
 								<Select
 									value={String(imageCount)}
 									onValueChange={(val) =>

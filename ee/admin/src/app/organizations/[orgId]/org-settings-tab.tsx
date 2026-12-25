@@ -36,6 +36,7 @@ import {
 	normalizeEnterpriseFeatures,
 } from "@llmgateway/shared/enterprise-features";
 
+import { CreditAlertsCard } from "./credit-alerts-card";
 import {
 	PaymentMethodsList,
 	type AdminDevPlanCardFingerprint,
@@ -635,6 +636,8 @@ export function OrgSettingsTab({
 					/>
 				</CardContent>
 			</Card>
+
+			<CreditAlertsCard orgId={orgId} />
 
 			<Card>
 				<CardHeader>

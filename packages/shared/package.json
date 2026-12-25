@@ -41,6 +41,11 @@
 			"import": "./dist/image-generation-config.js",
 			"default": "./dist/image-generation-config.js"
 		},
+		"./knowledge-file": {
+			"types": "./dist/knowledge-file.d.ts",
+			"import": "./dist/knowledge-file.js",
+			"default": "./dist/knowledge-file.js"
+		},
 		"./image-dimensions": {
 			"types": "./dist/image-dimensions.d.ts",
 			"import": "./dist/image-dimensions.js",
@@ -69,6 +74,11 @@
 			"types": "./dist/video-access.d.ts",
 			"import": "./dist/video-access.js",
 			"default": "./dist/video-access.js"
+		},
+		"./organization-fallback": {
+			"types": "./dist/organization-fallback.d.ts",
+			"import": "./dist/organization-fallback.js",
+			"default": "./dist/organization-fallback.js"
 		},
 		"./organization-roles": {
 			"types": "./dist/organization-roles.d.ts",
@@ -144,6 +154,11 @@
 			"types": "./dist/api-key-hash.d.ts",
 			"import": "./dist/api-key-hash.js",
 			"default": "./dist/api-key-hash.js"
+		},
+		"./email-comparison": {
+			"types": "./dist/email-comparison.d.ts",
+			"import": "./dist/email-comparison.js",
+			"default": "./dist/email-comparison.js"
 		},
 		"./parse-env-list": {
 			"types": "./dist/parse-env-list.d.ts",
@@ -254,10 +269,20 @@
 			"import": "./dist/dynamic-route.js",
 			"default": "./dist/dynamic-route.js"
 		},
+		"./customer-log": {
+			"types": "./dist/customer-log.d.ts",
+			"import": "./dist/customer-log.js",
+			"default": "./dist/customer-log.js"
+		},
 		"./log-retention": {
 			"types": "./dist/log-retention.d.ts",
 			"import": "./dist/log-retention.js",
 			"default": "./dist/log-retention.js"
+		},
+		"./provider-errors": {
+			"types": "./dist/provider-errors/index.d.ts",
+			"import": "./dist/provider-errors/index.js",
+			"default": "./dist/provider-errors/index.js"
 		},
 		"./routing-telemetry": {
 			"types": "./dist/routing-telemetry.d.ts",
@@ -268,6 +293,11 @@
 			"types": "./dist/url-safety-node.d.ts",
 			"import": "./dist/url-safety-node.js",
 			"default": "./dist/url-safety-node.js"
+		},
+		"./limit-response": {
+			"types": "./dist/limit-response.d.ts",
+			"import": "./dist/limit-response.js",
+			"default": "./dist/limit-response.js"
 		},
 		"./post-quantum-tls": {
 			"types": "./dist/post-quantum-tls.d.ts",
@@ -309,6 +339,11 @@
 			"import": "./dist/lounge-connectors.js",
 			"default": "./dist/lounge-connectors.js"
 		},
+		"./media-pricing": {
+			"types": "./dist/media-pricing.d.ts",
+			"import": "./dist/media-pricing.js",
+			"default": "./dist/media-pricing.js"
+		},
 		"./video-token-pricing": {
 			"types": "./dist/video-token-pricing.d.ts",
 			"import": "./dist/video-token-pricing.js",
@@ -338,6 +373,21 @@
 			"types": "./dist/escape-reasoning.d.ts",
 			"import": "./dist/escape-reasoning.js",
 			"default": "./dist/escape-reasoning.js"
+		},
+		"./council": {
+			"types": "./dist/council.d.ts",
+			"import": "./dist/council.js",
+			"default": "./dist/council.js"
+		},
+		"./voice-samples": {
+			"types": "./dist/voice-samples.d.ts",
+			"import": "./dist/voice-samples.js",
+			"default": "./dist/voice-samples.js"
+		},
+		"./lounge-suggestions": {
+			"types": "./dist/lounge-suggestions.d.ts",
+			"import": "./dist/lounge-suggestions.js",
+			"default": "./dist/lounge-suggestions.js"
 		},
 		"./lounge-points": {
 			"types": "./dist/lounge-points.d.ts",
@@ -403,6 +453,16 @@
 			"types": "./dist/posthog-lazy.d.ts",
 			"import": "./dist/posthog-lazy.js",
 			"default": "./dist/posthog-lazy.js"
+		},
+		"./signup-method": {
+			"types": "./dist/signup-method.d.ts",
+			"import": "./dist/signup-method.js",
+			"default": "./dist/signup-method.js"
+		},
+		"./use-signup-method": {
+			"types": "./dist/use-signup-method.d.ts",
+			"import": "./dist/use-signup-method.js",
+			"default": "./dist/use-signup-method.js"
 		}
 	},
 	"module": "./dist/index.js",

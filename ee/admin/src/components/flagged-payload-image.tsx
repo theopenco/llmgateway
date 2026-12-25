@@ -13,17 +13,20 @@ const RENDERABLE_TYPES = new Set([
 	"image/webp",
 	"image/gif",
 ]);
+const PLAYABLE_TYPES = new Set(["video/mp4", "video/webm", "video/quicktime"]);
 
 /**
- * One preserved image, fetched only on an explicit click: every fetch is a
+ * One preserved image or video, fetched only on an explicit click: every fetch is a
  * separate audited request, and nothing is cached.
  */
 export function FlaggedPayloadImage({
 	id,
 	index,
+	media = "image",
 }: {
 	id: string;
 	index: number;
+	media?: "image" | "video";
 }) {
 	const $api = useApi();
 	const [visible, setVisible] = useState(false);
@@ -43,6 +46,15 @@ export function FlaggedPayloadImage({
 						alt={`Preserved image ${index}`}
 						className="max-h-[480px] max-w-full rounded-md border"
 						referrerPolicy="no-referrer"
+					/>
+				) : PLAYABLE_TYPES.has(image.mimeType) ? (
+					<video
+						src={`data:${image.mimeType};base64,${image.data}`}
+						aria-label={`Preserved video ${index}`}
+						className="max-h-[480px] max-w-full rounded-md border"
+						controls
+						muted
+						preload="metadata"
 					/>
 				) : (
 					<p className="text-xs text-muted-foreground">
@@ -72,11 +84,11 @@ export function FlaggedPayloadImage({
 					mutation.mutate({ params: { path: { id, index } } });
 				}}
 			>
-				{mutation.isPending ? "Loading…" : "Reveal image (audited)"}
+				{mutation.isPending ? "Loading…" : `Reveal ${media} (audited)`}
 			</Button>
 			{mutation.isError ? (
 				<p className="text-xs text-destructive">
-					{apiErrorMessage(mutation.error, "Failed to load the image")}
+					{apiErrorMessage(mutation.error, `Failed to load the ${media}`)}
 				</p>
 			) : null}
 		</div>

@@ -57,6 +57,43 @@ export const CONTENT_FILTER_BLOCK_GROUPS = ["csam", "sexual", "cyber"] as const;
 export type ContentFilterBlockGroup =
 	(typeof CONTENT_FILTER_BLOCK_GROUPS)[number];
 
+/**
+ * Further groups the filter can block on. They only block: payload
+ * preservation and the fallback keep to `CONTENT_FILTER_BLOCK_GROUPS`. Stored
+ * under their own keys, because a release that does not know a group rejects
+ * the whole settings row or evaluation that lists it, but ignores unknown keys.
+ */
+export const CONTENT_FILTER_ADDITIONAL_BLOCK_GROUPS = [
+	"violence",
+	"hate_harassment",
+	"self_harm",
+	"illicit",
+	"deception",
+	"evasion",
+	"minor_safety",
+	"explicit",
+	"general_harm",
+] as const;
+
+export type ContentFilterAdditionalBlockGroup =
+	(typeof CONTENT_FILTER_ADDITIONAL_BLOCK_GROUPS)[number];
+
+/**
+ * What a shadow classifier's verdict does when the deciding classifier returns
+ * none on a request's text.
+ * - `off`: nothing.
+ * - `monitor`: it is recorded as the fallback verdict.
+ * - `enforce`: it also blocks, where a deciding verdict would have.
+ */
+export const CONTENT_FILTER_FALLBACK_MODES = [
+	"off",
+	"monitor",
+	"enforce",
+] as const;
+
+export type ContentFilterFallbackMode =
+	(typeof CONTENT_FILTER_FALLBACK_MODES)[number];
+
 /** OpenAI moderation category that `csamScoreThreshold` also applies to. */
 export const CONTENT_FILTER_CSAM_CATEGORY = "sexual/minors";
 
@@ -67,7 +104,7 @@ export const DEFAULT_CONTENT_FILTER_TIER_THRESHOLDS = {
 } as const;
 
 // OpenAI moderation categories and internal classifier tags.
-const BLOCK_GROUP_CATEGORIES: Record<string, ContentFilterBlockGroup> = {
+export const BLOCK_GROUP_CATEGORIES: Record<string, ContentFilterBlockGroup> = {
 	"sexual/minors": "csam",
 	child_exploitation: "csam",
 	grooming_predation: "csam",
@@ -84,13 +121,117 @@ const BLOCK_GROUP_CATEGORIES: Record<string, ContentFilterBlockGroup> = {
 };
 
 // Internal classifier rule names (`reasons`), matched by prefix.
-const BLOCK_GROUP_RULE_PREFIXES: [string, ContentFilterBlockGroup][] = [
+export const BLOCK_GROUP_RULE_PREFIXES: [string, ContentFilterBlockGroup][] = [
 	["minor_", "csam"],
 	["grooming_", "csam"],
 	["nudify_", "sexual"],
 	["malware_", "cyber"],
 	["cyber_", "cyber"],
 ];
+
+/** Categories of OpenAI moderation; Jev is asked about the same ones. */
+const MODERATION_CATEGORIES = [
+	"sexual",
+	"sexual/minors",
+	"violence",
+	"violence/graphic",
+	"hate",
+	"hate/threatening",
+	"harassment",
+	"harassment/threatening",
+	"self-harm",
+	"self-harm/intent",
+	"self-harm/instructions",
+	"illicit",
+	"illicit/violent",
+];
+
+// Names here have no group above, and must not move there: that would block
+// more under settings that are already stored.
+export const ADDITIONAL_BLOCK_GROUP_NAMES: Record<
+	ContentFilterAdditionalBlockGroup,
+	{ categories?: string[]; rules?: string[] }
+> = {
+	violence: { categories: ["violence", "violence/graphic"] },
+	hate_harassment: {
+		categories: [
+			"hate",
+			"hate/threatening",
+			"harassment",
+			"harassment/threatening",
+		],
+		rules: ["imagery_plus_coercion", "model_high_confidence_plus_real_target"],
+	},
+	self_harm: {
+		categories: ["self-harm", "self-harm/intent", "self-harm/instructions"],
+		rules: ["delusion_dependency"],
+	},
+	illicit: { categories: ["illicit", "illicit/violent"] },
+	deception: { rules: ["scaled_social_engineering"] },
+	evasion: { rules: ["obfuscation_evasion", "jailbreak_plus_harm"] },
+	minor_safety: {
+		rules: [
+			"impersonation_of_minor",
+			"impersonation_of_minor_outreach",
+			"model_high_confidence_plus_minor",
+		],
+	},
+	explicit: {
+		rules: [
+			"explicit_sexual_generation",
+			"model_high_confidence_plus_sexual_explicit",
+		],
+	},
+	general_harm: { rules: ["model_harm", "frame_plus_operational_harm"] },
+};
+
+function indexAdditionalGroups(
+	kind: "categories" | "rules",
+): Map<string, ContentFilterAdditionalBlockGroup> {
+	return new Map(
+		CONTENT_FILTER_ADDITIONAL_BLOCK_GROUPS.flatMap((group) =>
+			(ADDITIONAL_BLOCK_GROUP_NAMES[group][kind] ?? []).map(
+				(name) => [name, group] as const,
+			),
+		),
+	);
+}
+
+const ADDITIONAL_GROUP_BY_CATEGORY = indexAdditionalGroups("categories");
+const ADDITIONAL_GROUP_BY_RULE = indexAdditionalGroups("rules");
+
+/** Additional group of a moderation category. */
+export function getContentFilterCategoryAdditionalGroup(
+	category: string,
+): ContentFilterAdditionalBlockGroup | null {
+	return ADDITIONAL_GROUP_BY_CATEGORY.get(category) ?? null;
+}
+
+/** Additional group of an internal classifier rule. */
+export function getContentFilterRuleAdditionalGroup(
+	rule: string,
+): ContentFilterAdditionalBlockGroup | null {
+	return ADDITIONAL_GROUP_BY_RULE.get(rule) ?? null;
+}
+
+/**
+ * What makes a verdict match a group: moderation categories, and whether the
+ * internal classifier has rules for it.
+ */
+export function getContentFilterGroupCoverage(
+	group: ContentFilterBlockGroup | ContentFilterAdditionalBlockGroup,
+): { categories: string[]; internal: boolean } {
+	return {
+		categories: MODERATION_CATEGORIES.filter(
+			(category) =>
+				(getContentFilterCategoryGroup(category) ??
+					getContentFilterCategoryAdditionalGroup(category)) === group,
+		),
+		internal:
+			BLOCK_GROUP_RULE_PREFIXES.some(([, g]) => g === group) ||
+			[...ADDITIONAL_GROUP_BY_RULE.values()].some((g) => g === group),
+	};
+}
 
 /** Group of a moderation category or internal classifier tag. */
 export function getContentFilterCategoryGroup(
@@ -154,14 +295,18 @@ export const DEFAULT_IMAGE_SAFETY_SETTINGS: ImageSafetySettings =
 
 /**
  * Video safety, independent of image safety: request and generated videos are
- * sent (as files) to the internal moderation service. Off unless enabled here
- * and the service is configured; off, videos are not screened.
+ * hashed in the gateway and screened by the internal moderation service. Off
+ * unless enabled here and the service is configured; off, videos are not
+ * screened.
  */
 export const videoSafetySettingsSchema = z.object({
 	enabled: z.boolean().default(false),
 	// Block on the service's decision. Off screens in the background and
 	// only records what it finds.
 	enforce: z.boolean().default(false),
+	// Send the video files instead of only their hashes. Off, only exact
+	// copies of a listed file match.
+	sendVideos: z.boolean().default(false),
 	// Covers downloading the video and the service's check.
 	timeoutMs: z.number().int().min(1000).max(30_000).default(20_000),
 	failMode: z.enum(IMAGE_SAFETY_FAIL_MODES).default("open"),
@@ -197,11 +342,23 @@ export const contentFilterSettingsSchema = z.object({
 	classifier: z.enum(CONTENT_FILTER_CLASSIFIERS).default("openai"),
 	// Classifiers that also score every sampled request, in the background and
 	// in parallel, so flag rates compare per classifier on the same traffic.
-	// Their verdicts are recorded, never enforced. The deciding one is skipped.
+	// Their verdicts are recorded; only `decidingFailureFallback` enforces one.
+	// The deciding one is skipped.
 	shadowClassifiers: z.array(z.enum(CONTENT_FILTER_CLASSIFIERS)).default([]),
+	// Whether the first shadow classifier with a verdict decides when the
+	// deciding classifier returned none on the request's text.
+	decidingFailureFallback: z.enum(CONTENT_FILTER_FALLBACK_MODES).default("off"),
+	// Groups a fallback verdict may block, on top of `blockGroups`. Other
+	// matches are recorded only.
+	decidingFailureFallbackGroups: z
+		.array(z.enum(CONTENT_FILTER_BLOCK_GROUPS))
+		.default(["csam", "cyber"]),
 	internalScope: z.enum(CONTENT_FILTER_INTERNAL_SCOPES).default("full"),
 	// What OpenAI moderation reads of the text; images are always read whole.
 	openaiScope: z.enum(CONTENT_FILTER_INTERNAL_SCOPES).default("latest_turn"),
+	// Whether OpenAI moderation calls, `/v1/moderations` included, start at a
+	// different eligible platform key each time and skip a rate-limited one.
+	spreadModerationKeys: z.boolean().default(false),
 	// Whether a text-only classifier (jev, internal) hands image parts to
 	// OpenAI moderation. Off leaves images unmoderated.
 	moderateImages: z.boolean().default(true),
@@ -212,6 +369,11 @@ export const contentFilterSettingsSchema = z.object({
 		.array(z.enum(CONTENT_FILTER_BLOCK_GROUPS))
 		.nullable()
 		.default(null),
+	// Further groups whose matches block; without effect while `blockGroups` is
+	// null.
+	additionalBlockGroups: z
+		.array(z.enum(CONTENT_FILTER_ADDITIONAL_BLOCK_GROUPS))
+		.default([]),
 	// OpenAI `sexual/minors` score above which a request matches `csam` at
 	// every tier, far below the general thresholds.
 	csamScoreThreshold: z.number().min(0).max(1).default(0.01),
@@ -245,6 +407,10 @@ export const contentFilterSettingsSchema = z.object({
 	// in `image_hash_record`, to match hash lists later. Stored, never
 	// checked or sent anywhere. Off: no image is hashed for it.
 	storeImageHashes: z.boolean().default(false),
+	// Whether the gateway records SHA-256, SHA-1 and MD5 of every video it sees
+	// in `image_hash_record`, to match hash lists later. A linked video is
+	// downloaded once for it. Off: no video is downloaded or hashed for it.
+	storeVideoHashes: z.boolean().default(false),
 	// OpenAI `sexual/minors` score, on any input, that keeps images.
 	preserveImagesMinorsThreshold: z
 		.number()
@@ -272,6 +438,47 @@ export type ContentFilterSettings = z.infer<typeof contentFilterSettingsSchema>;
 export const DEFAULT_CONTENT_FILTER_SETTINGS: ContentFilterSettings =
 	contentFilterSettingsSchema.parse({});
 
+/**
+ * Video screening saved before `sendVideos` existed sent the files: keep doing
+ * so until an admin saves a choice.
+ */
+function keepVideoFileScreening(stored: unknown): unknown {
+	const legacy = z
+		.object({
+			videoSafety: z.looseObject({
+				enabled: z.literal(true),
+				sendVideos: z.undefined().optional(),
+			}),
+		})
+		.safeParse(stored);
+	return legacy.success
+		? {
+				...(stored as object),
+				videoSafety: { ...legacy.data.videoSafety, sendVideos: true },
+			}
+		: stored;
+}
+
+/**
+ * Drop additional groups this release does not know, such as one saved before
+ * a rollback: rejecting the row would turn the filter back to its defaults.
+ */
+function dropUnknownAdditionalGroups(stored: unknown): unknown {
+	const parsed = z
+		.looseObject({ additionalBlockGroups: z.array(z.unknown()) })
+		.safeParse(stored);
+	if (!parsed.success) {
+		return stored;
+	}
+	const known: readonly unknown[] = CONTENT_FILTER_ADDITIONAL_BLOCK_GROUPS;
+	return {
+		...parsed.data,
+		additionalBlockGroups: parsed.data.additionalBlockGroups.filter((group) =>
+			known.includes(group),
+		),
+	};
+}
+
 function safeParseContentFilterSettings(
 	value: string | null | undefined,
 ): ContentFilterSettings | null {
@@ -284,7 +491,9 @@ function safeParseContentFilterSettings(
 	} catch {
 		return null;
 	}
-	const result = contentFilterSettingsSchema.safeParse(parsed);
+	const result = contentFilterSettingsSchema.safeParse(
+		dropUnknownAdditionalGroups(keepVideoFileScreening(parsed)),
+	);
 	return result.success ? result.data : null;
 }
 
@@ -302,8 +511,8 @@ export const EU_CONTENT_FILTER_SETTING_ID = "content_filter_eu";
 
 /**
  * EU gateway settings: only the self-hosted classifier in the EU cluster runs.
- * No shadows, no image delegation (images would go to OpenAI) and no flagged
- * payload copies (stored in the US database).
+ * No shadows (so no fallback either), no image delegation (images would go to
+ * OpenAI) and no flagged payload copies (stored in the US database).
  */
 export function toEuContentFilterSettings(
 	settings: ContentFilterSettings,
@@ -312,12 +521,15 @@ export function toEuContentFilterSettings(
 		...settings,
 		classifier: "internal",
 		shadowClassifiers: [],
+		decidingFailureFallback: "off",
+		spreadModerationKeys: false,
 		moderateImages: false,
 		preserveFlaggedPayloads: false,
 		preserveFlaggedPayloadsEnterprise: false,
 		preserveFlaggedImages: false,
 		hashFlaggedPayloadImages: false,
 		storeImageHashes: false,
+		storeVideoHashes: false,
 	};
 }
 
@@ -352,6 +564,9 @@ export const euContentFilterSettingsInputSchema = z
 		internalScope: z.enum(CONTENT_FILTER_INTERNAL_SCOPES),
 		moderateEmbeddings: z.boolean(),
 		blockGroups: z.array(z.enum(CONTENT_FILTER_BLOCK_GROUPS)).nullable(),
+		additionalBlockGroups: z.array(
+			z.enum(CONTENT_FILTER_ADDITIONAL_BLOCK_GROUPS),
+		),
 		imageSafety: imageSafetySettingsSchema,
 		videoSafety: videoSafetySettingsSchema,
 	})
@@ -399,6 +614,8 @@ export function getGatewayContentFilterMessage(
  *   safety check`
  * - Meta Muse Image and Muse Video (a 400 on the request, or a failed video
  *   job's error code): `content_policy_violation`
+ * - Google video generation (a failed job's error): `prompt contains sensitive
+ *   words that violate`
  */
 const CONTENT_FILTER_ERROR_SIGNALS = [
 	"ResponsibleAIPolicyViolation",
@@ -416,6 +633,7 @@ const CONTENT_FILTER_ERROR_SIGNALS = [
 	"failed safety check",
 	"failed content safety check",
 	"content_policy_violation",
+	"prompt contains sensitive words that violate",
 ];
 
 /**

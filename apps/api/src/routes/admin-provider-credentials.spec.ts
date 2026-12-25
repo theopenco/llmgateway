@@ -26,12 +26,14 @@ import {
 	waitForSwrMirrorWrites,
 } from "@llmgateway/cache";
 import { and, asc, cdb, db, eq, getTableName, tables } from "@llmgateway/db";
+import { logger } from "@llmgateway/logger";
 import {
 	getProviderDefinition,
 	getRegionEnvVarSuffix,
 	models as catalogueModels,
 	providers as catalogueProviders,
 } from "@llmgateway/models";
+import { CONTENT_FILTER_SETTING_ID } from "@llmgateway/shared";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 import { getApiKeyFingerprint } from "@llmgateway/shared/api-key-hash";
 
@@ -62,7 +64,9 @@ interface Credential {
 	provider: string;
 	comment: string | null;
 	variant: string;
+	audience: string[] | null;
 	selectionStrategy: "ordered" | "round_robin";
+	trafficScope: "all" | "customer" | "internal";
 	region: string | null;
 	status: string | null;
 	config: Record<string, string>;
@@ -173,6 +177,411 @@ describe("admin provider credentials", () => {
 			where: { id: { eq: credential.id } },
 		});
 		expect(row?.selectionStrategy).toBe("ordered");
+	});
+
+	test("limits a credential to customers or internal checks", async () => {
+		const res = await create({
+			provider: "openai",
+			token: "test-scope-token",
+			skipValidation: true,
+		});
+		expect(res.status).toBe(201);
+		const { credential } = (await res.json()) as { credential: Credential };
+		expect(credential.trafficScope).toBe("all");
+		const patch = async (body: Record<string, unknown>) =>
+			await app.request(`/admin/provider-credentials/${credential.id}`, {
+				method: "PATCH",
+				headers: { Cookie: cookie, "Content-Type": "application/json" },
+				body: JSON.stringify(body),
+			});
+		expect((await patch({ trafficScope: "internal" })).status).toBe(200);
+		expect((await patch({ comment: "unrelated edit" })).status).toBe(200);
+		expect((await list())[0].trafficScope).toBe("internal");
+		// Internal checks run for no plan and no organization.
+		expect((await patch({ variant: "enterprise" })).status).toBe(400);
+		await db.insert(tables.organization).values({
+			id: "org-scope",
+			name: "Scope Org",
+			billingEmail: "a@scope.test",
+		});
+		expect(
+			(await patch({ dedicatedOrganizationIds: ["org-scope"] })).status,
+		).toBe(400);
+		expect((await patch({ trafficScope: "everything" })).status).toBe(400);
+		// Both fields in one save are checked against each other, not the old row.
+		expect(
+			(await patch({ trafficScope: "internal", variant: "default" })).status,
+		).toBe(200);
+		expect(
+			(await patch({ trafficScope: "customer", variant: "enterprise" })).status,
+		).toBe(200);
+		expect((await patch({ trafficScope: "internal" })).status).toBe(400);
+		const row = await db.query.providerKey.findFirst({
+			where: { id: { eq: credential.id } },
+		});
+		expect(row?.trafficScope).toBe("customer");
+
+		const internal = await create({
+			provider: "openai",
+			token: "test-scope-token-internal",
+			trafficScope: "internal",
+			skipValidation: true,
+		});
+		expect(internal.status).toBe(201);
+		expect(
+			(
+				await create({
+					provider: "openai",
+					token: "test-scope-token-plans",
+					trafficScope: "internal",
+					variant: "plans",
+					skipValidation: true,
+				})
+			).status,
+		).toBe(400);
+	});
+
+	test("limits a credential to the kinds of organizations it lists", async () => {
+		const res = await create({
+			provider: "mistral",
+			token: "test-audience-token",
+			skipValidation: true,
+		});
+		expect(res.status).toBe(201);
+		const { credential } = (await res.json()) as { credential: Credential };
+		expect(credential.audience).toBeNull();
+		const patch = async (body: Record<string, unknown>) =>
+			await app.request(`/admin/provider-credentials/${credential.id}`, {
+				method: "PATCH",
+				headers: { Cookie: cookie, "Content-Type": "application/json" },
+				body: JSON.stringify(body),
+			});
+		const stored = async () =>
+			await db.query.providerKey.findFirst({
+				where: { id: { eq: credential.id } },
+				columns: { variant: true, audience: true },
+			});
+		const info = vi.spyOn(logger, "info");
+		const logged = () =>
+			info.mock.calls
+				.filter(
+					([message]) => message === "Managed provider credential updated",
+				)
+				.at(-1)?.[1];
+
+		// Edits that leave the setting alone change nothing, for any variant.
+		for (const variant of ["enterprise", "plans", "default"]) {
+			expect((await patch({ variant, audience: null })).status).toBe(200);
+			expect((await patch({ comment: "unrelated edit" })).status).toBe(200);
+			expect(await stored()).toEqual({ variant, audience: null });
+			expect(logged()).not.toHaveProperty("audience");
+		}
+
+		// Stored once each in a fixed order, whatever was submitted.
+		expect(
+			(await patch({ audience: ["plans", "default", "plans"] })).status,
+		).toBe(200);
+		expect(logged()).toMatchObject({
+			audience: ["default", "plans"],
+			previousAudience: null,
+		});
+		const audited = async (id = credential.id) =>
+			(
+				await db.query.platformAuditLog.findMany({
+					where: { resourceId: { eq: id } },
+					orderBy: { createdAt: "asc" },
+				})
+			).map(({ action, metadata }) => ({ action, metadata }));
+		const auditEntry = (old: string[] | null, next: string[] | null) => ({
+			action: "provider_key.audience_updated",
+			metadata: {
+				actorEmail: "admin@example.com",
+				provider: "mistral",
+				old,
+				new: next,
+			},
+		});
+		// None for the edits above that left it unset.
+		expect(await audited()).toEqual([auditEntry(null, ["default", "plans"])]);
+		expect((await list())[0].audience).toEqual(["default", "plans"]);
+		// A form that does not know the setting keeps it.
+		expect((await patch({ variant: "enterprise" })).status).toBe(200);
+		expect(await stored()).toEqual({
+			variant: "default",
+			audience: ["default", "plans"],
+		});
+
+		expect((await patch({ audience: [] })).status).toBe(400);
+		expect((await patch({ audience: ["everyone"] })).status).toBe(400);
+		// Internal-only and dedicated credentials ignore the plan altogether.
+		expect((await patch({ trafficScope: "internal" })).status).toBe(400);
+		await db.insert(tables.organization).values({
+			id: "org-audience",
+			name: "Audience Org",
+			billingEmail: "a@audience.test",
+		});
+		expect(
+			(await patch({ dedicatedOrganizationIds: ["org-audience"] })).status,
+		).toBe(400);
+		expect(
+			(
+				await patch({
+					audience: null,
+					dedicatedOrganizationIds: ["org-audience"],
+				})
+			).status,
+		).toBe(200);
+		expect(logged()).toMatchObject({
+			audience: null,
+			previousAudience: ["default", "plans"],
+		});
+		expect((await patch({ audience: ["default"] })).status).toBe(400);
+
+		const created = await create({
+			provider: "mistral",
+			token: "test-audience-token-plans",
+			audience: ["enterprise", "plans"],
+			skipValidation: true,
+		});
+		expect(created.status).toBe(201);
+		const createdCredential = (
+			(await created.json()) as { credential: Credential }
+		).credential;
+		expect(createdCredential).toMatchObject({
+			variant: "enterprise",
+			audience: ["enterprise", "plans"],
+		});
+		expect(await audited()).toEqual([
+			auditEntry(null, ["default", "plans"]),
+			auditEntry(["default", "plans"], null),
+		]);
+		expect(await audited(createdCredential.id)).toEqual([
+			auditEntry(null, ["enterprise", "plans"]),
+		]);
+	});
+
+	describe("last credential of the content filter", () => {
+		type Scope = Credential["trafficScope"];
+
+		const send = async (method: string, path: string, body?: unknown) =>
+			await app.request(`/admin/provider-credentials/${path}`, {
+				method,
+				headers: { Cookie: cookie, "Content-Type": "application/json" },
+				body: body === undefined ? undefined : JSON.stringify(body),
+			});
+
+		async function add(trafficScope: Scope, provider = "openai") {
+			const res = await create({
+				provider,
+				token: `test-coverage-token-${trafficScope}`,
+				trafficScope,
+				skipValidation: true,
+			});
+			expect(res.status).toBe(201);
+			return ((await res.json()) as { credential: Credential }).credential.id;
+		}
+
+		async function saveSettings(settings: Record<string, unknown>) {
+			const value = JSON.stringify({
+				lowTrustSexualImages: { enabled: false },
+				...settings,
+			});
+			await db
+				.insert(tables.systemSetting)
+				.values({ id: CONTENT_FILTER_SETTING_ID, enabled: true, value })
+				.onConflictDoUpdate({
+					target: tables.systemSetting.id,
+					set: { value },
+				});
+		}
+
+		beforeEach(async () => {
+			for (const variant of ["", "__ENTERPRISE", "__PLANS"]) {
+				vi.stubEnv(`LLM_OPENAI_API_KEY${variant}`, "");
+			}
+			await saveSettings({ providerIds: ["openai"] });
+		});
+
+		afterEach(async () => {
+			await db
+				.delete(tables.systemSetting)
+				.where(eq(tables.systemSetting.id, CONTENT_FILTER_SETTING_ID));
+		});
+
+		const removals = [
+			["made customer-only", { trafficScope: "customer" }],
+			["deactivated", { status: "inactive" }],
+			["limited to a plan", { variant: "enterprise" }],
+			["deleted", null],
+		] as const;
+
+		test.each(removals)(
+			"refuses the last one being %s unless confirmed",
+			async (_, change) => {
+				await add("customer");
+				const id = await add("all");
+				const attempt = async (confirmed: boolean) =>
+					change
+						? await send("PATCH", id, {
+								...change,
+								allowUncheckedRequests: confirmed,
+							})
+						: await send(
+								"DELETE",
+								confirmed ? `${id}?allowUncheckedRequests=true` : id,
+							);
+
+				const refused = await attempt(false);
+				expect(refused.status).toBe(409);
+				const body = (await refused.json()) as {
+					code: string;
+					message: string;
+				};
+				expect(body.code).toBe("unchecked_requests");
+				expect(body.message).toContain("unchecked");
+				const row = await db.query.providerKey.findFirst({
+					where: { id: { eq: id } },
+				});
+				expect(row).toMatchObject({
+					status: "active",
+					trafficScope: "all",
+					variant: "default",
+				});
+
+				expect((await attempt(true)).status).toBe(200);
+			},
+		);
+
+		test.each(removals)(
+			"allows one being %s while another serves internal checks",
+			async (_, change) => {
+				await add("internal");
+				const id = await add("all");
+				const res = change
+					? await send("PATCH", id, change)
+					: await send("DELETE", id);
+				expect(res.status).toBe(200);
+			},
+		);
+
+		test("refuses to leave only some kinds unchecked, whatever was confirmed", async () => {
+			const id = await add("all");
+			const refusal = async (body: Record<string, unknown>) => {
+				const res = await send("PATCH", id, body);
+				expect(res.status).toBe(409);
+				return (await res.json()) as { code?: string; message: string };
+			};
+			const noEnterprise = await refusal({ audience: ["default", "plans"] });
+			expect(noEnterprise.message).toContain("for enterprise organizations");
+			expect(noEnterprise.message).toContain('"Internal checks only"');
+			// No code: the page offers no way to confirm.
+			expect(noEnterprise.code).toBeUndefined();
+			// A confirmation of an earlier warning does not carry to another gap.
+			const noDevPass = await refusal({
+				audience: ["default", "enterprise"],
+				allowUncheckedRequests: true,
+			});
+			expect(noDevPass.message).toContain(
+				"for DevPass and Chat plan organizations",
+			);
+			expect(
+				(
+					await refusal({
+						audience: ["default"],
+						allowUncheckedRequests: true,
+					})
+				).message,
+			).toContain("for enterprise and DevPass and Chat plan organizations");
+			expect(
+				await db.query.providerKey.findFirst({
+					where: { id: { eq: id } },
+					columns: { audience: true, variant: true },
+				}),
+			).toEqual({ audience: null, variant: "default" });
+
+			const internal = await add("internal");
+			expect(
+				(await send("PATCH", id, { audience: ["default", "plans"] })).status,
+			).toBe(200);
+			// The other one is now the last for enterprise only.
+			expect(
+				(await send("DELETE", `${internal}?allowUncheckedRequests=true`))
+					.status,
+			).toBe(409);
+		});
+
+		test("refuses one of two saves that leave some kinds unchecked together", async () => {
+			for (let round = 0; round < 3; round++) {
+				await db.delete(tables.providerKey);
+				const [first, second] = [await add("all"), await add("all")];
+				const statuses = await Promise.all([
+					send("PATCH", first, { audience: ["default", "plans"] }),
+					send("PATCH", second, { status: "inactive" }),
+				]);
+				expect(statuses.map(({ status }) => status).sort()).toEqual([200, 409]);
+			}
+		});
+
+		test("asks for confirmation when two removals together take the last one", async () => {
+			for (let round = 0; round < 3; round++) {
+				await db.delete(tables.providerKey);
+				const [first, second] = [await add("all"), await add("all")];
+				const responses = await Promise.all([
+					send("DELETE", first),
+					send("PATCH", second, { status: "inactive" }),
+				]);
+				const refused = responses.filter(({ status }) => status === 409);
+				expect(refused).toHaveLength(1);
+				expect(await refused[0].json()).toMatchObject({
+					code: "unchecked_requests",
+				});
+			}
+		});
+
+		test("refuses a first credential that covers only some kinds", async () => {
+			const res = await create({
+				provider: "openai",
+				token: "test-coverage-token",
+				audience: ["default", "plans"],
+				allowUncheckedRequests: true,
+				skipValidation: true,
+			});
+			expect(res.status).toBe(409);
+			expect(await list()).toHaveLength(0);
+		});
+
+		test("counts the env var only while no credential serves customers", async () => {
+			vi.stubEnv("LLM_OPENAI_API_KEY", "test-env-token");
+			// A first customer-only credential retires the env var for the filter.
+			const body = {
+				provider: "openai",
+				token: "test-coverage-token",
+				trafficScope: "customer",
+				skipValidation: true,
+			};
+			expect((await create(body)).status).toBe(409);
+			const id = await add("all");
+			expect((await send("DELETE", id)).status).toBe(200);
+			expect(
+				(await create({ ...body, allowUncheckedRequests: true })).status,
+			).toBe(201);
+		});
+
+		test("does not guard providers the content filter does not use", async () => {
+			const mistral = await add("all", "mistral");
+			expect((await send("DELETE", mistral)).status).toBe(200);
+
+			const openai = await add("all");
+			await saveSettings({ enabled: false, providerIds: ["openai"] });
+			expect((await send("DELETE", openai)).status).toBe(200);
+		});
+
+		test("does not block edits that change nothing for internal checks", async () => {
+			const id = await add("all");
+			expect((await send("PATCH", id, { comment: "renamed" })).status).toBe(
+				200,
+			);
+		});
 	});
 
 	test("forwards the safety identifier by default and toggles it", async () => {
@@ -3001,6 +3410,7 @@ describe("managed credential reorder cache invalidation", () => {
 			expect(body?.models[0]).toEqual({
 				usedModel: "openai/gpt-4o",
 				usedProvider: "openai",
+				internal: false,
 				requestCount: 20,
 				errorCount: 10,
 				clientErrorCount: 0,

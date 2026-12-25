@@ -17,7 +17,11 @@ import { logger } from "@llmgateway/logger";
 
 import { extractBedrockSafeguardResults } from "./anthropic-safeguards.js";
 import { estimateTokens } from "./estimate-tokens.js";
-import { isGoogleOutputImagePart } from "./extract-images.js";
+import {
+	isGoogleOutputImagePart,
+	readResponseImages,
+} from "./extract-images.js";
+import { extractSvgImages } from "./extract-svg-images.js";
 import {
 	adjustGoogleCandidateTokens,
 	extractBedrockCacheCreationDetails,
@@ -1734,6 +1738,11 @@ export function parseProviderResponse(
 		reasoningContent = null;
 	}
 
+	// Arrow draws in text; its answer also carries the drawing as an image.
+	if (usedProvider === "quiver") {
+		images = extractSvgImages(content);
+	}
+
 	// Tool-use prompt tokens sit outside prompt + completion + reasoning, so keep
 	// them out of the reasoning-consistency check (otherwise toolUse == reasoning
 	// would double-count reasoning into completionTokens)
@@ -1775,7 +1784,7 @@ export function parseProviderResponse(
 		anthropicNativeBlocks,
 		anthropicContent,
 		anthropicSafeguardResults,
-		images,
+		images: readResponseImages(images),
 		annotations: annotations.length > 0 ? annotations : null,
 		searchResults: searchResults.length > 0 ? searchResults : null,
 		webSearchCount: webSearchCount > 0 ? webSearchCount : null,

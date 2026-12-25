@@ -8,6 +8,13 @@ import {
 	listAirsideModelIds,
 	validateAirsideKey,
 } from "@/lib/airside-provider-key.js";
+import { getContentFilterSettings } from "@/lib/content-filter-settings.js";
+import {
+	type CoverageKey,
+	findUncheckedRequestsRisk,
+	lockCheckCoverage,
+	PROVIDER_KEY_VARIANTS,
+} from "@/lib/internal-check-coverage.js";
 import {
 	buildErrorTimeline,
 	errorTimelineSchema,
@@ -68,17 +75,21 @@ import {
 	validateProviderKey,
 	getInvalidManagedCredentialHostnameLabels,
 } from "@llmgateway/actions";
+import { logPlatformAuditEvent } from "@llmgateway/audit";
 import {
 	and,
 	asc,
 	cdb,
 	db,
 	desc,
+	drizzleCache,
 	eq,
+	getTableName,
 	gte,
 	deletedProviderKeyStatus,
 	inArray,
 	isNull,
+	ne,
 	isRemovedProviderKeyStatus,
 	lt,
 	notInArray,
@@ -100,6 +111,7 @@ import {
 	FAILING_CREDENTIAL_ERROR_RATE,
 	FAILING_CREDENTIAL_MIN_REQUESTS,
 	FAILING_CREDENTIAL_WINDOW_HOURS,
+	deriveStabilityMetrics,
 	failingCredentialWindowStart,
 	getFailingCredentialRate,
 	getModelIdsByProvider,
@@ -114,7 +126,11 @@ import { maskToken } from "@llmgateway/shared/mask-token";
 import { assertProviderBaseUrlAllowed } from "./keys-provider.js";
 
 import type { ServerTypes } from "@/vars.js";
-import type { ProviderKeyVariant } from "@llmgateway/db";
+import type {
+	InferSelectModel,
+	ProviderKeyTrafficScope,
+	ProviderKeyVariant,
+} from "@llmgateway/db";
 import type {
 	ProviderDefinition,
 	ProviderId,
@@ -124,19 +140,36 @@ import type {
 const usageWindowSchema = z.enum(["all", "4h", "1d", "7d", "30d"]);
 const selectionStrategySchema = z.enum(["ordered", "round_robin"]);
 
+/** Refusal of a change that would leave the content filter without a credential. */
+const uncheckedRequestsResponse = {
+	content: {
+		"application/json": {
+			schema: z.object({
+				code: z.literal("unchecked_requests"),
+				message: z.string(),
+			}),
+		},
+	},
+	description:
+		"The change leaves the content filter without a credential. With `code`, repeat it with `allowUncheckedRequests` to go ahead; without, only some kinds of organizations would go unchecked and it is always refused.",
+};
+
 export const adminProviderCredentials = new OpenAPIHono<ServerTypes>();
 
 adminProviderCredentials.use("/*", adminMiddleware);
 
-// Kept in lockstep with the schema's variant column via `satisfies`.
-const PROVIDER_KEY_VARIANTS = [
-	"default",
-	"enterprise",
-	"plans",
-] as const satisfies readonly ProviderKeyVariant[];
-
 const variantSchema = z.enum(PROVIDER_KEY_VARIANTS);
+/**
+ * Organization kinds the credential serves, exactly. Null = `variant` and its
+ * fallback decide.
+ */
+const audienceInputSchema = z.array(variantSchema).min(1).nullable().optional();
 const statusSchema = z.enum(["active", "inactive"]);
+const trafficScopeSchema = z.enum([
+	"all",
+	"customer",
+	"internal",
+] as const satisfies readonly ProviderKeyTrafficScope[]);
 
 // One probe gating a write: a save must not hang, so it keeps a short budget.
 const SAVE_VALIDATION_TIMEOUT_MS = 30_000;
@@ -163,6 +196,11 @@ const credentialSchema = z.object({
 	provider: z.string(),
 	comment: z.string().nullable(),
 	variant: variantSchema,
+	/**
+	 * The organization kinds this credential serves, exactly: it is never used
+	 * for the others, not even as a fallback. Null when `variant` decides.
+	 */
+	audience: z.array(variantSchema).nullable(),
 	selectionStrategy: selectionStrategySchema,
 	region: z.string().nullable(),
 	status: z
@@ -206,6 +244,11 @@ const credentialSchema = z.object({
 	 * serve a request. False locks them to their dedicated credentials.
 	 */
 	dedicatedFallback: z.boolean(),
+	/**
+	 * What the credential serves: customer requests, the gateway's own internal
+	 * checks (content filter, request classifier, gateway web search), or all.
+	 */
+	trafficScope: trafficScopeSchema,
 });
 
 /**
@@ -441,18 +484,122 @@ async function normalizeDedicatedOrganizationIds(
 	return unique;
 }
 
+type Transaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
+
+/**
+ * Change credentials in one transaction. The cached client would evict inside
+ * it, before the commit, so a gateway could cache the old row again.
+ */
+async function writeCredential<T>(
+	write: (tx: Transaction) => Promise<T>,
+): Promise<T> {
+	const result = await db.transaction(write);
+	await drizzleCache.onMutate({
+		tables: [
+			getTableName(tables.providerKey),
+			getTableName(tables.providerClaim),
+		],
+	});
+	return result;
+}
+
+/** `findUncheckedRequestsRisk` with other saves held off until the write. */
+async function findRiskBeforeWrite(
+	tx: Transaction,
+	provider: string,
+	id: string,
+	next: CoverageKey | null,
+): Promise<string | null> {
+	await lockCheckCoverage(tx, provider);
+	return await findUncheckedRequestsRisk(
+		tx,
+		await getContentFilterSettings(tx),
+		provider,
+		id,
+		next,
+	);
+}
+
+/** Records who changed the kinds a credential serves; nothing when they stay. */
+async function auditAudienceChange(
+	actor: { id: string; email: string },
+	key: Pick<
+		InferSelectModel<typeof tables.providerKey>,
+		"id" | "provider" | "audience"
+	>,
+	previous: ProviderKeyVariant[] | null,
+	executor: Parameters<typeof logPlatformAuditEvent>[1],
+) {
+	if (key.audience?.join() === previous?.join()) {
+		return;
+	}
+	await logPlatformAuditEvent(
+		{
+			userId: actor.id,
+			action: "provider_key.audience_updated",
+			resourceType: "provider_key",
+			resourceId: key.id,
+			metadata: {
+				actorEmail: actor.email,
+				provider: key.provider,
+				old: previous,
+				new: key.audience,
+			},
+		},
+		executor,
+	);
+}
+
+/** Dedupes the submitted kinds into canonical order; null stays null. */
+function normalizeAudience(
+	audience: ProviderKeyVariant[] | null | undefined,
+): ProviderKeyVariant[] | null {
+	return audience
+		? PROVIDER_KEY_VARIANTS.filter((kind) => audience.includes(kind))
+		: null;
+}
+
 /**
  * A dedicated credential serves its organizations whatever their plan, so it
- * cannot also be scoped to a plan variant.
+ * cannot also be scoped to a plan variant or an audience.
  */
 function assertDedicatedVariant(
 	dedicatedOrganizationIds: string[] | null,
 	variant: ProviderKeyVariant,
+	audience: ProviderKeyVariant[] | null,
 ) {
-	if (dedicatedOrganizationIds && variant !== "default") {
+	if (dedicatedOrganizationIds && (variant !== "default" || audience)) {
 		throw new HTTPException(400, {
 			message:
 				'A credential dedicated to organizations must apply to "All organizations".',
+		});
+	}
+}
+
+/**
+ * Internal checks run for no organization or plan, so an internal-only
+ * credential scoped to either would never be selected. They never use a custom
+ * carrier either, whose only key would stop serving its customers.
+ */
+function assertInternalOnlyScope(
+	provider: string,
+	trafficScope: ProviderKeyTrafficScope,
+	dedicatedOrganizationIds: string[] | null,
+	variant: ProviderKeyVariant,
+	audience: ProviderKeyVariant[] | null,
+) {
+	if (trafficScope !== "internal") {
+		return;
+	}
+	if (!providers.some((entry) => entry.id === provider)) {
+		throw new HTTPException(400, {
+			message: "A custom carrier's credential cannot be for internal checks.",
+		});
+	}
+	if (dedicatedOrganizationIds || variant !== "default" || audience) {
+		throw new HTTPException(400, {
+			message:
+				'A credential for internal checks only must apply to "All organizations" and cannot be dedicated to organizations.',
 		});
 	}
 }
@@ -465,6 +612,7 @@ function toCredential(row: CredentialRow, context: CredentialContext) {
 		provider: row.provider,
 		comment: row.comment,
 		variant: row.variant,
+		audience: row.audience,
 		selectionStrategy: row.selectionStrategy,
 		region: row.region,
 		status: row.status,
@@ -484,6 +632,7 @@ function toCredential(row: CredentialRow, context: CredentialContext) {
 				context.organizations.get(id) ?? { id, name: null, billingEmail: null },
 		),
 		dedicatedFallback: row.dedicatedFallback,
+		trafficScope: row.trafficScope,
 	};
 }
 
@@ -1126,7 +1275,7 @@ adminProviderCredentials.openapi(listFailingCredentials, async (c) => {
 	});
 	const stats = await getRecentCredentialStats(
 		rows.map((row) => row.id),
-		failingCredentialWindowStart(),
+		{ since: failingCredentialWindowStart(), includeInternal: false },
 	);
 
 	const credentials = rows
@@ -1171,9 +1320,101 @@ const NO_RECENT_STATS = {
 	upstreamErrorCount: 0,
 };
 
+/**
+ * Everything a credential served per hour: the requests attributed to it plus
+ * the calls the gateway made on it for itself, which carry no project, tokens
+ * or cost.
+ */
+function credentialHourlyStats() {
+	const requests = tables.providerKeyHourlyStats;
+	const internal = tables.providerKeyInternalHourlyStats;
+	return db
+		.select({
+			providerKeyId: requests.providerKeyId,
+			hourTimestamp: requests.hourTimestamp,
+			requestCount: requests.requestCount,
+			errorCount: requests.errorCount,
+			clientErrorCount: requests.clientErrorCount,
+			gatewayErrorCount: requests.gatewayErrorCount,
+			upstreamErrorCount: requests.upstreamErrorCount,
+			cacheCount: requests.cacheCount,
+			inputTokens: requests.inputTokens,
+			outputTokens: requests.outputTokens,
+			totalTokens: requests.totalTokens,
+			cost: requests.cost,
+		})
+		.from(requests)
+		.unionAll(
+			db
+				.select({
+					providerKeyId: internal.providerKeyId,
+					hourTimestamp: internal.hourTimestamp,
+					requestCount: internal.requestCount,
+					errorCount:
+						sql<number>`${internal.clientErrorCount} + ${internal.gatewayErrorCount} + ${internal.upstreamErrorCount}`.as(
+							"error_count",
+						),
+					clientErrorCount: internal.clientErrorCount,
+					gatewayErrorCount: internal.gatewayErrorCount,
+					upstreamErrorCount: internal.upstreamErrorCount,
+					cacheCount: sql<number>`0`.as("cache_count"),
+					inputTokens: sql<string>`0::numeric`.as("input_tokens"),
+					outputTokens: sql<string>`0::numeric`.as("output_tokens"),
+					totalTokens: sql<string>`0::numeric`.as("total_tokens"),
+					cost: sql<number>`0::real`.as("cost"),
+				})
+				.from(internal),
+		)
+		.as("credential_hourly_stats");
+}
+
+/** Per-model counts of the calls the gateway made for itself on a credential. */
+async function getInternalCallsByModel(
+	key: { id: string; provider: string },
+	since: Date,
+	until: Date | null = null,
+) {
+	const stats = tables.providerKeyInternalHourlyStats;
+	const rows = await db
+		.select({
+			model: stats.model,
+			requestCount: sql<number>`SUM(${stats.requestCount})`,
+			clientErrorCount: sql<number>`SUM(${stats.clientErrorCount})`,
+			gatewayErrorCount: sql<number>`SUM(${stats.gatewayErrorCount})`,
+			upstreamErrorCount: sql<number>`SUM(${stats.upstreamErrorCount})`,
+		})
+		.from(stats)
+		.where(
+			and(
+				eq(stats.providerKeyId, key.id),
+				gte(stats.hourTimestamp, since),
+				until ? lt(stats.hourTimestamp, until) : undefined,
+			),
+		)
+		.groupBy(stats.model);
+	return rows.map((row) => {
+		const clientErrorCount = Number(row.clientErrorCount);
+		const gatewayErrorCount = Number(row.gatewayErrorCount);
+		const upstreamErrorCount = Number(row.upstreamErrorCount);
+		return {
+			usedModel: `${key.provider}/${row.model}`,
+			usedProvider: key.provider,
+			internal: true,
+			requestCount: Number(row.requestCount),
+			errorCount: clientErrorCount + gatewayErrorCount + upstreamErrorCount,
+			clientErrorCount,
+			gatewayErrorCount,
+			upstreamErrorCount,
+		};
+	});
+}
+
 /** Error split by unified finish reason, for `deriveStabilityMetrics`. */
-function hourlyErrorSplitFields() {
-	const stats = tables.providerKeyHourlyStats;
+function hourlyErrorSplitFields(
+	stats:
+		| typeof tables.providerKeyHourlyStats
+		| ReturnType<typeof credentialHourlyStats>,
+) {
 	return {
 		clientErrorCount:
 			sql<number>`COALESCE(SUM(${stats.clientErrorCount}), 0)`.as(
@@ -1196,13 +1437,21 @@ function hourlyErrorSplitFields() {
  * hourly rollup rather than `log`, which retention prunes per organization and
  * which is far too large to scan for this.
  *
+ * `includeInternal: false` leaves out the calls the gateway made for itself, so
+ * the failing-credentials list matches the worker's alert.
+ *
  * Buckets are hourly, so the window edge is coarse: the oldest bucket is
  * included whole. That matches the "24h" window the spend charts use.
  */
 async function getRecentCredentialStats(
 	providerKeyIds: string[],
-	since: Date = getTokenWindowStartDate("1d"),
+	options: { since?: Date; includeInternal?: boolean } = {},
 ) {
+	const { since = getTokenWindowStartDate("1d"), includeInternal = true } =
+		options;
+	const hourly = includeInternal
+		? credentialHourlyStats()
+		: tables.providerKeyHourlyStats;
 	const stats = new Map<string, z.infer<typeof credentialRecentStatsSchema>>();
 	if (providerKeyIds.length === 0) {
 		return stats;
@@ -1210,25 +1459,23 @@ async function getRecentCredentialStats(
 
 	const rows = await db
 		.select({
-			providerKeyId: tables.providerKeyHourlyStats.providerKeyId,
-			requestCount:
-				sql<number>`COALESCE(SUM(${tables.providerKeyHourlyStats.requestCount}), 0)`.as(
-					"request_count",
-				),
-			errorCount:
-				sql<number>`COALESCE(SUM(${tables.providerKeyHourlyStats.errorCount}), 0)`.as(
-					"error_count",
-				),
-			...hourlyErrorSplitFields(),
+			providerKeyId: hourly.providerKeyId,
+			requestCount: sql<number>`COALESCE(SUM(${hourly.requestCount}), 0)`.as(
+				"request_count",
+			),
+			errorCount: sql<number>`COALESCE(SUM(${hourly.errorCount}), 0)`.as(
+				"error_count",
+			),
+			...hourlyErrorSplitFields(hourly),
 		})
-		.from(tables.providerKeyHourlyStats)
+		.from(hourly)
 		.where(
 			and(
-				inArray(tables.providerKeyHourlyStats.providerKeyId, providerKeyIds),
-				gte(tables.providerKeyHourlyStats.hourTimestamp, since),
+				inArray(hourly.providerKeyId, providerKeyIds),
+				gte(hourly.hourTimestamp, since),
 			),
 		)
-		.groupBy(tables.providerKeyHourlyStats.providerKeyId);
+		.groupBy(hourly.providerKeyId);
 
 	for (const row of rows) {
 		stats.set(row.providerKeyId, {
@@ -1272,33 +1519,32 @@ async function getDailyCredentialStats(providerKeyIds: string[]) {
 		return series;
 	}
 
+	const hourly = credentialHourlyStats();
 	const dayStarts = utcDayBucketStarts(DAILY_SERIES_DAYS);
-	const dayExpr = sql<Date>`date_trunc('day', ${tables.providerKeyHourlyStats.hourTimestamp})`;
+	const dayExpr = sql<Date>`date_trunc('day', ${hourly.hourTimestamp})`;
 	const rows = await db
 		.select({
-			providerKeyId: tables.providerKeyHourlyStats.providerKeyId,
+			providerKeyId: hourly.providerKeyId,
 			day: bucketLabel(dayExpr).as("day"),
-			cost: sql<number>`COALESCE(SUM(cast(${tables.providerKeyHourlyStats.cost} as double precision)), 0)`.as(
+			cost: sql<number>`COALESCE(SUM(cast(${hourly.cost} as double precision)), 0)`.as(
 				"cost",
 			),
-			requestCount:
-				sql<number>`COALESCE(SUM(${tables.providerKeyHourlyStats.requestCount}), 0)`.as(
-					"request_count",
-				),
-			errorCount:
-				sql<number>`COALESCE(SUM(${tables.providerKeyHourlyStats.errorCount}), 0)`.as(
-					"error_count",
-				),
-			...hourlyErrorSplitFields(),
+			requestCount: sql<number>`COALESCE(SUM(${hourly.requestCount}), 0)`.as(
+				"request_count",
+			),
+			errorCount: sql<number>`COALESCE(SUM(${hourly.errorCount}), 0)`.as(
+				"error_count",
+			),
+			...hourlyErrorSplitFields(hourly),
 		})
-		.from(tables.providerKeyHourlyStats)
+		.from(hourly)
 		.where(
 			and(
-				inArray(tables.providerKeyHourlyStats.providerKeyId, providerKeyIds),
-				gte(tables.providerKeyHourlyStats.hourTimestamp, dayStarts[0]),
+				inArray(hourly.providerKeyId, providerKeyIds),
+				gte(hourly.hourTimestamp, dayStarts[0]),
 			),
 		)
-		.groupBy(tables.providerKeyHourlyStats.providerKeyId, dayExpr);
+		.groupBy(hourly.providerKeyId, dayExpr);
 
 	const byKeyAndDay = new Map<string, (typeof rows)[number]>();
 	for (const row of rows) {
@@ -1338,7 +1584,7 @@ async function getBucketedCredentialErrorSeries(
 	if (providerKeyIds.length === 0) {
 		return series;
 	}
-	const stats = tables.providerKeyHourlyStats;
+	const stats = credentialHourlyStats();
 	const unit = window === "all" ? "month" : getBucketUnitForWindow(window);
 	const bucketExpr =
 		unit === "hour"
@@ -1356,7 +1602,7 @@ async function getBucketedCredentialErrorSeries(
 			errorCount: sql<number>`COALESCE(SUM(${stats.errorCount}), 0)`.as(
 				"error_count",
 			),
-			...hourlyErrorSplitFields(),
+			...hourlyErrorSplitFields(stats),
 		})
 		.from(stats)
 		.where(
@@ -1441,6 +1687,8 @@ const spendByModelSchema = errorSplitSchema.extend({
 	/** Display id as stored in the rollup: `provider/model[:region]`. */
 	usedModel: z.string(),
 	usedProvider: z.string(),
+	/** Calls the gateway made for itself, such as the content filter's. */
+	internal: z.boolean(),
 	cost: z.number(),
 	requestCount: z.number(),
 	cacheCount: z.number(),
@@ -1499,14 +1747,16 @@ const providerKeySpendSchema = z.object({
 	/**
 	 * Spend split by consuming organization, highest first. Always a single
 	 * entry for a BYOK key; the interesting case is a managed credential shared
-	 * across tenants.
+	 * across tenants. Leaves out the gateway's own calls, which no organization
+	 * is charged for.
 	 */
 	organizations: z.array(spendByOrganizationSchema),
 	/**
 	 * Spend split by model, highest first. Read from the day-grained
 	 * `global_provider_key_model_stats` (the only per-credential rollup with a
 	 * model dimension), so it covers whole UTC days from `modelsSince` and lags
-	 * the hourly totals above.
+	 * the hourly totals above. The gateway's own calls follow, from their hourly
+	 * table over the same days.
 	 */
 	modelsSince: z.string(),
 	models: z.array(spendByModelSchema),
@@ -1564,61 +1814,60 @@ adminProviderCredentials.openapi(getProviderKeySpend, async (c) => {
 		throw new HTTPException(404, { message: "Provider key not found" });
 	}
 
-	const bucketExpr = sql<Date>`date_trunc(${sql.raw(`'${bucketUnit}'`)}, ${tables.providerKeyHourlyStats.hourTimestamp})`;
+	const hourly = credentialHourlyStats();
+	const bucketExpr = sql<Date>`date_trunc(${sql.raw(`'${bucketUnit}'`)}, ${hourly.hourTimestamp})`;
 	// `hourTimestamp` is a zone-less `timestamp` holding UTC, so label the bucket
 	// in SQL rather than letting the driver reinterpret it in the process
 	// timezone — that is what makes these strings line up with the zero-filled
 	// `buckets` grid below.
 	const bucketLabelExpr = bucketLabel(bucketExpr);
 
-	const baseFilter = and(
-		eq(tables.providerKeyHourlyStats.providerKeyId, providerKeyId),
-		gte(tables.providerKeyHourlyStats.hourTimestamp, startDate),
-		endDate
-			? lt(tables.providerKeyHourlyStats.hourTimestamp, endDate)
-			: undefined,
-	);
+	const windowFilter = (
+		stats: typeof hourly | typeof tables.providerKeyHourlyStats,
+	) =>
+		and(
+			eq(stats.providerKeyId, providerKeyId),
+			gte(stats.hourTimestamp, startDate),
+			endDate ? lt(stats.hourTimestamp, endDate) : undefined,
+		);
 
 	const modelsSince = new Date(startDate);
 	modelsSince.setUTCHours(0, 0, 0, 0);
 	const modelStats = tables.globalProviderKeyModelStats;
 	const modelCost = sql<number>`COALESCE(SUM(cast(${modelStats.cost} as double precision)), 0)`;
 
-	const [points, organizations, models] = await Promise.all([
+	const [points, organizations, models, internalModels] = await Promise.all([
 		db
 			.select({
 				timestamp: bucketLabelExpr.as("bucket"),
-				cost: sql<number>`COALESCE(SUM(cast(${tables.providerKeyHourlyStats.cost} as double precision)), 0)`.as(
+				cost: sql<number>`COALESCE(SUM(cast(${hourly.cost} as double precision)), 0)`.as(
 					"cost",
 				),
-				requestCount:
-					sql<number>`COALESCE(SUM(${tables.providerKeyHourlyStats.requestCount}), 0)`.as(
-						"request_count",
-					),
-				errorCount:
-					sql<number>`COALESCE(SUM(${tables.providerKeyHourlyStats.errorCount}), 0)`.as(
-						"error_count",
-					),
-				...hourlyErrorSplitFields(),
-				cacheCount:
-					sql<number>`COALESCE(SUM(${tables.providerKeyHourlyStats.cacheCount}), 0)`.as(
-						"cache_count",
-					),
+				requestCount: sql<number>`COALESCE(SUM(${hourly.requestCount}), 0)`.as(
+					"request_count",
+				),
+				errorCount: sql<number>`COALESCE(SUM(${hourly.errorCount}), 0)`.as(
+					"error_count",
+				),
+				...hourlyErrorSplitFields(hourly),
+				cacheCount: sql<number>`COALESCE(SUM(${hourly.cacheCount}), 0)`.as(
+					"cache_count",
+				),
 				inputTokens:
-					sql<string>`COALESCE(SUM(CAST(${tables.providerKeyHourlyStats.inputTokens} AS NUMERIC)), 0)`.as(
+					sql<string>`COALESCE(SUM(CAST(${hourly.inputTokens} AS NUMERIC)), 0)`.as(
 						"input_tokens",
 					),
 				outputTokens:
-					sql<string>`COALESCE(SUM(CAST(${tables.providerKeyHourlyStats.outputTokens} AS NUMERIC)), 0)`.as(
+					sql<string>`COALESCE(SUM(CAST(${hourly.outputTokens} AS NUMERIC)), 0)`.as(
 						"output_tokens",
 					),
 				totalTokens:
-					sql<string>`COALESCE(SUM(CAST(${tables.providerKeyHourlyStats.totalTokens} AS NUMERIC)), 0)`.as(
+					sql<string>`COALESCE(SUM(CAST(${hourly.totalTokens} AS NUMERIC)), 0)`.as(
 						"total_tokens",
 					),
 			})
-			.from(tables.providerKeyHourlyStats)
-			.where(baseFilter)
+			.from(hourly)
+			.where(windowFilter(hourly))
 			.groupBy(bucketExpr)
 			.orderBy(bucketExpr),
 		// Attribution runs through the denormalized projectId, so the consuming
@@ -1639,7 +1888,7 @@ adminProviderCredentials.openapi(getProviderKeySpend, async (c) => {
 					sql<number>`COALESCE(SUM(${tables.providerKeyHourlyStats.errorCount}), 0)`.as(
 						"error_count",
 					),
-				...hourlyErrorSplitFields(),
+				...hourlyErrorSplitFields(tables.providerKeyHourlyStats),
 			})
 			.from(tables.providerKeyHourlyStats)
 			.innerJoin(
@@ -1650,7 +1899,7 @@ adminProviderCredentials.openapi(getProviderKeySpend, async (c) => {
 				tables.organization,
 				eq(tables.organization.id, tables.project.organizationId),
 			)
-			.where(baseFilter)
+			.where(windowFilter(tables.providerKeyHourlyStats))
 			.groupBy(tables.project.organizationId, tables.organization.name)
 			.orderBy(
 				desc(
@@ -1715,6 +1964,7 @@ adminProviderCredentials.openapi(getProviderKeySpend, async (c) => {
 			.having(sql`SUM(${modelStats.requestCount}) > 0`)
 			.orderBy(desc(modelCost), desc(sql`SUM(${modelStats.requestCount})`))
 			.limit(SPEND_MODEL_ROW_LIMIT),
+		getInternalCallsByModel(key, modelsSince, endDate),
 	]);
 
 	const data = points.map((point) => ({
@@ -1760,18 +2010,30 @@ adminProviderCredentials.openapi(getProviderKeySpend, async (c) => {
 			...toErrorSplit(row),
 		})),
 		modelsSince: modelsSince.toISOString(),
-		models: models.map((row) => ({
-			usedModel: row.usedModel,
-			usedProvider: row.usedProvider,
-			cost: Number(row.cost),
-			requestCount: Number(row.requestCount),
-			...toErrorSplit(row),
-			cacheCount: Number(row.cacheCount),
-			lengthLimitCount: Number(row.lengthLimitCount),
-			contentFilterCount: Number(row.contentFilterCount),
-			canceledCount: Number(row.canceledCount),
-			totalTokens: String(row.totalTokens),
-		})),
+		models: [
+			...models.map((row) => ({
+				usedModel: row.usedModel,
+				usedProvider: row.usedProvider,
+				internal: false,
+				cost: Number(row.cost),
+				requestCount: Number(row.requestCount),
+				...toErrorSplit(row),
+				cacheCount: Number(row.cacheCount),
+				lengthLimitCount: Number(row.lengthLimitCount),
+				contentFilterCount: Number(row.contentFilterCount),
+				canceledCount: Number(row.canceledCount),
+				totalTokens: String(row.totalTokens),
+			})),
+			...internalModels.map((row) => ({
+				...row,
+				cost: 0,
+				cacheCount: 0,
+				lengthLimitCount: 0,
+				contentFilterCount: 0,
+				canceledCount: 0,
+				totalTokens: "0",
+			})),
+		],
 	});
 });
 
@@ -1920,6 +2182,8 @@ const credentialModelErrorRowSchema = z.object({
 	/** Display id as stored in the rollup: `provider/model[:region]`. */
 	usedModel: z.string(),
 	usedProvider: z.string(),
+	/** Calls the gateway made for itself, such as the content filter's. */
+	internal: z.boolean(),
 	requestCount: z.number(),
 	errorCount: z.number(),
 	clientErrorCount: z.number(),
@@ -1988,52 +2252,65 @@ adminProviderCredentials.openapi(getProviderKeyModelErrors, async (c) => {
 	const stats = tables.globalProviderKeyModelStats;
 	const requestCount = sql<number>`COALESCE(SUM(${stats.requestCount}), 0)`;
 	const errorCount = sql<number>`COALESCE(SUM(${stats.errorCount}), 0)`;
-	// Ordering key: the rate itself, not the raw error count, so a model that
-	// fails every call still surfaces above a high-volume model with a few
-	// failures. Ties break on volume, which keeps the noisy one-request models
-	// below their busier neighbours. Same definition as deriveStabilityMetrics:
-	// gateway + upstream errors over non-client-error requests.
-	const errorRate = sql<number>`COALESCE((SUM(${stats.gatewayErrorCount}) + SUM(${stats.upstreamErrorCount}))::float8 / NULLIF(SUM(${stats.requestCount}) - SUM(${stats.clientErrorCount}), 0), 0)`;
 
-	const rows = await db
-		.select({
-			usedModel: stats.usedModel,
-			usedProvider: stats.usedProvider,
-			requestCount: requestCount.as("request_count"),
-			errorCount: errorCount.as("error_count"),
-			clientErrorCount:
-				sql<number>`COALESCE(SUM(${stats.clientErrorCount}), 0)`.as(
-					"client_error_count",
+	const [rows, internalRows] = await Promise.all([
+		db
+			.select({
+				usedModel: stats.usedModel,
+				usedProvider: stats.usedProvider,
+				requestCount: requestCount.as("request_count"),
+				errorCount: errorCount.as("error_count"),
+				clientErrorCount:
+					sql<number>`COALESCE(SUM(${stats.clientErrorCount}), 0)`.as(
+						"client_error_count",
+					),
+				gatewayErrorCount:
+					sql<number>`COALESCE(SUM(${stats.gatewayErrorCount}), 0)`.as(
+						"gateway_error_count",
+					),
+				upstreamErrorCount:
+					sql<number>`COALESCE(SUM(${stats.upstreamErrorCount}), 0)`.as(
+						"upstream_error_count",
+					),
+			})
+			.from(stats)
+			.where(
+				and(
+					eq(stats.providerKeyId, providerKeyId),
+					gte(stats.dayTimestamp, since),
 				),
-			gatewayErrorCount:
-				sql<number>`COALESCE(SUM(${stats.gatewayErrorCount}), 0)`.as(
-					"gateway_error_count",
-				),
-			upstreamErrorCount:
-				sql<number>`COALESCE(SUM(${stats.upstreamErrorCount}), 0)`.as(
-					"upstream_error_count",
-				),
-		})
-		.from(stats)
-		.where(
-			and(
-				eq(stats.providerKeyId, providerKeyId),
-				gte(stats.dayTimestamp, since),
-			),
-		)
-		.groupBy(stats.usedModel, stats.usedProvider)
-		.having(sql`SUM(${stats.requestCount}) > 0`)
-		.orderBy(desc(errorRate), desc(requestCount));
+			)
+			.groupBy(stats.usedModel, stats.usedProvider)
+			.having(sql`SUM(${stats.requestCount}) > 0`),
+		getInternalCallsByModel(key, since),
+	]);
 
-	const models = rows.map((row) => ({
-		usedModel: row.usedModel,
-		usedProvider: row.usedProvider,
-		requestCount: Number(row.requestCount),
-		errorCount: Number(row.errorCount),
-		clientErrorCount: Number(row.clientErrorCount),
-		gatewayErrorCount: Number(row.gatewayErrorCount),
-		upstreamErrorCount: Number(row.upstreamErrorCount),
-	}));
+	// Sorted by the rate itself, not the raw error count, so a model that fails
+	// every call still surfaces above a high-volume model with a few failures.
+	// Ties break on volume, which keeps the noisy one-request models below their
+	// busier neighbours.
+	const errorRate = (row: z.infer<typeof credentialModelErrorRowSchema>) =>
+		deriveStabilityMetrics({
+			logsCount: row.requestCount,
+			clientErrorsCount: row.clientErrorCount,
+			gatewayErrorsCount: row.gatewayErrorCount,
+			upstreamErrorsCount: row.upstreamErrorCount,
+		}).errorRate ?? 0;
+	const models = [
+		...rows.map((row) => ({
+			usedModel: row.usedModel,
+			usedProvider: row.usedProvider,
+			internal: false,
+			requestCount: Number(row.requestCount),
+			errorCount: Number(row.errorCount),
+			clientErrorCount: Number(row.clientErrorCount),
+			gatewayErrorCount: Number(row.gatewayErrorCount),
+			upstreamErrorCount: Number(row.upstreamErrorCount),
+		})),
+		...internalRows,
+	].sort(
+		(a, b) => errorRate(b) - errorRate(a) || b.requestCount - a.requestCount,
+	);
 
 	const shown = models.slice(0, MODEL_ERROR_ROW_LIMIT);
 	const tail = models.slice(MODEL_ERROR_ROW_LIMIT);
@@ -2302,6 +2579,7 @@ const createCredential = createRoute({
 						token: z.string().min(1),
 						comment: z.string().max(500).optional(),
 						variant: variantSchema.optional(),
+						audience: audienceInputSchema,
 						selectionStrategy: selectionStrategySchema.optional(),
 						region: z.string().max(64).optional(),
 						config: z.record(z.string(), z.string()).optional(),
@@ -2318,6 +2596,10 @@ const createCredential = createRoute({
 						 * when this credential cannot serve a request. Default false.
 						 */
 						dedicatedFallback: z.boolean().optional(),
+						/** What the credential may serve. Default "all". */
+						trafficScope: trafficScopeSchema.optional(),
+						/** Go ahead even if no credential is left for the content filter. */
+						allowUncheckedRequests: z.boolean().optional(),
 						/**
 						 * Custom carriers only: serve the carrier with this key,
 						 * retiring its current provider key. A carrier without one
@@ -2338,6 +2620,7 @@ const createCredential = createRoute({
 			},
 			description: "Created credential.",
 		},
+		409: uncheckedRequestsResponse,
 	},
 });
 
@@ -2350,7 +2633,16 @@ adminProviderCredentials.openapi(createCredential, async (c) => {
 	const dedicatedOrganizationIds = await normalizeDedicatedOrganizationIds(
 		body.dedicatedOrganizationIds,
 	);
-	assertDedicatedVariant(dedicatedOrganizationIds, body.variant ?? "default");
+	const audience = normalizeAudience(body.audience);
+	const variant = audience?.[0] ?? body.variant ?? "default";
+	assertDedicatedVariant(dedicatedOrganizationIds, variant, audience);
+	assertInternalOnlyScope(
+		body.provider,
+		body.trafficScope ?? "all",
+		dedicatedOrganizationIds,
+		variant,
+		audience,
+	);
 
 	await validateConfig(body.provider, config);
 	validateRegion(body.provider, region, { required: true });
@@ -2365,6 +2657,34 @@ adminProviderCredentials.openapi(createCredential, async (c) => {
 		managedCredentialValidationOptions(body.provider, config, region),
 	);
 
+	// Generate the id up front so the AAD — which binds the ciphertext to the
+	// row id and the managed scope — can be computed before the INSERT.
+	const id = shortid();
+	// A first managed credential retires the env vars, so even adding one can
+	// leave the filter without a credential.
+	const next: CoverageKey = {
+		id,
+		provider: body.provider,
+		status: "active",
+		variant,
+		audience,
+		trafficScope: body.trafficScope ?? "all",
+		dedicatedOrganizationIds,
+	};
+	const earlyRisk = await findUncheckedRequestsRisk(
+		db,
+		await getContentFilterSettings(),
+		body.provider,
+		id,
+		next,
+	);
+	if (earlyRisk && !body.allowUncheckedRequests) {
+		return c.json(
+			{ code: "unchecked_requests" as const, message: earlyRisk },
+			409,
+		);
+	}
+
 	if (!body.skipValidation) {
 		await validateCredentialToken(
 			body.provider,
@@ -2376,14 +2696,15 @@ adminProviderCredentials.openapi(createCredential, async (c) => {
 		);
 	}
 
-	// Generate the id up front so the AAD — which binds the ciphertext to the
-	// row id and the managed scope — can be computed before the INSERT.
-	const id = shortid();
 	const carrier =
 		body.provider === "custom"
 			? undefined
 			: await findActiveCustomCarrier(body.provider);
-	const created = await cdb.transaction(async (tx) => {
+	const result = await writeCredential(async (tx) => {
+		const risk = await findRiskBeforeWrite(tx, body.provider, id, next);
+		if (risk && !body.allowUncheckedRequests) {
+			return { refused: risk };
+		}
 		const [row] = await tx
 			.insert(tables.providerKey)
 			.values({
@@ -2399,9 +2720,11 @@ adminProviderCredentials.openapi(createCredential, async (c) => {
 				tokenMasked: maskToken(body.token),
 				tokenHash: getApiKeyFingerprint(body.token),
 				comment: body.comment?.trim() || null,
-				variant: body.variant ?? "default",
+				variant,
+				audience,
 				dedicatedOrganizationIds,
 				dedicatedFallback: body.dedicatedFallback ?? false,
+				trafficScope: body.trafficScope ?? "all",
 				selectionStrategy: body.selectionStrategy ?? "ordered",
 				region,
 				config,
@@ -2426,17 +2749,28 @@ adminProviderCredentials.openapi(createCredential, async (c) => {
 					.where(eq(tables.providerKey.id, carrier.providerKeyId));
 			}
 		}
-		return row;
+		await auditAudienceChange(user, row, null, tx);
+		return { created: row, risk };
 	});
+	if (result.refused !== undefined) {
+		return c.json(
+			{ code: "unchecked_requests" as const, message: result.refused },
+			409,
+		);
+	}
+	const { created, risk } = result;
 
 	logger.info("Managed provider credential created", {
 		credentialId: created.id,
 		provider: created.provider,
 		variant: created.variant,
+		audience: created.audience ?? undefined,
 		dedicatedOrganizationIds: created.dedicatedOrganizationIds ?? undefined,
 		dedicatedFallback: created.dedicatedOrganizationIds
 			? created.dedicatedFallback
 			: undefined,
+		trafficScope: created.trafficScope,
+		leavesRequestsUnchecked: risk ? true : undefined,
 		region: created.region ?? undefined,
 		userId: user.id,
 	});
@@ -2460,7 +2794,9 @@ const updateCredential = createRoute({
 					schema: z.object({
 						token: z.string().min(1).optional(),
 						comment: z.string().max(500).nullable().optional(),
+						/** Ignored while the credential has an `audience`. */
 						variant: variantSchema.optional(),
+						audience: audienceInputSchema,
 						selectionStrategy: selectionStrategySchema.optional(),
 						region: z.string().max(64).nullable().optional(),
 						status: statusSchema.optional(),
@@ -2483,6 +2819,10 @@ const updateCredential = createRoute({
 						 * when this credential cannot serve a request. Default false.
 						 */
 						dedicatedFallback: z.boolean().optional(),
+						/** What the credential may serve. */
+						trafficScope: trafficScopeSchema.optional(),
+						/** Go ahead even if no credential is left for the content filter. */
+						allowUncheckedRequests: z.boolean().optional(),
 					}),
 				},
 			},
@@ -2497,6 +2837,7 @@ const updateCredential = createRoute({
 			},
 			description: "Updated credential.",
 		},
+		409: uncheckedRequestsResponse,
 	},
 });
 
@@ -2535,12 +2876,14 @@ adminProviderCredentials.openapi(updateCredential, async (c) => {
 			body.config !== undefined ||
 			body.region !== undefined ||
 			body.variant !== undefined ||
+			body.audience !== undefined ||
 			body.dedicatedOrganizationIds !== undefined ||
+			body.trafficScope !== undefined ||
 			body.allowedModels !== undefined)
 	) {
 		throw new HTTPException(400, {
 			message:
-				"A credential pending deletion cannot change its token, config, region, variant, dedicated organizations or allowed models.",
+				"A credential pending deletion cannot change its token, config, region, variant, audience, dedicated organizations, use or allowed models.",
 		});
 	}
 
@@ -2646,8 +2989,16 @@ adminProviderCredentials.openapi(updateCredential, async (c) => {
 	if (body.comment !== undefined) {
 		updates.comment = body.comment?.trim() || null;
 	}
-	if (body.variant !== undefined) {
-		updates.variant = body.variant;
+	const audience =
+		body.audience !== undefined
+			? normalizeAudience(body.audience)
+			: existing.audience;
+	if (body.audience !== undefined) {
+		updates.audience = audience;
+	}
+	const variant = audience?.[0] ?? body.variant ?? existing.variant;
+	if (body.variant !== undefined || body.audience !== undefined) {
+		updates.variant = variant;
 	}
 	if (body.dedicatedOrganizationIds !== undefined) {
 		updates.dedicatedOrganizationIds = await normalizeDedicatedOrganizationIds(
@@ -2657,17 +3008,36 @@ adminProviderCredentials.openapi(updateCredential, async (c) => {
 	}
 	if (
 		body.dedicatedOrganizationIds !== undefined ||
-		body.variant !== undefined
+		updates.variant !== undefined
 	) {
 		assertDedicatedVariant(
 			updates.dedicatedOrganizationIds !== undefined
 				? updates.dedicatedOrganizationIds
 				: existing.dedicatedOrganizationIds,
-			updates.variant ?? existing.variant,
+			variant,
+			audience,
 		);
 	}
 	if (body.dedicatedFallback !== undefined) {
 		updates.dedicatedFallback = body.dedicatedFallback;
+	}
+	if (body.trafficScope !== undefined) {
+		updates.trafficScope = body.trafficScope;
+	}
+	if (
+		body.trafficScope !== undefined ||
+		body.dedicatedOrganizationIds !== undefined ||
+		updates.variant !== undefined
+	) {
+		assertInternalOnlyScope(
+			existing.provider,
+			updates.trafficScope ?? existing.trafficScope,
+			updates.dedicatedOrganizationIds !== undefined
+				? updates.dedicatedOrganizationIds
+				: existing.dedicatedOrganizationIds,
+			variant,
+			audience,
+		);
 	}
 	if (body.selectionStrategy !== undefined) {
 		updates.selectionStrategy = body.selectionStrategy;
@@ -2707,53 +3077,106 @@ adminProviderCredentials.openapi(updateCredential, async (c) => {
 	}
 
 	if (Object.keys(updates).length === 0) {
-		return c.json({
-			credential: toCredential(
-				existing,
-				await loadCredentialContext([existing]),
-			),
-		});
+		return c.json(
+			{
+				credential: toCredential(
+					existing,
+					await loadCredentialContext([existing]),
+				),
+			},
+			200,
+		);
 	}
 
-	// A dedicated credential must keep the default variant. When only one of the
-	// two is written, pin the other to a compatible value so a concurrent
-	// update of it cannot commit the combination validated against above.
+	// A dedicated credential must keep the default variant and no audience. When
+	// only one side is written, pin the other to a compatible value so a
+	// concurrent update of it cannot commit the combination validated above.
+	const limitsKinds =
+		Boolean(updates.audience) ||
+		(updates.variant !== undefined && updates.variant !== "default");
+	const servesAllKinds = and(
+		updates.variant === undefined
+			? eq(tables.providerKey.variant, "default")
+			: undefined,
+		updates.audience === undefined
+			? isNull(tables.providerKey.audience)
+			: undefined,
+	);
 	const dedicationGuard =
-		updates.variant !== undefined &&
-		updates.variant !== "default" &&
-		updates.dedicatedOrganizationIds === undefined
+		limitsKinds && updates.dedicatedOrganizationIds === undefined
 			? isNull(tables.providerKey.dedicatedOrganizationIds)
-			: updates.dedicatedOrganizationIds && updates.variant === undefined
-				? eq(tables.providerKey.variant, "default")
+			: updates.dedicatedOrganizationIds
+				? servesAllKinds
 				: undefined;
+	// The same for an internal-only credential, which allows neither.
+	const narrowsAudience =
+		Boolean(updates.dedicatedOrganizationIds) || limitsKinds;
+	const internalScopeGuard =
+		updates.trafficScope === "internal"
+			? and(
+					servesAllKinds,
+					updates.dedicatedOrganizationIds === undefined
+						? isNull(tables.providerKey.dedicatedOrganizationIds)
+						: undefined,
+				)
+			: narrowsAudience && updates.trafficScope === undefined
+				? ne(tables.providerKey.trafficScope, "internal")
+				: undefined;
+	const scopeGuard = and(dedicationGuard, internalScopeGuard);
 
 	// The status predicate pins the deleted-or-not state the read saw, so a
 	// concurrent delete cannot have this write resurrect (or rotate the token
 	// of) a row soft-deleted between the read above and this statement.
-	const [updated] = await cdb
-		.update(tables.providerKey)
-		.set(updates)
-		.where(
-			and(
-				eq(tables.providerKey.id, id),
-				eq(tables.providerKey.managed, true),
-				wasDeleted
-					? inArray(tables.providerKey.status, [
-							...REMOVED_PROVIDER_KEY_STATUSES,
-						])
-					: notInArray(tables.providerKey.status, [
-							...REMOVED_PROVIDER_KEY_STATUSES,
-						]),
-				dedicationGuard,
-			),
-		)
-		.returning();
+	const result = await writeCredential(async (tx) => {
+		await lockCheckCoverage(tx, existing.provider);
+		const [current = existing] = await tx
+			.select()
+			.from(tables.providerKey)
+			.where(eq(tables.providerKey.id, id))
+			.for("update");
+		const risk = await findRiskBeforeWrite(tx, existing.provider, id, {
+			...current,
+			...updates,
+		});
+		if (risk && !body.allowUncheckedRequests) {
+			return { refused: risk };
+		}
+		const [row] = await tx
+			.update(tables.providerKey)
+			.set(updates)
+			.where(
+				and(
+					eq(tables.providerKey.id, id),
+					eq(tables.providerKey.managed, true),
+					wasDeleted
+						? inArray(tables.providerKey.status, [
+								...REMOVED_PROVIDER_KEY_STATUSES,
+							])
+						: notInArray(tables.providerKey.status, [
+								...REMOVED_PROVIDER_KEY_STATUSES,
+							]),
+					scopeGuard,
+				),
+			)
+			.returning();
+		if (row) {
+			await auditAudienceChange(user, row, current.audience, tx);
+		}
+		return { updated: row, previousAudience: current.audience, risk };
+	});
+	if (result.refused !== undefined) {
+		return c.json(
+			{ code: "unchecked_requests" as const, message: result.refused },
+			409,
+		);
+	}
+	const { updated, previousAudience, risk } = result;
 
 	if (!updated) {
-		if (dedicationGuard) {
+		if (scopeGuard) {
 			throw new HTTPException(409, {
 				message:
-					"The credential's audience or dedicated organizations changed while saving. Reload and try again.",
+					"The credential's audience, dedicated organizations or use changed while saving. Reload and try again.",
 			});
 		}
 		throw new HTTPException(404, { message: "Credential not found" });
@@ -2763,12 +3186,21 @@ adminProviderCredentials.openapi(updateCredential, async (c) => {
 		credentialId: updated.id,
 		provider: updated.provider,
 		fields: Object.keys(updates),
+		trafficScope: updates.trafficScope,
+		...(updated.audience?.join() !== previousAudience?.join() && {
+			audience: updated.audience,
+			previousAudience,
+		}),
+		leavesRequestsUnchecked: risk ? true : undefined,
 		userId: user.id,
 	});
 
-	return c.json({
-		credential: toCredential(updated, await loadCredentialContext([updated])),
-	});
+	return c.json(
+		{
+			credential: toCredential(updated, await loadCredentialContext([updated])),
+		},
+		200,
+	);
 });
 
 /**
@@ -3238,6 +3670,9 @@ const deleteCredential = createRoute({
 	path: "/provider-credentials/{id}",
 	request: {
 		params: z.object({ id: z.string() }),
+		query: z.object({
+			allowUncheckedRequests: z.enum(["true", "false"]).optional(),
+		}),
 	},
 	responses: {
 		200: {
@@ -3248,6 +3683,7 @@ const deleteCredential = createRoute({
 			},
 			description: "Credential deleted.",
 		},
+		409: uncheckedRequestsResponse,
 	},
 });
 
@@ -3271,23 +3707,38 @@ adminProviderCredentials.openapi(deleteCredential, async (c) => {
 	if (!existing) {
 		throw new HTTPException(404, { message: "Credential not found" });
 	}
+	const confirmed = c.req.valid("query").allowUncheckedRequests === "true";
 	const status = deletedProviderKeyStatus(existing);
-	const [deleted] = await cdb
-		.update(tables.providerKey)
-		.set({
-			status,
-			deletionRequestedAt: status === "pending_deletion" ? new Date() : null,
-		})
-		.where(
-			and(
-				eq(tables.providerKey.id, id),
-				eq(tables.providerKey.managed, true),
-				notInArray(tables.providerKey.status, [
-					...REMOVED_PROVIDER_KEY_STATUSES,
-				]),
-			),
-		)
-		.returning({ id: tables.providerKey.id });
+	const result = await writeCredential(async (tx) => {
+		const risk = await findRiskBeforeWrite(tx, existing.provider, id, null);
+		if (risk && !confirmed) {
+			return { refused: risk };
+		}
+		const [row] = await tx
+			.update(tables.providerKey)
+			.set({
+				status,
+				deletionRequestedAt: status === "pending_deletion" ? new Date() : null,
+			})
+			.where(
+				and(
+					eq(tables.providerKey.id, id),
+					eq(tables.providerKey.managed, true),
+					notInArray(tables.providerKey.status, [
+						...REMOVED_PROVIDER_KEY_STATUSES,
+					]),
+				),
+			)
+			.returning({ id: tables.providerKey.id });
+		return { deleted: row, risk };
+	});
+	if (result.refused !== undefined) {
+		return c.json(
+			{ code: "unchecked_requests" as const, message: result.refused },
+			409,
+		);
+	}
+	const { deleted, risk } = result;
 
 	if (!deleted) {
 		throw new HTTPException(404, { message: "Credential not found" });
@@ -3305,10 +3756,11 @@ adminProviderCredentials.openapi(deleteCredential, async (c) => {
 
 	logger.info("Managed provider credential deleted", {
 		credentialId: deleted.id,
+		leavesRequestsUnchecked: risk ? true : undefined,
 		userId: user.id,
 	});
 
-	return c.json({ success: true });
+	return c.json({ success: true }, 200);
 });
 
 const reorderCredentials = createRoute({

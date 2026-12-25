@@ -1,5 +1,7 @@
+import { createEmailVerificationToken } from "better-auth/api";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { apiAuth } from "@/auth/config.js";
 import { app } from "@/index.js";
 import { resolveVerificationCredential } from "@/lib/model-verification.js";
 import { resetModelSearchRowsMemo } from "@/routes/internal-models.js";
@@ -14,6 +16,7 @@ import {
 	readProviderKey,
 	openAirsideInference,
 	signAirsideInferenceResponse,
+	syncAirsideModelMetadata,
 } from "@llmgateway/actions";
 import {
 	db,
@@ -2186,7 +2189,7 @@ describe("airside provider portal", () => {
 		const company = await createCompany(cookie);
 		await claimProvider(cookie, company.id);
 		await activateClaim();
-		const modelName = "deepseek-v4.1-flash";
+		const modelName = "deepseek-v4.1-flash-1214";
 		const referenceContextSize = getReferenceContextSize(modelName)!;
 		expect(referenceContextSize).toBeGreaterThan(400_000);
 
@@ -2230,7 +2233,7 @@ describe("airside provider portal", () => {
 		const company = await createCompany(cookie);
 		await claimProvider(cookie, company.id);
 		await activateClaim();
-		const modelName = "deepseek-v4.1-flash";
+		const modelName = "deepseek-v4.1-flash-1214";
 		const contextSize = getReferenceContextSize(modelName)!;
 		const reference = getReferenceMaxOutput(modelName)!;
 		expect(reference).toBeLessThan(contextSize);
@@ -2268,7 +2271,7 @@ describe("airside provider portal", () => {
 		const company = await createCompany(cookie);
 		await claimProvider(cookie, company.id);
 		await activateClaim();
-		const modelName = "deepseek-v4.1-flash";
+		const modelName = "deepseek-v4.1-flash-1214";
 		// Filed before submissions were checked.
 		await db.insert(tables.providerDraftModel).values({
 			id: "legacy-short-window",
@@ -3597,6 +3600,11 @@ describe("airside provider portal", () => {
 			json(cookie, { inputPrice: "4e-6", outputPrice: "9e-6" }),
 		);
 		const updateFiling = (await update.json()).filing;
+		// The rebuilt row must take the image limit from the listing.
+		await db
+			.update(tables.providerDraftModel)
+			.set({ catalogueMetadata: { maxChatInputImages: 8 } })
+			.where(eq(tables.providerDraftModel.id, model.id));
 		await db
 			.delete(tables.modelProviderMapping)
 			.where(eq(tables.modelProviderMapping.id, mapping!.id));
@@ -3608,6 +3616,7 @@ describe("airside provider portal", () => {
 			where: { modelId: { eq: "mistral-large-3" } },
 		});
 		expect(Number(repriced!.inputPrice)).toBeCloseTo(4e-6);
+		expect(repriced!.maxChatInputImages).toBe(8);
 		const afterPriceUpdate = await app.request("/internal/models");
 		const updatedPrice = (await afterPriceUpdate.json()).models.find(
 			(entry: { id: string }) => entry.id === "mistral-large-3",
@@ -3794,6 +3803,307 @@ describe("airside provider portal", () => {
 		expect(fenced.status).toBe(409);
 	});
 
+	it("keeps an admin's image limit on every live row across price changes and relists", async () => {
+		process.env.ADMIN_FULL_ACCESS_EMAILS = "ops@mistral.ai";
+		await setUserEmail("ops@mistral.ai");
+		const company = await createCompany(cookie);
+		await claimProvider(cookie, company.id);
+		await activateClaim();
+		const pricing = {
+			inputPrice: "2e-6",
+			outputPrice: "6e-6",
+			regionPrices: [{ region: "au", inputPrice: "3e-6", outputPrice: "8e-6" }],
+		};
+		const created = await createModel(cookie, company.id, { pricing });
+		const { model } = await created.json();
+		const approve = async (filingId: string) => {
+			const res = await app.request(
+				`/admin/airside/filings/${filingId}/approve`,
+				json(cookie),
+			);
+			expect(res.status).toBe(200);
+		};
+		await approve(model.pendingFiling.id);
+		await db
+			.update(tables.providerDraftModel)
+			.set({ catalogueMetadata: { maxTemperature: 1 } })
+			.where(eq(tables.providerDraftModel.id, model.id));
+
+		const setLimit = async (maxChatInputImages: unknown) =>
+			await app.request(
+				`/admin/airside/listings/${model.id}`,
+				json(cookie, { maxChatInputImages }, "PATCH"),
+			);
+		const liveLimits = async () => {
+			const rows = await db.query.modelProviderMapping.findMany({
+				where: { modelId: { eq: "mistral-large-3" } },
+			});
+			return Object.fromEntries(
+				rows.map((row) => [row.region ?? "default", row.maxChatInputImages]),
+			);
+		};
+
+		for (const invalid of [0, -1, 1.5, "8"]) {
+			expect((await setLimit(invalid)).status).toBe(400);
+		}
+		expect(await liveLimits()).toEqual({ default: null, au: null });
+
+		const saved = await setLimit(8);
+		expect(saved.status).toBe(200);
+		expect((await saved.json()).listing.maxChatInputImages).toBe(8);
+		expect(await liveLimits()).toEqual({ default: 8, au: 8 });
+		const listing = await db.query.providerDraftModel.findFirst({
+			where: { id: { eq: model.id } },
+		});
+		expect(listing!.catalogueMetadata).toEqual({
+			maxTemperature: 1,
+			maxChatInputImages: 8,
+		});
+
+		const update = await app.request(
+			`/airside/models/${model.id}/price-filings`,
+			json(cookie, { ...pricing, inputPrice: "4e-6" }),
+		);
+		await approve((await update.json()).filing.id);
+		expect(await liveLimits()).toEqual({ default: 8, au: 8 });
+
+		await app.request(
+			`/admin/airside/listings/${model.id}/delist`,
+			json(cookie),
+		);
+		expect(await liveLimits()).toEqual({});
+		await passPreflight(model.id);
+		const requested = await app.request(
+			`/airside/models/${model.id}/relist`,
+			json(cookie),
+		);
+		expect(requested.status).toBe(200);
+		const relisted = await app.request(
+			`/admin/airside/listings/${model.id}/relist/approve`,
+			json(cookie),
+		);
+		expect(relisted.status).toBe(200);
+		expect(await liveLimits()).toEqual({ default: 8, au: 8 });
+
+		expect((await setLimit(null)).status).toBe(200);
+		expect(await liveLimits()).toEqual({ default: null, au: null });
+
+		// deepinfra's limit for this model is declared in the catalogue.
+		await db
+			.update(tables.providerDraftModel)
+			.set({ providerId: "deepinfra", modelName: "hy4-flash" })
+			.where(eq(tables.providerDraftModel.id, model.id));
+		const declared = await setLimit(100);
+		expect(declared.status).toBe(409);
+		expect(await declared.text()).toContain("sets this limit to 30");
+	});
+
+	it("keeps the daily image limit allowance when drafts are deleted", async () => {
+		await setUserEmail("ops@mistral.ai");
+		const company = await createCompany(cookie);
+		await claimProvider(cookie, company.id);
+		await activateClaim();
+		const statuses: number[] = [];
+		// Deleting a draft deletes its tests, which the allowance counts.
+		for (let round = 0; round < 5; round++) {
+			const created = await createModel(cookie, company.id, { vision: true });
+			expect(created.status).toBe(201);
+			const { model } = await created.json();
+			for (let test = 0; test < 5; test++) {
+				const res = await app.request(
+					`/airside/models/${model.id}/image-limit`,
+					json(cookie, { maxChatInputImages: 100 }, "PUT"),
+				);
+				statuses.push(res.status);
+				await db
+					.update(tables.providerModelVerification)
+					.set({ status: "failed", completedAt: new Date() })
+					.where(eq(tables.providerModelVerification.draftModelId, model.id));
+			}
+			const deleted = await app.request(`/airside/models/${model.id}`, {
+				method: "DELETE",
+				headers: { Cookie: cookie },
+			});
+			expect(await deleted.json()).toEqual({ status: "deleted" });
+		}
+		const accepted = statuses.filter((status) => status === 200);
+		expect(accepted.length).toBeLessThanOrEqual(20);
+		expect(new Set(statuses)).toEqual(new Set([409]));
+	});
+
+	it("tests a carrier's image limit before it applies, below an admin's", async () => {
+		process.env.ADMIN_FULL_ACCESS_EMAILS = "ops@mistral.ai";
+		await setUserEmail("ops@mistral.ai");
+		const company = await createCompany(cookie);
+		await claimProvider(cookie, company.id);
+		await activateClaim();
+		const pricing = { inputPrice: "2e-6", outputPrice: "6e-6" };
+		const created = await createModel(cookie, company.id, {
+			vision: true,
+			pricing,
+		});
+		const { model } = await created.json();
+		await app.request(
+			`/admin/airside/filings/${model.pendingFiling.id}/approve`,
+			json(cookie),
+		);
+		const put = async (maxChatInputImages: unknown, as = cookie) =>
+			await app.request(
+				`/airside/models/${model.id}/image-limit`,
+				json(as, { maxChatInputImages }, "PUT"),
+			);
+		const live = async () =>
+			(
+				await db.query.modelProviderMapping.findFirst({
+					where: { modelId: { eq: "mistral-large-3" } },
+				})
+			)?.maxChatInputImages;
+		// What the worker writes when a test ends.
+		const settle = async (passed: boolean, value: number) => {
+			const row = await db.query.providerDraftModel.findFirst({
+				where: { id: { eq: model.id } },
+			});
+			await db
+				.update(tables.providerModelVerification)
+				.set({
+					status: passed ? "passed" : "failed",
+					completedAt: new Date(),
+					checks: [
+						{
+							id: "image_limit",
+							label: "Images per request",
+							status: passed ? "passed" : "failed",
+							feedback: passed ? "Passed" : "Too many images",
+						},
+					],
+				})
+				.where(
+					eq(
+						tables.providerModelVerification.id,
+						row!.imageLimitVerificationId!,
+					),
+				);
+			if (passed) {
+				const [updated] = await db
+					.update(tables.providerDraftModel)
+					.set({ carrierMaxChatInputImages: value })
+					.where(eq(tables.providerDraftModel.id, model.id))
+					.returning();
+				await syncAirsideModelMetadata(updated);
+			}
+		};
+		const imageLimit = async () => {
+			const res = await app.request(
+				`/airside/models?providerCompanyId=${company.id}`,
+				{ headers: { Cookie: cookie } },
+			);
+			return (await res.json()).models[0];
+		};
+
+		for (const invalid of [0, 1.5, 101, "8"]) {
+			expect((await put(invalid)).status).toBe(400);
+		}
+		const outsider = await createSecondUser("outsider@example.com");
+		expect((await put(8, outsider)).status).toBe(404);
+
+		const queued = await put(8);
+		expect(queued.status).toBe(200);
+		expect((await queued.json()).model.imageLimit).toMatchObject({
+			inForce: null,
+			source: null,
+			carrier: null,
+			test: { value: 8, status: "pending" },
+		});
+		expect(await live()).toBeNull();
+		expect((await put(9)).status).toBe(409);
+		// Removing the limit cancels its queued test, so another can start.
+		const cancelled = await put(null);
+		expect((await cancelled.json()).model.imageLimit.test).toBeNull();
+		expect((await put(8)).status).toBe(200);
+		// The test proves only the limit, so it is no preflight.
+		expect((await imageLimit()).latestVerification?.checks ?? []).not.toEqual(
+			expect.arrayContaining([expect.objectContaining({ id: "image_limit" })]),
+		);
+
+		await settle(true, 8);
+		expect((await imageLimit()).imageLimit).toMatchObject({
+			inForce: 8,
+			source: "carrier",
+			test: { value: 8, status: "verified" },
+		});
+		expect(await live()).toBe(8);
+
+		expect((await put(20)).status).toBe(200);
+		expect(await live()).toBe(8);
+		await settle(false, 20);
+		expect((await imageLimit()).imageLimit).toMatchObject({
+			inForce: 8,
+			carrier: 8,
+			test: { value: 20, status: "failed", error: "Too many images" },
+		});
+
+		const admin = async (maxChatInputImages: number | null) =>
+			await app.request(
+				`/admin/airside/listings/${model.id}`,
+				json(cookie, { maxChatInputImages }, "PATCH"),
+			);
+		expect((await admin(5)).status).toBe(200);
+		expect((await imageLimit()).imageLimit).toMatchObject({
+			inForce: 5,
+			source: "admin",
+			carrier: 8,
+		});
+		expect(await live()).toBe(5);
+		expect((await admin(null)).status).toBe(200);
+		expect(await live()).toBe(8);
+
+		const update = await app.request(
+			`/airside/models/${model.id}/price-filings`,
+			json(cookie, { ...pricing, inputPrice: "4e-6" }),
+		);
+		await app.request(
+			`/admin/airside/filings/${(await update.json()).filing.id}/approve`,
+			json(cookie),
+		);
+		expect(await live()).toBe(8);
+		await app.request(
+			`/admin/airside/listings/${model.id}/delist`,
+			json(cookie),
+		);
+		await passPreflight(model.id);
+		await app.request(`/airside/models/${model.id}/relist`, json(cookie));
+		await app.request(
+			`/admin/airside/listings/${model.id}/relist/approve`,
+			json(cookie),
+		);
+		expect(await live()).toBe(8);
+		expect((await imageLimit()).imageLimit.test.status).toBe("failed");
+
+		// Three tests are used up; two more reach the daily allowance.
+		for (const value of [9, 10]) {
+			expect((await put(value)).status).toBe(200);
+			await settle(false, value);
+		}
+		expect((await put(12)).status).toBe(429);
+
+		const removed = await put(null);
+		expect((await removed.json()).model.imageLimit).toEqual({
+			inForce: null,
+			source: null,
+			carrier: null,
+			test: null,
+		});
+		expect(await live()).toBeNull();
+
+		await db
+			.update(tables.providerDraftModel)
+			.set({ providerId: "deepinfra", modelName: "hy4-flash" })
+			.where(eq(tables.providerDraftModel.id, model.id));
+		const declared = await put(8);
+		expect(declared.status).toBe(409);
+		expect(await declared.text()).toContain("sets this limit to 30");
+	});
+
 	it("materializes and replaces per-region fares", async () => {
 		process.env.ADMIN_FULL_ACCESS_EMAILS = "ops@mistral.ai";
 		await setUserEmail("ops@mistral.ai");
@@ -3851,6 +4161,11 @@ describe("airside provider portal", () => {
 			streaming: true,
 			status: "active",
 		});
+		// Left over from the catalogue row the listing took over.
+		await db
+			.update(tables.modelProviderMapping)
+			.set({ deprecatedAt: new Date("2026-01-01") })
+			.where(eq(tables.modelProviderMapping.modelId, "mistral-large-3"));
 		const update = await app.request(
 			`/airside/models/${model.id}/price-filings`,
 			json(cookie, {
@@ -3882,6 +4197,10 @@ describe("airside provider portal", () => {
 		expect(replaced.every((mapping) => mapping.quantization === "fp8")).toBe(
 			true,
 		);
+		expect(replaced.map((mapping) => mapping.deprecatedAt)).toEqual([
+			null,
+			null,
+		]);
 		const euRow = replaced.find((mapping) => mapping.region === "eu-frankfurt");
 		expect(Number(euRow!.inputPrice)).toBeCloseTo(4e-6);
 		expect(Number(euRow!.cachedInputPrice)).toBeCloseTo(1e-6);
@@ -6492,6 +6811,34 @@ describe("airside provider portal", () => {
 		expect(dupe.status).toBe(409);
 	});
 
+	it("reactivates an inactive provider row when its claim is approved", async () => {
+		process.env.ADMIN_FULL_ACCESS_EMAILS = "ops@acme-sky.ai";
+		await setUserEmail("ops@acme-sky.ai");
+		const company = await createCompany(cookie, "Acme Sky");
+		const { claim } = await (await registerCarrier(cookie, company.id)).json();
+		await db.insert(tables.provider).values({
+			id: "acme-sky",
+			name: "Old Acme",
+			description: "Kept",
+			color: "#123456",
+			status: "inactive",
+		});
+		const read = async () =>
+			await db.query.provider.findFirst({ where: { id: { eq: "acme-sky" } } });
+		const before = await read();
+
+		const approved = await app.request(
+			`/admin/airside/claims/${claim.id}/approve`,
+			json(cookie),
+		);
+		expect(approved.status).toBe(200);
+		expect(await read()).toEqual({
+			...before,
+			status: "active",
+			updatedAt: expect.any(Date),
+		});
+	});
+
 	// Upstream for custom-carrier smoke tests: answers a basic completion for
 	// the keys in `workingKeys`, 401 for anything else.
 	function stubCarrierUpstream(workingKeys: Set<string>) {
@@ -7321,6 +7668,105 @@ describe("airside provider portal", () => {
 			expect(emailUtils.sendTransactionalEmail).toHaveBeenCalledTimes(2);
 		},
 	);
+
+	it("adds an existing account to the crew once its email is verified", async () => {
+		vi.stubEnv("HOSTED", "true");
+		await setUserEmail("ops@mistral.ai");
+		const company = await createCompany(cookie);
+		const teammateCookie = await createSecondUser("pilot@mistral.ai");
+		const teammateCompanies = async () => {
+			const response = await app.request("/airside/companies", {
+				headers: { Cookie: teammateCookie },
+			});
+			return ((await response.json()) as { companies: unknown[] }).companies;
+		};
+		await db
+			.update(tables.user)
+			.set({ emailVerified: false })
+			.where(eq(tables.user.email, "pilot@mistral.ai"));
+
+		const invited = await app.request(
+			`/airside/companies/${company.id}/members`,
+			json(cookie, { email: "pilot@mistral.ai" }),
+		);
+
+		expect(invited.status).toBe(201);
+		expect(await invited.json()).toMatchObject({
+			member: null,
+			invite: { email: "pilot@mistral.ai" },
+		});
+		expect(emailUtils.sendTransactionalEmail).toHaveBeenCalledWith(
+			expect.objectContaining({
+				to: "pilot@mistral.ai",
+				text: expect.stringMatching(
+					/Sign in and verify your email[^]*\/login[^]*Reset its password first[^]*\/forgot-password/,
+				),
+			}),
+		);
+		expect(await teammateCompanies()).toHaveLength(0);
+
+		const { secret } = await apiAuth.$context;
+		const token = await createEmailVerificationToken(
+			secret,
+			"pilot@mistral.ai",
+		);
+		const confirmed = await app.request(`/auth/verify-email?token=${token}`);
+		expect(confirmed.status).toBe(200);
+		expect(await teammateCompanies()).toHaveLength(1);
+	});
+
+	describe("crew invites on a self-hosted install", () => {
+		beforeEach(async () => {
+			vi.stubEnv("HOSTED", undefined);
+			vi.stubEnv("ADMIN_VIEWER_EMAILS", "tower@mistral.ai");
+			await setUserEmail("ops@mistral.ai");
+		});
+
+		const createUnverifiedUser = async (email: string) => {
+			const teammateCookie = await createSecondUser(email);
+			await db
+				.update(tables.user)
+				.set({ emailVerified: false })
+				.where(eq(tables.user.email, email));
+			return teammateCookie;
+		};
+
+		it.each([
+			["pilot@mistral.ai", true],
+			["tower@mistral.ai", false],
+		])("adds the account of %s at once: %s", async (email, joins) => {
+			const company = await createCompany(cookie);
+			await createUnverifiedUser(email);
+
+			const invited = await app.request(
+				`/airside/companies/${company.id}/members`,
+				json(cookie, { email }),
+			);
+
+			expect(invited.status).toBe(201);
+			const { member, invite } = await invited.json();
+			expect(member?.email).toBe(joins ? email : undefined);
+			expect(invite?.email).toBe(joins ? undefined : email);
+		});
+
+		it.each([
+			["pilot@mistral.ai", 1],
+			["tower@mistral.ai", 0],
+		])("settles an earlier invite of %s: %i", async (email, count) => {
+			const company = await createCompany(cookie);
+			await app.request(
+				`/airside/companies/${company.id}/members`,
+				json(cookie, { email }),
+			);
+			const teammateCookie = await createUnverifiedUser(email);
+
+			const response = await app.request("/airside/companies", {
+				headers: { Cookie: teammateCookie },
+			});
+
+			expect((await response.json()).companies).toHaveLength(count);
+		});
+	});
 
 	it("manages the crew: invites, cap, domain rule, removal", async () => {
 		await setUserEmail("ops@mistral.ai");

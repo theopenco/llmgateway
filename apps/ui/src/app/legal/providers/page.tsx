@@ -14,6 +14,7 @@ import {
 	PROVIDER_COUNTRY_NAMES,
 	applyDeclaredCompliance,
 	countryCodeToFlag,
+	getOwnKeyTrainingNote,
 	type ProviderDataPolicy,
 	type ProviderDefinition,
 	type ProviderId,
@@ -197,8 +198,10 @@ function ProviderLinks({ provider }: { provider: ProviderDefinition }) {
 
 function DataHandling({
 	policy,
+	note,
 }: {
 	policy: ProviderDataPolicy | null | undefined;
+	note: string | undefined;
 }) {
 	return (
 		<div className="min-w-40 space-y-3">
@@ -207,6 +210,7 @@ function DataHandling({
 				value={policy?.apiTraining}
 				positiveWhen={false}
 			/>
+			{note ? <p className="text-xs text-muted-foreground">{note}</p> : null}
 			<BooleanFact
 				label="Prompt logging"
 				value={policy?.promptLogging}
@@ -333,7 +337,10 @@ export default async function ProviderLegalInformationPage() {
 											</dl>
 										</td>
 										<td className="px-4 py-5">
-											<DataHandling policy={provider.dataPolicy} />
+											<DataHandling
+												policy={provider.dataPolicy}
+												note={getOwnKeyTrainingNote(provider)}
+											/>
 										</td>
 										<td className="px-4 py-5">
 											<Compliance

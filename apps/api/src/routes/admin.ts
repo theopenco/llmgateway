@@ -32,12 +32,14 @@ import {
 } from "@/lib/admin-refund.js";
 import { effectiveClaimKind } from "@/lib/airside-profile.js";
 import {
+	contentFilterProviderEditsSchema,
 	getContentFilterSettings,
 	getEuContentFilterSettings,
 	listContentFilterProviders,
 	setContentFilterSettings,
 	setEuContentFilterSettings,
 } from "@/lib/content-filter-settings.js";
+import { resetLowBalanceBaseline } from "@/lib/credit-alerts.js";
 import {
 	CREDIT_PURCHASE_BLOCK_SETTING_ID,
 	isCreditPurchaseBlockEnabled,
@@ -45,7 +47,6 @@ import {
 } from "@/lib/credit-purchase-guard.js";
 import {
 	EnterpriseSeatLimitError,
-	withEnterpriseSeatsForActivation,
 	withEnterpriseSeatsForPromotion,
 } from "@/lib/enterprise-seats.js";
 import {
@@ -69,11 +70,17 @@ import {
 	errorTimelineSchema,
 	resolveMappingErrorWindow,
 } from "@/lib/mapping-error-shapes.js";
+import { deleteMemberRemovals } from "@/lib/member-removals.js";
 import { modeSplitFields } from "@/lib/mode-split.js";
 import {
 	getModelErrorRateAlertsSettings,
 	setModelErrorRateAlertsSettings,
 } from "@/lib/model-error-rate-alerts.js";
+import {
+	describeUnblock,
+	requireBlockDetails,
+	unblockOrganization,
+} from "@/lib/organization-blocks.js";
 import { buildOrganizationSearchFilter } from "@/lib/organization-search.js";
 import {
 	getOrganizationTimeseries,
@@ -184,6 +191,12 @@ import {
 	REFUND_TRANSACTION_TYPES,
 	DISCOUNT_EXCLUDABLE_COST_TYPES,
 	type DiscountExcludableCostType,
+	lockOrganizationBlocks,
+	ORGANIZATION_BLOCK_CATEGORIES,
+	ORGANIZATION_BLOCK_COMMENT_MAX_LENGTH,
+	type OrganizationBlockDetails,
+	recordOrganizationBlock,
+	retainSessionAddresses,
 } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 import {
@@ -200,10 +213,11 @@ import {
 	MAX_BULK_BLOCK_ORGANIZATIONS,
 	MIN_BULK_BLOCK_SEARCH_LENGTH,
 	CONTENT_FILTER_CLASSIFIERS,
+	CONTENT_FILTER_FALLBACK_MODES,
+	CONTENT_FILTER_ADDITIONAL_BLOCK_GROUPS,
 	CONTENT_FILTER_BLOCK_GROUPS,
 	CONTENT_FILTER_INTERNAL_SCOPES,
 	CHILD_SAFETY_MIN_THRESHOLD,
-	CHILD_SAFETY_REVIEW_BLOCK_REASON,
 	childSafetyReviewSettingsSchema,
 	contentFilterSettingsSchema,
 	lowTrustSexualImagesSettingsSchema,
@@ -217,10 +231,16 @@ import {
 	isValidSystemBannerLink,
 	LOG_ERROR_TYPES,
 	modelErrorRateAlertsSettingsSchema,
+	MODERATION_MODEL_ID,
+	MODERATION_PROVIDER_ID,
 	parseUsedModel,
 	resolveTrustTierOverride,
 	SYSTEM_BANNER_SEVERITIES,
 } from "@llmgateway/shared";
+import {
+	ACCOUNT_BLOCK_REASONS,
+	type AccountBlockReason,
+} from "@llmgateway/shared/account-block";
 import { AIRSIDE_BILLING_MODES } from "@llmgateway/shared/airside-billing";
 import {
 	getResendClient,
@@ -3374,23 +3394,23 @@ admin.openapi(getOrganizationMetrics, async (c) => {
 					),
 				...modeSplitFields(projectHourlyStats),
 				inputTokens:
-					sql<number>`COALESCE(SUM(CAST(${projectHourlyStats.inputTokens} AS INTEGER)), 0)`.as(
+					sql<string>`COALESCE(SUM(CAST(${projectHourlyStats.inputTokens} AS NUMERIC)), 0)`.as(
 						"inputTokens",
 					),
 				outputTokens:
-					sql<number>`COALESCE(SUM(CAST(${projectHourlyStats.outputTokens} AS INTEGER)), 0)`.as(
+					sql<string>`COALESCE(SUM(CAST(${projectHourlyStats.outputTokens} AS NUMERIC)), 0)`.as(
 						"outputTokens",
 					),
 				cachedTokens:
-					sql<number>`COALESCE(SUM(CAST(${projectHourlyStats.cachedTokens} AS INTEGER)), 0)`.as(
+					sql<string>`COALESCE(SUM(CAST(${projectHourlyStats.cachedTokens} AS NUMERIC)), 0)`.as(
 						"cachedTokens",
 					),
 				cacheWriteTokens:
-					sql<number>`COALESCE(SUM(CAST(${projectHourlyStats.cacheWriteTokens} AS INTEGER)), 0)`.as(
+					sql<string>`COALESCE(SUM(CAST(${projectHourlyStats.cacheWriteTokens} AS NUMERIC)), 0)`.as(
 						"cacheWriteTokens",
 					),
 				totalTokens:
-					sql<number>`COALESCE(SUM(CAST(${projectHourlyStats.totalTokens} AS INTEGER)), 0)`.as(
+					sql<string>`COALESCE(SUM(CAST(${projectHourlyStats.totalTokens} AS NUMERIC)), 0)`.as(
 						"totalTokens",
 					),
 				totalCost:
@@ -4254,23 +4274,23 @@ admin.openapi(getProjectMetrics, async (c) => {
 				),
 			...modeSplitFields(projectHourlyStats),
 			inputTokens:
-				sql<number>`COALESCE(SUM(CAST(${projectHourlyStats.inputTokens} AS INTEGER)), 0)`.as(
+				sql<string>`COALESCE(SUM(CAST(${projectHourlyStats.inputTokens} AS NUMERIC)), 0)`.as(
 					"inputTokens",
 				),
 			outputTokens:
-				sql<number>`COALESCE(SUM(CAST(${projectHourlyStats.outputTokens} AS INTEGER)), 0)`.as(
+				sql<string>`COALESCE(SUM(CAST(${projectHourlyStats.outputTokens} AS NUMERIC)), 0)`.as(
 					"outputTokens",
 				),
 			cachedTokens:
-				sql<number>`COALESCE(SUM(CAST(${projectHourlyStats.cachedTokens} AS INTEGER)), 0)`.as(
+				sql<string>`COALESCE(SUM(CAST(${projectHourlyStats.cachedTokens} AS NUMERIC)), 0)`.as(
 					"cachedTokens",
 				),
 			cacheWriteTokens:
-				sql<number>`COALESCE(SUM(CAST(${projectHourlyStats.cacheWriteTokens} AS INTEGER)), 0)`.as(
+				sql<string>`COALESCE(SUM(CAST(${projectHourlyStats.cacheWriteTokens} AS NUMERIC)), 0)`.as(
 					"cacheWriteTokens",
 				),
 			totalTokens:
-				sql<number>`COALESCE(SUM(CAST(${projectHourlyStats.totalTokens} AS INTEGER)), 0)`.as(
+				sql<string>`COALESCE(SUM(CAST(${projectHourlyStats.totalTokens} AS NUMERIC)), 0)`.as(
 					"totalTokens",
 				),
 			totalCost:
@@ -6355,6 +6375,23 @@ const deleteOrganizationRateLimit = createRoute({
 	},
 });
 
+/**
+ * {@link validateProviderAndModel}, plus the moderation model: it is outside
+ * the catalogue, but `/v1/moderations` is rate limited under its id.
+ */
+async function validateRateLimitTarget(
+	provider: string | null,
+	model: string | null,
+): Promise<{ error?: string }> {
+	if (
+		model === MODERATION_MODEL_ID &&
+		(provider === null || provider === MODERATION_PROVIDER_ID)
+	) {
+		return {};
+	}
+	return await validateProviderAndModel(provider, model);
+}
+
 type RateLimitType = z.infer<typeof rateLimitSchema>["limitType"];
 
 // Each row carries one window; the others stay null.
@@ -6434,7 +6471,7 @@ async function updateRateLimit(
 
 			const provider = body.provider ?? null;
 			const model = body.model ?? null;
-			const validation = await validateProviderAndModel(provider, model);
+			const validation = await validateRateLimitTarget(provider, model);
 			if (validation.error) {
 				throw new HTTPException(400, { message: validation.error });
 			}
@@ -6485,7 +6522,7 @@ admin.openapi(createGlobalRateLimit, async (c) => {
 	const model = body.model ?? null;
 
 	// Validate provider/model
-	const validation = await validateProviderAndModel(provider, model);
+	const validation = await validateRateLimitTarget(provider, model);
 	if (validation.error) {
 		throw new HTTPException(400, { message: validation.error });
 	}
@@ -6705,11 +6742,17 @@ const contentFilterSettingsResponseSchema = z
 		enforceEnterprise: z.boolean(),
 		classifier: z.enum(CONTENT_FILTER_CLASSIFIERS),
 		shadowClassifiers: z.array(z.enum(CONTENT_FILTER_CLASSIFIERS)),
+		decidingFailureFallback: z.enum(CONTENT_FILTER_FALLBACK_MODES),
+		decidingFailureFallbackGroups: z.array(z.enum(CONTENT_FILTER_BLOCK_GROUPS)),
 		internalScope: z.enum(CONTENT_FILTER_INTERNAL_SCOPES),
 		openaiScope: z.enum(CONTENT_FILTER_INTERNAL_SCOPES),
+		spreadModerationKeys: z.boolean(),
 		moderateImages: z.boolean(),
 		moderateEmbeddings: z.boolean(),
 		blockGroups: z.array(z.enum(CONTENT_FILTER_BLOCK_GROUPS)).nullable(),
+		additionalBlockGroups: z.array(
+			z.enum(CONTENT_FILTER_ADDITIONAL_BLOCK_GROUPS),
+		),
 		csamScoreThreshold: z.number(),
 		// Null: same as `csamScoreThreshold`.
 		csamBlockScoreThreshold: z.number().nullable(),
@@ -6721,6 +6764,7 @@ const contentFilterSettingsResponseSchema = z
 		preserveImagesMinorsThreshold: z.number(),
 		hashFlaggedPayloadImages: z.boolean(),
 		storeImageHashes: z.boolean(),
+		storeVideoHashes: z.boolean(),
 		childSafetyReview: childSafetyReviewSettingsSchema,
 		imageSafety: imageSafetySettingsSchema,
 		videoSafety: videoSafetySettingsSchema,
@@ -6730,6 +6774,13 @@ const contentFilterSettingsResponseSchema = z
 				id: z.string(),
 				name: z.string(),
 				color: z.string().nullable(),
+				status: z.enum(["active", "inactive"]),
+				// `unknown`: a stored id that is neither in the catalogue nor a
+				// database row.
+				source: z.enum(["catalogue", "database", "unknown"]),
+				// Share of the last hour's requests on platform keys, every
+				// endpoint included. Null while inactive or without a count.
+				recentRequestShare: z.number().nullable(),
 				enabled: z.boolean(),
 				enforced: z.boolean(),
 				devPassEnforced: z.boolean(),
@@ -6762,8 +6813,21 @@ const updateContentFilterSettingsRoute = createRoute({
 				"application/json": {
 					// Optional so a save from an older admin build keeps the stored value.
 					schema: contentFilterSettingsSchema.extend({
+						providerEdits: contentFilterProviderEditsSchema.optional(),
+						providerIds: z.array(z.string()).optional(),
+						enforceProviderIds: z.array(z.string()).optional(),
 						devPassEnforceProviderIds: z.array(z.string()).optional(),
 						moderateEmbeddings: z.boolean().optional(),
+						spreadModerationKeys: z.boolean().optional(),
+						decidingFailureFallback: z
+							.enum(CONTENT_FILTER_FALLBACK_MODES)
+							.optional(),
+						decidingFailureFallbackGroups: z
+							.array(z.enum(CONTENT_FILTER_BLOCK_GROUPS))
+							.optional(),
+						additionalBlockGroups: z
+							.array(z.enum(CONTENT_FILTER_ADDITIONAL_BLOCK_GROUPS))
+							.optional(),
 						preserveFlaggedPayloadsEnterprise: z.boolean().optional(),
 						preserveFlaggedGroups: z
 							.array(z.enum(CONTENT_FILTER_BLOCK_GROUPS))
@@ -6771,6 +6835,7 @@ const updateContentFilterSettingsRoute = createRoute({
 						preserveFlaggedImages: z.boolean().optional(),
 						hashFlaggedPayloadImages: z.boolean().optional(),
 						storeImageHashes: z.boolean().optional(),
+						storeVideoHashes: z.boolean().optional(),
 						preserveImagesMinorsThreshold: z
 							.number()
 							.min(CHILD_SAFETY_MIN_THRESHOLD)
@@ -6806,7 +6871,7 @@ function keepOrClear(
 	return input === undefined ? stored : (input ?? undefined);
 }
 
-function contentFilterSettingsResponse(settings: ContentFilterSettings) {
+async function contentFilterSettingsResponse(settings: ContentFilterSettings) {
 	return {
 		enabled: settings.enabled,
 		sampleRatePercent: settings.sampleRatePercent,
@@ -6815,11 +6880,15 @@ function contentFilterSettingsResponse(settings: ContentFilterSettings) {
 		enforceEnterprise: settings.enforceEnterprise,
 		classifier: settings.classifier,
 		shadowClassifiers: settings.shadowClassifiers,
+		decidingFailureFallback: settings.decidingFailureFallback,
+		decidingFailureFallbackGroups: settings.decidingFailureFallbackGroups,
 		internalScope: settings.internalScope,
 		openaiScope: settings.openaiScope,
+		spreadModerationKeys: settings.spreadModerationKeys,
 		moderateImages: settings.moderateImages,
 		moderateEmbeddings: settings.moderateEmbeddings,
 		blockGroups: settings.blockGroups,
+		additionalBlockGroups: settings.additionalBlockGroups,
 		csamScoreThreshold: settings.csamScoreThreshold,
 		csamBlockScoreThreshold: settings.csamBlockScoreThreshold ?? null,
 		lowTrustImageMinorsThreshold: settings.lowTrustImageMinorsThreshold ?? null,
@@ -6831,28 +6900,40 @@ function contentFilterSettingsResponse(settings: ContentFilterSettings) {
 		preserveImagesMinorsThreshold: settings.preserveImagesMinorsThreshold,
 		hashFlaggedPayloadImages: settings.hashFlaggedPayloadImages,
 		storeImageHashes: settings.storeImageHashes,
+		storeVideoHashes: settings.storeVideoHashes,
 		childSafetyReview: settings.childSafetyReview,
 		imageSafety: settings.imageSafety,
 		videoSafety: settings.videoSafety,
 		lowTrustSexualImages: settings.lowTrustSexualImages,
-		providers: listContentFilterProviders(settings),
+		providers: await listContentFilterProviders(settings),
 	};
 }
 
 admin.openapi(getContentFilterSettingsRoute, async (c) => {
 	return c.json(
-		contentFilterSettingsResponse(await getContentFilterSettings()),
+		await contentFilterSettingsResponse(await getContentFilterSettings()),
 	);
 });
 
 admin.openapi(updateContentFilterSettingsRoute, async (c) => {
-	const input = c.req.valid("json");
-	const stored = await getContentFilterSettings();
-	const settings = await setContentFilterSettings({
+	const { providerEdits, ...input } = c.req.valid("json");
+	const save = { actor: c.get("user")!, providerEdits };
+	const settings = await setContentFilterSettings(save, (stored) => ({
 		...input,
+		providerIds: input.providerIds ?? stored.providerIds,
+		enforceProviderIds: input.enforceProviderIds ?? stored.enforceProviderIds,
 		devPassEnforceProviderIds:
 			input.devPassEnforceProviderIds ?? stored.devPassEnforceProviderIds,
 		moderateEmbeddings: input.moderateEmbeddings ?? stored.moderateEmbeddings,
+		spreadModerationKeys:
+			input.spreadModerationKeys ?? stored.spreadModerationKeys,
+		decidingFailureFallback:
+			input.decidingFailureFallback ?? stored.decidingFailureFallback,
+		decidingFailureFallbackGroups:
+			input.decidingFailureFallbackGroups ??
+			stored.decidingFailureFallbackGroups,
+		additionalBlockGroups:
+			input.additionalBlockGroups ?? stored.additionalBlockGroups,
 		preserveFlaggedPayloadsEnterprise:
 			input.preserveFlaggedPayloadsEnterprise ??
 			stored.preserveFlaggedPayloadsEnterprise,
@@ -6866,6 +6947,7 @@ admin.openapi(updateContentFilterSettingsRoute, async (c) => {
 		hashFlaggedPayloadImages:
 			input.hashFlaggedPayloadImages ?? stored.hashFlaggedPayloadImages,
 		storeImageHashes: input.storeImageHashes ?? stored.storeImageHashes,
+		storeVideoHashes: input.storeVideoHashes ?? stored.storeVideoHashes,
 		childSafetyReview: input.childSafetyReview ?? stored.childSafetyReview,
 		imageSafety: input.imageSafety ?? stored.imageSafety,
 		videoSafety: input.videoSafety ?? stored.videoSafety,
@@ -6879,8 +6961,8 @@ admin.openapi(updateContentFilterSettingsRoute, async (c) => {
 			input.lowTrustImageMinorsThreshold,
 			stored.lowTrustImageMinorsThreshold,
 		),
-	});
-	return c.json(contentFilterSettingsResponse(settings));
+	}));
+	return c.json(await contentFilterSettingsResponse(settings));
 });
 
 // The EU gateway's settings (`content_filter_eu`): internal classifier only,
@@ -6908,7 +6990,11 @@ const updateEuContentFilterSettingsRoute = createRoute({
 		body: {
 			content: {
 				// Omitted fields keep the stored value.
-				"application/json": { schema: euContentFilterSettingsInputSchema },
+				"application/json": {
+					schema: euContentFilterSettingsInputSchema.extend({
+						providerEdits: contentFilterProviderEditsSchema.optional(),
+					}),
+				},
 			},
 		},
 	},
@@ -6924,13 +7010,15 @@ const updateEuContentFilterSettingsRoute = createRoute({
 
 admin.openapi(getEuContentFilterSettingsRoute, async (c) => {
 	return c.json(
-		contentFilterSettingsResponse(await getEuContentFilterSettings()),
+		await contentFilterSettingsResponse(await getEuContentFilterSettings()),
 	);
 });
 
 admin.openapi(updateEuContentFilterSettingsRoute, async (c) => {
-	const settings = await setEuContentFilterSettings(c.req.valid("json"));
-	return c.json(contentFilterSettingsResponse(settings));
+	const { providerEdits, ...input } = c.req.valid("json");
+	const save = { actor: c.get("user")!, providerEdits };
+	const settings = await setEuContentFilterSettings(save, input);
+	return c.json(await contentFilterSettingsResponse(settings));
 });
 
 // --- Signup Country Blocking ---
@@ -7683,7 +7771,7 @@ admin.openapi(createOrganizationRateLimit, async (c) => {
 	}
 
 	// Validate provider/model
-	const validation = await validateProviderAndModel(provider, model);
+	const validation = await validateRateLimitTarget(provider, model);
 	if (validation.error) {
 		throw new HTTPException(400, { message: validation.error });
 	}
@@ -7830,7 +7918,21 @@ const getAvailableRateLimitOptions = createRoute({
 });
 
 admin.openapi(getAvailableRateLimitOptions, async (c) => {
-	return c.json(await getProviderModelOptions());
+	const options = await getProviderModelOptions();
+	return c.json({
+		...options,
+		mappings: [
+			...options.mappings,
+			{
+				providerId: MODERATION_PROVIDER_ID,
+				providerName: "OpenAI",
+				modelId: MODERATION_MODEL_ID,
+				modelName: "OpenAI Moderation",
+				family: "openai",
+				source: "catalogue" as const,
+			},
+		],
+	});
 });
 
 // ==================== Provider & Model Stats ====================
@@ -9589,6 +9691,8 @@ admin.openapi(manualCreditsRoute, async (c) => {
 			.where(eq(tables.organization.id, orgId))
 			.returning({ credits: tables.organization.credits });
 
+		await resetLowBalanceBaseline(tx, orgId, creditAmount.toString());
+
 		return {
 			txn,
 			updatedCredits: String(updatedOrg.credits),
@@ -10461,6 +10565,17 @@ const setOrganizationStatusRoute = createRoute({
 				"application/json": {
 					schema: z.object({
 						status: orgStatusSchema,
+						// Staff only, never shown to the customer. Both are required to
+						// disable; the comment is optional to re-enable.
+						category: z.enum(ORGANIZATION_BLOCK_CATEGORIES).optional(),
+						internalComment: z
+							.string()
+							.trim()
+							.max(ORGANIZATION_BLOCK_COMMENT_MAX_LENGTH)
+							.optional(),
+						// Re-enable only: leave members another blocked organization
+						// holds deactivated instead of refusing.
+						keepHeldMembers: z.boolean().optional(),
 					}),
 				},
 			},
@@ -10504,7 +10619,12 @@ const setOrganizationStatusRoute = createRoute({
 admin.openapi(setOrganizationStatusRoute, async (c) => {
 	const user = c.get("user");
 	const { orgId } = c.req.valid("param");
-	const { status } = c.req.valid("json");
+	const { status, category, internalComment, keepHeldMembers } =
+		c.req.valid("json");
+	const details =
+		status === "deleted"
+			? requireBlockDetails({ category, internalComment })
+			: null;
 
 	const org = await db.query.organization.findFirst({
 		where: { id: { eq: orgId } },
@@ -10514,56 +10634,42 @@ admin.openapi(setOrganizationStatusRoute, async (c) => {
 		throw new HTTPException(404, { message: "Organization not found" });
 	}
 
-	if (status === "deleted") {
-		assertOrganizationDeletable(org);
-	}
-	// Lifted only through the review queue, which audits the decision.
-	if (
-		status === "active" &&
-		org.blockReason === CHILD_SAFETY_REVIEW_BLOCK_REASON
-	) {
-		throw new HTTPException(409, {
-			message:
-				"Organization is suspended pending child-safety review; restore it from the review queue",
+	if (!details) {
+		// Re-enabling an active organization changes nothing.
+		if ((org.status ?? "active") === "active") {
+			return c.json({ message: "Organization is active", status });
+		}
+		const outcome = await unblockOrganization(orgId, user!, {
+			internalComment,
+			keepHeldMembers,
 		});
+		return c.json({ message: describeUnblock(orgId, outcome), status });
 	}
 
-	const cancelledSubscriptionIds =
-		status === "deleted" ? await cancelOrganizationSubscriptions(org) : [];
+	assertOrganizationDeletable(org);
+	const cancelledSubscriptionIds = await cancelOrganizationSubscriptions(org);
 
-	const updateOrganization = async (
-		executor: Pick<typeof db, "update">,
-	): Promise<void> => {
-		await executor
+	await db.transaction(async (tx) => {
+		await lockOrganizationBlocks(tx);
+		await tx
 			.update(tables.organization)
-			.set({
-				status,
-				...(status === "active" ? { blockReason: null } : {}),
-				...(status === "deleted" ? getCancelledOrganizationPlanState() : {}),
-			})
+			.set({ status, ...getCancelledOrganizationPlanState() })
 			.where(eq(tables.organization.id, orgId));
-	};
-
-	try {
-		if (status === "active" && org.status !== "active") {
-			await withEnterpriseSeatsForActivation(orgId, updateOrganization);
-		} else {
-			await updateOrganization(db);
-		}
-	} catch (error) {
-		if (error instanceof EnterpriseSeatLimitError) {
-			throw new HTTPException(409, { message: error.message });
-		}
-		throw error;
-	}
+		await recordOrganizationBlock(tx, {
+			organizationId: orgId,
+			...details,
+			source: "admin_disable",
+			blockedByUserId: user!.id,
+		});
+		await deleteMemberRemovals(tx, orgId);
+	});
 
 	await invalidateOrganizationsCache([orgId]);
 
 	await logAuditEvent({
 		organizationId: orgId,
 		userId: user!.id,
-		action:
-			status === "deleted" ? "organization.delete" : "organization.update",
+		action: "organization.delete",
 		resourceType: "organization",
 		resourceId: orgId,
 		metadata: {
@@ -10575,13 +10681,7 @@ admin.openapi(setOrganizationStatusRoute, async (c) => {
 		},
 	});
 
-	return c.json({
-		message:
-			status === "deleted"
-				? "Organization disabled successfully"
-				: "Organization re-enabled successfully",
-		status,
-	});
+	return c.json({ message: "Organization disabled successfully", status });
 });
 
 // --- Block Organization (cancel subscriptions immediately + disable access) ---
@@ -10594,7 +10694,16 @@ const blockOrganizationRoute = createRoute({
 			content: {
 				"application/json": {
 					schema: z.object({
-						reason: z.string().trim().max(1000).optional(),
+						// Staff only, never shown to the customer.
+						category: z.enum(ORGANIZATION_BLOCK_CATEGORIES),
+						internalComment: z
+							.string()
+							.trim()
+							.min(1)
+							.max(ORGANIZATION_BLOCK_COMMENT_MAX_LENGTH),
+						// Shown to the members at sign-in and in API errors. No
+						// default: it has to be true for this block.
+						reason: z.enum(ACCOUNT_BLOCK_REASONS),
 						// Second admin confirmation: the balance the admin agreed to
 						// forfeit. Blocks an organization with credits only when it
 						// still matches the current balance.
@@ -10668,6 +10777,7 @@ async function blockSoleMemberOrganizations(
 	memberUserIds: string[],
 	adminUserId: string,
 	blockReason: string | null,
+	parent: OrganizationBlockDetails & { blockId: string },
 ): Promise<{
 	alsoBlockedOrganizationIds: string[];
 	skippedOrganizationIds: string[];
@@ -10719,14 +10829,44 @@ async function blockSoleMemberOrganizations(
 
 		const cancelledSubscriptionIds = await cancelOrganizationSubscriptions(org);
 
-		await db
-			.update(tables.organization)
-			.set({
-				status: "deleted",
-				blockReason,
-				...getCancelledOrganizationPlanState(),
-			})
-			.where(eq(tables.organization.id, org.id));
+		const blocked = await db.transaction(async (tx) => {
+			await lockOrganizationBlocks(tx);
+			// An admin may have lifted the block this one follows from meanwhile.
+			const [parentBlock] = await tx
+				.select({ id: tables.organizationBlock.id })
+				.from(tables.organizationBlock)
+				.where(
+					and(
+						eq(tables.organizationBlock.id, parent.blockId),
+						isNull(tables.organizationBlock.unblockedAt),
+					),
+				);
+			if (!parentBlock) {
+				return false;
+			}
+			await tx
+				.update(tables.organization)
+				.set({
+					status: "deleted",
+					blockReason,
+					...getCancelledOrganizationPlanState(),
+				})
+				.where(eq(tables.organization.id, org.id));
+			await recordOrganizationBlock(tx, {
+				organizationId: org.id,
+				category: parent.category,
+				internalComment: parent.internalComment,
+				source: "member_cascade",
+				customerReason: blockReason,
+				blockedByUserId: adminUserId,
+				parentBlockId: parent.blockId,
+			});
+			await deleteMemberRemovals(tx, org.id);
+			return true;
+		});
+		if (!blocked) {
+			break;
+		}
 
 		await invalidateOrganizationsCache([org.id]);
 
@@ -10760,17 +10900,24 @@ async function blockSoleMemberOrganizations(
 
 /**
  * Blocks a single organization: cancels its Stripe subscriptions, marks it
- * deleted, deactivates every member, and writes the audit entry. Shared by the
- * single-org and bulk block endpoints so both paths always apply the exact same
- * effects.
+ * deleted, deactivates every member, records the block with its internal
+ * category and comment, and writes the audit entry. Shared by the single-org
+ * and bulk block endpoints so both paths always apply the exact same effects.
  */
 async function blockOrganizationById(
 	orgId: string,
 	adminUserId: string,
-	reason?: string,
+	block: {
+		category?: string;
+		internalComment?: string;
+		reason: AccountBlockReason;
+		source: "admin" | "admin_bulk";
+	},
 	{ confirmForfeitCredits }: { confirmForfeitCredits?: string } = {},
 ): Promise<BlockOrganizationOutcome> {
-	const blockReason = reason?.trim() || null;
+	// Before any Stripe call: a block without its internal note is refused.
+	const details = requireBlockDetails(block);
+	const blockReason = block.reason;
 	const org = await db.query.organization.findFirst({
 		where: { id: { eq: orgId } },
 	});
@@ -10806,8 +10953,8 @@ async function blockOrganizationById(
 	});
 	const memberUserIds = memberLinks.map((m) => m.userId);
 
-	// The balance at the moment of deletion, recorded as forfeited.
-	const creditsAtBlock = await db.transaction(async (tx) => {
+	const { creditsAtBlock, blockId } = await db.transaction(async (tx) => {
+		await lockOrganizationBlocks(tx);
 		const [blocked] = await tx
 			.update(tables.organization)
 			.set({
@@ -10818,18 +10965,55 @@ async function blockOrganizationById(
 			.where(eq(tables.organization.id, orgId))
 			.returning({ credits: tables.organization.credits });
 
+		let activeMembers: { id: string }[] = [];
 		if (memberUserIds.length > 0) {
-			await tx
-				.update(tables.user)
-				.set({ status: "deactivated", blockReason })
-				.where(inArray(tables.user.id, memberUserIds));
+			// The members this block switches off. Those already deactivated keep
+			// their reason, which ties them to the block that lists them.
+			activeMembers = await tx
+				.select({ id: tables.user.id })
+				.from(tables.user)
+				.where(
+					and(
+						inArray(tables.user.id, memberUserIds),
+						eq(tables.user.status, "active"),
+					),
+				)
+				.orderBy(tables.user.id)
+				// Not "update": that would also hold up inserts that reference them.
+				.for("no key update");
+			if (activeMembers.length > 0) {
+				await tx
+					.update(tables.user)
+					.set({ status: "deactivated", blockReason })
+					.where(
+						inArray(
+							tables.user.id,
+							activeMembers.map((member) => member.id),
+						),
+					);
+			}
 
+			// Sessions are the only other copy of the sign-in addresses.
+			await retainSessionAddresses(tx, memberUserIds);
 			await tx
 				.delete(tables.session)
 				.where(inArray(tables.session.userId, memberUserIds));
 		}
+		// Address changes lock the user before the removals, too.
+		await deleteMemberRemovals(tx, orgId);
 
-		return blocked?.credits ?? org.credits;
+		return {
+			// The balance at the moment of deletion, recorded as forfeited.
+			creditsAtBlock: blocked?.credits ?? org.credits,
+			blockId: await recordOrganizationBlock(tx, {
+				organizationId: orgId,
+				...details,
+				source: block.source,
+				customerReason: blockReason,
+				blockedByUserId: adminUserId,
+				deactivatedUserIds: activeMembers.map((member) => member.id),
+			}),
+		};
 	});
 
 	await invalidateOrganizationsCache([orgId]);
@@ -10860,6 +11044,7 @@ async function blockOrganizationById(
 			memberUserIds,
 			adminUserId,
 			blockReason,
+			{ ...details, blockId },
 		);
 
 	// Last, so a slow mailing list never delays blocking the members' other
@@ -10886,15 +11071,19 @@ async function blockOrganizationById(
 admin.openapi(blockOrganizationRoute, async (c) => {
 	const user = c.get("user");
 	const { orgId } = c.req.valid("param");
-	const { reason, confirmForfeitCredits } = c.req.valid("json");
+	const { category, internalComment, reason, confirmForfeitCredits } =
+		c.req.valid("json");
 
 	const {
 		cancelledSubscriptionIds,
 		alsoBlockedOrganizationIds,
 		skippedOrganizationIds,
-	} = await blockOrganizationById(orgId, user!.id, reason, {
-		confirmForfeitCredits,
-	});
+	} = await blockOrganizationById(
+		orgId,
+		user!.id,
+		{ category, internalComment, reason, source: "admin" },
+		{ confirmForfeitCredits },
+	);
 
 	const extra = [
 		alsoBlockedOrganizationIds.length > 0
@@ -11102,6 +11291,13 @@ const bulkBlockOrganizationsRoute = createRoute({
 				"application/json": {
 					schema: z.object({
 						search: z.string(),
+						category: z.enum(ORGANIZATION_BLOCK_CATEGORIES),
+						internalComment: z
+							.string()
+							.trim()
+							.min(1)
+							.max(ORGANIZATION_BLOCK_COMMENT_MAX_LENGTH),
+						reason: z.enum(ACCOUNT_BLOCK_REASONS),
 						// The number of organizations the admin confirmed in the UI. The
 						// server re-resolves the set and refuses to act unless it matches
 						// exactly, so a filter that widened between preview and confirm
@@ -11166,7 +11362,9 @@ const bulkBlockOrganizationsRoute = createRoute({
 
 admin.openapi(bulkBlockOrganizationsRoute, async (c) => {
 	const user = c.get("user");
-	const { search, expectedCount } = c.req.valid("json");
+	const { search, expectedCount, category, internalComment, reason } =
+		c.req.valid("json");
+	const details = requireBlockDetails({ category, internalComment });
 
 	const { candidates } = await resolveBulkBlockCandidates(search, user!.id);
 
@@ -11196,7 +11394,11 @@ admin.openapi(bulkBlockOrganizationsRoute, async (c) => {
 	// not abort the organizations that follow it.
 	for (const candidate of candidates) {
 		try {
-			const outcome = await blockOrganizationById(candidate.id, user!.id);
+			const outcome = await blockOrganizationById(candidate.id, user!.id, {
+				...details,
+				reason,
+				source: "admin_bulk",
+			});
 			blocked.push({
 				id: candidate.id,
 				name: candidate.name,

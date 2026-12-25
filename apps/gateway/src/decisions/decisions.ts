@@ -6,10 +6,12 @@ import {
 	standardErrorResponses,
 } from "@/lib/error-schemas.js";
 import { usageCostSchema } from "@/lib/usage-cost.js";
+import { parseVideoDataUrl, type RequestVideo } from "@/lib/video-hash.js";
 
 import {
 	fromGeminiAnswers,
 	getDecisionsUpstreamPath,
+	getSystemOneModel,
 	type DecisionWireFormat,
 	geminiDecisionInputTokens,
 } from "@llmgateway/actions";
@@ -19,10 +21,13 @@ import { toGeminiDecisionRequest } from "./gemini-translation.js";
 import { handleDecisionRequest } from "./handle-decision-request.js";
 import { loadDecisionImage } from "./load-decision-image.js";
 import {
+	asRecord,
 	decisionInputHasPart,
 	fromTypeSafeResponse,
+	loadClefImages,
 	loadPerplexityImages,
 	loadTypeSafeAssets,
+	planClefImages,
 	planPerplexityImages,
 	planTypeSafeImages,
 	toPerplexityDecisionRequest,
@@ -191,6 +196,23 @@ const decisionResponseSchema = z
 		description: "One typed answer per question, in question order.",
 	});
 
+/** Base64 `data:video/*` file parts, in input order. */
+function listDecisionVideos(input: DecisionInput): RequestVideo[] {
+	if (typeof input === "string") {
+		return [];
+	}
+	return input
+		.flatMap((message) =>
+			typeof message.content === "string" ? [] : message.content,
+		)
+		.flatMap((part) =>
+			part.type === "input_file" && parseVideoDataUrl(part.file_data)
+				? [part.file_data]
+				: [],
+		)
+		.map((url, index) => ({ index, url }));
+}
+
 /** Request summary for the log; image data is replaced by a placeholder. */
 function summarizeInput(input: DecisionInput): string {
 	const text =
@@ -358,6 +380,7 @@ decisions.openapi(createDecision, async (c): Promise<any> => {
 		rawBody,
 		requestedModel: request.model,
 		hasImageInput: decisionInputHasPart(request.input, "input_image"),
+		inputVideos: listDecisionVideos(request.input),
 		logSummary: `input: ${summarizeInput(request.input)}\nquestions: ${request.questions
 			.map(
 				(question, index) =>
@@ -370,7 +393,11 @@ decisions.openapi(createDecision, async (c): Promise<any> => {
 			safetyIdentifier,
 			wireFormat,
 		) => {
-			const path = getDecisionsUpstreamPath(providerId, wireFormat);
+			const path = getDecisionsUpstreamPath(
+				providerId,
+				wireFormat,
+				upstreamModel,
+			);
 			if (wireFormat === "gemini") {
 				return { path, ...toGeminiDecisionRequest(upstreamModel, request) };
 			}
@@ -420,6 +447,26 @@ decisions.openapi(createDecision, async (c): Promise<any> => {
 						: {}),
 				};
 			}
+			if (providerId === "cloudflare") {
+				const { urls, refs } = planClefImages(request.input);
+				return {
+					path,
+					body: toTypeSafeRequest(
+						getSystemOneModel(providerId, upstreamModel),
+						request,
+						refs,
+					),
+					...(urls.length > 0
+						? {
+								loadBody: async (signal) => ({
+									images: await loadClefImages(urls, (url, maxSizeMB) =>
+										loadDecisionImage(url, maxSizeMB, signal),
+									),
+								}),
+							}
+						: {}),
+				};
+			}
 			const images = planTypeSafeImages(request.input);
 			const body = toTypeSafeRequest(upstreamModel, request, images.refs);
 			return {
@@ -446,7 +493,17 @@ decisions.openapi(createDecision, async (c): Promise<any> => {
 					: {}),
 			};
 		},
-		normalizeResponse: (_providerId, upstream, responseModel, wireFormat) => {
+		normalizeResponse: (
+			providerId,
+			upstreamBody,
+			responseModel,
+			wireFormat,
+		) => {
+			// Cloudflare wraps the System One answer in its API envelope.
+			const upstream =
+				providerId === "cloudflare" && wireFormat === "system-one"
+					? asRecord(upstreamBody.result)
+					: upstreamBody;
 			let body: Record<string, unknown>;
 			switch (wireFormat) {
 				case "openai":

@@ -24,8 +24,10 @@ describe("Tencent observed usage costs", () => {
 		["mimo-v2.6-pro", 11, 14, 11, 0.000016965],
 		["mimo-v2.6-flash", 11, 14, 11, 0.00000546],
 		["step-5-preview", 15, 24, 0, 0.0000798],
+		["hy4.1-flash", 28, 206, 203, 0.000059846],
 		["deepseek-v4.1-flash", 34, 16, 14, 0.0000147],
 		["deepseek-v4.1-flash-1017", 34, 11, 9, 0.0000117],
+		["deepseek-v4.1-flash-1214", 34, 11, 9, 0.0000117],
 		["deepseek-v4-pro", 87, 15, 13, 0.00008712],
 		["deepseek-v4-flash", 34, 12, 10, 0.0000123],
 	] as const)(

@@ -10,6 +10,7 @@ The gateway is latency-critical and high-throughput.
 ## Hot path
 
 - Read no `log` rows on the request path, however narrow the query or short the cache. Credit gates, spend and limit checks, and routing signals come from Redis counters maintained on the write path (incremented at `insertLog`, settled by the billing worker) or small cached rows.
+- Read a request body only after `requestBodyMiddleware` (`apps/gateway/src/app.ts`). It limits what a caller without a usable API key can make the gateway hold in memory; before it, a body has no limit.
 - Pass the request API key to compliance and retention helpers. Organization and key policies both apply; keep allowlists separate so disjoint lists deny all rather than becoming unrestricted.
 - Route on the capability field curated for it (`supportedToolChoices`, `serviceTiers`, `supportsAssistantPrefill`, …). `supportedParameters` is a partial list.
 - Provider-bound reasoning (mappings where `usesEncryptedReasoning` holds: `reasoning: true` with the mapping's `encryptedReasoning` override or provider default) can only verify on the account that produced it. `chat/tools/reasoning-credential-pin.ts` pins a replaying turn to that credential, including a `pending_deletion` key; new credential selection must honor the pin. Before the first attempt, `stripForeignReasoning` drops OpenAI-format payloads pinned to another credential or already rejected (`rememberRejectedReasoning`), so a conversation that failed over does not fail once per turn. A retry that leaves the credential goes through `resolveProviderContextForRetry`, which drops all OpenAI-format encrypted reasoning; Gemini signatures cannot be dropped and still block fallback. A successful session fallback tombstones the optional reasoning it omitted, so an old credential pin cannot reclaim the session. New bound-reasoning shapes belong in `providerBoundReasoningIds`.
@@ -30,10 +31,16 @@ link-local, metadata, and IPv4-mapped IPv6 addresses, and refuses redirects.
 When the guard rejects a URL, fail the request; forwarding it upstream lets the
 provider fetch what we refused. Download URLs in a provider response (video,
 audio) are tenant-controlled under BYOK: fetch them with
-`fetchProviderIssuedUrl` from `apps/gateway/src/lib/fetch-provider.ts`.
+`fetchProviderIssuedUrl` from `apps/gateway/src/lib/fetch-provider.ts`. It and
+`fetchProvider` with a tenant base URL bound the body: say `long` for a
+stream or audio, and `unlimited` only for one passed on or bounded by the
+caller.
 Worker requests to a BYOK base URL or webhook target pass `tenantControlled`
 to `fetchWithSignals` in `apps/worker/src/services/video-jobs.ts`. Route every non-`data:` URL through the guard
 wherever remote content is inlined (e.g. `requiresBase64Images` mappings).
+Read the images of a provider answer with `readResponseImages`, which bounds how
+many of them are downloaded, and give `convertImagesToBase64` a byte limit when
+a tenant runs the server.
 
 Start content-download deadlines before URL/DNS validation and keep them through
 body consumption. Race unabortable validation awaits; late completion must never
@@ -49,21 +56,101 @@ retain ordered degradation for the request and use the existing uptime-aware
 selector. Import counters in low-level helpers from
 `@llmgateway/instrumentation/metrics` to avoid initializing tracing.
 
+`provider_key.traffic_scope` splits managed credentials between customers and the
+gateway's own calls. `listManagedProviderKeys` hides internal-only rows unless
+`traffic` is passed; only `resolveContentFilterCredential` passes it. It tries
+internal-only credentials first, then the shared ones, because an unchecked
+request is worse than sharing. A caller reports the upstream answer with
+`reportContentFilterCredentialResult`, because no customer traffic tracks the
+health of an internal-only credential. The same call (or `countInternalCall`, for
+an attempt that must not affect health) counts it per
+credential and model (`provider_key_internal_hourly_stats`, flushed from Redis by
+the worker): these calls carry no `log.provider_key_id`, so without it the
+credential dashboard misses them.
+
+`provider_key.audience` lists the organization kinds a managed credential serves,
+exactly (NULL: `variant` and its fallback decide). Every selection goes through
+`narrowManagedKeysToVariant`; a path that starts new work on a credential by
+id checks `managedKeyAdmitsKind` (polling a submitted video job does not: it stays
+on the key that created it). Internal calls pass the organization's id to
+`resolveContentFilterCredential` and `hasContentFilterCredential` for it. The admin
+API refuses a save that leaves only some kinds without a credential for the content
+filter (`internal-check-coverage.ts`); a check skipped anyway counts in
+`content_filter_checks_skipped_total`.
+
+`spreadModerationKeys` (admin content filter setting, off by default) spreads
+OpenAI moderation, `/v1/moderations` included, over the eligible managed keys
+(`lib/moderation-key-spread.ts`). It changes only who goes first: tiers
+(internal-only, dedicated) and eligibility stay, a key is passed over while its
+429's `retry-after` runs and a healthy one is free, and with none free the usual
+order applies. Exclude a key with `excludedKeyIds`, never `filter`: filtering out
+every key of a variant falls back to the `default` ones.
+
 ## Errors
 
-Keep `apps/gateway/src/chat/tools/get-finish-reason-from-error.ts` conservative.
+Keep `getFinishReasonFromError` conservative. It lives with the neutral texts and
+account wording in `packages/shared/src/provider-errors/`, shared by the gateway
+and the worker.
 
 A provider's 409 or 429 should never reach the customer as 409/429; only LLM
-Gateway's own limits answer 429. In chat a provider 429 is `upstream_error`
-(`get-finish-reason-from-error.ts:50-52`), so the gateway retries and falls back;
-with nothing left, non-streaming chat answers 500 (`chat.ts:16758-16781`) or
-502 "All provider attempts failed" (`chat.ts:16813-16828`), and streaming chat
-sends an SSE `error` event. That is intended. Exception: a blocked safety
-identifier is `client_error` whatever the status (see below) and is never
-retried. Not yet aligned: a provider 409 is `client_error` and passed through
-(`chat.ts:16743-16755`), and transcriptions return the upstream status,
-429 included, when no other credential is left
-(`transcriptions/transcriptions.ts:1182-1188`).
+Gateway's own limits answer 429. In chat a provider 409 or 429 is
+`upstream_error` (`getFinishReasonFromError`), so the gateway retries and falls
+back; with nothing left, non-streaming chat answers 500 or 502 "All provider
+attempts failed", and streaming chat sends an SSE `error` event. That is
+intended. A request pinned to a provider we switched off (cap of 0) is our
+failure too: 5xx naming the pin (`pinned-provider-error.ts`), never a 429.
+Exception: a blocked safety identifier is `client_error` whatever the status
+(see below) and is never retried.
+
+The non-chat endpoints (moderations, embeddings, speech, transcriptions, OCR,
+rerank, search, decisions) rotate to the provider's other keys, then pass the
+terminal upstream answer through `providerAccountErrorResponse`
+(`lib/provider-account-errors.ts`). On a platform key anything classed
+`gateway_error` or `upstream_error` answers 5xx with neutral text (4xx becomes
+502); a client error that mentions keys, billing or projects keeps its status
+but loses the text. On a customer's own key an account error is a 502 with the
+provider's text. Real client errors pass through, as does a 403 for a raw voice
+id the customer sent. `Retry-After` on the 502 means throttled: the batch worker
+requeues without counting the attempt, so keep it off other 502s.
+`x-should-retry: false` stops pointless SDK retries. New endpoints call the
+helper the same way. Not yet aligned: chat, which still returns the provider's
+text on platform keys.
+
+`/v1/videos` does the same once key rotation and provider fallback are
+exhausted. `fetchUpstreamJson` throws `UpstreamVideoError` with the upstream
+headers and raw body, also for an error inside an HTTP 200; a provider with its
+own shape for those passes a reader (`readMinimaxVideoError`). The route writes
+the log row itself, because the rejection log skips 5xx answers. Fal and Kling
+preview submissions rotate only on 401, 403 or our own key cap, since any other
+failure may already be charged.
+
+`inspectImmediateStreamingProviderError` holds a stream (up to 4 MB) until its
+first event the client can read, so an earlier error still retries. An event
+type that `transformStreamingToOpenai` turns into nothing readable belongs in
+`isHiddenStreamEvent`; text, visible reasoning, refusals, tool calls and encrypted
+reasoning release the stream and make later errors final. So do an opened message
+item and a role-only chat-completions chunk, although they carry no text yet.
+When the client leaves a held stream that reported usage or started a response,
+the held events replay into the normal parser and bill there;
+`respondCanceledStreaming` only estimates the prompt.
+
+A canceled stream bills the provider's latest output count plus an estimate of
+the output delivered after it (`canceledStreamOutputTokens`), never the larger of
+the count and an estimate of everything: some providers send a running count.
+Record a count only after the event's own output is added. Anthropic's
+`message_start` count covers no output, so there the larger of the two is billed;
+every other early count (hidden reasoning) is real. A 0 is no count, and a count
+of reasoning alone covers no text. The reported prompt and cache tokens apply in
+every case.
+
+A job that fails after submission gets its `error` from the worker
+(`clientFacingVideoJobError` in `apps/worker/src/services/video-jobs.ts`). On a
+platform key the provider's text survives, without `details`, only when a code or
+a moderation block says the request was refused (`platformVideoJobError`);
+everything else, unknown codes and wording included, becomes the neutral text. A
+provider with its own codes needs them mapped there, or its request errors read
+as neutral. The provider's answer stays in `upstreamStatusResponse` and on the
+log row.
 
 Generic 4xx wording such as "X is not supported for this model" or
 `unsupported_content_type` stays a client error: users sending wrong requests
@@ -99,11 +186,36 @@ normalized by `toEuContentFilterSettings`: only the in-cluster internal
 classifier runs, with no shadows, image moderation, flagged payload copies or
 stored fingerprints; the OpenAI and Jev call sites refuse in EU mode.
 
+`blockGroups` (`csam`, `sexual`, `cyber`; null blocks every violation) and
+`additionalBlockGroups` select what blocks. Names and groups map in
+`packages/shared/src/content-filter.ts`; the admin form builds its hints from
+it. Internal rule names stay in that mapping, never in the form, tests or docs.
+Never move a name into another group: that changes what stored settings
+block. Add new groups only to `CONTENT_FILTER_ADDITIONAL_BLOCK_GROUPS`, stored
+under their own keys (`additionalBlockGroups`, `matchedAdditionalGroups`),
+because older pods reject an unknown value in the original ones. They never
+feed payload preservation, the fallback or the customer message.
+
+The three provider lists match by plain id, so ids outside the catalogue work.
+A stored id leaves a list only through `providerEdits.<list>.remove`; without
+`providerEdits`, a whole list that lacks a stored id answers 409. Every save writes a
+`content_filter_settings.update` entry to `platform_audit_log`.
+
 Shadow classifiers (`shadowClassifiers` setting) score the same requests
-detached from the client and never block or delay a request; the log row waits
-for them. Their verdicts land in the evaluation's `shadows` and in the hourly
+detached from the client and, the fallback below aside, never block or delay a
+request; the log row waits for them. Their verdicts land in the evaluation's `shadows` and in the hourly
 stats under role `shadow`. Compare classifiers by grouping on `classifier`,
-not role.
+not role, and leave out role `fallback`.
+
+`decidingFailureFallback` (`off` | `monitor` | `enforce`) lets the first shadow
+with a verdict decide when the deciding classifier left the text without one
+(`chat/tools/content-filter-fallback.ts`). It lands in `evaluation.fallback`;
+the evaluation's own `violation` and `action` stay the deciding classifier's,
+so check a block with `isContentFilterBlocked`, never `action`. It reads text
+scores only and must not feed child-safety review, suspension, child-safety
+stats or the low-trust image gate. Hourly stats count it under role `fallback`,
+on top of the same verdict's `shadow` row; flagged payloads store it as
+classifier `fallback:<name>` (`parsePayloadClassifier`).
 
 With `preserveFlaggedPayloads` on, a deciding verdict matching a `preserveFlaggedGroups` group (default `csam`, `sexual`; only `csam` under ZDR; Enterprise
 orgs only with `preserveFlaggedPayloadsEnterprise`, since their agreements
@@ -131,12 +243,21 @@ the verdict, and `applyLowTrustImageGate` marks the deciding evaluation blocked
 
 Every classifier fails open. OpenAI moderation retries a network error or 5xx
 once, and a 429 twice on another key when one exists, logging retried attempts
-at `warn`. Final failures log at `contentFilterErrorLogLevel`: `warn` for a 4xx
+at `warn`; a rejected internal-only key is swapped once. Final failures log at `contentFilterErrorLogLevel`: `warn` for a 4xx
 other than 401/403, else `error`. Each moderation call rotates over every
 managed OpenAI key (`rotateEveryCall`), whatever its selection strategy; text
 verdicts are cached per chunk in Redis
 (`apps/gateway/src/chat/tools/moderation-cache.ts`),
 keyed by an org-scoped HMAC, never the text.
+
+The env filter, the deciding check and the shadows of a request share one OpenAI
+call per image and its result (`chat/tools/shared-image-moderation.ts`), each on
+its own signal and budget. The deciding check and the shadows share a failure
+too. An image the env filter failed on goes out once more for the checks after
+it: they get `withoutFailedImages(imageModeration)`. Pass the request's
+`imageModeration` to a new check that reads images; never keep it past the
+request. A model fallback hop or follow-up search round is its own chat request
+and moderates again.
 
 ## Logging, streaming, shutdown
 

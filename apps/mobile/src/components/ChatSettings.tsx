@@ -1,36 +1,30 @@
 import { useState } from "react";
-import { Modal, Switch, Text, View } from "react-native";
+import { Text, View } from "react-native";
 
-import { Choice } from "@/components/Choice";
 import {
-	colors,
 	Button,
+	ChoiceChip,
 	ErrorNotice,
 	Field,
-	Screen,
+	ListRow,
+	ListSection,
+	Sheet,
 	styles,
+	SwitchRow,
 } from "@/components/ui";
 import {
 	chatSettingsFromFields,
 	defaultChatSettings,
+	effortLabels,
 	reasoningEfforts,
 	usePreferences,
 } from "@/lib/preferences";
 
 import type { ChatSettings as ChatSettingsValue } from "@/lib/preferences";
 
-interface SettingsProps {
-	onClose: () => void;
-	webSearch?: boolean;
-	onSaved?: (settings: ChatSettingsValue) => void;
-}
-
-function SettingsForm({ onClose, webSearch, onSaved }: SettingsProps) {
+function SettingsForm({ onClose }: { onClose: () => void }) {
 	const preferences = usePreferences();
-	const initial = {
-		...(preferences.data?.chat ?? defaultChatSettings),
-		...(webSearch !== undefined && { webSearch }),
-	};
+	const initial = preferences.data?.chat ?? defaultChatSettings;
 	const [draft, setDraft] = useState(initial);
 	const [temperature, setTemperature] = useState(
 		initial.temperature?.toString() ?? "",
@@ -39,16 +33,13 @@ function SettingsForm({ onClose, webSearch, onSaved }: SettingsProps) {
 		initial.maxTokens?.toString() ?? "",
 	);
 	const [error, setError] = useState<unknown>();
+	const save = (settings: ChatSettingsValue) => {
+		preferences.save.mutate(settings, { onSuccess: onClose });
+	};
 	const submit = () => {
 		setError(undefined);
 		try {
-			const settings = chatSettingsFromFields(draft, temperature, maxTokens);
-			preferences.save.mutate(settings, {
-				onSuccess: () => {
-					onSaved?.(settings);
-					onClose();
-				},
-			});
+			save(chatSettingsFromFields(draft, temperature, maxTokens));
 		} catch {
 			setError(
 				new Error(
@@ -58,49 +49,63 @@ function SettingsForm({ onClose, webSearch, onSaved }: SettingsProps) {
 		}
 	};
 	return (
-		<Screen fullScreen>
-			<Text style={styles.title}>Chat settings</Text>
+		<>
+			<Text style={styles.muted}>
+				Used for every new message on this device until you sign out. What a
+				model supports depends on the model.
+			</Text>
 			<Field
 				label="System instructions"
 				value={draft.systemPrompt}
 				onChangeText={(systemPrompt) => setDraft({ ...draft, systemPrompt })}
+				placeholder="How should replies sound? What should they always know?"
 				multiline
-				style={{ minHeight: 110 }}
+				style={{ minHeight: 120 }}
 			/>
-			<Field
-				label="Temperature"
-				value={temperature}
-				onChangeText={setTemperature}
-				placeholder="Model default"
-				keyboardType="decimal-pad"
-			/>
-			<Field
-				label="Maximum output tokens"
-				value={maxTokens}
-				onChangeText={setMaxTokens}
-				placeholder="Model default"
-				keyboardType="number-pad"
-			/>
-			<Choice
-				label="Reasoning effort"
-				value={draft.reasoningEffort}
-				options={reasoningEfforts}
-				onChange={(reasoningEffort) => setDraft({ ...draft, reasoningEffort })}
-			/>
-			<View style={styles.row}>
-				<Text style={[styles.body, { flex: 1 }]}>Search the web</Text>
-				<Switch
-					trackColor={{ false: colors.subtle, true: colors.accent }}
+			<ListSection>
+				<SwitchRow
+					icon="globe"
+					title="Search the web"
 					testID="web-search-switch"
-					accessibilityLabel="Search the web"
 					value={draft.webSearch}
 					onValueChange={(webSearch) => setDraft({ ...draft, webSearch })}
 				/>
+				<ListRow
+					icon="brain"
+					title="Reasoning effort"
+					trailing={
+						<ChoiceChip
+							label="Reasoning effort"
+							value={draft.reasoningEffort}
+							options={reasoningEfforts}
+							format={(effort) => effortLabels[effort]}
+							onChange={(reasoningEffort) =>
+								setDraft({ ...draft, reasoningEffort })
+							}
+						/>
+					}
+				/>
+			</ListSection>
+			<View style={{ flexDirection: "row", gap: 12 }}>
+				<View style={{ flex: 1 }}>
+					<Field
+						label="Temperature"
+						value={temperature}
+						onChangeText={setTemperature}
+						placeholder="Default"
+						keyboardType="decimal-pad"
+					/>
+				</View>
+				<View style={{ flex: 1 }}>
+					<Field
+						label="Maximum output tokens"
+						value={maxTokens}
+						onChangeText={setMaxTokens}
+						placeholder="Default"
+						keyboardType="number-pad"
+					/>
+				</View>
 			</View>
-			<Text style={styles.muted}>
-				Available settings depend on the selected model. These preferences are
-				saved on this device until you sign out.
-			</Text>
 			<ErrorNotice
 				error={error ?? preferences.error ?? preferences.save.error}
 			/>
@@ -111,52 +116,27 @@ function SettingsForm({ onClose, webSearch, onSaved }: SettingsProps) {
 			/>
 			<Button
 				title="Reset settings"
-				secondary
-				busy={preferences.save.isPending}
+				quiet
+				disabled={preferences.save.isPending}
 				onPress={() => {
 					setError(undefined);
-					preferences.save.mutate(defaultChatSettings, {
-						onSuccess: () => {
-							onSaved?.(defaultChatSettings);
-							onClose();
-						},
-					});
+					save(defaultChatSettings);
 				}}
 			/>
-			<Button title="Cancel" secondary onPress={onClose} />
-		</Screen>
+		</>
 	);
 }
 
 export function ChatSettings({
-	webSearch,
-	onSaved,
-}: Omit<SettingsProps, "onClose">) {
-	const [open, setOpen] = useState(false);
-	const preferences = usePreferences();
+	visible,
+	onClose,
+}: {
+	visible: boolean;
+	onClose: () => void;
+}) {
 	return (
-		<>
-			<Button
-				title="Chat settings"
-				secondary
-				disabled={preferences.isPending}
-				onPress={() => setOpen(true)}
-			/>
-			<ErrorNotice error={preferences.error} />
-			<Modal
-				visible={open}
-				animationType="slide"
-				presentationStyle="pageSheet"
-				onRequestClose={() => setOpen(false)}
-			>
-				{open && (
-					<SettingsForm
-						webSearch={webSearch}
-						onSaved={onSaved}
-						onClose={() => setOpen(false)}
-					/>
-				)}
-			</Modal>
-		</>
+		<Sheet visible={visible} title="Chat settings" onClose={onClose}>
+			<SettingsForm onClose={onClose} />
+		</Sheet>
 	);
 }

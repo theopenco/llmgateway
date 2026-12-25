@@ -66,6 +66,9 @@ const STUCK_BATCH_AFTER_MS = 30 * 60 * 1000;
 // retry cannot charge twice. Any other 500 may follow a billed call.
 const RETRYABLE_STATUSES = new Set([502, 503, 504]);
 const RETRYABLE_500_CODE = "upstream_error";
+// A 502 with Retry-After is a provider rate limit or a provider account out of
+// funds: throttled, not failed.
+const PROVIDER_THROTTLED_STATUS = 502;
 // Rejected before any work: rate limits, overloaded pods and empty balances.
 const THROTTLED_STATUSES = new Set([402, 429, 529]);
 const USAGE_LIMIT_ERROR_CODES = new Set([
@@ -787,16 +790,21 @@ export async function executeBatchRequest(
 		(status === 401 || status === 403) &&
 		code !== null &&
 		USAGE_LIMIT_ERROR_CODES.has(code);
-	if (THROTTLED_STATUSES.has(status) || usageLimited) {
+	const providerThrottled =
+		status === PROVIDER_THROTTLED_STATUS && response.headers.has("retry-after");
+	if (THROTTLED_STATUSES.has(status) || usageLimited || providerThrottled) {
 		// Rejected before any work, so not billed and not counted as an attempt.
 		// The request waits until the limit resets or credits are added, within
 		// the completion window.
+		let delayMs = usageLimited ? USAGE_LIMIT_DELAY_MS : retryAfterMs(response);
+		if (providerThrottled) {
+			// The header is tuned for interactive clients; a batch can wait longer.
+			delayMs = Math.max(delayMs, THROTTLE_DELAY_MS);
+		}
 		await settleRequest(request, {
 			status: "pending",
 			attempts: Math.max(request.attempts - 1, 0),
-			nextAttemptAt: withJitter(
-				usageLimited ? USAGE_LIMIT_DELAY_MS : retryAfterMs(response),
-			),
+			nextAttemptAt: withJitter(delayMs),
 		});
 		return;
 	}

@@ -496,7 +496,7 @@ function formatPerSecondPrice(
 ): string {
 	const label = formatPerSecondPriceLabel(perSecondPrice, discount);
 	if (label) {
-		return `${label.value}/sec`;
+		return `${label}/sec`;
 	}
 	const first = effectiveUnitPrice(Object.values(perSecondPrice)[0], discount);
 	return first !== null ? `${formatPerUnitPrice(first)}/sec` : "Unknown";

@@ -7,7 +7,7 @@ import {
 } from "@llmgateway/shared/url-safety-node";
 
 import { fetchNoRedirect } from "./fetch-no-redirect.js";
-import { imageFormatFromBase64, imageMimeType } from "./image-format.js";
+import { sniffRasterImageMimeType } from "./image-format.js";
 import { parseDataUrl } from "./parse-data-url.js";
 import { RequestError } from "./request-error.js";
 
@@ -16,14 +16,6 @@ const GENERIC_BINARY_TYPES = new Set([
 	"application/octet-stream",
 	"binary/octet-stream",
 ]);
-
-// Raster formats only: an SVG served as a generic binary is not trusted as an image.
-function sniffRasterImageMimeType(bytes: Buffer): string | undefined {
-	const format = imageFormatFromBase64(
-		bytes.subarray(0, 12).toString("base64"),
-	);
-	return format && format !== "svg" ? imageMimeType(format) : undefined;
-}
 
 const DEFAULT_IMAGE_FETCH_TIMEOUT_MS = 15_000;
 const MAX_IMAGE_FETCH_TIMEOUT_MS = 2_147_483_647;
@@ -71,12 +63,13 @@ function getImageSizeErrorMessage(
 	// Round the reported size up: `toFixed` alone rounds a 1,048,577-byte image
 	// down onto its own 1MB limit, printing "1.0MB exceeds your limit of 1MB".
 	const reportedSizeMB = (Math.ceil(actualSizeMB * 10) / 10).toFixed(1);
+	const reportedLimitMB = Math.floor(maxSizeMB * 10) / 10;
 
 	// Callers without plan context (the fixed per-endpoint caps on image/video
 	// inputs) must not claim the cap is the org's plan limit, or upsell a plan
 	// the org may already be on.
 	if (!userPlan) {
-		return `Image size (${reportedSizeMB}MB) exceeds the ${maxSizeMB}MB limit for image inputs.`;
+		return `Image size (${reportedSizeMB}MB) exceeds the ${reportedLimitMB}MB limit for image inputs.`;
 	}
 
 	let message = `Image size (${reportedSizeMB}MB) exceeds your current limit of ${maxSizeMB}MB.`;

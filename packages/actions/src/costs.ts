@@ -20,6 +20,7 @@ import {
 	estimateTokensFromText,
 } from "@llmgateway/shared";
 
+import { fromGoogleImageSize } from "./google-image-size.js";
 import {
 	mapFalImageResolution,
 	mapXaiImageQuality,
@@ -249,6 +250,31 @@ function getPricingForTokenCount(
 		tierName: tier.name,
 		pricingPeriod: tierPricing.pricingPeriod,
 	};
+}
+
+/**
+ * Resolves the value for an image size from a resolution-keyed map, falling
+ * back to the "default" key. Own-property lookups only: the size is
+ * caller-controlled, so keys like "constructor" must not resolve to inherited
+ * Object.prototype members.
+ */
+export function resolveByResolution<T>(
+	byResolution: Record<string, T> | undefined,
+	size: string | undefined,
+): T | undefined {
+	if (!byResolution) {
+		return undefined;
+	}
+	const own = (key: string) =>
+		Object.hasOwn(byResolution, key) ? byResolution[key] : undefined;
+	// Tier keys are uppercase ("2K"); requests may send "2k". Only Google's
+	// tables have the tier its "512" names.
+	return (
+		own(size ?? "default") ??
+		(size ? own(size.toUpperCase()) : undefined) ??
+		(size ? own(fromGoogleImageSize(size)) : undefined) ??
+		own("default")
+	);
 }
 
 /**
@@ -637,27 +663,6 @@ export async function calculateCosts(
 	const tokenDiscountMultiplier = discountMultiplier.times(
 		serviceTierMultiplier,
 	);
-
-	// Resolve the value for the given imageSize from a resolution-keyed map,
-	// falling back to the "default" key. Own-property lookups only: imageSize
-	// is caller-controlled, so keys like "constructor" must not resolve to
-	// inherited Object.prototype members.
-	function resolveByResolution<T>(
-		byResolution: Record<string, T> | undefined,
-		size: string | undefined,
-	): T | undefined {
-		if (!byResolution) {
-			return undefined;
-		}
-		const own = (key: string) =>
-			Object.hasOwn(byResolution, key) ? byResolution[key] : undefined;
-		// Tier keys are uppercase ("2K"); requests may send "2k".
-		return (
-			own(size ?? "default") ??
-			(size ? own(size.toUpperCase()) : undefined) ??
-			own("default")
-		);
-	}
 
 	// Prices a `WIDTHxHEIGHT` size by the first pixel-area band that fits it.
 	function resolvePerImagePriceByPixels(

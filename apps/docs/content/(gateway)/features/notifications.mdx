@@ -1,6 +1,6 @@
 ---
 title: Notifications
-description: Receive budget, model retirement, price change, provider health, compliance, and organization limit alerts
+description: Receive budget, credit balance, model retirement, price change, provider health, compliance, and organization limit alerts
 icon: Bell
 ---
 
@@ -16,7 +16,7 @@ Open the **Notifications** bell in the dashboard header, then select **Notificat
 | Compliance: downgrades       | A provider, or a watched model, stops meeting your organization's compliance policy.                                                                                              |
 | Organization limits          | A seat or API key limit blocks directory sync (SCIM), an SSO sign-in, an invite, or a new API key. Sent to owners and admins.                                                     |
 
-Organization limit alerts are sent at most once per day for each kind of limit; rejected directory sync pushes are also listed in the [audit log](/features/audit-logs). Budget alerts repeat for each new recurring period, or when you change the limit or alert threshold. Unlimited keys do not trigger budget warnings. Each scheduled model retirement is announced once; ongoing provider issues produce at most one alert per day per affected model mapping (model, provider and region) and project, or per accessible key for developers.
+Organization limit alerts are sent at most once per day for each kind of limit; rejected directory sync pushes are also listed in the [audit log](/features/audit-logs). Budget alerts repeat for each new recurring period, or when you change the limit or alert threshold. Unlimited keys do not trigger budget warnings. Each scheduled model retirement is announced once, and providers and projects affected by the same retirement are grouped into one alert per model and date; ongoing provider issues produce at most one alert per day per affected model mapping (model, provider and region) and project, or per accessible key for developers.
 
 ### Provider issue settings
 
@@ -45,5 +45,9 @@ Provider alerts require at least 20 non-cached, non-client-error requests and an
 Every other notification follows your existing project permissions. Developers receive alerts only for their own keys in assigned projects. Removed project access also removes those alerts from the inbox and prevents pending email delivery.
 
 The inbox shows your 50 most recent in-app alerts. Open an alert to follow its action, or select **Mark all as read** to clear the unread indicator. Turn off a channel in notification settings to stop future delivery through it.
+
+### Credit balance alerts
+
+Organization owners and admins can set up to five dollar thresholds under **Billing → Credit Balance Alerts**, for example $5,000 and $2,000. A threshold emails once when usage takes the credit balance below it, and again only after the balance has gone back above it, whether through a card top-up, auto top-up, manual or invoiced credits, or a gift. A failed email is retried twice, about a second apart. If it failed for every recipient, it is sent again with the next usage; a recipient whose three tries all failed while another recipient received the alert does not get that alert. Self-hosted: apply database migrations before starting the new worker, since credit deduction reads the alert thresholds. A threshold saved while the balance is already below it waits until the balance is back above it. Recipients can be the billing email or members with a verified email; with none selected, alerts go to the billing email. As with every organization email, nothing is sent until an owner has verified their email. Thresholds fire whether or not auto top-up is on, and replace the percentage-of-last-top-up reminders for that organization. Organizations without thresholds keep those reminders, now also based on manually credited payments. Every recipient's **Credit balance reminders** email preference and unsubscribe link apply.
 
 Alerts of the same type that are ready to email together, such as several retirements found right after you turn an alert on, arrive as one email listing each of them. Every alert email links to unsubscribe from that alert type and to your notification settings.

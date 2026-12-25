@@ -1,8 +1,11 @@
 import { HTTPException } from "hono/http-exception";
 
 import {
+	isVideoHashStoreActive,
+	recordVideoHashes,
+} from "@/chat/tools/video-hash-store.js";
+import {
 	isVideoSafetyActive,
-	readVideoBody,
 	startVideoSafetyScan,
 } from "@/chat/tools/video-safety.js";
 import {
@@ -39,6 +42,7 @@ export interface ScreenedVideoJob {
 	requestId: string;
 	model: string;
 	usedProvider: string;
+	prompt: string;
 }
 
 const DAY_SECONDS = 24 * 60 * 60;
@@ -155,6 +159,64 @@ export async function isGeneratedVideoBlocked(
 	return (await readResult(job.id)) === "block";
 }
 
+function jobContext(job: ScreenedVideoJob) {
+	return {
+		requestId: job.requestId,
+		organizationId: job.organizationId,
+		projectId: job.projectId,
+		apiKeyId: job.apiKeyId,
+	};
+}
+
+/**
+ * With "store video hashes" on, records the hashes of a generated video the
+ * first time its content is served. The file is read a second time in the
+ * background: a download can be ranged or cut short.
+ */
+async function recordGeneratedVideoHashes(
+	job: ScreenedVideoJob,
+	open: (signal: AbortSignal) => Promise<Response>,
+): Promise<void> {
+	const settings = await getContentFilterSettings();
+	if (job.status !== "completed" || !settings.storeVideoHashes) {
+		return;
+	}
+	const organization = await findOrganizationCachedById(job.organizationId);
+	// Zero data retention rejects video requests.
+	const store = { settings, organization, zeroDataRetention: false };
+	if (!organization || !isVideoHashStoreActive({ ...store, organization })) {
+		return;
+	}
+	try {
+		const first = await withRedisTimeout(
+			redisClient.set(
+				`video-hash:output:${job.id}`,
+				"1",
+				"EX",
+				RESULT_TTL_SECONDS,
+				"NX",
+			),
+		);
+		if (first === null) {
+			return;
+		}
+	} catch (error) {
+		// Unknown counts as not recorded: a second row is harmless.
+		logger.warn("Failed to claim a generated video's hashing", {
+			videoJobId: job.id,
+			error: toError(error),
+		});
+	}
+	recordVideoHashes({
+		...store,
+		organization,
+		videos: [{ index: 0, open }],
+		direction: "output",
+		endpoint: "videos",
+		context: jobContext(job),
+	});
+}
+
 function startScreening(
 	job: ScreenedVideoJob,
 	settings: ContentFilterSettings,
@@ -162,33 +224,12 @@ function startScreening(
 	loadContent: (signal: AbortSignal) => Promise<Response>,
 ): Promise<ScreeningResult> | null {
 	const started = startVideoSafetyScan({
-		videos: [
-			{
-				index: 0,
-				load: async (maxBytes, signal) => {
-					const response = await loadContent(signal);
-					if (!response.ok) {
-						await response.body?.cancel();
-						throw new Error(`Video content returned ${response.status}`);
-					}
-					return {
-						bytes: await readVideoBody(response, maxBytes, signal),
-						mimeType:
-							response.headers.get("content-type")?.split(";")[0]?.trim() ||
-							null,
-					};
-				},
-			},
-		],
+		videos: [{ index: 0, open: loadContent }],
 		direction: "output",
+		preserveMessages: [{ role: "user", content: job.prompt }],
 		settings,
 		organization,
-		context: {
-			requestId: job.requestId,
-			organizationId: job.organizationId,
-			projectId: job.projectId,
-			apiKeyId: job.apiKeyId,
-		},
+		context: jobContext(job),
 		// Zero data retention rejects video requests.
 		origin: { endpoint: "videos", model: job.model, zeroDataRetention: false },
 		provider: job.usedProvider,
@@ -227,6 +268,13 @@ export async function screenGeneratedVideo(
 	/** The full video, as the content endpoint would serve it. */
 	loadContent: (signal: AbortSignal) => Promise<Response>,
 ): Promise<void> {
+	void trackPendingWork(
+		recordGeneratedVideoHashes(job, loadContent).catch((error: unknown) => {
+			logger.error("Failed to record generated video hashes", toError(error), {
+				videoJobId: job.id,
+			});
+		}),
+	);
 	const policy = await screeningPolicy(job);
 	if (!policy) {
 		return;

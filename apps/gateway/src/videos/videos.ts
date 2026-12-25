@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 
 import { createRoute, OpenAPIHono, z } from "@hono/zod-openapi";
+import { Decimal } from "decimal.js";
 import { HTTPException } from "hono/http-exception";
 
 import { isContentFilterClassifierCompliant } from "@/chat/tools/content-filter-classifier.js";
@@ -19,6 +20,7 @@ import {
 } from "@/chat/tools/resolve-provider-context.js";
 import {
 	getErrorType,
+	isRetryableErrorType,
 	selectNextProvider,
 	shouldRetryAlternateKey,
 	shouldRetryRequest,
@@ -26,11 +28,13 @@ import {
 } from "@/chat/tools/retry-with-fallback.js";
 import { startTieredContentFilter } from "@/chat/tools/run-tiered-content-filter.js";
 import {
-	getContentFilterBlockMessage,
+	getContentFilterEvaluationMessage,
+	isContentFilterBlocked,
 	resolveTieredContentFilterPlan,
 	getContentFilterScoreThresholds,
 	type TieredContentFilterPlan,
 } from "@/chat/tools/tiered-content-filter.js";
+import { recordVideoHashes } from "@/chat/tools/video-hash-store.js";
 import {
 	isVideoSafetyActive,
 	startVideoSafetyScan,
@@ -77,9 +81,14 @@ import { parseApiToken } from "@/lib/extract-api-token.js";
 import { fetchProvider, fetchProviderIssuedUrl } from "@/lib/fetch-provider.js";
 import { getAuthenticatedReadAccess } from "@/lib/gateway-read-access.js";
 import { validateRequestModelAccess } from "@/lib/iam.js";
-import { recordProviderKeyUsageById } from "@/lib/logs.js";
+import { getLogErrorCategory } from "@/lib/log-error-category.js";
+import {
+	getUnifiedFinishReason,
+	recordProviderKeyUsageById,
+} from "@/lib/logs.js";
 import { assertOrganizationUsable } from "@/lib/organization-access.js";
 import { trackPendingWork } from "@/lib/pending-work.js";
+import { providerAccountErrorResponse } from "@/lib/provider-account-errors.js";
 import {
 	getRateLimitedProviderKeys,
 	ProviderKeyRateLimitError,
@@ -101,10 +110,17 @@ import {
 	getClientSafetyIdentifierParams,
 } from "@/lib/safety-identifier.js";
 import { assertSpendLimit, recordSpend } from "@/lib/spend-limit.js";
-import { clientFacingUpstreamErrorMessage } from "@/lib/stealth-provider-errors.js";
+import { getWalletHeldUsd } from "@/lib/spend-reservation.js";
+import {
+	canonicalStatusText,
+	clientFacingUpstreamErrorMessage,
+	redactErrorDetails,
+	shouldRedactProviderError,
+} from "@/lib/stealth-provider-errors.js";
 import {
 	releaseVideoSubmission,
 	reserveVideoSubmission,
+	VIDEO_SUBMISSION_TTL_SECONDS,
 } from "@/lib/video-submission-reservation.js";
 import {
 	isGeneratedVideoBlocked,
@@ -137,6 +153,8 @@ import {
 	matchesVideoCredential,
 	videoEnvSources,
 	storedVideoEnvSources,
+	finishWalletVideo,
+	holdWalletVideo,
 	markOrgRequestActivity,
 	recordVideoJobSpend,
 } from "@llmgateway/actions";
@@ -147,6 +165,7 @@ import {
 	db,
 	eq,
 	findManagedProviderKeyById,
+	fitLogColumns,
 	getTableName,
 	gt,
 	isNull,
@@ -156,6 +175,7 @@ import {
 	UnifiedFinishReason,
 	type GatewayContentFilterEvaluation,
 	type InferSelectModel,
+	type LogInsertData,
 	or,
 	providerKeyAllowsModel,
 } from "@llmgateway/db";
@@ -179,8 +199,12 @@ import {
 	type ContentFilterClassifier,
 	GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE,
 	getVideoProxyRedisKey,
+	isCappedOrg,
 	isContentFilterErrorText,
+	isSpendCapEnabled,
+	toStorableRow,
 	VIDEO_PROXY_REDIS_TTL_SECONDS,
+	VIDEO_WALLET_DEBIT_PENDING_KEY,
 } from "@llmgateway/shared";
 import { getClientIpFromRequest } from "@llmgateway/shared/client-ip";
 import {
@@ -191,6 +215,7 @@ import {
 	parseGcsUri,
 } from "@llmgateway/shared/gcs";
 import { readImageInfo } from "@llmgateway/shared/image-dimensions";
+import { classifyMinimaxError } from "@llmgateway/shared/provider-errors";
 import {
 	assertSafeUserContentUrl,
 	HostResolutionError,
@@ -215,6 +240,7 @@ import type { ServerTypes } from "@/vars.js";
 import type { ResolvedRoutingConfig } from "@llmgateway/shared/routing-config";
 import type { RoutingCredentialSource } from "@llmgateway/shared/routing-telemetry";
 import type { Context } from "hono";
+import type { ContentfulStatusCode } from "hono/utils/http-status";
 
 function createProviderDiscountResolver(organizationId: string) {
 	return async (
@@ -635,6 +661,9 @@ const videoSourceVideoInputSchema = z
 		},
 	});
 
+const MAX_CALLBACK_FIELD_LENGTH = 8192;
+const callbackFieldTooLong = `Must be at most ${MAX_CALLBACK_FIELD_LENGTH} characters`;
+
 const createVideoRequestSchema = z
 	.object({
 		model: z.string().default("veo-3.1-generate-preview").openapi({
@@ -653,16 +682,26 @@ const createVideoRequestSchema = z
 				"Output resolution in OpenAI widthxheight format. Supported values depend on the selected model. Defaults to 1280x720 or the closest supported landscape size. Kling 4.5 Preview defaults to 1920x1080, or 848x480 for a draft.",
 			example: "1280x720",
 		}),
-		callback_url: z.string().url().optional().openapi({
-			description:
-				"LLMGateway extension. When set, a signed webhook is delivered after the job reaches a terminal state.",
-			example: "https://example.com/webhooks/video",
-		}),
-		callback_secret: z.string().min(1).optional().openapi({
-			description:
-				"LLMGateway extension. Shared secret used to sign webhook deliveries with HMAC-SHA256.",
-			example: "whsec_test_secret",
-		}),
+		callback_url: z
+			.string()
+			.max(MAX_CALLBACK_FIELD_LENGTH, callbackFieldTooLong)
+			.url()
+			.optional()
+			.openapi({
+				description:
+					"LLMGateway extension. When set, a signed webhook is delivered after the job reaches a terminal state.",
+				example: "https://example.com/webhooks/video",
+			}),
+		callback_secret: z
+			.string()
+			.min(1)
+			.max(MAX_CALLBACK_FIELD_LENGTH, callbackFieldTooLong)
+			.optional()
+			.openapi({
+				description:
+					"LLMGateway extension. Shared secret used to sign webhook deliveries with HMAC-SHA256.",
+				example: "whsec_test_secret",
+			}),
 		input_reference: z
 			.union([videoImageInputSchema, videoReferenceImagesSchema])
 			.optional()
@@ -1305,15 +1344,17 @@ function estimateVideoSpendUsd(
 }
 
 // Reservations of jobs the worker has not finalized yet still count against
-// the org's credits (the job row is the reservation: finalization stamps
-// logId). Bounded to the worker's job lifetime so a stuck row cannot block an
-// org forever.
+// the credits of their payer, the org or an end-user wallet (the job row is the
+// reservation: finalization stamps logId). Bounded to the worker's job lifetime
+// so a stuck row cannot block a payer forever.
 const PENDING_VIDEO_RESERVATION_WINDOW_MS = 2 * 60 * 60 * 1000;
 
 async function getPendingVideoReservationUsd(
+	database: Pick<typeof db, "select">,
 	organizationId: string,
+	walletId: string | undefined,
 ): Promise<number> {
-	const [row] = await db
+	const [row] = await database
 		.select({
 			total: sql<string>`coalesce(sum((${tables.videoJob.upstreamCreateResponse} ->> 'llmgateway_reserved_spend_usd')::numeric), 0)`,
 		})
@@ -1323,7 +1364,9 @@ async function getPendingVideoReservationUsd(
 				eq(tables.videoJob.organizationId, organizationId),
 				eq(tables.videoJob.usedMode, "credits"),
 				isNull(tables.videoJob.logId),
-				isNull(tables.videoJob.endCustomerWalletId),
+				walletId
+					? eq(tables.videoJob.endCustomerWalletId, walletId)
+					: isNull(tables.videoJob.endCustomerWalletId),
 				or(
 					gt(
 						tables.videoJob.createdAt,
@@ -1343,6 +1386,42 @@ async function getPendingVideoReservationUsd(
 	return Number(row?.total ?? 0) || 0;
 }
 
+/**
+ * The wallet's balance less the finished videos it has not paid for yet: the
+ * worker debits it a moment after it finalizes a job. Its other requests hold
+ * `otherHoldsUsd`, read before, so a debit in between is never missed.
+ */
+async function getAvailableWalletUsd(
+	database: Pick<typeof db, "select">,
+	wallet: { id: string; projectId: string },
+	otherHoldsUsd: Decimal,
+): Promise<string> {
+	const heldUsd = sql`${tables.videoJob.upstreamCreateResponse} ->> ${VIDEO_WALLET_DEBIT_PENDING_KEY}`;
+	const [finished] = await database
+		.select({ total: sql<string>`coalesce(sum((${heldUsd})::numeric), 0)` })
+		.from(tables.videoJob)
+		.where(
+			and(
+				eq(tables.videoJob.projectId, wallet.projectId),
+				gt(
+					tables.videoJob.createdAt,
+					new Date(Date.now() - PENDING_VIDEO_RESERVATION_WINDOW_MS),
+				),
+				eq(tables.videoJob.endCustomerWalletId, wallet.id),
+				sql`${heldUsd} is not null`,
+			),
+		);
+	const [current] = await database
+		.select({ balance: tables.wallet.balance })
+		.from(tables.wallet)
+		.where(eq(tables.wallet.id, wallet.id))
+		.limit(1);
+	return new Decimal(current?.balance ?? 0)
+		.minus(finished.total)
+		.minus(otherHoldsUsd)
+		.toString();
+}
+
 interface VideoCreditShortfall {
 	requiredUsd: number;
 	availableUsd: number;
@@ -1350,10 +1429,8 @@ interface VideoCreditShortfall {
 }
 
 /**
- * The org must hold the job's estimated cost (never less than the flat
+ * The payer must hold the job's estimated cost (never less than the flat
  * minimum) beyond what its still-running video jobs already reserve.
- * Wallet-funded sessions bill the wallet, so they keep only the flat
- * minimum check on the org.
  */
 function getVideoCreditShortfall(
 	organization: InferSelectModel<typeof tables.organization>,
@@ -1374,13 +1451,14 @@ function formatUsd(value: number): string {
 
 function getInsufficientVideoGenerationBalanceError(
 	shortfall: VideoCreditShortfall,
+	payer: "organization" | "wallet",
 ): HTTPException {
 	const reserved =
 		shortfall.pendingUsd > 0
 			? ` after ${formatUsd(shortfall.pendingUsd)} reserved for videos still in progress`
 			: "";
 	return new HTTPException(402, {
-		message: `Video generation requires an estimated ${formatUsd(shortfall.requiredUsd)} in available credits for this request (minimum ${formatUsd(MIN_VIDEO_GENERATION_BALANCE)}), but your organization has ${formatUsd(shortfall.availableUsd)} available${reserved}. Please add credits and try again.`,
+		message: `Video generation requires an estimated ${formatUsd(shortfall.requiredUsd)} in available credits for this request (minimum ${formatUsd(MIN_VIDEO_GENERATION_BALANCE)}), but your ${payer} has ${formatUsd(shortfall.availableUsd)} available${reserved}. Please add credits and try again.`,
 	});
 }
 
@@ -3374,15 +3452,27 @@ async function getPublicVideoContentUrl(
 async function storeAcceptedVideoJob(
 	job: typeof tables.videoJob.$inferInsert & { id: string },
 ): Promise<VideoJobRecord> {
-	const insert = () => db.insert(tables.videoJob).values(job);
 	try {
-		const [created] = await insert().returning();
+		const [created] = await db
+			.insert(tables.videoJob)
+			.values(toStorableRow(job))
+			.returning();
 		return created;
 	} catch (error) {
-		if (job.usedProvider !== "atlascloud" || !isKling45Preview(job.model)) {
-			throw error;
-		}
-		const [retried] = await insert()
+		// The provider already works on the job, so it is stored without the parts
+		// that only serve debugging before the request fails.
+		logger.warn("Storing a submitted video job again without debug payload", {
+			videoJobId: job.id,
+			error: error instanceof Error ? error.message : String(error),
+		});
+		const {
+			llmgateway_raw_request: _rawRequest,
+			llmgateway_upstream_request: _upstreamRequest,
+			...upstreamCreateResponse
+		} = job.upstreamCreateResponse as Record<string, unknown>;
+		const [retried] = await db
+			.insert(tables.videoJob)
+			.values(toStorableRow({ ...job, upstreamCreateResponse }))
 			.onConflictDoNothing({ target: tables.videoJob.id })
 			.returning();
 		if (retried) {
@@ -3619,10 +3709,11 @@ async function streamVideoFromUrl(
 	signal?: AbortSignal,
 ): Promise<Response> {
 	const upstreamResponse = await fetchVideoContent(() =>
-		fetchProviderIssuedUrl(contentUrl, {
-			headers: videoRangeHeaders(requestHeaders),
-			signal,
-		}),
+		fetchProviderIssuedUrl(
+			contentUrl,
+			{ headers: videoRangeHeaders(requestHeaders), signal },
+			"unlimited",
+		),
 	);
 	return videoProxyResponse(upstreamResponse, contentType);
 }
@@ -4003,6 +4094,7 @@ async function streamDirectUpstreamVideoContent(
 					signal,
 				},
 				providerContext.tenantBaseUrl,
+				"unlimited",
 			),
 		);
 		return videoProxyResponse(downloadResponse, job.contentType);
@@ -4045,6 +4137,7 @@ async function streamDirectUpstreamVideoContent(
 			),
 		);
 		if (!retrieveResponse.ok) {
+			await retrieveResponse.body?.cancel();
 			throw new HTTPException(502, {
 				message: "Failed to retrieve MiniMax video download URL",
 			});
@@ -4061,10 +4154,11 @@ async function streamDirectUpstreamVideoContent(
 		}
 		const downloadResponse = await fetchVideoContent(() =>
 			// Presigned URL on another host: never forward the provider credential.
-			fetchProviderIssuedUrl(downloadUrl, {
-				headers: videoRangeHeaders(requestHeaders),
-				signal,
-			}),
+			fetchProviderIssuedUrl(
+				downloadUrl,
+				{ headers: videoRangeHeaders(requestHeaders), signal },
+				"unlimited",
+			),
 		);
 		return videoProxyResponse(downloadResponse, job.contentType);
 	}
@@ -4078,6 +4172,7 @@ async function streamDirectUpstreamVideoContent(
 			contentUrl,
 			{ headers, signal },
 			providerContext.tenantBaseUrl,
+			"unlimited",
 		),
 	);
 	return videoProxyResponse(upstreamResponse, job.contentType);
@@ -4128,10 +4223,129 @@ function isDebugMode(c: Context): boolean {
 // message can lose the error code that identifies the block.
 const PROVIDER_CONTENT_FILTER_CAUSE = "provider_content_filter";
 
+/** The upstream answer as received, for the terminal client error and the log. */
+interface UpstreamVideoErrorDetails {
+	statusText: string;
+	headers: Headers;
+	responseText: string;
+}
+
+/**
+ * An error a provider answered a submission with, by HTTP status or inside an
+ * HTTP 200. It keeps the upstream answer: `providerAccountErrorResponse`
+ * decides whether the customer may see the status and message.
+ */
+class UpstreamVideoError extends HTTPException {
+	public constructor(
+		status: ContentfulStatusCode,
+		public readonly upstream: UpstreamVideoErrorDetails,
+		options: { message: string; cause?: unknown },
+	) {
+		super(status, options);
+	}
+}
+
+/** An error a provider reported inside an HTTP 200. */
+interface VideoApplicationError {
+	status: ContentfulStatusCode;
+	message: string;
+	/** The provider refused the request itself, so its text stays visible. */
+	aboutRequest?: boolean;
+}
+
+function readMinimaxVideoError(
+	body: Record<string, unknown>,
+): VideoApplicationError | null {
+	const baseResp = body.base_resp as
+		{ status_code?: number; status_msg?: string } | undefined;
+	if (!baseResp || baseResp.status_code === 0) {
+		return null;
+	}
+	const code = baseResp.status_code ?? -1;
+	return {
+		...classifyMinimaxError(code),
+		message: `MiniMax video API error: ${baseResp.status_msg ?? "unknown error"} (code ${baseResp.status_code})`,
+	};
+}
+
+function getAlibabaVideoTaskId(body: Record<string, unknown>): string | null {
+	const output =
+		body.output && typeof body.output === "object"
+			? (body.output as Record<string, unknown>)
+			: null;
+	return output && typeof output.task_id === "string" ? output.task_id : null;
+}
+
+function getAlibabaErrorStatus(code: string | undefined): ContentfulStatusCode {
+	if (code === "InvalidApiKey") {
+		return 401;
+	}
+	if (code === "Arrearage") {
+		return 402;
+	}
+	return code?.startsWith("Throttling") ? 429 : 502;
+}
+
+function readAlibabaVideoError(
+	body: Record<string, unknown>,
+): VideoApplicationError | null {
+	if (getAlibabaVideoTaskId(body)) {
+		return null;
+	}
+	const message =
+		typeof body.message === "string"
+			? body.message
+			: "Alibaba video response did not include a task id";
+	const code = typeof body.code === "string" ? body.code : undefined;
+	return {
+		status: getAlibabaErrorStatus(code),
+		message: code
+			? `Alibaba video API error: ${message} (code ${code})`
+			: message,
+		aboutRequest: !!code && /^(?:InvalidParameter|DataInspection)/.test(code),
+	};
+}
+
+/**
+ * `retryErrorType` drives key rotation and provider fallback, `finishReason`
+ * the client response and the log. The parsed message alone can lose the code
+ * that identifies an account error, so the raw body is classified too.
+ */
+function classifyVideoError(error: unknown): {
+	retryErrorType: string;
+	finishReason: string;
+} {
+	if (!(error instanceof HTTPException)) {
+		return { retryErrorType: "network_error", finishReason: "network_error" };
+	}
+	if (error.cause === SAFETY_IDENTIFIER_BLOCKED_CODE) {
+		return { retryErrorType: "client_error", finishReason: "client_error" };
+	}
+	const byMessage = getFinishReasonFromError(error.status, error.message);
+	if (!(error instanceof UpstreamVideoError)) {
+		return { retryErrorType: byMessage, finishReason: byMessage };
+	}
+	const { responseText } = error.upstream;
+	const byBody = getFinishReasonFromError(error.status, responseText);
+	const retryErrorType = isRetryableErrorType(byMessage) ? byMessage : byBody;
+	// A moderation block keeps its own response, also when it came as a 5xx.
+	const contentFilter =
+		byBody === "content_filter" ||
+		(error.status >= 500 && isContentFilterErrorText(responseText));
+	return {
+		retryErrorType,
+		finishReason: contentFilter ? "content_filter" : retryErrorType,
+	};
+}
+
 async function fetchUpstreamJson(
 	url: string,
 	init: RequestInit,
 	providerContext: Pick<ProviderContext, "providerId" | "tenantBaseUrl">,
+	// Reads a provider's own way of reporting an error inside an HTTP 200.
+	readApplicationError?: (
+		body: Record<string, unknown>,
+	) => VideoApplicationError | null,
 ): Promise<Record<string, unknown>> {
 	const { providerId } = providerContext;
 	const response = await fetchProvider(
@@ -4162,7 +4376,7 @@ async function fetchUpstreamJson(
 		}
 	}
 
-	const upstreamApplicationError =
+	const upstreamApplicationError: VideoApplicationError | null =
 		typeof body.msg === "string" &&
 		body.msg.length > 0 &&
 		typeof body.code === "number" &&
@@ -4170,23 +4384,11 @@ async function fetchUpstreamJson(
 			? {
 					status:
 						body.code >= 400 && body.code <= 599
-							? (body.code as
-									| 400
-									| 401
-									| 402
-									| 403
-									| 404
-									| 409
-									| 422
-									| 429
-									| 500
-									| 502
-									| 503
-									| 504)
+							? (body.code as ContentfulStatusCode)
 							: 502,
 					message: body.msg,
 				}
-			: null;
+			: (readApplicationError?.(body) ?? null);
 
 	if (!response.ok) {
 		const rawMessage =
@@ -4208,9 +4410,13 @@ async function fetchUpstreamJson(
 			status: response.status,
 			body,
 		});
-		throw new HTTPException(
-			response.status as
-				400 | 401 | 403 | 404 | 409 | 422 | 429 | 500 | 502 | 503 | 504,
+		throw new UpstreamVideoError(
+			response.status as ContentfulStatusCode,
+			{
+				statusText: response.statusText,
+				headers: response.headers,
+				responseText: text,
+			},
 			blockedSafetyIdentifier
 				? {
 						message: SAFETY_IDENTIFIER_BLOCKED_MESSAGE,
@@ -4235,13 +4441,31 @@ async function fetchUpstreamJson(
 			status: upstreamApplicationError.status,
 			body,
 		});
-		throw new HTTPException(upstreamApplicationError.status, {
-			message: clientFacingUpstreamErrorMessage(
-				providerId,
-				upstreamApplicationError.status,
-				upstreamApplicationError.message,
-			),
-		});
+		if (upstreamApplicationError.aboutRequest) {
+			throw new HTTPException(upstreamApplicationError.status, {
+				message: upstreamApplicationError.message,
+			});
+		}
+		throw new UpstreamVideoError(
+			upstreamApplicationError.status,
+			{
+				statusText: canonicalStatusText(upstreamApplicationError.status),
+				headers: response.headers,
+				responseText: text,
+			},
+			hasBlockedSafetyIdentifierError(upstreamApplicationError.message)
+				? {
+						message: SAFETY_IDENTIFIER_BLOCKED_MESSAGE,
+						cause: SAFETY_IDENTIFIER_BLOCKED_CODE,
+					}
+				: {
+						message: clientFacingUpstreamErrorMessage(
+							providerId,
+							upstreamApplicationError.status,
+							upstreamApplicationError.message,
+						),
+					},
+		);
 	}
 
 	return body;
@@ -5402,15 +5626,8 @@ async function createMinimaxVideoJob(
 			body: JSON.stringify(upstreamRequest),
 		},
 		providerContext,
+		readMinimaxVideoError,
 	);
-
-	const baseResp = rawResponse.base_resp as
-		{ status_code?: number; status_msg?: string } | undefined;
-	if (baseResp && baseResp.status_code !== 0) {
-		throw new HTTPException(502, {
-			message: `MiniMax video API error: ${baseResp.status_msg ?? "unknown error"} (code ${baseResp.status_code})`,
-		});
-	}
 
 	const upstreamResponse = addRequestedVideoMetadata(
 		{
@@ -5742,25 +5959,13 @@ async function createAlibabaVideoJob(
 			body: JSON.stringify(upstreamRequest),
 		},
 		providerContext,
+		readAlibabaVideoError,
 	);
 
-	const output =
-		rawResponse.output && typeof rawResponse.output === "object"
-			? (rawResponse.output as Record<string, unknown>)
-			: null;
-	const taskId =
-		output && typeof output.task_id === "string" ? output.task_id : null;
+	const taskId = getAlibabaVideoTaskId(rawResponse);
 	if (!taskId) {
-		const message =
-			typeof rawResponse.message === "string"
-				? rawResponse.message
-				: "Alibaba video response did not include a task id";
-		const code =
-			typeof rawResponse.code === "string" ? rawResponse.code : undefined;
 		throw new HTTPException(502, {
-			message: code
-				? `Alibaba video API error: ${message} (code ${code})`
-				: message,
+			message: "Alibaba video response did not include a task id",
 		});
 	}
 
@@ -6176,6 +6381,10 @@ function videoDraftPolicyFingerprint(
 						? { csamBlockScoreThreshold: plan.csamBlockScoreThreshold }
 						: {}),
 					groups: plan.blockGroups ? [...plan.blockGroups].sort() : null,
+					// Only when set, so existing fingerprints stay valid.
+					...(plan.additionalBlockGroups
+						? { additionalGroups: [...plan.additionalBlockGroups].sort() }
+						: {}),
 				}
 			: null,
 	};
@@ -6237,22 +6446,27 @@ function buildVideoClientErrorRoutingMetadata(
 	providerContext: ProviderContext,
 	modelId: string,
 	statusCode: number,
+	// Every attempt so far; without them this is a client error on one attempt.
+	attempts?: RoutingAttempt[],
 ): RoutingMetadata | null {
-	const routingAttempt: RoutingAttempt = {
-		provider: providerContext.providerId,
-		model: modelId,
-		credentialSource: videoCredentialSource(providerContext),
-		...videoProviderKeyIdentity(providerContext),
-		status_code: statusCode,
-		error_type: "client_error",
-		succeeded: false,
-	};
+	const errorType = attempts ? getErrorType(statusCode) : "client_error";
+	const routing: RoutingAttempt[] = attempts ?? [
+		{
+			provider: providerContext.providerId,
+			model: modelId,
+			credentialSource: videoCredentialSource(providerContext),
+			...videoProviderKeyIdentity(providerContext),
+			status_code: statusCode,
+			error_type: errorType,
+			succeeded: false,
+		},
+	];
 
 	if (!routingMetadata) {
 		return {
 			availableProviders: [providerContext.providerId],
 			selectedProvider: providerContext.providerId,
-			selectionReason: "client_error",
+			selectionReason: errorType,
 			providerScores: [
 				{
 					providerId: providerContext.providerId,
@@ -6260,24 +6474,24 @@ function buildVideoClientErrorRoutingMetadata(
 					price: 0,
 					failed: true,
 					status_code: statusCode,
-					error_type: "client_error",
+					error_type: errorType,
 				},
 			],
-			routing: [routingAttempt],
+			routing,
 		};
 	}
 
 	return {
 		...routingMetadata,
 		selectedProvider: providerContext.providerId,
-		routing: [routingAttempt],
+		routing,
 		providerScores: routingMetadata.providerScores.map((score) =>
 			score.providerId === providerContext.providerId
 				? {
 						...score,
 						failed: true,
 						status_code: statusCode,
-						error_type: "client_error",
+						error_type: errorType,
 					}
 				: score,
 		),
@@ -6304,6 +6518,14 @@ async function insertVideoClientErrorLog(options: {
 	// The provider's own moderation rejected the submission: a content filter
 	// on a failed attempt, not a client error.
 	providerContentFilter?: boolean;
+	// Not about the request, or answered with rewritten text: the row keeps
+	// what the upstream sent.
+	upstreamFailure?: {
+		finishReason: string;
+		statusText: string;
+		responseText: string;
+		attempts: RoutingAttempt[];
+	};
 	// A gateway decision made before any provider attempt, e.g. a content
 	// filter block: overrides the client_error classification and keeps the
 	// routing metadata as routed instead of recording a failed attempt.
@@ -6315,9 +6537,18 @@ async function insertVideoClientErrorLog(options: {
 		gatewayContentFilterEvaluation?: GatewayContentFilterEvaluation | null;
 	};
 }): Promise<void> {
-	const responseText = options.message;
+	const { upstreamFailure } = options;
+	const responseText = upstreamFailure?.responseText ?? options.message;
+	const errorDetails = {
+		statusCode: options.statusCode,
+		statusText: upstreamFailure?.statusText ?? "Bad Request",
+		responseText,
+	};
+	const redactDetails =
+		!!upstreamFailure &&
+		shouldRedactProviderError(options.providerContext.providerId);
 	const clientSafetyParams = getClientSafetyIdentifierParams(options.request);
-	await db.insert(tables.log).values({
+	const row: LogInsertData = {
 		requestId: options.requestId,
 		apiOrigin: "videos",
 		params:
@@ -6348,12 +6579,18 @@ async function insertVideoClientErrorLog(options: {
 		reasoningContent: null,
 		finishReason:
 			options.outcome?.finishReason ??
+			upstreamFailure?.finishReason ??
 			(options.providerContentFilter ? "content_filter" : "client_error"),
 		unifiedFinishReason:
 			options.outcome?.unifiedFinishReason ??
-			(options.providerContentFilter
-				? UnifiedFinishReason.CONTENT_FILTER
-				: UnifiedFinishReason.CLIENT_ERROR),
+			(upstreamFailure
+				? getUnifiedFinishReason(
+						upstreamFailure.finishReason,
+						options.providerContext.providerId,
+					)
+				: options.providerContentFilter
+					? UnifiedFinishReason.CONTENT_FILTER
+					: UnifiedFinishReason.CLIENT_ERROR),
 		internalContentFilter: options.outcome?.internalContentFilter ?? null,
 		gatewayContentFilterEvaluation:
 			options.outcome?.gatewayContentFilterEvaluation ?? null,
@@ -6373,12 +6610,21 @@ async function insertVideoClientErrorLog(options: {
 						},
 					]
 				: null,
-		hasError: options.outcome?.hasError ?? !options.providerContentFilter,
-		errorDetails: {
-			statusCode: options.statusCode,
-			statusText: "Bad Request",
-			responseText,
-		},
+		hasError:
+			options.outcome?.hasError ??
+			(!!upstreamFailure || !options.providerContentFilter),
+		errorDetails: redactDetails
+			? redactErrorDetails(errorDetails)
+			: errorDetails,
+		...(redactDetails && { internalErrorDetails: errorDetails }),
+		...(upstreamFailure && {
+			errorCategory: getLogErrorCategory({
+				hasError: true,
+				finishReason: upstreamFailure.finishReason,
+				usedProvider: options.providerContext.providerId,
+				errorDetails,
+			}),
+		}),
 		cost: 0,
 		inputCost: 0,
 		outputCost: 0,
@@ -6411,6 +6657,7 @@ async function insertVideoClientErrorLog(options: {
 					options.providerContext,
 					options.normalizedModel,
 					options.statusCode,
+					upstreamFailure?.attempts,
 				),
 		processedAt: null,
 		rawRequest: null,
@@ -6418,7 +6665,8 @@ async function insertVideoClientErrorLog(options: {
 		upstreamRequest: null,
 		upstreamResponse: null,
 		dataStorageCost: "0",
-	});
+	};
+	await db.insert(tables.log).values(fitLogColumns(row));
 	markRequestLogged();
 }
 
@@ -6886,6 +7134,17 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 		...(sourceVideoInput ? [sourceVideoInput.url] : []),
 		...referenceVideoInputs,
 	];
+	if (!videoDraft) {
+		recordVideoHashes({
+			videos: inputVideoUrls.map((url, index) => ({ index, url })),
+			direction: "input",
+			endpoint: "videos",
+			settings: videoContentFilterSettings,
+			organization,
+			context: videoContentFilterContext,
+			zeroDataRetention: false,
+		});
+	}
 	if (
 		!videoDraft &&
 		inputVideoUrls.length > 0 &&
@@ -6925,6 +7184,7 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 		? null
 		: startVideoSafetyScan({
 				videos: inputVideoUrls.map((url, index) => ({ index, url })),
+				preserveMessages: videoModerationMessages,
 				settings: videoContentFilterSettings,
 				organization,
 				context: videoContentFilterContext,
@@ -7056,11 +7316,13 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 				return contentFilterEvaluation;
 			}) ?? null;
 	}
-	if (contentFilterEvaluation?.action === "blocked") {
-		const blockMessage = getContentFilterBlockMessage(
+	if (
+		contentFilterEvaluation &&
+		isContentFilterBlocked(contentFilterEvaluation)
+	) {
+		const blockMessage = getContentFilterEvaluationMessage(
 			contentFilterPlan,
-			contentFilterEvaluation.matchedGroups,
-			contentFilterEvaluation.lowTrustImageBlock,
+			contentFilterEvaluation,
 		);
 		const endedAt = Date.now();
 		const logBlocked = async (
@@ -7092,6 +7354,7 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 		if (pendingContentFilterEvaluation) {
 			// Shadow verdicts are still running: log once they settle, without
 			// holding the 403 for them.
+			markRequestLogged();
 			void trackPendingWork(
 				pendingContentFilterEvaluation
 					.then(logBlocked)
@@ -7130,8 +7393,9 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 	let upstreamResponse: Record<string, unknown> | undefined;
 	// The frame a provider delivers when it overrides the requested shape.
 	let outputVideoSize: VideoSizeConfig = videoSize;
+	const payerId = wallet?.id ?? organization.id;
 	// The credit gate and the job insert are not one statement, so a
-	// submission counts itself in the org's in-flight total before reading the
+	// submission counts itself in the payer's in-flight total before reading the
 	// pending sum of job rows, and only drops out of it after its own row
 	// exists (or it fails). A concurrent submission therefore sees this one in
 	// one of the two and cannot pass on the same balance.
@@ -7140,15 +7404,19 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 		if (inFlightVideoReservationUsd > 0) {
 			const releasedUsd = inFlightVideoReservationUsd;
 			inFlightVideoReservationUsd = 0;
-			await releaseVideoSubmission(organization.id, releasedUsd);
+			await releaseVideoSubmission(payerId, releasedUsd);
 		}
 	};
+	// Other requests of a wallet see its videos in its holds, and the reverse.
+	// Written before the others are read, so one of two always sees the other.
+	const walletWithHolds =
+		wallet && isSpendCapEnabled() && isCappedOrg(organization)
+			? { ...wallet, walletId: wallet.id }
+			: null;
+	let walletVideoHeld = false;
 	const getVideoCreditShortfallForMapping = async (
 		mapping: ProviderModelMapping,
 	): Promise<VideoCreditShortfall | null> => {
-		if (wallet) {
-			return getVideoCreditShortfall(organization, 0, 0);
-		}
 		const estimatedUsd = estimateVideoSpendUsd(
 			mapping,
 			videoSize.resolution,
@@ -7162,15 +7430,51 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 		);
 		await releaseInFlightVideoReservation();
 		const inFlightTotalUsd = await reserveVideoSubmission(
-			organization.id,
+			payerId,
 			estimatedUsd,
 		);
 		inFlightVideoReservationUsd = estimatedUsd;
+		let otherHoldsUsd = new Decimal(0);
+		if (walletWithHolds) {
+			walletVideoHeld = true;
+			await holdWalletVideo(
+				walletWithHolds,
+				walletWithHolds,
+				videoId,
+				estimatedUsd,
+				VIDEO_SUBMISSION_TTL_SECONDS * 1000,
+			);
+			otherHoldsUsd = await getWalletHeldUsd(walletWithHolds.id, {
+				videos: false,
+			});
+		}
+		const { runningUsd, walletUsd } = wallet
+			? // One snapshot, so a video that finishes or is billed counts once.
+				await db.transaction(
+					async (tx) => ({
+						runningUsd: await getPendingVideoReservationUsd(
+							tx,
+							organization.id,
+							wallet.id,
+						),
+						walletUsd: await getAvailableWalletUsd(tx, wallet, otherHoldsUsd),
+					}),
+					{ isolationLevel: "repeatable read", accessMode: "read only" },
+				)
+			: {
+					runningUsd: await getPendingVideoReservationUsd(
+						db,
+						organization.id,
+						undefined,
+					),
+				};
 		const pendingUsd =
-			(await getPendingVideoReservationUsd(organization.id)) +
-			Math.max(0, inFlightTotalUsd - estimatedUsd);
+			runningUsd + Math.max(0, inFlightTotalUsd - estimatedUsd);
+		// Only its own balance pays for a wallet's video, no plan of the org.
 		const shortfall = getVideoCreditShortfall(
-			organization,
+			walletUsd === undefined
+				? organization
+				: { ...organization, credits: walletUsd, chatPlan: "none" },
 			estimatedUsd,
 			pendingUsd,
 		);
@@ -7182,7 +7486,8 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 
 	// Video generation is the priciest endpoint per request, so the credits-billed
 	// path gets the same per-org spend-cap gate as the other paid endpoints.
-	// Wallet-funded end-user sessions bill the wallet, not org credits — exempt.
+	// Exempt with a wallet: it must cover the estimate, so the org pays only what
+	// a video costs beyond that, and the worker counts it.
 	if (selectedProviderContext.usedMode === "credits" && !wallet) {
 		await assertSpendLimit(c, organization, false);
 	}
@@ -7216,7 +7521,10 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 							)
 						: null;
 				if (!nextProvider) {
-					throw getInsufficientVideoGenerationBalanceError(creditShortfall);
+					throw getInsufficientVideoGenerationBalanceError(
+						creditShortfall,
+						wallet ? "wallet" : "organization",
+					);
 				}
 
 				const nextMapping = orderedMappings.find(
@@ -7225,7 +7533,10 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 						(mapping.region ?? undefined) === nextProvider.region,
 				);
 				if (!nextMapping) {
-					throw getInsufficientVideoGenerationBalanceError(creditShortfall);
+					throw getInsufficientVideoGenerationBalanceError(
+						creditShortfall,
+						wallet ? "wallet" : "organization",
+					);
 				}
 
 				selectedProviderMapping = nextMapping;
@@ -7360,7 +7671,38 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 				break;
 			} catch (error) {
 				const statusCode = error instanceof HTTPException ? error.status : 0;
-				if (statusCode === 400 && error instanceof HTTPException) {
+				const { retryErrorType, finishReason } = classifyVideoError(error);
+				routingAttempts.push({
+					provider: selectedProviderContext.providerId,
+					model: modelInfo.id,
+					credentialSource: videoCredentialSource(selectedProviderContext),
+					...videoProviderKeyIdentity(selectedProviderContext),
+					status_code: statusCode,
+					error_type: getErrorType(statusCode),
+					succeeded: false,
+				});
+				// Null when the upstream answer may reach the customer as it is.
+				const accountError =
+					error instanceof UpstreamVideoError
+						? providerAccountErrorResponse({
+								provider: selectedProviderContext.providerId,
+								status: statusCode,
+								statusText: error.upstream.statusText,
+								responseText: error.upstream.responseText,
+								upstreamHeaders: error.upstream.headers,
+								finishReason,
+								credentialSource: videoCredentialSource(
+									selectedProviderContext,
+								),
+							})
+						: null;
+				const isUpstreamFailure =
+					error instanceof UpstreamVideoError &&
+					(accountError !== null ||
+						isRetryableErrorType(finishReason) ||
+						// The rejection log skips a content filter block sent as a 5xx.
+						(statusCode >= 500 && finishReason === "content_filter"));
+				const logFailedSubmission = async (failure: HTTPException) =>
 					await insertVideoClientErrorLog({
 						request,
 						requestId,
@@ -7373,12 +7715,48 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 						upstreamModelName: selectedUpstreamModelName,
 						routingMetadata: enrichedRoutingMetadata,
 						statusCode,
-						message: error.message,
+						message: failure.message,
 						startedAt,
 						providerContentFilter:
-							error.cause === PROVIDER_CONTENT_FILTER_CAUSE,
+							failure.cause === PROVIDER_CONTENT_FILTER_CAUSE,
+						...(isUpstreamFailure &&
+							failure instanceof UpstreamVideoError && {
+								upstreamFailure: {
+									finishReason,
+									statusText: failure.upstream.statusText,
+									responseText: failure.upstream.responseText,
+									attempts: [...routingAttempts],
+								},
+							}),
 					});
+				if (
+					statusCode === 400 &&
+					error instanceof HTTPException &&
+					!isUpstreamFailure
+				) {
+					await logFailedSubmission(error);
 				}
+				// Nothing is left to try: answer the customer.
+				const failSubmission = async (): Promise<Response> => {
+					// The rejection log skips 5xx answers and only sees the response.
+					if (isUpstreamFailure) {
+						await logFailedSubmission(error).catch((logError: unknown) => {
+							logger.error(
+								"Failed to log a failed video submission",
+								toError(logError),
+								{ requestId },
+							);
+						});
+					}
+					if (!accountError) {
+						throw error;
+					}
+					return c.json(
+						accountError.body,
+						accountError.status,
+						accountError.headers,
+					);
+				};
 				const blockedSafetyIdentifier =
 					error instanceof HTTPException &&
 					error.cause === SAFETY_IDENTIFIER_BLOCKED_CODE;
@@ -7395,29 +7773,9 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 						),
 					});
 				}
-				const retryErrorType =
-					statusCode === 0
-						? "network_error"
-						: getFinishReasonFromError(
-								statusCode,
-								blockedSafetyIdentifier
-									? SAFETY_IDENTIFIER_BLOCKED_CODE
-									: error instanceof HTTPException
-										? error.message
-										: undefined,
-							);
-				routingAttempts.push({
-					provider: selectedProviderContext.providerId,
-					model: modelInfo.id,
-					credentialSource: videoCredentialSource(selectedProviderContext),
-					...videoProviderKeyIdentity(selectedProviderContext),
-					status_code: statusCode,
-					error_type: getErrorType(statusCode),
-					succeeded: false,
-				});
 				// Only the draft's own credential can render it again.
 				if (videoDraft) {
-					throw error;
+					return await failSubmission();
 				}
 				// Another key of the same provider first: a revoked or misconfigured
 				// credential fails on its own. A Kling preview or fal-ai submission that was not
@@ -7484,7 +7842,7 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 						maxRetries: routingCfg.retry.maxRetries,
 					})
 				) {
-					throw error;
+					return await failSubmission();
 				}
 
 				const nextProvider = selectNextProvider(
@@ -7494,7 +7852,7 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 				);
 
 				if (!nextProvider) {
-					throw error;
+					return await failSubmission();
 				}
 
 				const nextMapping = orderedMappings.find(
@@ -7503,7 +7861,7 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 						(mapping.region ?? undefined) === nextProvider.region,
 				);
 				if (!nextMapping) {
-					throw error;
+					return await failSubmission();
 				}
 
 				selectedProviderMapping = nextMapping;
@@ -7547,11 +7905,13 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 							attempt.provider === score.providerId && attempt.succeeded,
 					)
 						? undefined
-						: routingAttempts.find(
-								(attempt) =>
-									attempt.provider === score.providerId &&
-									attempt.succeeded === false,
-							);
+						: routingAttempts
+								.filter(
+									(attempt) =>
+										attempt.provider === score.providerId &&
+										attempt.succeeded === false,
+								)
+								.at(-1);
 					return failedAttempt
 						? {
 								...score,
@@ -7567,12 +7927,10 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 		const parsedStorageUri = parseGcsUri(storageUri);
 
 		const initialStatus = normalizeVideoStatus(upstreamResponse.status);
-		// See estimateVideoSpendUsd: reserve the expected cost against the org's
-		// spend-cap counters now so concurrent submissions see each other; the
-		// worker reconciles the stamped figure to the actual billed cost (refunding
-		// it entirely for failed jobs) at finalization.
-		const reservedSpendUsd =
-			selectedProviderContext.usedMode === "credits" && !wallet
+		// See estimateVideoSpendUsd: stamped on the job, this counts against the
+		// payer's credits until the worker finalizes the job.
+		const reservedUsd =
+			selectedProviderContext.usedMode === "credits"
 				? estimateVideoSpendUsd(
 						selectedProviderMapping,
 						videoSize.resolution,
@@ -7585,12 +7943,27 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 						),
 					)
 				: 0;
+		// Reserve it against the org's spend-cap counters too, so concurrent
+		// submissions see each other; the worker reconciles it to the actual billed
+		// cost (refunding it entirely for failed jobs) at finalization. Wallet
+		// spend is not org spend.
+		const reservedSpendUsd = wallet ? 0 : reservedUsd;
 		const airsideRoutingSnapshot = await getAirsideRoutingSnapshot(
 			selectedProviderContext.providerId,
 			normalizedModel,
 		);
 		const storedContentFilterEvaluation = contentFilterEvaluation;
 		const clientSafetyParams = getClientSafetyIdentifierParams(request);
+		if (walletWithHolds) {
+			// Before the insert: from then on the worker may end the hold.
+			await holdWalletVideo(
+				walletWithHolds,
+				walletWithHolds,
+				videoId,
+				reservedUsd,
+				PENDING_VIDEO_RESERVATION_WINDOW_MS,
+			);
+		}
 		const created = await storeAcceptedVideoJob({
 			id: videoId,
 			requestId,
@@ -7669,7 +8042,7 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 						}
 					: {}),
 				...(videoDraft ? { llmgateway_draft_id: videoDraft.job.id } : {}),
-				llmgateway_reserved_spend_usd: reservedSpendUsd,
+				llmgateway_reserved_spend_usd: reservedUsd,
 				llmgateway_video_spend_tracking: klingPreview && reservedSpendUsd > 0,
 				// Carried onto the job's log row (params) by the worker.
 				...(clientSafetyParams.safety_identifier !== undefined
@@ -7694,6 +8067,7 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 			},
 			upstreamStatusResponse: upstreamResponse,
 		});
+		walletVideoHeld = false;
 
 		// After the insert: the job row is what tells the worker a reservation
 		// exists to reconcile. A zero reservation (BYOK, wallet) records no spend
@@ -7751,6 +8125,9 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 
 		return c.json(await serializeVideoJob(created));
 	} finally {
+		if (walletWithHolds && walletVideoHeld) {
+			await finishWalletVideo(walletWithHolds, videoId, 0);
+		}
 		await releaseInFlightVideoReservation();
 	}
 });

@@ -2,8 +2,10 @@ interface SelectionKey {
 	id: string;
 	provider: string;
 	variant: string;
+	audience?: string[] | null;
 	region: string | null;
 	selectionStrategy: "ordered" | "round_robin";
+	trafficScope?: "all" | "customer" | "internal";
 }
 
 /** Input is eligible keys in persisted sort order, before model-specific filtering. */
@@ -24,7 +26,16 @@ export function providerKeySelectionPositions(keys: readonly SelectionKey[]) {
 	return positions;
 }
 function selectionScope(key: SelectionKey): string {
-	return JSON.stringify([key.provider, key.variant, key.region]);
+	return JSON.stringify([
+		key.provider,
+		key.variant,
+		// Keys serving different kinds of organizations are never one pool: a
+		// kind left out of one would get the other's order wrong.
+		key.audience ?? null,
+		key.region,
+		// Customers never see an internal-only key, so it takes no position there.
+		key.trafficScope === "internal",
+	]);
 }
 /** Keep each eligible pool together at its first member without mutating persisted order. */
 export function providerKeySelectionOrder<T extends SelectionKey>(

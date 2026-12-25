@@ -44,6 +44,25 @@ describe("documented catalogue corrections", () => {
 			mapping("mistral-large-latest", "mistral").cachedInputPrice,
 		).toBeUndefined();
 	});
+	it.each([
+		["glm-5.3", "0.32e-6", "0.085e-6", "2.8e-6"],
+		["glm-5.3-flash", "0.1e-6", "0.026e-6", "0.4e-6"],
+	])(
+		"prices %s on inference.net",
+		(model, inputPrice, cachedInputPrice, outputPrice) => {
+			expect(mapping(model, "inference.net")).toMatchObject({
+				inputPrice,
+				cachedInputPrice,
+				outputPrice,
+			});
+		},
+	);
+	it("lists glm-5.4 as an open-weight model", () => {
+		const model = (models as readonly ModelDefinition[]).find(
+			(entry) => entry.id === "glm-5.4",
+		);
+		expect(model?.openWeights).toBe(true);
+	});
 	it("models both MiniMax long-context price bands", () => {
 		const provider = mapping("minimax-m3", "minimax");
 		expect(provider.contextSize).toBe(1_000_000);

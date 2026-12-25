@@ -92,6 +92,17 @@ export const contentFilterModerationCacheTotal = new Counter({
 	labelNames: ["result"] as const,
 	registers: [metricsRegistry],
 });
+
+// Content checks skipped because the classifier has no credential for the
+// organization: the request goes out unchecked. check is the part skipped: the
+// deciding classifier or the images delegated to OpenAI; organization_kind is
+// default, enterprise, plans or unknown.
+export const contentFilterChecksSkippedTotal = new Counter({
+	name: "content_filter_checks_skipped_total",
+	help: "Content checks skipped for lack of a credential, by organization kind",
+	labelNames: ["classifier", "check", "organization_kind"] as const,
+	registers: [metricsRegistry],
+});
 // pod-wide backpressure cap (HTTP 529); scope="org" is a per-organization
 // in-flight limit (HTTP 429). Lets us alert on dropped traffic and see how
 // often limits are hit, rather than inferring it from the gauge riding the cap.
@@ -104,8 +115,11 @@ export const gatewayRequestsShedTotal = new Counter({
 
 // In-flight spend holds (apps/gateway/src/lib/spend-reservation.ts). result is
 // admitted, rejected, shadow_rejected (shadow mode would have rejected),
-// fail_open (Redis error or timeout) or skipped (unpriced model); reason is
-// the headroom that did not fit (balance, daily, monthly) or "".
+// shadow_cap_reached (it would have because the cap in reason was already
+// reached and the end-user wallet did not cover the request; also without a
+// hold), fail_open (Redis error or timeout) or skipped (unpriced model); reason
+// is the headroom that did not fit (balance, daily, monthly) or "". A wallet's
+// request counts under one of the two shadow results at most, and once.
 export const gatewaySpendHoldsTotal = new Counter({
 	name: "gateway_spend_holds_total",
 	help: "In-flight spend hold reservations by result and limiting headroom",
@@ -157,7 +171,17 @@ export const imageHashImagesTotal = new Counter({
 	registers: [metricsRegistry],
 });
 
-// Image hash rows by result: written, dropped (buffer full) or write_failed.
+// Videos seen by the video hash store, by outcome: hashed (SHA-256, SHA-1 and
+// MD5) or why the hashes are missing (too_large, skipped_busy, fetch_failed,
+// decode_failed).
+export const videoHashVideosTotal = new Counter({
+	name: "video_hash_videos_total",
+	help: "Videos recorded for the video hash store, by outcome",
+	labelNames: ["outcome"] as const,
+	registers: [metricsRegistry],
+});
+
+// Image and video hash rows by result: written, dropped (buffer full) or write_failed.
 export const imageHashRowsTotal = new Counter({
 	name: "image_hash_rows_total",
 	help: "Image hash store rows by write result",

@@ -30,12 +30,8 @@ spec:
           envFrom:
             - configMapRef:
                 name: {{ include "llmgateway.configMapName" . }}
-            - secretRef:
-                name: {{ include "llmgateway.secretName" . }}
-          {{- with .Values.airside.extraEnv }}
           env:
-            {{- toYaml . | nindent 12 }}
-          {{- end }}
+            {{- include "llmgateway.frontendEnv" (dict "context" . "extraEnv" .Values.airside.extraEnv) | nindent 12 }}
           readinessProbe:
             httpGet:
               path: /api/health

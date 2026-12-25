@@ -462,6 +462,64 @@ describe("chat sharing permissions", () => {
 		expect(await db.query.chat.findMany()).toHaveLength(chatsBefore.length);
 	});
 
+	test("shared chat forks close open tool requests like own forks do", async () => {
+		const open = {
+			type: "dynamic-tool",
+			toolName: "gmail__search_messages",
+			toolCallId: "action",
+			state: "approval-requested",
+			input: { query: "invoices" },
+			approval: { id: "approval", signature: "signature" },
+		};
+		const done = {
+			type: "dynamic-tool",
+			toolName: "gmail__search_messages",
+			toolCallId: "finished",
+			state: "output-available",
+			input: { query: "receipts" },
+			output: "none",
+		};
+		await db.insert(tables.message).values({
+			chatId,
+			role: "assistant",
+			content: "Searching",
+			sequence: 1,
+			tools: JSON.stringify([open, done]),
+		});
+		const shareId = await share({ allowForking: true });
+		const viewer = await viewerToken();
+
+		const forked = await fork(shareId, viewer);
+		expect(forked.status).toBe(201);
+		const { chat } = (await forked.json()) as { chat: { id: string } };
+		const reply = await db.query.message.findFirst({
+			where: { chatId: { eq: chat.id }, role: { eq: "assistant" } },
+		});
+		const parts = JSON.parse(reply!.tools!) as Record<string, unknown>[];
+		expect(parts[0]).toMatchObject({
+			toolCallId: "action",
+			state: "output-error",
+		});
+		expect(parts[0]).not.toHaveProperty("approval");
+		expect(parts[1]).toEqual(done);
+
+		const answer = await app.request(
+			"/connectors/gmail/tools/search_messages",
+			{
+				method: "POST",
+				headers: {
+					Cookie: viewer,
+					"Content-Type": "application/json",
+					"x-tool-message-id": reply!.id,
+					"x-tool-call-id": "action",
+					"x-tool-approved": "false",
+				},
+				body: JSON.stringify({ input: open.input }),
+			},
+		);
+		expect(answer.status).toBe(409);
+	});
+
 	test("organization shares deny member forks without consent", async () => {
 		await organization();
 		const shareId = await share({

@@ -1,12 +1,13 @@
 import { hasFeatureAccessDeniedError } from "@llmgateway/actions";
 import {
+	hasBlockedSafetyIdentifierError,
+	hasExhaustedProviderAccountError,
+	hasInvalidProviderCredentialError,
+} from "@llmgateway/shared/provider-errors";
+import {
 	calculateUptimePenalty as calculateRoutingUptimePenalty,
 	DEFAULT_ROUTING_THRESHOLDS,
 } from "@llmgateway/shared/routing-config";
-
-import { hasInvalidProviderCredentialError } from "./provider-auth-errors.js";
-import { hasExhaustedProviderAccountError } from "./provider-funding-errors.js";
-import { hasBlockedSafetyIdentifierError } from "./safety-identifier-errors.js";
 
 /**
  * In-memory API key health tracking for uptime-aware routing
@@ -103,7 +104,11 @@ const UPTIME_RELEVANT_4XX_CODES = new Set([
 	...SCOPED_PERMANENT_ERROR_CODES,
 	402,
 	404,
+	409,
 	429,
+	// The provider timed out reading the request, or a dependency of it failed.
+	408,
+	424,
 ]);
 
 /**

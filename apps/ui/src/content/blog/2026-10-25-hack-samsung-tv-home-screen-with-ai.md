@@ -114,7 +114,7 @@ To run the cheap calls through the gateway, give the agent an LLM Gateway key an
 ```bash
 export OPENAI_BASE_URL=https://api.llmgateway.io/v1
 export OPENAI_API_KEY=$LLM_GATEWAY_API_KEY
-# builder stays on your subscription; lookups go to deepseek-v4.1-flash
+# builder stays on your subscription; lookups go to deepseek-v4.1-flash-latest
 ```
 
 ## Three things I would tell past me

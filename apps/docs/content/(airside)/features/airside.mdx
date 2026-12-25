@@ -24,7 +24,7 @@ Self-hosted operators can set `DISCORD_AIRSIDE_NOTIFICATION_URL` on the API to s
 
 ## Crew
 
-A listing covers your whole team. Under **Crew**, company owners invite teammates by email — up to **10 members** per company, pending invites included. Only owners see pending invitee emails. Invites are limited to your team's domains (the ones that prove your claims); a teammate with an existing account joins instantly, anyone else joins the first time they sign in with the invited address.
+A listing covers your whole team. Under **Crew**, company owners invite teammates by email — up to **10 members** per company, pending invites included. Only owners see pending invitee emails. Invites are limited to your team's domains (the ones that prove your claims); a teammate whose account has a verified email joins instantly, anyone else joins the first time they sign in with the invited address verified.
 
 ## Registering a new carrier
 
@@ -49,6 +49,16 @@ Listings accepted before this rule can sit below the model's full window. They k
 Draft listings save immediately. On a live listing, a metadata change (description, context size, capabilities, quantization, and so on) is filed for review and applies once approved. Saving again while that change is pending replaces it in place, and saving the live values withdraws it. A pending price filing blocks metadata edits until it is reviewed.
 
 Carriers claiming a catalogue provider can also **import their catalogue models** in one click: each active catalogue model becomes a managed listing with its current price as an approved filing. Once approved, the listing serves the model at its filed fares and keeps the catalogue entry's request handling. Pausing or delisting an imported model takes it out of service instead of falling back to the catalogue entry; an approved relist or resuming puts it back. The LLM Gateway team can then remove the provider's static definition and mappings; only its active Airside listings remain available.
+
+### Images per request
+
+If your endpoint refuses chat requests above a number of images, set **Images per request** when editing an active vision listing: a whole number from 1 to 100, counted across every message. Leave it empty for no limit. The gateway then routes larger requests to another provider, or answers with a `400` that names the limit when there is none.
+
+- **Test:** we send your endpoint one request with exactly that many tiny images, on your [provider key](#provider-key-and-test-usage); a timeout is retried twice. A test that passes applies the limit at once, without review. While it is **pending**, or if it **fails**, the previous limit stays in force, and the form shows your endpoint's error. We do not test one image more: a limit below your real one is safe.
+- **Removing it:** clear the field. That applies at once, without a test.
+- **Allowance:** 5 tests per listing and 20 per company in 24 hours.
+- **Precedence:** a limit in the model catalogue comes first and cannot be edited. Next is a limit set by LLM Gateway, then yours. The form shows which one is in force. If LLM Gateway removes its limit, yours applies again.
+- **Later changes:** price changes, pauses and relists keep the limit. When your provider key or base URL changes, we test the limit again. [Daily verification](#daily-verification-and-regression-alerts) also tests limits of up to 100 images. A failure is reported, but the limit stays until you change it. To change the upstream model you register a new listing, which starts without a limit.
 
 ### Catalogue removal
 
@@ -237,7 +247,7 @@ Expand a row to see the top error shapes behind it: HTTP status, status text, a 
 
 Switch to **By error type** to group the same errors across mappings instead: each error shows its total, its streaming and non-streaming counts, and every model it hit with per-model counts. Use it to spot failures such as timeouts that are not specific to one model. The same per-mapping limit applies.
 
-Both views group errors that differ only by request-specific values: ids, hashes, UUIDs, dates (including HTTP dates), times of day, and numbers of four or more digits show as `<id>`, `<uuid>`, `<timestamp>`, `<time>`, and `<n>` in the excerpt. Numbers after a hyphen, such as dated model names, are kept. Turn off **Group similar errors** to see each exact response instead.
+Both views group errors that differ only by request-specific values: ids, hashes, UUIDs, dates (including HTTP dates), times of day, and numbers of four or more digits show as `<id>`, `<uuid>`, `<timestamp>`, `<time>`, and `<n>` in the excerpt. Numbers after a hyphen, such as dated model names, are kept. JSON responses of up to 2,000 characters that differ only by key order or whitespace also group together. Turn off **Group similar errors** to see each exact response instead.
 
 To focus on one mapping, pick it from the mapping filter or open `/dashboard/incidents?mapping=<provider>/<model>[:<region>]`. The **Errors** column on Traffic and the **Incidents** link on each active Fleet listing open the page pre-filtered.
 

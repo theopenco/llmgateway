@@ -18,6 +18,7 @@ import {
 	skipIfChildSafetyRestricted,
 } from "@/lib/child-safety-restriction.js";
 import { watchCreditChanges } from "@/lib/credit-changes.js";
+import { deleteMemberRemovals } from "@/lib/member-removals.js";
 import {
 	getOrganizationDeletionBlockers,
 	LEGAL_HOLD_ORGANIZATION_DELETE_MESSAGE,
@@ -1536,7 +1537,7 @@ organization.openapi(deleteOrganization, async (c) => {
 	}
 
 	const org = userOrganization.organization!;
-	assertMembershipNotFrozen(org);
+	await assertMembershipNotFrozen(org);
 	await assertOrganizationDeletionAllowed(org);
 
 	// Stripe first: a failed cancel aborts the delete instead of leaving a
@@ -1564,7 +1565,7 @@ organization.openapi(deleteOrganization, async (c) => {
 		) {
 			return false;
 		}
-		assertMembershipNotFrozen(current);
+		await assertMembershipNotFrozen(current, tx);
 		await assertOrganizationDeletionAllowed(current);
 
 		const rows = await tx
@@ -1587,7 +1588,11 @@ organization.openapi(deleteOrganization, async (c) => {
 				),
 			)
 			.returning({ id: tables.organization.id });
-		return rows.length === 1;
+		if (rows.length !== 1) {
+			return false;
+		}
+		await deleteMemberRemovals(tx, id);
+		return true;
 	});
 
 	if (!deleted) {

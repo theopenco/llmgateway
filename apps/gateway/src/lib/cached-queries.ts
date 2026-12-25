@@ -1131,6 +1131,12 @@ export interface FindManagedProviderKeyOptions {
 	 */
 	variant?: EnvVarVariant;
 	/**
+	 * Kind of the organization a gateway-internal call is made for. Those calls
+	 * select base credentials whatever the plan (`variant` unset), but must still
+	 * respect a credential's `audience`. Defaults to `variant`.
+	 */
+	onBehalfOf?: EnvVarVariant;
+	/**
 	 * Region the request routes to. Region-scoped credentials win for their own
 	 * region; region-agnostic ones (region IS NULL) serve everything else,
 	 * mirroring `{ENV}__{REGION}` falling back to `{ENV}`.
@@ -1148,16 +1154,43 @@ export interface FindManagedProviderKeyOptions {
 	advanceRoundRobin?: boolean;
 	/**
 	 * Rotate over every eligible credential on each call, whatever its
-	 * selection strategy. Gateway-internal calls (moderation) only; customer
-	 * traffic keeps the configured strategy.
+	 * selection strategy. Gateway-internal calls and, while
+	 * `spreadModerationKeys` is on, `/v1/moderations`; other customer traffic
+	 * keeps the configured strategy.
 	 */
 	rotateEveryCall?: boolean;
+	/** With `rotateEveryCall`: equal shares for the keys left after exclusions. */
+	spreadEvenly?: boolean;
 	/**
 	 * Organization the request serves. Selection is scoped to its dedicated
 	 * credentials when it has any (followed by the shared fleet when they all
 	 * have `dedicatedFallback`); omitted means the shared fleet only.
 	 */
 	organizationId?: string;
+	/** Defaults to "customer", which never sees an internal-only credential. */
+	traffic?: ManagedKeyTraffic;
+}
+
+/**
+ * Who a managed-credential lookup is for: customer requests, or the calls the
+ * gateway makes itself.
+ */
+export type ManagedKeyTraffic = "customer" | "internal";
+
+/** Whether a credential serves only the gateway's own calls. */
+export function isInternalOnlyManagedKey(
+	key: Pick<ProviderKey, "trafficScope">,
+): boolean {
+	return key.trafficScope === "internal";
+}
+
+function managedKeyServesTraffic(
+	key: Pick<ProviderKey, "trafficScope">,
+	traffic: ManagedKeyTraffic,
+): boolean {
+	return traffic === "internal"
+		? key.trafficScope !== "customer"
+		: !isInternalOnlyManagedKey(key);
 }
 
 interface DedicatedScope {
@@ -1230,37 +1263,78 @@ export function scopeManagedKeysToOrganization<T extends DedicatedScope>(
 	];
 }
 
+/** Whether a credential names the organization kinds it serves. */
+export function hasManagedKeyAudience(
+	key: Pick<ProviderKey, "audience">,
+): boolean {
+	// Optional: rows cached by the previous release lack the field.
+	return Boolean(key.audience?.length);
+}
+
+/**
+ * Whether a credential's `audience` admits an organization of this kind. One
+ * without an audience excludes nobody; its `variant` decides instead.
+ */
+export function managedKeyAdmitsKind(
+	key: Pick<ProviderKey, "audience">,
+	kind: EnvVarVariant | undefined,
+): boolean {
+	return (
+		!hasManagedKeyAudience(key) ||
+		(key.audience?.includes(kind ?? "default") ?? false)
+	);
+}
+
 /**
  * Narrows managed credentials to the request's env-var variant, per tier: the
  * organization's dedicated credentials and the shared fleet each fall back
- * from the variant to `default` on their own, dedicated ones first.
+ * from the variant to `default` on their own, dedicated ones first. A
+ * credential with an `audience` is a match for the kinds it lists and is
+ * dropped for the others, fallback included. `onBehalfOf` is the kind checked
+ * against it, see {@link FindManagedProviderKeyOptions.onBehalfOf}.
  */
 export function narrowManagedKeysToVariant<
-	T extends { variant: string; dedicatedOrganizationIds: string[] | null },
->(keys: T[], variant: EnvVarVariant | undefined): T[] {
+	T extends Pick<
+		ProviderKey,
+		"variant" | "audience" | "dedicatedOrganizationIds"
+	>,
+>(
+	keys: T[],
+	variant: EnvVarVariant | undefined,
+	onBehalfOf: EnvVarVariant | undefined = variant,
+): T[] {
 	const effectiveVariant = variant ?? "default";
+	const admitted = keys.filter((key) => managedKeyAdmitsKind(key, onBehalfOf));
 	const narrow = (tier: T[]) => {
 		const variantMatches = tier.filter(
-			(key) => key.variant === effectiveVariant,
+			(key) => hasManagedKeyAudience(key) || key.variant === effectiveVariant,
 		);
 		return variantMatches.length > 0
 			? variantMatches
 			: tier.filter((key) => key.variant === "default");
 	};
 	return [
-		...narrow(keys.filter(isDedicatedManagedKey)),
-		...narrow(keys.filter((key) => !isDedicatedManagedKey(key))),
+		...narrow(admitted.filter(isDedicatedManagedKey)),
+		...narrow(admitted.filter((key) => !isDedicatedManagedKey(key))),
 	];
 }
 
 /**
  * Whether a managed credential may serve the organization, including one that
- * is no longer active (a reasoning pin to a key pending deletion).
+ * is no longer active (a reasoning pin to a key pending deletion). `variant` is
+ * the organization's kind, checked against the credential's `audience`.
  */
 export async function managedKeyServesOrganization(
-	key: Pick<DedicatedScope, "provider" | "dedicatedOrganizationIds">,
+	key: Pick<
+		ProviderKey,
+		"provider" | "dedicatedOrganizationIds" | "trafficScope" | "audience"
+	>,
 	organizationId: string,
+	variant: EnvVarVariant | undefined,
 ): Promise<boolean> {
+	if (isInternalOnlyManagedKey(key) || !managedKeyAdmitsKind(key, variant)) {
+		return false;
+	}
 	if (isDedicatedManagedKey(key)) {
 		return isDedicatedTo(key, organizationId);
 	}
@@ -1276,12 +1350,14 @@ export async function managedKeyServesOrganization(
  * use (cacheable; see {@link scopeManagedKeysToOrganization}). These rows are
  * the database-backed replacement for the `LLM_*` environment variables: they
  * are not owned by any organization and carry their own base URL, project,
- * region and other provider settings.
+ * region and other provider settings. Internal-only credentials are left out
+ * unless `traffic` asks for them.
  */
 export async function listManagedProviderKeys(
 	provider: string,
 	organizationId: string | undefined,
 	fresh = false,
+	traffic: ManagedKeyTraffic = "customer",
 ): Promise<ProviderKey[]> {
 	const load = async () =>
 		await (fresh ? uncachedDb : db)
@@ -1310,12 +1386,16 @@ export async function listManagedProviderKeys(
 				[providerKeyTableName],
 				load,
 			);
-	return scopeManagedKeysToOrganization(keys, organizationId);
+	return scopeManagedKeysToOrganization(
+		keys.filter((key) => managedKeyServesTraffic(key, traffic)),
+		organizationId,
+	);
 }
 
 /**
- * Whether the provider has any active managed credential at all — regardless of
- * variant, region or model restrictions.
+ * Whether the provider has any active managed credential for customers at all —
+ * regardless of variant, region or model restrictions. An internal-only
+ * credential does not count.
  *
  * Managed credentials do not sit alongside the provider's `LLM_*` environment
  * variables, they replace them: once a single one exists, the environment is
@@ -1412,6 +1492,10 @@ async function selectManagedCandidate(
 			...rateLimited,
 		]),
 		advanceRoundRobin: options.advanceRoundRobin,
+		spreadEvenly: options.spreadEvenly,
+		// The content filter shares its request with chat, whose order it must
+		// not change.
+		degradeRequest: options.spreadEvenly && options.traffic !== "internal",
 	};
 	const selectOrdered = (items: ProviderKey[]) =>
 		selectProviderKeyWithFailover(items, options.selectionScope);
@@ -1433,13 +1517,20 @@ export async function listManagedProviderKeyCandidates(
 	provider: string,
 	options: Pick<
 		FindManagedProviderKeyOptions,
-		"variant" | "region" | "filter" | "organizationId" | "pinnedKeyId"
+		| "variant"
+		| "onBehalfOf"
+		| "region"
+		| "filter"
+		| "organizationId"
+		| "pinnedKeyId"
+		| "traffic"
 	> = {},
 ): Promise<ProviderKey[]> {
 	const results = await listManagedProviderKeys(
 		provider,
 		options.organizationId,
 		options.pinnedKeyId !== undefined,
+		options.traffic,
 	);
 
 	const candidates = results.filter(
@@ -1454,7 +1545,11 @@ export async function listManagedProviderKeyCandidates(
 
 	// Each tier is narrowed on its own, so the dedicated credentials stay
 	// ahead of the shared fleet they fall back to.
-	const byVariant = narrowManagedKeysToVariant(candidates, options.variant);
+	const byVariant = narrowManagedKeysToVariant(
+		candidates,
+		options.variant,
+		options.onBehalfOf,
+	);
 	return [
 		...narrowManagedKeysToRegion(
 			byVariant.filter(isDedicatedManagedKey),
@@ -1486,7 +1581,8 @@ export async function listManagedProviderKeyCandidates(
  *
  * - Variant: an `enterprise`/`plans` request may fall back to a `default`
  *   credential, but a `default` request can never use a variant-scoped one,
- *   and a variant that has its own credentials never falls back.
+ *   and a variant that has its own credentials never falls back. A credential
+ *   whose `audience` leaves the organization's kind out serves it nowhere.
  * - Region: routing picks a provider before a region is known, so a request
  *   that resolves no region is served from the provider's default region. Both
  *   a region-agnostic credential (`usable`) and one pinned to that default
@@ -1517,7 +1613,8 @@ export interface ManagedProviderAvailability {
 	 */
 	defaultRegionUsable: ReadonlySet<string>;
 	/**
-	 * Regions each provider has a region-pinned managed credential for, by
+	 * Regions each provider has a region-pinned managed credential for that
+	 * admits the organization's kind, by
 	 * `getEffectiveCredentialRegion` (Alibaba's unpinned ones count as its
 	 * default region). Variant-
 	 * and model-agnostic, matching how `hasRegionSpecificEnvKey` reads the
@@ -1526,6 +1623,7 @@ export interface ManagedProviderAvailability {
 	pinnedRegions: ReadonlyMap<string, ReadonlySet<string>>;
 }
 
+/** Customer routing only, so internal-only credentials are left out. */
 function listManagedProviderScopes() {
 	// Fetched whole and narrowed in memory so the request's variant stays out
 	// of the cache key, the same way findManagedProviderKey keeps variant,
@@ -1539,6 +1637,7 @@ function listManagedProviderScopes() {
 					id: providerKeyTable.id,
 					provider: providerKeyTable.provider,
 					variant: providerKeyTable.variant,
+					audience: providerKeyTable.audience,
 					dedicatedOrganizationIds: providerKeyTable.dedicatedOrganizationIds,
 					dedicatedFallback: providerKeyTable.dedicatedFallback,
 					region: providerKeyTable.region,
@@ -1557,6 +1656,7 @@ function listManagedProviderScopes() {
 					and(
 						eq(providerKeyTable.status, "active"),
 						eq(providerKeyTable.managed, true),
+						ne(providerKeyTable.trafficScope, "internal"),
 					),
 				),
 	);
@@ -1600,6 +1700,8 @@ export async function withModelRateLimitedManagedKeyIds(
  * `rateLimitedKeyIds`, when given, replaces the cap check and must already
  * include the credentials capped for `modelId`. `organizationId` scopes the
  * fleet to that organization's dedicated credentials; omitted means shared only.
+ * `onBehalfOf` is the organization's kind for a caller that leaves `variant`
+ * unset; credentials whose `audience` leaves it out are not advertised.
  */
 export async function findManagedProviderAvailability(
 	variant?: EnvVarVariant,
@@ -1607,6 +1709,7 @@ export async function findManagedProviderAvailability(
 	rateLimitedKeyIds?: ReadonlySet<string>,
 	rateLimitExemption?: ProviderKeyRateLimitExemption,
 	organizationId?: string,
+	onBehalfOf: EnvVarVariant | undefined = variant,
 ): Promise<ManagedProviderAvailability> {
 	const rows = scopeManagedKeysToOrganization(
 		await listManagedProviderScopes(),
@@ -1633,6 +1736,9 @@ export async function findManagedProviderAvailability(
 	for (const row of rows) {
 		if (managedKeySupersedesEnvironment(row)) {
 			configured.add(row.provider);
+		}
+		if (!managedKeyAdmitsKind(row, onBehalfOf)) {
+			continue;
 		}
 		// Still supersedes the env vars, but cannot serve EU traffic.
 		if (!isEuResidentManagedKey(row)) {
@@ -1663,9 +1769,11 @@ export async function findManagedProviderAvailability(
 	for (const [provider, candidates] of byProvider) {
 		// Pick the variant before dropping capped credentials, as selection
 		// does, so a capped variant is not reported as served by another.
-		const byVariant = narrowManagedKeysToVariant(candidates, variant).filter(
-			(key) => !rateLimited.has(key.id),
-		);
+		const byVariant = narrowManagedKeysToVariant(
+			candidates,
+			variant,
+			onBehalfOf,
+		).filter((key) => !rateLimited.has(key.id));
 
 		const regions = byVariant.map((key) =>
 			getEffectiveCredentialRegion(provider, key.region),

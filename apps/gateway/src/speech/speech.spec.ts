@@ -30,6 +30,7 @@ describe("speech", () => {
 			| "alibaba"
 			| "groq"
 			| "together-ai"
+			| "deepinfra"
 			| "mistral" = "google-ai-studio",
 	) {
 		await db.insert(tables.apiKey).values({
@@ -990,7 +991,7 @@ describe("speech", () => {
 		},
 	);
 
-	function mockMistralSpeech(body: unknown, status = 200) {
+	function mockJsonSpeech(body: unknown, status = 200) {
 		return vi
 			.spyOn(globalThis, "fetch")
 			.mockResolvedValueOnce(Response.json(body, { status }));
@@ -1017,7 +1018,7 @@ describe("speech", () => {
 			"mistral",
 		);
 		const mp3 = Buffer.from("ID3\u0004\u0000\u0000mistral-audio", "latin1");
-		const spy = mockMistralSpeech({ audio_data: mp3.toString("base64") });
+		const spy = mockJsonSpeech({ audio_data: mp3.toString("base64") });
 		try {
 			// The emoji is one code point but two UTF-16 units.
 			const input = "Hello from Mistral 😀";
@@ -1058,7 +1059,7 @@ describe("speech", () => {
 		);
 		const float = Buffer.alloc(16);
 		[0, 0.5, -1, 2].forEach((sample, i) => float.writeFloatLE(sample, i * 4));
-		const spy = mockMistralSpeech({ audio_data: float.toString("base64") });
+		const spy = mockJsonSpeech({ audio_data: float.toString("base64") });
 		try {
 			const res = await mistralSpeechRequest({
 				input: "Hi",
@@ -1119,7 +1120,7 @@ describe("speech", () => {
 				"token-id-speech-mistral",
 				"mistral",
 			);
-			const spy = mockMistralSpeech(body);
+			const spy = mockJsonSpeech(body);
 			try {
 				const res = await mistralSpeechRequest({
 					input: "Hello",
@@ -1143,7 +1144,7 @@ describe("speech", () => {
 			"token-id-speech-mistral",
 			"mistral",
 		);
-		const spy = mockMistralSpeech(
+		const spy = mockJsonSpeech(
 			{
 				object: "error",
 				message: "Either ref_audio or voice must be provided.",
@@ -1181,6 +1182,229 @@ describe("speech", () => {
 			expect((await res.json()).error.code).toBe(code);
 		},
 	);
+
+	function deepInfraSpeechRequest(params: Record<string, unknown>) {
+		return app.request("/v1/audio/speech", {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Authorization: "Bearer real-token-speech-deepinfra",
+			},
+			body: JSON.stringify({ input: "Hello", ...params }),
+		});
+	}
+
+	test.each([
+		{
+			model: "deepinfra/qwen3-tts-1.7b",
+			externalId: "Qwen/Qwen3-TTS",
+			voice: "Vivian",
+			price: 20e-6,
+		},
+		{
+			model: "deepinfra/chatterbox-turbo",
+			externalId: "ResembleAI/chatterbox-turbo",
+			voice: "default",
+			price: 1e-6,
+		},
+	])(
+		"/v1/audio/speech proxies $model and bills by characters",
+		async ({ model, externalId, voice, price }) => {
+			await seedKeys(
+				"real-token-speech-deepinfra",
+				"token-id-speech-deepinfra",
+				"deepinfra",
+			);
+			const mp3 = Buffer.from("ID3\u0004\u0000\u0000deepinfra-audio", "latin1");
+			const spy = vi
+				.spyOn(globalThis, "fetch")
+				.mockResolvedValueOnce(
+					new Response(mp3, { headers: { "Content-Type": "audio/mpeg" } }),
+				);
+			try {
+				const input = "Hello from DeepInfra";
+				const res = await deepInfraSpeechRequest({
+					model,
+					input,
+					speed: 2,
+					voice: voice.toLowerCase(),
+				});
+
+				expect(res.status).toBe(200);
+				expect(res.headers.get("Content-Type")).toBe("audio/mpeg");
+				expect(Buffer.from(await res.arrayBuffer())).toEqual(mp3);
+
+				const [url, init] = spy.mock.calls[0]!;
+				expect(String(url)).toBe(`${harness.mockServerUrl}/audio/speech`);
+				expect(JSON.parse(String(init?.body))).toEqual({
+					model: externalId,
+					input,
+					voice,
+					response_format: "mp3",
+				});
+
+				const [log] = await waitForLogs(1);
+				expect(log.hasError).toBe(false);
+				expect(log.usedModel).toBe(model);
+				expect(Number(log.inputCost)).toBeCloseTo(input.length * price, 12);
+			} finally {
+				spy.mockRestore();
+			}
+		},
+	);
+
+	test.each([
+		{ params: {}, languageId: "en" },
+		{ params: { language: "fr" }, languageId: "fr" },
+	])(
+		"/v1/audio/speech sends Chatterbox Multilingual language $languageId",
+		async ({ params, languageId }) => {
+			await seedKeys(
+				"real-token-speech-deepinfra",
+				"token-id-speech-deepinfra",
+				"deepinfra",
+			);
+			const pcm = Buffer.from([1, 0, 2, 0]);
+			const spy = mockJsonSpeech({
+				audio: `data:audio/pcm;rate=24000;base64,${pcm.toString("base64")}`,
+				input_character_length: 9,
+			});
+			try {
+				// The emoji is one code point but two UTF-16 units.
+				const input = "Bonjour 😀";
+				const res = await deepInfraSpeechRequest({
+					model: "chatterbox-multilingual",
+					input,
+					response_format: "pcm",
+					...params,
+				});
+
+				expect(res.status).toBe(200);
+				expect(Buffer.from(await res.arrayBuffer())).toEqual(pcm);
+
+				const [url, init] = spy.mock.calls[0]!;
+				expect(String(url)).toBe(
+					`${harness.mockServerUrl}/v1/inference/ResembleAI/chatterbox-multilingual`,
+				);
+				expect(JSON.parse(String(init?.body))).toEqual({
+					text: input,
+					language_id: languageId,
+					response_format: "pcm",
+				});
+
+				const [log] = await waitForLogs(1);
+				expect(log.hasError).toBe(false);
+				expect(Number(log.inputCost)).toBeCloseTo(9 * 1e-6, 12);
+			} finally {
+				spy.mockRestore();
+			}
+		},
+	);
+
+	test.each([409, 429])(
+		"/v1/audio/speech answers 502 when the provider returns %i",
+		async (status) => {
+			await seedKeys(
+				"real-token-speech-deepinfra",
+				"token-id-speech-deepinfra",
+				"deepinfra",
+			);
+			const spy = vi
+				.spyOn(globalThis, "fetch")
+				.mockImplementation(async () =>
+					Response.json({ detail: "Model busy" }, { status }),
+				);
+			try {
+				const res = await deepInfraSpeechRequest({
+					model: "chatterbox-multilingual",
+				});
+
+				expect(res.status).toBe(502);
+				expect((await res.json()).error).toMatchObject({
+					message: expect.stringContaining("Model busy"),
+					type: "upstream_error",
+					code: "provider_key_error",
+				});
+			} finally {
+				spy.mockRestore();
+			}
+		},
+	);
+
+	test("/v1/audio/speech keeps a blocked safety identifier a client error", async () => {
+		await seedKeys(
+			"real-token-speech-deepinfra",
+			"token-id-speech-deepinfra",
+			"deepinfra",
+		);
+		const spy = mockJsonSpeech(
+			{ error: { message: "Blocked", code: "safety_identifier_blocked" } },
+			429,
+		);
+		try {
+			const res = await deepInfraSpeechRequest({
+				model: "chatterbox-multilingual",
+			});
+
+			expect(res.status).toBe(429);
+			expect((await res.json()).error.type).toBe("invalid_request_error");
+		} finally {
+			spy.mockRestore();
+		}
+	});
+
+	test.each([
+		{ detail: "Voice ID 'x' not found", message: "Voice ID 'x' not found" },
+		{
+			detail: [{ msg: "String should have at most 5000 characters" }],
+			message: "String should have at most 5000 characters",
+		},
+	])(
+		"/v1/audio/speech surfaces DeepInfra's error detail: $message",
+		async ({ detail, message }) => {
+			await seedKeys(
+				"real-token-speech-deepinfra",
+				"token-id-speech-deepinfra",
+				"deepinfra",
+			);
+			const spy = mockJsonSpeech({ detail }, 422);
+			try {
+				const res = await deepInfraSpeechRequest({
+					model: "chatterbox-multilingual",
+				});
+
+				expect((await res.json()).error.message).toBe(message);
+			} finally {
+				spy.mockRestore();
+			}
+		},
+	);
+
+	test.each([
+		[
+			{ model: "chatterbox-multilingual", language: "xx" },
+			"unsupported_language",
+		],
+		[
+			{ model: "chatterbox-turbo", response_format: "aac" },
+			"unsupported_response_format",
+		],
+		[
+			{ model: "deepinfra/qwen3-tts-1.7b", voice: "alloy" },
+			"unsupported_voice",
+		],
+	])("/v1/audio/speech rejects %o on DeepInfra", async (params, code) => {
+		await seedKeys(
+			"real-token-speech-deepinfra",
+			"token-id-speech-deepinfra",
+			"deepinfra",
+		);
+
+		const res = await deepInfraSpeechRequest(params);
+
+		expect(res.status).toBe(400);
+		expect((await res.json()).error.code).toBe(code);
+	});
 
 	test("/v1/audio/speech proxies Qwen TTS via DashScope and bills by characters", async () => {
 		await seedKeys("real-token-speech-qwen", "token-id-speech-qwen", "alibaba");

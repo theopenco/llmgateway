@@ -28,6 +28,7 @@ const EXPOSED_RESPONSE_HEADERS = [
 	"mcp-session-id",
 	"WWW-Authenticate",
 	"Retry-After",
+	"x-should-retry",
 	"RateLimit",
 	"RateLimit-Policy",
 	"RateLimit-Limit",
