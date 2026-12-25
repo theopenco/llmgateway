@@ -160,6 +160,9 @@ block says the request was refused (`platformVideoJobError`); everything else,
 unknown codes and wording included, becomes the neutral text. A provider with
 its own codes needs them mapped there, or its request errors read as neutral.
 The provider's answer stays in `upstreamStatusResponse` and on the log row.
+A submission answer that is already finished with an error is a failed job, even
+if its status says it succeeded (`getFinishedVideoError`). AtlasCloud, Alibaba,
+MiniMax and fal jobs start as `queued` and fail at the first status poll instead.
 
 Generic 4xx wording such as "X is not supported for this model" or
 `unsupported_content_type` stays a client error: users sending wrong requests
