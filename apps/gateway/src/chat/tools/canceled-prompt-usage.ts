@@ -1,0 +1,470 @@
+import { createHash, createHmac } from "node:crypto";
+
+import { redisClient } from "@llmgateway/cache";
+import { logger, toError } from "@llmgateway/logger";
+import {
+	supportsOpenAIExplicitPromptCache,
+	type ProviderModelMapping,
+} from "@llmgateway/models";
+import { estimateChatMessageTokens } from "@llmgateway/shared";
+import { getApiKeyHashSecret } from "@llmgateway/shared/api-key-hash";
+
+import type { CompletionsRequest } from "@/chat/schemas/completions.js";
+
+// A canceled request usually ends before the provider reports its usage. Its
+// prompt is then priced from the conversation's last reported usage: what that
+// turn left in the provider's cache is read back, the rest is new input.
+
+const KEY_PREFIX = "prompt_usage:";
+const HMAC_DOMAIN = "llmgw:prompt-usage:v1:";
+const RECALL_TIMEOUT_MS = 250;
+/** How many messages a turn may add before its predecessor is not found. */
+const MAX_NEW_MESSAGES = 64;
+/** Caches start at this many tokens where the catalogue names no other. */
+const MIN_CACHEABLE_TOKENS = 1024;
+/** A smaller prompt says too little about the tokenizer to correct with. */
+const MIN_RATIO_TOKENS = 1000;
+const DEFAULT_TTL_SECONDS = 30 * 60;
+const MARKED_TTL_SECONDS = 5 * 60;
+const MARKED_1H_TTL_SECONDS = 60 * 60;
+
+/** Providers that cache only what the request marks, for five minutes or 1h. */
+const MARKED_CACHE_PROVIDERS = new Set([
+	"anthropic",
+	"azure-anthropic",
+	"vertex-anthropic",
+	"aws-bedrock",
+]);
+/** With its value: a tool can have a parameter of the same name. */
+const CACHE_MARKER =
+	/"(?:cache_control|cachePoint)":\{[^{}]*"type":"(?:ephemeral|default)"[^{}]*\}|"prompt_cache_breakpoint":\{"mode":"explicit"\}/g;
+const MARKER_FIELDS = new Set([
+	"cache_control",
+	"tool_result_cache_control",
+	"prompt_cache_breakpoint",
+]);
+
+const toTokens = (chars: number) => Math.round(chars / 4);
+
+/** Whose provider cache a prompt is in. Nothing is shared across scopes. */
+export interface PromptUsageScope {
+	organizationId: string;
+	/** Id of the customer's own key; undefined for the platform's. */
+	providerKeyId: string | undefined;
+	sessionId: string | undefined;
+	provider: string;
+	/** The API the provider is called through, e.g. "anthropic" for a carrier. */
+	transport: string;
+	region: string | undefined;
+	model: string;
+	mapping: ProviderModelMapping | undefined;
+}
+
+type Message = CompletionsRequest["messages"][number];
+
+interface Prompt {
+	messages: readonly Message[];
+	tools: readonly unknown[] | undefined;
+}
+
+/** `promptTokens` is the whole prompt; the other counts are parts of it. */
+export interface PromptUsage {
+	promptTokens: number;
+	cachedTokens: number;
+	cacheWriteTokens: number;
+	cacheWrite1hTokens: number;
+}
+
+interface Turn {
+	promptTokens: number;
+	/** The part of the prompt the provider's cache holds after the turn. */
+	coveredTokens: number;
+}
+
+interface Boundary {
+	key: string;
+	/** Text up to here, in characters. */
+	chars: number;
+	/** Whether text is all there is up to here. */
+	textOnly: boolean;
+}
+
+/** Text the provider reads from a message, tool call arguments included. */
+function messageChars(message: Message): number {
+	const { content } = message;
+	let chars = 0;
+	if (typeof content === "string") {
+		chars = content.length;
+	} else if (Array.isArray(content)) {
+		for (const part of content) {
+			if ("text" in part && typeof part.text === "string") {
+				chars += part.text.length;
+			}
+		}
+	}
+	for (const call of message.tool_calls ?? []) {
+		chars += call.function.name.length + call.function.arguments.length;
+	}
+	return chars;
+}
+
+function isTextOnly({ content }: Message): boolean {
+	return (
+		!Array.isArray(content) ||
+		content.every((part) => "text" in part && typeof part.text === "string")
+	);
+}
+
+const withoutMarkers = (key: string, value: unknown) =>
+	MARKER_FIELDS.has(key) ? undefined : value;
+
+/**
+ * The same for a message whose cache markers moved on to a later one. Its texts
+ * may have been sent apart only to mark the last, so they count as one.
+ */
+function serializeMessage(message: Message): string {
+	const { content } = message;
+	const parts: unknown[] = [];
+	let text: string | null = null;
+	for (const part of Array.isArray(content) ? content : [content ?? ""]) {
+		if (typeof part === "string") {
+			text = (text ?? "") + part;
+		} else if (part.type === "text") {
+			text = (text ?? "") + part.text;
+		} else {
+			parts.push(text, part);
+			text = null;
+		}
+	}
+	return JSON.stringify(
+		{ ...message, content: [...parts, text] },
+		withoutMarkers,
+	);
+}
+
+/** One boundary per message: the prompt up to and including it. */
+function promptBoundaries(
+	scope: PromptUsageScope,
+	{ messages, tools }: Prompt,
+): Boundary[] {
+	const secret = getApiKeyHashSecret();
+	const owner = JSON.stringify([
+		scope.organizationId,
+		scope.providerKeyId ?? null,
+		scope.sessionId ?? null,
+		scope.provider,
+		scope.region ?? null,
+		scope.model,
+	]);
+	const toolText = tools?.length ? JSON.stringify(tools, withoutMarkers) : "";
+	let digest = createHash("sha256").update(toolText).digest("hex");
+	let chars = toolText.length;
+	let textOnly = true;
+	const firstKey = messages.length - 1 - MAX_NEW_MESSAGES;
+	return messages.map((message, index) => {
+		digest = createHash("sha256")
+			.update(digest)
+			.update(serializeMessage(message))
+			.digest("hex");
+		chars += messageChars(message);
+		textOnly &&= isTextOnly(message);
+		return {
+			key:
+				index < firstKey
+					? ""
+					: KEY_PREFIX +
+						createHmac("sha256", secret)
+							.update(HMAC_DOMAIN)
+							.update(owner)
+							.update(digest)
+							.digest("hex"),
+			chars,
+			textOnly,
+		};
+	});
+}
+
+function cachesOnlyMarked(
+	{ transport, mapping }: PromptUsageScope,
+	explicitCacheUsed: boolean,
+): boolean {
+	return (
+		// Others speak the Anthropic format too, and cache on their own.
+		(MARKED_CACHE_PROVIDERS.has(transport) &&
+			mapping?.cacheWriteInputPrice !== undefined) ||
+		(transport === "alibaba" && explicitCacheUsed)
+	);
+}
+
+/** Whether the provider reports what it adds to its cache. */
+function reportsCacheWrites(
+	scope: PromptUsageScope,
+	explicitCacheUsed: boolean,
+): boolean {
+	return (
+		supportsOpenAIExplicitPromptCache(scope.model) ||
+		cachesOnlyMarked(scope, explicitCacheUsed)
+	);
+}
+
+const minimumTokens = ({ mapping }: PromptUsageScope) =>
+	mapping?.minCacheableTokens ?? MIN_CACHEABLE_TOKENS;
+
+/** What a provider that caches on its own holds after reading a prompt. */
+function implicitlyCovered(
+	scope: PromptUsageScope,
+	promptTokens: number,
+): number {
+	return scope.mapping?.cachedInputPrice !== undefined &&
+		promptTokens >= minimumTokens(scope)
+		? promptTokens
+		: 0;
+}
+
+function store(
+	scope: PromptUsageScope,
+	key: string,
+	turn: Turn,
+	written1h: boolean,
+	explicitCacheUsed: boolean,
+) {
+	const ttl = !cachesOnlyMarked(scope, explicitCacheUsed)
+		? DEFAULT_TTL_SECONDS
+		: written1h
+			? MARKED_1H_TTL_SECONDS
+			: MARKED_TTL_SECONDS;
+	// Never awaited, nor queued for a lost connection: no request depends on it.
+	if (redisClient.status === "ready") {
+		redisClient
+			.pipeline()
+			.set(key, `${turn.promptTokens}:${turn.coveredTokens}`, "EX", ttl)
+			.exec()
+			.then((results) => {
+				const error = results?.[0]?.[0];
+				if (error) {
+					throw error;
+				}
+			})
+			.catch((error: unknown) => {
+				logger.warn("Failed to store a turn's prompt usage", toError(error));
+			});
+	}
+}
+
+/** Keep the usage a provider reported for a turn until its cache expires. */
+export function rememberPromptUsage(
+	scope: PromptUsageScope,
+	prompt: Prompt,
+	usage: PromptUsage,
+	/** Whether a search added text that the next turn does not send. */
+	searched: boolean,
+	explicitCacheUsed: boolean,
+): void {
+	if (!prompt.messages.length || usage.promptTokens <= 0) {
+		return;
+	}
+	const { cacheWriteTokens, cacheWrite1hTokens } = usage;
+	// Hashing a long prompt takes a moment; let the response finish first.
+	setImmediate(() => {
+		const { key, chars } = promptBoundaries(scope, prompt).at(-1)!;
+		const promptTokens = searched
+			? Math.min(usage.promptTokens, toTokens(chars))
+			: usage.promptTokens;
+		const coveredTokens = reportsCacheWrites(scope, explicitCacheUsed)
+			? usage.cachedTokens + cacheWriteTokens
+			: implicitlyCovered(scope, promptTokens);
+		store(
+			scope,
+			key,
+			{
+				promptTokens,
+				coveredTokens: Math.min(promptTokens, coveredTokens),
+			},
+			cacheWrite1hTokens > 0 && cacheWrite1hTokens >= cacheWriteTokens,
+			explicitCacheUsed,
+		);
+	});
+}
+
+/** The longest earlier turn of this conversation, unless Redis is slow. */
+async function recallTurn(
+	boundaries: Boundary[],
+): Promise<{ turn: Turn; at: Boundary } | null> {
+	const candidates = boundaries.filter(({ key }) => key).reverse();
+	if (candidates.length === 0 || redisClient.status !== "ready") {
+		return null;
+	}
+	let timer: NodeJS.Timeout | undefined;
+	try {
+		const results = await Promise.race([
+			redisClient
+				.pipeline()
+				.mget(candidates.map(({ key }) => key))
+				.exec(),
+			new Promise<null>((resolve) => {
+				timer = setTimeout(() => resolve(null), RECALL_TIMEOUT_MS);
+			}),
+		]);
+		const [error, values] = results?.[0] ?? [null, []];
+		if (error) {
+			throw error;
+		}
+		for (const [index, value] of (values as (string | null)[]).entries()) {
+			const counts = value?.match(/^(\d+):(\d+)$/);
+			if (counts) {
+				return {
+					turn: {
+						promptTokens: Number(counts[1]),
+						coveredTokens: Number(counts[2]),
+					},
+					at: candidates[index],
+				};
+			}
+		}
+	} catch (error) {
+		logger.warn("Failed to read a turn's prompt usage", toError(error));
+	} finally {
+		clearTimeout(timer);
+	}
+	return null;
+}
+
+/**
+ * What a request asks the provider to write to its cache: all but the last
+ * `unwrittenChars` of the prompt. Null when it writes nothing.
+ */
+function cacheWriteScope(
+	scope: PromptUsageScope,
+	requestBody: unknown,
+	explicitCacheUsed: boolean,
+): { unwrittenChars: number; oneHour: boolean } | null {
+	if (
+		scope.mapping?.cacheWriteInputPrice === undefined ||
+		!reportsCacheWrites(scope, explicitCacheUsed) ||
+		typeof requestBody !== "object" ||
+		requestBody === null
+	) {
+		return null;
+	}
+	const { messages, input, ...rest } = requestBody as Record<string, unknown>;
+	const { prompt_cache_options: options } = rest as {
+		prompt_cache_options?: { mode?: string };
+	};
+	if (
+		supportsOpenAIExplicitPromptCache(scope.model) &&
+		options?.mode !== "explicit"
+	) {
+		return { unwrittenChars: 0, oneHour: false };
+	}
+	const items = messages ?? input;
+	const markers: string[] = [];
+	let unwrittenChars = 0;
+	for (const item of [
+		rest,
+		...(Array.isArray(items) ? (items as unknown[]) : []),
+	]) {
+		const json = JSON.stringify(item);
+		const found = json.match(CACHE_MARKER);
+		if (found) {
+			markers.push(...found);
+			unwrittenChars = 0;
+		} else if (markers.length > 0) {
+			unwrittenChars += json.length;
+		}
+	}
+	return markers.length > 0
+		? {
+				unwrittenChars,
+				oneHour: markers.every((marker) => marker.includes('"1h"')),
+			}
+		: null;
+}
+
+/**
+ * The prompt usage of a canceled request the provider reported none for, and
+ * whether an earlier turn of its conversation was found.
+ */
+export async function estimateCanceledPromptUsage(
+	scope: PromptUsageScope,
+	prompt: Prompt,
+	requestBody: unknown,
+	explicitCacheUsed: boolean,
+): Promise<PromptUsage & { fromEarlierTurn: boolean }> {
+	const boundaries = promptBoundaries(scope, prompt);
+	const end = boundaries.at(-1);
+	const written = cacheWriteScope(scope, requestBody, explicitCacheUsed);
+	const withWrites = (
+		promptTokens: number,
+		cachedTokens: number,
+		cacheWriteTokens: number,
+	) => ({
+		promptTokens,
+		cachedTokens,
+		cacheWriteTokens,
+		cacheWrite1hTokens: written?.oneHour ? cacheWriteTokens : 0,
+	});
+
+	const recalled = await recallTurn(boundaries);
+	if (!end || !recalled) {
+		// Images are part of the prompt unless the model prices them apart.
+		const images =
+			scope.mapping?.imageInputPrice === undefined
+				? estimateChatMessageTokens([...prompt.messages], scope.model) -
+					estimateChatMessageTokens([...prompt.messages])
+				: 0;
+		const promptTokens = Math.max(1, toTokens(end?.chars ?? 0) + images);
+		const writable = written
+			? promptTokens - toTokens(written.unwrittenChars)
+			: 0;
+		return {
+			...withWrites(
+				promptTokens,
+				0,
+				writable >= minimumTokens(scope) ? writable : 0,
+			),
+			fromEarlierTurn: false,
+		};
+	}
+
+	const { turn, at } = recalled;
+	const estimatedBefore = toTokens(at.chars);
+	// How this conversation's text really tokenizes, as far as it is known.
+	const ratio =
+		at.textOnly && estimatedBefore >= MIN_RATIO_TOKENS
+			? Math.min(2, Math.max(0.25, turn.promptTokens / estimatedBefore))
+			: 1;
+	// Added images are left out: their size is unknown, and a canceled request
+	// must not cost more than the completed one.
+	const added = Math.round(((end.chars - at.chars) / 4) * ratio);
+	const marked = written
+		? Math.max(0, added - Math.round((written.unwrittenChars / 4) * ratio))
+		: 0;
+	// The minimum counts from the start of the prompt.
+	const writable =
+		turn.coveredTokens + marked >= minimumTokens(scope) ? marked : 0;
+	const usage = withWrites(
+		turn.promptTokens + added,
+		turn.coveredTokens,
+		// OpenAI adds to its cache in larger steps than marked text.
+		supportsOpenAIExplicitPromptCache(scope.model) &&
+			writable < MIN_CACHEABLE_TOKENS
+			? 0
+			: writable,
+	);
+	if (added > 0) {
+		// The provider has read the addition too: a repeat finds it cached.
+		store(
+			scope,
+			end.key,
+			{
+				promptTokens: usage.promptTokens,
+				coveredTokens: reportsCacheWrites(scope, explicitCacheUsed)
+					? turn.coveredTokens + writable
+					: implicitlyCovered(scope, usage.promptTokens),
+			},
+			written?.oneHour ?? false,
+			explicitCacheUsed,
+		);
+	}
+	return { ...usage, fromEarlierTurn: true };
+}

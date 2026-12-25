@@ -1393,8 +1393,7 @@ anthropic.openapi(messages, async (c) => {
 				: {}),
 		},
 		body: JSON.stringify(openaiRequest),
-		// The inner handler cancels upstream on this signal; without it a client
-		// that disconnects keeps generating (and billing) until the provider ends.
+		// The client's disconnect cancels the upstream call in the chat handler.
 		signal: c.req.raw.signal,
 	});
 	forwardRateLimitHeaders(c, response);

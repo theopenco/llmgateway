@@ -1013,6 +1013,8 @@ responses.post("/", async (c) => {
 			// `{ error }` payload followed by [DONE]; track the event name so the
 			// failure ends this stream as response.failed, not response.completed.
 			let currentEventType: string | null = null;
+			// The client left and the chat handler stopped the provider.
+			let canceled = false;
 			let terminalSent = false;
 			const sendFailed = async (error?: ResponsesError) => {
 				terminalSent = true;
@@ -1037,13 +1039,16 @@ responses.post("/", async (c) => {
 				if (!line.startsWith("data: ")) {
 					return false;
 				}
+				if (currentEventType === "canceled") {
+					canceled = true;
+					return false;
+				}
 				const data = line.slice(6).trim();
 
 				if (data === "[DONE]") {
 					terminalSent = true;
-					// The client left and the chat handler canceled upstream: the
-					// output is partial, so it is neither stored nor appended.
-					if (c.req.raw.signal.aborted) {
+					// Partial output is neither stored nor appended.
+					if (canceled) {
 						return true;
 					}
 					await sendCreated();
@@ -1218,9 +1223,7 @@ responses.post("/", async (c) => {
 	// Store for previous_response_id (unless store: false). Storage always
 	// keeps encrypted reasoning payloads (even when the wire response strips
 	// them) so chaining preserves reasoning like OpenAI's stored responses do.
-	// A client that disconnected canceled the call, so the output is partial.
-	const canceled = c.req.raw.signal.aborted;
-	if (shouldStore && !canceled) {
+	if (shouldStore) {
 		await storeResponse(
 			logId,
 			storedResponseData(responsesResponse, inputItems, req),
@@ -1228,9 +1231,7 @@ responses.post("/", async (c) => {
 		);
 	}
 	await settleConversationTurn(
-		!canceled && isFinished(responsesResponse.status)
-			? responsesResponse.output
-			: null,
+		isFinished(responsesResponse.status) ? responsesResponse.output : null,
 	);
 
 	if (!includeEncryptedReasoning) {

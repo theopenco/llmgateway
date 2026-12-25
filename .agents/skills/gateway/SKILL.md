@@ -131,8 +131,18 @@ type that `transformStreamingToOpenai` turns into nothing readable belongs in
 reasoning release the stream and make later errors final. So do an opened message
 item and a role-only chat-completions chunk, although they carry no text yet.
 When the client leaves a held stream that reported usage or started a response,
-the held events replay into the normal parser and bill there;
-`respondCanceledStreaming` only estimates the prompt.
+the held events replay into the normal parser and bill there.
+
+A canceled request without reported prompt usage goes through
+`estimateCanceledPromptUsage` on every path: it prices the prompt from the
+conversation's last reported turn, kept in Redis as counts (`prompt_usage:*`).
+The invariants, tested in `test-utils/canceled-request-cost.ts` per endpoint: a
+canceled request never costs more than the same request completed when a turn is
+remembered, never 0 once the provider was called, and is one log row. Its
+`estimatedCost` is false only when the provider counted everything.
+
+`abandonedResponseMiddleware` cancels the body of a response whose client is
+gone, so that its writer finishes. It has to stay the outermost middleware.
 
 A canceled stream bills the provider's latest output count plus an estimate of
 the output delivered after it (`canceledStreamOutputTokens`), never the larger of
