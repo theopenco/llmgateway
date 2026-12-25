@@ -77,7 +77,7 @@ Zen keeps each model on providers it has benchmarked rather than routing to the 
 ## When each one costs less
 
 - **Zen** costs less if your month stays under roughly $27 of usage at Zen rates. It also has about a dozen free models for a limited time.
-- **DevPass Lite** ($29 for $58) costs less above that, and the gap widens on open models where DevPass rates are lower. At our cheapest GLM-5.3 provider, with three uncached input tokens for every output token, Lite’s allowance buys about as many tokens as $158 spent on Zen.
+- **DevPass Lite** ($29 for $58) costs less above that, and the gap widens on open models where DevPass rates are lower. At our cheapest GLM-5.3 provider, with three uncached input tokens for every output token, Lite’s allowance buys about as many tokens as $158 of usage on Zen, before card fees.
 
 ## Controls and privacy
 
