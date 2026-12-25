@@ -77,12 +77,21 @@ describe("request bodies", () => {
 		return { status: response.status, read };
 	}
 
-	test.each(["/orgs/any/skills", "/scim/v2/Groups"])(
+	test.each([
+		["/orgs/any/skills", 401],
+		["/scim/v2/Groups", 401],
+		["/stripe/webhook", 400],
+	])(
 		"%s answers an unknown caller before it reads the body",
-		async (path) => {
-			expect(await readBeforeAnswer(path)).toEqual({ status: 401, read: 0 });
+		async (path, status) => {
+			expect(await readBeforeAnswer(path)).toEqual({ status, read: 0 });
 		},
 	);
+
+	function expectReadUpTo(maxBytes: number, read: number) {
+		expect(read).toBeGreaterThan(maxBytes);
+		expect(read - maxBytes).toBeLessThan(256 * 1024);
+	}
 
 	test("a route's size limit applies while the body is read", async () => {
 		const { status, read } = await readBeforeAnswer("/orgs/any/skills", {
@@ -97,7 +106,7 @@ describe("request bodies", () => {
 		async (path) => {
 			const { status, read } = await readBeforeAnswer(path);
 			expect(status).toBe(413);
-			expect(read - MAX_BODY_BYTES_SIGNED_OUT).toBeLessThan(256 * 1024);
+			expectReadUpTo(MAX_BODY_BYTES_SIGNED_OUT, read);
 		},
 	);
 
@@ -107,7 +116,7 @@ describe("request bodies", () => {
 			"stripe-signature": "t=1,v1=a",
 		});
 		expect(status).toBe(413);
-		expect(read - MAX_BODY_BYTES_SIGNED_OUT).toBeLessThan(256 * 1024);
+		expectReadUpTo(MAX_BODY_BYTES_SIGNED_OUT, read);
 		expect(error).not.toHaveBeenCalled();
 	});
 
@@ -126,8 +135,7 @@ describe("request bodies", () => {
 			Cookie: token,
 		});
 		expect(status).toBe(413);
-		expect(read).toBeGreaterThan(MAX_BODY_BYTES);
-		expect(read - MAX_BODY_BYTES).toBeLessThan(256 * 1024);
+		expectReadUpTo(MAX_BODY_BYTES, read);
 	});
 
 	function streamInChunks(text: string, size: number) {

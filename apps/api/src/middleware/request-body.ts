@@ -98,8 +98,12 @@ export const requestBodyMiddleware: MiddlewareHandler<ServerTypes> = async (
 	c,
 	next,
 ) => {
-	if (c.req.path === STRIPE_WEBHOOK_PATH) {
-		// Stripe retries an event until it is accepted, so its text is not checked.
+	// Stripe retries an event until it is accepted, so its text is not checked.
+	// Without a signature the route answers before it reads the body.
+	if (
+		c.req.path === STRIPE_WEBHOOK_PATH &&
+		c.req.header("stripe-signature") !== undefined
+	) {
 		return await limitStripeEvent(c, next);
 	}
 	const { raw } = c.req;
