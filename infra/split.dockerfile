@@ -152,10 +152,10 @@ RUN --mount=type=cache,target=/app/.turbo --mount=type=secret,id=TURBO_TOKEN,env
 
 # Compiler for the Blood gateway. A new version also needs `blood pkg update` in apps/gateway-blood.
 FROM base-builder AS blood-toolchain
-ENV BLOOD_VERSION=0.0.22
+ENV BLOOD_VERSION=0.0.23
 RUN case "$(uname -m)" in \
-        aarch64) ARCH=arm64; SHA256=2a40114ff137097ea3910351f8859762712af567d5d4387ccf92ed15071da468 ;; \
-        x86_64) ARCH=x86_64; SHA256=f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b ;; \
+        aarch64) ARCH=arm64; SHA256=d91624e00ac7560d213b17b6e0e44bd147710971a15a4fbd6985bf6efb506d7e ;; \
+        x86_64) ARCH=x86_64; SHA256=22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a ;; \
         *) echo "unsupported arch: $(uname -m)" >&2; exit 1 ;; \
     esac && \
     curl -fsSL --retry 3 "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-${ARCH}.tar.gz" -o /tmp/blood.tar.gz && \

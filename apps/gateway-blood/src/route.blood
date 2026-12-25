@@ -37,7 +37,7 @@ pub fn Table.take(mut catalogue: gateway.catalogue.Catalogue) -> Table {
             let prices = gateway.costs.Prices.from_mapping(mapping)
             mapping.routing = .None
             table.priced.push(prices is .Some(_))
-            table.prices.push(prices ?? unpriced)
+            table.prices.push(prices ?? unpriced.clone())
             let route = route_to(catalogue, catalogue.models[m], mapping)
             table.unbilled.push(is_unlisted(catalogue.models[m], route.mapping, route.location))
             table.routes.push(route)
