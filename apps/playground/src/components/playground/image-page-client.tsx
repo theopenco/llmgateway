@@ -35,6 +35,7 @@ import {
 	isInsufficientCreditsError,
 	organizationCreditErrorMessage,
 } from "@/lib/credit-error";
+import { requestEnsuredKey } from "@/lib/ensure-key-request";
 import { toGeneratedImage } from "@/lib/image-download";
 import {
 	getModelImageConfig,
@@ -62,6 +63,7 @@ import { studioRate } from "@/lib/studio-rate";
 
 import { isOrganizationAdmin } from "@llmgateway/shared/organization-roles";
 import { usePostHog } from "@llmgateway/shared/posthog-lazy";
+import { reportRefusalMessage } from "@llmgateway/shared/unverified-accounts-client";
 
 import type { ApiModel, ApiProvider } from "@/lib/fetch-models";
 import type { AspectRatio, GalleryImage, GalleryItem } from "@/lib/image-gen";
@@ -381,11 +383,7 @@ export default function ImagePageClient({
 				return;
 			}
 			try {
-				const response = await fetch("/api/ensure-playground-key", {
-					method: "POST",
-					headers: { "Content-Type": "application/json" },
-					body: JSON.stringify({ projectId }),
-				});
+				const response = await requestEnsuredKey(projectId);
 				if (response.ok && selectedProject.id === projectId) {
 					ensuredProjectRef.current = projectId;
 				}
@@ -680,6 +678,7 @@ export default function ImagePageClient({
 							generatedImages = await readImageGenerationResponse(response);
 						} catch (error) {
 							if (error instanceof ImageGenerationError) {
+								reportRefusalMessage(error.message);
 								throw new Error(
 									isChatPlanContext &&
 										isInsufficientCreditsError(error.status, error.message)

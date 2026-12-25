@@ -27,6 +27,7 @@ import { SidebarProvider, SidebarTrigger } from "@/components/ui/sidebar";
 import { useRefreshCredits } from "@/hooks/useRefreshCredits";
 import { useUser } from "@/hooks/useUser";
 import { playgroundProjectHeaders } from "@/lib/constants";
+import { requestEnsuredKey } from "@/lib/ensure-key-request";
 import { useApi } from "@/lib/fetch-client";
 import {
 	ESCAPE_MODEL_COOKIE,
@@ -43,6 +44,7 @@ import {
 	getLevel,
 	scoreGame,
 } from "@llmgateway/shared/sandbox-escape";
+import { reportEmailNotVerified } from "@llmgateway/shared/unverified-accounts-client";
 
 import type { TraceEntry } from "@/components/escape/escape-trace";
 import type { ApiModel, ApiProvider } from "@/lib/fetch-models";
@@ -173,11 +175,7 @@ export function EscapeClient({
 		}
 		const ensureKey = async () => {
 			try {
-				const response = await fetch("/api/ensure-playground-key", {
-					method: "POST",
-					headers: { "Content-Type": "application/json" },
-					body: JSON.stringify({ projectId }),
-				});
+				const response = await requestEnsuredKey(projectId);
 				if (response.ok) {
 					ensuredProjectRef.current = projectId;
 				}
@@ -308,6 +306,7 @@ export function EscapeClient({
 					model,
 				}),
 			});
+			await reportEmailNotVerified(response);
 
 			if (!response.ok) {
 				const payload = (await response.json().catch(() => null)) as {

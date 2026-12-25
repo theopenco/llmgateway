@@ -1,5 +1,7 @@
 import { OpenAPIHono } from "@hono/zod-openapi";
 
+import { assertMayCallAuthEndpoint } from "@/lib/unverified-account-gate.js";
+
 import { hasDeploymentEnterpriseAccess } from "@llmgateway/shared/enterprise-license";
 
 import { apiAuth } from "./config.js";
@@ -42,7 +44,7 @@ authHandler.use("*", async (c, next) => {
 	return await next();
 });
 
-authHandler.on(["POST", "GET"], "/auth/*", (c) => {
+authHandler.on(["POST", "GET"], "/auth/*", async (c) => {
 	const pathname = new URL(c.req.url).pathname;
 	if (BLOCKED_SSO_PLUGIN_PATHS.has(pathname)) {
 		return c.json({ error: "not_found", message: "Not found" }, 404);
@@ -59,5 +61,9 @@ authHandler.on(["POST", "GET"], "/auth/*", (c) => {
 			403,
 		);
 	}
-	return apiAuth.handler(c.req.raw);
+	const user = c.get("user");
+	if (user) {
+		await assertMayCallAuthEndpoint(c, user, pathname.slice("/auth".length));
+	}
+	return await apiAuth.handler(c.req.raw);
 });

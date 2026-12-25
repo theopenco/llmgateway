@@ -1,6 +1,7 @@
 import { OpenAPIHono } from "@hono/zod-openapi";
 
 import { apiAuth as auth } from "@/auth/config.js";
+import { assertMayCallRoute } from "@/lib/unverified-account-gate.js";
 
 import { db } from "@llmgateway/db";
 import { accountBlockMessage } from "@llmgateway/shared/account-block";
@@ -96,10 +97,19 @@ routes.use("/*", async (c, next) => {
 
 	const user = await db.query.user.findFirst({
 		where: { id: { eq: session.user.id } },
-		columns: { status: true, blockReason: true },
+		columns: {
+			id: true,
+			status: true,
+			blockReason: true,
+			emailVerified: true,
+			createdAt: true,
+		},
 	});
 	if (user?.status === "deactivated") {
 		return c.json({ message: accountBlockMessage(user.blockReason) }, 403);
+	}
+	if (user) {
+		await assertMayCallRoute(c, user);
 	}
 
 	c.set("user", session.user);

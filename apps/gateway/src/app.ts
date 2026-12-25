@@ -70,6 +70,7 @@ import { requestBodyMiddleware } from "./middleware/request-body.js";
 import { requestIdMiddleware } from "./middleware/request-id.js";
 import { storableTextMiddleware } from "./middleware/storable-text.js";
 import { tracingMiddleware } from "./middleware/tracing.js";
+import { unverifiedAccountMiddleware } from "./middleware/unverified-account.js";
 import { models } from "./models/route.js";
 import { moderationsRoute } from "./moderations/route.js";
 import { ocrRoute } from "./ocr/route.js";
@@ -171,6 +172,7 @@ app.use("*", keyStatusRateLimitMiddleware);
 // scale with the organization's lifetime spend tier. Only configured `/v1/*`
 // paths are throttled; everything else passes through.
 app.use("*", orgRateLimitMiddleware);
+app.use("*", unverifiedAccountMiddleware);
 
 // Middleware to check for application/json content type on POST requests
 // Excludes /mcp endpoint which handles its own content type validation

@@ -44,6 +44,7 @@ import {
 	normalizeDecisionQuestions,
 	toQuestionDrafts,
 } from "@/lib/decisions";
+import { requestEnsuredKey } from "@/lib/ensure-key-request";
 import { mapModels } from "@/lib/mapmodels";
 import {
 	DECISIONS_MODEL_COOKIE,
@@ -55,6 +56,7 @@ import { writeSearchParams } from "@/lib/write-search-params";
 
 import { isOrganizationAdmin } from "@llmgateway/shared/organization-roles";
 import { usePostHog } from "@llmgateway/shared/posthog-lazy";
+import { reportEmailNotVerified } from "@llmgateway/shared/unverified-accounts-client";
 
 import type {
 	DecisionAnswer,
@@ -373,11 +375,7 @@ export default function DecisionsPageClient({
 				return;
 			}
 			try {
-				const response = await fetch("/api/ensure-playground-key", {
-					method: "POST",
-					headers: { "Content-Type": "application/json" },
-					body: JSON.stringify({ projectId }),
-				});
+				const response = await requestEnsuredKey(projectId);
 				if (response.ok && !cancelled) {
 					ensuredProjectRef.current = projectId;
 				}
@@ -619,6 +617,7 @@ export default function DecisionsPageClient({
 							questions: normalizedQuestions,
 						}),
 					});
+					await reportEmailNotVerified(response);
 
 					if (!response.ok) {
 						const errorData = await response.json().catch(() => null);

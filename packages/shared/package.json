@@ -26,6 +26,16 @@
 			"import": "./dist/account-block.js",
 			"default": "./dist/account-block.js"
 		},
+		"./unverified-accounts": {
+			"types": "./dist/unverified-accounts.d.ts",
+			"import": "./dist/unverified-accounts.js",
+			"default": "./dist/unverified-accounts.js"
+		},
+		"./unverified-accounts-client": {
+			"types": "./dist/unverified-accounts-client.d.ts",
+			"import": "./dist/unverified-accounts-client.js",
+			"default": "./dist/unverified-accounts-client.js"
+		},
 		"./sign-in-challenge": {
 			"types": "./dist/sign-in-challenge.d.ts",
 			"import": "./dist/sign-in-challenge.js",

@@ -12,6 +12,8 @@ import {
 	type MicrophoneCaptureHandles,
 } from "@/lib/realtime-audio";
 
+import { reportEmailNotVerified } from "@llmgateway/shared/unverified-accounts-client";
+
 import type { RealtimeCallStatus } from "@/hooks/use-realtime-call";
 
 /**
@@ -474,6 +476,7 @@ export function useTranscriptionSession({
 					},
 					body: JSON.stringify({ model: currentModel, type: "transcription" }),
 				});
+				await reportEmailNotVerified(response);
 				if (!response.ok) {
 					const data = (await response.json().catch(() => null)) as {
 						error?: string;

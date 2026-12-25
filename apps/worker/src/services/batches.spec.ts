@@ -121,6 +121,10 @@ async function gateway(input: string | URL | Request, init?: RequestInit) {
 			return json(403, {
 				error: { message: "budget", code: "member_budget_exceeded" },
 			});
+		case "unverified":
+			return json(403, {
+				error: { message: "verify", code: "email_not_verified" },
+			});
 		case "forbidden":
 			return json(403, {
 				error: { message: "denied", code: "permission_denied" },
@@ -583,8 +587,8 @@ describe("batch worker", () => {
 		expect(rows.every((row) => row.error?.code === "batch_expired")).toBe(true);
 	});
 
-	test.each(["limited", "budget"])(
-		"waits when the gateway reports a spend limit (%s)",
+	test.each(["limited", "budget", "unverified"])(
+		"waits when the gateway refuses the key for now (%s)",
 		async (content) => {
 			await createBatch([line("a", content), line("b", "ok")]);
 			await runBatchHousekeeping();

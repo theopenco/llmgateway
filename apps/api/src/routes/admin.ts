@@ -105,6 +105,7 @@ import {
 	getThreeDSecureEnvOverride,
 	setForcedThreeDSecureMode,
 } from "@/lib/three-d-secure.js";
+import { canVerifyEmails } from "@/lib/unverified-account-gate.js";
 import { adminMiddleware } from "@/middleware/admin.js";
 import { getStripe } from "@/routes/payments.js";
 import {
@@ -256,6 +257,10 @@ import {
 	ENTERPRISE_FEATURES,
 	normalizeEnterpriseFeatures,
 } from "@llmgateway/shared/enterprise-features";
+import {
+	UNVERIFIED_ACTION_MODES,
+	UNVERIFIED_KEY_MODES,
+} from "@llmgateway/shared/unverified-accounts";
 
 import type { ServerTypes } from "@/vars.js";
 import type { ContentFilterSettings, SystemBanner } from "@llmgateway/shared";
@@ -7233,6 +7238,8 @@ const signInProtectionModesSchema = z.object({
 	verification: z.enum(VERIFICATION_MODES),
 	newDeviceAlerts: z.boolean(),
 	reservedDomains: z.boolean(),
+	unverifiedActions: z.enum(UNVERIFIED_ACTION_MODES),
+	unverifiedKeys: z.enum(UNVERIFIED_KEY_MODES),
 });
 
 const signInProtectionSchema = z
@@ -7240,11 +7247,15 @@ const signInProtectionSchema = z
 		// The stored admin setting.
 		stored: signInProtectionModesSchema.extend({
 			verificationSince: z.string().nullable(),
+			unverifiedActionsSince: z.string().nullable(),
 		}),
 		// Env variables that override the stored setting, per measure.
 		envOverrides: signInProtectionModesSchema.partial(),
 		// Email verification needs the hosted mail setup; self-hosted ignores it.
 		hosted: z.boolean(),
+		// Whether verification mail can go out. Without it the unverified-account
+		// measures are inert.
+		canVerifyEmails: z.boolean(),
 		// What `reservedDomains` reserves when on.
 		reservedSignupDomains: z.array(z.string()),
 	})
@@ -7257,6 +7268,7 @@ async function signInProtectionState() {
 		stored: await getStoredSignInProtection(),
 		envOverrides,
 		hosted: process.env.HOSTED === "true",
+		canVerifyEmails: canVerifyEmails(),
 		reservedSignupDomains: getReservedSignupDomains(true),
 	};
 }
@@ -7302,7 +7314,21 @@ admin.openapi(getSignInProtectionRoute, async (c) => {
 });
 
 admin.openapi(updateSignInProtectionRoute, async (c) => {
-	await setSignInProtection(c.req.valid("json"));
+	const update = c.req.valid("json");
+	// The gateway cannot tell whether mail is set up, so a mode that would lock
+	// accounts out for good is never stored.
+	if (
+		[update.unverifiedActions, update.unverifiedKeys].some(
+			(mode) => mode !== undefined && mode !== "off",
+		) &&
+		!canVerifyEmails()
+	) {
+		throw new HTTPException(400, {
+			message:
+				"This deployment cannot send verification emails, so unverified accounts could never verify. Set up email delivery first.",
+		});
+	}
+	await setSignInProtection(update);
 	return c.json(await signInProtectionState());
 });
 
