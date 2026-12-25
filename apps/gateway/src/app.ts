@@ -65,7 +65,7 @@ import {
 } from "./middleware/key-checks.js";
 import { orgRateLimitMiddleware } from "./middleware/org-rate-limit.js";
 import { rejectionLogMiddleware } from "./middleware/rejection-log.js";
-import { requestDecompressionMiddleware } from "./middleware/request-decompression.js";
+import { requestBodyMiddleware } from "./middleware/request-body.js";
 import { requestIdMiddleware } from "./middleware/request-id.js";
 import { storableTextMiddleware } from "./middleware/storable-text.js";
 import { tracingMiddleware } from "./middleware/tracing.js";
@@ -169,9 +169,6 @@ app.use("*", keyStatusRateLimitMiddleware);
 // paths are throttled; everything else passes through.
 app.use("*", orgRateLimitMiddleware);
 
-// Decode gzip/deflate/br/zstd request bodies before any route reads them.
-app.use("*", requestDecompressionMiddleware);
-
 // Middleware to check for application/json content type on POST requests
 // Excludes /mcp endpoint which handles its own content type validation
 // Excludes /oauth endpoints which accept form-urlencoded or JSON
@@ -201,7 +198,9 @@ app.use("*", async (c, next) => {
 	return await next();
 });
 
-// After the content-type check, which rejects without reading the body.
+// After the content-type check, which rejects without reading the body. Cap
+// request bodies and decode gzip/deflate/br/zstd before any route reads them.
+app.use("*", requestBodyMiddleware);
 app.use("*", storableTextMiddleware);
 
 app.onError((error, c) => {
