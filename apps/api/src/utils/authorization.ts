@@ -8,8 +8,11 @@ export {
 	type ApiKeyScope,
 } from "@llmgateway/actions";
 
-async function loadUserMemberships(userId: string) {
-	return await db.query.userOrganization.findMany({
+async function loadUserMemberships(
+	userId: string,
+	database: Pick<typeof db, "query"> = db,
+) {
+	return await database.query.userOrganization.findMany({
 		where: {
 			userId: {
 				eq: userId,
@@ -74,12 +77,14 @@ export async function getAdminOrganizationIds(
 /**
  * Get all active (non-deleted) organization IDs that a user belongs to
  * @param userId - The user ID to check
+ * @param database - The open transaction, when called inside one
  * @returns Promise<string[]> - Array of active organization IDs
  */
 export async function getActiveUserOrganizationIds(
 	userId: string,
+	database?: Pick<typeof db, "query">,
 ): Promise<string[]> {
-	const userOrgs = await loadUserMemberships(userId);
+	const userOrgs = await loadUserMemberships(userId, database);
 	return userOrgs
 		.filter((uo) => uo.organization?.status !== "deleted")
 		.map((uo) => uo.organization!.id);
