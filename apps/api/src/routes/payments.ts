@@ -138,6 +138,49 @@ export async function isInternationalPaymentMethod(
 	return Boolean(country) && country !== "US";
 }
 
+/**
+ * Looks up a payment method the caller named. A missing one and one of another
+ * customer get the same answer.
+ */
+async function retrieveOwnPaymentMethod(
+	stripePaymentMethodId: string,
+	stripeCustomerId: string,
+): Promise<Stripe.PaymentMethod> {
+	const unusable = () =>
+		new HTTPException(400, {
+			message:
+				"This payment method can't be used. Choose another one or add a new card.",
+		});
+
+	let paymentMethod: Stripe.PaymentMethod;
+	try {
+		paymentMethod = await getStripe().paymentMethods.retrieve(
+			stripePaymentMethodId,
+		);
+	} catch (error) {
+		if (
+			error instanceof Stripe.errors.StripeInvalidRequestError &&
+			error.code === "resource_missing"
+		) {
+			throw unusable();
+		}
+		throw error;
+	}
+
+	const customerId =
+		typeof paymentMethod.customer === "string"
+			? paymentMethod.customer
+			: (paymentMethod.customer?.id ?? null);
+
+	// Freshly created PMs are unattached (customer === null) until the
+	// setup_intent.succeeded webhook attaches them. Reject only when the
+	// PM is attached to a *different* customer.
+	if (customerId && customerId !== stripeCustomerId) {
+		throw unusable();
+	}
+	return paymentMethod;
+}
+
 const createPaymentIntent = createRoute({
 	method: "post",
 	path: "/create-payment-intent",
@@ -232,23 +275,10 @@ payments.openapi(createPaymentIntent, async (c) => {
 		const stripeCustomerId = await ensureStripeCustomer(organizationId);
 
 		if (stripePaymentMethodId) {
-			const stripePaymentMethod = await getStripe().paymentMethods.retrieve(
+			const stripePaymentMethod = await retrieveOwnPaymentMethod(
 				stripePaymentMethodId,
+				stripeCustomerId,
 			);
-
-			const paymentMethodCustomer =
-				typeof stripePaymentMethod.customer === "string"
-					? stripePaymentMethod.customer
-					: (stripePaymentMethod.customer?.id ?? null);
-
-			// Freshly created PMs are unattached (customer === null) until the
-			// setup_intent.succeeded webhook attaches them. Reject only when the
-			// PM is attached to a *different* customer.
-			if (paymentMethodCustomer && paymentMethodCustomer !== stripeCustomerId) {
-				throw new HTTPException(403, {
-					message: "Payment method does not belong to this customer",
-				});
-			}
 
 			const country = stripePaymentMethod.card?.country;
 			isInternational = Boolean(country) && country !== "US";
