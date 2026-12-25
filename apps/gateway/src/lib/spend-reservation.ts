@@ -26,6 +26,7 @@ import {
 	getRateLimitEnvNumber,
 	isCappedOrg,
 	isSpendCapEnabled,
+	type OrgLimitType,
 	spendDailyKey,
 	spendHoldKey,
 	spendMonthlyKey,
@@ -103,7 +104,7 @@ export const UNKNOWN_MAX_OUTPUT_TOKENS = 32_768;
 /**
  * Give up on the tier lookup, the cost estimate, the reservation round trip, the
  * Redis reads that judge a wallet's request and the early hold of its cost, each
- * after this long, and fail open.
+ * after at most this long, and fail open.
  */
 export const HOLD_TIMEOUT_MS = 250;
 
@@ -669,6 +670,8 @@ type AssertSpendHoldOptions = Omit<
 	"estimateUsd" | "enforce"
 > & {
 	estimate: () => Promise<number | null>;
+	/** Set by `assertSpendHold`. */
+	holdsWait?: HoldsWait;
 };
 
 /** What `shadow` found out about a wallet's request, reported once at the end. */
@@ -682,6 +685,16 @@ interface HoldJudgement {
 	/** What the request's wallet cannot cover of the estimate. */
 	shortfallUsd?: number;
 	shadow?: ShadowOutcome;
+}
+
+/** Refuses a wallet's request, unless its current wallet covers it. */
+class WalletRefusal extends Error {
+	public constructor(
+		public readonly exception: HTTPException,
+		public readonly limitType: OrgLimitType,
+	) {
+		super(exception.message);
+	}
 }
 
 /** Client requests that `shadow` already reported as refused. */
@@ -761,12 +774,10 @@ async function judgeShortfall(
 			organizationId: org.id,
 			limit: period,
 		});
-		// Not awaited: tracking must not delay the rejection (it never throws).
-		void recordLimitHit({
-			organizationId: org.id,
-			limitType: period === "daily" ? "spend_cap_daily" : "spend_cap_monthly",
-		});
-		throw endUserLimitError(c, retryAfter);
+		throw new WalletRefusal(
+			endUserLimitError(c, retryAfter),
+			period === "daily" ? "spend_cap_daily" : "spend_cap_monthly",
+		);
 	}
 	return {
 		result: "shadow_cap_reached",
@@ -828,6 +839,35 @@ function roundUsd(value: Decimal.Value): Decimal {
 const HOLDS_POLL_MS = 25;
 
 /**
+ * A request's one wait for the holds of its wallet: what all reads and pauses
+ * have left, also when it is judged twice, and the last holds that were read.
+ */
+interface HoldsWait {
+	leftMs: number;
+	holds?: Record<string, string>;
+}
+
+/** The holds of a wallet, or the last ones read once the wait is over. */
+async function readWalletHolds(
+	walletId: string,
+	wait: HoldsWait,
+	until: number,
+): Promise<Record<string, string>> {
+	try {
+		wait.holds = await withTimeout(
+			redisClient.hgetall(walletHoldKey(walletId)),
+			Math.max(0, until - Date.now()),
+			"wallet read",
+		);
+	} catch (error) {
+		if (!wait.holds || !(error instanceof SpendHoldTimeoutError)) {
+			throw error;
+		}
+	}
+	return wait.holds;
+}
+
+/**
  * What a wallet has left besides its holds, never more than its balance. Usage
  * is debited from the balance first and its holds end right after. In between, a
  * newer and lower balance already lacks a cost that is still held, or it was
@@ -839,19 +879,17 @@ async function getWalletLeftUsd(
 	walletId: string,
 	wallet: HoldWallet | undefined,
 	neededUsd: Decimal,
+	wait: HoldsWait = { leftMs: HOLD_TIMEOUT_MS },
 ): Promise<Decimal> {
-	const deadline = Date.now() + HOLD_TIMEOUT_MS;
+	const until = Date.now() + wait.leftMs;
 	for (;;) {
 		// Read after the balance, so a request that was billed in between left its
 		// newer balance here.
 		const { heldUsd, stored } = await sumWalletHolds(
-			withTimeout(
-				redisClient.hgetall(walletHoldKey(walletId)),
-				HOLD_TIMEOUT_MS,
-				"wallet read",
-			),
+			readWalletHolds(walletId, wait, until),
 			{ videos: true },
 		);
+		wait.leftMs = Math.max(0, until - Date.now());
 		const version = wallet ? walletVersion(wallet) : 0;
 		let balance = roundUsd(wallet?.balance ?? 0);
 		if (
@@ -869,7 +907,8 @@ async function getWalletLeftUsd(
 			stored.version >= version ||
 			leftUsd.lessThan(neededUsd) ||
 			balance.minus(heldUsd).greaterThanOrEqualTo(neededUsd) ||
-			Date.now() >= deadline
+			// One more pause must leave time to read, also for a second judgement.
+			wait.leftMs < 2 * HOLDS_POLL_MS
 		) {
 			return Decimal.max(0, leftUsd);
 		}
@@ -901,7 +940,7 @@ async function readCurrentWallet(
  */
 async function judgeUnheldWallet(
 	c: Pick<Context, "header">,
-	{ org, wallet, estimate }: AssertSpendHoldOptions,
+	{ org, wallet, estimate, holdsWait }: AssertSpendHoldOptions,
 ): Promise<HoldJudgement | undefined> {
 	if (!wallet) {
 		return undefined;
@@ -922,7 +961,12 @@ async function judgeUnheldWallet(
 	}
 	const current = await readCurrentWallet(wallet);
 	const neededUsd = roundUsd(estimateUsd ?? 0);
-	const leftUsd = await getWalletLeftUsd(wallet.id, current, neededUsd);
+	const leftUsd = await getWalletLeftUsd(
+		wallet.id,
+		current,
+		neededUsd,
+		holdsWait,
+	);
 	const shortfallUsd = Decimal.max(0, neededUsd.minus(leftUsd)).toNumber();
 	return {
 		shortfallUsd,
@@ -956,10 +1000,33 @@ export async function assertSpendHold(
 	) {
 		return;
 	}
+	try {
+		await assertWalletHold(c, options, wallet);
+	} catch (error) {
+		if (!(error instanceof WalletRefusal)) {
+			throw error;
+		}
+		// Not awaited: tracking must not delay the rejection (it never throws).
+		void recordLimitHit({
+			organizationId: org.id,
+			limitType: error.limitType,
+		});
+		throw error.exception;
+	}
+}
+
+/** Judges a wallet's request, and again if the wallet has changed since. */
+async function assertWalletHold(
+	c: Pick<Context, "header">,
+	options: AssertSpendHoldOptions,
+	wallet: HoldWallet,
+): Promise<void> {
+	const { org } = options;
+	const request = { ...options, holdsWait: { leftMs: HOLD_TIMEOUT_MS } };
 	let judged: HoldJudgement | undefined;
 	let refusal: Error | undefined;
 	try {
-		judged = await holdOrReject(c, options);
+		judged = await holdOrReject(c, request);
 		// Covered by a cached balance, so a reached cap needs the current one.
 		if (!judged?.shortfallUsd && (await checkWalletCap(org)).allowed) {
 			reportShadow(c, judged?.shadow);
@@ -971,7 +1038,7 @@ export async function assertSpendHold(
 	const current = await readCurrentWallet(wallet);
 	if (current && walletVersion(current) > walletVersion(wallet)) {
 		c.header("Retry-After", undefined);
-		judged = await holdOrReject(c, { ...options, wallet: current });
+		judged = await holdOrReject(c, { ...request, wallet: current });
 	} else if (refusal) {
 		throw refusal;
 	}
@@ -1090,20 +1157,20 @@ async function holdOrReject(
 
 	gatewaySpendHoldsTotal.inc({ result: "rejected", reason });
 	logger.info("Org in-flight spend hold rejected", logFields);
-	// Not awaited: tracking must not delay the rejection (it never throws).
-	void recordLimitHit({
-		organizationId: org.id,
-		limitType:
-			result.limit === "daily"
-				? "spend_cap_daily"
-				: result.limit === "monthly"
-					? "spend_cap_monthly"
-					: "inflight_spend",
-	});
-
+	const limitType =
+		result.limit === "daily"
+			? "spend_cap_daily"
+			: result.limit === "monthly"
+				? "spend_cap_monthly"
+				: "inflight_spend";
 	if (wallet) {
-		throw endUserLimitError(c, SPEND_HOLD_RETRY_AFTER_SECONDS);
+		throw new WalletRefusal(
+			endUserLimitError(c, SPEND_HOLD_RETRY_AFTER_SECONDS),
+			limitType,
+		);
 	}
+	// Not awaited: tracking must not delay the rejection (it never throws).
+	void recordLimitHit({ organizationId: org.id, limitType });
 	c.header("Retry-After", String(SPEND_HOLD_RETRY_AFTER_SECONDS));
 	const room =
 		result.limit === "daily" || result.limit === "monthly"

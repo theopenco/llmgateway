@@ -817,6 +817,15 @@ describe("assertSpendHold with an end-user wallet", () => {
 				!fits && mode === "shadow" ? { "shadow_cap_reached daily": 1 } : {},
 			);
 		};
+		const slowReads = (ms: number) => {
+			const read = redisClient.hgetall.bind(redisClient);
+			return vi.spyOn(redisClient, "hgetall").mockImplementation((async (
+				key: string,
+			) => {
+				await new Promise((resolve) => setTimeout(resolve, ms));
+				return await read(key);
+			}) as typeof redisClient.hgetall);
+		};
 		const cases = ["enforce", "shadow"].flatMap((mode) => [
 			{ mode, usd: 1, fits: true },
 			{ mode, usd: 1.01, fits: false },
@@ -898,6 +907,52 @@ describe("assertSpendHold with an end-user wallet", () => {
 				holds.mockRestore();
 			},
 		);
+
+		it.each(
+			["enforce", "shadow"].flatMap((mode) => [
+				{ mode, readMs: 0 },
+				{ mode, readMs: 150 },
+				{ mode, readMs: 240 },
+			]),
+		)(
+			"waits 250 ms at most for the holds, judged twice ($mode, reads of $readMs ms)",
+			async ({ mode, readMs }) => {
+				vi.stubEnv("GATEWAY_SPEND_HOLD_MODE", mode);
+				current = debited;
+				const holds = slowReads(readMs);
+				const start = Date.now();
+				await judge(mode, 1, true);
+				expect(Date.now() - start).toBeLessThan(400);
+				expect(holds.mock.calls.length).toBeGreaterThan(1);
+			},
+		);
+
+		it.each([
+			{ about: "a slow read of the wallet", settled: true, readMs: 20 },
+			{ about: "a wait in vain", settled: false, readMs: 5 },
+		])("reads the holds again after $about", async ({ settled, readMs }) => {
+			if (settled) {
+				await settle();
+			}
+			current = debited;
+			slowReads(readMs);
+			// Another request takes the last $1 between the two judgements.
+			let reads = 0;
+			afterRead = async () => {
+				if (++reads === 2) {
+					await holdUnbilledCost(owner, "log-2", 1);
+					await new Promise((resolve) => setTimeout(resolve, 300));
+				}
+			};
+			await judge("enforce", 1, false);
+		});
+
+		it("judges by the last holds when a further read takes too long", async () => {
+			// $4 of the $5 are held, and the second read has 100 ms left.
+			current = { ...debited, balance: "5" };
+			slowReads(150);
+			await judge("enforce", 2, false);
+		});
 	});
 
 	describe("when the read of the current wallet fails", () => {
@@ -978,6 +1033,30 @@ describe("assertSpendHold with an end-user wallet", () => {
 		caps.mockRestore();
 		expect(refusal?.status).toBe(429);
 	});
+
+	it.each([
+		{ about: "at a reached cap without a hold", spent: "25", tier: 3 },
+		{ about: "at a reached cap with a hold", spent: "25", tier: 0 },
+		{ about: "that does not fit next to others", spent: "24", tier: 0 },
+	])(
+		"counts a refusal once, and only when it stands, $about",
+		async ({ spent, tier }) => {
+			await redisClient.set(DAILY_KEY, "24");
+			await request(1, "0", { id: WALLETS[2] });
+			await redisClient.set(DAILY_KEY, spent);
+			const hits = async () =>
+				Object.values(await redisClient.hgetall(HITS_KEY));
+			// Refused by the balance the request has, and by the current one.
+			current = { balance: "1", updatedAt: new Date(readAt.getTime() + 1) };
+			expect((await request(3, "0", { tier })).refusal?.status).toBe(429);
+			expect(await hits()).toEqual(["1"]);
+			// The current balance covers it.
+			current = { ...current, balance: "3" };
+			const covered = await request(3, "0", { tier, id: WALLETS[1] });
+			expect(covered.refusal).toBeUndefined();
+			expect(await hits()).toEqual(["1"]);
+		},
+	);
 
 	it("refuses a shortfall without waiting for the count of refusals", async () => {
 		await redisClient.set(DAILY_KEY, "1000000");

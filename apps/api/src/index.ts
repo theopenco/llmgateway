@@ -26,7 +26,7 @@ import { SIGN_IN_CHALLENGE_HEADER } from "@llmgateway/shared/sign-in-challenge";
 import { redisClient } from "./auth/config.js";
 import { authHandler } from "./auth/handler.js";
 import { EmailNotVerifiedError } from "./lib/unverified-account-gate.js";
-import { storableTextMiddleware } from "./middleware/storable-text.js";
+import { requestBodyMiddleware } from "./middleware/request-body.js";
 import { tracingMiddleware } from "./middleware/tracing.js";
 import { beacon } from "./routes/beacon.js";
 import { cliSkills } from "./routes/cli-skills.js";
@@ -147,7 +147,7 @@ app.use(
 	}),
 );
 
-app.use("*", storableTextMiddleware);
+app.use("*", requestBodyMiddleware);
 
 app.onError((error, c) => {
 	if (error instanceof HTTPException) {

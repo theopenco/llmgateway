@@ -57,6 +57,30 @@ export function raceClientAbort<T>(
 	return Promise.race([bodyPromise, clientAborted]).finally(removeListener);
 }
 
+/**
+ * `raceClientAbort` for one read of a stream. What this process already holds
+ * is still read after the abort, however many steps it takes to arrive, such as
+ * replayed events. A read that waits for the network, or hangs, ends with the
+ * current turn of the event loop.
+ */
+export async function raceStreamRead<T>(
+	read: Promise<T>,
+	clientSignal: AbortSignal,
+	upstreamController: AbortController | undefined,
+): Promise<T> {
+	try {
+		return await raceClientAbort(read, clientSignal, upstreamController);
+	} catch (error) {
+		if (!upstreamController || !clientSignal.aborted) {
+			throw error;
+		}
+		const turnEnded = new Promise<never>((_, reject) => {
+			setImmediate(reject, error);
+		});
+		return await Promise.race([read, turnEnded]);
+	}
+}
+
 export async function readErrorBody(
 	response: Response,
 	clientSignal: AbortSignal,
