@@ -118,7 +118,8 @@ Chat keeps its own statuses and hides the same texts: HTTP errors take
 `platformErrorMessage`, errors inside a stream `streamErrorBody` (same file).
 Both need the customer's own body as `request`: a wording the provider quotes
 from it, such as a tool field `billing`, does not count (`namesAccount`). A
-refused request keeps its `code` and `param` (`hiddenErrorFields`).
+refused request keeps its `code`, `param` and `details.error_code`
+(`hiddenErrorFields`).
 Network errors on every endpoint take `clientFacingUpstreamFailureMessage`. A
 message the gateway writes itself stays readable only if `customer-log.ts` in
 `packages/shared` lists it.

@@ -701,20 +701,22 @@ describe("provider errors on platform credentials", () => {
 				expect(await storedErrors()).toContain(message);
 			});
 
-			it("hides a code that speaks of our account", async () => {
-				const code = "billing_account_invalid";
-				await mockProvider("openai", "platform", () =>
-					reply(refusal("Bad projects/internal", { code })),
-				);
+			it.each(["billing_account_invalid", "org_abcdefgh12"])(
+				"hides a code that speaks of our account: %s",
+				async (code) => {
+					await mockProvider("openai", "platform", () =>
+						reply(refusal("Bad projects/internal", { code })),
+					);
 
-				const res = await ask(stream);
+					const res = await ask(stream);
 
-				expect(readError(res.text)).toMatchObject({
-					message: PLATFORM_PROVIDER_REJECTION_MESSAGE,
-					param: PARAM,
-				});
-				expect(res.text).not.toContain(code);
-			});
+					expect(readError(res.text)).toMatchObject({
+						message: PLATFORM_PROVIDER_REJECTION_MESSAGE,
+						param: PARAM,
+					});
+					expect(res.text).not.toContain(code);
+				},
+			);
 
 			it("hides a code and a param that name our account", async () => {
 				await mockProvider("openai", "platform", () =>
@@ -746,6 +748,55 @@ describe("provider errors on platform credentials", () => {
 			);
 
 			expect(readError((await ask(true)).text).message).toBe(FIELD);
+		});
+
+		it.each(PATHS.slice(0, 3))(
+			"keeps a clean error_code next to a hidden text in %s",
+			async (_, stream, reply) => {
+				const details = { error_code: "check_retired", note: HIDDEN_NUMBER };
+				await mockProvider("openai", "platform", () =>
+					reply(refusal("Bad projects/internal", { details })),
+				);
+
+				const res = await ask(stream);
+
+				expect(readError(res.text)).toMatchObject({
+					message: PLATFORM_PROVIDER_REJECTION_MESSAGE,
+					details: { error_code: "check_retired" },
+				});
+				expect(res.text).not.toContain(HIDDEN_NUMBER);
+			},
+		);
+
+		it("hides an error_code that names our account", async () => {
+			const details = { error_code: "org_abcdefgh12" };
+			await mockProvider(
+				"openai",
+				"platform",
+				json(400, { error: refusal("Bad projects/internal", { details }) }),
+			);
+
+			expect((await ask(false)).text).not.toContain(details.error_code);
+		});
+
+		it("reads a long error to its end when the connection closes", async () => {
+			const error = refusal(`${"x".repeat(6000)} in 'billing'`);
+			const hidden = refusal(`${error.message} of project ${HIDDEN_NUMBER}`);
+			const close = (sent: object) => () =>
+				body([OUTPUT, JSON.stringify({ error: sent })], socketError());
+
+			await mockProvider("openai", "platform", close(error));
+			expect(readError((await ask(true)).text).message).toBe(error.message);
+
+			vi.restoreAllMocks();
+			await db.delete(tables.providerKey);
+			await mockProvider("openai", "platform", close(hidden));
+			const res = await ask(true);
+			expect(readError(res.text)).toMatchObject({
+				message: PLATFORM_PROVIDER_REJECTION_MESSAGE,
+				code: "invalid_function_parameters",
+			});
+			expect(res.text).not.toContain(HIDDEN_NUMBER);
 		});
 
 		it("keeps the code when the connection closes after a hidden text", async () => {

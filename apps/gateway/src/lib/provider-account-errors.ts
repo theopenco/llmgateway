@@ -2,6 +2,7 @@ import { getStreamError } from "@/chat/tools/extract-sse-event-data.js";
 import { inferStreamingErrorStatusCode } from "@/chat/tools/infer-streaming-error-status-code.js";
 import { parseRetryAfterMs } from "@/chat/tools/openai-content-filter.js";
 import { namesAccount } from "@/lib/account-wording.js";
+import { extractAnthropicErrorDetails } from "@/lib/error-response.js";
 import {
 	buildUpstreamErrorClientPayload,
 	redactedProviderErrorText,
@@ -125,17 +126,31 @@ export function platformEmbeddedErrorMessage(opts: {
 	});
 }
 
+/** Whether a provider's code, its own words joined by underscores, is clean. */
+function isCleanCode(code: unknown): code is string {
+	return (
+		typeof code === "string" &&
+		!!code &&
+		!namesAccount(code) &&
+		!namesAccount(code.replaceAll("_", " "))
+	);
+}
+
 /**
- * The provider's `code` and `param` next to a hidden text. A refused request
- * keeps them, so clients still see which part of it is wrong. A stealth
- * provider's code can carry its name.
+ * The provider's `code`, `param` and Anthropic `details.error_code` next to a
+ * hidden text. A refused request keeps them, so clients still see which part of
+ * it is wrong. A stealth provider's code can carry its name.
  */
 export function hiddenErrorFields(opts: {
 	message: string;
 	provider: string;
 	error: Record<string, unknown> | null;
 	request: unknown;
-}): { code: string | null; param: string | null } {
+}): {
+	code: string | null;
+	param: string | null;
+	details?: { error_code: string };
+} {
 	const { error } = opts;
 	if (
 		!error ||
@@ -145,16 +160,14 @@ export function hiddenErrorFields(opts: {
 		return { code: null, param: null };
 	}
 	const { code, param } = error;
+	const { error_code: detail } = extractAnthropicErrorDetails({ error }) ?? {};
 	return {
-		// A code is the provider's own word, joined by underscores.
-		code:
-			typeof code === "string" && !namesAccount(code.replaceAll("_", " "))
-				? code || null
-				: null,
+		code: isCleanCode(code) ? code : null,
 		param:
 			typeof param === "string" && !namesAccount(param, opts.request)
 				? param || null
 				: null,
+		...(isCleanCode(detail) && { details: { error_code: detail } }),
 	};
 }
 
@@ -216,7 +229,11 @@ export function streamErrorBody(opts: {
 		const kept = hiddenErrorFields({
 			message: platformMessage,
 			provider: opts.provider,
-			error: { code, param: opts.param ?? error?.param },
+			error: {
+				code,
+				param: opts.param ?? error?.param,
+				details: opts.details,
+			},
 			request,
 		});
 		return {
@@ -225,6 +242,7 @@ export function streamErrorBody(opts: {
 			code: responseText ? (kept.code ?? type) : code,
 			param: kept.param,
 			responseText: responseText && platformMessage,
+			...(kept.details && { details: kept.details }),
 		};
 	}
 	if (shouldRedactProviderError(opts.provider)) {

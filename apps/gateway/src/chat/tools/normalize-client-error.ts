@@ -72,6 +72,7 @@ export function normalizeClientErrorBody(
 				type: context.finishReason,
 				param: kept?.param ?? null,
 				code: kept?.code ?? context.finishReason,
+				...(kept?.details && { details: kept.details }),
 				requestedProvider: context.requestedProvider,
 				usedProvider: context.usedProvider,
 				requestedModel: context.requestedModel,

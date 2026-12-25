@@ -37,6 +37,8 @@ export interface NormalizeStreamingErrorOptions {
 	 * way, but keeps the gateway's own message and never shows a provider's 4xx.
 	 */
 	platformKey?: boolean;
+	/** On a platform key the whole buffer, to read a long trailing error. */
+	fullBuffer?: string;
 	/** The customer's own body, whose names the provider may quote. */
 	request?: unknown;
 }
@@ -190,6 +192,7 @@ export function normalizeStreamingError(
 		provider,
 		model,
 		bufferSnapshot,
+		fullBuffer = bufferSnapshot,
 		phase,
 		redact,
 		platformKey,
@@ -213,9 +216,7 @@ export function normalizeStreamingError(
 	// closing the socket. Surface that error's message and status instead of
 	// the generic termination text so callers see the real, retryable cause.
 	const trailingUpstreamError =
-		terminated && bufferSnapshot
-			? parseTrailingUpstreamError(bufferSnapshot)
-			: null;
+		terminated && fullBuffer ? parseTrailingUpstreamError(fullBuffer) : null;
 	const trailingStatusCode =
 		trailingUpstreamError &&
 		typeof trailingUpstreamError.code === "number" &&
@@ -244,7 +245,7 @@ export function normalizeStreamingError(
 			? platformEmbeddedErrorMessage({
 					provider,
 					error: trailingUpstreamError,
-					responseText: bufferSnapshot ?? "",
+					responseText: fullBuffer ?? "",
 					credentialSource: "platform",
 					request,
 				})

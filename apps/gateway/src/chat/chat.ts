@@ -14999,6 +14999,8 @@ chat.openapi(completions, async (c) => {
 							// chat.ts:8335 / chat.ts:9254. The internal log stays raw.
 							redact: shouldRedactProviderError(usedProvider),
 							platformKey: currentCredentialSource() === "platform",
+							fullBuffer:
+								currentCredentialSource() === "platform" ? buffer : undefined,
 							request: rawBody,
 						});
 
