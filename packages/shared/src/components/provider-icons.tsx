@@ -1548,6 +1548,7 @@ export const ModelFamilyIcons: Record<
 	atlascloud: AtlasCloudIcon,
 	"black-forest-labs": BlackForestLabsIcon,
 	bytedance: BytedanceIcon,
+	cloudflare: CloudflareIcon,
 	deepseek: DeepseekIcon,
 	elevenlabs: ElevenLabsIcon,
 	google: GeminiIcon,
