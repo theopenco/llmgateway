@@ -155,6 +155,10 @@ estimate never replaces a reported count, and cache writes end at the last marke
 block of the sent body. Every
 completed request hashes its whole prompt for this, through `digestMessage`: it
 gives the event loop back after a millisecond and only samples images and files.
+`countTokens` tokenizes in a worker thread, and only what a canceled request has
+to estimate, never a completed one. Its ratios are the lowest that public
+tokenizers reach per script; add a model to `PUBLISHED` only when OpenAI's own
+`tiktoken` maps it.
 
 `abandonedResponseMiddleware` cancels the body of a response whose client is
 gone, so that its writer finishes. It has to stay the outermost middleware.

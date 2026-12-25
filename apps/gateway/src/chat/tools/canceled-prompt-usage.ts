@@ -11,8 +11,17 @@ import { estimateChatMessageTokens } from "@llmgateway/shared";
 import { getApiKeyHashSecret } from "@llmgateway/shared/api-key-hash";
 
 import {
+	createTokenCounter,
+	hasPublishedTokenizer,
+	messageTexts,
+	promptTexts,
+	type TokenCount,
+	type TokenCounter,
+} from "./count-prompt-tokens.js";
+import {
 	createPause,
 	digestMessage,
+	MAX_INLINE_CHARS,
 	type Pause,
 	withoutMarkers,
 } from "./prompt-digest.js";
@@ -49,6 +58,7 @@ const BASE64 = /^(?:data:[^,]{1,300},)?[\w+/=-]{200}/;
 /** An image block in JSON of Anthropic, OpenAI or Bedrock. */
 const IMAGE = /"type":"(?:image|image_url|input_image)"|"image":\{/;
 
+/** Only for what is not worth counting, or not possible to count. */
 const toTokens = (chars: number) => Math.round(chars / 4);
 
 /** Whose provider cache a prompt is in. Nothing is shared across scopes. */
@@ -97,25 +107,6 @@ interface Boundary {
 	textOnly: boolean;
 }
 
-/** Text the provider reads from a message, tool call arguments included. */
-function messageChars(message: Message): number {
-	const { content } = message;
-	let chars = 0;
-	if (typeof content === "string") {
-		chars = content.length;
-	} else if (Array.isArray(content)) {
-		for (const part of content) {
-			if ("text" in part && typeof part.text === "string") {
-				chars += part.text.length;
-			}
-		}
-	}
-	for (const call of message.tool_calls ?? []) {
-		chars += call.function.name.length + call.function.arguments.length;
-	}
-	return chars;
-}
-
 function isTextOnly({ content }: Message): boolean {
 	return (
 		!Array.isArray(content) ||
@@ -146,7 +137,9 @@ async function promptBoundaries(
 	const boundaries: Boundary[] = [];
 	for (const message of messages) {
 		digest = await digestMessage(digest, message, pause);
-		chars += messageChars(message);
+		for (const text of messageTexts([message])) {
+			chars += text.length;
+		}
 		textOnly &&= isTextOnly(message);
 		boundaries.push({ digest, chars, textOnly });
 	}
@@ -202,9 +195,11 @@ const minimumTokens = ({ mapping }: PromptUsageScope) =>
 function implicitlyCovered(
 	scope: PromptUsageScope,
 	promptTokens: number,
+	/** For an estimate: what the prompt may have been read as. */
+	mostTokens = promptTokens,
 ): number {
 	return scope.mapping?.cachedInputPrice !== undefined &&
-		promptTokens >= minimumTokens(scope)
+		mostTokens >= minimumTokens(scope)
 		? promptTokens
 		: 0;
 }
@@ -385,7 +380,7 @@ function afterLastMarker(items: readonly unknown[]): unknown[] {
 
 /**
  * What a request asks the provider to write to its cache: the prompt up to the
- * last marked block, without the `unwrittenChars` after it. Null when it writes
+ * last marked block, without the `unwritten` text after it. Null when it writes
  * nothing.
  */
 async function cacheWriteScope(
@@ -393,8 +388,9 @@ async function cacheWriteScope(
 	requestBody: unknown,
 	explicitCacheUsed: boolean,
 	pause: Pause,
+	countTokens: TokenCounter,
 ): Promise<{
-	unwrittenChars: number;
+	unwritten: TokenCount;
 	unwrittenImages: boolean;
 	oneHour: boolean;
 } | null> {
@@ -412,7 +408,11 @@ async function cacheWriteScope(
 		supportsOpenAIExplicitPromptCache(scope.model) &&
 		options?.mode !== "explicit"
 	) {
-		return { unwrittenChars: 0, unwrittenImages: false, oneHour: false };
+		return {
+			unwritten: { least: 0, most: 0 },
+			unwrittenImages: false,
+			oneHour: false,
+		};
 	}
 	// In the order the provider reads them.
 	const items = [
@@ -426,20 +426,30 @@ async function cacheWriteScope(
 	if (markers.length === 0) {
 		return null;
 	}
-	let unwrittenChars = 0;
+	const unwritten: string[] = [];
 	let unwrittenImages = false;
 	for (const item of afterLastMarker(items)) {
-		const json = JSON.stringify(item, (key, value: unknown) =>
-			typeof value === "string" && DATA_FIELDS.has(key) && BASE64.test(value)
-				? ""
-				: value,
-		);
-		unwrittenChars += json.length;
+		const json = JSON.stringify(item, (key, value: unknown) => {
+			if (key === "input" && value && typeof value === "object") {
+				// Arguments of a tool call are text, encoded data in them too.
+				unwritten.push(JSON.stringify(value));
+				return "";
+			}
+			if (typeof value !== "string" || value.length <= MAX_INLINE_CHARS) {
+				return value;
+			}
+			if (!DATA_FIELDS.has(key) || !BASE64.test(value)) {
+				// As it is, without the escapes of JSON.
+				unwritten.push(value);
+			}
+			return "";
+		});
+		unwritten.push(json);
 		unwrittenImages ||= IMAGE.test(json);
 		await pause();
 	}
 	return {
-		unwrittenChars,
+		unwritten: await countTokens(unwritten),
 		unwrittenImages,
 		oneHour: markers.every(({ ttl }) => ttl === "1h"),
 	};
@@ -460,11 +470,13 @@ export async function estimateCanceledPromptUsage(
 	const pause = createPause();
 	const boundaries = await promptBoundaries(prompt, pause);
 	const end = boundaries.at(-1);
+	const countTokens = createTokenCounter(scope.model, pause);
 	const written = await cacheWriteScope(
 		scope,
 		requestBody,
 		explicitCacheUsed,
 		pause,
+		countTokens,
 	);
 	const withWrites = (
 		promptTokens: number,
@@ -485,16 +497,21 @@ export async function estimateCanceledPromptUsage(
 				? estimateChatMessageTokens([...prompt.messages], scope.model) -
 					estimateChatMessageTokens([...prompt.messages])
 				: 0;
-		const promptTokens = Math.max(1, toTokens(end?.chars ?? 0) + images);
+		const text = await countTokens(promptTexts(prompt.tools, prompt.messages));
+		const promptTokens = Math.max(1, text.least + images);
+		const mostTokens = text.most + images;
+		const minimum = minimumTokens(scope);
+		const unwrittenImages = written?.unwrittenImages ? images : 0;
 		const writable = written
-			? promptTokens -
-				toTokens(written.unwrittenChars) -
-				(written.unwrittenImages ? images : 0)
+			? promptTokens - written.unwritten.least - unwrittenImages
+			: 0;
+		const mostWritable = written
+			? mostTokens - written.unwritten.most - unwrittenImages
 			: 0;
 		const usage = withWrites(
 			promptTokens,
 			0,
-			writable >= minimumTokens(scope) ? writable : 0,
+			writable >= minimum ? writable : 0,
 		);
 		if (end && !searches) {
 			// A repeat finds the prompt cached and does not pay for it in full.
@@ -504,8 +521,10 @@ export async function estimateCanceledPromptUsage(
 				{
 					promptTokens,
 					coveredTokens: reportsCacheWrites(scope, explicitCacheUsed)
-						? usage.cacheWriteTokens
-						: implicitlyCovered(scope, promptTokens),
+						? mostWritable >= minimum
+							? Math.max(0, writable)
+							: 0
+						: implicitlyCovered(scope, promptTokens, mostTokens),
 				},
 				written?.oneHour ?? false,
 				explicitCacheUsed,
@@ -517,18 +536,28 @@ export async function estimateCanceledPromptUsage(
 	}
 
 	const { turn, at } = recalled;
-	const estimatedBefore = toTokens(at.chars);
-	// How this conversation's text really tokenizes, as far as it is known.
-	const ratio =
-		at.textOnly && estimatedBefore >= MIN_RATIO_TOKENS
-			? Math.min(2, Math.max(0.25, turn.promptTokens / estimatedBefore))
-			: 1;
+	const next = boundaries.indexOf(at) + 1;
 	// Added images are left out: their size is unknown, and a canceled request
 	// must not cost more than the completed one.
-	const added = Math.round(((end.chars - at.chars) / 4) * ratio);
+	const counted = await countTokens(messageTexts(prompt.messages.slice(next)));
+	const countedBefore =
+		counted.least > 0 && at.textOnly && !hasPublishedTokenizer(scope.model)
+			? (
+					await countTokens(
+						promptTexts(prompt.tools, prompt.messages.slice(0, next)),
+					)
+				).least
+			: 0;
+	// Lowered where the provider counted less than this for the earlier turn.
+	const ratio =
+		countedBefore >= MIN_RATIO_TOKENS
+			? Math.min(1, Math.max(0.25, turn.promptTokens / countedBefore))
+			: 1;
+	const added = Math.floor(counted.least * ratio);
 	const marked = written
-		? Math.max(0, added - Math.round((written.unwrittenChars / 4) * ratio))
+		? Math.max(0, added - Math.ceil(written.unwritten.least * ratio))
 		: 0;
+	const mostMarked = written ? counted.most - written.unwritten.most : 0;
 	// The minimum counts from the start of the prompt.
 	const writable =
 		turn.coveredTokens + marked >= minimumTokens(scope) ? marked : 0;
@@ -549,8 +578,15 @@ export async function estimateCanceledPromptUsage(
 			{
 				promptTokens: usage.promptTokens,
 				coveredTokens: reportsCacheWrites(scope, explicitCacheUsed)
-					? turn.coveredTokens + writable
-					: implicitlyCovered(scope, usage.promptTokens),
+					? marked > 0 && turn.promptTokens + mostMarked >= minimumTokens(scope)
+						? // A cache holds everything before its marker.
+							turn.promptTokens + marked
+						: turn.coveredTokens
+					: implicitlyCovered(
+							scope,
+							usage.promptTokens,
+							turn.promptTokens + counted.most,
+						),
 			},
 			written?.oneHour ?? false,
 			explicitCacheUsed,

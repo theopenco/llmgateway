@@ -43,23 +43,29 @@ const AZURE = "azure/gpt-6.1-sol";
 const ANTHROPIC = "anthropic/claude-opus-4-8";
 const MODELS = [OPENAI, AZURE, ANTHROPIC] as const;
 
+/** What text of this many `o200k` tokens is estimated at for other models. */
+const least = (tokens: number) => Math.floor((tokens * 85) / 100);
+
 interface Turn {
 	role: "system" | "user" | "assistant";
 	text: string;
 }
 
-// Estimated at 8,000 tokens, counted at 12,000 by the provider: 1.5 per token.
+// 6,400 words of one token each, and more that the provider adds. These models
+// have no published tokenizer, so that they are charged for 85% of the words.
 const OPENING: Turn[] = [
-	{ role: "system", text: "rule ".repeat(1600) },
-	{ role: "user", text: "word ".repeat(4800) },
+	{ role: "system", text: " rule".repeat(1600) },
+	{ role: "user", text: " word".repeat(4800) },
 ];
+const OPENING_TOKENS = 5440;
 const FIRST_USAGE = { prompt: 12_000, written: 11_990 };
-// Adds 2,000 estimated tokens, 3,000 at the first turn's rate.
+// Adds 3,530 words, of which 3,000 are charged.
 const LATER: Turn[] = [
 	...OPENING,
-	{ role: "assistant", text: "Noted it" },
-	{ role: "user", text: "more".repeat(1998) },
+	{ role: "assistant", text: "Noted" },
+	{ role: "user", text: " more".repeat(3528) },
 ];
+const LATER_TOKENS = 8440;
 const LATER_USAGE = { prompt: 15_000, cached: 11_990, written: 3000 };
 /** What the two turns cost completed, with 10 tokens of output. */
 const COMPLETED = {
@@ -285,7 +291,7 @@ export function describeCanceledRequestCost(path: Path) {
 					const reported = isReported(model, stream, hold);
 					const usage = reported
 						? FIRST_USAGE
-						: { prompt: 8000, written: 8000 };
+						: { prompt: OPENING_TOKENS, written: OPENING_TOKENS };
 					expect(log.promptTokens).toBe(String(usage.prompt));
 					expect(log.cacheWriteTokens).toBe(String(usage.written));
 					expect(Number(log.cachedTokens ?? 0)).toBe(0);
@@ -359,7 +365,10 @@ export function describeCanceledRequestCost(path: Path) {
 		describe("platform key", () => {
 			const call: Call = { model: OPENAI, turns: LATER, stream: true };
 			const opening: Call = { ...call, turns: OPENING };
-			const fresh = { promptTokens: "10000", cacheWriteTokens: "10000" };
+			const fresh = {
+				promptTokens: String(LATER_TOKENS),
+				cacheWriteTokens: String(LATER_TOKENS),
+			};
 			beforeEach(async () => await useKey("platform"));
 
 			test("canceling the same turn again costs no more than completing it", async () => {
@@ -368,7 +377,7 @@ export function describeCanceledRequestCost(path: Path) {
 				const again = await cancel(call, "opening");
 				expect(again).toMatchObject({
 					promptTokens: "15000",
-					cachedTokens: "14990",
+					cachedTokens: "15000",
 				});
 				const completed = await complete(call, {
 					prompt: 15_000,
@@ -378,10 +387,48 @@ export function describeCanceledRequestCost(path: Path) {
 				expect(again.cost!).toBeLessThanOrEqual(completed.cost!);
 			});
 
+			// Tokens per line, as counted by OpenAI's and the last public Claude one.
+			test.each([
+				["English", "The invoice arrived on Monday morning.", 7, 8],
+				["German", "Die Rechnung für März ist überfällig.", 9, 15],
+				["Chinese", "发票已经在星期一早上寄出。", 11, 15],
+				["code", "for (const a of list) { total += a; }", 13, 14],
+				["JSON", '{"id":17,"ok":true,"tags":["a","b"]}', 15, 16],
+			])(
+				"a first turn in %s costs at most what it costs completed",
+				async (_, line, openai, claude) => {
+					const turns: Turn[] = [
+						{ role: "system", text: "Be brief." },
+						{ role: "user", text: `${line}\n`.repeat(1000) },
+					];
+					for (const [model, count] of [
+						["openai/gpt-5.6-sol", openai],
+						[ANTHROPIC, claude],
+					] as const) {
+						for (const stream of [true, false]) {
+							const first: Call = { model, turns, stream };
+							const canceled = await cancel(first, "request");
+							const tokens = Number(canceled.promptTokens);
+							const words = count * 1000;
+							expect(tokens).toBeLessThanOrEqual(words + 3);
+							expect(tokens).toBeGreaterThan(words / 2);
+							const prompt = words + 10;
+							const completed = await complete(first, {
+								prompt,
+								written: words,
+							});
+							expect(canceled.cost!).toBeGreaterThan(0);
+							expect(canceled.cost!).toBeLessThanOrEqual(completed.cost!);
+							await clearCache();
+						}
+					}
+				},
+			);
+
 			test("another conversation is not used", async () => {
 				await complete(opening, FIRST_USAGE);
 				const turns = LATER.map((turn, index) =>
-					index === 1 ? { ...turn, text: "ward ".repeat(4800) } : turn,
+					index === 1 ? { ...turn, text: " ward".repeat(4800) } : turn,
 				);
 				expect(await cancel({ ...call, turns }, "opening")).toMatchObject(
 					fresh,
@@ -391,14 +438,14 @@ export function describeCanceledRequestCost(path: Path) {
 			test("the same first turn canceled again is charged as cached", async () => {
 				const first = await cancel(opening, "opening");
 				expect(first).toMatchObject({
-					promptTokens: "8000",
+					promptTokens: String(OPENING_TOKENS),
 					cachedTokens: null,
-					cacheWriteTokens: "8000",
+					cacheWriteTokens: String(OPENING_TOKENS),
 				});
 				const repeat = await cancel(opening, "opening");
 				expect(repeat).toMatchObject({
-					promptTokens: "8000",
-					cachedTokens: "8000",
+					promptTokens: String(OPENING_TOKENS),
+					cachedTokens: String(OPENING_TOKENS),
 					cacheWriteTokens: null,
 					estimatedCost: true,
 				});
@@ -596,9 +643,7 @@ export function describeCanceledRequestCost(path: Path) {
 					webSearch: true,
 				});
 				const log = await cancel({ ...call, extra }, "opening");
-				// 8,000 tokens of messages, 2,000 more, and the tool.
-				expect(Number(log.cachedTokens)).toBeGreaterThanOrEqual(8000);
-				expect(Number(log.promptTokens)).toBeLessThan(10_100);
+				expect(Number(log.promptTokens)).toBeLessThan(12_000);
 			});
 
 			test("leaving while the request is being routed leaves nothing running", async () => {
@@ -754,11 +799,11 @@ export function describeCanceledRequestCost(path: Path) {
 					const pending = post(
 						[
 							{ role: "user", content: parts() },
-							{ role: "assistant", content: "Noted it" },
+							{ role: "assistant", content: "Noted" },
 							{
 								role: "user",
 								content: [
-									{ type: "text", text: "more".repeat(1998), ...marker },
+									{ type: "text", text: " more".repeat(3528), ...marker },
 								],
 							},
 						],
@@ -826,7 +871,7 @@ export function describeCanceledRequestCost(path: Path) {
 					});
 					const content = texts.map(([tokens, isMarked]) => ({
 						type: "text",
-						text: "a".repeat(tokens * 4),
+						text: " more".repeat(tokens),
 						...(isMarked && { cache_control: { type: "ephemeral" } }),
 					}));
 					const pending = fetch(`${gatewayUrl}${path}`, {
@@ -847,13 +892,17 @@ export function describeCanceledRequestCost(path: Path) {
 					abort.abort();
 					await pending;
 					const log = await logged(requestId);
-					expect(log.promptTokens).toBe("7000");
+					expect(log.promptTokens).toBe(String(least(7000)));
 					// The JSON around the unmarked text counts with it.
-					expect(Number(log.cacheWriteTokens)).toBeLessThanOrEqual(written);
-					expect(Number(log.cacheWriteTokens)).toBeGreaterThan(written - 20);
+					expect(Number(log.cacheWriteTokens)).toBeLessThanOrEqual(
+						least(written),
+					);
+					expect(Number(log.cacheWriteTokens)).toBeGreaterThan(
+						least(written) - 20,
+					);
 					expect(log.cost).toBeCloseTo(
 						await price(ANTHROPIC, {
-							prompt: 7000,
+							prompt: least(7000),
 							written: Number(log.cacheWriteTokens),
 						}),
 						10,

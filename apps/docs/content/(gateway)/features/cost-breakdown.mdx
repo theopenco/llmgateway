@@ -125,6 +125,8 @@ Token counts the provider reported are used as they are. If it reported none bef
 - A canceled turn counts as an earlier turn too: canceling the same prompt again costs the cached input price for the part the provider can cache. A prompt without such a part is new input each time, for example one below the model's cache minimum, or without a cache marker where the provider needs one. So is a prompt with web search.
 - New input costs the cache write price where the request makes the provider write a cache, else the input price.
 
+Estimated text is counted with OpenAI's public tokenizer. For models that do not use it, the count is lowered to the least that public tokenizers of other models find in such text. Very long prompts are counted in part, images and files by a fixed estimate.
+
 For this, the gateway keeps the token counts of a turn, never its text, for as long as the provider keeps its cache: 5 to 60 minutes.
 
 ## Every Endpoint
