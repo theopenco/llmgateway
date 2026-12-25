@@ -247,6 +247,95 @@ describe("provider errors on customer log reads", () => {
 		}
 	});
 
+	// Rows of any age: these two cases never carried a marker, and the job error
+	// used to be the provider's own.
+	const videoJob = (status: string, error: unknown = null) => ({
+		id: "pe-video",
+		object: "video",
+		status,
+		error,
+	});
+
+	test.each([videoJob("failed"), null])(
+		"platform key: a failed video job without an error keeps its payload, %j",
+		async (rawResponse) => {
+			await seedLog({
+				errorDetails: null,
+				rawResponse,
+				upstreamResponse: { status: "failed", message: RAW_TEXT },
+			});
+
+			const { texts, rows } = await readAsCustomer();
+			expectNoRawText(texts);
+			for (const row of rows) {
+				expect(row.errorDetails).toBeNull();
+				expect(row.rawResponse).toEqual(rawResponse);
+				expect(row.upstreamResponse).toBeNull();
+			}
+		},
+	);
+
+	const completed = {
+		finishReason: "completed",
+		unifiedFinishReason: "completed",
+		errorCategory: null,
+		hasError: false,
+	};
+	const billingWarning = { message: `Billing warning for ${ACCOUNT}` };
+	const completedVideo = {
+		...completed,
+		errorDetails: {
+			statusCode: 502,
+			statusText: "completed",
+			responseText: billingWarning.message,
+		},
+		rawResponse: videoJob("completed", billingWarning),
+		upstreamResponse: { status: "completed", error: billingWarning },
+	};
+
+	test.each([
+		["with payloads", completedVideo, videoJob("completed")],
+		[
+			"without payloads",
+			{ ...completedVideo, rawResponse: null, upstreamResponse: null },
+			null,
+		],
+		[
+			"after a polling error",
+			{
+				...completedVideo,
+				upstreamResponse: { llmgateway_last_poll_error: RAW_TEXT },
+			},
+			videoJob("completed"),
+		],
+	])(
+		"platform key: a completed video job shows no error, %s",
+		async (_name, stored, rawResponse) => {
+			await seedLog(stored);
+
+			const { texts, rows } = await readAsCustomer();
+			expectNoRawText(texts);
+			for (const row of rows) {
+				expect(row).toMatchObject({
+					...completed,
+					errorDetails: null,
+					rawResponse,
+					upstreamResponse: null,
+				});
+			}
+			const admin = await getText("/admin/organizations/pe-org/logs");
+			expect(admin).toContain(billingWarning.message);
+		},
+	);
+
+	test("own key: a completed video job stays readable", async () => {
+		await seedLog({ ...completedVideo, usedMode: "api-keys" });
+
+		for (const row of (await readAsCustomer()).rows) {
+			expect(row).toMatchObject(completedVideo);
+		}
+	});
+
 	const payloads = {
 		rawResponse: { error: RAW_TEXT },
 		upstreamResponse: { error: RAW_TEXT },
@@ -302,6 +391,7 @@ describe("provider errors on customer log reads", () => {
 		["project", clientError, 400, projectText],
 		["cause", clientError, 400, "Refused", projectText],
 		["content filter", contentFilter, 400, billingText],
+		["error after the end", { ...completed, hasError: true }, 400, billingText],
 	])(
 		"platform key: account wording is replaced, %s",
 		async (_name, reason, statusCode, responseText, cause) => {

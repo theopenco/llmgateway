@@ -1931,13 +1931,108 @@ describe("error of a failed video job", () => {
 		expect(JSON.stringify(job.error)).not.toContain("our-video");
 	});
 
-	test("our key: a completed job shows no error object", async () => {
-		await createFailingJob({ usedMode: "credits" });
-		respond({ status: "completed", error: { code: "", message: "" } });
-		const { job, logs } = await pollAndRead();
-		expect(job).toMatchObject({ status: "completed", error: null });
-		expect(toCustomerLog(logs[0])).toEqual(logs[0]);
+	const emptyError = { code: "", message: "" };
+	const billingError = { code: "Notice", message: "Billing warning" };
+
+	test.each([
+		{ name: "an empty error", answer: { error: emptyError }, kept: true },
+		{ name: "account wording", answer: { error: billingError }, kept: false },
+		{
+			name: "a code without a text",
+			answer: { error: { code: "Billing", message: "" } },
+			kept: false,
+		},
+		{
+			name: "other wording",
+			answer: { error: { message: "Low balance on the shared account" } },
+			kept: false,
+		},
+		{ name: "a plain text", answer: { error: "Billing warning" }, kept: false },
+		{
+			name: "account wording outside an error field",
+			answer: { error: emptyError, message: "Billing warning" },
+			kept: false,
+		},
+		{ name: "another message", answer: { message: "Success" }, kept: true },
+		{
+			name: "an error in a nested answer",
+			answer: { error: null, data: { error: billingError } },
+			kept: false,
+		},
+	])(
+		"our key: a completed job shows no error, $name",
+		async ({ answer, kept }) => {
+			await createFailingJob({ usedMode: "credits" });
+			respond({ status: "completed", ...answer });
+			const { job, logs } = await pollAndRead();
+
+			expect(job).toMatchObject({ status: "completed", error: null });
+			const [log] = logs;
+			expect(log).toMatchObject({
+				finishReason: "completed",
+				hasError: false,
+				rawResponse: { id: jobId, object: "video", status: "completed" },
+				upstreamResponse: answer,
+			});
+			if (
+				"error" in answer &&
+				typeof answer.error === "object" &&
+				answer.error
+			) {
+				expect(log.errorDetails?.responseText).toBe(answer.error.message);
+			}
+			expect(toCustomerLog(log)).toEqual({
+				...log,
+				errorDetails: null,
+				upstreamResponse: kept ? log.upstreamResponse : null,
+			});
+		},
+	);
+
+	test("the customer's own key: a completed job keeps the provider's error", async () => {
+		await createFailingJob({ usedMode: "api-keys" });
+		respond({ status: "completed", error: billingError });
+		const [log] = (await pollAndRead()).logs;
+
+		expect(log.errorDetails?.responseText).toBe(billingError.message);
+		expect(toCustomerLog(log)).toEqual(log);
 	});
+
+	test.each([
+		{ retentionLevel: "retain", answer: { status: "failed" } },
+		{
+			retentionLevel: "retain",
+			answer: { status: "failed", message: accountText },
+		},
+		{ retentionLevel: "none", answer: { status: "failed" } },
+	] as const)(
+		"our key: a failed job without an error keeps its answer, $retentionLevel",
+		async ({ retentionLevel, answer }) => {
+			await createFailingJob({ usedMode: "credits" });
+			await db
+				.update(tables.organization)
+				.set({ retentionLevel })
+				.where(eq(tables.organization.id, organizationId));
+			respond(answer);
+			const { job, logs } = await pollAndRead();
+
+			expect(job).toMatchObject({ status: "failed", error: null });
+			const [log] = logs;
+			expect(log).toMatchObject({ hasError: true, errorDetails: null });
+			const shown = toCustomerLog(log);
+			expect(shown).toEqual({ ...log, upstreamResponse: null });
+			if (retentionLevel === "none") {
+				expect(shown.rawResponse).toBeNull();
+			} else {
+				expect(shown.rawResponse).toMatchObject({
+					id: jobId,
+					object: "video",
+					status: "failed",
+					error: null,
+				});
+			}
+		},
+	);
 });
 
 test("logs a finished job with a long request id", async () => {

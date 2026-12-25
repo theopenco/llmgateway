@@ -12,6 +12,7 @@ interface CustomerLogRow {
 	usedProvider: string;
 	finishReason: string | null;
 	unifiedFinishReason: string | null;
+	hasError: boolean | null;
 	errorDetails: {
 		statusCode: number;
 		statusText: string;
@@ -160,7 +161,8 @@ function toCustomerRouting<T extends CustomerLogRow>(log: T): T {
 				hidden.includes(attempt) ? { ...attempt, ...BAD_GATEWAY } : attempt,
 			),
 			providerScores: routingMetadata?.providerScores?.map((score) => {
-				// A score copies the last failed attempt of its provider.
+				// A score copies its provider's last failed attempt. Older video rows
+				// copied the first, which code and type then find.
 				const source = routingMetadata.routing?.findLast(
 					(attempt) =>
 						attempt.provider === score.providerId &&
@@ -175,6 +177,64 @@ function toCustomerRouting<T extends CustomerLogRow>(log: T): T {
 	};
 }
 
+interface VideoJobPayload {
+	object: "video";
+	error: unknown;
+}
+
+/** `rawResponse` of a video row: the job as our API returns it, at any age. */
+function isVideoJobPayload(value: unknown): value is VideoJobPayload {
+	return (
+		typeof value === "object" &&
+		value !== null &&
+		"object" in value &&
+		value.object === "video"
+	);
+}
+
+function holdsText(value: unknown): boolean {
+	return value !== null && typeof value === "object"
+		? Object.values(value).some(holdsText)
+		: !!value;
+}
+
+/** Whether an error field at any depth says something; some are always sent. */
+function holdsErrorText(value: unknown): boolean {
+	return (
+		value !== null &&
+		typeof value === "object" &&
+		Object.entries(value).some(
+			([key, child]) =>
+				(/error$/i.test(key) && holdsText(child)) || holdsErrorText(child),
+		)
+	);
+}
+
+function hasCompleted(log: CustomerLogRow): boolean {
+	return log.finishReason === "completed" && !log.hasError;
+}
+
+/**
+ * A video job on our key without an error for the customer: it completed, or
+ * it failed and the provider gave no reason. The job itself stays, with the
+ * empty `error` the API returns; older rows can hold the provider's text there.
+ */
+function toVideoLogWithoutError<T extends CustomerLogRow>(log: T): T {
+	const { rawResponse, upstreamResponse } = log;
+	const keepsUpstream =
+		hasCompleted(log) &&
+		!holdsErrorText(upstreamResponse) &&
+		!ACCOUNT_WORDING_PATTERN.test(JSON.stringify(upstreamResponse));
+	return {
+		...log,
+		errorDetails: null,
+		rawResponse: isVideoJobPayload(rawResponse)
+			? { ...rawResponse, error: null }
+			: null,
+		upstreamResponse: keepsUpstream ? upstreamResponse : null,
+	};
+}
+
 /**
  * A `log` row as a customer may read it. EVERY reader that returns `log` rows
  * or their error fields to customers must pass them through here; admin views,
@@ -184,8 +244,8 @@ function toCustomerRouting<T extends CustomerLogRow>(log: T): T {
  * 402, 403 or 429 reads as 502, also on failed attempts: the problem is on our
  * side, and a customer would take the code for their own key, balance or limit.
  * Other codes stay. A refused request keeps its code, and its reason unless it
- * names our account. Only `api-keys` marks the customer's own key; any other
- * value counts as a platform credential.
+ * names our account. A completed video job shows no error. Only `api-keys` marks
+ * the customer's own key; any other value counts as a platform credential.
  */
 export function toCustomerLog<T extends CustomerLogRow>(row: T): T {
 	const log = toCustomerRouting(row);
@@ -209,6 +269,14 @@ export function toCustomerLog<T extends CustomerLogRow>(row: T): T {
 			// `rawResponse` is the job as the API returns it.
 			upstreamResponse: null,
 		};
+	}
+	const isVideoJob = isVideoJobPayload(log.rawResponse);
+	// Only video jobs succeed with error details, so this also finds those
+	// without a stored payload.
+	if (
+		hasCompleted(log) ? isVideoJob || errorDetails : isVideoJob && !errorDetails
+	) {
+		return toVideoLogWithoutError(log);
 	}
 	const isProviderFailure = holdsProviderFailure(log);
 	const namesAccount =
