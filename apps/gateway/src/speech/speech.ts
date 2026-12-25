@@ -2294,6 +2294,7 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 										? message
 										: providerError
 											? (platformEmbeddedErrorMessage({
+													provider: providerId,
 													error: providerError,
 													responseText: JSON.stringify(providerError),
 													credentialSource,
@@ -2563,6 +2564,7 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 											)
 										: ((dashScopeJson.message
 												? platformEmbeddedErrorMessage({
+														provider: providerId,
 														error: { ...dashScopeJson },
 														responseText: upstreamText,
 														credentialSource,
