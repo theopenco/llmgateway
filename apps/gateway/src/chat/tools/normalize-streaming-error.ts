@@ -1,5 +1,6 @@
 import {
 	PLATFORM_PROVIDER_ERROR_MESSAGE,
+	hiddenErrorFields,
 	platformEmbeddedErrorMessage,
 } from "@/lib/provider-account-errors.js";
 import { redactedProviderErrorText } from "@/lib/stealth-provider-errors.js";
@@ -51,8 +52,9 @@ export interface NormalizedStreamingError {
 	client: {
 		message: string;
 		type: "gateway_error";
-		param: null;
-		code: "streaming_error";
+		param: string | null;
+		/** `streaming_error`, or the provider's code next to a hidden text. */
+		code: string;
 		responseText?: string;
 		details: {
 			statusCode: number;
@@ -240,6 +242,7 @@ export function normalizeStreamingError(
 	const platformMessage =
 		platformKey && trailingUpstreamError
 			? platformEmbeddedErrorMessage({
+					provider,
 					error: trailingUpstreamError,
 					responseText: bufferSnapshot ?? "",
 					credentialSource: "platform",
@@ -256,6 +259,12 @@ export function normalizeStreamingError(
 		platformKey && !(redact && isTrailingRequestError)
 			? (platformMessage ?? message)
 			: redactedProviderErrorText(statusCode);
+	const kept = hiddenErrorFields({
+		message: platformMessage ?? "",
+		provider,
+		error: trailingUpstreamError,
+		request,
+	});
 	const client: NormalizedStreamingError["client"] =
 		redact || platformKey
 			? {
@@ -264,8 +273,8 @@ export function normalizeStreamingError(
 					// for a stealth provider or on a platform key.
 					message: redactedMessage,
 					type: "gateway_error",
-					param: null,
-					code: "streaming_error",
+					param: kept.param,
+					code: kept.code ?? "streaming_error",
 					responseText:
 						isTrailingRequestError && !redact && !platformMessage
 							? bufferSnapshot

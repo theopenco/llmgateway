@@ -105,6 +105,7 @@ export function platformErrorMessage(opts: {
 
 /** `platformErrorMessage` for an error object that came without an HTTP status. */
 export function platformEmbeddedErrorMessage(opts: {
+	provider: string;
 	error: Record<string, unknown>;
 	responseText: string;
 	credentialSource: RoutingCredentialSource;
@@ -119,7 +120,8 @@ export function platformEmbeddedErrorMessage(opts: {
 		responseText,
 		credentialSource,
 		codes: [error.code, error.type],
-		request,
+		// A stealth provider's text can carry its name, so nothing excuses it.
+		request: shouldRedactProviderError(opts.provider) ? undefined : request,
 	});
 }
 
@@ -134,15 +136,26 @@ export function hiddenErrorFields(opts: {
 	error: Record<string, unknown> | null;
 	request: unknown;
 }): { code: string | null; param: string | null } {
-	const keep = (value: unknown) =>
-		opts.message === PLATFORM_PROVIDER_REJECTION_MESSAGE &&
-		!shouldRedactProviderError(opts.provider) &&
-		typeof value === "string" &&
-		value &&
-		!namesAccount(value, opts.request)
-			? value
-			: null;
-	return { code: keep(opts.error?.code), param: keep(opts.error?.param) };
+	const { error } = opts;
+	if (
+		!error ||
+		opts.message !== PLATFORM_PROVIDER_REJECTION_MESSAGE ||
+		shouldRedactProviderError(opts.provider)
+	) {
+		return { code: null, param: null };
+	}
+	const { code, param } = error;
+	return {
+		// A code is the provider's own word, joined by underscores.
+		code:
+			typeof code === "string" && !namesAccount(code.replaceAll("_", " "))
+				? code || null
+				: null,
+		param:
+			typeof param === "string" && !namesAccount(param, opts.request)
+				? param || null
+				: null,
+	};
 }
 
 /** The error object of a provider's error body or stream event. */

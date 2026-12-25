@@ -15267,8 +15267,10 @@ chat.openapi(completions, async (c) => {
 						const onPlatformKey = currentCredentialSource() === "platform";
 						const platformText = trailingUpstreamError
 							? platformEmbeddedErrorMessage({
+									provider: usedProvider,
 									error: trailingUpstreamError,
-									responseText,
+									// Unlike the logged text not cut, as the message is not.
+									responseText: buffer,
 									credentialSource: currentCredentialSource(),
 									request: rawBody,
 								})
@@ -17589,6 +17591,7 @@ chat.openapi(completions, async (c) => {
 				const platformMessage = isOwnMessage(502, imageError.message)
 					? null
 					: platformEmbeddedErrorMessage({
+							provider: usedProvider,
 							error: imageError,
 							responseText: sseErrorText,
 							credentialSource: currentCredentialSource(),

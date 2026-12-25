@@ -701,6 +701,21 @@ describe("provider errors on platform credentials", () => {
 				expect(await storedErrors()).toContain(message);
 			});
 
+			it("hides a code that speaks of our account", async () => {
+				const code = "billing_account_invalid";
+				await mockProvider("openai", "platform", () =>
+					reply(refusal("Bad projects/internal", { code })),
+				);
+
+				const res = await ask(stream);
+
+				expect(readError(res.text)).toMatchObject({
+					message: PLATFORM_PROVIDER_REJECTION_MESSAGE,
+					param: PARAM,
+				});
+				expect(res.text).not.toContain(code);
+			});
+
 			it("hides a code and a param that name our account", async () => {
 				await mockProvider("openai", "platform", () =>
 					reply(
@@ -731,6 +746,35 @@ describe("provider errors on platform credentials", () => {
 			);
 
 			expect(readError((await ask(true)).text).message).toBe(FIELD);
+		});
+
+		it("keeps the code when the connection closes after a hidden text", async () => {
+			const error = refusal(`Not allowed for project ${HIDDEN_NUMBER}`);
+			await mockProvider("openai", "platform", () =>
+				body([OUTPUT, JSON.stringify({ error })], socketError()),
+			);
+
+			expect(readError((await ask(true)).text)).toMatchObject({
+				message: PLATFORM_PROVIDER_REJECTION_MESSAGE,
+				code: "invalid_function_parameters",
+				param: PARAM,
+			});
+		});
+
+		it("reads a long trailing error to its end", async () => {
+			const error = refusal(
+				`${"x".repeat(6000)} not allowed for project ${HIDDEN_NUMBER}`,
+			);
+			await mockProvider("openai", "platform", () =>
+				body([OUTPUT, JSON.stringify({ error })]),
+			);
+
+			const res = await ask(true);
+
+			expect(readError(res.text).message).toBe(
+				PLATFORM_PROVIDER_REJECTION_MESSAGE,
+			);
+			expect(res.text).not.toContain(HIDDEN_NUMBER);
 		});
 
 		it.each([
