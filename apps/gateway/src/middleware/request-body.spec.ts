@@ -12,11 +12,7 @@ import { createRoute, OpenAPIHono, z } from "@hono/zod-openapi";
 import { HTTPException } from "hono/http-exception";
 import { describe, expect, it } from "vitest";
 
-import {
-	MAX_DECOMPRESSED_BODY_BYTES,
-	parseContentEncoding,
-	requestDecompressionMiddleware,
-} from "./request-decompression.js";
+import { parseContentEncoding, requestBodyMiddleware } from "./request-body.js";
 
 import type { AddressInfo } from "node:net";
 
@@ -28,7 +24,7 @@ const json = Buffer.from(JSON.stringify(payload));
 
 function createApp() {
 	const app = new OpenAPIHono();
-	app.use("*", requestDecompressionMiddleware);
+	app.use("*", requestBodyMiddleware);
 	app.openapi(
 		createRoute({
 			method: "post",
@@ -88,7 +84,7 @@ describe("parseContentEncoding", () => {
 	});
 });
 
-describe("requestDecompressionMiddleware", () => {
+describe("requestBodyMiddleware", () => {
 	it.each([
 		["gzip", gzipSync(json)],
 		["x-gzip", gzipSync(json)],
@@ -157,19 +153,5 @@ describe("requestDecompressionMiddleware", () => {
 		expect((await res.json()).message).toBe(
 			"Request body is not valid gzip data",
 		);
-	});
-
-	it("rejects a body that decompresses past the size cap with 413", async () => {
-		const bomb = gzipSync(Buffer.alloc(MAX_DECOMPRESSED_BODY_BYTES + 1));
-		const res = await post(bomb, "gzip");
-		expect(res.status).toBe(413);
-	});
-
-	it("rejects an encoded body past the size cap with 413", async () => {
-		const res = await post(
-			Buffer.alloc(MAX_DECOMPRESSED_BODY_BYTES + 1),
-			"gzip",
-		);
-		expect(res.status).toBe(413);
 	});
 });

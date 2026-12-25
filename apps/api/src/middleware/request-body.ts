@@ -1,0 +1,107 @@
+import { HTTPException } from "hono/http-exception";
+
+import {
+	bodyContainsNul,
+	checkedBodyType,
+	NUL_CHARACTER_MESSAGE,
+} from "@llmgateway/shared";
+
+import type { ServerTypes } from "@/vars.js";
+import type { MiddlewareHandler } from "hono";
+
+/** Most a signed-in user may send to a route without its own limit. */
+export const MAX_BODY_BYTES = 100 * 1024 * 1024;
+
+/**
+ * Most anyone else may: sign-in, webhooks, public forms and the routes that
+ * take a key. They read the body before they know who sent it.
+ */
+export const MAX_BODY_BYTES_SIGNED_OUT = 1024 * 1024;
+
+// Stripe retries an event until it is accepted, so its handler decides.
+const STRIPE_WEBHOOK_PATH = "/stripe/webhook";
+
+const NUL_ESCAPE = "\\u0000";
+
+/** The end of a piece of JSON that the next piece can turn into a NUL. */
+function openEscape(json: string): string {
+	const start = json.lastIndexOf("\\");
+	if (start === -1 || !NUL_ESCAPE.startsWith(json.slice(start))) {
+		return "";
+	}
+	let runStart = start;
+	while (json[runStart - 1] === "\\") {
+		runStart--;
+	}
+	return (start - runStart) % 2 === 0 ? json.slice(start) : "";
+}
+
+/** Says of each chunk of a body whether it completes a NUL character. */
+function createNulScanner(type: "form" | "json") {
+	let end = "";
+	return (chunk: Uint8Array): boolean => {
+		// Only ASCII is looked for, so one character per byte is enough.
+		const text = end + Buffer.from(chunk).toString("latin1");
+		end = type === "form" ? text.slice(-2) : openEscape(text);
+		return bodyContainsNul(text, type);
+	};
+}
+
+/**
+ * Rejects a body that is too large or holds text that cannot be stored. It is
+ * checked while the route reads it, so sign-in and the route's own limit still
+ * come first: the read of a refused body fails, whatever the route makes of
+ * that.
+ */
+export const requestBodyMiddleware: MiddlewareHandler<ServerTypes> = async (
+	c,
+	next,
+) => {
+	const { raw } = c.req;
+	const isStripeWebhook = c.req.path === STRIPE_WEBHOOK_PATH;
+	if (!isStripeWebhook && raw.url.includes("%00")) {
+		throw new HTTPException(400, { message: NUL_CHARACTER_MESSAGE });
+	}
+	if (!raw.body) {
+		return await next();
+	}
+
+	const type = checkedBodyType({
+		method: raw.method,
+		contentType: raw.headers.get("content-type") ?? undefined,
+	});
+	const completesNul =
+		type && !isStripeWebhook ? createNulScanner(type) : undefined;
+	let bytes = 0;
+	let refusal: HTTPException | undefined;
+	const checked = raw.body.pipeThrough(
+		new TransformStream<Uint8Array, Uint8Array>({
+			transform(chunk, controller) {
+				bytes += chunk.byteLength;
+				const maxBytes = c.get("user")
+					? MAX_BODY_BYTES
+					: MAX_BODY_BYTES_SIGNED_OUT;
+				if (bytes > maxBytes) {
+					refusal = new HTTPException(413, {
+						message: `Request body exceeds ${maxBytes} bytes`,
+					});
+				} else if (completesNul?.(chunk)) {
+					refusal = new HTTPException(400, { message: NUL_CHARACTER_MESSAGE });
+				}
+				if (refusal) {
+					controller.error(refusal);
+				} else {
+					controller.enqueue(chunk);
+				}
+			},
+		}),
+	);
+	c.req.raw = new Request(raw, {
+		body: checked,
+		duplex: "half",
+	} as RequestInit);
+	await next();
+	if (refusal) {
+		throw refusal;
+	}
+};

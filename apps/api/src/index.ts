@@ -25,8 +25,7 @@ import { SIGN_IN_CHALLENGE_HEADER } from "@llmgateway/shared/sign-in-challenge";
 
 import { redisClient } from "./auth/config.js";
 import { authHandler } from "./auth/handler.js";
-import { requestBodyLimitMiddleware } from "./middleware/request-body-limit.js";
-import { storableTextMiddleware } from "./middleware/storable-text.js";
+import { requestBodyMiddleware } from "./middleware/request-body.js";
 import { tracingMiddleware } from "./middleware/tracing.js";
 import { beacon } from "./routes/beacon.js";
 import { cliSkills } from "./routes/cli-skills.js";
@@ -147,11 +146,7 @@ app.use(
 	}),
 );
 
-// Reject declared and streamed oversized bodies before inspection, route
-// validation or parsing. Route-specific limits can impose lower ceilings.
-app.use("*", requestBodyLimitMiddleware);
-
-app.use("*", storableTextMiddleware);
+app.use("*", requestBodyMiddleware);
 
 app.onError((error, c) => {
 	if (error instanceof HTTPException) {

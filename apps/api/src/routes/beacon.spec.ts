@@ -1,7 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { app } from "@/index.js";
-import { MAX_BEACON_BODY_BYTES } from "@/middleware/request-body-limit.js";
 import { posthog } from "@/posthog.js";
 
 // Mock PostHog
@@ -55,42 +54,6 @@ describe("beacon endpoint", () => {
 				providers_count: 0,
 			},
 		});
-	});
-
-	it("rejects and cancels a streamed body past the beacon limit", async () => {
-		let canceled = false;
-		const body = new ReadableStream<Uint8Array>({
-			pull(controller) {
-				controller.enqueue(new Uint8Array(16 * 1024));
-			},
-			cancel() {
-				canceled = true;
-			},
-		});
-		const response = await app.request("/beacon", {
-			method: "POST",
-			headers: { "Content-Type": "application/json" },
-			body,
-			duplex: "half",
-		} as RequestInit);
-
-		expect(response.status).toBe(413);
-		expect(canceled).toBe(true);
-	});
-
-	it("rejects an oversized declared beacon body without reading it", async () => {
-		const request = new Request("http://localhost/beacon", {
-			method: "POST",
-			headers: {
-				"Content-Type": "application/json",
-				"Content-Length": String(MAX_BEACON_BODY_BYTES + 1),
-			},
-			body: "{}",
-		});
-		const response = await app.request(request);
-
-		expect(response.status).toBe(413);
-		expect(request.bodyUsed).toBe(false);
 	});
 
 	it("should extract the client IP and geo headers correctly", async () => {

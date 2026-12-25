@@ -24,12 +24,7 @@ import {
 	createRequestLifecycleMiddleware,
 } from "@llmgateway/instrumentation";
 import { logger, toError } from "@llmgateway/logger";
-import {
-	getAppVersion,
-	HealthChecker,
-	limitRequestBody,
-	MAX_REQUEST_BODY_BYTES,
-} from "@llmgateway/shared";
+import { getAppVersion, HealthChecker } from "@llmgateway/shared";
 import {
 	getClientIpFromContext,
 	getClientIpHeaderName,
@@ -70,7 +65,7 @@ import {
 } from "./middleware/key-checks.js";
 import { orgRateLimitMiddleware } from "./middleware/org-rate-limit.js";
 import { rejectionLogMiddleware } from "./middleware/rejection-log.js";
-import { requestDecompressionMiddleware } from "./middleware/request-decompression.js";
+import { requestBodyMiddleware } from "./middleware/request-body.js";
 import { requestIdMiddleware } from "./middleware/request-id.js";
 import { storableTextMiddleware } from "./middleware/storable-text.js";
 import { tracingMiddleware } from "./middleware/tracing.js";
@@ -152,20 +147,6 @@ app.use("*", honoRequestLogger);
 app.use("*", corsMiddleware);
 app.use("*", euRegionMiddleware);
 
-// Bound every streamed representation before decompression, inspection or
-// route parsing. Decompression separately caps each decoded representation.
-app.use("*", async (c, next) => {
-	c.req.raw = limitRequestBody(
-		c.req.raw,
-		MAX_REQUEST_BODY_BYTES,
-		() =>
-			new HTTPException(413, {
-				message: `Request body exceeds ${MAX_REQUEST_BODY_BYTES} bytes`,
-			}),
-	);
-	return await next();
-});
-
 // Shed excess inference load early so each pod fast-fails with a retryable
 // 529 instead of piling up unbounded connections. Only inference endpoints
 // are counted — everything else completes near-instantly and keeps working
@@ -188,8 +169,8 @@ app.use("*", keyStatusRateLimitMiddleware);
 // paths are throttled; everything else passes through.
 app.use("*", orgRateLimitMiddleware);
 
-// Decode gzip/deflate/br/zstd request bodies before any route reads them.
-app.use("*", requestDecompressionMiddleware);
+// Cap request bodies and decode gzip/deflate/br/zstd before any route reads them.
+app.use("*", requestBodyMiddleware);
 
 // Middleware to check for application/json content type on POST requests
 // Excludes /mcp endpoint which handles its own content type validation

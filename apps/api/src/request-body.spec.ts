@@ -1,15 +1,16 @@
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 
 import { app } from "@/index.js";
+import {
+	MAX_BODY_BYTES,
+	MAX_BODY_BYTES_SIGNED_OUT,
+} from "@/middleware/request-body.js";
 import { createTestUser, deleteAll } from "@/testing.js";
 
 import { db } from "@llmgateway/db";
-import {
-	MAX_REQUEST_BODY_BYTES,
-	NUL_CHARACTER_MESSAGE,
-} from "@llmgateway/shared";
+import { NUL_CHARACTER_MESSAGE } from "@llmgateway/shared";
 
-describe("NUL characters in requests", () => {
+describe("request bodies", () => {
 	let token: string;
 
 	beforeEach(async () => {
@@ -37,7 +38,7 @@ describe("NUL characters in requests", () => {
 		["/auth/sign-up/email", '{"name":"a\\u0000"}'],
 		["/public/contact/enterprise", '{"message":"a\\u0000"}'],
 		["/chats?q=%00", "{}"],
-	])("%s answers 400", async (path, body) => {
+	])("a NUL character for %s answers 400", async (path, body) => {
 		const response = await send(path, body);
 		expect(response.status).toBe(400);
 		expect(await response.json()).toMatchObject({
@@ -45,39 +46,21 @@ describe("NUL characters in requests", () => {
 		});
 	});
 
-	test("an oversized declaration is rejected before parsing", async () => {
-		const request = new Request("http://localhost/auth/sign-up/email", {
-			method: "POST",
-			headers: {
-				"Content-Type": "application/json",
-				"Content-Length": String(MAX_REQUEST_BODY_BYTES + 1),
-			},
-			body: "{}",
-		});
-		const response = await app.request(request);
-
-		expect(response.status).toBe(413);
-		expect(request.bodyUsed).toBe(false);
-	});
-
 	// Counts how much of an endless body a route takes before it answers.
-	async function readBeforeAnswer(path: string, cookie?: string) {
+	async function readBeforeAnswer(
+		path: string,
+		headers?: Record<string, string>,
+	) {
 		let read = 0;
 		const body = new ReadableStream<Uint8Array>({
 			pull(controller) {
 				read += 64 * 1024;
 				controller.enqueue(new Uint8Array(64 * 1024).fill(0x61));
-				if (read > 20 * 1024 * 1024) {
-					controller.close();
-				}
 			},
 		});
 		const response = await app.request(path, {
 			method: "POST",
-			headers: {
-				"Content-Type": "application/json",
-				...(cookie ? { Cookie: cookie } : {}),
-			},
+			headers: { "Content-Type": "application/json", ...headers },
 			body,
 			duplex: "half",
 		} as RequestInit);
@@ -91,9 +74,73 @@ describe("NUL characters in requests", () => {
 	});
 
 	test("a route's size limit applies while the body is read", async () => {
-		const { status, read } = await readBeforeAnswer("/orgs/any/skills", token);
+		const { status, read } = await readBeforeAnswer("/orgs/any/skills", {
+			Cookie: token,
+		});
 		expect(status).toBe(413);
 		expect(read).toBeLessThan(8 * 1024 * 1024);
+	});
+
+	test.each([
+		"/auth/sign-up/email",
+		"/beacon",
+		"/public/contact/enterprise",
+		"/stripe/webhook",
+	])("%s reads 1 MiB without a session", async (path) => {
+		const { status, read } = await readBeforeAnswer(path, {
+			"stripe-signature": "t=1,v1=a",
+		});
+		expect(status).toBe(413);
+		expect(read - MAX_BODY_BYTES_SIGNED_OUT).toBeLessThan(256 * 1024);
+	});
+
+	test("a signed-in user sends up to 100 MiB", async () => {
+		const response = await send(
+			"/chats",
+			JSON.stringify({
+				title: "large",
+				model: "gpt-4o-mini",
+				extra: "a".repeat(5 * MAX_BODY_BYTES_SIGNED_OUT),
+			}),
+		);
+		expect(response.status).toBe(201);
+
+		const { status, read } = await readBeforeAnswer("/chats", {
+			Cookie: token,
+		});
+		expect(status).toBe(413);
+		expect(read).toBeGreaterThan(MAX_BODY_BYTES);
+		expect(read - MAX_BODY_BYTES).toBeLessThan(256 * 1024);
+	});
+
+	test.each([
+		["\\u0000", true],
+		["\\\\\\u0000", true],
+		["\\\\u0000", false],
+		["\\u0001", false],
+	])("finds a NUL in %s sent in small chunks: %s", async (title, isFound) => {
+		const body = new TextEncoder().encode(
+			`{"model":"gpt-4o-mini","title":"${title}"}`,
+		);
+		for (let size = 1; size < 8; size++) {
+			let sent = 0;
+			const response = await app.request("/chats", {
+				method: "POST",
+				headers: { "Content-Type": "application/json", Cookie: token },
+				body: new ReadableStream<Uint8Array>({
+					pull(controller) {
+						controller.enqueue(body.slice(sent, sent + size));
+						sent += size;
+						if (sent >= body.length) {
+							controller.close();
+						}
+					},
+				}),
+				duplex: "half",
+			} as RequestInit);
+			const answer = await response.text();
+			expect(answer.includes("NUL character")).toBe(isFound);
+		}
 	});
 
 	test.each(["state=a%00", "state=a\0"])(

@@ -2,47 +2,12 @@ import { describe, expect, it } from "vitest";
 
 import {
 	bodyContainsNul,
-	createStorableBodyScanner,
 	jsonContainsNul,
 	jsonExceedsDepth,
 	MAX_JSON_DEPTH,
 	toStorableJson,
 	toStorableRow,
 } from "./storable-text.js";
-
-const encoder = new TextEncoder();
-
-function scanChunks(
-	type: "form" | "json",
-	chunks: string[],
-	maxJsonDepth?: number,
-) {
-	const scan = createStorableBodyScanner(type, { maxJsonDepth });
-	for (const chunk of chunks) {
-		const issue = scan(encoder.encode(chunk));
-		if (issue) {
-			return issue;
-		}
-	}
-	return undefined;
-}
-
-describe("createStorableBodyScanner", () => {
-	it("finds JSON and form NUL encodings across chunks", () => {
-		expect(scanChunks("json", ['{"a":"\\u', '0000"}'])).toBe("nul");
-		expect(scanChunks("form", ["a=%", "00"])).toBe("nul");
-		expect(scanChunks("form", ["a=", "\0"])).toBe("nul");
-	});
-
-	it("keeps escaped JSON text across a chunk boundary", () => {
-		expect(scanChunks("json", ['{"a":"\\\\u', '0000"}'])).toBeUndefined();
-	});
-
-	it("counts JSON depth incrementally outside strings", () => {
-		expect(scanChunks("json", ["[[", "[]]]"], 2)).toBe("json-depth");
-		expect(scanChunks("json", ['["[[[', '"]'], 2)).toBeUndefined();
-	});
-});
 
 describe("jsonContainsNul", () => {
 	it.each([

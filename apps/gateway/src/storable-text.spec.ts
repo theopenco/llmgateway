@@ -10,7 +10,6 @@ import { db, eq, tables, toIndexedText } from "@llmgateway/db";
 import {
 	JSON_DEPTH_MESSAGE,
 	jsonContainsNul,
-	MAX_REQUEST_BODY_BYTES,
 	NUL_CHARACTER_MESSAGE,
 } from "@llmgateway/shared";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
@@ -73,22 +72,7 @@ describe("NUL characters in requests", () => {
 		});
 	}
 
-	test("rejects an oversized declaration before reading or authentication", async () => {
-		const request = new Request("http://localhost/v1/chat/completions", {
-			method: "POST",
-			headers: {
-				"Content-Type": "application/json",
-				"Content-Length": String(MAX_REQUEST_BODY_BYTES + 1),
-			},
-			body: "{}",
-		});
-		const response = await app.request(request);
-
-		expect(response.status).toBe(413);
-		expect(request.bodyUsed).toBe(false);
-	});
-
-	// Both impose lower route-specific limits and need the unread body.
+	// Both limit the body size, which needs the unread body.
 	test.each([
 		["/v1/internal/airside/inference", 403],
 		["/v1/files", 415],

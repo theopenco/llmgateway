@@ -68,9 +68,15 @@ For **gateway-raised** errors (authentication failures, usage limits, validation
 	`403` with `member_budget_exceeded`.
 </Callout>
 
-## Request Bodies and Compression
+## Request Body Size
 
-Request bodies have a global 100 MiB ceiling, and individual endpoints may impose lower limits. Bodies may be compressed with `Content-Encoding: gzip` (or `x-gzip`), `deflate`, `br`, or `zstd`, including stacked codings such as `gzip, br`; `identity` is passed through unchanged. An unsupported coding returns `415`, a body that does not decode with its declared coding returns `400`, and a body larger than the global limit in either encoded or decoded form returns `413`.
+A request body can be up to 100 MiB, both as sent and after decompression. A larger one returns `413`. Some endpoints have a lower limit.
+
+Without a valid API key, the limit is 64 KiB and a larger body returns `401`.
+
+## Compressed Request Bodies
+
+Request bodies may be compressed with `Content-Encoding: gzip` (or `x-gzip`), `deflate`, `br`, or `zstd`, including stacked codings such as `gzip, br`; `identity` is passed through unchanged. An unsupported coding returns `415`, and a body that does not decode with its declared coding returns `400`.
 
 ## Unsupported Request Content
 
