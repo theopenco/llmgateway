@@ -2,11 +2,13 @@ import { createServer } from "node:http";
 
 import {
 	afterAll,
+	afterEach,
 	beforeAll,
 	beforeEach,
 	describe,
 	expect,
 	test,
+	vi,
 } from "vitest";
 
 import { encryptProviderKeyForStorage } from "@llmgateway/actions";
@@ -33,10 +35,12 @@ describe("usage of a canceled stream", () => {
 	let sent = () => {};
 	// Ends the reply after its events instead of leaving it open.
 	let endStream = false;
+	let closed = () => {};
 
 	beforeAll(async () => {
 		upstream = createServer((req, res) => {
 			req.resume();
+			res.on("close", () => closed());
 			res.writeHead(200, { "content-type": "text/event-stream" });
 			void (async () => {
 				for (const event of events) {
@@ -120,6 +124,9 @@ describe("usage of a canceled stream", () => {
 		const allSent = new Promise<void>((resolve) => {
 			sent = resolve;
 		});
+		const upstreamClosed = new Promise<void>((resolve) => {
+			closed = resolve;
+		});
 		const abort = new AbortController();
 		const res = await post(body, abort.signal);
 		expect(res.status).toBe(200);
@@ -128,11 +135,9 @@ describe("usage of a canceled stream", () => {
 		await allSent;
 		abort.abort();
 		const rest = text ?? read();
-		// fetch can miss an abort while a body is in transit; the gateway then reads
-		// on until the provider ends the stream.
-		await Promise.race([rest, wait(500)]);
-		upstream.closeAllConnections();
+		// The provider never ends the stream itself.
 		await rest;
+		await upstreamClosed;
 		const logs = await waitForLogs(1);
 		expect(logs).toHaveLength(1);
 		expect(logs[0]).toMatchObject({
@@ -935,6 +940,84 @@ describe("usage of a canceled stream", () => {
 		test.each(cases)("%s: canceled", async (_name, upstream, output) => {
 			const log = await cancelAfter(upstream, { model: "openai/gpt-4o" });
 			expect(Number(log.completionTokens)).toBe(output);
+		});
+	});
+
+	describe("when fetch misses the abort", () => {
+		const text = "x".repeat(4000);
+		const chunk = (output?: number) => ({
+			id: "chatcmpl-1",
+			object: "chat.completion.chunk",
+			created: 1,
+			model: "gpt-4o",
+			choices: [{ index: 0, delta: { content: text }, finish_reason: null }],
+			...(output === undefined
+				? {}
+				: {
+						usage: {
+							prompt_tokens: 1000,
+							completion_tokens: output,
+							total_tokens: 1000 + output,
+						},
+					}),
+		});
+
+		beforeEach(() => {
+			const originalFetch = globalThis.fetch;
+			vi.spyOn(globalThis, "fetch").mockImplementation((input, init) =>
+				originalFetch(input, { ...init, signal: undefined }),
+			);
+		});
+
+		afterEach(() => {
+			vi.restoreAllMocks();
+		});
+
+		test.each<[string, unknown[], boolean, number]>([
+			["the delivered output", [chunk(700), chunk()], false, 1700],
+			[
+				"a count the client has not read yet",
+				[chunk(), 100, chunk(), 100, chunk(2400)],
+				true,
+				2400,
+			],
+		])("ends the stream and bills %s", async (_name, sse, late, output) => {
+			const log = await cancelAfter(sse, { model: "openai/gpt-4o" }, late);
+			expect(log.completionTokens).toBe(String(output));
+		});
+
+		test.each([
+			["before a block opens", []],
+			["after a thinking block opens", ["thinking"]],
+			["after a text block opens", ["text"]],
+		])("bills the usage held back %s", async (_name, blocks) => {
+			const log = await cancelAfter(
+				[
+					{
+						type: "message_start",
+						message: {
+							id: "msg_1",
+							usage: {
+								input_tokens: 5,
+								cache_read_input_tokens: 100_000,
+								cache_creation_input_tokens: 2000,
+								output_tokens: 1,
+							},
+						},
+					},
+					...blocks.map((type) => ({
+						type: "content_block_start",
+						index: 0,
+						content_block: { type, [type]: "" },
+					})),
+				],
+				{ model: "anthropic/claude-opus-4-8" },
+			);
+			expect(log).toMatchObject({
+				promptTokens: "102005",
+				cachedTokens: "100000",
+				cacheWriteTokens: "2000",
+			});
 		});
 	});
 
