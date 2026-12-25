@@ -292,6 +292,7 @@ export const tencentModels = [
 				// TokenHub serves Hy4.1 Flash under this id since 2026-12-24 14:00
 				// Beijing time; requests for it belong to hy4.1-flash.
 				deactivatedAt: new Date("2026-12-24T06:00:00Z"),
+				replacedBy: "hy4.1-flash",
 				inputPrice: "0.07e-6",
 				cachedInputPrice: "0.003e-6",
 				outputPrice: "0.281e-6",

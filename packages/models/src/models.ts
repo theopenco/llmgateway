@@ -901,6 +901,11 @@ export interface ProviderModelMapping {
 	 */
 	deactivatedAt?: Date;
 	/**
+	 * Model id that replaces this mapping on the same provider. The 410 for the
+	 * retired mapping names it; requests are never rerouted to it.
+	 */
+	replacedBy?: string;
+	/**
 	 * Whether this model uses a dedicated image generation API.
 	 * When true, requests are routed to a provider-specific image generation endpoint.
 	 */

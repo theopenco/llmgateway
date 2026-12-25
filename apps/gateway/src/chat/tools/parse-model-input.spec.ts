@@ -67,8 +67,8 @@ describe("resolveModelInfo deactivated provider pins", () => {
 		}
 		expect(error).toBeInstanceOf(HTTPException);
 		expect((error as HTTPException).status).toBe(410);
-		expect((error as HTTPException).message).toContain(
-			"Provider google-ai-studio no longer serves model gemini-2.5-flash-preview-09-2025",
+		expect((error as HTTPException).message).toBe(
+			'Provider google-ai-studio no longer serves model gemini-2.5-flash-preview-09-2025: the mapping has been deactivated. Request "gemini-2.5-flash-preview-09-2025" without a provider prefix to route to an active provider.',
 		);
 	});
 

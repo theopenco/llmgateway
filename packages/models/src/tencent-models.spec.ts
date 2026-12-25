@@ -79,6 +79,10 @@ describe("Tencent Singapore catalogue", () => {
 		);
 	});
 
+	it("names hy4.1-flash as the replacement of hy4-flash", () => {
+		expect(tencentMapping("hy4-flash")?.replacedBy).toBe("hy4.1-flash");
+	});
+
 	it("marks hy4.1-flash as open weights", () => {
 		expect(
 			catalogue.find((model) => model.id === "hy4.1-flash")?.openWeights,
