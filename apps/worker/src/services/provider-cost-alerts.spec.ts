@@ -218,6 +218,9 @@ describe("buildProviderCostAlertPayload", () => {
 		);
 		const embed = payload.embeds?.[0];
 		expect(embed?.title).toBe("Unusual upstream cost: google-vertex");
+		expect(embed?.url).toBe(
+			"https://admin.test/provider-credentials?dedicated=1",
+		);
 		expect(embed?.description).toContain(
 			"$1,200.50 over the last 60 minutes ($1,100.50 since 17:00 UTC)",
 		);

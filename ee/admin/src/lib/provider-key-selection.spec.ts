@@ -1,6 +1,7 @@
 import { describe, expect, test } from "vitest";
 
 import {
+	mergeVisibleOrder,
 	providerKeySelectionPositions,
 	providerKeySelectionOrder,
 } from "./provider-key-selection";
@@ -36,6 +37,45 @@ describe("provider key selection positions", () => {
 			["a", 1],
 			["b", 1],
 			["c", 2],
+		]);
+	});
+	test("numbers and pools dedicated keys apart from shared ones", () => {
+		const dedicated = { dedicatedOrganizations: [{ id: "org" }] };
+		const keys = [
+			{ ...key("a", "round_robin"), ...dedicated },
+			{ ...key("b"), dedicatedOrganizations: [] },
+			{ ...key("c", "round_robin"), dedicatedOrganizations: [] },
+			{ ...key("d"), ...dedicated },
+		];
+		expect(Array.from(providerKeySelectionPositions(keys))).toEqual([
+			["a", 1],
+			["b", 1],
+			["c", 2],
+			["d", 2],
+		]);
+		expect(providerKeySelectionOrder(keys).map(({ id }) => id)).toEqual([
+			"a",
+			"b",
+			"c",
+			"d",
+		]);
+	});
+	test("does not pool keys dedicated to different organizations", () => {
+		const a = { id: "org-a" };
+		const b = { id: "org-b" };
+		const keys = [
+			{ ...key("a1", "round_robin"), dedicatedOrganizations: [a] },
+			{ ...key("both1", "round_robin"), dedicatedOrganizations: [a, b] },
+			{ ...key("x"), dedicatedOrganizations: [b] },
+			{ ...key("b1", "round_robin"), dedicatedOrganizations: [b] },
+			{ ...key("both2", "round_robin"), dedicatedOrganizations: [b, a] },
+		];
+		expect(providerKeySelectionOrder(keys).map(({ id }) => id)).toEqual([
+			"a1",
+			"both1",
+			"both2",
+			"x",
+			"b1",
 		]);
 	});
 	test("does not pool round-robin keys that serve different kinds", () => {
@@ -189,3 +229,14 @@ function selectionOrderTests() {
 }
 
 describe("provider key selection display order", selectionOrderTests);
+
+describe("merging a reorder of the visible keys", () => {
+	test("keeps hidden keys in their slots and every id in the payload", () => {
+		expect(
+			mergeVisibleOrder(["hidden1", "a", "hidden2", "b", "c"], ["c", "a", "b"]),
+		).toEqual(["hidden1", "c", "hidden2", "a", "b"]);
+	});
+	test("is the new order when nothing is hidden", () => {
+		expect(mergeVisibleOrder(["a", "b"], ["b", "a"])).toEqual(["b", "a"]);
+	});
+});
