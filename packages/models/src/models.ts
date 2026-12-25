@@ -9,6 +9,7 @@ import { baiduModels } from "./models/baidu.js";
 import { blackForestLabsModels } from "./models/black-forest-labs.js";
 import { bytedanceModels } from "./models/bytedance.js";
 import { canopylabsModels } from "./models/canopylabs.js";
+import { cloudflareModels } from "./models/cloudflare.js";
 import { cohereModels } from "./models/cohere.js";
 import { deepseekModels } from "./models/deepseek.js";
 import { elevenlabsModels } from "./models/elevenlabs.js";
@@ -901,6 +902,11 @@ export interface ProviderModelMapping {
 	 */
 	deactivatedAt?: Date;
 	/**
+	 * Model id that replaces this mapping on the same provider. The 410 for the
+	 * retired mapping names it; requests are never rerouted to it.
+	 */
+	replacedBy?: string;
+	/**
 	 * Whether this model uses a dedicated image generation API.
 	 * When true, requests are routed to a provider-specific image generation endpoint.
 	 */
@@ -1302,6 +1308,7 @@ export const models = [
 	...ibmModels,
 	...reflectionModels,
 	...amazonModels,
+	...cloudflareModels,
 	...cohereModels,
 	...primeIntellectModels,
 	...quiverModels,

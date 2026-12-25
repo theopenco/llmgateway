@@ -215,6 +215,13 @@ URLs first, within the same size limits as above. Resize images to at most
 2,048 tiles of 32 × 32 pixels (1440 × 1440 fits): Perplexity times out larger
 ones. It answers `score` questions with up to 10 levels.
 
+Cloudflare's `clef-2` takes PNG, JPEG and WebP images, up to 16 per request, 4 MB
+per image and 16 MB in total. The gateway downloads image URLs first. Cloudflare
+puts all images before the text, so the gateway writes `[image 1]`, `[image 2]`
+where each one stood. A request takes up to 64 questions with up to 10 `score`
+levels; images, text and questions share a 65,536-token window, and a longer
+request returns a 422.
+
 ## Gemini media inputs
 
 Use `gemini-decision-2` (or its predecessor `gemini-decision-1`) on Google AI

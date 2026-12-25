@@ -29,6 +29,27 @@ const REQUIRED_OUTPUT_BY_FLAG: {
 ];
 
 describe("model metadata", () => {
+	// The gateway's 410 for a retired mapping names `<provider>/<replacedBy>`.
+	it("names only replacements the same provider actively serves", () => {
+		const catalogue: readonly ModelDefinition[] = models;
+		const replaced = catalogue.flatMap((model) =>
+			model.providers
+				.filter((mapping) => mapping.replacedBy !== undefined)
+				.map((mapping) => ({ model, mapping })),
+		);
+		expect(replaced.length).toBeGreaterThan(0);
+		for (const { model, mapping } of replaced) {
+			const label = `${mapping.providerId}/${model.id} -> ${mapping.replacedBy}`;
+			expect(mapping.deactivatedAt, label).toBeInstanceOf(Date);
+			const replacement = catalogue
+				.find((candidate) => candidate.id === mapping.replacedBy)
+				?.providers.find((p) => p.providerId === mapping.providerId);
+			expect(replacement, label).toBeDefined();
+			// Not even scheduled: retiring a replacement has to update this pointer.
+			expect(replacement?.deactivatedAt, label).toBeUndefined();
+		}
+	});
+
 	it("keeps the Gemini 3.1 Flash Image preview ID as a stable-model alias", () => {
 		const stableModel = models.find(
 			(model) => model.id === "gemini-3.1-flash-image",

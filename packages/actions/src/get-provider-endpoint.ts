@@ -310,11 +310,12 @@ export function getDecisionWireFormat(
  * its OpenAI models under `/openai`. System One: Azure serves
  * Microsoft-Decision-1 on the Foundry resource behind a TypeSafe-compatible
  * route; TypeSafe serves it at the root; Perplexity takes the System One body
- * on `/v1/decisions`.
+ * on `/v1/decisions`; Cloudflare runs `upstreamModel` by its full id in the path.
  */
 export function getDecisionsUpstreamPath(
 	provider: string,
 	wireFormat: DecisionWireFormat = getDecisionWireFormat(provider),
+	upstreamModel?: string,
 ): string {
 	if (wireFormat === "gemini") {
 		return "/v1beta/decisions";
@@ -325,9 +326,25 @@ export function getDecisionsUpstreamPath(
 	if (provider === "perplexity") {
 		return "/v1/decisions";
 	}
+	if (provider === "cloudflare" && upstreamModel) {
+		return `/run/${upstreamModel}`;
+	}
 	return provider === "azure"
 		? "/providers/microsoft/v1/systemone"
 		: "/v1/systemone";
+}
+
+/**
+ * `model` of a System One body. Cloudflare takes only the last segment of its
+ * model id there (`clef-2` for `@cf/cloudflare/clef-2`).
+ */
+export function getSystemOneModel(
+	provider: string,
+	upstreamModel: string,
+): string {
+	return provider === "cloudflare"
+		? upstreamModel.slice(upstreamModel.lastIndexOf("/") + 1)
+		: upstreamModel;
 }
 
 /**

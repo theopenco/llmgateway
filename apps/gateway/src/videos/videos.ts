@@ -7704,7 +7704,10 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 						: null;
 				const isUpstreamFailure =
 					error instanceof UpstreamVideoError &&
-					(accountError !== null || isRetryableErrorType(finishReason));
+					(accountError !== null ||
+						isRetryableErrorType(finishReason) ||
+						// The rejection log skips a content filter block sent as a 5xx.
+						(statusCode >= 500 && finishReason === "content_filter"));
 				const logFailedSubmission = async (failure: HTTPException) =>
 					await insertVideoClientErrorLog({
 						request,

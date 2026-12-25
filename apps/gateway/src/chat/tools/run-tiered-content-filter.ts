@@ -17,6 +17,7 @@ import {
 } from "./content-filter-fallback.js";
 import { preserveFlaggedContentFilterPayload } from "./flagged-payload.js";
 import { applyLowTrustImageGate } from "./low-trust-sexual-images.js";
+import { createOpenAIImageModeration } from "./openai-content-filter.js";
 
 import type { FlaggedPayloadOrigin } from "./flagged-payload.js";
 import type { GatewayContentFilterResponse } from "@llmgateway/db";
@@ -50,12 +51,17 @@ export interface StartedTieredContentFilter {
  * the background.
  */
 export async function startTieredContentFilter(
-	options: Parameters<typeof evaluateContentFilterWithClassifiers>[0] & {
+	input: Parameters<typeof evaluateContentFilterWithClassifiers>[0] & {
 		signal: AbortSignal;
 		/** Recorded when a flagged payload is preserved. */
 		origin: FlaggedPayloadOrigin;
 	},
 ): Promise<StartedTieredContentFilter> {
+	// The deciding check and the shadows send each image upstream once.
+	const options = {
+		...input,
+		imageModeration: input.imageModeration ?? createOpenAIImageModeration(),
+	};
 	const { plan, context } = options;
 	const run = async (signal: AbortSignal | undefined) => {
 		const evaluated = await evaluateContentFilterWithClassifiers({
