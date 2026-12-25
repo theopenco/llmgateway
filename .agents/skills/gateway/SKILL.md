@@ -143,14 +143,14 @@ every other early count (hidden reasoning) is real. A 0 is no count, and a count
 of reasoning alone covers no text. The reported prompt and cache tokens apply in
 every case.
 
-A job that fails after submission gets its `error` from the worker
-(`clientFacingVideoJobError` in `apps/worker/src/services/video-jobs.ts`). On a
-platform key the provider's text survives, without `details`, only when a code or
-a moderation block says the request was refused (`platformVideoJobError`);
-everything else, unknown codes and wording included, becomes the neutral text. A
-provider with its own codes needs them mapped there, or its request errors read
-as neutral. The provider's answer stays in `upstreamStatusResponse` and on the
-log row.
+A video job gets its `error` from `clientFacingVideoJobError` in
+`packages/shared/src/video-job-errors.ts`: in the gateway for the answer to the
+submission, in the worker for every status poll. On a platform key the
+provider's text survives, without `details`, only when a code or a moderation
+block says the request was refused (`platformVideoJobError`); everything else,
+unknown codes and wording included, becomes the neutral text. A provider with
+its own codes needs them mapped there, or its request errors read as neutral.
+The provider's answer stays in `upstreamStatusResponse` and on the log row.
 
 Generic 4xx wording such as "X is not supported for this model" or
 `unsupported_content_type` stays a client error: users sending wrong requests

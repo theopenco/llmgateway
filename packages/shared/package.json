@@ -70,6 +70,11 @@
 			"import": "./dist/gcs.js",
 			"default": "./dist/gcs.js"
 		},
+		"./video-job-errors": {
+			"types": "./dist/video-job-errors.d.ts",
+			"import": "./dist/video-job-errors.js",
+			"default": "./dist/video-job-errors.js"
+		},
 		"./video-access": {
 			"types": "./dist/video-access.d.ts",
 			"import": "./dist/video-access.js",
