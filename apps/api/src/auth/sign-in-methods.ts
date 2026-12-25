@@ -2,6 +2,7 @@ import { getCurrentAdapter } from "@better-auth/core/context";
 import {
 	APIError,
 	createAuthEndpoint,
+	getOAuthState,
 	getSessionFromCtx,
 	isAPIError,
 } from "better-auth/api";
@@ -16,6 +17,14 @@ import type { AuthContext, GenericEndpointContext } from "better-auth";
 import type { deviceAuthorization } from "better-auth/plugins";
 
 type NewSession = NonNullable<AuthContext["newSession"]>;
+
+/** The connection that the SSO package recorded when the sign-in started. */
+async function connectionFromState(): Promise<string | undefined> {
+	const state = await getOAuthState();
+	const reference = state?.serverContext?.ssoProviderReference as
+		{ providerId?: string } | undefined;
+	return reference?.providerId;
+}
 
 /**
  * Whether the account still has the passkey or linked login that a session was
@@ -39,14 +48,19 @@ async function hasSignInMethod(
 		providerId = (ctx.body as { provider: string }).provider;
 	} else if (ctx.path === "/callback/:id") {
 		providerId = ctx.params?.id;
+	} else if (ctx.path === "/sso/callback") {
+		// The shared callback does not name its connection in the path.
+		providerId = await connectionFromState();
 	} else if (ctx.path.startsWith("/sso/")) {
 		providerId = ctx.params?.providerId;
 	} else {
 		return true;
 	}
+	if (!providerId) {
+		return false;
+	}
 	const linked = await db.query.account.findFirst({
-		// The shared SSO callback does not name its connection in the path.
-		where: { userId, providerId: providerId ?? { ne: "credential" } },
+		where: { userId, providerId },
 		columns: { id: true },
 	});
 	return linked !== undefined;
