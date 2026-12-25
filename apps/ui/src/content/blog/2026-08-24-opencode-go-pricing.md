@@ -66,7 +66,7 @@ The difference was what the ratio was attached to. Go's 6× ended at $60 of incl
 
 As of December 25, 2026, both sides look different:
 
-- **Go:** the ratio depends on the model ([Go's model list](https://opencode.ai/inference/go/v1/models)). If you use only that model, the $10 plan gives you 20× on GLM-5.3, 10× on DeepSeek V4.1 Flash, 6× on GLM-5.3-Flash and Kimi K3.1 Pro, and 1.5× on Kimi K3 and Qwen3.8 Max. Go Plus, at $40, has higher limits, but its ratios for the same models are 10×, 5×, 4.5×, 3× and 1.5×.
+- **Go:** the ratio depends on the model ([Go's model list](https://opencode.ai/inference/go/v1/models)). If you use only that model, the $10 plan gives you 20× on GLM-5.3, 10× on DeepSeek V4.1 Flash, 6× on GLM-5.3-Flash and Kimi K3.1 Pro, and 1.5× on Kimi K3 and Qwen3.8 Max. Go Plus, at $40, has higher limits, but gives you 10× on GLM-5.3, 5× on DeepSeek V4.1 Flash, 4.5× on GLM-5.3-Flash, 3× on Kimi K3.1 Pro, and 1.5× on Kimi K3 and Qwen3.8 Max.
 - **DevPass:** 2× the plan price, as one allowance shared by all coding models: $58 (Lite, $29), $158 (Pro, $79) or $358 (Max, $179). A daily cap applies to every model. Premium models such as Claude Opus and Kimi K3 also have a weekly cap: if you use only those, you can spend at most about half of Lite's allowance, 60% of Pro's or 75% of Max's in a month without a Reset Pass or carried-over allowance. [Claude Opus, Claude Sonnet and GPT Sol](https://llmgateway.io/models) are in the catalog, and pay-as-you-go overflow past a cap is opt-in.
 
 So the decision today comes down to two questions:
