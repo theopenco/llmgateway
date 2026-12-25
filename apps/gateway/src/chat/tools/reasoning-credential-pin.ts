@@ -19,7 +19,7 @@ import { usesEncryptedReasoning } from "@llmgateway/models";
 
 import type { PlatformCredential } from "./resolve-platform-credential.js";
 import type { InferSelectModel, tables } from "@llmgateway/db";
-import type { ReasoningDetail } from "@llmgateway/models";
+import type { EnvVarVariant, ReasoningDetail } from "@llmgateway/models";
 
 type ProviderKeyRow = InferSelectModel<typeof tables.providerKey>;
 
@@ -763,6 +763,8 @@ export async function lookupReasoningPin(
  */
 export async function resolveReasoningCredentialPin(params: {
 	organizationId: string;
+	/** The organization's kind; a key that does not serve it drops the pin. */
+	variant: EnvVarVariant | undefined;
 	projectMode: string;
 	provider: string;
 	model: string;
@@ -805,7 +807,11 @@ export async function resolveReasoningCredentialPin(params: {
 		if (
 			!row.managed ||
 			!allowsPlatform ||
-			!(await managedKeyServesOrganization(row, params.organizationId))
+			!(await managedKeyServesOrganization(
+				row,
+				params.organizationId,
+				params.variant,
+			))
 		) {
 			return undefined;
 		}

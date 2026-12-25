@@ -304,13 +304,17 @@ interface EngineCredential {
 async function resolveEngineCredential(
 	adapter: EngineAdapter,
 	requestId: string,
+	organizationId: string,
 ): Promise<EngineCredential | undefined> {
 	const fromEnv = process.env[adapter.apiKeyEnv];
 	if (fromEnv) {
 		return { apiKey: fromEnv };
 	}
 	const provider = adapter.platformProvider;
-	if (!provider || !(await hasContentFilterCredential(provider))) {
+	if (
+		!provider ||
+		!(await hasContentFilterCredential(provider, organizationId))
+	) {
 		return undefined;
 	}
 	// A platform credential goes to its own base URL, which may be a proxy.
@@ -318,6 +322,7 @@ async function resolveEngineCredential(
 		provider,
 		adapter.platformPath ?? "",
 		`web-search:${requestId}`,
+		organizationId,
 	);
 	return credential.providerToken
 		? {
@@ -333,11 +338,16 @@ export async function runInternalWebSearch(
 	queries: string[],
 	tool: WebSearchTool,
 	requestId: string,
+	organizationId: string,
 ): Promise<InternalWebSearch | null> {
 	const adapter = ENGINE_ADAPTERS[engine];
 	let credential: EngineCredential | undefined;
 	try {
-		credential = await resolveEngineCredential(adapter, requestId);
+		credential = await resolveEngineCredential(
+			adapter,
+			requestId,
+			organizationId,
+		);
 	} catch (error) {
 		logger.error("Internal web search skipped: credential unavailable", {
 			requestId,

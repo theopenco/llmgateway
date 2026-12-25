@@ -28,6 +28,7 @@ import { recordProviderKeyUsage } from "./provider-key-rate-limit.js";
 import { recordProviderTokenUsage } from "./provider-rate-limit.js";
 import { markRequestLogged } from "./request-log-context.js";
 import { recordSpend } from "./spend-limit.js";
+import { HOLD_TIMEOUT_MS, withTimeout } from "./spend-reservation.js";
 import {
 	redactErrorDetails,
 	shouldRedactProviderError,
@@ -414,9 +415,9 @@ export function organizationBilledCost(logData: LogInsertData): number {
 
 /**
  * Until the worker bills a wallet's row, its cost stays held, if the request
- * held any (see spend-reservation.ts). Mirrors the worker's wallet debit. Call
- * it early for a row that is written after the response, whose hold has ended
- * by then; the second call for a row changes nothing.
+ * held any (see spend-reservation.ts). Mirrors the worker's wallet debit. Once
+ * Redis has confirmed a row, a second call for it changes nothing; until then
+ * it tries again.
  */
 export async function holdWalletCost(
 	logData: LogInsertData,
@@ -434,9 +435,34 @@ export async function holdWalletCost(
 		return;
 	}
 	const cost = toDecimalOrZero(logData.billingCost ?? logData.cost).toNumber();
-	if (cost > 0) {
+	if (
+		cost > 0 &&
+		(await holdUnbilledCost(hold.wallet, logId, cost, hold.field))
+	) {
 		hold.heldLogIds.add(logId);
-		await holdUnbilledCost(hold.wallet, logId, cost, hold.field);
+	}
+}
+
+/**
+ * `holdWalletCost` for a row that is written after the response, when the hold
+ * of the request has ended. The response waits for it, but not for a Redis that
+ * does not answer.
+ */
+export async function holdWalletCostEarly(
+	logData: LogInsertData,
+	logId: string,
+): Promise<void> {
+	try {
+		await withTimeout(
+			holdWalletCost(logData, logId),
+			HOLD_TIMEOUT_MS,
+			"early cost",
+		);
+	} catch (error) {
+		logger.warn("Wallet cost not held before the response", {
+			organizationId: logData.organizationId,
+			reason: String(error),
+		});
 	}
 }
 

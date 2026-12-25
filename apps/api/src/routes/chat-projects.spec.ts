@@ -3,6 +3,7 @@ import { get } from "node:http";
 import { crc32 } from "node:zlib";
 
 import { serve } from "@hono/node-server";
+import { generateText } from "ai";
 import { getDocumentProxy } from "unpdf";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
@@ -13,7 +14,7 @@ import { buildPdf } from "@/testing-pdf.js";
 import { createTestUser, deleteAll } from "@/testing.js";
 import * as playgroundKey from "@/utils/playground-key.js";
 
-import { db, eq, tables } from "@llmgateway/db";
+import { db, eq, sql, tables } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 import {
 	getClientIpFromHeaders,
@@ -1183,5 +1184,473 @@ describe("knowledge file upload limits", () => {
 			);
 		expect(allows("192.0.2.0/24")).toBe(true);
 		expect(allows("198.51.100.0/24")).toBe(false);
+	});
+
+	describe("uploads that overlap", () => {
+		const names = ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"];
+
+		function deferred<T = undefined>() {
+			let resolve: (value: T) => void = () => {};
+			const promise = new Promise<T>((settle) => {
+				resolve = settle;
+			});
+			return { promise, resolve };
+		}
+
+		/** Holds uploads at the text extraction, which follows the early checks. */
+		function holdExtraction(uploads: number) {
+			const arrived = deferred();
+			const released = deferred();
+			let waiting = 0;
+			vi.spyOn(fileExtract, "extractFileText").mockImplementation(
+				async (name) => {
+					waiting++;
+					if (waiting === uploads) {
+						arrived.resolve(undefined);
+					}
+					await released.promise;
+					return `Text of ${name}`;
+				},
+			);
+			return {
+				arrived: arrived.promise,
+				release: () => released.resolve(undefined),
+			};
+		}
+
+		async function storeFiles(projectId: string, amount: number) {
+			const statuses = ["ready", "processing", "error"] as const;
+			await db.insert(tables.chatProjectFile).values(
+				Array.from({ length: amount }, (_, i) => ({
+					projectId,
+					name: `file-${i}.txt`,
+					mimeType: "text/plain",
+					size: 1,
+					content: "a",
+					status: statuses[i % statuses.length],
+				})),
+			);
+		}
+
+		async function answer(res: Response) {
+			const { message } = await res.json();
+			return { status: res.status, message };
+		}
+
+		const full = {
+			status: 400,
+			message: "Projects can hold at most 20 files",
+		};
+
+		test("only one of them takes the last place in a project", async () => {
+			const embed = mockIndexing();
+			const project = await createProject(token);
+			await storeFiles(project.id, 19);
+			const { arrived, release } = holdExtraction(names.length);
+
+			const uploads = names.map((name) => upload(project.id, { name }));
+			await arrived;
+			release();
+			const answers = await Promise.all(
+				(await Promise.all(uploads)).map(answer),
+			);
+
+			expect(answers.filter(({ status }) => status === 201)).toHaveLength(1);
+			expect(answers.filter(({ status }) => status !== 201)).toEqual(
+				Array.from({ length: names.length - 1 }, () => full),
+			);
+			expect(await db.query.chatProjectFile.findMany()).toHaveLength(20);
+			expect(await db.query.chatProjectFileChunk.findMany()).toHaveLength(1);
+			expect(embed).toHaveBeenCalledTimes(1);
+		});
+
+		test("all of them are stored in an empty project", async () => {
+			mockIndexing();
+			const project = await createProject(token);
+			const { arrived, release } = holdExtraction(names.length);
+
+			const uploads = names.map((name) => upload(project.id, { name }));
+			await arrived;
+			release();
+
+			for (const res of await Promise.all(uploads)) {
+				expect(res.status).toBe(201);
+			}
+			const files = await db.query.chatProjectFile.findMany({
+				where: { projectId: { eq: project.id } },
+				orderBy: { name: "asc" },
+			});
+			expect(files.map(({ name, status }) => ({ name, status }))).toEqual(
+				names.map((name) => ({ name, status: "ready" })),
+			);
+			expect(await db.query.chatProjectFileChunk.findMany()).toHaveLength(
+				names.length,
+			);
+		});
+
+		test("a file refused after it was read leaves nothing behind", async () => {
+			const embed = mockIndexing();
+			const project = await createProject(token);
+			await storeFiles(project.id, 19);
+			const { arrived, release } = holdExtraction(1);
+
+			const refused = upload(project.id, { name: "refused.txt" });
+			await arrived;
+			await storeFiles(project.id, 1);
+			release();
+
+			expect(await answer(await refused)).toEqual(full);
+			const files = await db.query.chatProjectFile.findMany();
+			expect(files).toHaveLength(20);
+			expect(files.map(({ name }) => name)).not.toContain("refused.txt");
+			expect(await db.query.chatProjectFileChunk.findMany()).toEqual([]);
+			expect(embed).not.toHaveBeenCalled();
+		});
+
+		test("an upload does not wait for one to another project", async () => {
+			mockIndexing();
+			const busy = await createProject(token);
+			const other = await createProject(token);
+
+			const { waiting } = await db.transaction(async (tx) => {
+				await tx
+					.select()
+					.from(tables.chatProject)
+					.where(eq(tables.chatProject.id, busy.id))
+					.for("update");
+				const pending = upload(busy.id);
+				await vi.waitFor(
+					async () => {
+						const { rows } = await db.execute<{ count: number }>(
+							sql`select count(*)::int as count from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'`,
+						);
+						expect(rows[0]?.count).toBe(1);
+					},
+					{ timeout: 5000, interval: 10 },
+				);
+
+				expect((await upload(other.id)).status).toBe(201);
+				expect(
+					await db.query.chatProjectFile.findMany({
+						where: { projectId: { eq: busy.id } },
+					}),
+				).toEqual([]);
+				return { waiting: { pending } };
+			});
+			expect((await waiting.pending).status).toBe(201);
+		});
+
+		test("an upload does not wait for the embeddings of another", async () => {
+			const embed = mockIndexing();
+			const requested = deferred();
+			const embedded = deferred<Response>();
+			embed.mockImplementationOnce(async () => {
+				requested.resolve(undefined);
+				return await embedded.promise;
+			});
+			const project = await createProject(token);
+
+			const slow = upload(project.id, { name: "slow.txt" });
+			await requested.promise;
+			expect((await upload(project.id)).status).toBe(201);
+
+			embedded.resolve(
+				Response.json({ data: [{ index: 0, embedding: [1, 0] }] }),
+			);
+			expect((await slow).status).toBe(201);
+		});
+
+		test.each([
+			{
+				change: "deleted",
+				refusal: { status: 404, message: "Project not found" },
+			},
+			{
+				change: "given to another user",
+				refusal: { status: 403, message: "Forbidden" },
+			},
+		])(
+			"a project $change while its file is read refuses the file",
+			async ({ change, refusal }) => {
+				const embed = mockIndexing();
+				const project = await createProject(token);
+				const { arrived, release } = holdExtraction(1);
+
+				const refused = upload(project.id);
+				await arrived;
+				if (change === "deleted") {
+					const res = await app.request(`/chat-projects/${project.id}`, {
+						method: "DELETE",
+						headers: { Cookie: token },
+					});
+					expect(res.status).toBe(200);
+				} else {
+					await signInAs("second-user");
+					await db
+						.update(tables.chatProject)
+						.set({ userId: "second-user" })
+						.where(eq(tables.chatProject.id, project.id));
+				}
+				release();
+
+				expect(await answer(await refused)).toEqual(refusal);
+				expect(await db.query.chatProjectFile.findMany()).toEqual([]);
+				expect(embed).not.toHaveBeenCalled();
+			},
+		);
+	});
+});
+
+describe("project memories that overlap", () => {
+	// What the stubbed model finds, without its duplicate.
+	const found = ["Hiring for the Stockholm team", "Prefers concise answers"];
+
+	let token: string;
+
+	beforeEach(async () => {
+		token = await createTestUser();
+	});
+
+	afterEach(async () => {
+		vi.restoreAllMocks();
+		await deleteAll();
+	});
+
+	async function post(path: string, body: Record<string, string>) {
+		const res = await app.request(`/chat-projects/${path}`, {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Cookie: token,
+				"x-llmgateway-key": "test-token",
+			},
+			body: JSON.stringify(body),
+		});
+		return { status: res.status, json: await res.json() };
+	}
+
+	async function add(projectId: string, content: string) {
+		return await post(`${projectId}/memories`, { content });
+	}
+
+	async function extract(projectId: string) {
+		const { status, json } = await post(`${projectId}/memories/extract`, {
+			userMessage: "We're hiring for Stockholm. Keep answers short.",
+			assistantMessage: "Noted.",
+		});
+		const memories = json.memories as { content: string }[] | undefined;
+		return {
+			status,
+			message: json.message as string | undefined,
+			saved: memories?.map(({ content }) => content),
+		};
+	}
+
+	async function storeMemories(projectId: string, amount: number) {
+		await db.insert(tables.chatProjectMemory).values(
+			Array.from({ length: amount }, (_, i) => ({
+				projectId,
+				content: `Existing fact ${i}`,
+			})),
+		);
+	}
+
+	async function storedMemories(projectId: string) {
+		const rows = await db.query.chatProjectMemory.findMany({
+			where: { projectId: { eq: projectId } },
+		});
+		return rows.map(({ content }) => content);
+	}
+
+	/** Holds the next model calls, which follow the early read. */
+	function holdModel(calls: number, findsFacts = true) {
+		const model = vi.mocked(generateText);
+		const answer = model.getMockImplementation()!;
+		let release = () => {};
+		const released = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		const arrived = new Promise<void>((resolve) => {
+			let waiting = 0;
+			for (let i = 0; i < calls; i++) {
+				model.mockImplementationOnce(async (options) => {
+					waiting++;
+					if (waiting === calls) {
+						resolve();
+					}
+					await released;
+					const result = await answer(options);
+					return findsFacts ? result : { ...result, toolCalls: [] };
+				});
+			}
+		});
+		return { arrived, release };
+	}
+
+	/** Locks the project's row until every started request waits for it. */
+	async function withProjectLocked<T>(
+		projectId: string,
+		start: () => Promise<T>[],
+		whileLocked: () => Promise<void> = async () => {},
+	) {
+		const { requests } = await db.transaction(async (tx) => {
+			await tx
+				.select()
+				.from(tables.chatProject)
+				.where(eq(tables.chatProject.id, projectId))
+				.for("update");
+			const pending = start();
+			await vi.waitFor(
+				async () => {
+					const { rows } = await db.execute<{ count: number }>(
+						sql`select count(*)::int as count from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'`,
+					);
+					expect(rows[0]?.count).toBe(pending.length);
+				},
+				{ timeout: 5000, interval: 10 },
+			);
+			await whileLocked();
+			return { requests: pending };
+		});
+		return await Promise.all(requests);
+	}
+
+	test("only one added by hand takes the last place", async () => {
+		const project = await createProject(token);
+		await storeMemories(project.id, 49);
+
+		const answers = await withProjectLocked(project.id, () =>
+			["a", "b", "c", "d"].map((content) => add(project.id, content)),
+		);
+
+		const saved = answers.filter(({ status }) => status === 201);
+		expect(saved).toHaveLength(1);
+		const refused = answers.filter(({ status }) => status !== 201);
+		expect(
+			refused.map(({ status, json }) => ({ status, message: json.message })),
+		).toEqual(
+			Array.from({ length: 3 }, () => ({
+				status: 400,
+				message: "Projects can hold at most 50 memories",
+			})),
+		);
+		const stored = await storedMemories(project.id);
+		expect(stored).toHaveLength(50);
+		expect(stored).toContain(saved[0]?.json.memory.content);
+	});
+
+	test.each([
+		{
+			label: "what still fits, in the model's order",
+			before: 47,
+			added: ["Added 1", "Added 2"],
+			saved: found.slice(0, 1),
+		},
+		{
+			label: "nothing once the project is full",
+			before: 47,
+			added: ["Added 1", "Added 2", "Added 3"],
+			saved: [],
+		},
+		{
+			label: "no fact added by hand meanwhile",
+			before: 0,
+			added: [found[0]!.toUpperCase()],
+			saved: found.slice(1),
+		},
+	])("an extraction saves $label", async ({ before, added, saved }) => {
+		const project = await createProject(token);
+		if (before) {
+			await storeMemories(project.id, before);
+		}
+		const { arrived, release } = holdModel(1);
+
+		const extraction = extract(project.id);
+		await arrived;
+		for (const content of added) {
+			expect((await add(project.id, content)).status).toBe(201);
+		}
+		release();
+
+		expect(await extraction).toEqual({ status: 200, saved });
+		const stored = await storedMemories(project.id);
+		expect(stored).toHaveLength(before + added.length + saved.length);
+		expect(stored).toEqual(expect.arrayContaining([...added, ...saved]));
+	});
+
+	test("two extractions that find the same facts save them once", async () => {
+		const project = await createProject(token);
+		const { arrived, release } = holdModel(2);
+
+		const extractions = [extract(project.id), extract(project.id)];
+		await arrived;
+		release();
+
+		const answers = await Promise.all(extractions);
+		expect(answers.map(({ status }) => status)).toEqual([200, 200]);
+		expect(answers.flatMap(({ saved }) => saved)).toEqual(found);
+		expect((await storedMemories(project.id)).sort()).toEqual(found);
+	});
+
+	const deleted = {
+		change: "deleted",
+		refusal: { status: 404, message: "Project not found" },
+	};
+	const givenAway = {
+		change: "given to another user",
+		refusal: { status: 403, message: "Forbidden" },
+	};
+
+	test.each([
+		{ ...deleted, findsFacts: true },
+		{ ...givenAway, findsFacts: true },
+		{ ...deleted, findsFacts: false },
+		{ ...givenAway, findsFacts: false },
+	])(
+		"a project $change during the model call is refused (finds facts: $findsFacts)",
+		async ({ change, refusal, findsFacts }) => {
+			const project = await createProject(token);
+			const { arrived, release } = holdModel(1, findsFacts);
+
+			const extraction = extract(project.id);
+			await arrived;
+			if (change === "deleted") {
+				const res = await app.request(`/chat-projects/${project.id}`, {
+					method: "DELETE",
+					headers: { Cookie: token },
+				});
+				expect(res.status).toBe(200);
+			} else {
+				await db.insert(tables.user).values({
+					id: "second-user",
+					name: "Second",
+					email: "second@example.com",
+					emailVerified: true,
+				});
+				await db
+					.update(tables.chatProject)
+					.set({ userId: "second-user" })
+					.where(eq(tables.chatProject.id, project.id));
+			}
+			release();
+
+			expect(await extraction).toEqual(refusal);
+			expect(await db.query.chatProjectMemory.findMany()).toEqual([]);
+		},
+	);
+
+	test("an extraction does not wait for one in another project", async () => {
+		const busy = await createProject(token);
+		const other = await createProject(token);
+
+		const answers = await withProjectLocked(
+			busy.id,
+			() => [extract(busy.id)],
+			async () => {
+				expect(await extract(other.id)).toEqual({ status: 200, saved: found });
+				expect(await storedMemories(busy.id)).toEqual([]);
+			},
+		);
+		expect(answers).toEqual([{ status: 200, saved: found }]);
 	});
 });

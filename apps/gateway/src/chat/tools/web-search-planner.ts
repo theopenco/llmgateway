@@ -126,6 +126,7 @@ export async function planWebSearch(
 	messages: BaseMessage[],
 	forced: boolean,
 	requestId: string,
+	organizationId: string,
 ): Promise<WebSearchPlan | null> {
 	const conversation = buildPlannerConversation(messages);
 	if (!conversation) {
@@ -135,13 +136,19 @@ export async function planWebSearch(
 	// Set while an attempt has no answer yet, so a failure is still counted.
 	let pending: ContentFilterCredential | undefined;
 	try {
-		if (!(await hasContentFilterCredential(WEB_SEARCH_PLANNER_PROVIDER))) {
+		if (
+			!(await hasContentFilterCredential(
+				WEB_SEARCH_PLANNER_PROVIDER,
+				organizationId,
+			))
+		) {
 			return null;
 		}
 		const credential = await resolveContentFilterCredential(
 			WEB_SEARCH_PLANNER_PROVIDER,
 			`/v1beta/models/${WEB_SEARCH_PLANNER_MODEL}:generateContent`,
 			`web-search-planner:${requestId}`,
+			organizationId,
 		);
 		// One deadline covers the retry of a network error.
 		const signal = AbortSignal.timeout(PLANNER_TIMEOUT_MS);

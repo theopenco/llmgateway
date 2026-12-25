@@ -280,6 +280,60 @@ describe("spend of end-user wallets", () => {
 		expect((await recordedSpend()) - before).toBeCloseTo(COST - 0.05, 3);
 	});
 
+	test("answers without the early hold when Redis does not", async () => {
+		let settle: () => void = () => undefined;
+		const settled = new Promise<void>((resolve) => {
+			settle = resolve;
+		});
+		vi.stubEnv("LLM_OPENAI_API_KEY", "sk-openai");
+		await harness.setContentFilterSettings({ providerIds: ["anthropic"] });
+		vi.mocked(globalThis.fetch).mockImplementation(async (url) => {
+			if (!String(url).endsWith("/moderations")) {
+				return answer();
+			}
+			await settled;
+			return Response.json({
+				id: "modr",
+				model: "omni-moderation-latest",
+				results: [{ flagged: false, category_scores: {} }],
+			});
+		});
+		await setWallet("0.05");
+		let unanswered = 0;
+		const evaluate = redisClient.eval.bind(redisClient);
+		const redis = vi.spyOn(redisClient, "eval").mockImplementation((async (
+			...args: Parameters<typeof evaluate>
+		) => {
+			if (args.some((arg) => String(arg).includes('"field":"log:'))) {
+				unanswered++;
+				return await new Promise(() => undefined);
+			}
+			return await evaluate(...args);
+		}) as typeof redisClient.eval);
+		try {
+			const res = await Promise.race([
+				chat(),
+				new Promise<undefined>((resolve) => {
+					setTimeout(resolve, 5_000);
+				}),
+			]);
+			expect(res?.status).toBe(200);
+			expect(unanswered).toBe(1);
+			await vi.waitFor(async () => {
+				expect(await entries()).toEqual({ running: 0, unbilled: 0 });
+			});
+		} finally {
+			redis.mockRestore();
+			settle();
+		}
+		// The row tries again, as Redis never confirmed the first write.
+		await vi.waitFor(async () => {
+			expect(await entries()).toEqual({ running: 0, unbilled: 1 });
+		});
+		await bill();
+		await expectNothingHeld();
+	});
+
 	test("returns the hold of a request whose upstream fails", async () => {
 		await setWallet("0.05");
 		upstream = async () => {
@@ -433,7 +487,35 @@ describe("spend of end-user wallets", () => {
 	const billedPaths = inferencePaths.filter(
 		({ path }) => !/realtime|videos/.test(path),
 	);
-	beforeEach(() => vi.stubEnv("LLM_OPENAI_API_KEY", "sk-openai"));
+	beforeEach(() => {
+		for (const provider of [
+			"OPENAI",
+			"MISTRAL",
+			"DEEPINFRA",
+			"PERPLEXITY",
+			"GOOGLE_AI_STUDIO",
+			"X_AI",
+			"TYPESAFE",
+		]) {
+			vi.stubEnv(`LLM_${provider}_API_KEY`, "sk-managed");
+		}
+	});
+	/** The mock server answers for every provider; it has no OpenAI images. */
+	function answerEveryProvider() {
+		vi.mocked(globalThis.fetch).mockImplementation(async (url, init) => {
+			const { pathname, search } = new URL(String(url));
+			const [, images] = /\/images\/(generation|edit)s?$/.exec(pathname) ?? [];
+			return images
+				? new Response(
+						sse(`image_${images}.completed`, {
+							b64_json: "aGVsbG8=",
+							usage: { input_tokens: 5, output_tokens: 10, total_tokens: 15 },
+						}),
+						{ headers: { "Content-Type": "text/event-stream" } },
+					)
+				: await realFetch(`${harness.mockServerUrl}${pathname}${search}`, init);
+		});
+	}
 	const post = async ({ path, body, multipart }: (typeof billedPaths)[0]) =>
 		await app.request(path, {
 			method: "POST",
@@ -453,10 +535,9 @@ describe("spend of end-user wallets", () => {
 		async (endpoint) => {
 			await redisClient.set(spendDailyKey("org-id", Date.now()), "25");
 			await setWallet("50");
+			answerEveryProvider();
 			const res = await post(endpoint);
-			const body = await res.text();
-			expect(res.status, body).not.toBe(429);
-			expect(res.status, body).not.toBe(402);
+			expect(res.status, await res.text()).toBe(200);
 		},
 	);
 
@@ -487,6 +568,9 @@ describe("spend of end-user wallets", () => {
 		await harness.setTrustTierOverride(tier);
 		await redisClient.set(spendDailyKey("org-id", Date.now()), "1000000");
 		await setWallet("5");
+		if (tier !== 3) {
+			answerEveryProvider();
+		}
 		const send =
 			tier === 3
 				? chat
@@ -494,7 +578,8 @@ describe("spend of end-user wallets", () => {
 						await post(
 							billedPaths.find(({ path }) => path.endsWith("/embeddings"))!,
 						);
-		expect([402, 429]).not.toContain((await send()).status);
+		const funded = await send();
+		expect(funded.status, await funded.text()).toBe(200);
 		expect(await redisClient.exists(hits)).toBe(0);
 		await setWallet("0");
 		await vi.waitFor(

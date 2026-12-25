@@ -67,6 +67,16 @@ credential and model (`provider_key_internal_hourly_stats`, flushed from Redis b
 the worker): these calls carry no `log.provider_key_id`, so without it the
 credential dashboard misses them.
 
+`provider_key.audience` lists the organization kinds a managed credential serves,
+exactly (NULL: `variant` and its fallback decide). Every selection goes through
+`narrowManagedKeysToVariant`; a path that starts new work on a credential by
+id checks `managedKeyAdmitsKind` (polling a submitted video job does not: it stays
+on the key that created it). Internal calls pass the organization's id to
+`resolveContentFilterCredential` and `hasContentFilterCredential` for it. The admin
+API refuses a save that leaves only some kinds without a credential for the content
+filter (`internal-check-coverage.ts`); a check skipped anyway counts in
+`content_filter_checks_skipped_total`.
+
 `spreadModerationKeys` (admin content filter setting, off by default) spreads
 OpenAI moderation, `/v1/moderations` included, over the eligible managed keys
 (`lib/moderation-key-spread.ts`). It changes only who goes first: tiers
@@ -112,6 +122,25 @@ own shape for those passes a reader (`readMinimaxVideoError`). The route writes
 the log row itself, because the rejection log skips 5xx answers. Fal and Kling
 preview submissions rotate only on 401, 403 or our own key cap, since any other
 failure may already be charged.
+
+`inspectImmediateStreamingProviderError` holds a stream (up to 4 MB) until its
+first event the client can read, so an earlier error still retries. An event
+type that `transformStreamingToOpenai` turns into nothing readable belongs in
+`isHiddenStreamEvent`; text, visible reasoning, refusals, tool calls and encrypted
+reasoning release the stream and make later errors final. So do an opened message
+item and a role-only chat-completions chunk, although they carry no text yet.
+When the client leaves a held stream that reported usage or started a response,
+the held events replay into the normal parser and bill there;
+`respondCanceledStreaming` only estimates the prompt.
+
+A canceled stream bills the provider's latest output count plus an estimate of
+the output delivered after it (`canceledStreamOutputTokens`), never the larger of
+the count and an estimate of everything: some providers send a running count.
+Record a count only after the event's own output is added. Anthropic's
+`message_start` count covers no output, so there the larger of the two is billed;
+every other early count (hidden reasoning) is real. A 0 is no count, and a count
+of reasoning alone covers no text. The reported prompt and cache tokens apply in
+every case.
 
 A job that fails after submission gets its `error` from the worker
 (`clientFacingVideoJobError` in `apps/worker/src/services/video-jobs.ts`). On a
