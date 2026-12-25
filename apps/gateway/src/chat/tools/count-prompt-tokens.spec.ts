@@ -168,6 +168,38 @@ describe("counting the tokens of a prompt", () => {
 		expect(longest).toBeLessThan((performance.now() - start) / 4);
 	});
 
+	test.each([
+		["numbers", Array.from({ length: 250_000 }, (_, index) => index)],
+		["empty objects", Array.from({ length: 250_000 }, () => ({}))],
+		[
+			"keys",
+			Object.fromEntries(
+				Array.from({ length: 250_000 }, (_, index) => [`k${index}`, index]),
+			),
+		],
+	])(
+		"a tool with very many %s and no text does not either",
+		async (_, value) => {
+			let turns = 0;
+			let running = true;
+			const turn = () => {
+				if (running) {
+					turns++;
+					setImmediate(turn);
+				}
+			};
+			setImmediate(turn);
+			// Without a text there is no worker to wait for.
+			const counted = await tokens(
+				toolTexts([{ parameters: { default: value } }]),
+				OPENAI,
+			);
+			running = false;
+			expect(counted).toBe(0);
+			expect(turns).toBeGreaterThan(2);
+		},
+	);
+
 	describe("without an answer from the worker", () => {
 		afterEach(() => {
 			vi.restoreAllMocks();
@@ -409,7 +441,7 @@ describe("counting the tokens of a prompt", () => {
 						},
 					},
 				]),
-			),
+			).filter(Boolean),
 		).toEqual([
 			"read",
 			"Reads a file",

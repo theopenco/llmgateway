@@ -336,9 +336,13 @@ export function* messageTexts(messages: readonly Message[]): Generator<string> {
 	}
 }
 
+const isObject = (value: unknown): value is Record<string, unknown> =>
+	typeof value === "object" && value !== null;
+
 /**
  * Names, descriptions and allowed values of tools. Each provider writes a
- * schema in its own way, with less around these than JSON has.
+ * schema in its own way, with less around these than JSON has. Yields an empty
+ * text for every value, so that the caller can pause where there are no texts.
  */
 export function* toolTexts(
 	tools: unknown,
@@ -346,20 +350,27 @@ export function* toolTexts(
 ): Generator<string> {
 	if (Array.isArray(tools)) {
 		for (const item of tools) {
-			yield* toolTexts(item);
+			yield "";
+			if (isObject(item)) {
+				yield* toolTexts(item);
+			}
 		}
-	} else if (tools && typeof tools === "object") {
-		for (const [key, value] of Object.entries(tools)) {
-			if (isSchemaMap) {
-				yield key;
-				yield* toolTexts(value);
-			} else if (key === "enum" && Array.isArray(value)) {
+	} else if (isObject(tools)) {
+		// Collecting the values too would take three times as long, in one go.
+		for (const key of Object.keys(tools)) {
+			const value = tools[key];
+			yield isSchemaMap ? key : "";
+			if (!isSchemaMap && key === "enum" && Array.isArray(value)) {
 				for (const allowed of value) {
 					yield String(allowed);
 				}
-			} else if (typeof value !== "string") {
-				yield* toolTexts(value, key === "properties");
-			} else if (key === "name" || key === "description") {
+			} else if (isObject(value)) {
+				yield* toolTexts(value, !isSchemaMap && key === "properties");
+			} else if (
+				!isSchemaMap &&
+				typeof value === "string" &&
+				(key === "name" || key === "description")
+			) {
 				yield value;
 			}
 		}
