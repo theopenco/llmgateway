@@ -32,8 +32,9 @@ export function listsEveryKind(audience: ProviderKeyVariant[] | null): boolean {
  * What a shared credential serves when nobody names a kind: every kind. Next to
  * credentials from before the list, null keeps it their peer, because a list
  * would take enterprise, DevPass and Chat plans away from them. Once active
- * credentials list those, the old ones have lost them anyway, and a peer would
- * serve pay as you go only.
+ * credentials for every model list those, the old ones have lost them anyway,
+ * and a peer would serve pay as you go only. A list limited to some models does
+ * not count: the old ones still serve the others.
  */
 export async function defaultAudience(
 	executor: Pick<typeof db, "select">,
@@ -47,6 +48,7 @@ export async function defaultAudience(
 			status: tables.providerKey.status,
 			dedicatedOrganizationIds: tables.providerKey.dedicatedOrganizationIds,
 			trafficScope: tables.providerKey.trafficScope,
+			allowedModels: tables.providerKey.allowedModels,
 		})
 		.from(tables.providerKey)
 		.where(
@@ -63,7 +65,7 @@ export async function defaultAudience(
 	const shared = others.filter(takesAudience);
 	const listed = new Set(
 		shared
-			.filter((key) => key.status === "active")
+			.filter((key) => key.status === "active" && !key.allowedModels?.length)
 			.flatMap((key) => key.audience ?? []),
 	);
 	return shared.every((key) => key.audience) ||

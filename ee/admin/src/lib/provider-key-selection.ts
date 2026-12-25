@@ -7,6 +7,7 @@ interface SelectionKey {
 	selectionStrategy: "ordered" | "round_robin";
 	trafficScope?: "all" | "customer" | "internal";
 	dedicatedOrganizations?: readonly { id: string }[];
+	allowedModels?: readonly string[] | null;
 }
 
 /**
@@ -40,7 +41,8 @@ function isShared(key: SelectionKey): boolean {
 /**
  * Providers where a key without a list follows the old rule, as the API's
  * `defaultAudience` decides: one of their shared keys has no list, and active
- * lists do not hold enterprise and DevPass yet. Input is all keys not deleted.
+ * lists do not hold enterprise and DevPass for every model yet. Input is all
+ * keys not deleted.
  */
 export function oldKindRuleProviders(
 	keys: readonly (SelectionKey & { status: string | null })[],
@@ -51,6 +53,7 @@ export function oldKindRuleProviders(
 			(key) =>
 				key.provider === provider &&
 				key.status === "active" &&
+				!key.allowedModels?.length &&
 				key.audience?.includes(kind),
 		);
 	return new Set(

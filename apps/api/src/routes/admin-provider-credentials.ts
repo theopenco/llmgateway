@@ -577,13 +577,21 @@ function refuseRetiredKinds(
 		variant?: ProviderKeyVariant;
 		audience?: ProviderKeyVariant[] | null;
 	},
-	storedAudience: ProviderKeyVariant[] | null = null,
+	stored: Pick<
+		InferSelectModel<typeof tables.providerKey>,
+		"variant" | "audience"
+	> | null = null,
 ) {
 	const asksForAll = body.audience === null || body.variant === "default";
+	const storedForAll =
+		!stored ||
+		(stored.audience
+			? listsEveryKind(stored.audience)
+			: stored.variant === "default");
 	if (
 		!body.audience &&
 		((body.variant && body.variant !== "default") ||
-			(asksForAll && storedAudience && !listsEveryKind(storedAudience)))
+			(asksForAll && !storedForAll))
 	) {
 		throw new HTTPException(400, {
 			message:
@@ -2899,7 +2907,7 @@ adminProviderCredentials.openapi(updateCredential, async (c) => {
 			dedicatedOrganizationIds:
 				body.dedicatedOrganizationIds ?? existing.dedicatedOrganizationIds,
 		})
-			? existing.audience
+			? existing
 			: null,
 	);
 	const region =

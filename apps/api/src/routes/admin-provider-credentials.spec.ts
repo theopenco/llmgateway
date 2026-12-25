@@ -272,6 +272,10 @@ describe("admin provider credentials", () => {
 		expect(await list()).toMatchObject([
 			{ comment: "renamed", variant: "enterprise", audience: null },
 		]);
+		// "All organizations" from an old tab.
+		expect(
+			await patch({ ...untouched, variant: "default", audience: null }),
+		).toBe(400);
 		// A new one without a list stays its peer, one with a list is exact.
 		const added = async (body: Record<string, unknown>) => {
 			const res = await create({
@@ -333,15 +337,21 @@ describe("admin provider credentials", () => {
 			.where(eq(tables.providerKey.id, "converted-us"));
 		expect((await added("cn-hongkong")).audience).toEqual(ALL_KINDS);
 
-		// A switched-off list holds nothing.
-		await db
-			.update(tables.providerKey)
-			.set({ status: "inactive" })
-			.where(eq(tables.providerKey.id, "converted-us"));
-		await db
-			.delete(tables.providerKey)
-			.where(eq(tables.providerKey.region, "cn-hongkong"));
-		expect((await added("cn-hongkong")).audience).toBeNull();
+		// The stray one keeps every kind for the models the list leaves out, and
+		// all of them once the list is switched off.
+		for (const values of [
+			{ allowedModels: ["qwen-max"] },
+			{ allowedModels: null, status: "inactive" as const },
+		]) {
+			await db
+				.update(tables.providerKey)
+				.set(values)
+				.where(eq(tables.providerKey.id, "converted-us"));
+			await db
+				.delete(tables.providerKey)
+				.where(eq(tables.providerKey.region, "cn-hongkong"));
+			expect((await added("cn-hongkong")).audience).toBeNull();
+		}
 
 		// What "Convert" in the form sends.
 		const converted = await app.request("/admin/provider-credentials/stray", {

@@ -94,6 +94,8 @@ describe("provider key selection positions", () => {
 		expect(providersOf(old)).toBe(1);
 		expect(providersOf(old, { ...listed, audience: ["plans"] })).toBe(1);
 		expect(providersOf(old, { ...listed, status: "inactive" })).toBe(1);
+		// The old key still serves the models the list leaves out.
+		expect(providersOf(old, { ...listed, allowedModels: ["a"] })).toBe(1);
 		// The lists already hold what the old key had: it is a stray one.
 		expect(providersOf(old, listed)).toBe(0);
 		expect(providersOf(listed)).toBe(0);
