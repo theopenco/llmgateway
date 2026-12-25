@@ -158,7 +158,26 @@ if (has("costs-cases")) {
 	});
 }
 if (has("costs-left")) {
+	/** For every count of reasoning alone: how it stands to the one before, and what that one covered. */
+	const alone = (steps) => {
+		const found = [];
+		let before = "none";
+		let last = 0;
+		for (const [at, [kind, tokens, thought]] of steps.entries()) {
+			if (kind !== "count" || !tokens) {
+				continue;
+			}
+			if (tokens === thought) {
+				found.push(`alone ${Math.sign(tokens - last)} after ${before}`);
+			}
+			const covered = new Set(steps.slice(0, at).map(([name]) => name));
+			before = `${tokens === thought} ${[...covered].sort()}`;
+			last = tokens;
+		}
+		return found;
+	};
 	const kept = cover(load("costs-left"), ([sizes, steps, most, bill]) => [
+		...alone(steps),
 		...pairs([sizes.length, String(most), size(bill[0]), size(bill[1])]),
 		...steps.map(([kind, , , , ...rest], at) =>
 			kind === "count"

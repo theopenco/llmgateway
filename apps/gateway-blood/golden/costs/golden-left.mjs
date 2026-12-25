@@ -33,13 +33,17 @@ const SIZES = [
 	[0, 1000],
 ];
 
-/** One stream: what each event brings and counts. */
+const KINDS = ["text", "text", "thought", "refusal", "call", "image"];
+
+/** One stream: what each event brings and counts. Some mostly think, and count little else. */
 function streamOf() {
 	const sizes = pick(SIZES);
+	const thinks = random() < 0.3;
+	const kinds = thinks ? ["thought", "thought", "thought", pick(KINDS)] : KINDS;
 	const steps = [];
 	let counted = 0;
 	for (let i = 1 + int(7); i > 0; i--) {
-		const kind = pick(["text", "text", "thought", "refusal", "call", "image"]);
+		const kind = pick(kinds);
 		if (kind === "image") {
 			steps.push([kind, 1 + int(3)]);
 		} else if (kind === "call") {
@@ -48,9 +52,13 @@ function streamOf() {
 			steps.push([kind, ...text()]);
 		}
 		if (random() < 0.45) {
-			counted += int(400);
+			counted = Math.max(0, counted + int(400) - (thinks ? 150 : 0));
 			const tokens = pick([null, 0, 1, counted, counted, counted]);
-			const thought = pick([null, null, 0, tokens, int(counted + 1)]);
+			const thought = pick(
+				thinks
+					? [tokens, tokens, null]
+					: [null, null, 0, tokens, int(counted + 1)],
+			);
 			const size = pick(sizes.length ? sizes : [0, 700]);
 			const images = pick([null, null, size * int(4), size + 560, int(5000)]);
 			steps.push(["count", tokens, thought, images, i === 1 || !steps[2]]);
