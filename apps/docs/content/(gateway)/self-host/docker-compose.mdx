@@ -202,8 +202,15 @@ Managed credentials cover the same axes as the environment variables they replac
   kind, or an active one with a list that names enterprise or DevPass and Chat
   plans. They keep the old rule: another credential stands in where that one is
   switched off or does not allow the model, but not while it is at a rate limit.
-  Admin marks them **Not converted**: tick the kinds on each and save. A new
-  credential there follows the old rule too until you pick its kinds.
+  Admin marks them **Not converted**: edit each, tick **Convert to exactly these
+  kinds** and save. A new credential there follows the old rule too until you
+  convert it.
+- While that upgrade rolls out, neither add nor edit credentials, and reload the
+  admin page afterwards. The previous version saves a credential for all
+  organizations without its kinds; next to converted ones it then serves pay as
+  you go only, so enterprise, DevPass and Chat plans can lose its region. If admin
+  shows one as **Not converted**, convert it as above. After a rollback, add
+  credentials with **Selected kinds** and tick all three.
 - A region, mirroring the `{ENV_VAR}__{REGION}` overrides. Required for
   providers with no global region, optional otherwise.
 - An optional list of allowed models, for accounts that only have part of the

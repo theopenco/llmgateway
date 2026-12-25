@@ -4608,6 +4608,92 @@ describe("airside provider portal", () => {
 		expect(again.status).toBe(409);
 	});
 
+	it("approves a carrier's key without taking kinds from unconverted ones", async () => {
+		process.env.ADMIN_FULL_ACCESS_EMAILS = "admin@example.com";
+		const company = await createCompany(cookie);
+		const everyKind = ["default", "enterprise", "plans"] as const;
+		type Audience = (typeof everyKind)[number][] | null;
+		const approve = async (
+			providerId: string,
+			others: { status?: "active" | "inactive"; audience: Audience }[],
+			options: { submitted?: Audience; replaced?: Audience } = {},
+		) => {
+			await db
+				.insert(tables.provider)
+				.values({ id: providerId, name: "Test Carrier", description: "" });
+			const row = (
+				id: string,
+				values: Partial<typeof tables.providerKey.$inferInsert>,
+			) => ({
+				id,
+				provider: providerId,
+				managed: true,
+				...encryptProviderKeyForStorage("managed-provider-test-key", id, null),
+				...values,
+			});
+			const pendingId = `${providerId}-pending`;
+			const replacedId =
+				options.replaced === undefined ? null : `${providerId}-replaced`;
+			await db.insert(tables.providerKey).values([
+				row(pendingId, {
+					status: "inactive",
+					carrierSubmitted: true,
+					audience: options.submitted ?? [...everyKind],
+				}),
+				...others.map((values, index) => row(`${providerId}-${index}`, values)),
+				...(replacedId
+					? [row(replacedId, { audience: options.replaced })]
+					: []),
+			]);
+			const [claim] = await db
+				.insert(tables.providerClaim)
+				.values({
+					providerCompanyId: company.id,
+					providerId,
+					kind: "catalogue",
+					status: "active",
+					matchedDomain: "example.com",
+					customBaseUrl: "https://carrier.example.com",
+					providerKeyId: replacedId,
+					pendingProviderKeyId: pendingId,
+				})
+				.returning();
+			const res = await app.request(
+				`/admin/airside/claims/${claim.id}/provider-key/approve`,
+				json(cookie, {}),
+			);
+			expect(res.status).toBe(200);
+			const key = await db.query.providerKey.findFirst({
+				where: { id: { eq: pendingId } },
+			});
+			expect(key?.status).toBe("active");
+			return key?.audience;
+		};
+		expect(await approve("kinds-alone", [])).toEqual(everyKind);
+		expect(await approve("kinds-old", [{ audience: null }])).toBeNull();
+		expect(
+			await approve("kinds-stray", [
+				{ audience: null },
+				{ audience: [...everyKind] },
+			]),
+		).toEqual(everyKind);
+		// The key it replaces does not count, whichever rule that one followed.
+		expect(await approve("kinds-replaced", [], { replaced: null })).toEqual(
+			everyKind,
+		);
+		expect(
+			await approve("kinds-replaced-list", [{ audience: null }], {
+				replaced: [...everyKind],
+			}),
+		).toBeNull();
+		// Kinds an admin picked before the approval stay.
+		expect(
+			await approve("kinds-picked", [{ audience: null }], {
+				submitted: ["default"],
+			}),
+		).toEqual(["default"]);
+	});
+
 	it("preserves catalogue-owned credentials and identity after removal and revocation", async () => {
 		process.env.ADMIN_FULL_ACCESS_EMAILS = "admin@example.com";
 		const company = await createCompany(cookie);

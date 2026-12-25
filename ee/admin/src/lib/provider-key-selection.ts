@@ -37,6 +37,33 @@ function isShared(key: SelectionKey): boolean {
 	return key.trafficScope !== "internal" && !key.dedicatedOrganizations?.length;
 }
 
+/**
+ * Providers where a key without a list follows the old rule, as the API's
+ * `defaultAudience` decides: one of their shared keys has no list, and active
+ * lists do not hold enterprise and DevPass yet. Input is all keys not deleted.
+ */
+export function oldKindRuleProviders(
+	keys: readonly (SelectionKey & { status: string })[],
+): Set<string> {
+	const shared = keys.filter(isShared);
+	const holds = (provider: string, kind: string) =>
+		shared.some(
+			(key) =>
+				key.provider === provider &&
+				key.status === "active" &&
+				key.audience?.includes(kind),
+		);
+	return new Set(
+		shared
+			.filter((key) => !key.audience)
+			.map(({ provider }) => provider)
+			.filter(
+				(provider) =>
+					!holds(provider, "enterprise") || !holds(provider, "plans"),
+			),
+	);
+}
+
 /** The groups of requests a key can be chosen for, each with its own order. */
 function servedGroups(
 	key: SelectionKey,

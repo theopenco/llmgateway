@@ -295,6 +295,66 @@ describe("admin provider credentials", () => {
 		).toMatchObject({ variant: "plans", audience: ["plans"] });
 	});
 
+	test("does not let one stray credential beside converted ones spread", async () => {
+		const row = (
+			id: string,
+			region: string,
+			values: Partial<typeof tables.providerKey.$inferInsert>,
+		) => ({
+			id,
+			region,
+			provider: "alibaba",
+			managed: true,
+			organizationId: null,
+			...encryptProviderKeyForStorage(`test-${id}-token`, id, null),
+			...values,
+		});
+		await db.insert(tables.providerKey).values([
+			row("converted-us", "us-virginia", { audience: ["default", "plans"] }),
+			// Added through the previous release, which stores no list.
+			row("stray", "cn-beijing", {}),
+		]);
+		const added = async (region: string) => {
+			const res = await create({
+				provider: "alibaba",
+				token: `test-new-${region}-token`,
+				region,
+				skipValidation: true,
+			});
+			expect(res.status).toBe(201);
+			return ((await res.json()) as { credential: Credential }).credential;
+		};
+		// The stray one still serves enterprise: a list would take it away.
+		expect((await added("eu-frankfurt")).audience).toBeNull();
+
+		await db
+			.update(tables.providerKey)
+			.set({ audience: ["default", "enterprise", "plans"] })
+			.where(eq(tables.providerKey.id, "converted-us"));
+		expect((await added("cn-hongkong")).audience).toEqual(ALL_KINDS);
+
+		// A switched-off list holds nothing.
+		await db
+			.update(tables.providerKey)
+			.set({ status: "inactive" })
+			.where(eq(tables.providerKey.id, "converted-us"));
+		await db
+			.delete(tables.providerKey)
+			.where(eq(tables.providerKey.region, "cn-hongkong"));
+		expect((await added("cn-hongkong")).audience).toBeNull();
+
+		// What "Convert" in the form sends.
+		const converted = await app.request("/admin/provider-credentials/stray", {
+			method: "PATCH",
+			headers: { Cookie: cookie, "Content-Type": "application/json" },
+			body: JSON.stringify({ audience: ALL_KINDS }),
+		});
+		expect(converted.status).toBe(200);
+		expect(
+			(await list()).find((credential) => credential.id === "stray")?.audience,
+		).toEqual(ALL_KINDS);
+	});
+
 	test("derives the kinds from the row it saves, not the one it read", async () => {
 		const res = await create({
 			provider: "mistral",
@@ -398,8 +458,14 @@ describe("admin provider credentials", () => {
 		]);
 		expect((await list())[0].audience).toEqual(["default", "plans"]);
 		// The retired options are refused, not ignored.
-		for (const variant of ["enterprise", "plans"]) {
-			const refused = await patch({ variant, audience: null });
+		for (const body of [
+			{ variant: "enterprise", audience: null },
+			{ variant: "plans", audience: null },
+			// "All organizations"
+			{ variant: "default", audience: null },
+			{ audience: null },
+		]) {
+			const refused = await patch(body);
 			expect(refused.status).toBe(400);
 			expect(((await refused.json()) as { message: string }).message).toContain(
 				"Reload the page",

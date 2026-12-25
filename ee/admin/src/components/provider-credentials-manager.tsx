@@ -89,6 +89,7 @@ import {
 	errorWindowOption,
 } from "@/lib/provider-key-error-window";
 import {
+	oldKindRuleProviders,
 	providerKeySelectionPositions,
 	providerKeySelectionOrder,
 } from "@/lib/provider-key-selection";
@@ -203,11 +204,11 @@ function audienceHint(audience: Variant[]): string {
 /** Shown while a credential still follows the rule from before the list. */
 const OLD_KIND_RULE_HINT: Record<Variant, string> = {
 	default:
-		"Old rule: also serves enterprise, DevPass and Chat plans, but only where the provider has no other credential for them. Change a kind to use the list instead.",
+		"Old rule: also serves enterprise, DevPass and Chat plans, but only where the provider has no other credential for them. Convert it to use the list instead.",
 	enterprise:
-		"Old rule: where this credential is switched off or does not allow the model, the provider's other ones serve enterprise plans, but not while it is at a rate limit. Change a kind to use the list instead.",
+		"Old rule: where this credential is switched off or does not allow the model, the provider's other ones serve enterprise plans, but not while it is at a rate limit. Convert it to use the list instead.",
 	plans:
-		"Old rule: where this credential is switched off or does not allow the model, the provider's other ones serve DevPass and Chat plans, but not while it is at a rate limit. Change a kind to use the list instead.",
+		"Old rule: where this credential is switched off or does not allow the model, the provider's other ones serve DevPass and Chat plans, but not while it is at a rate limit. Convert it to use the list instead.",
 };
 
 const TAKES_FROM_OLD_RULE_HINT =
@@ -563,6 +564,7 @@ function RotationPosition({
 /** Every cell of a managed credential row after the leading position cell. */
 function ManagedCredentialCells({
 	credential,
+	followsOldRule,
 	errorWindow,
 	usageWindow,
 	isAdmin,
@@ -570,6 +572,8 @@ function ManagedCredentialCells({
 	onDelete,
 }: {
 	credential: ProviderCredential;
+	/** False where other credentials list what an unconverted one had. */
+	followsOldRule: boolean;
 	errorWindow: ErrorWindow;
 	usageWindow: UsageWindow;
 	isAdmin: boolean;
@@ -692,7 +696,9 @@ function ManagedCredentialCells({
 						className="flex flex-col items-start gap-1"
 						title={OLD_KIND_RULE_HINT[credential.variant]}
 					>
-						{kindList(reachableKinds(credential))}
+						{credential.variant === "default" && !followsOldRule && !isDeleted
+							? KIND_LABELS.default
+							: kindList(reachableKinds(credential))}
 						<Badge variant="outline" className="text-[11px]">
 							Not converted
 						</Badge>
@@ -997,10 +1003,7 @@ export function ProviderCredentialsManager({
 	}, [liveCredentials]);
 
 	const oldRuleProviders = useMemo(
-		() =>
-			new Set(
-				liveCredentials.filter(hasOldKindRule).map(({ provider }) => provider),
-			),
+		() => oldKindRuleProviders(liveCredentials),
 		[liveCredentials],
 	);
 
@@ -1222,6 +1225,7 @@ export function ProviderCredentialsManager({
 				</TableCell>
 				<ManagedCredentialCells
 					credential={credential}
+					followsOldRule={oldRuleProviders.has(credential.provider)}
 					errorWindow={errorWindow}
 					usageWindow={usageWindow}
 					isAdmin={isAdmin}
@@ -1536,6 +1540,9 @@ export function ProviderCredentialsManager({
 																			</TableCell>
 																			<ManagedCredentialCells
 																				credential={credential}
+																				followsOldRule={oldRuleProviders.has(
+																					credential.provider,
+																				)}
 																				errorWindow={errorWindow}
 																				usageWindow={usageWindow}
 																				isAdmin={isAdmin}
@@ -1952,7 +1959,7 @@ function CredentialDialog({
 	catalogEntry?: ProviderCredentialCatalogEntry;
 	/** Credentials already stored per provider and audience, keyed by provider id. */
 	credentialCounts: Map<string, VariantCounts>;
-	/** Providers with a shared credential that still follows the old kind rule. */
+	/** Providers where a credential without a list follows the old kind rule. */
 	oldRuleProviders: ReadonlySet<string>;
 	/** Provider/region pairs already claimed, for annotating the region options. */
 	regionsInUse: { provider: string; region: string | null }[];
@@ -1974,11 +1981,11 @@ function CredentialDialog({
 	const [kindsChanged, setKindsChanged] = useState(false);
 	// A credential without a list joins the rule of its provider.
 	const providerHasOldRule = oldRuleProviders.has(provider);
-	const keepsOldKindRule =
-		!kindsChanged &&
+	const canKeepOldKindRule =
 		!credential?.audience &&
 		(providerHasOldRule ||
 			(credential !== undefined && hasOldKindRule(credential)));
+	const keepsOldKindRule = canKeepOldKindRule && !kindsChanged;
 	const [selectionStrategy, setSelectionStrategy] = useState<
 		"ordered" | "round_robin"
 	>(credential?.selectionStrategy ?? "ordered");
@@ -2645,6 +2652,24 @@ function CredentialDialog({
 												</Label>
 											</div>
 										))}
+								{canKeepOldKindRule && !isDedicated && !isInternalOnly ? (
+									<div className="flex items-center gap-2">
+										<Checkbox
+											id="convert-kinds"
+											checked={kindsChanged}
+											aria-describedby="audience-hint"
+											onCheckedChange={(checked) => {
+												setKindsChanged(checked === true);
+												if (checked !== true) {
+													setKinds(reachableKinds(credential));
+												}
+											}}
+										/>
+										<Label htmlFor="convert-kinds">
+											Convert to exactly these kinds
+										</Label>
+									</div>
+								) : null}
 								<p id="audience-hint" className="text-xs text-muted-foreground">
 									{isInternalOnly
 										? "Internal checks belong to no plan, so this credential takes no kinds."

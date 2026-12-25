@@ -260,6 +260,7 @@ async function storeCarrierProviderKey(
 			status: "inactive",
 			comment: "Submitted by the carrier in Airside",
 			carrierSubmitted: true,
+			// Not in service yet; the approval settles the kinds.
 			audience: [...PROVIDER_KEY_VARIANTS],
 			...encryptProviderKeyForStorage(apiKey, id, null),
 			tokenMasked: maskToken(apiKey, 6, 4),

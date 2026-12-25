@@ -271,6 +271,55 @@ describe("conversion of managed credentials to a list of kinds", () => {
 		expect(await describeManagedKeySelection(keys)).toEqual(after);
 	});
 
+	it("serves a stray credential's region again once it lists every kind", async () => {
+		const regions = ["us-virginia", "cn-beijing", "eu-frankfurt"];
+		const keys = regions.map((region) => ({
+			id: region,
+			provider: "alibaba",
+			region,
+		}));
+		const orders = async () => {
+			const selection = await describeManagedKeySelection(keys);
+			return Object.fromEntries(
+				ALL_KINDS.map((kind) => [
+					kind,
+					regions.map(
+						(region) =>
+							(
+								selection[
+									`customer: alibaba / ${kind} / unlisted-model / ${region} / any`
+								] as { order: string[] }
+							).order[0],
+					),
+				]),
+			);
+		};
+		const setAudience = async (audience: ManagedKeyFixture["audience"]) => {
+			await db
+				.update(providerKey)
+				.set({ audience })
+				.where(eq(providerKey.id, "eu-frankfurt"));
+			await redisClient.flushdb();
+		};
+		const everywhere = Object.fromEntries(
+			ALL_KINDS.map((kind) => [kind, regions]),
+		);
+		await seedManagedKeys(keys);
+		await convertManagedKeyKinds();
+		expect(await orders()).toEqual(everywhere);
+
+		// Saved through the previous release, which drops the list.
+		await setAudience(null);
+		const lost = ["us-virginia", "cn-beijing", undefined];
+		const stray = { default: regions, enterprise: lost, plans: lost };
+		expect(await orders()).toEqual(stray);
+		await convertManagedKeyKinds();
+		expect(await orders()).toEqual(stray);
+
+		await setAudience(["default", "enterprise", "plans"]);
+		expect(await orders()).toEqual(everywhere);
+	});
+
 	it("leaves providers with a credential for a single kind on the old rule", async () => {
 		await seedManagedKeys(SINGLE_KIND_PROVIDERS);
 		const before = await describeManagedKeySelection(SINGLE_KIND_PROVIDERS);

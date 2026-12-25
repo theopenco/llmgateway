@@ -31,6 +31,11 @@ import {
 	listIgnoredErrorMatchers,
 } from "@/lib/error-filters.js";
 import {
+	defaultAudience,
+	listsEveryKind,
+	takesAudience,
+} from "@/lib/managed-key-kinds.js";
+import {
 	incidentErrorTypesSchema,
 	incidentsResponseSchema,
 	incidentsWindowSchema,
@@ -1163,16 +1168,34 @@ async function promotePendingProviderKey(
 			message: "The provider key changed in the meantime — reload.",
 		});
 	}
-	await tx
-		.update(tables.providerKey)
-		.set({ status: "active" })
-		.where(eq(tables.providerKey.id, pendingId));
+	// Retired first, so the kinds below are judged without it.
 	if (claim.providerKeyId) {
 		await tx
 			.update(tables.providerKey)
 			.set({ status: "deleted" })
 			.where(eq(tables.providerKey.id, claim.providerKeyId));
 	}
+	const [pending] = await tx
+		.select()
+		.from(tables.providerKey)
+		.where(eq(tables.providerKey.id, pendingId))
+		.$withCache(false);
+	// A carrier picks no kinds, so its key gets the default of the provider as
+	// it is now. Kinds an admin picked meanwhile stay.
+	const picksNoKinds =
+		pending &&
+		takesAudience(pending) &&
+		pending.variant === "default" &&
+		(!pending.audience || listsEveryKind(pending.audience));
+	await tx
+		.update(tables.providerKey)
+		.set({
+			status: "active",
+			...(picksNoKinds
+				? { audience: await defaultAudience(tx, claim.providerId, pendingId) }
+				: {}),
+		})
+		.where(eq(tables.providerKey.id, pendingId));
 }
 
 const approveClaim = createRoute({

@@ -2,6 +2,7 @@ import { describe, expect, test } from "vitest";
 
 import {
 	providerKeySelectionPositions,
+	oldKindRuleProviders,
 	providerKeySelectionOrder,
 } from "./provider-key-selection";
 
@@ -83,6 +84,20 @@ describe("provider key selection positions", () => {
 			["old", 1],
 			["ent", 2],
 		]);
+	});
+	test("names the providers where a key without a list follows the old rule", () => {
+		const everyone = ["default", "enterprise", "plans"];
+		const old = { ...key("old"), status: "active" };
+		const listed = { ...key("new"), status: "active", audience: everyone };
+		const providersOf = (...keys: Parameters<typeof oldKindRuleProviders>[0]) =>
+			oldKindRuleProviders(keys).size;
+		expect(providersOf(old)).toBe(1);
+		expect(providersOf(old, { ...listed, audience: ["plans"] })).toBe(1);
+		expect(providersOf(old, { ...listed, status: "inactive" })).toBe(1);
+		// The lists already hold what the old key had: it is a stray one.
+		expect(providersOf(old, listed)).toBe(0);
+		expect(providersOf(listed)).toBe(0);
+		expect(providersOf({ ...old, trafficScope: "internal" })).toBe(0);
 	});
 	test("does not pool round-robin keys that serve different kinds", () => {
 		const keys = [

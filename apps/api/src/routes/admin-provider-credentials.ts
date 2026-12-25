@@ -16,6 +16,11 @@ import {
 	PROVIDER_KEY_VARIANTS,
 } from "@/lib/internal-check-coverage.js";
 import {
+	defaultAudience,
+	listsEveryKind,
+	takesAudience,
+} from "@/lib/managed-key-kinds.js";
+import {
 	buildErrorTimeline,
 	errorTimelineSchema,
 	incidentErrorsClause,
@@ -564,54 +569,27 @@ function normalizeAudience(
 
 /**
  * A form loaded before the list was the only setting can still send a single
- * kind as `variant`. Ignoring that would leave the credential serving more
- * organizations than the admin picked.
+ * kind as `variant`, or "All organizations" as a null list. Ignoring either
+ * would leave the credential serving others than the admin picked.
  */
-function refuseRetiredVariant(body: {
-	variant?: ProviderKeyVariant;
-	audience?: ProviderKeyVariant[] | null;
-}) {
-	if (body.variant && body.variant !== "default" && !body.audience) {
+function refuseRetiredKinds(
+	body: {
+		variant?: ProviderKeyVariant;
+		audience?: ProviderKeyVariant[] | null;
+	},
+	storedAudience: ProviderKeyVariant[] | null = null,
+) {
+	const asksForAll = body.audience === null || body.variant === "default";
+	if (
+		!body.audience &&
+		((body.variant && body.variant !== "default") ||
+			(asksForAll && storedAudience && !listsEveryKind(storedAudience)))
+	) {
 		throw new HTTPException(400, {
 			message:
 				'"Applies to" is now a list of kinds. Reload the page and try again.',
 		});
 	}
-}
-
-/** A dedicated or internal-only credential is chosen whatever the kind. */
-function takesAudience(
-	key: Pick<
-		InferSelectModel<typeof tables.providerKey>,
-		"dedicatedOrganizationIds" | "trafficScope"
-	>,
-): boolean {
-	return !key.dedicatedOrganizationIds && key.trafficScope !== "internal";
-}
-
-/**
- * What a shared credential serves when nobody names a kind: every kind. While
- * the provider has other credentials from before the list, null keeps it their
- * peer: a list would take enterprise, DevPass and Chat plans away from them.
- */
-async function defaultAudience(
-	executor: Pick<typeof db, "query">,
-	provider: string,
-	id: string,
-): Promise<ProviderKeyVariant[] | null> {
-	const unconverted = await executor.query.providerKey.findFirst({
-		where: {
-			id: { ne: id },
-			managed: { eq: true },
-			provider: { eq: provider },
-			audience: { isNull: true },
-			dedicatedOrganizationIds: { isNull: true },
-			trafficScope: { ne: "internal" },
-			status: { notIn: [...REMOVED_PROVIDER_KEY_STATUSES] },
-		},
-		columns: { id: true },
-	});
-	return unconverted ? null : [...PROVIDER_KEY_VARIANTS];
 }
 
 /**
@@ -2631,7 +2609,7 @@ const createCredential = createRoute({
 						provider: z.string(),
 						token: z.string().min(1),
 						comment: z.string().max(500).optional(),
-						/** Retired, see `refuseRetiredVariant`. */
+						/** Retired, see `refuseRetiredKinds`. */
 						variant: variantSchema.optional(),
 						audience: audienceInputSchema,
 						selectionStrategy: selectionStrategySchema.optional(),
@@ -2681,7 +2659,7 @@ const createCredential = createRoute({
 adminProviderCredentials.openapi(createCredential, async (c) => {
 	const user = c.get("user")!;
 	const body = c.req.valid("json");
-	refuseRetiredVariant(body);
+	refuseRetiredKinds(body);
 	const config = normalizeConfig(body.config);
 	const allowedModels = normalizeAllowedModels(body.allowedModels);
 	const region = body.region?.trim() || null;
@@ -2852,7 +2830,7 @@ const updateCredential = createRoute({
 					schema: z.object({
 						token: z.string().min(1).optional(),
 						comment: z.string().max(500).nullable().optional(),
-						/** Retired, see `refuseRetiredVariant`. */
+						/** Retired, see `refuseRetiredKinds`. */
 						variant: variantSchema.optional(),
 						audience: audienceInputSchema,
 						selectionStrategy: selectionStrategySchema.optional(),
@@ -2914,7 +2892,16 @@ adminProviderCredentials.openapi(updateCredential, async (c) => {
 	if (!existing) {
 		throw new HTTPException(404, { message: "Credential not found" });
 	}
-	refuseRetiredVariant(body);
+	refuseRetiredKinds(
+		body,
+		takesAudience({
+			trafficScope: body.trafficScope ?? existing.trafficScope,
+			dedicatedOrganizationIds:
+				body.dedicatedOrganizationIds ?? existing.dedicatedOrganizationIds,
+		})
+			? existing.audience
+			: null,
+	);
 	const region =
 		body.region !== undefined ? body.region?.trim() || null : existing.region;
 
