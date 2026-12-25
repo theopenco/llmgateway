@@ -293,6 +293,17 @@ describe("counting the tokens of a prompt", () => {
 			await Promise.all(exits);
 		});
 
+		test("texts that can not all be read are estimated from the others", async () => {
+			function* broken() {
+				yield text;
+				throw new TypeError("unreadable");
+			}
+			expect(await count(broken(), OPENAI)).toEqual({
+				least: low,
+				most: text.length,
+			});
+		});
+
 		test("nothing of the prompt is logged", async () => {
 			const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
 			vi.spyOn(Worker.prototype, "postMessage").mockImplementationOnce(

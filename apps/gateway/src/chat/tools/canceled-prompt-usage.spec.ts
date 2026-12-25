@@ -1049,4 +1049,23 @@ describe("canceled prompt usage", () => {
 			});
 		});
 	});
+
+	test.each([
+		["tools", (deep: unknown) => ({ tools: [{ parameters: deep }] })],
+		["marked blocks", (deep: unknown) => ({ body: { messages: [deep] } })],
+	])("very deeply nested %s are still priced", async (_, request) => {
+		let deep: unknown = "end";
+		for (let depth = 0; depth < 20_000; depth++) {
+			deep = { content: deep };
+		}
+		const { tools, body } = request(deep) as {
+			tools?: unknown[];
+			body?: unknown;
+		};
+		expect(await estimate(anthropic, [user(2000)], body, tools)).toMatchObject({
+			promptTokens: 1700,
+			cachedTokens: 0,
+			cacheWriteTokens: 0,
+		});
+	});
 });

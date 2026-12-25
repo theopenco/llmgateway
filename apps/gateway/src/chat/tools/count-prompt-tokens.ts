@@ -278,7 +278,8 @@ async function countTexts(
 
 /**
  * Counts each group of texts. When one count fails, all are estimated from
- * their length: their differences are priced.
+ * their length: their differences are priced. The same goes for texts that can
+ * not all be read, or the request would be neither logged nor charged.
  */
 export async function countTokens(
 	groups: readonly Iterable<string>[],
@@ -286,22 +287,23 @@ export async function countTokens(
 	pause: Pause,
 ): Promise<TokenCount[]> {
 	const deadline = performance.now() + COUNT_TIMEOUT_MS;
-	const collected: { texts: string[]; chars: number }[] = [];
-	for (const group of groups) {
-		const texts: string[] = [];
-		let chars = 0;
-		for (const text of group) {
-			if (text) {
-				texts.push(text);
-				chars += text.length;
-			}
-			await pause();
-		}
-		collected.push({ texts, chars });
-	}
+	const collected = groups.map((texts) => ({
+		source: texts,
+		texts: [] as string[],
+		chars: 0,
+	}));
 	const tokenizer = tokenizerOf(modelId);
 	const counts: TokenCount[] = [];
 	try {
+		for (const group of collected) {
+			for (const text of group.source) {
+				if (text) {
+					group.texts.push(text);
+					group.chars += text.length;
+				}
+				await pause();
+			}
+		}
 		for (const { texts, chars } of collected) {
 			counts.push(
 				chars > 0

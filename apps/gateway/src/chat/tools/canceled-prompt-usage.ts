@@ -451,6 +451,16 @@ async function cacheWriteScope(
 	};
 }
 
+/** A request that is too odd to be read in full is still logged and priced. */
+async function unlessItFails<T>(step: Promise<T>, otherwise: T): Promise<T> {
+	try {
+		return await step;
+	} catch (error) {
+		logger.warn("Failed to read a canceled prompt in full", toError(error));
+		return otherwise;
+	}
+}
+
 /**
  * The prompt usage of a canceled request the provider reported none for, and
  * whether an earlier turn of its conversation was found.
@@ -464,13 +474,11 @@ export async function estimateCanceledPromptUsage(
 	searches: boolean,
 ): Promise<PromptUsage & { fromEarlierTurn: boolean }> {
 	const pause = createPause();
-	const boundaries = await promptBoundaries(prompt, pause);
+	const boundaries = await unlessItFails(promptBoundaries(prompt, pause), []);
 	const end = boundaries.at(-1);
-	const written = await cacheWriteScope(
-		scope,
-		requestBody,
-		explicitCacheUsed,
-		pause,
+	const written = await unlessItFails(
+		cacheWriteScope(scope, requestBody, explicitCacheUsed, pause),
+		null,
 	);
 	const withWrites = (
 		promptTokens: number,
