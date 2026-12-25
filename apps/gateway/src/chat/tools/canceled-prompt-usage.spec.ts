@@ -360,6 +360,59 @@ describe("canceled prompt usage", () => {
 		});
 	});
 
+	test("an estimate does not replace a count reported while it is made", async () => {
+		const opening = [user(5000)];
+		const later = [...opening, user(1000)];
+		await remember(openai, opening, usage(5000, 0, 5000));
+		const pipeline = redisClient.pipeline.bind(redisClient);
+		vi.spyOn(redisClient, "pipeline").mockImplementationOnce(() => {
+			const reading = pipeline();
+			const exec = reading.exec.bind(reading);
+			vi.spyOn(reading, "exec").mockImplementation(async () => {
+				const results = await exec();
+				await remember(openai, later, usage(7000, 5000, 1900));
+				return results;
+			});
+			return reading;
+		});
+		expect(await estimate(openai, later)).toMatchObject({
+			promptTokens: 6000,
+			fromEarlierTurn: true,
+		});
+		vi.restoreAllMocks();
+		await new Promise((resolve) => setTimeout(resolve, 30));
+		expect(await estimate(openai, later)).toMatchObject({
+			promptTokens: 7000,
+			cachedTokens: 6900,
+		});
+	});
+
+	test("a turn whose search added text does not replace a reported count", async () => {
+		const prompt = [user(5000)];
+		const searched = async (reported: PromptUsage) => {
+			rememberPromptUsage(
+				openai,
+				{ messages: prompt, tools: undefined },
+				reported,
+				true,
+				false,
+			);
+			await new Promise((resolve) => setTimeout(resolve, 30));
+		};
+		await remember(openai, prompt, usage(6000, 0, 5900));
+		await searched(usage(9000, 0, 8900));
+		expect(await estimate(openai, prompt)).toMatchObject({
+			promptTokens: 6000,
+			cachedTokens: 5900,
+		});
+		// Less than expected without the search: that is a count.
+		await searched(usage(4000, 0, 3900));
+		expect(await estimate(openai, prompt)).toMatchObject({
+			promptTokens: 4000,
+			cachedTokens: 3900,
+		});
+	});
+
 	test("a prompt with a search stays new input", async () => {
 		for (let repeat = 0; repeat < 2; repeat++) {
 			expect(

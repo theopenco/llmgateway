@@ -213,7 +213,8 @@ function store(
 	turn: Turn,
 	written1h: boolean,
 	explicitCacheUsed: boolean,
-	onlyIfNew = false,
+	/** For an estimate, which must not replace what a provider reported. */
+	onlyIfNew: boolean,
 ) {
 	const ttl = !cachesOnlyMarked(scope, explicitCacheUsed)
 		? DEFAULT_TTL_SECONDS
@@ -272,6 +273,8 @@ export function rememberPromptUsage(
 			},
 			cacheWrite1hTokens > 0 && cacheWrite1hTokens >= cacheWriteTokens,
 			explicitCacheUsed,
+			// Without the search's text it is an estimate.
+			promptTokens < usage.promptTokens,
 		);
 	};
 	// The response goes first.
@@ -486,6 +489,8 @@ export async function estimateCanceledPromptUsage(
 			},
 			written?.oneHour ?? false,
 			explicitCacheUsed,
+			// The provider may have reported this turn in the meantime.
+			true,
 		);
 	}
 	return { ...usage, fromEarlierTurn: true };
