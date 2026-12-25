@@ -63,6 +63,24 @@ describe("resolveAirsideModel for a mapping with a replacement", () => {
 		return (error as HTTPException).message;
 	}
 
+	it("names it for a pin whose own listing was taken out of service", async () => {
+		expect(await messageFor("tencent/hy4-flash", ["tencent"])).toBe(
+			'Provider tencent no longer serves model hy4-flash: the mapping has been deactivated. Use "tencent/hy4.1-flash" instead. The older model "hy4-flash" is still available from another provider when requested without a provider prefix.',
+		);
+	});
+
+	it("does not offer the older model once every provider is out of service", async () => {
+		expect(
+			await messageFor("tencent/hy4-flash", [
+				"tencent",
+				"deepinfra",
+				"fireworks",
+			]),
+		).toBe(
+			'Provider tencent no longer serves model hy4-flash: the mapping has been deactivated. Use "tencent/hy4.1-flash" instead.',
+		);
+	});
+
 	it("names it for a pin while another provider's listing is out of service", async () => {
 		expect(await messageFor("tencent/hy4-flash", ["deepinfra"])).toContain(
 			'Use "tencent/hy4.1-flash" instead.',

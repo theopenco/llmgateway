@@ -1,4 +1,12 @@
-import { beforeAll, beforeEach, describe, expect, test } from "vitest";
+import {
+	afterEach,
+	beforeAll,
+	beforeEach,
+	describe,
+	expect,
+	test,
+	vi,
+} from "vitest";
 
 import { encryptProviderKeyForStorage } from "@llmgateway/actions";
 import { db, tables } from "@llmgateway/db";
@@ -38,7 +46,15 @@ describe("a pin to a retired mapping with a replacement", () => {
 		mockServerUrl = harness.mockServerUrl;
 	});
 
+	afterEach(() => {
+		vi.useRealTimers();
+	});
+
 	beforeEach(async () => {
+		vi.useFakeTimers({
+			toFake: ["Date"],
+			now: new Date("2026-12-24T07:00:00Z"),
+		});
 		await db.insert(tables.apiKey).values({
 			id: "token-retired-replacement",
 			...hashApiKeyForStorage(TOKEN),
