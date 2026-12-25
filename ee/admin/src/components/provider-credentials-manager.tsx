@@ -211,7 +211,7 @@ const OLD_KIND_RULE_HINT: Record<Variant, string> = {
 };
 
 const TAKES_FROM_OLD_RULE_HINT =
-	"Enterprise, DevPass and Chat plans ticked here no longer use this provider's credentials marked Not converted.";
+	'Enterprise, DevPass and Chat plans ticked here no longer fall back to this provider\'s "All kinds" credentials marked Not converted.';
 
 /**
  * Sentinel for "no region pinned". Radix Select cannot hold an empty string as
