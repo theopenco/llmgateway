@@ -310,16 +310,17 @@ const ESTIMATED_TOKENS_PER_IMAGE = 765;
  */
 export function estimateInputTokens(body: Record<string, unknown>): number {
 	let images = 0;
+	const clefImages: unknown[] = Array.isArray(body.images) ? body.images : [];
 	const text = JSON.stringify(
 		body,
 		function (this: Record<string, unknown>, key, value: unknown) {
 			// `image_url` on the OpenAI shape, `data_base64` on a System One asset,
-			// `base64` on a Clef image.
+			// `base64` in Clef's own `images`; elsewhere it is the caller's data.
 			if (
 				(key === "image_url" ||
 					key === "data_base64" ||
 					(key === "data" && typeof this.mime_type === "string") ||
-					(key === "base64" && typeof this.content_type === "string")) &&
+					(key === "base64" && clefImages.includes(this))) &&
 				typeof value === "string"
 			) {
 				images++;

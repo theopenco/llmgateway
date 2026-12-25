@@ -276,7 +276,11 @@ describe("airside decision listings", () => {
 				images: [{ content_type: "image/png", base64: "A".repeat(bytes) }],
 			});
 		expect(withClefImage(10)).toBe(withClefImage(4_000_000));
-		expect(withClefImage(10)).toBeGreaterThan(765);
+		const clefText = JSON.stringify({
+			state: "[image 1]",
+			images: [{ content_type: "image/png", base64: "" }],
+		});
+		expect(withClefImage(10)).toBe(765 + Math.ceil(clefText.length / 4));
 	});
 
 	test("is not served on chat completions or /v1/systemone", async () => {

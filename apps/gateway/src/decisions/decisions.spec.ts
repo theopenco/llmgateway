@@ -70,6 +70,7 @@ describe("decisions", () => {
 			| "azure"
 			| "google-ai-studio"
 			| "perplexity"
+			| "deepinfra"
 			| "cloudflare",
 	) {
 		await db.insert(tables.providerKey).values({
@@ -717,6 +718,66 @@ describe("decisions", () => {
 			fetch.mockRestore();
 		}
 	});
+
+	test.each([
+		["typesafe", "jev-1.13.0"],
+		["deepinfra", "nemotron-3.5-decision-8b"],
+		["perplexity", "guardian-1-decider"],
+		["azure", "microsoft-decision-1"],
+		["google-ai-studio", "gemini-decision-2"],
+		["cloudflare", "clef-2"],
+	] as const)(
+		"/v1/decisions estimates choices named like image fields by length on %s",
+		async (provider, model) => {
+			const suffix = `decisions-estimate-${provider}`;
+			await seedApiKey(suffix);
+			await seedProviderKey(suffix, provider);
+			const originalFetch = globalThis.fetch;
+			let upstreamBody = "";
+			const fetch = vi
+				.spyOn(globalThis, "fetch")
+				.mockImplementation(async (input, init) => {
+					const url = input instanceof Request ? input.url : input.toString();
+					const response = await originalFetch(input, init);
+					if (!url.startsWith(harness.mockServerUrl)) {
+						return response;
+					}
+					upstreamBody = String(init?.body);
+					return Response.json(
+						JSON.parse(await response.text(), (key, value: unknown) =>
+							key === "usage" || key === "usageMetadata" ? undefined : value,
+						),
+					);
+				});
+			try {
+				const res = await postDecision(suffix, {
+					model: `${provider}/${model}`,
+					input: "The upload fails.",
+					questions: [
+						{
+							type: "choice",
+							name: "field",
+							instructions: "Which field is wrong?",
+							choices: [
+								{ value: "content_type", description: "The MIME type" },
+								{ value: "base64", description: "The encoded data" },
+							],
+						},
+					],
+				});
+
+				expect(res.status, await res.clone().text()).toBe(200);
+				expect(upstreamBody).toContain('"base64":"The encoded data"');
+				const [log] = await waitForLogs(1);
+				expect(log.estimatedCost).toBe(true);
+				expect(Number(log.promptTokens)).toBe(
+					Math.ceil(upstreamBody.length / 4),
+				);
+			} finally {
+				fetch.mockRestore();
+			}
+		},
+	);
 
 	test.each(["own", "managed"])(
 		"/v1/decisions calls Clef on the account of the %s key",
