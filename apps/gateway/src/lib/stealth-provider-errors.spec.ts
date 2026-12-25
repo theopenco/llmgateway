@@ -99,26 +99,45 @@ describe("buildUpstreamErrorClientPayload", () => {
 });
 
 describe("clientFacingUpstreamFailureMessage", () => {
-	it("includes the error message for regular providers", () => {
+	it("includes the error message on the customer's own key", () => {
 		expect(
 			clientFacingUpstreamFailureMessage(
 				"openai",
 				"Failed to connect to provider",
 				"getaddrinfo ENOTFOUND api.openai.com",
+				"byok",
 			),
 		).toBe(
 			"Failed to connect to provider: getaddrinfo ENOTFOUND api.openai.com",
 		);
 	});
 
-	it("drops the error message for stealth providers", () => {
+	it.each([
+		["quartz", "byok"],
+		["quartz", "platform"],
+		["openai", "platform"],
+	] as const)("drops the error message for %s on a %s key", (provider, key) => {
 		expect(
 			clientFacingUpstreamFailureMessage(
-				"quartz",
+				provider,
 				"Failed to connect to provider",
 				"getaddrinfo ENOTFOUND api.secretvendor.com",
+				key,
 			),
 		).toBe("Failed to connect to provider");
+	});
+
+	it("keeps a message the gateway wrote itself on a platform key", () => {
+		expect(
+			clientFacingUpstreamFailureMessage(
+				"openai",
+				"Failed to read response from provider",
+				"Response body is larger than 32 MB",
+				"platform",
+			),
+		).toBe(
+			"Failed to read response from provider: Response body is larger than 32 MB",
+		);
 	});
 });
 

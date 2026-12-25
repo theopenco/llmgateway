@@ -1,4 +1,9 @@
 import {
+	hiddenErrorFields,
+	parseProviderError,
+	platformErrorMessage,
+} from "@/lib/provider-account-errors.js";
+import {
 	blockedSafetyIdentifierErrorBody,
 	hasBlockedSafetyIdentifierError,
 } from "@/lib/safety-identifier-errors.js";
@@ -8,6 +13,8 @@ import {
 	shouldRedactProviderError,
 } from "@/lib/stealth-provider-errors.js";
 
+import type { RoutingCredentialSource } from "@llmgateway/shared/routing-telemetry";
+
 interface ClientErrorContext {
 	usedProvider: string;
 	finishReason: string;
@@ -16,6 +23,9 @@ interface ClientErrorContext {
 	requestedProvider?: string;
 	requestedModel?: string;
 	usedInternalModel?: string;
+	credentialSource: RoutingCredentialSource;
+	/** The customer's own body, whose names the provider may quote. */
+	request?: unknown;
 }
 
 /**
@@ -40,18 +50,35 @@ export function normalizeClientErrorBody(
 
 	// Stealth providers: never pass the raw upstream body (or its message)
 	// through to the client — only the upstream status code may be surfaced.
-	if (shouldRedactProviderError(context.usedProvider)) {
+	// On a platform key the same holds for text that names our account.
+	const platformMessage = platformErrorMessage({
+		...context,
+		responseText: errorResponseText,
+	});
+	if (platformMessage || shouldRedactProviderError(context.usedProvider)) {
+		const kept = platformMessage
+			? hiddenErrorFields({
+					message: platformMessage,
+					provider: context.usedProvider,
+					error: parseProviderError(errorResponseText),
+					request: context.request,
+				})
+			: null;
 		return {
 			error: {
-				message: `Error from provider ${context.usedProvider}: ${context.status} ${canonicalStatusText(context.status)}`,
+				message:
+					platformMessage ??
+					`Error from provider ${context.usedProvider}: ${context.status} ${canonicalStatusText(context.status)}`,
 				type: context.finishReason,
-				param: null,
-				code: context.finishReason,
+				param: kept?.param ?? null,
+				code: kept?.code ?? context.finishReason,
+				...(kept?.details && { details: kept.details }),
 				requestedProvider: context.requestedProvider,
 				usedProvider: context.usedProvider,
 				requestedModel: context.requestedModel,
 				usedInternalModel: context.usedInternalModel,
-				responseText: redactedProviderErrorText(context.status),
+				responseText:
+					platformMessage ?? redactedProviderErrorText(context.status),
 			},
 		};
 	}

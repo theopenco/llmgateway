@@ -11,6 +11,7 @@ import { app } from "./app.js";
 import { rememberReasoningCredential } from "./chat/tools/reasoning-credential-pin.js";
 import { resetKeyHealth } from "./lib/api-key-health.js";
 import { createSessionProviderStore } from "./lib/preferred-provider.js";
+import { PLATFORM_PROVIDER_ERROR_MESSAGE } from "./lib/provider-account-errors.js";
 import { createGatewayApiTestHarness } from "./test-utils/gateway-api-test-harness.js";
 import { overrideProviderPriorities } from "./test-utils/routing-priority.js";
 import { waitForLogs } from "./test-utils/test-helpers.js";
@@ -433,7 +434,7 @@ describe("reasoning model retry before output", () => {
 			await (
 				await request({ model }, { "x-session-id": "failed-session" })
 			).text(),
-		).toContain("rate_limit_exceeded");
+		).toContain(PLATFORM_PROVIDER_ERROR_MESSAGE);
 		expect(attempts).toEqual(["azure-0.example.com", "openai-0.example.com"]);
 		expect(await store.get()).toEqual({ providerId: "azure" });
 	});
@@ -493,7 +494,7 @@ describe("reasoning model retry before output", () => {
 					? { "x-no-fallback": "true", "x-session-id": "no-fallback-session" }
 					: {},
 			);
-			expect(await res.text()).toContain("rate_limit_exceeded");
+			expect(await res.text()).toContain(PLATFORM_PROVIDER_ERROR_MESSAGE);
 			expect(attempts).toEqual(["azure-0.example.com"]);
 			const logs = await waitForLogs(1);
 			expect(logs[0].retried).toBe(false);
@@ -511,7 +512,9 @@ describe("reasoning model retry before output", () => {
 	test("records every attempt when all providers fail before output", async () => {
 		await setup();
 		const attempts = mockUpstreams({ allFail: true });
-		expect(await (await request()).text()).toContain("rate_limit_exceeded");
+		expect(await (await request()).text()).toContain(
+			PLATFORM_PROVIDER_ERROR_MESSAGE,
+		);
 		expect(attempts).toEqual(["azure-0.example.com", "openai-0.example.com"]);
 		const logs = await waitForLogs(2);
 		const terminal = logs.find((log) => log.usedProvider === "openai");
@@ -563,7 +566,9 @@ describe("reasoning model retry before output", () => {
 	test("does not retry after output has started", async () => {
 		await setup();
 		const attempts = mockUpstreams({ outputFirst: true });
-		expect(await (await request()).text()).toContain("rate_limit_exceeded");
+		expect(await (await request()).text()).toContain(
+			PLATFORM_PROVIDER_ERROR_MESSAGE,
+		);
 		expect(attempts).toEqual(["azure-0.example.com"]);
 	});
 });

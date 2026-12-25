@@ -4,6 +4,7 @@ import { getFinishReasonFromError } from "@/chat/tools/get-finish-reason-from-er
 
 import {
 	PLATFORM_PROVIDER_ERROR_MESSAGE,
+	platformEmbeddedErrorMessage,
 	providerAccountErrorResponse,
 } from "./provider-account-errors.js";
 
@@ -23,6 +24,31 @@ function respond(
 		credentialSource: opts.byok ? "byok" : "platform",
 	});
 }
+
+describe("platformEmbeddedErrorMessage", () => {
+	it.each([
+		["openai", null],
+		["quartz", "The upstream provider rejected this request."],
+	])(
+		"excuses the customer's names only for a shown provider: %s",
+		(provider, message) => {
+			const error = {
+				type: "invalid_request_error",
+				message: "Unknown field 'billing'",
+			};
+
+			expect(
+				platformEmbeddedErrorMessage({
+					provider,
+					error,
+					responseText: JSON.stringify({ error }),
+					credentialSource: "platform",
+					request: { billing: 1 },
+				}),
+			).toBe(message);
+		},
+	);
+});
 
 describe("providerAccountErrorResponse", () => {
 	it.each([
