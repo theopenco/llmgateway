@@ -53,6 +53,7 @@ import {
 	hashApiKeyForStorage,
 	getApiKeyHashSecret,
 } from "@llmgateway/shared/api-key-hash";
+import { toCustomerLog } from "@llmgateway/shared/customer-log";
 import {
 	buildSignedGatewayVideoJobContentUrl,
 	createVideoJobContentAccessToken,
@@ -5664,6 +5665,10 @@ describe("videos", () => {
 				for (const log of logs) {
 					expect(log.errorDetails?.statusCode).toBe(status);
 					expect(log.errorDetails?.responseText).toContain(text);
+					// The customer's log says what the API said.
+					expect(toCustomerLog(log).errorDetails?.responseText).toBe(
+						JSON.parse(body).error.message,
+					);
 				}
 			},
 		);
@@ -5696,6 +5701,90 @@ describe("videos", () => {
 				log.routingMetadata?.routing?.map((attempt) => attempt.status_code),
 			).toEqual([400, 429]);
 		});
+
+		// The customer's key fails first, then ours, then another provider answers.
+		test.each([
+			{ name: "same code", ownStatus: 429 },
+			{ name: "other code", ownStatus: 401 },
+		])(
+			"a provider's score follows its last failed attempt, $name",
+			async ({ ownStatus }) => {
+				const mappings = models.find(({ id }) => id === "wan-3-0-video")!
+					.providers as ProviderModelMapping[];
+				const xai = models.find(({ id }) => id === "grok-imagine-video-1-5")!
+					.providers[0] as ProviderModelMapping;
+				await seedPlatformKeys("alibaba");
+				await seedOwnKey("alibaba");
+				await db.insert(tables.providerKey).values({
+					id: "own-key-xai",
+					...encryptProviderKeyForStorage("xai-token", "own-key-xai", "org-id"),
+					provider: "xai",
+					organizationId: "org-id",
+					baseUrl: mockServerUrl,
+				});
+				await harness.setProjectMode("hybrid");
+				const original = globalThis.fetch;
+				let calls = 0;
+				vi.spyOn(globalThis, "fetch").mockImplementation(
+					async (input, init) => {
+						const url = input instanceof Request ? input.url : String(input);
+						if (!url.includes("video-synthesis")) {
+							return await original(input, init);
+						}
+						return Response.json(
+							{ code: "Refused", message: "Account problem" },
+							{ status: ++calls === 1 ? ownStatus : 429 },
+						);
+					},
+				);
+
+				mappings.push(xai);
+				let response: Response;
+				try {
+					response = await submit({
+						model: "wan-3-0-video",
+						size: "1280x720",
+						seconds: 6,
+						image: readFixtureImageDataUrl(),
+					});
+				} finally {
+					mappings.splice(mappings.indexOf(xai), 1);
+				}
+				expect(response.status, await response.clone().text()).toBe(200);
+				const { id } = await response.json();
+				const job = await db.query.videoJob.findFirst({ where: { id } });
+				setMockVideoStatus(job!.upstreamId, "completed");
+				await processPendingVideoJobs();
+
+				const [log] = await db.query.log.findMany();
+				const alibabaScore = (row: typeof log) =>
+					row.routingMetadata?.providerScores?.find(
+						(score) => score.providerId === "alibaba",
+					);
+				expect(
+					log.routingMetadata?.routing?.map((attempt) => [
+						attempt.provider,
+						attempt.credentialSource,
+						attempt.status_code,
+					]),
+				).toEqual([
+					["alibaba", "byok", ownStatus],
+					["alibaba", "platform", 429],
+					["alibaba", "platform", 429],
+					["xai", "byok", 200],
+				]);
+				expect(alibabaScore(log)).toMatchObject({
+					failed: true,
+					status_code: 429,
+				});
+				// That attempt was on our key, so the customer reads no 429.
+				const shown = toCustomerLog(log);
+				expect(alibabaScore(shown)).toMatchObject({
+					status_code: 502,
+					error_type: "upstream_error",
+				});
+			},
+		);
 
 		test.each([404, 503])(
 			"keeps and logs an upstream %s on the customer's own key",

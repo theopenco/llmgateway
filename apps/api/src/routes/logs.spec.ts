@@ -1145,6 +1145,7 @@ describe("logs route", () => {
 	// Network failures log a bare "fetch failed" message; the actual reason only
 	// exists in the cause chain, so the public endpoints have to serve it for the
 	// dashboard to show anything useful.
+	// Own key only; platform keys are covered in logs-provider-errors.spec.ts.
 	describe("error cause is served to the dashboard", () => {
 		const CAUSE =
 			"HeadersTimeoutError: Headers Timeout Error (code: UND_ERR_HEADERS_TIMEOUT)";
@@ -1173,8 +1174,8 @@ describe("logs route", () => {
 					cause: CAUSE,
 				},
 				messages: JSON.stringify([{ role: "user", content: "Hello" }]),
-				mode: "credits",
-				usedMode: "credits",
+				mode: "api-keys",
+				usedMode: "api-keys",
 			});
 		});
 

@@ -73,6 +73,18 @@ const scores =
 const isImageCall = (init: RequestInit | undefined) =>
 	String(init?.body).includes("image_url");
 
+/** Never answers. Like `fetch`, rejects at once on a signal already aborted. */
+const hangUntilAborted: Respond = async (init) =>
+	await new Promise((_, reject) => {
+		const signal = init?.signal;
+		const abort = () => reject(signal?.reason as Error);
+		if (signal?.aborted) {
+			abort();
+			return;
+		}
+		signal?.addEventListener("abort", abort, { once: true });
+	});
+
 function deferred() {
 	let release: () => void = () => {};
 	const released = new Promise<void>((resolve) => {
@@ -139,12 +151,14 @@ describe("content filter fallback", () => {
 		vi.unstubAllEnvs();
 	});
 
-	/** OpenAI moderation's overall timeout, 60 s, cut to 100 ms. */
-	function shortenDecidingTimeout() {
+	/** OpenAI moderation's overall timeout, 60 s, ended by the returned call. */
+	function controlDecidingTimeout() {
+		const limit = new AbortController();
 		const timeout = AbortSignal.timeout.bind(AbortSignal);
 		vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) =>
-			timeout(ms === 60_000 ? 100 : ms),
+			ms === 60_000 ? limit.signal : timeout(ms),
 		);
+		return () => limit.abort(new DOMException("timed out", "TimeoutError"));
 	}
 
 	async function configure(
@@ -256,13 +270,11 @@ describe("content filter fallback", () => {
 		);
 
 		test("blocks when the deciding check times out", async () => {
-			shortenDecidingTimeout();
-			openai = async (init) =>
-				await new Promise((_, reject) => {
-					init?.signal?.addEventListener("abort", () =>
-						reject(new DOMException("timed out", "TimeoutError")),
-					);
-				});
+			const endTimeout = controlDecidingTimeout();
+			openai = async (init) => {
+				setImmediate(endTimeout);
+				return await hangUntilAborted(init);
+			};
 			internal = () => Response.json(CYBER);
 			await configure("enforce");
 
@@ -538,20 +550,28 @@ describe("content filter fallback", () => {
 		});
 
 		// The image call hangs until the check's overall timeout, which drops the
-		// whole deciding outcome, the text's scores included.
-		const textThenHungImage =
-			(categoryScores: Record<string, number>): Respond =>
-			async (init) =>
-				isImageCall(init)
-					? await new Promise((_, reject) => {
-							init?.signal?.addEventListener("abort", () =>
-								reject(new DOMException("timed out", "TimeoutError")),
-							);
-						})
-					: await scores(categoryScores)(init);
+		// whole deciding outcome, the text's scores included. The timeout ends
+		// once the text is scored, so a slow run cannot leave it unscored.
+		const textThenHungImage = (
+			categoryScores: Record<string, number>,
+		): Respond => {
+			const endTimeout = controlDecidingTimeout();
+			return async (init) => {
+				if (isImageCall(init)) {
+					return await hangUntilAborted(init);
+				}
+				const response = await scores(categoryScores)(init);
+				const text = response.text.bind(response);
+				vi.spyOn(response, "text").mockImplementation(async () => {
+					const body = await text();
+					setImmediate(endTimeout);
+					return body;
+				});
+				return response;
+			};
+		};
 
 		test("not an image check that ran out of time behind a clean text", async () => {
-			shortenDecidingTimeout();
 			openai = textThenHungImage({ violence: 0.01 });
 			internal = () => Response.json(CSAM);
 			await configure("enforce");
@@ -567,7 +587,6 @@ describe("content filter fallback", () => {
 		});
 
 		test("a text violation lost to an image check that ran out of time", async () => {
-			shortenDecidingTimeout();
 			openai = textThenHungImage({ "sexual/minors": 0.99 });
 			internal = () => Response.json(CSAM);
 			await configure("enforce");

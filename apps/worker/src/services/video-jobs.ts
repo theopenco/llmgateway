@@ -93,6 +93,7 @@ import { readMp4DurationSeconds } from "./mp4-duration.js";
 import {
 	PLATFORM_VIDEO_JOB_ERROR,
 	platformVideoJobError,
+	videoLogCustomerText,
 } from "./video-job-errors.js";
 
 const VIDEO_JOB_MAX_BILLING_DEFERRALS = 12;
@@ -1884,7 +1885,18 @@ async function finalizeVideoJob(job: VideoJobRecord): Promise<void> {
 						? UnifiedFinishReason.COMPLETED
 						: failureUnifiedFinishReason,
 				hasError: jobToLog.status !== "completed",
-				errorDetails: publicErrorDetails,
+				errorDetails:
+					publicErrorDetails &&
+					jobToLog.status !== "completed" &&
+					jobToLog.usedMode !== "api-keys"
+						? {
+								...publicErrorDetails,
+								customerText: videoLogCustomerText(
+									publicErrorDetails.responseText,
+									jobToLog.error,
+								),
+							}
+						: publicErrorDetails,
 				internalErrorDetails: redactStealthProviderError
 					? rawErrorDetails
 					: undefined,

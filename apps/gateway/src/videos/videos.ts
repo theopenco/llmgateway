@@ -1394,7 +1394,7 @@ async function getPendingVideoReservationUsd(
 async function getAvailableWalletUsd(
 	database: Pick<typeof db, "select">,
 	wallet: { id: string; projectId: string },
-	otherHoldsUsd: number,
+	otherHoldsUsd: Decimal,
 ): Promise<string> {
 	const heldUsd = sql`${tables.videoJob.upstreamCreateResponse} ->> ${VIDEO_WALLET_DEBIT_PENDING_KEY}`;
 	const [finished] = await database
@@ -7434,7 +7434,7 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 			estimatedUsd,
 		);
 		inFlightVideoReservationUsd = estimatedUsd;
-		let otherHoldsUsd = 0;
+		let otherHoldsUsd = new Decimal(0);
 		if (walletWithHolds) {
 			walletVideoHeld = true;
 			await holdWalletVideo(
@@ -7902,11 +7902,13 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 							attempt.provider === score.providerId && attempt.succeeded,
 					)
 						? undefined
-						: routingAttempts.find(
-								(attempt) =>
-									attempt.provider === score.providerId &&
-									attempt.succeeded === false,
-							);
+						: routingAttempts
+								.filter(
+									(attempt) =>
+										attempt.provider === score.providerId &&
+										attempt.succeeded === false,
+								)
+								.at(-1);
 					return failedAttempt
 						? {
 								...score,

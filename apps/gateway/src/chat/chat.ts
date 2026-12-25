@@ -51,7 +51,11 @@ import {
 	type CustomModel,
 	type ManagedProviderAvailability,
 } from "@/lib/cached-queries.js";
-import { raceClientAbort, readErrorBody } from "@/lib/client-abort.js";
+import {
+	raceClientAbort,
+	raceStreamRead,
+	readErrorBody,
+} from "@/lib/client-abort.js";
 import { logGatewayClientError } from "@/lib/client-error-log.js";
 import {
 	isCodingModel,
@@ -127,7 +131,7 @@ import {
 	calculateDataStorageCost,
 	errorFinishReasonDetails,
 	getUnifiedFinishReason,
-	holdWalletCost,
+	holdWalletCostEarly,
 	isContentFilterFinishReason,
 	isLengthLimitFinishReason,
 	insertLog as _insertLog,
@@ -1754,6 +1758,7 @@ interface HeldStream {
 	chunks: Uint8Array[];
 	/** Usage or a started response is held: a cancel bills from these events. */
 	started: boolean;
+	reader?: ReadableStreamDefaultReader<Uint8Array>;
 }
 
 export async function inspectImmediateStreamingProviderError(
@@ -1802,6 +1807,7 @@ export async function inspectImmediateStreamingProviderError(
 	}
 
 	const reader = response.body.getReader();
+	held.reader = reader;
 	const decoder = new TextDecoder();
 	const normalizeChunk = createSseLineNormalizer();
 	const replayChunks = held.chunks;
@@ -9099,7 +9105,7 @@ chat.openapi(completions, async (c) => {
 		}
 		const id = logData.id ?? shortid();
 		logData = { ...logData, id };
-		await holdWalletCost(logData, id);
+		await holdWalletCostEarly(logData, id);
 		// Never hold the response for a background evaluation: publish the row
 		// once it settles.
 		const deferredWrite = Promise.all([
@@ -11985,6 +11991,10 @@ chat.openapi(completions, async (c) => {
 						res = undefined;
 						c.req.raw.signal.removeEventListener("abort", onAbort);
 						if (clientDisconnected()) {
+							// Close the connection even if fetch missed the abort.
+							held.reader?.cancel().catch(() => {
+								// The abort has already ended the body.
+							});
 							if (heldResponse && held.started) {
 								// Parse what is held so the cancel bills reported usage.
 								res = replayCanceledResponse(heldResponse, held.chunks);
@@ -13391,7 +13401,14 @@ chat.openapi(completions, async (c) => {
 
 				try {
 					while (true) {
-						const { done, value } = await reader.read();
+						// Events that already arrived are still read after an abort.
+						const { done, value } = await raceStreamRead<
+							Awaited<ReturnType<typeof reader.read>>
+						>(
+							reader.read(),
+							c.req.raw.signal,
+							requestCanBeCanceled ? controller : undefined,
+						);
 						if (done) {
 							break;
 						}

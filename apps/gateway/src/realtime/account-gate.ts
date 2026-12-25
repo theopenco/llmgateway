@@ -12,6 +12,7 @@ import {
 	findProjectById,
 } from "@/lib/cached-queries.js";
 import { assertProviderCompliant } from "@/lib/compliance.js";
+import { CodedHTTPException } from "@/lib/error-response.js";
 import { validateRequestModelAccess } from "@/lib/iam.js";
 import { getOrganizationBlockReason } from "@/lib/organization-access.js";
 import { checkSpendLimit } from "@/lib/spend-limit.js";
@@ -35,6 +36,8 @@ export type AuthorizeAccountResult =
 			code: string;
 			message: string;
 			severity: "transient" | "deny" | "close";
+			/** Refused like a reached limit, but the key has no access any more. */
+			keyExpired?: boolean;
 	  };
 
 export interface AuthorizeAccountInput {
@@ -108,6 +111,8 @@ export async function authorizeAccount(
 			message:
 				error instanceof Error ? error.message : "API key usage limit reached.",
 			severity: "deny",
+			// Unlike an expired key, a reached limit carries a code.
+			keyExpired: !(error instanceof CodedHTTPException),
 		};
 	}
 
@@ -136,19 +141,24 @@ export async function authorizeAccount(
 	// session is open, and a session may live for the whole duration limit.
 	// Re-evaluating them per billable unit makes a revoked model, IP range or
 	// provider take effect within one turn, as it would for HTTP requests.
-	const iamValidation = await validateRequestModelAccess({
-		apiKey: freshKey,
-		organizationId: preflight.project.organizationId,
-		providerAccessRestriction: freshOrg.providerAccessRestriction,
-		requestedModel: match.modelId,
-		requestedProvider: match.mapping.providerId,
-		requestedModelAlias: getRequestedModelAlias(
-			input.requestedModel,
-			match.modelId,
-		),
-		activeModelInfo: match.modelDef,
-		clientIp: preflight.clientIp,
-	});
+	let iamValidation;
+	try {
+		iamValidation = await validateRequestModelAccess({
+			apiKey: freshKey,
+			organizationId: preflight.project.organizationId,
+			providerAccessRestriction: freshOrg.providerAccessRestriction,
+			requestedModel: match.modelId,
+			requestedProvider: match.mapping.providerId,
+			requestedModelAlias: getRequestedModelAlias(
+				input.requestedModel,
+				match.modelId,
+			),
+			activeModelInfo: match.modelDef,
+			clientIp: preflight.clientIp,
+		});
+	} catch (error) {
+		return gateUnavailable(error);
+	}
 	if (!iamValidation.allowed) {
 		return {
 			ok: false,
@@ -170,13 +180,14 @@ export async function authorizeAccount(
 			freshKey,
 		);
 	} catch (error) {
+		// Only a refusal carries a status; anything else is a failed read.
+		if (!(error instanceof HTTPException)) {
+			return gateUnavailable(error);
+		}
 		return {
 			ok: false,
 			code: "compliance_blocked",
-			message:
-				error instanceof Error
-					? error.message
-					: "This provider is blocked by the organization's compliance policy.",
+			message: error.message,
 			severity: "close",
 		};
 	}

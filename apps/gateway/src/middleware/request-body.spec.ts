@@ -10,15 +10,24 @@ import {
 import { serve } from "@hono/node-server";
 import { createRoute, OpenAPIHono, z } from "@hono/zod-openapi";
 import { HTTPException } from "hono/http-exception";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+
+import { internalApiOriginHeaders } from "@/lib/api-origin.js";
+import { resolveOrganizationIdForToken } from "@/lib/org-rate-limit.js";
 
 import {
-	MAX_DECOMPRESSED_BODY_BYTES,
+	MAX_BODY_BYTES_WITHOUT_KEY,
 	parseContentEncoding,
-	requestDecompressionMiddleware,
-} from "./request-decompression.js";
+	requestBodyMiddleware,
+} from "./request-body.js";
 
+import type * as OrgRateLimit from "@/lib/org-rate-limit.js";
 import type { AddressInfo } from "node:net";
+
+vi.mock("@/lib/org-rate-limit.js", async (importOriginal) => ({
+	...(await importOriginal<typeof OrgRateLimit>()),
+	resolveOrganizationIdForToken: vi.fn(async () => "org-id"),
+}));
 
 const payload = {
 	model: "test-model",
@@ -28,7 +37,7 @@ const json = Buffer.from(JSON.stringify(payload));
 
 function createApp() {
 	const app = new OpenAPIHono();
-	app.use("*", requestDecompressionMiddleware);
+	app.use("*", requestBodyMiddleware);
 	app.openapi(
 		createRoute({
 			method: "post",
@@ -66,6 +75,7 @@ function createApp() {
 async function post(body: Uint8Array, contentEncoding?: string) {
 	const headers: Record<string, string> = {
 		"content-type": "application/json",
+		authorization: "Bearer key",
 	};
 	if (contentEncoding !== undefined) {
 		headers["content-encoding"] = contentEncoding;
@@ -88,7 +98,7 @@ describe("parseContentEncoding", () => {
 	});
 });
 
-describe("requestDecompressionMiddleware", () => {
+describe("requestBodyMiddleware", () => {
 	it.each([
 		["gzip", gzipSync(json)],
 		["x-gzip", gzipSync(json)],
@@ -116,6 +126,7 @@ describe("requestDecompressionMiddleware", () => {
 				headers: {
 					"content-type": "application/json",
 					"content-encoding": "zstd",
+					authorization: "Bearer key",
 				},
 				body: new Uint8Array(zstdCompressSync(json)),
 			});
@@ -159,17 +170,57 @@ describe("requestDecompressionMiddleware", () => {
 		);
 	});
 
-	it("rejects a body that decompresses past the size cap with 413", async () => {
-		const bomb = gzipSync(Buffer.alloc(MAX_DECOMPRESSED_BODY_BYTES + 1));
-		const res = await post(bomb, "gzip");
-		expect(res.status).toBe(413);
+	it.each([
+		[
+			"a small declared body",
+			{ "content-length": String(MAX_BODY_BYTES_WITHOUT_KEY) },
+			0,
+		],
+		[
+			"a larger one",
+			{ "content-length": String(MAX_BODY_BYTES_WITHOUT_KEY + 1) },
+			1,
+		],
+		["a hop inside the gateway", internalApiOriginHeaders("messages"), 0],
+	])("looks up the key for %s", async (_, headers, lookups) => {
+		vi.mocked(resolveOrganizationIdForToken).mockClear();
+		const res = await createApp().request("/v1/chat/completions", {
+			method: "POST",
+			headers: {
+				"content-type": "application/json",
+				authorization: "Bearer key",
+				...headers,
+			},
+			body: json,
+		});
+		expect(res.status).toBe(200);
+		expect(resolveOrganizationIdForToken).toHaveBeenCalledTimes(lookups);
 	});
 
-	it("rejects an encoded body past the size cap with 413", async () => {
-		const res = await post(
-			Buffer.alloc(MAX_DECOMPRESSED_BODY_BYTES + 1),
-			"gzip",
-		);
-		expect(res.status).toBe(413);
+	it("hands the route a body of many small chunks in one piece", async () => {
+		const app = new OpenAPIHono();
+		app.use("*", requestBodyMiddleware);
+		app.post("/", async (c) => {
+			const sizes: number[] = [];
+			for await (const chunk of c.req.raw.body!) {
+				sizes.push(chunk.byteLength);
+			}
+			return c.json(sizes);
+		});
+		let left = 40_000;
+		const res = await app.request("/", {
+			method: "POST",
+			body: new ReadableStream<Uint8Array>({
+				pull(controller) {
+					controller.enqueue(new Uint8Array(4));
+					left -= 4;
+					if (left === 0) {
+						controller.close();
+					}
+				},
+			}),
+			duplex: "half",
+		} as RequestInit);
+		expect(await res.json()).toEqual([40_000]);
 	});
 });
