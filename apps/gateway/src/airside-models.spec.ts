@@ -492,6 +492,29 @@ describe("airside-listed models", () => {
 		);
 	});
 
+	test("names the catalogue's replacement for a pin to a deactivated listing", async () => {
+		await materializeTestMapping({
+			providerId: "tencent",
+			modelId: "hy4-flash",
+			inputPrice: "1e-6",
+			outputPrice: "2e-6",
+		});
+		await db
+			.update(tables.modelProviderMapping)
+			.set({ deactivatedAt: new Date(Date.now() - 60_000) })
+			.where(
+				and(
+					eq(tables.modelProviderMapping.modelId, "hy4-flash"),
+					eq(tables.modelProviderMapping.providerId, "tencent"),
+				),
+			);
+		await clearCache();
+
+		await expect(resolveAirsideModel("tencent/hy4-flash")).rejects.toThrow(
+			'Use "tencent/hy4.1-flash" instead.',
+		);
+	});
+
 	test("omits the unpinned-retry hint when no listing is active", async () => {
 		await materializeTestMapping({
 			providerId: "quartz",

@@ -132,7 +132,8 @@ const NOTHING_COUNTED: StreamedOutputCount = {
 
 /**
  * The count to keep once a stream event reported one. A zero counts nothing. A
- * count of reasoning alone renews that part and covers no text or image.
+ * count of reasoning alone covers no text or image: it renews that part of a
+ * count that covered some, and replaces a lower one that did not.
  */
 export function nextStreamedOutputCount(
 	previous: StreamedOutputCount | null,
@@ -152,8 +153,11 @@ export function nextStreamedOutputCount(
 		return { tokens, reasoningTokens, covered: delivered, isOpening };
 	}
 	const base = previous && !previous.isOpening ? previous : NOTHING_COUNTED;
+	const coversOutput = base.covered.text > 0 || base.covered.imageTokens > 0;
 	return {
-		tokens: base.tokens - base.reasoningTokens + reasoningTokens,
+		tokens: coversOutput
+			? base.tokens - base.reasoningTokens + reasoningTokens
+			: Math.max(base.tokens, reasoningTokens),
 		reasoningTokens,
 		covered: { ...base.covered, reasoning: delivered.reasoning },
 		isOpening: false,

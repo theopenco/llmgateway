@@ -20,7 +20,7 @@ import type { RealtimePreflightResult } from "./preflight.js";
 import type { Provider } from "@llmgateway/models";
 import type { ClientRequest, IncomingMessage } from "node:http";
 
-const maxMessageBytes = () =>
+export const maxMessageBytes = () =>
 	Number(process.env.REALTIME_MAX_MESSAGE_BYTES) || 8 * 1024 * 1024;
 const upstreamHandshakeTimeoutMs = () =>
 	Number(process.env.REALTIME_UPSTREAM_HANDSHAKE_TIMEOUT_MS) || 10_000;

@@ -159,6 +159,31 @@ export async function resolveAirsideModel(
 			return null;
 		}
 		if (owned.unlisted.some((pair) => pair.providerId === providerCandidate)) {
+			// Still name the replacement of a mapping the catalogue has retired.
+			const staticModel = (models as readonly ModelDefinition[]).find(
+				(model) => model.id === modelName,
+			);
+			const now = new Date();
+			if (
+				staticModel?.providers.some(
+					(mapping) =>
+						mapping.providerId === providerCandidate &&
+						mapping.replacedBy &&
+						mapping.deactivatedAt &&
+						mapping.deactivatedAt <= now,
+				)
+			) {
+				const { modelInfo } = mergeAirsideListingsIntoModel(
+					staticModel,
+					owned.listings,
+					owned.unlisted,
+				);
+				throw deactivatedProviderPinError(
+					providerCandidate,
+					modelName,
+					modelInfo.providers.length > 0,
+				);
+			}
 			throw new HTTPException(400, {
 				message: `Provider ${providerCandidate} does not support model ${modelName}`,
 			});

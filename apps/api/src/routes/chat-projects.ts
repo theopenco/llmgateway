@@ -53,6 +53,8 @@ const MAX_MEMORY_CHARS = 1000;
 const MEMORY_EXTRACTION_MODEL = "openai/gpt-6.1-terra";
 const MEMORY_EXTRACTION_TIMEOUT_MS = 60_000;
 
+type DbTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
+
 const chatProjectSchema = z.object({
 	id: z.string(),
 	name: z.string(),
@@ -184,10 +186,10 @@ function formatFile(file: {
 	};
 }
 
-async function getOwnedProject(projectId: string, userId: string) {
-	const project = await db.query.chatProject.findFirst({
-		where: { id: { eq: projectId } },
-	});
+function assertProjectOwner<T extends { userId: string }>(
+	project: T | undefined,
+	userId: string,
+): T {
 	if (!project) {
 		throw new HTTPException(404, { message: "Project not found" });
 	}
@@ -195,6 +197,27 @@ async function getOwnedProject(projectId: string, userId: string) {
 		throw new HTTPException(403, { message: "Forbidden" });
 	}
 	return project;
+}
+
+async function getOwnedProject(projectId: string, userId: string) {
+	const project = await db.query.chatProject.findFirst({
+		where: { id: { eq: projectId } },
+	});
+	return assertProjectOwner(project, userId);
+}
+
+/** Locks the project, so a count after this still holds at the insert. */
+async function lockOwnedProject(
+	tx: DbTransaction,
+	projectId: string,
+	userId: string,
+) {
+	const [project] = await tx
+		.select({ userId: tables.chatProject.userId })
+		.from(tables.chatProject)
+		.where(eq(tables.chatProject.id, projectId))
+		.for("update");
+	assertProjectOwner(project, userId);
 }
 
 // List user's chat projects
@@ -501,9 +524,11 @@ chatProjects.openapi(deleteProject, async (c) => {
 	return c.json({ success: true });
 });
 
-async function assertProjectTakesFile(projectId: string, userId: string) {
-	await getOwnedProject(projectId, userId);
-	const [existingFiles] = await db
+async function assertRoomForFile(
+	database: Pick<typeof db, "select">,
+	projectId: string,
+) {
+	const [existingFiles] = await database
 		.select({ count: count() })
 		.from(tables.chatProjectFile)
 		.where(eq(tables.chatProjectFile.projectId, projectId));
@@ -512,6 +537,27 @@ async function assertProjectTakesFile(projectId: string, userId: string) {
 			message: `Projects can hold at most ${MAX_FILES_PER_PROJECT} files`,
 		});
 	}
+}
+
+async function assertProjectTakesFile(projectId: string, userId: string) {
+	await getOwnedProject(projectId, userId);
+	await assertRoomForFile(db, projectId);
+}
+
+/** Uploads to one project take turns here, so they cannot pass its cap together. */
+async function insertProjectFile(
+	userId: string,
+	values: typeof tables.chatProjectFile.$inferInsert,
+) {
+	return await db.transaction(async (tx) => {
+		await lockOwnedProject(tx, values.projectId, userId);
+		await assertRoomForFile(tx, values.projectId);
+		const [file] = await tx
+			.insert(tables.chatProjectFile)
+			.values(values)
+			.returning();
+		return file;
+	});
 }
 
 /** The address counts only uploads that the user's own limit let through. */
@@ -645,17 +691,14 @@ chatProjects.openapi(uploadFile, async (c) => {
 		});
 	}
 
-	const [file] = await db
-		.insert(tables.chatProjectFile)
-		.values({
-			projectId: id,
-			name: body.name,
-			mimeType: body.mimeType,
-			size: fileSize,
-			content: textContent,
-			status: "processing",
-		})
-		.returning();
+	const file = await insertProjectFile(user.id, {
+		projectId: id,
+		name: body.name,
+		mimeType: body.mimeType,
+		size: fileSize,
+		content: textContent,
+		status: "processing",
+	});
 
 	try {
 		const token =
@@ -969,24 +1012,28 @@ chatProjects.openapi(createMemory, async (c) => {
 	const body = c.req.valid("json");
 	await getOwnedProject(id, user.id);
 
-	const [existing] = await db
-		.select({ count: count() })
-		.from(tables.chatProjectMemory)
-		.where(eq(tables.chatProjectMemory.projectId, id));
-	if (existing.count >= MAX_MEMORIES_PER_PROJECT) {
-		throw new HTTPException(400, {
-			message: `Projects can hold at most ${MAX_MEMORIES_PER_PROJECT} memories`,
-		});
-	}
+	const created = await db.transaction(async (tx) => {
+		await lockOwnedProject(tx, id, user.id);
+		const [existing] = await tx
+			.select({ count: count() })
+			.from(tables.chatProjectMemory)
+			.where(eq(tables.chatProjectMemory.projectId, id));
+		if (existing.count >= MAX_MEMORIES_PER_PROJECT) {
+			throw new HTTPException(400, {
+				message: `Projects can hold at most ${MAX_MEMORIES_PER_PROJECT} memories`,
+			});
+		}
 
-	const [created] = await db
-		.insert(tables.chatProjectMemory)
-		.values({
-			projectId: id,
-			content: body.content,
-			source: "manual",
-		})
-		.returning();
+		const [memory] = await tx
+			.insert(tables.chatProjectMemory)
+			.values({
+				projectId: id,
+				content: body.content,
+				source: "manual",
+			})
+			.returning();
+		return memory;
+	});
 
 	return c.json({ memory: formatMemory(created) }, 201);
 });
@@ -1184,40 +1231,50 @@ chatProjects.openapi(extractMemories, async (c) => {
 	);
 	const parsed = extractedMemoriesSchema.safeParse(saveCall?.input);
 	if (!parsed.success || !parsed.data.memories.length) {
+		// Again: the project can change during the model call.
+		await getOwnedProject(id, user.id);
 		return c.json({ memories: [] });
 	}
 
-	const room = MAX_MEMORIES_PER_PROJECT - existing.length;
-	// Dedupe against saved memories AND within the extraction batch itself.
-	const seenContents = new Set(
-		existing.map((m) => m.content.trim().toLowerCase()),
-	);
-	const fresh: string[] = [];
-	for (const memory of parsed.data.memories) {
-		const normalized = memory.trim().toLowerCase();
-		if (seenContents.has(normalized)) {
-			continue;
+	const created = await db.transaction(async (tx) => {
+		await lockOwnedProject(tx, id, user.id);
+		// Again: the memories can change during the model call.
+		const current = await tx
+			.select({ content: tables.chatProjectMemory.content })
+			.from(tables.chatProjectMemory)
+			.where(eq(tables.chatProjectMemory.projectId, id));
+		const room = MAX_MEMORIES_PER_PROJECT - current.length;
+		// Dedupe against saved memories AND within the extraction batch itself.
+		const seenContents = new Set(
+			current.map((m) => m.content.trim().toLowerCase()),
+		);
+		const fresh: string[] = [];
+		for (const memory of parsed.data.memories) {
+			if (fresh.length >= room) {
+				break;
+			}
+			const normalized = memory.trim().toLowerCase();
+			if (seenContents.has(normalized)) {
+				continue;
+			}
+			seenContents.add(normalized);
+			fresh.push(memory);
 		}
-		seenContents.add(normalized);
-		fresh.push(memory);
-		if (fresh.length >= room) {
-			break;
+		if (!fresh.length) {
+			return [];
 		}
-	}
-	if (!fresh.length) {
-		return c.json({ memories: [] });
-	}
 
-	const created = await db
-		.insert(tables.chatProjectMemory)
-		.values(
-			fresh.map((content) => ({
-				projectId: id,
-				content,
-				source: "auto" as const,
-			})),
-		)
-		.returning();
+		return await tx
+			.insert(tables.chatProjectMemory)
+			.values(
+				fresh.map((content) => ({
+					projectId: id,
+					content,
+					source: "auto" as const,
+				})),
+			)
+			.returning();
+	});
 
 	return c.json({ memories: created.map(formatMemory) });
 });

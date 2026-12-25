@@ -89,9 +89,11 @@ import {
 	errorWindowOption,
 } from "@/lib/provider-key-error-window";
 import {
+	mergeVisibleOrder,
 	oldKindRuleProviders,
 	providerKeySelectionPositions,
 	providerKeySelectionOrder,
+	reorderVisibleKeys,
 } from "@/lib/provider-key-selection";
 import { formatUsd, isInRotation } from "@/lib/provider-key-spend";
 import {
@@ -291,7 +293,7 @@ type EnvCredential = ProviderCredentialCatalogEntry["envCredentials"][number];
  * the managed credentials so an operator sees every key that can serve a
  * provider in one table. Read-only by nature: it can only be changed by
  * redeploying, so there is no edit/delete and it takes no part in reordering.
- * `superseded` marks it visibly unused once the provider has any managed
+ * `superseded` marks it visibly unused once the provider has any shared managed
  * credential for customers — the gateway then ignores every variable of that provider,
  * whatever audience or region the credential is scoped to.
  */
@@ -480,6 +482,10 @@ function usageMetric(
 	}
 }
 
+function isDedicatedCredential(credential: ProviderCredential): boolean {
+	return credential.dedicatedOrganizations.length > 0;
+}
+
 function isDeletedCredential(credential: ProviderCredential): boolean {
 	return (
 		credential.status === "deleted" || credential.status === "pending_deletion"
@@ -540,7 +546,11 @@ function RotationPosition({
 		return (
 			<span
 				className="text-xs tabular-nums text-muted-foreground"
-				title={`Step ${position} among this provider's keys for the same region and kinds of organizations. Round-robin members share one pool; ordered keys keep individual positions before or after it.`}
+				title={`Step ${position} among this provider's keys for the same region and ${
+					isDedicatedCredential(credential)
+						? "dedicated organizations"
+						: "kinds of organizations"
+				}. Round-robin members share one pool; ordered keys keep individual positions before or after it.`}
 			>
 				{position}
 				{credential.selectionStrategy === "round_robin" ? " · Pool" : ""}
@@ -655,7 +665,7 @@ function ManagedCredentialCells({
 					))}
 			</TableCell>
 			<TableCell className="text-sm">
-				{credential.dedicatedOrganizations.length > 0 ? (
+				{isDedicatedCredential(credential) ? (
 					<>
 						<Badge
 							variant="outline"
@@ -844,6 +854,7 @@ export function ProviderCredentialsManager({
 	// The page reads `deleted` server-side to decide whether the API returns
 	// soft-deleted credentials at all.
 	const showDeleted = searchParams.get("deleted") === "1";
+	const showDedicated = searchParams.get("dedicated") === "1";
 	const sort = parseSort(searchParams.get("sort"));
 	// Read server-side too: the page asks the API for this window's series.
 	const usageWindow = resolveCredentialPeriod({
@@ -955,17 +966,25 @@ export function ProviderCredentialsManager({
 		return groups;
 	}, [credentials]);
 
-	// Every provider with a listed credential, in the API's provider order.
+	const isVisible = useCallback(
+		(credential: ProviderCredential) =>
+			showDedicated || !isDedicatedCredential(credential),
+		[showDedicated],
+	);
+
+	// Visible credentials of every provider that has any, in the API's provider
+	// order. A provider whose credentials are all hidden stays, with a count of 0.
 	const providerCounts = useMemo(() => {
 		const counts = new Map<string, number>();
 		for (const credential of credentials) {
 			counts.set(
 				credential.provider,
-				(counts.get(credential.provider) ?? 0) + 1,
+				(counts.get(credential.provider) ?? 0) +
+					(isVisible(credential) ? 1 : 0),
 			);
 		}
 		return counts;
-	}, [credentials]);
+	}, [credentials, isVisible]);
 
 	const catalogById = useMemo(
 		() => new Map(catalog.map((entry) => [entry.id, entry])),
@@ -985,7 +1004,7 @@ export function ProviderCredentialsManager({
 		for (const credential of liveCredentials) {
 			// Dedicated credentials serve only their organizations, not an audience.
 			if (
-				credential.dedicatedOrganizations.length > 0 ||
+				isDedicatedCredential(credential) ||
 				credential.trafficScope === "internal"
 			) {
 				continue;
@@ -1077,13 +1096,13 @@ export function ProviderCredentialsManager({
 				label: "All providers",
 				annotation: (
 					<Badge variant="secondary" className="text-[11px]">
-						{credentials.length}
+						{credentials.filter(isVisible).length}
 					</Badge>
 				),
 			},
 			...options,
 		];
-	}, [providerCounts, catalogById, credentials.length]);
+	}, [providerCounts, catalogById, credentials, isVisible]);
 
 	const matchesProviderFilter = useCallback(
 		(provider: string) =>
@@ -1091,9 +1110,8 @@ export function ProviderCredentialsManager({
 		[providerFilter],
 	);
 
-	// Display-only: `order` keeps every provider so the counts in the create
-	// dialog and the reorder payloads stay whole. Filtering by provider also
-	// leaves each shown group complete, which the reorder endpoint requires.
+	// Display-only: `order` keeps every credential, dedicated ones included,
+	// because the reorder endpoint requires a provider's complete list.
 	const visibleProviders = useMemo(
 		() => Array.from(providerCounts.keys()).filter(matchesProviderFilter),
 		[providerCounts, matchesProviderFilter],
@@ -1106,14 +1124,17 @@ export function ProviderCredentialsManager({
 			return [];
 		}
 		return credentials
-			.filter((credential) => matchesProviderFilter(credential.provider))
+			.filter(
+				(credential) =>
+					matchesProviderFilter(credential.provider) && isVisible(credential),
+			)
 			.map((credential) => ({
 				credential,
 				metric: usageMetric(credential, sort),
 			}))
 			.sort((a, b) => b.metric - a.metric)
 			.map(({ credential }) => credential);
-	}, [credentials, sort, matchesProviderFilter]);
+	}, [credentials, sort, matchesProviderFilter, isVisible]);
 
 	/**
 	 * Rotation position per credential id, counting only the credentials the
@@ -1146,15 +1167,17 @@ export function ProviderCredentialsManager({
 		[catalog],
 	);
 
-	// Providers with an ACTIVE managed credential for customers. The gateway stops reading a
-	// provider's environment the moment it has one — whatever that credential's
-	// audience or region — so every env key of such a provider is unused.
+	// Providers with an ACTIVE shared credential for customers. The gateway stops
+	// reading a provider's environment the moment it has one — whatever that
+	// credential's audience or region — so every env key of such a provider is
+	// unused. Dedicated credentials leave it in use for other organizations.
 	const managedProviders = useMemo(() => {
 		const set = new Set<string>();
 		for (const credential of liveCredentials) {
 			if (
 				credential.status === "active" &&
-				credential.trafficScope !== "internal"
+				credential.trafficScope !== "internal" &&
+				!isDedicatedCredential(credential)
 			) {
 				set.add(credential.provider);
 			}
@@ -1177,6 +1200,21 @@ export function ProviderCredentialsManager({
 				.sort(),
 		[envByProvider, providerCounts, matchesProviderFilter],
 	);
+
+	const dedicatedCount = useMemo(
+		() =>
+			credentials.filter(
+				(credential) =>
+					isDedicatedCredential(credential) &&
+					matchesProviderFilter(credential.provider),
+			).length,
+		[credentials, matchesProviderFilter],
+	);
+
+	const onlyHiddenCredentials =
+		dedicatedCount > 0 &&
+		visibleProviders.every((provider) => providerCounts.get(provider) === 0) &&
+		!Array.from(envByProvider.keys()).some(matchesProviderFilter);
 
 	const resetUpdate = updateMutation.reset;
 	const resetDelete = deleteMutation.reset;
@@ -1236,26 +1274,37 @@ export function ProviderCredentialsManager({
 		);
 	}
 
-	function applyReorder(provider: string, ids: string[]) {
+	function applyReorder(provider: string, visibleIds: string[]) {
 		if (!preDragOrder.current) {
 			preDragOrder.current = new Map(order);
 		}
-		setOrder((current) => new Map(current).set(provider, ids));
+		setOrder((current) =>
+			new Map(current).set(
+				provider,
+				mergeVisibleOrder(current.get(provider) ?? [], visibleIds),
+			),
+		);
 	}
 
-	function commitReorder(provider: string, ids: string[]) {
+	function commitReorder(provider: string, visibleIds: string[]) {
 		const snapshot = preDragOrder.current;
 		preDragOrder.current = null;
 		if (!snapshot) {
 			return;
 		}
 
-		const keys = ids.flatMap((id) => {
+		const visibleKeys = visibleIds.flatMap((id) => {
 			const credential = credentialById.get(id);
 			return credential ? [credential] : [];
 		});
-		const groupedIds = providerKeySelectionOrder(keys, isInRotation).map(
-			({ id }) => id,
+		// Merge into the stored order, not the regrouped one on screen, so saving
+		// never moves a hidden credential.
+		const groupedIds = reorderVisibleKeys(
+			liveCredentials
+				.filter((credential) => credential.provider === provider)
+				.map(({ id }) => id),
+			visibleKeys,
+			isInRotation,
 		);
 		setOrder((current) => new Map(current).set(provider, groupedIds));
 		setSavingProvider(provider);
@@ -1332,8 +1381,9 @@ export function ProviderCredentialsManager({
 
 			<TabsContent value="credentials" className="flex flex-col gap-2">
 				<p className="text-xs text-muted-foreground">
-					Positions are per provider, region and kind of organization; “1–2”
-					means they differ between the kinds a key serves. Eligible round-robin
+					Positions are per provider, region and kind of organization, or per
+					organization for dedicated credentials; “1–2” means they differ
+					between the kinds or organizations a key serves. Eligible round-robin
 					keys share one pool at their earliest member’s position. Ordered keys
 					keep individual positions before or after the pool. Model access,
 					health and limits can change eligibility.
@@ -1345,6 +1395,21 @@ export function ProviderCredentialsManager({
 						envKeyCount={envKeyCount}
 					/>
 					<div className="ml-auto flex flex-wrap items-center gap-4">
+						<div
+							className="flex items-center gap-2"
+							title="Credentials pinned to specific organizations"
+						>
+							<Switch
+								id="show-dedicated-credentials"
+								checked={showDedicated}
+								onCheckedChange={(checked) =>
+									setParam("dedicated", checked ? "1" : null)
+								}
+							/>
+							<Label htmlFor="show-dedicated-credentials" className="text-sm">
+								Show dedicated ({dedicatedCount})
+							</Label>
+						</div>
 						<div className="flex items-center gap-2">
 							<Switch
 								id="show-deleted-credentials"
@@ -1476,6 +1541,25 @@ export function ProviderCredentialsManager({
 									</TableCell>
 								</TableRow>
 							</TableBody>
+						) : onlyHiddenCredentials ? (
+							<TableBody>
+								<TableRow>
+									<TableCell
+										colSpan={12}
+										className="py-10 text-center text-muted-foreground"
+									>
+										Every credential here is dedicated to specific
+										organizations.{" "}
+										<button
+											type="button"
+											className="underline underline-offset-2"
+											onClick={() => setParam("dedicated", "1")}
+										>
+											Show dedicated
+										</button>
+									</TableCell>
+								</TableRow>
+							</TableBody>
 						) : (
 							// One tbody per provider: several are valid inside a table and
 							// stack seamlessly, and it makes dragging a row into another
@@ -1483,8 +1567,13 @@ export function ProviderCredentialsManager({
 							<>
 								{sort === "order" ? (
 									visibleProviders.map((provider) => {
-										const ids = order.get(provider) ?? [];
-										const deleted = deletedByProvider.get(provider) ?? [];
+										const ids = (order.get(provider) ?? []).filter((id) => {
+											const credential = credentialById.get(id);
+											return credential && isVisible(credential);
+										});
+										const deleted = (
+											deletedByProvider.get(provider) ?? []
+										).filter(isVisible);
 										return (
 											<Fragment key={provider}>
 												{ids.length > 0 && !isAdmin ? (

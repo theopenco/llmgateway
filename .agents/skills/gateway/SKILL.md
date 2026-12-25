@@ -10,6 +10,7 @@ The gateway is latency-critical and high-throughput.
 ## Hot path
 
 - Read no `log` rows on the request path, however narrow the query or short the cache. Credit gates, spend and limit checks, and routing signals come from Redis counters maintained on the write path (incremented at `insertLog`, settled by the billing worker) or small cached rows.
+- Read a request body only after `requestBodyMiddleware` (`apps/gateway/src/app.ts`). It limits what a caller without a usable API key can make the gateway hold in memory; before it, a body has no limit.
 - Pass the request API key to compliance and retention helpers. Organization and key policies both apply; keep allowlists separate so disjoint lists deny all rather than becoming unrestricted.
 - Route on the capability field curated for it (`supportedToolChoices`, `serviceTiers`, `supportsAssistantPrefill`, …). `supportedParameters` is a partial list.
 - Provider-bound reasoning (mappings where `usesEncryptedReasoning` holds: `reasoning: true` with the mapping's `encryptedReasoning` override or provider default) can only verify on the account that produced it. `chat/tools/reasoning-credential-pin.ts` pins a replaying turn to that credential, including a `pending_deletion` key; new credential selection must honor the pin. Before the first attempt, `stripForeignReasoning` drops OpenAI-format payloads pinned to another credential or already rejected (`rememberRejectedReasoning`), so a conversation that failed over does not fail once per turn. A retry that leaves the credential goes through `resolveProviderContextForRetry`, which drops all OpenAI-format encrypted reasoning; Gemini signatures cannot be dropped and still block fallback. A successful session fallback tombstones the optional reasoning it omitted, so an old credential pin cannot reclaim the session. New bound-reasoning shapes belong in `providerBoundReasoningIds`.
@@ -112,8 +113,17 @@ provider's text. Real client errors pass through, as does a 403 for a raw voice
 id the customer sent. `Retry-After` on the 502 means throttled: the batch worker
 requeues without counting the attempt, so keep it off other 502s.
 `x-should-retry: false` stops pointless SDK retries. New endpoints call the
-helper the same way. Not yet aligned: chat, which still returns the provider's
-text on platform keys.
+helper the same way.
+
+Chat keeps its own statuses and hides the same texts: HTTP errors take
+`platformErrorMessage`, errors inside a stream `streamErrorBody` (same file).
+Both need the customer's own body as `request`: a wording the provider quotes
+from it, such as a tool field `billing`, does not count (`namesAccount`). A
+refused request keeps its `code`, `param` and `details.error_code`
+(`hiddenErrorFields`).
+Network errors on every endpoint take `clientFacingUpstreamFailureMessage`. A
+message the gateway writes itself stays readable only if `customer-log.ts` in
+`packages/shared` lists it.
 
 `/v1/videos` does the same once key rotation and provider fallback are
 exhausted. `fetchUpstreamJson` throws `UpstreamVideoError` with the upstream
@@ -123,14 +133,36 @@ the log row itself, because the rejection log skips 5xx answers. Fal and Kling
 preview submissions rotate only on 401, 403 or our own key cap, since any other
 failure may already be charged.
 
-A job that fails after submission gets its `error` from the worker
-(`clientFacingVideoJobError` in `apps/worker/src/services/video-jobs.ts`). On a
-platform key the provider's text survives, without `details`, only when a code or
-a moderation block says the request was refused (`platformVideoJobError`);
-everything else, unknown codes and wording included, becomes the neutral text. A
-provider with its own codes needs them mapped there, or its request errors read
-as neutral. The provider's answer stays in `upstreamStatusResponse` and on the
-log row.
+`inspectImmediateStreamingProviderError` holds a stream (up to 4 MB) until its
+first event the client can read, so an earlier error still retries. An event
+type that `transformStreamingToOpenai` turns into nothing readable belongs in
+`isHiddenStreamEvent`; text, visible reasoning, refusals, tool calls and encrypted
+reasoning release the stream and make later errors final. So do an opened message
+item and a role-only chat-completions chunk, although they carry no text yet.
+When the client leaves a held stream that reported usage or started a response,
+the held events replay into the normal parser and bill there;
+`respondCanceledStreaming` only estimates the prompt.
+
+A canceled stream bills the provider's latest output count plus an estimate of
+the output delivered after it (`canceledStreamOutputTokens`), never the larger of
+the count and an estimate of everything: some providers send a running count.
+Record a count only after the event's own output is added. Anthropic's
+`message_start` count covers no output, so there the larger of the two is billed;
+every other early count (hidden reasoning) is real. A 0 is no count, and a count
+of reasoning alone covers no text. The reported prompt and cache tokens apply in
+every case.
+
+A video job gets its `error` from `clientFacingVideoJobError` in
+`packages/shared/src/video-job-errors.ts`: in the gateway for the answer to the
+submission, in the worker for every status poll. On a platform key the
+provider's text survives, without `details`, only when a code or a moderation
+block says the request was refused (`platformVideoJobError`); everything else,
+unknown codes and wording included, becomes the neutral text. A provider with
+its own codes needs them mapped there, or its request errors read as neutral.
+The provider's answer stays in `upstreamStatusResponse` and on the log row.
+A submission answer that is already finished with an error is a failed job, even
+if its status says it succeeded (`getFinishedVideoError`). AtlasCloud, Alibaba,
+MiniMax and fal jobs start as `queued` and fail at the first status poll instead.
 
 Generic 4xx wording such as "X is not supported for this model" or
 `unsupported_content_type` stays a client error: users sending wrong requests
@@ -229,6 +261,15 @@ managed OpenAI key (`rotateEveryCall`), whatever its selection strategy; text
 verdicts are cached per chunk in Redis
 (`apps/gateway/src/chat/tools/moderation-cache.ts`),
 keyed by an org-scoped HMAC, never the text.
+
+The env filter, the deciding check and the shadows of a request share one OpenAI
+call per image and its result (`chat/tools/shared-image-moderation.ts`), each on
+its own signal and budget. The deciding check and the shadows share a failure
+too. An image the env filter failed on goes out once more for the checks after
+it: they get `withoutFailedImages(imageModeration)`. Pass the request's
+`imageModeration` to a new check that reads images; never keep it past the
+request. A model fallback hop or follow-up search round is its own chat request
+and moderates again.
 
 ## Logging, streaming, shutdown
 

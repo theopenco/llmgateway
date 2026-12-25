@@ -3,8 +3,7 @@ import { describe, expect, test } from "vitest";
 import {
 	PLATFORM_PROVIDER_ERROR_MESSAGE,
 	PLATFORM_PROVIDER_REJECTION_MESSAGE,
-} from "@llmgateway/shared/provider-errors";
-
+} from "./provider-errors/index.js";
 import { platformVideoJobError } from "./video-job-errors.js";
 
 describe("platformVideoJobError", () => {
@@ -138,6 +137,31 @@ describe("platformVideoJobError", () => {
 		expect(
 			platformVideoJobError({ ...error, code: "9" }, "google-vertex"),
 		).toEqual(neutral);
+	});
+
+	describe("a video prompt refused by Google", () => {
+		const message =
+			"Input blocked: The prompt could not be submitted. The prompt contains sensitive words that violate Google's Generative AI Prohibited Use policy. Try rephrasing the prompt.";
+
+		test.each([undefined, "3", "13", "INTERNAL"])(
+			"keeps its reason with code %s",
+			(code) => {
+				const error = { ...(code && { code }), message };
+				expect(
+					platformVideoJobError(
+						{ ...error, details: { ...error } },
+						"google-vertex",
+					),
+				).toEqual(error);
+			},
+		);
+
+		test.each([
+			{ code: "8", message },
+			{ code: "13", message: "The prompt could not be submitted. Try again." },
+		])("stays neutral for $code: $message", (error) => {
+			expect(platformVideoJobError(error, "google-vertex")).toEqual(neutral);
+		});
 	});
 
 	describe("MiniMax codes", () => {

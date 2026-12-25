@@ -2,11 +2,13 @@ import { Decimal } from "decimal.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { logger } from "@llmgateway/logger";
+import { models } from "@llmgateway/models";
 
 import {
 	calculateCosts,
 	isBilledFailureFinishReason,
 	isRefusalFinishReason,
+	resolveByResolution,
 	shouldBillCancelledRequests,
 	zeroInferenceCosts,
 } from "./costs.js";
@@ -3823,5 +3825,102 @@ describe("Vertex EU regional pricing", () => {
 		);
 		expect(costs.inputCost).toBeCloseTo(0.55);
 		expect(costs.outputCost).toBeCloseTo(2.75);
+	});
+});
+
+describe("image size 512", () => {
+	beforeEach(() => {
+		vi.mocked(mockGetEffectiveDiscount).mockResolvedValue({
+			discount: "0",
+			source: "none",
+		});
+	});
+
+	const imageMappings = models.flatMap((model) =>
+		(model.providers as readonly ProviderModelMapping[])
+			.filter((mapping) => mapping.imageOutputPrice || mapping.perImagePrice)
+			.map((mapping) => ({
+				model: model.id,
+				provider: mapping.providerId,
+				mapping,
+			})),
+	);
+	const hasHalfK = (mapping: ProviderModelMapping) =>
+		mapping.imageOutputTokensByResolution?.["0.5K"] !== undefined;
+	const costOf = (
+		{ model, provider }: { model: string; provider: string },
+		size: string | undefined,
+		reported: number | null = null,
+	) =>
+		calculateCosts(
+			model,
+			provider,
+			null,
+			1000,
+			5000,
+			null,
+			undefined,
+			null,
+			2,
+			size,
+			1,
+			null,
+			undefined,
+			undefined,
+			null,
+			reported,
+			{ allowOutputEstimate: false },
+		);
+
+	it("covers all mappings with a 0.5K tier", () => {
+		expect(
+			imageMappings
+				.filter(({ mapping }) => hasHalfK(mapping))
+				.map(({ model, provider }) => `${provider}/${model}`)
+				.sort(),
+		).toEqual([
+			"google-ai-studio/gemini-3.1-flash-image",
+			"google-ai-studio/gemini-3.1-flash-image-preview",
+			"google-vertex/gemini-3.1-flash-image",
+			"google-vertex/gemini-3.1-flash-image-preview",
+			"quartz/gemini-3.1-flash-image",
+			"quartz/gemini-3.1-flash-image-preview",
+		]);
+	});
+
+	it.each(imageMappings.filter(({ mapping }) => hasHalfK(mapping)))(
+		"costs the same as 0.5K on $provider/$model",
+		async (entry) => {
+			const costs = await costOf(entry, "512");
+			expect(costs.imageOutputTokens).toBe(2 * 747);
+			expect(costs).toEqual(await costOf(entry, "0.5K"));
+			// The provider's report decides.
+			expect((await costOf(entry, "512", 1120)).imageOutputTokens).toBe(1120);
+			// Every other size keeps its own tokens.
+			for (const [size, tokens] of [
+				["1K", 1120],
+				["2K", 1680],
+				["4K", 2520],
+				["512x512", 1120],
+				[undefined, 1120],
+			] as const) {
+				expect((await costOf(entry, size)).imageOutputTokens).toBe(2 * tokens);
+			}
+		},
+	);
+
+	it.each(imageMappings.filter(({ mapping }) => !hasHalfK(mapping)))(
+		"stays an unlisted size on $provider/$model",
+		async (entry) => {
+			expect(await costOf(entry, "512")).toEqual(
+				await costOf(entry, "unlisted"),
+			);
+		},
+	);
+
+	it("prefers a tier a table lists as 512", () => {
+		const table = { "512": 1, "0.5K": 2, default: 3 };
+		expect(resolveByResolution(table, "512")).toBe(1);
+		expect(resolveByResolution({ default: 3 }, "512")).toBe(3);
 	});
 });

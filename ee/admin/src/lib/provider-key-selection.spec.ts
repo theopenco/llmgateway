@@ -1,9 +1,11 @@
 import { describe, expect, test } from "vitest";
 
 import {
+	mergeVisibleOrder,
 	providerKeySelectionPositions,
 	oldKindRuleProviders,
 	providerKeySelectionOrder,
+	reorderVisibleKeys,
 } from "./provider-key-selection";
 
 const key = (
@@ -59,6 +61,59 @@ describe("provider key selection positions", () => {
 			["ent", 3],
 		]);
 	});
+	test("counts the same with dedicated keys hidden, also after a reorder", () => {
+		const everyone = ["default", "enterprise", "plans"];
+		const org = (id: string) => ({ dedicatedOrganizations: [{ id }] });
+		const shared = [
+			{ ...key("no-ent"), audience: ["default", "plans"] },
+			{ ...key("pool-1", "round_robin"), audience: everyone },
+			{ ...key("pool-2", "round_robin"), audience: everyone },
+			{ ...key("last"), audience: everyone },
+		];
+		const all = [
+			{ ...key("org-a"), ...org("a") },
+			shared[0],
+			shared[1],
+			{
+				...key("both"),
+				dedicatedOrganizations: [{ id: "b" }, { id: "a" }],
+			},
+			shared[2],
+			shared[3],
+		];
+		const positions = providerKeySelectionPositions(all);
+		for (const [id, position] of providerKeySelectionPositions(shared)) {
+			expect(positions.get(id), id).toBe(position);
+		}
+		expect(Object.fromEntries(positions)).toEqual({
+			"org-a": 1,
+			"no-ent": 1,
+			"pool-1": "1–2",
+			both: "1–2",
+			"pool-2": "1–2",
+			last: "2–3",
+		});
+		// "last" dragged to the top while the dedicated ones are hidden.
+		const reordered = reorderVisibleKeys(
+			all.map(({ id }) => id),
+			[shared[3], shared[0], shared[1], shared[2]],
+		);
+		expect(reordered).toEqual([
+			"org-a",
+			"last",
+			"no-ent",
+			"both",
+			"pool-1",
+			"pool-2",
+		]);
+		expect(
+			Object.fromEntries(
+				providerKeySelectionPositions(
+					reordered.flatMap((id) => all.filter((entry) => entry.id === id)),
+				),
+			),
+		).toMatchObject({ last: 1, "no-ent": 2, "pool-1": "2–3", "pool-2": "2–3" });
+	});
 	test("counts an unconverted key for the kinds without a key of their own", () => {
 		expect(
 			Array.from(
@@ -100,6 +155,45 @@ describe("provider key selection positions", () => {
 		expect(providersOf(old, listed)).toBe(0);
 		expect(providersOf(listed)).toBe(0);
 		expect(providersOf({ ...old, trafficScope: "internal" })).toBe(0);
+	});
+	test("numbers and pools dedicated keys apart from shared ones", () => {
+		const dedicated = { dedicatedOrganizations: [{ id: "org" }] };
+		const keys = [
+			{ ...key("a", "round_robin"), ...dedicated },
+			{ ...key("b"), dedicatedOrganizations: [] },
+			{ ...key("c", "round_robin"), dedicatedOrganizations: [] },
+			{ ...key("d"), ...dedicated },
+		];
+		expect(Array.from(providerKeySelectionPositions(keys))).toEqual([
+			["a", 1],
+			["b", 1],
+			["c", 2],
+			["d", 2],
+		]);
+		expect(providerKeySelectionOrder(keys).map(({ id }) => id)).toEqual([
+			"a",
+			"b",
+			"c",
+			"d",
+		]);
+	});
+	test("does not pool keys dedicated to different organizations", () => {
+		const a = { id: "org-a" };
+		const b = { id: "org-b" };
+		const keys = [
+			{ ...key("a1", "round_robin"), dedicatedOrganizations: [a] },
+			{ ...key("both1", "round_robin"), dedicatedOrganizations: [a, b] },
+			{ ...key("x"), dedicatedOrganizations: [b] },
+			{ ...key("b1", "round_robin"), dedicatedOrganizations: [b] },
+			{ ...key("both2", "round_robin"), dedicatedOrganizations: [b, a] },
+		];
+		expect(providerKeySelectionOrder(keys).map(({ id }) => id)).toEqual([
+			"a1",
+			"both1",
+			"both2",
+			"x",
+			"b1",
+		]);
 	});
 	test("does not pool round-robin keys that serve different kinds", () => {
 		const keys = [
@@ -252,3 +346,30 @@ function selectionOrderTests() {
 }
 
 describe("provider key selection display order", selectionOrderTests);
+
+describe("merging a reorder of the visible keys", () => {
+	test("keeps hidden keys in their slots and every id in the payload", () => {
+		expect(
+			mergeVisibleOrder(["hidden1", "a", "hidden2", "b", "c"], ["c", "a", "b"]),
+		).toEqual(["hidden1", "c", "hidden2", "a", "b"]);
+	});
+	test("regroups pools without moving a hidden key", () => {
+		const full = ["a", "c", "hidden", "b"];
+		const visible = [
+			key("b"),
+			key("a", "round_robin"),
+			key("c", "round_robin"),
+		];
+		expect(reorderVisibleKeys(full, visible)).toEqual([
+			"b",
+			"a",
+			"hidden",
+			"c",
+		]);
+		const split = [key("a", "round_robin"), key("b"), key("c", "round_robin")];
+		expect(reorderVisibleKeys(full, split)).toEqual(["a", "c", "hidden", "b"]);
+	});
+	test("is the new order when nothing is hidden", () => {
+		expect(mergeVisibleOrder(["a", "b"], ["b", "a"])).toEqual(["b", "a"]);
+	});
+});

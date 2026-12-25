@@ -44,3 +44,52 @@ describe("resolveAirsideModel for a retired catalogue model", () => {
 		);
 	});
 });
+
+describe("resolveAirsideModel for a mapping with a replacement", () => {
+	async function messageFor(model: string, siblings: string[]) {
+		// Listings taken out of service own these providers' pairs.
+		vi.mocked(findAirsidePairsByBareName).mockResolvedValue({
+			listings: [],
+			unlisted: siblings.map((providerId) => ({
+				modelId: "hy4-flash",
+				providerId,
+			})),
+		});
+		const error: unknown = await resolveAirsideModel(model).catch(
+			(caught: unknown) => caught,
+		);
+		expect(error).toBeInstanceOf(HTTPException);
+		expect((error as HTTPException).status).toBe(410);
+		return (error as HTTPException).message;
+	}
+
+	it("names it for a pin whose own listing was taken out of service", async () => {
+		expect(await messageFor("tencent/hy4-flash", ["tencent"])).toBe(
+			'Provider tencent no longer serves model hy4-flash: the mapping has been deactivated. Use "tencent/hy4.1-flash" instead. The older model "hy4-flash" is still available from another provider when requested without a provider prefix.',
+		);
+	});
+
+	it("does not offer the older model once every provider is out of service", async () => {
+		expect(
+			await messageFor("tencent/hy4-flash", [
+				"tencent",
+				"deepinfra",
+				"fireworks",
+			]),
+		).toBe(
+			'Provider tencent no longer serves model hy4-flash: the mapping has been deactivated. Use "tencent/hy4.1-flash" instead.',
+		);
+	});
+
+	it("names it for a pin while another provider's listing is out of service", async () => {
+		expect(await messageFor("tencent/hy4-flash", ["deepinfra"])).toContain(
+			'Use "tencent/hy4.1-flash" instead.',
+		);
+	});
+
+	it("names it without a prefix once no provider serves the model", async () => {
+		expect(await messageFor("hy4-flash", ["deepinfra", "fireworks"])).toBe(
+			'Model hy4-flash has been deactivated and is no longer available. Use "hy4.1-flash" instead.',
+		);
+	});
+});

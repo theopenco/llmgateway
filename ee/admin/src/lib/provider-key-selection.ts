@@ -77,7 +77,9 @@ function servedGroups(
 		return ["internal"];
 	}
 	if (key.dedicatedOrganizations?.length) {
-		return key.dedicatedOrganizations.map(({ id }) => `organization:${id}`);
+		return key.dedicatedOrganizations
+			.map(({ id }) => `organization:${id}`)
+			.sort();
 	}
 	if (key.audience) {
 		return key.audience;
@@ -134,4 +136,26 @@ export function providerKeySelectionOrder<T extends SelectionKey>(
 		emitted.add(scope);
 		return pools.get(scope) ?? [];
 	});
+}
+/** Applies a new order of the visible ids to the full list; hidden ids keep their slots. */
+export function mergeVisibleOrder(
+	fullOrder: readonly string[],
+	visibleOrder: readonly string[],
+): string[] {
+	const visible = new Set(visibleOrder);
+	const next = visibleOrder.values();
+	return fullOrder.map((id) =>
+		visible.has(id) ? (next.next().value ?? id) : id,
+	);
+}
+/** The full order to save after reordering the visible keys: pools regrouped, hidden ids in their slots. */
+export function reorderVisibleKeys<T extends SelectionKey>(
+	fullOrder: readonly string[],
+	visibleKeys: readonly T[],
+	isEligible: (key: T) => boolean = () => true,
+): string[] {
+	return mergeVisibleOrder(
+		fullOrder,
+		providerKeySelectionOrder(visibleKeys, isEligible).map(({ id }) => id),
+	);
 }

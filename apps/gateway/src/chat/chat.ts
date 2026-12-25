@@ -3,7 +3,7 @@ import { HTTPException } from "hono/http-exception";
 
 import { detectCodingAgentFromUserAgent } from "@/chat/tools/detect-coding-agent.js";
 import {
-	extractSseEventData,
+	sseFrameData,
 	createSseLineNormalizer,
 	getStreamError,
 } from "@/chat/tools/extract-sse-event-data.js";
@@ -51,7 +51,11 @@ import {
 	type CustomModel,
 	type ManagedProviderAvailability,
 } from "@/lib/cached-queries.js";
-import { raceClientAbort, readErrorBody } from "@/lib/client-abort.js";
+import {
+	raceClientAbort,
+	raceStreamRead,
+	readErrorBody,
+} from "@/lib/client-abort.js";
 import { logGatewayClientError } from "@/lib/client-error-log.js";
 import {
 	isCodingModel,
@@ -127,7 +131,7 @@ import {
 	calculateDataStorageCost,
 	errorFinishReasonDetails,
 	getUnifiedFinishReason,
-	holdWalletCost,
+	holdWalletCostEarly,
 	isContentFilterFinishReason,
 	isLengthLimitFinishReason,
 	insertLog as _insertLog,
@@ -148,6 +152,13 @@ import {
 	applyPromptReference,
 	promptResponseHeaders,
 } from "@/lib/prompt-template.js";
+import {
+	PLATFORM_PROVIDER_ERROR_MESSAGE,
+	hiddenErrorFields,
+	platformEmbeddedErrorMessage,
+	platformErrorMessage,
+	streamErrorBody,
+} from "@/lib/provider-account-errors.js";
 import {
 	excludeRateLimitedProviderKeys,
 	getRateLimitedProviderKeyIds,
@@ -345,14 +356,15 @@ import {
 	isChatPlanModelAllowed,
 	isRecognizedCodingAgent,
 	normalizeSourceToAgentId,
-	isContentFilterErrorText,
 } from "@llmgateway/shared";
 import { getClientIpFromRequest } from "@llmgateway/shared/client-ip";
+import { isOwnMessage } from "@llmgateway/shared/customer-log";
 import {
 	graphUsesClassifier,
 	parseCustomDynamicRouteModelRef,
 } from "@llmgateway/shared/dynamic-route";
 import { parsePromptModelReference } from "@llmgateway/shared/prompt-template";
+import { classifyMinimaxError } from "@llmgateway/shared/provider-errors";
 import {
 	applyRoutingPreference,
 	type ResolvedRoutingConfig,
@@ -453,6 +465,7 @@ import {
 	startImageSafetyScan,
 	type StartedImageSafetyScan,
 } from "./tools/image-safety.js";
+import { inferStreamingErrorStatusCode } from "./tools/infer-streaming-error-status-code.js";
 import {
 	addInternalWebSearchCost,
 	buildWebSearchQuery,
@@ -495,7 +508,11 @@ import {
 	normalizeStreamingError,
 } from "./tools/normalize-streaming-error.js";
 import { toOpenAiAnnotations } from "./tools/openai-annotations.js";
-import { buildOpenAIContentFilterImageInputs } from "./tools/openai-content-filter.js";
+import {
+	buildOpenAIContentFilterImageInputs,
+	createOpenAIImageModeration,
+	withoutFailedImages,
+} from "./tools/openai-content-filter.js";
 import { readAwsEventStream } from "./tools/parse-aws-eventstream.js";
 import { parseModelInput } from "./tools/parse-model-input.js";
 import { parseProviderResponse } from "./tools/parse-provider-response.js";
@@ -1544,13 +1561,23 @@ const CODING_PLAN_CACHED_INPUT_FILTER_REASON =
 const SMART_ROUTING_MEDIUM_EFFORT_MIN_MAX_TOKENS = 8192;
 const SMART_ROUTING_HIGH_EFFORT_MIN_MAX_TOKENS = 16384;
 
-// Responses `response.created` echoes the request's tools and instructions, so
-// the peek must hold more than one small event.
-const IMMEDIATE_STREAM_ERROR_PEEK_LIMIT = 256 * 1024;
+// Most bytes held per stream while waiting for output, plus one network chunk.
+// An unfinished event also exists as decoded text, so memory peaks at a few
+// times this. Responses lifecycle events echo the request's tools and
+// instructions, so several large events must fit.
+const IMMEDIATE_STREAM_ERROR_PEEK_LIMIT = 4 * 1024 * 1024;
+
+// An unfinished frame past this size that starts another `data:` line is a
+// stream without blank-line separators, which only the stream parser can split.
+const UNSEPARATED_FRAME_LIMIT = 256 * 1024;
+
+// Past this size a held response counts as started when the client leaves.
+const OPENING_EVENTS_LIMIT = 256 * 1024;
 
 // Lifecycle events providers send before any output. An error right after them
 // (e.g. an Azure 429 at sequence_number 1) is still retryable.
 const STREAM_PREAMBLE_EVENT_TYPES = new Set([
+	"response.queued",
 	"response.created",
 	"response.in_progress",
 	"message_start",
@@ -1571,99 +1598,144 @@ function findLastStreamingToolCall<T>(
 	return null;
 }
 
-function isStreamPreambleEvent(parsedEvent: unknown): boolean {
-	return (
-		!!parsedEvent &&
+function streamEventType(parsedEvent: unknown): string | undefined {
+	return !!parsedEvent &&
 		typeof parsedEvent === "object" &&
 		"type" in parsedEvent &&
-		typeof parsedEvent.type === "string" &&
-		STREAM_PREAMBLE_EVENT_TYPES.has(parsedEvent.type)
-	);
+		typeof parsedEvent.type === "string"
+		? parsedEvent.type
+		: undefined;
 }
 
-function inferStreamingErrorStatusCode(
-	openAiCompatibleStreamError: Record<string, unknown>,
-	errorResponseText: string,
-): number {
-	if (typeof openAiCompatibleStreamError.status_code === "number") {
-		return openAiCompatibleStreamError.status_code;
-	}
-	if (typeof openAiCompatibleStreamError.status === "number") {
-		return openAiCompatibleStreamError.status;
-	}
-	// Google-style (google.rpc) error payloads carry the HTTP status as a
-	// numeric `code` (e.g. {"code": 503, "status": "UNAVAILABLE"}). Only trust
-	// it in the HTTP error range: other providers use numeric `code` for
-	// internal error catalogues.
-	if (
-		typeof openAiCompatibleStreamError.code === "number" &&
-		openAiCompatibleStreamError.code >= 400 &&
-		openAiCompatibleStreamError.code <= 599
-	) {
-		return openAiCompatibleStreamError.code;
-	}
+function isStreamPreambleEvent(parsedEvent: unknown): boolean {
+	return STREAM_PREAMBLE_EVENT_TYPES.has(streamEventType(parsedEvent) ?? "");
+}
 
-	const errorType =
-		typeof openAiCompatibleStreamError.type === "string"
-			? openAiCompatibleStreamError.type.toLowerCase()
-			: "";
-	const errorCode =
-		typeof openAiCompatibleStreamError.code === "string"
-			? openAiCompatibleStreamError.code.toLowerCase()
-			: "";
-	const errorMessage =
-		typeof openAiCompatibleStreamError.message === "string"
-			? openAiCompatibleStreamError.message.toLowerCase()
-			: "";
-	const errorText = errorResponseText.toLowerCase();
-	if (errorCode === "server_error" || errorType === "server_error") {
-		return 500;
-	}
+const hiddenStreamEventSchema = z.object({
+	type: z.string(),
+	item: z
+		.object({ type: z.string(), encrypted_content: z.unknown().optional() })
+		.optional(),
+	part: z.object({ text: z.string().optional() }).optional(),
+	content_block: z.object({ type: z.string() }).optional(),
+});
 
-	if (
-		errorType === "authentication_error" ||
-		errorCode === "invalid_api_key" ||
-		errorMessage.includes("invalid api key") ||
-		errorMessage.includes("incorrect api key")
-	) {
-		return 401;
+/**
+ * Events that open a block or close an empty one. transformStreamingToOpenai
+ * gives the client nothing readable for them, so an error after them is still
+ * retryable. A finished reasoning item with encrypted content is output: the
+ * client gets that payload.
+ */
+function isHiddenStreamEvent(parsedEvent: unknown): boolean {
+	const event = hiddenStreamEventSchema.safeParse(parsedEvent).data;
+	switch (event?.type) {
+		case "response.output_item.added":
+			return event.item?.type === "reasoning";
+		case "response.output_item.done":
+			return event.item?.type === "reasoning" && !event.item.encrypted_content;
+		case "response.reasoning_summary_part.added":
+			return !event.part?.text;
+		// Text these close was sent by its own delta, which released the stream.
+		case "response.reasoning_summary_text.done":
+		case "response.reasoning_summary_part.done":
+		case "response.reasoning_text.done":
+		case "content_block_stop":
+			return true;
+		case "content_block_start":
+			return (
+				event.content_block?.type === "thinking" ||
+				event.content_block?.type === "text"
+			);
+		default:
+			return false;
 	}
-	if (errorType === "permission_error" || errorCode === "forbidden") {
-		return 403;
-	}
-	if (
-		errorType === "rate_limit_error" ||
-		errorCode === "rate_limit_exceeded" ||
-		errorMessage.includes("rate limit") ||
-		errorText.includes("rate limit")
-	) {
-		return 429;
-	}
-	if (
-		errorCode === "model_not_found" ||
-		errorMessage.includes("does not exist") ||
-		errorMessage.includes("not found") ||
-		errorText.includes("model_not_found")
-	) {
-		return 404;
-	}
-	if (
-		errorType === "content_filter" ||
-		errorCode === "content_filter" ||
-		isContentFilterErrorText(errorText) ||
-		errorText.includes("content violates usage guidelines")
-	) {
-		return 400;
-	}
-	if (
-		errorType === "invalid_request_error" ||
-		errorType === "invalid_request" ||
-		errorType === "invalid_argument"
-	) {
-		return 400;
-	}
+}
 
-	return 500;
+const minimaxErrorSchema = z.object({ status_code: z.number() });
+
+/**
+ * Some providers report a failure in a field of an HTTP 200 answer or of a
+ * stream chunk, which then passes through. On a platform key its text becomes
+ * the neutral one. Returns a copy: the log row keeps the provider's answer.
+ */
+function hideProviderErrorFields<T extends object>(
+	answer: T,
+	context: {
+		provider: string;
+		credentialSource: RoutingCredentialSource;
+		request: unknown;
+	},
+): T {
+	const { credentialSource } = context;
+	if (credentialSource === "byok") {
+		return answer;
+	}
+	const hide = <U>(part: U): U => {
+		if (!part || typeof part !== "object" || !("error" in part)) {
+			return part;
+		}
+		const { error } = part;
+		if (!error) {
+			return part;
+		}
+		const isObject = typeof error === "object";
+		const details: Record<string, unknown> = isObject
+			? { ...error }
+			: { message: String(error) };
+		const responseText = JSON.stringify({ error });
+		const message = platformEmbeddedErrorMessage({
+			error: details,
+			responseText,
+			...context,
+		});
+		if (!message) {
+			return part;
+		}
+		const {
+			code,
+			param,
+			details: kept,
+		} = hiddenErrorFields({
+			message,
+			error: details,
+			...context,
+		});
+		return {
+			...part,
+			error: isObject
+				? {
+						message,
+						type: "upstream_error",
+						code: code ?? "upstream_error",
+						...(param && { param }),
+						...(kept && { details: kept }),
+					}
+				: message,
+		};
+	};
+	let result = hide(answer);
+	if (
+		"choices" in result &&
+		Array.isArray(result.choices) &&
+		result.choices.some((choice) => choice?.error)
+	) {
+		result = { ...result, choices: result.choices.map(hide) };
+	}
+	if ("base_resp" in result) {
+		const code = minimaxErrorSchema.safeParse(result.base_resp).data
+			?.status_code;
+		if (code && !classifyMinimaxError(code).aboutRequest) {
+			result = {
+				...result,
+				// 1000 is MiniMax's code for an unknown error.
+				base_resp: {
+					status_code: 1000,
+					status_msg: PLATFORM_PROVIDER_ERROR_MESSAGE,
+				},
+			};
+		}
+	}
+	return result;
 }
 
 function isEmptyCompletion(
@@ -1692,11 +1764,21 @@ interface ProviderStreamTiming {
 	backpressured?: boolean;
 }
 
+/** What one attempt holds back, for a client that leaves in the meantime. */
+interface HeldStream {
+	chunks: Uint8Array[];
+	/** Usage or a started response is held: a cancel bills from these events. */
+	started: boolean;
+	reader?: ReadableStreamDefaultReader<Uint8Array>;
+}
+
 export async function inspectImmediateStreamingProviderError(
 	response: Response,
 	provider: Provider,
 	timing?: ProviderStreamTiming,
 	rejectEmptyStream = false,
+	onBlockStart?: () => void,
+	held: HeldStream = { chunks: [], started: false },
 ): Promise<
 	| {
 			response: Response;
@@ -1736,41 +1818,49 @@ export async function inspectImmediateStreamingProviderError(
 	}
 
 	const reader = response.body.getReader();
+	held.reader = reader;
 	const decoder = new TextDecoder();
-	const replayChunks: Uint8Array[] = [];
-	let peekBuffer = "";
+	const normalizeChunk = createSseLineNormalizer();
+	const replayChunks = held.chunks;
+	let heldBytes = 0;
+	// Text of the frame still being received, kept in parts so a large event is
+	// joined once instead of on every chunk.
+	let frameParts: string[] = [];
+	let frameLength = 0;
+	let frameTail = "";
+	let blockStarted = false;
 	// Model chains only: a stream that ends with nothing but lifecycle events,
 	// keepalives or [DONE] produced no output, so the next model can serve it.
-	const emptyStream = () => {
+	let onlyLifecycle = true;
+	const isLifecycleFrame = (frame: string) => {
 		if (
-			peekBuffer
-				.split(/[\r\n]/)
+			frame
+				.split("\n")
 				.some(
 					(line) => line.trim() && !/^(?:data:|event:|id:|retry:|:)/.test(line),
 				)
 		) {
 			return false;
 		}
-		return extractSseEventData(peekBuffer + "\n\n").every((data) => {
-			if (data === "[DONE]") {
-				return true;
-			}
-			try {
-				const event: unknown = JSON.parse(data);
-				return !getStreamError(event) && isStreamPreambleEvent(event);
-			} catch {
-				return false;
-			}
-		});
+		const data = sseFrameData(frame);
+		if (!data || data === "[DONE]") {
+			return true;
+		}
+		try {
+			const event: unknown = JSON.parse(data);
+			return !getStreamError(event) && isStreamPreambleEvent(event);
+		} catch {
+			return false;
+		}
 	};
 
 	try {
-		peek: while (peekBuffer.length < IMMEDIATE_STREAM_ERROR_PEEK_LIMIT) {
+		peek: while (heldBytes < IMMEDIATE_STREAM_ERROR_PEEK_LIMIT) {
 			const { done, value } = await reader.read();
 			if (done) {
 				if (rejectEmptyStream) {
-					peekBuffer += decoder.decode();
-					if (emptyStream()) {
+					const rest = frameParts.join("") + normalizeChunk(decoder.decode());
+					if (onlyLifecycle && rest.split("\n\n").every(isLifecycleFrame)) {
 						return missingBody();
 					}
 				}
@@ -1779,12 +1869,39 @@ export async function inspectImmediateStreamingProviderError(
 
 			timing?.arrivals.set(value, Date.now());
 			replayChunks.push(value);
-			peekBuffer += decoder.decode(value, { stream: true });
+			heldBytes += value.byteLength;
+			held.started ||= heldBytes >= OPENING_EVENTS_LIMIT;
+			const text = normalizeChunk(decoder.decode(value, { stream: true }));
+			frameParts.push(text);
+			frameLength += text.length;
+			const recent = frameTail + text;
+			if (!recent.includes("\n\n")) {
+				if (
+					frameLength > UNSEPARATED_FRAME_LIMIT &&
+					recent.includes("\ndata:")
+				) {
+					break;
+				}
+				frameTail = recent.slice(-5);
+				continue;
+			}
+			const frames = frameParts.join("").split("\n\n");
+			const rest = frames.pop() ?? "";
+			frameParts = [rest];
+			frameLength = rest.length;
+			frameTail = rest.slice(-5);
 
 			let parsedEvent: unknown = null;
 			let openAiCompatibleStreamError: Record<string, unknown> | null = null;
-			for (const eventData of extractSseEventData(peekBuffer)) {
-				if (rejectEmptyStream && eventData === "[DONE]" && emptyStream()) {
+			for (const frame of frames) {
+				if (rejectEmptyStream) {
+					onlyLifecycle &&= isLifecycleFrame(frame);
+				}
+				const eventData = sseFrameData(frame);
+				if (!eventData) {
+					continue;
+				}
+				if (rejectEmptyStream && eventData === "[DONE]" && onlyLifecycle) {
 					await reader.cancel();
 					return missingBody();
 				}
@@ -1798,9 +1915,20 @@ export async function inspectImmediateStreamingProviderError(
 				if (openAiCompatibleStreamError) {
 					break;
 				}
+				if (isStreamPreambleEvent(parsedEvent)) {
+					held.started ||=
+						streamEventType(parsedEvent) === "response.queued" ||
+						extractTokenUsage(parsedEvent, provider).promptTokens !== null;
+					continue;
+				}
 				// Output has started; anything later is a mid-stream error.
-				if (!isStreamPreambleEvent(parsedEvent)) {
+				if (!isHiddenStreamEvent(parsedEvent)) {
 					break peek;
+				}
+				if (!blockStarted) {
+					blockStarted = true;
+					held.started = true;
+					onBlockStart?.();
 				}
 			}
 
@@ -1817,6 +1945,14 @@ export async function inspectImmediateStreamingProviderError(
 				inferredStatusCode,
 				errorResponseText,
 			);
+			// No retry helps these, and the mid-stream path owns their response
+			// and billing once the provider has started working.
+			if (
+				blockStarted &&
+				(errorType === "content_filter" || errorType === "client_error")
+			) {
+				break;
+			}
 			const blockedSafetyIdentifier =
 				hasBlockedSafetyIdentifierError(errorResponseText);
 			const errorMessage = blockedSafetyIdentifier
@@ -1861,14 +1997,15 @@ export async function inspectImmediateStreamingProviderError(
 			// Ignore cancellation errors - the response body is no longer needed.
 		}
 
+		const timedOut = isTimeoutError(error);
 		return {
 			response,
 			immediateError: {
-				errorCode: "stream_read_error",
+				errorCode: timedOut ? "timeout" : "stream_read_error",
 				errorMessage:
 					error instanceof Error ? error.message : String(error ?? ""),
 				errorResponseText: "",
-				errorType: "upstream_error",
+				errorType: timedOut ? "upstream_timeout" : "upstream_error",
 				inferredStatusCode: 502,
 				statusText: "stream_read_error",
 			},
@@ -1879,6 +2016,33 @@ export async function inspectImmediateStreamingProviderError(
 		response: replayProviderResponse(response, reader, replayChunks, timing),
 		immediateError: null,
 	};
+}
+
+/** The held part of a stream whose client left, ending in the abort. */
+function replayCanceledResponse(response: Response, chunks: Uint8Array[]) {
+	const remaining = chunks.values();
+	return new Response(
+		new ReadableStream<Uint8Array>(
+			{
+				pull(controller) {
+					const next = remaining.next();
+					if (next.done) {
+						controller.error(
+							new DOMException("This operation was aborted", "AbortError"),
+						);
+					} else {
+						controller.enqueue(next.value);
+					}
+				},
+			},
+			{ highWaterMark: 0 },
+		),
+		{
+			status: response.status,
+			statusText: response.statusText,
+			headers: new Headers(response.headers),
+		},
+	);
 }
 
 function replayProviderResponse(
@@ -6543,6 +6707,9 @@ chat.openapi(completions, async (c) => {
 		webSearchLoopRound?.followUp && imageSafetyActive
 			? async () => false
 			: imageSafetyScan?.imagesCleared;
+	// One moderation call per image, whichever filter or check reads it. Only an
+	// image the env filter failed on goes out again.
+	const imageModeration = createOpenAIImageModeration();
 	const envFilterClassifier: ContentFilterClassifier | null =
 		contentFilterMethod === "keywords" ? null : contentFilterMethod;
 	const envContentFilterResult: ContentFilterCheckResult | null =
@@ -6560,6 +6727,7 @@ chat.openapi(completions, async (c) => {
 						imagesAllowed: openAiContentFilterAllowed,
 						openaiScope: "full",
 						imagesCleared,
+						imageModeration,
 					},
 				)
 			: null;
@@ -8825,6 +8993,7 @@ chat.openapi(completions, async (c) => {
 			// The env filter never saw the markup image.
 			existing: image_config?.markup ? null : envContentFilterResult,
 			imagesCleared,
+			imageModeration: withoutFailedImages(imageModeration),
 			origin: {
 				endpoint: "chat",
 				model: usedInternalModel,
@@ -8947,7 +9116,7 @@ chat.openapi(completions, async (c) => {
 		}
 		const id = logData.id ?? shortid();
 		logData = { ...logData, id };
-		await holdWalletCost(logData, id);
+		await holdWalletCostEarly(logData, id);
 		// Never hold the response for a background evaluation: publish the row
 		// once it settles.
 		const deferredWrite = Promise.all([
@@ -11698,6 +11867,8 @@ chat.openapi(completions, async (c) => {
 					let immediateError: Awaited<
 						ReturnType<typeof inspectImmediateStreamingProviderError>
 					>["immediateError"] = null;
+					// Per attempt, so a failed one never reaches a later bill.
+					const held: HeldStream = { chunks: [], started: false };
 					perAttemptStartTime = Date.now();
 					try {
 						// Clear any tier served by a previous attempt so a fallback
@@ -11816,15 +11987,30 @@ chat.openapi(completions, async (c) => {
 									transportProvider,
 									streamTiming,
 									!!modelChain,
+									// Reasoning can take minutes: commit the headers so
+									// keepalives flow. Only this model's keys and
+									// providers can still take over.
+									() => modelChain?.commitStream?.(),
+									held,
 								),
 							);
 							res = inspected.response;
 							immediateError = inspected.immediateError;
 						}
 					} catch (error) {
+						const heldResponse = res;
 						res = undefined;
 						c.req.raw.signal.removeEventListener("abort", onAbort);
 						if (clientDisconnected()) {
+							// Close the connection even if fetch missed the abort.
+							held.reader?.cancel().catch(() => {
+								// The abort has already ended the body.
+							});
+							if (heldResponse && held.started) {
+								// Parse what is held so the cancel bills reported usage.
+								res = replayCanceledResponse(heldResponse, held.chunks);
+								break;
+							}
 							await respondCanceledStreaming();
 							return;
 						}
@@ -12023,6 +12209,7 @@ chat.openapi(completions, async (c) => {
 											usedProvider,
 											"Upstream provider timeout",
 											errorMessage,
+											currentCredentialSource(),
 										),
 										type: "upstream_timeout",
 										code: "timeout",
@@ -12254,6 +12441,7 @@ chat.openapi(completions, async (c) => {
 											usedProvider,
 											"Failed to connect to provider",
 											errorMessage,
+											currentCredentialSource(),
 										),
 										type: "upstream_error",
 										code: "fetch_failed",
@@ -12642,6 +12830,8 @@ chat.openapi(completions, async (c) => {
 									requestedProvider,
 									requestedModel: initialRequestedModel,
 									usedInternalModel,
+									credentialSource: currentCredentialSource(),
+									request: rawBody,
 								});
 							} else {
 								const clientPayload = buildUpstreamErrorClientPayload(
@@ -12650,13 +12840,18 @@ chat.openapi(completions, async (c) => {
 									res.statusText,
 									errorResponseText,
 								);
+								const platformMessage = platformErrorMessage({
+									finishReason,
+									responseText: errorResponseText,
+									credentialSource: currentCredentialSource(),
+								});
 								errorData = {
 									error: {
-										message: clientPayload.message,
+										message: platformMessage ?? clientPayload.message,
 										type: finishReason,
 										param: null,
 										code: finishReason,
-										responseText: clientPayload.responseText,
+										responseText: platformMessage ?? clientPayload.responseText,
 										...reroutedPinError(),
 									},
 								};
@@ -12704,6 +12899,9 @@ chat.openapi(completions, async (c) => {
 							inferredStatusCode,
 							statusText,
 						} = immediateError;
+						// Logs and the model chain treat a timeout as a provider failure.
+						const failureReason =
+							errorType === "upstream_timeout" ? "upstream_error" : errorType;
 
 						if (hasBlockedSafetyIdentifierError(errorResponseText)) {
 							reportBlockedSafetyIdentifier({
@@ -12804,7 +13002,7 @@ chat.openapi(completions, async (c) => {
 							!(await consumeProviderRateLimit(usedProvider, false))
 								.rateLimited;
 						const chainAdvance = advancesModelChain({
-							type: errorType,
+							type: failureReason,
 							status: inferredStatusCode,
 							text: errorResponseText,
 							streamCode: errorCode,
@@ -12870,7 +13068,7 @@ chat.openapi(completions, async (c) => {
 							responseSize: errorResponseText.length,
 							content: null,
 							reasoningContent: null,
-							finishReason: errorType,
+							finishReason: failureReason,
 							promptTokens: null,
 							completionTokens: null,
 							totalTokens: null,
@@ -12885,7 +13083,8 @@ chat.openapi(completions, async (c) => {
 									: {
 											statusCode: inferredStatusCode,
 											statusText,
-											responseText: errorResponseText,
+											// No body when the connection failed: keep its error.
+											responseText: errorResponseText || errorMessage,
 										},
 							cachedInputCost: null,
 							requestCost: null,
@@ -12943,7 +13142,6 @@ chat.openapi(completions, async (c) => {
 						}
 
 						{
-							const redactStreamError = shouldRedactProviderError(usedProvider);
 							await writeSSEAndCache({
 								event: "error",
 								data: JSON.stringify({
@@ -12957,21 +13155,16 @@ chat.openapi(completions, async (c) => {
 													usedInternalModel,
 												}).error
 											: {
-													message: redactStreamError
-														? redactedProviderErrorText(inferredStatusCode)
-														: errorMessage,
-													type: errorType,
-													// The provider-supplied error code can carry arbitrary
-													// vendor strings, so replace it with the gateway-derived
-													// error type for stealth providers.
-													code: redactStreamError ? errorType : errorCode,
-													param: null,
-													responseText: redactStreamError
-														? redactedProviderErrorText(inferredStatusCode)
-														: errorResponseText,
-													// Anthropic's machine-readable detail (e.g.
-													// `error_code`), kept like on an HTTP-level error.
-													...(!redactStreamError && {
+													...streamErrorBody({
+														provider: usedProvider,
+														credentialSource: currentCredentialSource(),
+														statusCode: inferredStatusCode,
+														errorType,
+														message: errorMessage,
+														code: errorCode,
+														providerType: statusText,
+														request: rawBody,
+														responseText: errorResponseText,
 														details:
 															extractAnthropicErrorDetailsFromJson(
 																errorResponseText,
@@ -13223,7 +13416,14 @@ chat.openapi(completions, async (c) => {
 
 				try {
 					while (true) {
-						const { done, value } = await reader.read();
+						// Events that already arrived are still read after an abort.
+						const { done, value } = await raceStreamRead<
+							Awaited<ReturnType<typeof reader.read>>
+						>(
+							reader.read(),
+							c.req.raw.signal,
+							requestCanBeCanceled ? controller : undefined,
+						);
 						if (done) {
 							break;
 						}
@@ -13805,8 +14005,6 @@ chat.openapi(completions, async (c) => {
 											},
 										};
 
-										const redactStreamError =
-											shouldRedactProviderError(usedProvider);
 										await writeSSEAndCache({
 											event: "error",
 											data: JSON.stringify({
@@ -13817,24 +14015,18 @@ chat.openapi(completions, async (c) => {
 															requestedModel: initialRequestedModel,
 															usedInternalModel,
 														}).error
-													: {
-															message: redactStreamError
-																? redactedProviderErrorText(inferredStatusCode)
-																: errorMessage,
-															type: errorType,
-															// The provider-supplied error code can carry arbitrary
-															// vendor strings, so replace it with the gateway-derived
-															// error type for stealth providers.
-															code: redactStreamError ? errorType : errorCode,
-															param:
-																!redactStreamError &&
-																"param" in openAiCompatibleStreamError
-																	? (openAiCompatibleStreamError.param ?? null)
-																	: null,
-															responseText: redactStreamError
-																? redactedProviderErrorText(inferredStatusCode)
-																: errorResponseText,
-														},
+													: streamErrorBody({
+															provider: usedProvider,
+															credentialSource: currentCredentialSource(),
+															statusCode: inferredStatusCode,
+															errorType,
+															message: errorMessage,
+															code: errorCode,
+															providerType: openAiCompatibleStreamError.type,
+															request: rawBody,
+															param: openAiCompatibleStreamError.param,
+															responseText: errorResponseText,
+														}),
 											}),
 											id: String(eventId++),
 										});
@@ -13874,13 +14066,16 @@ chat.openapi(completions, async (c) => {
 									await writeSSEAndCache({
 										event: "error",
 										data: JSON.stringify({
-											error: {
+											error: streamErrorBody({
+												provider: usedProvider,
+												credentialSource: currentCredentialSource(),
+												statusCode: awsBedrockStreamError.statusCode,
+												errorType,
 												message: awsBedrockStreamError.message,
-												type: errorType,
 												code: awsBedrockStreamError.eventType,
-												param: null,
 												responseText: awsBedrockStreamError.responseText,
-											},
+												request: rawBody,
+											}),
 										}),
 										id: String(eventId++),
 									});
@@ -13913,7 +14108,7 @@ chat.openapi(completions, async (c) => {
 									failedChoiceIndices,
 								);
 								// Transform streaming responses to OpenAI format for all providers
-								const transformedData = transformStreamingToOpenai(
+								let transformedData = transformStreamingToOpenai(
 									streamFormatProvider,
 									usedModelFormatted,
 									data,
@@ -13964,6 +14159,11 @@ chat.openapi(completions, async (c) => {
 									searchStart = eventEnd;
 									continue;
 								}
+								transformedData = hideProviderErrorFields(transformedData, {
+									provider: usedProvider,
+									credentialSource: currentCredentialSource(),
+									request: rawBody,
+								});
 
 								// Text block boundaries, citations and web search/fetch
 								// blocks only matter to the /v1/messages layer that rebuilds
@@ -14763,6 +14963,7 @@ chat.openapi(completions, async (c) => {
 											usedProvider,
 											"Upstream provider timeout",
 											errorMessage,
+											currentCredentialSource(),
 										),
 										type: "upstream_timeout",
 										param: null,
@@ -14811,6 +15012,10 @@ chat.openapi(completions, async (c) => {
 							// the client SSE, matching the sibling redaction at
 							// chat.ts:8335 / chat.ts:9254. The internal log stays raw.
 							redact: shouldRedactProviderError(usedProvider),
+							platformKey: currentCredentialSource() === "platform",
+							fullBuffer:
+								currentCredentialSource() === "platform" ? buffer : undefined,
+							request: rawBody,
 						});
 
 						const upstreamReadErrorMeta = {
@@ -15072,27 +15277,56 @@ chat.openapi(completions, async (c) => {
 						};
 						finishReason = "upstream_error";
 
-						// A stealth provider's raw error tail (and vocabulary) must not
-						// reach the client; the unredacted payload above still feeds the
-						// internal-only log columns.
-						const redactTruncationError =
-							shouldRedactProviderError(usedProvider);
+						// The raw error tail (and vocabulary) of a stealth provider, or of
+						// any provider on a platform key, must not reach the client; the
+						// unredacted payload above still feeds the log row.
+						const onPlatformKey = currentCredentialSource() === "platform";
+						const platformText = trailingUpstreamError
+							? platformEmbeddedErrorMessage({
+									provider: usedProvider,
+									error: trailingUpstreamError,
+									// Unlike the logged text not cut, as the message is not.
+									responseText: buffer,
+									credentialSource: currentCredentialSource(),
+									request: rawBody,
+								})
+							: PLATFORM_PROVIDER_ERROR_MESSAGE;
+						const hiddenText =
+							onPlatformKey && platformText
+								? platformText
+								: shouldRedactProviderError(usedProvider)
+									? redactedProviderErrorText(statusCode)
+									: null;
+						const kept = hiddenErrorFields({
+							message: hiddenText ?? "",
+							provider: usedProvider,
+							error: trailingUpstreamError && {
+								...trailingUpstreamError,
+								code: errorCode,
+							},
+							request: rawBody,
+						});
 						try {
 							await writeSSEAndCache({
 								event: "error",
 								data: JSON.stringify({
 									error: {
-										message: redactTruncationError
-											? redactedProviderErrorText(statusCode)
-											: errorMessage,
+										// Without a trailing error or a rest of the stream the
+										// texts are the gateway's own.
+										message:
+											hiddenText && (!onPlatformKey || trailingUpstreamError)
+												? hiddenText
+												: errorMessage,
 										type: "upstream_error",
-										code: redactTruncationError
-											? "stream_truncated"
+										code: hiddenText
+											? (kept.code ?? "stream_truncated")
 											: errorCode,
-										param: null,
-										responseText: redactTruncationError
-											? redactedProviderErrorText(statusCode)
-											: responseText,
+										param: kept.param,
+										responseText:
+											hiddenText && (!onPlatformKey || hasBufferedNonWhitespace)
+												? hiddenText
+												: responseText,
+										...(kept.details && { details: kept.details }),
 									},
 								}),
 								id: String(eventId++),
@@ -16683,6 +16917,7 @@ chat.openapi(completions, async (c) => {
 								? "Upstream provider timeout"
 								: "Failed to connect to provider",
 							errorMessage,
+							currentCredentialSource(),
 						),
 						type: isTimeoutFetchError ? "upstream_timeout" : "upstream_error",
 						param: null,
@@ -17118,6 +17353,8 @@ chat.openapi(completions, async (c) => {
 						requestedProvider,
 						requestedModel: initialRequestedModel,
 						usedInternalModel,
+						credentialSource: currentCredentialSource(),
+						request: rawBody,
 					}),
 					res.status as 400,
 				);
@@ -17131,10 +17368,15 @@ chat.openapi(completions, async (c) => {
 					res.statusText,
 					errorResponseText,
 				);
+				const platformMessage = platformErrorMessage({
+					finishReason,
+					responseText: errorResponseText,
+					credentialSource: currentCredentialSource(),
+				});
 				return c.json(
 					{
 						error: {
-							message: clientPayload.message,
+							message: platformMessage ?? clientPayload.message,
 							type: finishReason,
 							param: null,
 							code: finishReason,
@@ -17142,7 +17384,7 @@ chat.openapi(completions, async (c) => {
 							usedProvider,
 							requestedModel: initialRequestedModel,
 							usedInternalModel,
-							responseText: clientPayload.responseText,
+							responseText: platformMessage ?? clientPayload.responseText,
 							...reroutedPinError(),
 						},
 					},
@@ -17362,13 +17604,33 @@ chat.openapi(completions, async (c) => {
 					code: collapsed.error.code,
 					message: collapsed.error.message,
 				});
+				const imageError = { ...collapsed.error };
+				const platformMessage = isOwnMessage(502, imageError.message)
+					? null
+					: platformEmbeddedErrorMessage({
+							provider: usedProvider,
+							error: imageError,
+							responseText: sseErrorText,
+							credentialSource: currentCredentialSource(),
+							request: rawBody,
+						});
+				const kept = hiddenErrorFields({
+					message: platformMessage ?? "",
+					provider: usedProvider,
+					error: imageError,
+					request: rawBody,
+				});
 				return c.json(
 					{
 						error: {
-							message: collapsed.error.message,
-							type: collapsed.error.type ?? "upstream_error",
+							message: platformMessage ?? imageError.message,
+							type: platformMessage
+								? "upstream_error"
+								: (imageError.type ?? "upstream_error"),
 							param: null,
-							code: collapsed.error.code ?? "upstream_error",
+							code: platformMessage
+								? (kept.code ?? "upstream_error")
+								: (imageError.code ?? "upstream_error"),
 							requestedProvider,
 							usedProvider,
 							requestedModel: initialRequestedModel,
@@ -17580,6 +17842,7 @@ chat.openapi(completions, async (c) => {
 								? "Upstream provider timeout"
 								: "Failed to read response from provider",
 							errorMessage,
+							currentCredentialSource(),
 						),
 						type: bodyErrorType,
 						param: null,
@@ -18005,7 +18268,7 @@ chat.openapi(completions, async (c) => {
 	// Transform response to OpenAI format for non-OpenAI providers
 	// Include costs in response for all users
 	const shouldIncludeCosts = true;
-	const transformedResponse = transformResponseToOpenai(
+	let transformedResponse = transformResponseToOpenai(
 		usedProvider,
 		usedInternalModel,
 		json,
@@ -18168,6 +18431,11 @@ chat.openapi(completions, async (c) => {
 		...transformedMetadata,
 		...buildFinalResponseMetadata(costs.discount ?? null),
 	};
+	transformedResponse = hideProviderErrorFields(transformedResponse, {
+		provider: usedProvider,
+		credentialSource: currentCredentialSource(),
+		request: rawBody,
+	});
 
 	// Extract plugin IDs for logging
 	const pluginIds = plugins?.map((p) => p.id) ?? [];
