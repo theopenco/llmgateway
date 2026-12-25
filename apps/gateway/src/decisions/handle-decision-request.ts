@@ -1219,7 +1219,8 @@ export async function handleDecisionRequest(
 			if (
 				providerId === "cloudflare" &&
 				upstreamResponse.ok &&
-				!asRecord(asRecord(upstreamJson).result).answers
+				Object.keys(asRecord(asRecord(asRecord(upstreamJson).result).answers))
+					.length === 0
 			) {
 				upstreamResponse = new Response(null, {
 					status: 502,
@@ -1385,10 +1386,13 @@ export async function handleDecisionRequest(
 					);
 				}
 
+				// Cloudflare's own envelope is never the caller's error body.
 				const errorBody =
-					(providerId === "cloudflare"
-						? cloudflareErrorMessage(upstreamJson)
-						: undefined) ?? upstreamJson;
+					providerId === "cloudflare" && typeof upstreamJson !== "string"
+						? cloudflareErrorMessage(upstreamJson) ||
+							upstreamResponse.statusText ||
+							"Upstream error"
+						: upstreamJson;
 				const normalizedUpstreamError: Record<string, unknown> = {
 					error: {
 						message:

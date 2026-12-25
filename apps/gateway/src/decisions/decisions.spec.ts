@@ -719,6 +719,167 @@ describe("decisions", () => {
 		}
 	});
 
+	/** Sends one decision on an own key whose upstream answers `reply`. */
+	async function decideWithUpstreamReply(
+		suffix: string,
+		provider: Parameters<typeof seedProviderKey>[1],
+		model: string,
+		reply: () => Response,
+		questions = [QUESTIONS[1]],
+	) {
+		await seedApiKey(suffix);
+		await seedProviderKey(suffix, provider);
+		const originalFetch = globalThis.fetch;
+		const fetch = vi
+			.spyOn(globalThis, "fetch")
+			.mockImplementation(async (input, init) => {
+				const url = input instanceof Request ? input.url : input.toString();
+				return url.startsWith(harness.mockServerUrl)
+					? reply()
+					: await originalFetch(input, init);
+			});
+		try {
+			const res = await postDecision(suffix, {
+				model: `${provider}/${model}`,
+				input: "hello",
+				questions,
+			});
+			const [log] = await waitForLogs(1);
+			return { res, log };
+		} finally {
+			fetch.mockRestore();
+		}
+	}
+
+	test.each([
+		["missing", undefined],
+		["empty", {}],
+		["list", []],
+		["text", "none"],
+		["number", 1],
+		["true", true],
+	])(
+		"/v1/decisions fails a Clef 200 unbilled when answers are: %s",
+		async (kind, answers) => {
+			// Key health stays in memory, so each case has its own key.
+			const suffix = `decisions-clef-unusable-${kind}`;
+			const { res, log } = await decideWithUpstreamReply(
+				suffix,
+				"cloudflare",
+				"clef-2",
+				() => Response.json({ success: true, result: { answers } }),
+			);
+
+			expect(res.status).toBe(502);
+			expect(await res.json()).toEqual({
+				error: {
+					message: "Cloudflare answered without a result",
+					type: "upstream_error",
+					param: null,
+					code: "upstream_error",
+				},
+			});
+			expect(log.hasError).toBe(true);
+			expect(Number(log.cost)).toBe(0);
+			expect(
+				getTrackedKeyMetrics(`provider-key-${suffix}`, "@cf/cloudflare/clef-2"),
+			).toMatchObject({ consecutiveErrors: 1, uptime: 0, totalRequests: 1 });
+		},
+	);
+
+	test("/v1/decisions bills a Clef 200 that answers only some questions", async () => {
+		const { res, log } = await decideWithUpstreamReply(
+			"decisions-clef-partial",
+			"cloudflare",
+			"clef-2",
+			() =>
+				Response.json({
+					success: true,
+					result: {
+						answers: { urgency: { type: "noul", noul: 0.9 } },
+						usage: { input_tokens: 100, output_tokens: 0 },
+					},
+				}),
+			[QUESTIONS[1], QUESTIONS[2]],
+		);
+
+		expect(res.status).toBe(200);
+		expect((await res.json()).answers).toEqual([
+			{ type: "predicate", name: "urgency", probability: 0.9 },
+			{ type: "refusal", name: "severity" },
+		]);
+		expect(log.hasError).toBe(false);
+		expect(Number(log.cost)).toBeCloseTo(100 * 0.24e-6, 12);
+		expect(
+			getTrackedKeyMetrics(
+				"provider-key-decisions-clef-partial",
+				"@cf/cloudflare/clef-2",
+			),
+		).toMatchObject({ consecutiveErrors: 0, uptime: 100 });
+	});
+
+	test.each([
+		{ name: "no message", errors: [], message: "Service Unavailable" },
+		{
+			name: "a code only",
+			errors: [{ code: 3040 }],
+			message: "Service Unavailable",
+		},
+		{
+			name: "a message",
+			errors: [{ code: 3040, message: "Out of capacity" }],
+			message: "Out of capacity",
+		},
+	])(
+		"/v1/decisions answers a Cloudflare 503 with $name in the error shape",
+		async ({ name, errors, message }) => {
+			const { res, log } = await decideWithUpstreamReply(
+				`decisions-clef-503-${name.replaceAll(" ", "-")}`,
+				"cloudflare",
+				"clef-2",
+				() =>
+					Response.json(
+						{ success: false, result: null, errors, messages: [] },
+						{ status: 503, statusText: "Service Unavailable" },
+					),
+			);
+
+			expect(res.status).toBe(503);
+			expect(await res.json()).toEqual({
+				error: {
+					message,
+					type: "upstream_error",
+					param: null,
+					code: "upstream_error",
+				},
+			});
+			expect(Number(log.cost)).toBe(0);
+		},
+	);
+
+	test.each([
+		["openai", "gpt-6-luna-decisions"],
+		["typesafe", "jev-1.13.0"],
+		["deepinfra", "nemotron-3.5-decision-8b"],
+		["perplexity", "guardian-1-decider"],
+		["azure", "microsoft-decision-1"],
+		["google-ai-studio", "gemini-decision-2"],
+	] as const)(
+		"/v1/decisions passes %s's own error body through",
+		async (provider, model) => {
+			const body = { success: false, detail: "Overloaded", errors: [] };
+			const { res } = await decideWithUpstreamReply(
+				`decisions-passthrough-${provider}`,
+				provider,
+				model,
+				() => Response.json(body, { status: 503 }),
+			);
+
+			expect(res.status).toBe(503);
+			expect(await res.json()).toEqual(body);
+		},
+	);
+
 	test.each([
 		["typesafe", "jev-1.13.0"],
 		["deepinfra", "nemotron-3.5-decision-8b"],
