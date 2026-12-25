@@ -43,7 +43,7 @@ function isShared(key: SelectionKey): boolean {
  * lists do not hold enterprise and DevPass yet. Input is all keys not deleted.
  */
 export function oldKindRuleProviders(
-	keys: readonly (SelectionKey & { status: string })[],
+	keys: readonly (SelectionKey & { status: string | null })[],
 ): Set<string> {
 	const shared = keys.filter(isShared);
 	const holds = (provider: string, kind: string) =>
