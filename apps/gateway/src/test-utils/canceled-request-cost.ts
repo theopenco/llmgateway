@@ -646,6 +646,31 @@ export function describeCanceledRequestCost(path: Path) {
 				expect(Number(log.promptTokens)).toBeLessThan(12_000);
 			});
 
+			test.each([true, false])(
+				"a tool that allows any JSON value is logged and priced (streamed: %s)",
+				async (stream) => {
+					const schema = {
+						type: "object",
+						properties: { a: { enum: [{ toString: "x" }, null] } },
+					};
+					const tool =
+						path === "/v1/messages"
+							? { name: "pick", input_schema: schema }
+							: path === "/v1/responses"
+								? { type: "function", name: "pick", parameters: schema }
+								: {
+										type: "function",
+										function: { name: "pick", parameters: schema },
+									};
+					const log = await cancel(
+						{ ...call, stream, extra: { tools: [tool] } },
+						"opening",
+					);
+					expect(Number(log.promptTokens)).toBeGreaterThan(OPENING_TOKENS);
+					expect(Number(log.cost)).toBeGreaterThan(0);
+				},
+			);
+
 			test("leaving while the request is being routed leaves nothing running", async () => {
 				for (const delay of [1, 3, 6, 10, 15]) {
 					const requestId = crypto.randomUUID();

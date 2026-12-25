@@ -339,40 +339,51 @@ export function* messageTexts(messages: readonly Message[]): Generator<string> {
 const isObject = (value: unknown): value is Record<string, unknown> =>
 	typeof value === "object" && value !== null;
 
+/** A part of a tool, and how far it is read. */
+function toolPart(value: object, key?: string) {
+	const isList = Array.isArray(value);
+	return {
+		value: value as Record<string, unknown>,
+		// Collecting the values too would take three times as long, in one go.
+		keys: isList ? null : Object.keys(value),
+		length: isList ? value.length : 0,
+		next: 0,
+		// Its keys are the names of parameters.
+		isSchemaMap: key === "properties" && !isList,
+		isEnum: key === "enum" && isList,
+	};
+}
+
 /**
  * Names, descriptions and allowed values of tools. Each provider writes a
  * schema in its own way, with less around these than JSON has. Yields an empty
  * text for every value, so that the caller can pause where there are no texts.
  */
-export function* toolTexts(
-	tools: unknown,
-	isSchemaMap = false,
-): Generator<string> {
-	if (Array.isArray(tools)) {
-		for (const item of tools) {
-			yield "";
-			if (isObject(item)) {
-				yield* toolTexts(item);
-			}
+export function* toolTexts(tools: unknown): Generator<string> {
+	// A schema can be nested deeper than functions can call each other.
+	const open = isObject(tools) ? [toolPart(tools)] : [];
+	for (let part = open.at(-1); part; part = open.at(-1)) {
+		const { keys, isSchemaMap, isEnum } = part;
+		if (part.next >= (keys?.length ?? part.length)) {
+			open.pop();
+			continue;
 		}
-	} else if (isObject(tools)) {
-		// Collecting the values too would take three times as long, in one go.
-		for (const key of Object.keys(tools)) {
-			const value = tools[key];
-			yield isSchemaMap ? key : "";
-			if (!isSchemaMap && key === "enum" && Array.isArray(value)) {
-				for (const allowed of value) {
-					yield String(allowed);
-				}
-			} else if (isObject(value)) {
-				yield* toolTexts(value, !isSchemaMap && key === "properties");
-			} else if (
-				!isSchemaMap &&
-				typeof value === "string" &&
-				(key === "name" || key === "description")
-			) {
-				yield value;
-			}
+		const key = keys?.[part.next];
+		const value = part.value[key ?? part.next];
+		part.next++;
+		if (isEnum) {
+			yield isObject(value) ? JSON.stringify(value) : String(value);
+			continue;
+		}
+		yield isSchemaMap && key ? key : "";
+		if (isObject(value)) {
+			open.push(toolPart(value, isSchemaMap ? undefined : key));
+		} else if (
+			!isSchemaMap &&
+			typeof value === "string" &&
+			(key === "name" || key === "description")
+		) {
+			yield value;
 		}
 	}
 }

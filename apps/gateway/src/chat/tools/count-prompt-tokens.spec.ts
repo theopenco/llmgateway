@@ -453,4 +453,24 @@ describe("counting the tokens of a prompt", () => {
 		]);
 		expect(Array.from(toolTexts(undefined))).toEqual([]);
 	});
+
+	test("allowed values can be anything JSON holds", () => {
+		const allowed = ["a", 1, null, { toString: "x" }, [{ valueOf: 2 }]];
+		expect(
+			Array.from(toolTexts([{ parameters: { enum: allowed } }])).filter(
+				Boolean,
+			),
+		).toEqual(["a", "1", "null", '{"toString":"x"}', '[{"valueOf":2}]']);
+	});
+
+	test.each([
+		["lists", (inner: unknown) => [inner]],
+		["objects", (inner: unknown) => ({ items: inner })],
+	])("a tool of deeply nested %s is counted", async (_, wrap) => {
+		let schema: unknown = { description: "deep" };
+		for (let depth = 0; depth < 20_000; depth++) {
+			schema = wrap(schema);
+		}
+		expect(await tokens(toolTexts([{ parameters: schema }]), OPENAI)).toBe(1);
+	});
 });
