@@ -350,8 +350,9 @@ email domain; a passkey or another login ends that. Management keys follow the
 first measure, but also keep working when an owner is verified.
 
 A refused request gets a 403 with the code `email_not_verified` (in `error.details.error_code` on `/v1/messages`). An unverified
-account can still verify or change its email address, request a new link, change
-its password, sign out and delete the account. It can also stop a charge or a
+account can still verify or change its email address, request a new link, reset
+its password, which also verifies the address, change its password, sign out and
+delete the account. It can also stop a charge or a
 leak: cancel a plan, remove a card, switch off automatic top-ups, delete or
 deactivate keys, disconnect connectors, stop sharing chats and coding sessions,
 and withdraw invites. Verifying takes effect at once and also accepts any pending team
