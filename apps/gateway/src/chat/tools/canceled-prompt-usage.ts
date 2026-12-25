@@ -43,9 +43,11 @@ const MARKED_CACHE_PROVIDERS = new Set([
 	"vertex-anthropic",
 	"aws-bedrock",
 ]);
-/** With its value: a tool can have a parameter of the same name. */
-const CACHE_MARKER =
-	/"(?:cache_control|cachePoint)":\{[^{}]*"type":"(?:ephemeral|default)"[^{}]*\}|"prompt_cache_breakpoint":\{"mode":"explicit"\}/g;
+/** Fields of an image or file, which can hold megabytes of base64. */
+const DATA_FIELDS = new Set(["data", "bytes", "url", "image_url", "file_data"]);
+const BASE64 = /^(?:data:[^,]{1,300},)?[\w+/=-]{200}/;
+/** An image block in JSON of Anthropic, OpenAI or Bedrock. */
+const IMAGE = /"type":"(?:image|image_url|input_image)"|"image":\{/;
 
 const toTokens = (chars: number) => Math.round(chars / 4);
 
@@ -329,16 +331,73 @@ async function recallTurn(
 	return null;
 }
 
+/** A tool, message or content block of a request body. */
+interface PromptItem {
+	content?: unknown;
+	tool_calls?: unknown;
+	cache_control?: { type?: string; ttl?: string };
+	cachePoint?: { type?: string; ttl?: string };
+	prompt_cache_breakpoint?: { mode?: string; ttl?: string };
+}
+
+const asItem = (value: unknown): PromptItem =>
+	typeof value === "object" && value !== null ? value : {};
+
+const asList = (value: unknown): unknown[] =>
+	Array.isArray(value) ? value : value === undefined ? [] : [value];
+
+/** The marker that caches the prompt up to the end of this item. */
+function markerOf(item: PromptItem): { ttl?: string } | undefined {
+	return item.cache_control?.type === "ephemeral"
+		? item.cache_control
+		: item.cachePoint?.type === "default"
+			? item.cachePoint
+			: item.prompt_cache_breakpoint?.mode === "explicit"
+				? item.prompt_cache_breakpoint
+				: undefined;
+}
+
+/** Markers of an item and of the blocks in it, a tool result's included. */
+function markersIn(value: unknown): { ttl?: string }[] {
+	const item = asItem(value);
+	const own = markerOf(item);
+	const nested = Array.isArray(item.content)
+		? item.content.flatMap(markersIn)
+		: [];
+	return own ? [...nested, own] : nested;
+}
+
+/** What follows the last marked block. Everything when nothing is marked. */
+function afterLastMarker(items: readonly unknown[]): unknown[] {
+	const last = items
+		.map((item) => markersIn(item).length > 0)
+		.lastIndexOf(true);
+	const after = items.slice(last + 1);
+	const marked = asItem(items[last]);
+	return last === -1 || markerOf(marked)
+		? after
+		: [
+				...afterLastMarker(asList(marked.content)),
+				...asList(marked.tool_calls),
+				...after,
+			];
+}
+
 /**
- * What a request asks the provider to write to its cache: all but the last
- * `unwrittenChars` of the prompt. Null when it writes nothing.
+ * What a request asks the provider to write to its cache: the prompt up to the
+ * last marked block, without the `unwrittenChars` after it. Null when it writes
+ * nothing.
  */
 async function cacheWriteScope(
 	scope: PromptUsageScope,
 	requestBody: unknown,
 	explicitCacheUsed: boolean,
 	pause: Pause,
-): Promise<{ unwrittenChars: number; oneHour: boolean } | null> {
+): Promise<{
+	unwrittenChars: number;
+	unwrittenImages: boolean;
+	oneHour: boolean;
+} | null> {
 	if (
 		scope.mapping?.cacheWriteInputPrice === undefined ||
 		!reportsCacheWrites(scope, explicitCacheUsed) ||
@@ -347,39 +406,43 @@ async function cacheWriteScope(
 	) {
 		return null;
 	}
-	const { messages, input, ...rest } = requestBody as Record<string, unknown>;
-	const { prompt_cache_options: options } = rest as {
-		prompt_cache_options?: { mode?: string };
-	};
+	const body = requestBody as Record<string, unknown>;
+	const options = body.prompt_cache_options as { mode?: string } | undefined;
 	if (
 		supportsOpenAIExplicitPromptCache(scope.model) &&
 		options?.mode !== "explicit"
 	) {
-		return { unwrittenChars: 0, oneHour: false };
+		return { unwrittenChars: 0, unwrittenImages: false, oneHour: false };
 	}
-	const items = messages ?? input;
-	const markers: string[] = [];
+	// In the order the provider reads them.
+	const items = [
+		body.tools,
+		body.toolConfig,
+		body.system,
+		body.instructions,
+		body.messages ?? body.input,
+	].flatMap(asList);
+	const markers = items.flatMap(markersIn);
+	if (markers.length === 0) {
+		return null;
+	}
 	let unwrittenChars = 0;
-	for (const item of [
-		rest,
-		...(Array.isArray(items) ? (items as unknown[]) : []),
-	]) {
-		const json = JSON.stringify(item);
-		const found = json.match(CACHE_MARKER);
-		if (found) {
-			markers.push(...found);
-			unwrittenChars = 0;
-		} else if (markers.length > 0) {
-			unwrittenChars += json.length;
-		}
+	let unwrittenImages = false;
+	for (const item of afterLastMarker(items)) {
+		const json = JSON.stringify(item, (key, value: unknown) =>
+			typeof value === "string" && DATA_FIELDS.has(key) && BASE64.test(value)
+				? ""
+				: value,
+		);
+		unwrittenChars += json.length;
+		unwrittenImages ||= IMAGE.test(json);
 		await pause();
 	}
-	return markers.length > 0
-		? {
-				unwrittenChars,
-				oneHour: markers.every((marker) => marker.includes('"1h"')),
-			}
-		: null;
+	return {
+		unwrittenChars,
+		unwrittenImages,
+		oneHour: markers.every(({ ttl }) => ttl === "1h"),
+	};
 }
 
 /**
@@ -424,7 +487,9 @@ export async function estimateCanceledPromptUsage(
 				: 0;
 		const promptTokens = Math.max(1, toTokens(end?.chars ?? 0) + images);
 		const writable = written
-			? promptTokens - toTokens(written.unwrittenChars)
+			? promptTokens -
+				toTokens(written.unwrittenChars) -
+				(written.unwrittenImages ? images : 0)
 			: 0;
 		const usage = withWrites(
 			promptTokens,

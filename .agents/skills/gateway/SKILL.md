@@ -150,7 +150,9 @@ canceled request never costs more than the same request completed when a turn is
 remembered, never 0 once the provider was called, and is one log row. Its
 `estimatedCost` is false only when the provider counted everything. The
 key covers the messages, tools, native web search tool and response format; a new
-field that changes the provider's whole cached prefix belongs in `Prompt`. Every
+field that changes the provider's whole cached prefix belongs in `Prompt`. An
+estimate never replaces a reported count, and cache writes end at the last marked
+block of the sent body. Every
 completed request hashes its whole prompt for this, through `digestMessage`: it
 gives the event loop back after a millisecond and only samples images and files.
 

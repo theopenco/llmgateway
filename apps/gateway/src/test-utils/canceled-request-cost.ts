@@ -776,6 +776,91 @@ export function describeCanceledRequestCost(path: Path) {
 				},
 			);
 
+			// Tokens per text, with a marker or without. Anthropic accepts four, and
+			// /v1/messages joins texts that have none.
+			test.skipIf(path === "/v1/responses").each([
+				[
+					"the marked text",
+					[
+						[6000, true],
+						[1000, false],
+					],
+					6000,
+				],
+				[
+					"the last marked text",
+					[
+						[2000, true],
+						[4000, true],
+						[1000, false],
+					],
+					6000,
+				],
+				[
+					"the fourth marked text",
+					[
+						[1500, true],
+						[1500, true],
+						[1500, true],
+						[1500, true],
+						[1000, true],
+					],
+					6000,
+				],
+				[
+					"a long text the gateway marks",
+					[
+						[6000, false],
+						[1000, false],
+					],
+					path === "/v1/messages" ? 7000 : 6000,
+				],
+			] as [string, [number, boolean][], number][])(
+				"the cache is written up to %s of a message",
+				async (_, texts, written) => {
+					const requestId = crypto.randomUUID();
+					const abort = new AbortController();
+					const { held } = provider.next({
+						usage: FIRST_USAGE,
+						hold: "request",
+					});
+					const content = texts.map(([tokens, isMarked]) => ({
+						type: "text",
+						text: "a".repeat(tokens * 4),
+						...(isMarked && { cache_control: { type: "ephemeral" } }),
+					}));
+					const pending = fetch(`${gatewayUrl}${path}`, {
+						method: "POST",
+						headers: {
+							"Content-Type": "application/json",
+							Authorization: "Bearer real-token",
+							"x-request-id": requestId,
+						},
+						body: JSON.stringify({
+							model: ANTHROPIC,
+							max_tokens: 1000,
+							messages: [{ role: "user", content }],
+						}),
+						signal: abort.signal,
+					}).catch(() => null);
+					await held;
+					abort.abort();
+					await pending;
+					const log = await logged(requestId);
+					expect(log.promptTokens).toBe("7000");
+					// The JSON around the unmarked text counts with it.
+					expect(Number(log.cacheWriteTokens)).toBeLessThanOrEqual(written);
+					expect(Number(log.cacheWriteTokens)).toBeGreaterThan(written - 20);
+					expect(log.cost).toBeCloseTo(
+						await price(ANTHROPIC, {
+							prompt: 7000,
+							written: Number(log.cacheWriteTokens),
+						}),
+						10,
+					);
+				},
+			);
+
 			test("a prompt without text still costs something", async () => {
 				const log = await cancel(
 					{

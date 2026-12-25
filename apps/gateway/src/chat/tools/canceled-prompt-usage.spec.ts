@@ -69,6 +69,12 @@ const usage = (
 	cacheWrite1hTokens,
 });
 
+const markedText = {
+	type: "text",
+	text: "a",
+	cache_control: { type: "ephemeral" },
+};
+
 describe("canceled prompt usage", () => {
 	beforeEach(async () => {
 		const keys = await redisClient.keys("prompt_usage:*");
@@ -223,6 +229,167 @@ describe("canceled prompt usage", () => {
 				promptTokens: 7000,
 				cacheWriteTokens: Math.round(7000 - unmarked),
 				cacheWrite1hTokens: 0,
+			});
+		});
+
+		describe("ends at the marked block", () => {
+			const block = (tokens: number, extra?: object) => ({
+				type: "text",
+				text: "a".repeat(tokens * 4),
+				...extra,
+			});
+			const message = (...content: object[]) => ({ role: "user", content });
+			const point = { cachePoint: { type: "default" } };
+			const tool = (tokens: number, extra?: object) => ({
+				name: "read",
+				description: "a".repeat(tokens * 4),
+				...extra,
+			});
+			const image = {
+				type: "image",
+				source: { type: "base64", data: "QUJD".repeat(100_000) },
+			};
+			// 10,000 tokens each, of which the last 1,000 or 3,000 are unmarked.
+			test.each([
+				[
+					"a message",
+					1000,
+					{ messages: [message(block(9000, marker), block(1000))] },
+				],
+				[
+					"several marked blocks",
+					1000,
+					{
+						messages: [
+							message(block(4000, marker), block(5000, marker), block(1000)),
+						],
+					},
+				],
+				[
+					"a message before others",
+					3000,
+					{
+						messages: [
+							message(block(7000, marker), block(1000)),
+							message(block(2000)),
+						],
+					},
+				],
+				[
+					"a tool result",
+					1000,
+					{
+						messages: [
+							message(
+								{ type: "tool_result", content: [block(9000)], ...marker },
+								block(1000),
+							),
+						],
+					},
+				],
+				[
+					"text in a tool result",
+					1000,
+					{
+						messages: [
+							message({
+								type: "tool_result",
+								content: [block(9000, marker), block(1000)],
+							}),
+						],
+					},
+				],
+				[
+					"the system prompt",
+					3000,
+					{
+						messages: [message(block(2000))],
+						system: [block(7000, marker), block(1000)],
+					},
+				],
+				[
+					"the tools, which come before the system prompt",
+					3000,
+					{
+						system: [block(1000)],
+						messages: [message(block(1000))],
+						tools: [tool(7000, marker), tool(1000)],
+					},
+				],
+				[
+					"a message, whatever the tools and system prompt mark",
+					1000,
+					{
+						tools: [tool(1000, marker)],
+						system: [block(1000, marker)],
+						messages: [message(block(7000, marker), block(1000))],
+					},
+				],
+				[
+					"a cache point of Bedrock",
+					1000,
+					{
+						messages: [
+							{ role: "user", content: [block(9000), point, block(1000)] },
+						],
+					},
+				],
+				[
+					"a message with tool calls after it",
+					1000,
+					{
+						messages: [
+							{
+								role: "assistant",
+								content: [block(9000, marker)],
+								tool_calls: [{ function: { arguments: "a".repeat(4000) } }],
+							},
+						],
+					},
+				],
+			])("of %s", async (_, unmarked, body) => {
+				const scope = { ...anthropic, sessionId: crypto.randomUUID() };
+				const first = await estimate(scope, [user(10_000)], body);
+				expect(first.promptTokens).toBe(10_000);
+				// The JSON around the unmarked blocks counts with them.
+				expect(first.cacheWriteTokens).toBeLessThanOrEqual(10_000 - unmarked);
+				expect(first.cacheWriteTokens).toBeGreaterThan(10_000 - unmarked - 60);
+				// A repeat pays the cached price for the marked part only.
+				expect(await estimate(scope, [user(10_000)], body)).toMatchObject({
+					promptTokens: 10_000,
+					cachedTokens: first.cacheWriteTokens,
+					cacheWriteTokens: 0,
+				});
+			});
+
+			test("and an argument of a tool call is no marker", async () => {
+				const input = { messages: [message(block(1, marker))] };
+				const messages = [message({ type: "tool_use", name: "post", input })];
+				expect(
+					await estimate(anthropic, [user(10_000)], { messages }),
+				).toMatchObject({ cacheWriteTokens: 0 });
+			});
+
+			test("and an image after it is not measured by its data", async () => {
+				const prompt: Messages = [
+					{
+						role: "user",
+						content: [
+							{ type: "text", text: "a".repeat(40_000) },
+							{ type: "image_url", image_url: { url: "https://a/b.png" } },
+						],
+					},
+				];
+				for (const messages of [
+					[message(block(10_000, marker), image)],
+					[message(block(10_000, marker)), message(image)],
+				]) {
+					const scope = { ...anthropic, sessionId: crypto.randomUUID() };
+					const first = await estimate(scope, prompt, { messages });
+					expect(first.promptTokens).toBeGreaterThan(10_000);
+					expect(first.cacheWriteTokens).toBeLessThanOrEqual(10_000);
+					expect(first.cacheWriteTokens).toBeGreaterThan(9900);
+				}
 			});
 		});
 
@@ -411,6 +578,24 @@ describe("canceled prompt usage", () => {
 			promptTokens: 4000,
 			cachedTokens: 3900,
 		});
+	});
+
+	test("a prompt without a cacheable part is new input each time", async () => {
+		const marked = { messages: [{ content: [markedText] }] };
+		for (const [scope, prompt, body] of [
+			[anthropic, [user(5000)], {}],
+			[anthropic, [user(4000)], marked],
+			[openai, [user(1000)], {}],
+			[implicit, [user(1000)], {}],
+		] as const) {
+			const first = await estimate(scope, [...prompt], body);
+			expect(first).toMatchObject({ cachedTokens: 0, cacheWriteTokens: 0 });
+			expect(await estimate(scope, [...prompt], body)).toMatchObject({
+				promptTokens: first.promptTokens,
+				cachedTokens: 0,
+				cacheWriteTokens: 0,
+			});
+		}
 	});
 
 	test("a prompt with a search stays new input", async () => {
