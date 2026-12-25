@@ -1,17 +1,37 @@
-import { isContentFilterErrorText } from "@llmgateway/shared";
+import { isStealthProvider } from "@llmgateway/models";
+
+import { isContentFilterErrorText } from "./content-filter.js";
 import {
 	ACCOUNT_WORDING_PATTERN,
 	classifyMinimaxError,
 	getFinishReasonFromError,
 	PLATFORM_PROVIDER_ERROR_MESSAGE,
 	PLATFORM_PROVIDER_REJECTION_MESSAGE,
-} from "@llmgateway/shared/provider-errors";
+} from "./provider-errors/index.js";
 
-import type { InferSelectModel, tables } from "@llmgateway/db";
+import type { ProviderId } from "@llmgateway/models";
 
-export type VideoJobError = NonNullable<
-	InferSelectModel<typeof tables.videoJob>["error"]
->;
+/** The `error` column of a video job. */
+export interface VideoJobError {
+	code?: string;
+	message: string;
+	details?: unknown;
+}
+
+// A failed video job is reported by an upstream status poll that itself
+// returned 200, so there is no real upstream status code to surface. 502 is a
+// stand-in that matches the status this path has always stamped on the log
+// row's errorDetails — do not "fix" it to the poll's actual status.
+export const VIDEO_JOB_PUBLIC_ERROR_STATUS_CODE = 502;
+export const VIDEO_JOB_PUBLIC_ERROR_STATUS_TEXT = "Bad Gateway";
+export const VIDEO_JOB_PUBLIC_ERROR_TEXT = `Upstream provider error (${VIDEO_JOB_PUBLIC_ERROR_STATUS_CODE} ${VIDEO_JOB_PUBLIC_ERROR_STATUS_TEXT})`;
+
+export const TERMINAL_VIDEO_STATUS_VALUES: Array<
+	"completed" | "failed" | "canceled" | "expired"
+> = ["completed", "failed", "canceled", "expired"];
+export const TERMINAL_VIDEO_STATUSES: ReadonlySet<string> = new Set(
+	TERMINAL_VIDEO_STATUS_VALUES,
+);
 
 /**
  * Failure of a job on our own credential that is not about the request: no
@@ -222,4 +242,61 @@ export function platformVideoJobError(
 		return PLATFORM_VIDEO_JOB_REJECTION;
 	}
 	return code === undefined ? { message } : { code, message };
+}
+
+export function extractVideoJobError(
+	body: Record<string, unknown>,
+): VideoJobError | null {
+	const candidate =
+		body.error && typeof body.error === "object"
+			? (body.error as Record<string, unknown>)
+			: undefined;
+
+	if (!candidate) {
+		return null;
+	}
+
+	return {
+		code: typeof candidate.code === "string" ? candidate.code : undefined,
+		message:
+			typeof candidate.message === "string"
+				? candidate.message
+				: "Video generation failed",
+		details: candidate,
+	};
+}
+
+type VideoJobFailureCause = "provider" | "poll_error_limit" | "timeout";
+
+/**
+ * The error the customer reads from the API and in callbacks, for the
+ * provider's answer to the submission or to a status poll. That answer stays
+ * in `upstreamStatusResponse` and on the log row.
+ */
+export function clientFacingVideoJobError(
+	job: { usedProvider: string; usedMode: string },
+	status: string,
+	upstream: Record<string, unknown>,
+	cause: VideoJobFailureCause,
+): VideoJobError | null {
+	const error = extractVideoJobError(upstream);
+	if (!error) {
+		return error;
+	}
+	if (isStealthProvider(job.usedProvider as ProviderId)) {
+		return {
+			message: VIDEO_JOB_PUBLIC_ERROR_TEXT,
+		};
+	}
+	if (job.usedMode === "api-keys" || cause === "timeout") {
+		return error;
+	}
+	if (cause === "poll_error_limit") {
+		return PLATFORM_VIDEO_JOB_ERROR;
+	}
+	// Some providers send an error object with every status: nothing failed yet.
+	if (status === "completed" || !TERMINAL_VIDEO_STATUSES.has(status)) {
+		return null;
+	}
+	return platformVideoJobError(error, job.usedProvider, upstream);
 }

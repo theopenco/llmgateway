@@ -234,6 +234,7 @@ import {
 	isKling45Preview,
 	KLING_DRAFT_TTL_MS,
 } from "@llmgateway/shared/video-generation-config";
+import { clientFacingVideoJobError } from "@llmgateway/shared/video-job-errors";
 
 import type { ProviderKeyRateLimitExemption } from "@/lib/provider-key-rate-limit.js";
 import type { ServerTypes } from "@/vars.js";
@@ -3310,26 +3311,6 @@ function extractStorageUri(body: Record<string, unknown>): string | null {
 		: null;
 }
 
-function extractError(body: Record<string, unknown>): VideoJobRecord["error"] {
-	const candidate =
-		body.error && typeof body.error === "object"
-			? (body.error as Record<string, unknown>)
-			: undefined;
-
-	if (!candidate) {
-		return null;
-	}
-
-	return {
-		code: typeof candidate.code === "string" ? candidate.code : undefined,
-		message:
-			typeof candidate.message === "string"
-				? candidate.message
-				: "Video generation failed",
-		details: candidate,
-	};
-}
-
 function toUnixTimestamp(value: Date | null): number | null {
 	return value ? Math.floor(value.getTime() / 1000) : null;
 }
@@ -4222,6 +4203,9 @@ function isDebugMode(c: Context): boolean {
 // Tags a submission the provider's own moderation rejected. The client-facing
 // message can lose the error code that identifies the block.
 const PROVIDER_CONTENT_FILTER_CAUSE = "provider_content_filter";
+// Tags a refusal of the request itself inside an HTTP 200: it has no client
+// error status to tell.
+const PROVIDER_REQUEST_ERROR_CAUSE = "provider_request_error";
 
 /** The upstream answer as received, for the terminal client error and the log. */
 interface UpstreamVideoErrorDetails {
@@ -4311,7 +4295,10 @@ function readAlibabaVideoError(
  * the client response and the log. The parsed message alone can lose the code
  * that identifies an account error, so the raw body is classified too.
  */
-function classifyVideoError(error: unknown): {
+function classifyVideoError(
+	error: unknown,
+	credentialSource: RoutingCredentialSource,
+): {
 	retryErrorType: string;
 	finishReason: string;
 } {
@@ -4324,6 +4311,20 @@ function classifyVideoError(error: unknown): {
 	const byMessage = getFinishReasonFromError(error.status, error.message);
 	if (!(error instanceof UpstreamVideoError)) {
 		return { retryErrorType: byMessage, finishReason: byMessage };
+	}
+	if (error.cause === PROVIDER_REQUEST_ERROR_CAUSE) {
+		// The refusal code settles it, unless the text blames our account.
+		const asRequestError = getFinishReasonFromError(
+			400,
+			error.upstream.responseText,
+		);
+		return {
+			retryErrorType: byMessage,
+			finishReason:
+				credentialSource !== "byok" && isRetryableErrorType(asRequestError)
+					? asRequestError
+					: "client_error",
+		};
 	}
 	const { responseText } = error.upstream;
 	const byBody = getFinishReasonFromError(error.status, responseText);
@@ -4441,18 +4442,20 @@ async function fetchUpstreamJson(
 			status: upstreamApplicationError.status,
 			body,
 		});
+		const upstream = {
+			statusText: canonicalStatusText(upstreamApplicationError.status),
+			headers: response.headers,
+			responseText: text,
+		};
 		if (upstreamApplicationError.aboutRequest) {
-			throw new HTTPException(upstreamApplicationError.status, {
+			throw new UpstreamVideoError(upstreamApplicationError.status, upstream, {
 				message: upstreamApplicationError.message,
+				cause: PROVIDER_REQUEST_ERROR_CAUSE,
 			});
 		}
 		throw new UpstreamVideoError(
 			upstreamApplicationError.status,
-			{
-				statusText: canonicalStatusText(upstreamApplicationError.status),
-				headers: response.headers,
-				responseText: text,
-			},
+			upstream,
 			hasBlockedSafetyIdentifierError(upstreamApplicationError.message)
 				? {
 						message: SAFETY_IDENTIFIER_BLOCKED_MESSAGE,
@@ -7671,7 +7674,10 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 				break;
 			} catch (error) {
 				const statusCode = error instanceof HTTPException ? error.status : 0;
-				const { retryErrorType, finishReason } = classifyVideoError(error);
+				const { retryErrorType, finishReason } = classifyVideoError(
+					error,
+					videoCredentialSource(selectedProviderContext),
+				);
 				routingAttempts.push({
 					provider: selectedProviderContext.providerId,
 					model: modelInfo.id,
@@ -7986,7 +7992,19 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 			prompt: retainVideoPayloads ? request.prompt : "",
 			status: initialStatus,
 			progress: extractProgress(upstreamResponse),
-			error: extractError(upstreamResponse),
+			error: clientFacingVideoJobError(
+				{
+					usedProvider: selectedProviderContext.providerId,
+					usedMode: selectedProviderContext.usedMode,
+				},
+				// A finished Google operation can carry an error.
+				isGoogleVertexVideoProvider(selectedProviderContext.providerId) &&
+					upstreamResponse.done === true
+					? "failed"
+					: initialStatus,
+				upstreamResponse,
+				"provider",
+			),
 			contentUrl: extractContentUrl(upstreamResponse),
 			storageProvider: parsedStorageUri ? "gcs" : null,
 			storageBucket: parsedStorageUri?.bucket ?? null,

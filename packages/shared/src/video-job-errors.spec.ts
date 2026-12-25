@@ -3,8 +3,7 @@ import { describe, expect, test } from "vitest";
 import {
 	PLATFORM_PROVIDER_ERROR_MESSAGE,
 	PLATFORM_PROVIDER_REJECTION_MESSAGE,
-} from "@llmgateway/shared/provider-errors";
-
+} from "./provider-errors/index.js";
 import { platformVideoJobError } from "./video-job-errors.js";
 
 describe("platformVideoJobError", () => {
