@@ -811,7 +811,8 @@ curl -X POST "https://api.llmgateway.io/v1/chat/completions" \
 
 <Callout type="info">
 	`gemini-3.1-flash-image` uniquely supports `"0.5K"` resolution, which is not
-	available on other Google image models.
+	available on other Google image models. Google's own name for it, `"512"`, is
+	accepted too: it costs the same, and served requests are logged as `"0.5K"`.
 </Callout>
 
 ### Meta Models
