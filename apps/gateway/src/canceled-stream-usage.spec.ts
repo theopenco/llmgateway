@@ -985,6 +985,40 @@ describe("usage of a canceled stream", () => {
 			const log = await cancelAfter(sse, { model: "openai/gpt-4o" }, late);
 			expect(log.completionTokens).toBe(String(output));
 		});
+
+		test.each([
+			["before a block opens", []],
+			["after a thinking block opens", ["thinking"]],
+			["after a text block opens", ["text"]],
+		])("bills the usage held back %s", async (_name, blocks) => {
+			const log = await cancelAfter(
+				[
+					{
+						type: "message_start",
+						message: {
+							id: "msg_1",
+							usage: {
+								input_tokens: 5,
+								cache_read_input_tokens: 100_000,
+								cache_creation_input_tokens: 2000,
+								output_tokens: 1,
+							},
+						},
+					},
+					...blocks.map((type) => ({
+						type: "content_block_start",
+						index: 0,
+						content_block: { type, [type]: "" },
+					})),
+				],
+				{ model: "anthropic/claude-opus-4-8" },
+			);
+			expect(log).toMatchObject({
+				promptTokens: "102005",
+				cachedTokens: "100000",
+				cacheWriteTokens: "2000",
+			});
+		});
 	});
 
 	test.each([
