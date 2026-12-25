@@ -57,6 +57,14 @@ function retryHeaders(opts: {
 }
 
 /**
+ * Codes and types that name a fault of the request. Inside a stream they come
+ * without a status, so `getFinishReasonFromError` takes them for an upstream
+ * failure.
+ */
+const REQUEST_ERROR_CODE_PATTERN =
+	/^(?:context_length_exceeded|string_above_max_length|invalid_(?:prompt|value|input_image|base64_image|image(?:_format|_mode|_url)?)|image_(?:generation_user_error|too_large|too_small|parse_error|file_too_large|file_not_found|content_policy_violation)|unsupported_image_media_type|empty_image_file|failed_to_download_image)$/;
+
+/**
  * What a customer reads instead of the provider's text, or null when that text
  * may stay: on their own key, for a content filter block or a blocked safety
  * identifier, and for a refused request that does not name our account.
@@ -65,6 +73,8 @@ export function platformErrorMessage(opts: {
 	finishReason: string;
 	responseText: string;
 	credentialSource: RoutingCredentialSource;
+	/** The provider's code and type of an error inside a stream. */
+	codes?: unknown[];
 }): string | null {
 	if (
 		opts.credentialSource === "byok" ||
@@ -73,7 +83,13 @@ export function platformErrorMessage(opts: {
 	) {
 		return null;
 	}
-	if (opts.finishReason !== "client_error") {
+	const isRequestError =
+		opts.finishReason === "client_error" ||
+		opts.codes?.some(
+			(code) =>
+				typeof code === "string" && REQUEST_ERROR_CODE_PATTERN.test(code),
+		);
+	if (!isRequestError) {
 		return PLATFORM_PROVIDER_ERROR_MESSAGE;
 	}
 	return ACCOUNT_WORDING_PATTERN.test(opts.responseText)
@@ -100,8 +116,10 @@ export function streamErrorBody(opts: {
 }) {
 	const { message, code, responseText, errorType: type } = opts;
 	const platformMessage = platformErrorMessage({
-		...opts,
 		finishReason: type,
+		responseText,
+		credentialSource: opts.credentialSource,
+		codes: [code],
 	});
 	if (platformMessage && (responseText || !isOwnMessage(502, message))) {
 		return {

@@ -172,6 +172,23 @@ describe("normalizeStreamingError", () => {
 		expect(normalized.client.message).not.toContain("[object Object]");
 	});
 
+	it("redacts a trailing request error of a stealth provider on a platform key", () => {
+		const { client } = normalizeStreamingError({
+			error: new TypeError("terminated"),
+			provider: "invented-provider",
+			model: "invented-model",
+			bufferSnapshot: JSON.stringify({
+				error: { code: 400, message: "Invalid value at 'contents'" },
+			}),
+			phase: "upstream_read",
+			redact: true,
+			platformKey: true,
+		});
+
+		expect(client.message).toBe(redactedProviderErrorText(400));
+		expect(client.responseText).toBe(redactedProviderErrorText(400));
+	});
+
 	it("scrubs the client payload when redact is set but keeps the log raw", () => {
 		// A mid-stream read fault whose undici cause chain and buffered body both
 		// embed the secret stealth host / vendor identity.

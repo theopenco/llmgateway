@@ -467,6 +467,184 @@ describe("provider errors on platform credentials", () => {
 		});
 	});
 
+	const TOO_LONG = {
+		message: "Your input exceeds the context window of this model",
+		code: "context_length_exceeded",
+	};
+	const failedEvent = (error: unknown) =>
+		frame({ type: "response.failed", response: { error } });
+
+	it.each([
+		["as the first event", []],
+		["after output", [OUTPUT]],
+	])("keeps a request error known by its code %s", async (_, before) => {
+		await mockProvider("openai", "platform", () =>
+			body([...before, failedEvent(TOO_LONG)]),
+		);
+
+		const res = await chat(true);
+
+		expect(readError(res.text)).toMatchObject(TOO_LONG);
+	});
+
+	it("keeps the code Responses clients act on", async () => {
+		await mockProvider("openai", "platform", () =>
+			body([failedEvent(TOO_LONG)]),
+		);
+
+		const res = await send("/v1/responses", {
+			model: "openai/gpt-4o-mini",
+			input: "hi",
+			stream: true,
+		});
+
+		expect(res.text).toContain('"code":"context_length_exceeded"');
+		expect(res.text).toContain(TOO_LONG.message);
+	});
+
+	it("hides a request error in a stream that names our account", async () => {
+		await mockProvider("openai", "platform", () =>
+			body([
+				failedEvent({
+					...TOO_LONG,
+					message: "Too long for project 123456789012",
+				}),
+			]),
+		);
+
+		const res = await chat(true);
+
+		expect(readError(res.text).message).toBe(
+			PLATFORM_PROVIDER_REJECTION_MESSAGE,
+		);
+		expect(res.text).not.toContain("123456789012");
+	});
+
+	it.each([
+		["a cut stream", undefined],
+		["a closed socket", socketError()],
+	])("keeps a trailing request error of %s", async (_, fault) => {
+		const error = {
+			code: 400,
+			message: "Invalid value at 'contents'",
+			status: "INVALID_ARGUMENT",
+		};
+		await mockProvider("openai", "platform", () =>
+			body([OUTPUT, JSON.stringify({ error })], fault),
+		);
+
+		const res = await chat(true);
+
+		expect(readError(res.text).message).toBe(error.message);
+		expect(readError(res.text).responseText).toContain(error.status);
+		expectHidden(res.text);
+	});
+
+	const COMPLETION = {
+		id: "cmpl-1",
+		object: "chat.completion",
+		created: 1,
+		model: "m",
+	};
+	const NOTE = `Quota of ${ACCOUNT} exceeded`;
+	const IN_ANSWER: [string, boolean, string, string, unknown][] = [
+		[
+			"a provider code",
+			false,
+			"minimax",
+			"minimax-m3.1-flash",
+			{
+				...COMPLETION,
+				choices: null,
+				base_resp: { status_code: 1008, status_msg: NOTE },
+			},
+		],
+		[
+			"a failed choice",
+			false,
+			"openai",
+			"gpt-4o-mini",
+			{
+				...COMPLETION,
+				choices: [
+					{
+						index: 0,
+						message: { role: "assistant", content: null },
+						finish_reason: "error",
+						error: { message: NOTE, code: 429 },
+					},
+				],
+			},
+		],
+		[
+			"an image error",
+			false,
+			"zai",
+			"glm-image",
+			{ error: { code: "1113", message: NOTE } },
+		],
+		[
+			"a text error",
+			true,
+			"openai",
+			"gpt-4o-mini",
+			{ ...COMPLETION, choices: [], error: NOTE },
+		],
+		[
+			"a provider code",
+			true,
+			"minimax",
+			"minimax-m3.1-flash",
+			{
+				...COMPLETION,
+				choices: [],
+				base_resp: { status_code: 1008, status_msg: NOTE },
+			},
+		],
+	];
+
+	describe.each(IN_ANSWER)(
+		"%s inside an HTTP 200, stream %s",
+		(_, stream, provider, model, answer) => {
+			const reply = () =>
+				stream
+					? body([frame(answer), OUTPUT, "data: [DONE]\n\n"])
+					: json(200, answer)();
+
+			it("is neutral on a platform key", async () => {
+				await mockProvider(provider, "platform", reply);
+
+				const res = await chat(stream, `${provider}/${model}`);
+
+				expect(res.status, res.text).toBe(200);
+				expect(res.text).toContain(PLATFORM_PROVIDER_ERROR_MESSAGE);
+				expectHidden(res.text);
+			});
+
+			it("stays as it is on the customer's own key", async () => {
+				await mockProvider(provider, "own", reply);
+
+				const res = await chat(stream, `${provider}/${model}`);
+
+				expect(res.status, res.text).toBe(200);
+				expect(res.text).toContain(NOTE);
+			});
+		},
+	);
+
+	it("keeps a provider code about the request inside an HTTP 200", async () => {
+		const answer = {
+			...COMPLETION,
+			choices: null,
+			base_resp: { status_code: 2013, status_msg: "invalid params" },
+		};
+		await mockProvider("minimax", "platform", json(200, answer));
+
+		const res = await chat(false, "minimax/minimax-m3.1-flash");
+
+		expect(JSON.parse(res.text).base_resp).toEqual(answer.base_resp);
+	});
+
 	it.each([
 		["platform", PLATFORM_PROVIDER_ERROR_MESSAGE, "upstream_error"],
 		["own", ACCOUNT_ERROR.message, "throttlingException"],
@@ -614,6 +792,15 @@ describe("provider errors on platform credentials", () => {
 				"about the request itself",
 				"platform",
 				{ message: "Invalid value for 'size'", type: "invalid_request_error" },
+			],
+			[
+				"about the request itself, known by its type",
+				"platform",
+				{
+					message: "Invalid input image",
+					type: "image_generation_user_error",
+					code: "invalid_input_image",
+				},
 			],
 		] as const)("keeps an error event %s", async (_, source, error) => {
 			await mockProvider("openai", source, () =>

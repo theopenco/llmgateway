@@ -2549,11 +2549,10 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 												downloadError,
 												credentialSource,
 											)
-										: !dashScopeJson.message
-											? "The model did not return any audio. The content may have been filtered."
-											: credentialSource === "byok"
-												? dashScopeJson.message
-												: PLATFORM_PROVIDER_ERROR_MESSAGE,
+										: dashScopeJson.message && credentialSource !== "byok"
+											? PLATFORM_PROVIDER_ERROR_MESSAGE
+											: (dashScopeJson.message ??
+												"The model did not return any audio. The content may have been filtered."),
 								type: redirectBlocked ? "client_error" : "upstream_error",
 								param: null,
 								code: redirectBlocked ? "unexpected_redirect" : "no_audio",

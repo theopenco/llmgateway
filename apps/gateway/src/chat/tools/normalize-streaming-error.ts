@@ -1,9 +1,13 @@
-import { PLATFORM_PROVIDER_ERROR_MESSAGE } from "@/lib/provider-account-errors.js";
+import {
+	PLATFORM_PROVIDER_ERROR_MESSAGE,
+	platformErrorMessage,
+} from "@/lib/provider-account-errors.js";
 import { redactedProviderErrorText } from "@/lib/stealth-provider-errors.js";
 
 import { ResponseTooLargeError } from "@llmgateway/shared/limit-response";
 
 import { extractErrorCause } from "./extract-error-cause.js";
+import { getFinishReasonFromError } from "./get-finish-reason-from-error.js";
 import { parseTrailingUpstreamError } from "./parse-trailing-upstream-error.js";
 
 interface ErrorWithCode extends Error {
@@ -224,11 +228,26 @@ export function normalizeStreamingError(
 		: `Streaming error: ${rawMessage}`;
 	const responseText = cause ? `${rawMessage} | cause: ${cause}` : rawMessage;
 
-	const redactedMessage = platformKey
-		? terminated && trailingMessage === undefined
-			? message
-			: PLATFORM_PROVIDER_ERROR_MESSAGE
-		: redactedProviderErrorText(statusCode);
+	const platformMessage =
+		platformKey && trailingUpstreamError
+			? platformErrorMessage({
+					finishReason: getFinishReasonFromError(
+						trailingStatusCode ?? 502,
+						bufferSnapshot,
+					),
+					responseText: bufferSnapshot ?? "",
+					credentialSource: "platform",
+					codes: [trailingUpstreamError.code, trailingUpstreamError.type],
+				})
+			: terminated
+				? null
+				: PLATFORM_PROVIDER_ERROR_MESSAGE;
+	const isTrailingRequestError =
+		platformKey && trailingUpstreamError && !platformMessage;
+	const redactedMessage =
+		platformKey && !(redact && isTrailingRequestError)
+			? (platformMessage ?? message)
+			: redactedProviderErrorText(statusCode);
 	const client: NormalizedStreamingError["client"] =
 		redact || platformKey
 			? {
@@ -239,12 +258,18 @@ export function normalizeStreamingError(
 					type: "gateway_error",
 					param: null,
 					code: "streaming_error",
-					responseText: redactedMessage,
+					responseText:
+						isTrailingRequestError && !redact
+							? bufferSnapshot
+							: redactedMessage,
 					// Status only: errorName / errorCode / cause are all dropped so a stealth
 					// provider's failure mode cannot be inferred client-side, matching
 					// redactErrorDetails on the sibling branches (chat.ts 8335 / 9254).
 					details: {
-						statusCode: platformKey && statusCode < 500 ? 502 : statusCode,
+						statusCode:
+							platformKey && statusCode < 500 && !isTrailingRequestError
+								? 502
+								: statusCode,
 						statusText,
 					},
 				}

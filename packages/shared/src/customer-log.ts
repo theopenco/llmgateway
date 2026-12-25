@@ -71,6 +71,7 @@ const OWN_MESSAGES = new Set([
 	"No response body from provider",
 	"URL redirects are not allowed for security reasons. Use the final URL directly.",
 	"Provider response body must be a JSON object",
+	"Tencent image response contained no JSON frames",
 	"Provider returned an error instead of a completion",
 	"Upstream image stream ended without a completed event",
 	"Upstream completed event missing b64_json field",

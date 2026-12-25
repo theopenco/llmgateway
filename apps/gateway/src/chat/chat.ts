@@ -363,6 +363,7 @@ import {
 	parseCustomDynamicRouteModelRef,
 } from "@llmgateway/shared/dynamic-route";
 import { parsePromptModelReference } from "@llmgateway/shared/prompt-template";
+import { classifyMinimaxError } from "@llmgateway/shared/provider-errors";
 import {
 	applyRoutingPreference,
 	type ResolvedRoutingConfig,
@@ -1727,6 +1728,73 @@ function inferStreamingErrorStatusCode(
 	}
 
 	return 500;
+}
+
+const minimaxErrorSchema = z.object({ status_code: z.number() });
+
+/**
+ * Some providers report a failure in a field of an HTTP 200 answer or of a
+ * stream chunk, which then passes through. On a platform key its text becomes
+ * the neutral one. Returns a copy: the log row keeps the provider's answer.
+ */
+function hideProviderErrorFields<T extends object>(
+	answer: T,
+	credentialSource: RoutingCredentialSource,
+): T {
+	if (credentialSource === "byok") {
+		return answer;
+	}
+	const hide = <U>(part: U): U => {
+		if (!part || typeof part !== "object" || !("error" in part)) {
+			return part;
+		}
+		const { error } = part;
+		if (!error) {
+			return part;
+		}
+		const isObject = typeof error === "object";
+		const details: Record<string, unknown> = isObject
+			? { ...error }
+			: { message: String(error) };
+		const responseText = JSON.stringify({ error });
+		const message = platformErrorMessage({
+			finishReason: getFinishReasonFromError(
+				inferStreamingErrorStatusCode(details, responseText),
+				responseText,
+			),
+			responseText,
+			credentialSource,
+			codes: [details.code, details.type],
+		});
+		if (!message) {
+			return part;
+		}
+		return {
+			...part,
+			error: isObject
+				? { message, type: "upstream_error", code: "upstream_error" }
+				: message,
+		};
+	};
+	let result = hide(answer);
+	if (
+		"choices" in result &&
+		Array.isArray(result.choices) &&
+		result.choices.some((choice) => choice?.error)
+	) {
+		result = { ...result, choices: result.choices.map(hide) };
+	}
+	if ("base_resp" in result) {
+		const code = minimaxErrorSchema.safeParse(result.base_resp).data
+			?.status_code;
+		if (code && !classifyMinimaxError(code).aboutRequest) {
+			result = {
+				...result,
+				base_resp: { status_msg: PLATFORM_PROVIDER_ERROR_MESSAGE },
+			};
+		}
+	}
+	return result;
 }
 
 function isEmptyCompletion(
@@ -14088,7 +14156,7 @@ chat.openapi(completions, async (c) => {
 									failedChoiceIndices,
 								);
 								// Transform streaming responses to OpenAI format for all providers
-								const transformedData = transformStreamingToOpenai(
+								let transformedData = transformStreamingToOpenai(
 									streamFormatProvider,
 									usedModelFormatted,
 									data,
@@ -14139,6 +14207,10 @@ chat.openapi(completions, async (c) => {
 									searchStart = eventEnd;
 									continue;
 								}
+								transformedData = hideProviderErrorFields(
+									transformedData,
+									currentCredentialSource(),
+								);
 
 								// Text block boundaries, citations and web search/fetch
 								// blocks only matter to the /v1/messages layer that rebuilds
@@ -15253,11 +15325,23 @@ chat.openapi(completions, async (c) => {
 						// any provider on a platform key, must not reach the client; the
 						// unredacted payload above still feeds the log row.
 						const onPlatformKey = currentCredentialSource() === "platform";
-						const hiddenText = onPlatformKey
-							? PLATFORM_PROVIDER_ERROR_MESSAGE
-							: shouldRedactProviderError(usedProvider)
-								? redactedProviderErrorText(statusCode)
-								: null;
+						const platformText = trailingUpstreamError
+							? platformErrorMessage({
+									finishReason: getFinishReasonFromError(
+										statusCode,
+										responseText,
+									),
+									responseText,
+									credentialSource: currentCredentialSource(),
+									codes: [errorCode],
+								})
+							: PLATFORM_PROVIDER_ERROR_MESSAGE;
+						const hiddenText =
+							onPlatformKey && platformText
+								? platformText
+								: shouldRedactProviderError(usedProvider)
+									? redactedProviderErrorText(statusCode)
+									: null;
 						try {
 							await writeSSEAndCache({
 								event: "error",
@@ -17562,14 +17646,19 @@ chat.openapi(completions, async (c) => {
 							),
 							responseText: sseErrorText,
 							credentialSource: currentCredentialSource(),
+							codes: [imageError.code, imageError.type],
 						});
 				return c.json(
 					{
 						error: {
 							message: platformMessage ?? imageError.message,
-							type: (!platformMessage && imageError.type) || "upstream_error",
+							type: platformMessage
+								? "upstream_error"
+								: (imageError.type ?? "upstream_error"),
 							param: null,
-							code: (!platformMessage && imageError.code) || "upstream_error",
+							code: platformMessage
+								? "upstream_error"
+								: (imageError.code ?? "upstream_error"),
 							requestedProvider,
 							usedProvider,
 							requestedModel: initialRequestedModel,
@@ -18207,7 +18296,7 @@ chat.openapi(completions, async (c) => {
 	// Transform response to OpenAI format for non-OpenAI providers
 	// Include costs in response for all users
 	const shouldIncludeCosts = true;
-	const transformedResponse = transformResponseToOpenai(
+	let transformedResponse = transformResponseToOpenai(
 		usedProvider,
 		usedInternalModel,
 		json,
@@ -18370,6 +18459,10 @@ chat.openapi(completions, async (c) => {
 		...transformedMetadata,
 		...buildFinalResponseMetadata(costs.discount ?? null),
 	};
+	transformedResponse = hideProviderErrorFields(
+		transformedResponse,
+		currentCredentialSource(),
+	);
 
 	// Extract plugin IDs for logging
 	const pluginIds = plugins?.map((p) => p.id) ?? [];
