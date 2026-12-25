@@ -3,6 +3,7 @@ import { isEuGatewayMode } from "@/lib/eu-mode.js";
 
 import { logger, toError } from "@llmgateway/logger";
 
+import { reportSkippedContentCheck } from "./content-filter-skips.js";
 import {
 	checkInternalContentFilter,
 	hasInternalContentFilterCredential,
@@ -18,6 +19,7 @@ import {
 	hasOpenAIContentFilterCredential,
 	type GatewayContentFilterContext,
 	type OpenAIContentFilterCheckResult,
+	type OpenAIImageModeration,
 } from "./openai-content-filter.js";
 import {
 	buildContentFilterShadowVerdict,
@@ -105,14 +107,15 @@ function moderationFailed(result: ContentFilterCheckResult): boolean {
 
 export async function hasClassifierCredential(
 	classifier: ContentFilterClassifier,
+	organizationId: string,
 ): Promise<boolean> {
 	switch (classifier) {
 		case "jev":
-			return await hasJevContentFilterCredential();
+			return await hasJevContentFilterCredential(organizationId);
 		case "internal":
 			return hasInternalContentFilterCredential();
 		case "openai":
-			return await hasOpenAIContentFilterCredential();
+			return await hasOpenAIContentFilterCredential(organizationId);
 	}
 }
 
@@ -120,12 +123,13 @@ export async function hasClassifierCredential(
 async function isClassifierAvailable(
 	classifier: ContentFilterClassifier,
 	options: {
+		context: Pick<GatewayContentFilterContext, "organizationId">;
 		classifierAllowed: (classifier: ContentFilterClassifier) => boolean;
 	},
 ): Promise<boolean> {
 	return (
 		options.classifierAllowed(classifier) &&
-		(await hasClassifierCredential(classifier))
+		(await hasClassifierCredential(classifier, options.context.organizationId))
 	);
 }
 
@@ -135,6 +139,7 @@ async function isClassifierAvailable(
  */
 export async function isDecidingClassifierAvailable(options: {
 	plan: TieredContentFilterPlan;
+	context: Pick<GatewayContentFilterContext, "organizationId">;
 	classifierAllowed: (classifier: ContentFilterClassifier) => boolean;
 	existing?: ContentFilterCheckResult | null;
 }): Promise<boolean> {
@@ -158,6 +163,8 @@ interface ContentFilterRunOptions {
 	 * to OpenAI moderation, whatever the classifier.
 	 */
 	imagesCleared?: () => Promise<boolean>;
+	/** The request's image calls, shared by all its checks. */
+	imageModeration?: OpenAIImageModeration;
 	/**
 	 * Called with the text scoring as soon as it is in, images or not; null
 	 * when the classifier has no text to read.
@@ -218,6 +225,7 @@ async function runClassifierChecks(
 			{
 				scope: options.openaiScope,
 				onTextCheck: options.onTextCheck,
+				imageModeration: options.imageModeration,
 				...(cleared ? {} : { kinds: ["text" as const] }),
 			},
 		);
@@ -238,7 +246,12 @@ async function runClassifierChecks(
 		moderateImages && options.imagesAllowed
 			? imagesCleared().then(async (cleared) =>
 					cleared
-						? await runImageCheck(messages, context, requestSignal)
+						? await runImageCheck(
+								messages,
+								context,
+								requestSignal,
+								options.imageModeration,
+							)
 						: WITHHELD,
 				)
 			: null,
@@ -341,6 +354,8 @@ export async function evaluateContentFilterWithClassifiers(options: {
 	existing?: ContentFilterCheckResult | null;
 	/** See {@link ContentFilterRunOptions.imagesCleared}. */
 	imagesCleared?: () => Promise<boolean>;
+	/** See {@link ContentFilterRunOptions.imageModeration}. */
+	imageModeration?: OpenAIImageModeration;
 }): Promise<ContentFilterOutcome | null> {
 	const { plan, messages, context, signal, existing } = options;
 
@@ -349,6 +364,13 @@ export async function evaluateContentFilterWithClassifiers(options: {
 		result = existing;
 	} else {
 		if (!(await isClassifierAvailable(plan.classifier, options))) {
+			if (options.classifierAllowed(plan.classifier)) {
+				reportSkippedContentCheck({
+					classifier: plan.classifier,
+					check: "deciding",
+					organizationId: context.organizationId,
+				});
+			}
 			return null;
 		}
 		result = await runContentFilterClassifier(
@@ -362,6 +384,7 @@ export async function evaluateContentFilterWithClassifiers(options: {
 				internalScope: plan.internalScope,
 				openaiScope: plan.openaiScope,
 				imagesCleared: options.imagesCleared,
+				imageModeration: options.imageModeration,
 			},
 		);
 	}
@@ -433,6 +456,7 @@ export async function runShadowContentFilters(
 						internalScope: plan.internalScope,
 						openaiScope: plan.openaiScope,
 						imagesCleared: options.imagesCleared,
+						imageModeration: options.imageModeration,
 						...(onTextCheck
 							? {
 									onTextCheck: (check: ContentFilterTextCheck | null) =>
@@ -534,8 +558,14 @@ async function runImageCheck(
 	messages: BaseMessage[],
 	context: GatewayContentFilterContext,
 	requestSignal: AbortSignal | undefined,
+	imageModeration: OpenAIImageModeration | undefined,
 ): Promise<(OpenAIContentFilterCheckResult & { durationMs: number }) | null> {
-	if (!(await hasOpenAIContentFilterCredential())) {
+	if (!(await hasOpenAIContentFilterCredential(context.organizationId))) {
+		reportSkippedContentCheck({
+			classifier: "openai",
+			check: "images",
+			organizationId: context.organizationId,
+		});
 		return null;
 	}
 	const startTime = performance.now();
@@ -543,7 +573,7 @@ async function runImageCheck(
 		messages,
 		context,
 		requestSignal,
-		{ kinds: ["image"] },
+		{ kinds: ["image"], imageModeration },
 	);
 	return { ...result, durationMs: Math.round(performance.now() - startTime) };
 }

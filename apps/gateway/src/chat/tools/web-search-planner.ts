@@ -1,11 +1,13 @@
 import { logger, toError } from "@llmgateway/logger";
 
 import {
+	countInternalCall,
 	hasContentFilterCredential,
 	reportContentFilterCredentialResult,
 	resolveContentFilterCredential,
 } from "./content-filter-credential.js";
 
+import type { ContentFilterCredential } from "./content-filter-credential.js";
 import type { BaseMessage } from "@llmgateway/models";
 
 /**
@@ -124,20 +126,29 @@ export async function planWebSearch(
 	messages: BaseMessage[],
 	forced: boolean,
 	requestId: string,
+	organizationId: string,
 ): Promise<WebSearchPlan | null> {
 	const conversation = buildPlannerConversation(messages);
 	if (!conversation) {
 		return null;
 	}
 	const startTime = Date.now();
+	// Set while an attempt has no answer yet, so a failure is still counted.
+	let pending: ContentFilterCredential | undefined;
 	try {
-		if (!(await hasContentFilterCredential(WEB_SEARCH_PLANNER_PROVIDER))) {
+		if (
+			!(await hasContentFilterCredential(
+				WEB_SEARCH_PLANNER_PROVIDER,
+				organizationId,
+			))
+		) {
 			return null;
 		}
 		const credential = await resolveContentFilterCredential(
 			WEB_SEARCH_PLANNER_PROVIDER,
 			`/v1beta/models/${WEB_SEARCH_PLANNER_MODEL}:generateContent`,
 			`web-search-planner:${requestId}`,
+			organizationId,
 		);
 		// One deadline covers the retry of a network error.
 		const signal = AbortSignal.timeout(PLANNER_TIMEOUT_MS);
@@ -175,6 +186,7 @@ export async function planWebSearch(
 				}),
 				signal,
 			});
+		pending = credential;
 		let res: Response;
 		try {
 			res = await send();
@@ -182,10 +194,17 @@ export async function planWebSearch(
 			if (signal.aborted) {
 				throw error;
 			}
+			countInternalCall(credential, WEB_SEARCH_PLANNER_MODEL, 0);
 			res = await send();
 		}
 		const errorBody = res.ok ? undefined : await res.text();
-		reportContentFilterCredentialResult(credential, res.status, errorBody);
+		pending = undefined;
+		reportContentFilterCredentialResult(
+			credential,
+			WEB_SEARCH_PLANNER_MODEL,
+			res.status,
+			errorBody,
+		);
 		if (errorBody !== undefined) {
 			logger.warn("Web search planner failed", {
 				requestId,
@@ -211,6 +230,9 @@ export async function planWebSearch(
 		}
 		return plan;
 	} catch (error) {
+		if (pending) {
+			countInternalCall(pending, WEB_SEARCH_PLANNER_MODEL, 0);
+		}
 		const err = toError(error);
 		logger.warn("Web search planner failed", {
 			requestId,

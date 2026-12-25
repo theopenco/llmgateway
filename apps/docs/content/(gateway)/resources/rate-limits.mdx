@@ -84,6 +84,8 @@ What happens to a request that does not fit depends on the gateway's mode, `GATE
 
 A hold is never charged: it is released as soon as its request finishes or fails, and expires on its own within 90 seconds once the gateway stops renewing it (for example after an instance restarts). A hold is never kept longer than 30 minutes. Setting `max_tokens` close to the output you expect keeps holds small and lets more requests run at once. Requests through your own provider keys (BYOK) and free models are not held. Tier 3 and 4, Enterprise, Dev plan and Chat plan organizations are exempt.
 
+For [end-user wallets](/features/embeddable-payments), only what the wallet cannot cover is held for your organization: the estimates of its running requests and videos plus finished usage that is not billed yet, less its balance. This part changes with every request that starts, ends or is billed and with every top-up or refund. An estimate or cost counts for at most 10 minutes after its request ends, and for at most two hours for a video. The part is checked against your caps, not your credits, and a wallet that covers its requests is never rejected because of a cap. Once a cap is reached, a request whose estimated cost the wallet does not cover follows the same mode, with or without a hold: `enforce` answers with a retryable `429`, `shadow` only records it, and `off` does neither. The part also leaves less of both for your organization's own requests. In `shadow` mode, holds are recorded and do not refuse requests.
+
 ### Top-Up Limits
 
 Credit top-ups are also velocity-limited by trust tier: each organization can add at most a tier-scaled gross USD amount to its balance per **rolling 24-hour window**. This applies before any charge is made — a top-up attempt over the allowance is rejected with `429` and no card is charged.
@@ -134,7 +136,7 @@ Dev plans cover text inference only: **chat completions (including the AI SDK pr
 
 ### Enterprise
 
-Organizations on the **[Enterprise plan](https://llmgateway.io/enterprise) have no per-organization requests-per-minute, spend, or top-up limits**. Your request rate is limited only by your credit balance and any upstream provider limits. The only gateway limit that still applies is a greatly elevated [concurrent-request ceiling](#concurrent-request-limits).
+Organizations on the **[Enterprise plan](https://llmgateway.io/enterprise) have no per-organization requests-per-minute, spend, or top-up limits**. Your request rate is limited only by your credit balance, any [provider/model cap](#provider-limits) that covers your requests, and any upstream provider limits. The only other gateway limit that still applies is a greatly elevated [concurrent-request ceiling](#concurrent-request-limits).
 
 <Callout type="info">
 	Need unlimited gateway throughput? [Contact us](mailto:contact@llmgateway.io)
@@ -206,6 +208,8 @@ Caps limit requests per minute or day (RPM/RPD) or prompt + completion tokens pe
 Administrators can edit existing global and organization-specific provider/model caps in the admin dashboard. Choose **Edit** beside a rule, adjust its settings, and select **Save Changes**. Saving updates the existing rule without deleting it or explicitly resetting usage counters.
 
 A **soft** cap preserves existing [session pins](/features/sessions). A **lax** cap also allows explicit `provider/model` requests, including first requests and requests without a session. Automatic routing and cross-provider fallback respect lax caps even when every provider is capped. A zero cap keeps these exemptions: soft permits only existing pins, lax also permits explicit provider requests, and strict permits none. This applies to both global and organization-specific admin caps. Exempt requests still count, and every exceeded window must allow the exemption. See [Global Provider Rate Limits](/features/routing#global-provider-rate-limits).
+
+Caps also apply to `/v1/moderations`, under provider `openai` and model `openai-moderation` whatever moderation model the request sends. A cap on all `openai` models covers it as well. A request over the cap gets the same `429` as chat, before anything is sent to the provider, and a request that is retried on another key counts once. A request whose model starts with `openai/`, such as `openai/openai-moderation`, names the provider: it passes a full lax cap, and a zero cap that does not exempt it answers `503`. Moderation responses report no tokens, so moderation requests add nothing to TPM/TPD caps, though a shared token cap used up by other requests still blocks them. The [gateway content filter](/resources/error-handling#gateway-content-filter)'s own moderation calls never count.
 
 Rate limits returned by an upstream provider are treated as provider errors and are eligible for retries or [fallback routing](/features/routing), subject to your routing configuration and available providers. Upstream rate-limit headers are never forwarded to clients, including when retries are exhausted. On moderations, embeddings, speech, transcriptions, OCR, rerank, search and decisions, a provider rate limit that outlasts the retries is a `502` with a bounded `Retry-After`, never a `429`; see [Upstream Provider Errors](/resources/error-handling#upstream-provider-errors). Provider-scoped quota headers (`X-RateLimit-*-Provider*`) are not exposed.
 

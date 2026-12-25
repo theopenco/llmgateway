@@ -189,6 +189,19 @@ so round robin can affect account-local prompt-cache hits. Required credential
 pins, including encrypted-reasoning replays, still take precedence. Organization
 BYOK keys and environment credentials retain their existing selection behavior.
 
+### OpenAI moderation
+
+An administrator can spread OpenAI moderation calls over all eligible platform
+keys (admin → Content filter; off by default). It covers
+[`/v1/moderations`](/features/moderations) and the gateway's own content filter
+calls, whatever each key's selection strategy, and environment keys too. Each
+call starts at the next key, then fails over as usual. A key that answered `429`
+is passed over until its `retry-after` ends while a healthy key is free; when
+none is, the usual order applies. The setting does not change which keys may
+serve a call, and other endpoints keep their order. OpenAI's limits apply to
+each organization and project, so spreading helps only when the keys belong to
+different ones.
+
 ### Dedicated credentials
 
 A platform-managed key can be dedicated to specific organizations. Those
@@ -631,7 +644,7 @@ curl -X POST "https://api.llmgateway.io/v1/chat/completions" \
 
 The response shows both: `metadata.requested_provider` is the provider you named, `metadata.used_provider` the one that answered. Streamed `/v1/responses` replies do not carry these two fields; look up the request in your activity log instead. While the provider you named is healthy, the request goes there, and if it fails there, it is not retried on another provider.
 
-A pin to a deactivated mapping is not rerouted: the request returns `410` instead of falling back. Drop the provider prefix to route to an active provider. A model whose mappings are all deactivated also returns `410`; when it has a `-latest` alias, the error message names it.
+A pin to a deactivated mapping is not rerouted: the request returns `410` instead of falling back. When the provider now serves a newer model in its place, the error message names the exact id to use. Otherwise, drop the provider prefix to route to an active provider. A model whose mappings are all deactivated also returns `410`; when it has a replacement or a `-latest` alias, the error message names it.
 
 <Callout type="info">
 	Provider-specific routing is not available on **DevPass coding plans** —
@@ -788,7 +801,8 @@ The chain stops, and the last model's error is returned, when:
   model (fallback models never take the pinned-provider exemption);
 - `X-No-Fallback: true` is set, or the conversation replays provider-bound
   reasoning (OpenAI encrypted reasoning, Gemini thought signatures);
-- streaming output has started (a stream is never restarted on another model);
+- streaming output or reasoning has started (a stream is never restarted on
+  another model);
 - 24 upstream attempts (credentials, providers and models together) have been
   made, or the gateway deadline passed.
 
@@ -813,7 +827,7 @@ When using model ID routing (without a provider prefix), LLMGateway automaticall
 Request → Provider A (500 error) → Provider B (200 OK) → Response
 ```
 
-Both streaming and non-streaming requests support automatic retry. A streaming request is retried when the provider fails before sending any output, including an error event that follows only stream lifecycle events such as `response.created`. Once output has reached the client, a later error ends the stream instead.
+Both streaming and non-streaming requests support automatic retry. A streaming request is retried when the provider fails before sending any output, including an error event or a dropped connection that follows only stream lifecycle events such as `response.created` or the start of a reasoning block with no visible text yet. On some providers the opening chunk already counts as output, even without text. A failure is no longer retried after about 4 MB of events without output. Outside model chains (`models`), a stream that the provider closes normally without any output is not retried either. Until the first output arrives, the stream carries only keepalive comments. Once output has reached the client, a later error ends the stream instead.
 
 ### What Triggers a Retry
 
@@ -926,6 +940,8 @@ Every provider attempt — both failed and successful — is recorded in the `ro
 | `platform` | An LLM Gateway credential. The attempt runs on credits and is deducted from your balance.                 |
 
 This matters most in **hybrid** mode, where a request that fails on your own key falls back to LLM Gateway's credential: both attempts appear in the same `routing` array, and only `credentialSource` tells them apart — `apiKeyHash` is an opaque fingerprint that says two attempts used different keys, not which key was yours. The same value is stored on the log as `routingMetadata.usedCredentialSource` for the credential that ultimately served the request, and is shown as a **your key** / **LLM Gateway key** badge in the dashboard's routing view.
+
+In activity logs, a failed `platform` attempt that the provider answered with 401, 402, 403 or 429 is shown as 502: the problem is on our side, not with your key, credits or limits. A request that was itself refused, for example for its content, keeps its status.
 
 #### Which of your keys ran
 

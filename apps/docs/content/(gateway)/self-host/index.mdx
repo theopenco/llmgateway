@@ -145,9 +145,11 @@ are still stored and the API logs an error.
 
 ## Gateway during database outages
 
-The gateway keeps a stale copy of the API keys, projects, organizations, and
-provider settings it reads from Postgres in Redis (`SWR_STALE_TTL_SECONDS`,
-default 4 hours) and serves it when a database read fails. After
+The gateway keeps a stale copy of the API keys, projects, organizations, project
+access, and provider settings it reads from Postgres in Redis
+(`SWR_STALE_TTL_SECONDS`, default 4 hours) and serves it when a database read
+fails. Revoking a key or a member's project access removes the copy, and a key
+whose creator's access can no longer be confirmed is refused with a `503`. After
 `DB_CIRCUIT_FAILURE_THRESHOLD` (default `5`) consecutive connection, lock, or
 timeout errors, it stops querying Postgres for `DB_CIRCUIT_OPEN_MS` (default
 `5000`): requests with a stale copy are served from it, and the rest fail
@@ -317,6 +319,51 @@ stops counting, since one may be an intruder's; only sessions created after it v
 browser that completed the change or reset is known again. Users can sign out of every session
 in **Settings → Security**.
 
+### Unverified accounts
+
+Two measures in the same admin setting cover what sign-in verification does
+not: accounts that already have a session or an API key. Both are off by
+default, need `HOSTED=true`, and can only be switched on while
+`RESEND_API_KEY` is set, since nobody could verify without mail. Switch them
+off before removing it, and update the API, gateway and worker before switching
+them on: an older worker fails batch requests that should wait.
+
+- **Dashboard and Lounge actions**: until its email is verified, an account can
+  read but not create, change or buy anything, chat in the Lounge, or write
+  through its management keys. Covers accounts created after the switch, or
+  every unverified account. Monitoring refuses nothing and logs
+  `Action of an unverified account` with the user ID, organization ID, method
+  and route.
+- **Requests on their existing API keys**: refuses model requests on keys an
+  unverified account created, or only logs them with the key's organization ID,
+  once per realtime session.
+  A key keeps working when an owner of its organization is verified.
+  The gateway picks up a changed setting within a minute. From then on an open
+  realtime session ends at its next response, a GPT-Live one within about five
+  seconds.
+  Platform secret keys count too: they create no end-user sessions and credit no
+  wallets while refused.
+
+Neither measure covers an account whose only sign-in method is the
+[SSO connection](/features/sso) of an organization it belongs to, whatever its
+email domain; a passkey or another login ends that. Management keys follow the
+first measure, but also keep working when an owner is verified.
+
+A refused request gets a 403 with the code `email_not_verified` (in `error.details.error_code` on `/v1/messages`). An unverified
+account can still verify or change its email address, request a new link, change
+its password, sign out and delete the account. It can also stop a charge or a
+leak: cancel a plan, remove a card, switch off automatic top-ups, delete or
+deactivate keys, disconnect connectors, stop sharing chats and coding sessions,
+and withdraw invites. Verifying takes effect at once and also accepts any pending team
+invites. Google and GitHub sign-ups count as verified when the provider says the
+address is.
+
+A new address counts only once the link sent to it is opened, which signs the
+account out everywhere. The change needs the current password; an unverified
+account without one signs in again with its provider within the last 15 minutes
+instead. A verification link the mail provider refused is logged as
+`Verification email not sent`.
+
 ### Reserved sign-up domains
 
 Off by default; switch it on in the admin settings, or set
@@ -327,7 +374,8 @@ address is on an admin allowlist or, with `HOSTED=true`, holds a pending team
 invite. With `HOSTED=true`, a refused address gets the same answer as an
 allowed one, and an unverified account at a reserved domain gets a verification
 link instead of a session at sign-up and sign-in, whatever
-`SIGN_IN_EMAIL_VERIFICATION` says. Social sign-up is unaffected.
+`SIGN_IN_EMAIL_VERIFICATION` says. Social sign-up is unaffected. No account can
+change its email address to one at these domains.
 
 ## Provider base URL overrides
 
@@ -338,6 +386,12 @@ key's own settings (such as an Azure resource) applied. Set
 `ALLOW_PROVIDER_BASE_URL_OVERRIDE` to `true` or `false` to override either
 default. [Custom providers](/features/custom-providers) are unaffected — their
 base URL defines them.
+
+The gateway refuses an answer from such a base URL, or from a custom provider,
+past `MAX_STREAMING_BUFFER_MB` (default `50`), which in a stream is the limit for
+one event. Raise it for a server of your own that returns more, such as large
+embedding batches. A stream, audio or the status of a video job can hold 128 MB
+in total, whatever the setting. Video downloads have no limit.
 
 Where the override is disallowed, a key that already stores one is skipped by
 routing rather than redirected to the published endpoint, whose host the key's

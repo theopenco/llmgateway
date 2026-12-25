@@ -4,6 +4,7 @@ import {
 	afterAll,
 	afterEach,
 	beforeAll,
+	beforeEach,
 	describe,
 	expect,
 	it,
@@ -11,11 +12,83 @@ import {
 } from "vitest";
 
 import { EuResidencyError } from "@llmgateway/actions";
+import { ResponseTooLargeError } from "@llmgateway/shared/limit-response";
 
 import { fetchProvider, fetchProviderIssuedUrl } from "./fetch-provider.js";
 import { closeUpstreamDispatcher } from "./upstream-dispatcher.js";
 
 import type { Server } from "node:http";
+
+describe("fetchProvider answer size", () => {
+	const MEGABYTE = 1024 * 1024;
+	const tenant = "http://127.0.0.1";
+	let server: Server;
+	let url: string;
+
+	beforeAll(async () => {
+		// Declares what the path names and sends it when it is small.
+		server = createServer((req, res) => {
+			const size = Number(req.url!.slice(1)) * MEGABYTE;
+			res.writeHead(200, { "content-length": String(size) });
+			if (size <= 2 * MEGABYTE) {
+				res.end(Buffer.alloc(size, "a"));
+			} else {
+				res.flushHeaders();
+			}
+		});
+		await new Promise<void>((resolve) => {
+			server.listen(0, "127.0.0.1", resolve);
+		});
+		const address = server.address();
+		if (!address || typeof address === "string") {
+			throw new Error("server has no port");
+		}
+		url = `http://127.0.0.1:${address.port}`;
+	});
+
+	beforeEach(() => {
+		vi.stubEnv("ALLOW_INSECURE_PROVIDER_URLS", "true");
+		vi.stubEnv("MAX_STREAMING_BUFFER_MB", "1");
+	});
+
+	afterEach(() => {
+		vi.unstubAllEnvs();
+	});
+
+	afterAll(async () => {
+		server.closeAllConnections();
+		await new Promise<void>((resolve) => {
+			server.close(() => resolve());
+		});
+	});
+
+	it("bounds what a tenant's server sends unless told otherwise", async () => {
+		await expect(
+			(await fetchProvider(`${url}/2`, {}, tenant)).text(),
+		).rejects.toThrow(ResponseTooLargeError);
+		await expect(
+			(await fetchProviderIssuedUrl(`${url}/2`)).text(),
+		).rejects.toThrow(ResponseTooLargeError);
+		const fits = await fetchProvider(`${url}/1`, {}, tenant);
+		expect((await fits.text()).length).toBe(MEGABYTE);
+	});
+
+	it("takes more of a stream, up to its own limit", async () => {
+		const stream = (size: number) =>
+			fetchProvider(`${url}/${size}`, {}, tenant, "long");
+		expect((await (await stream(2)).text()).length).toBe(2 * MEGABYTE);
+		await expect((await stream(129)).text()).rejects.toThrow(
+			ResponseTooLargeError,
+		);
+	});
+
+	it("leaves operator endpoints and unlimited reads alone", async () => {
+		const operator = await fetchProvider(`${url}/2`);
+		expect((await operator.text()).length).toBe(2 * MEGABYTE);
+		const proxied = await fetchProvider(`${url}/2`, {}, tenant, "unlimited");
+		expect((await proxied.text()).length).toBe(2 * MEGABYTE);
+	});
+});
 
 describe("fetchProvider tenant base URLs", () => {
 	let server: Server;

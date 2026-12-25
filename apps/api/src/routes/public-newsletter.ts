@@ -9,7 +9,6 @@ import {
 	subscribeToNewsletter,
 	verifyNewsletterToken,
 } from "@/lib/newsletter.js";
-import { normalizeEmailForComparison } from "@/lib/referral-eligibility.js";
 import { createRoute } from "@/utils/create-route.js";
 import { EmailTimeoutError, sendTransactionalEmail } from "@/utils/email.js";
 import {
@@ -21,6 +20,7 @@ import {
 
 import { logger, toError } from "@llmgateway/logger";
 import { getClientIpFromContext } from "@llmgateway/shared/client-ip";
+import { normalizeEmailForComparison } from "@llmgateway/shared/email-comparison";
 import { normalizeEmail } from "@llmgateway/shared/email-unsubscribe";
 
 import type { ServerTypes } from "@/vars.js";

@@ -6,6 +6,7 @@ import { getStopSignal, isStopRequested } from "@/shutdown.js";
 
 import {
 	adjustOrgSpend,
+	finishWalletVideo,
 	managedCredentialOptions,
 	readProviderKey,
 	resolvePinnedVideoEnvCredential,
@@ -59,10 +60,13 @@ import {
 	buildGatewayVideoLogContentUrl,
 	buildVideoUsage,
 	getVideoProxyRedisKey,
+	isCappedOrg,
 	isContentFilterErrorText,
 	isProviderUrlGuardEnabled,
+	isSpendCapEnabled,
 	toStorableRow,
 	VIDEO_PROXY_REDIS_TTL_SECONDS,
+	VIDEO_WALLET_DEBIT_PENDING_KEY,
 } from "@llmgateway/shared";
 import { getLicensedOrganizationEnvVariant } from "@llmgateway/shared/enterprise-license";
 import {
@@ -70,6 +74,10 @@ import {
 	getVideoStorageExpiryDate,
 	parseGcsUri,
 } from "@llmgateway/shared/gcs";
+import {
+	cutResponseBody,
+	limitResponseBody,
+} from "@llmgateway/shared/limit-response";
 import { fetchSafeUserUrl } from "@llmgateway/shared/url-safety-node";
 import { buildSignedGatewayVideoLogContentUrl } from "@llmgateway/shared/video-access";
 import {
@@ -79,6 +87,17 @@ import {
 	estimateVideoInputDurationSeconds,
 	videoPerSecondPriceKeys,
 } from "@llmgateway/shared/video-generation-config";
+import {
+	clientFacingVideoJobError,
+	extractVideoJobError,
+	getReportedVideoError,
+	TERMINAL_VIDEO_STATUS_VALUES,
+	TERMINAL_VIDEO_STATUSES,
+	VIDEO_JOB_PUBLIC_ERROR_STATUS_CODE,
+	VIDEO_JOB_PUBLIC_ERROR_STATUS_TEXT,
+	VIDEO_JOB_PUBLIC_ERROR_TEXT,
+	videoLogCustomerText,
+} from "@llmgateway/shared/video-job-errors";
 import { getVideoOutputTokenPrice } from "@llmgateway/shared/video-token-pricing";
 
 import { readMp4DurationSeconds } from "./mp4-duration.js";
@@ -91,24 +110,24 @@ const UPSTREAM_FETCH_TIMEOUT_MS = 30_000;
 const WEBHOOK_DELIVERY_TIMEOUT_MS = 30_000;
 const WEBHOOK_DELIVERY_CLAIM_TTL_MS = WEBHOOK_DELIVERY_TIMEOUT_MS * 2;
 const WEBHOOK_DELIVERY_BATCH_SIZE = 25;
-// A failed video job is reported by an upstream status poll that itself
-// returned 200, so there is no real upstream status code to surface. 502 is a
-// stand-in that matches the status this path has always stamped on the log
-// row's errorDetails — do not "fix" it to the poll's actual status.
-const VIDEO_JOB_PUBLIC_ERROR_STATUS_CODE = 502;
-const VIDEO_JOB_PUBLIC_ERROR_STATUS_TEXT = "Bad Gateway";
-const VIDEO_JOB_PUBLIC_ERROR_TEXT = `Upstream provider error (${VIDEO_JOB_PUBLIC_ERROR_STATUS_CODE} ${VIDEO_JOB_PUBLIC_ERROR_STATUS_TEXT})`;
+// A finished job can hold its video, as base64.
+const MAX_TENANT_RESPONSE_BYTES = 128 * 1024 * 1024;
+// Room for the characters kept of a webhook response, at four bytes each.
+const MAX_WEBHOOK_RESPONSE_CHARS = 4000;
+const MAX_WEBHOOK_RESPONSE_BYTES = 4 * MAX_WEBHOOK_RESPONSE_CHARS;
 
 /**
  * `tenantControlled` marks a URL a customer can point anywhere (BYOK base URL,
  * webhook target): it then gets the SSRF guard — https, public addresses
- * checked at connect time, no redirects.
+ * checked at connect time, no redirects — and a bounded body: a larger one
+ * fails, or keeps only its first `keptBytes` if given.
  */
-function fetchWithSignals(
+async function fetchWithSignals(
 	url: string,
 	init: RequestInit,
 	timeoutMs: number,
 	tenantControlled = false,
+	keptBytes?: number,
 ): Promise<Response> {
 	const stopSignal = getStopSignal();
 	const timeoutSignal = AbortSignal.timeout(timeoutMs);
@@ -116,9 +135,15 @@ function fetchWithSignals(
 		...init,
 		signal: AbortSignal.any([stopSignal, timeoutSignal]),
 	};
-	return tenantControlled && isProviderUrlGuardEnabled()
-		? fetchSafeUserUrl(url, requestInit)
-		: fetch(url, requestInit);
+	if (!tenantControlled) {
+		return await fetch(url, requestInit);
+	}
+	const response = isProviderUrlGuardEnabled()
+		? await fetchSafeUserUrl(url, requestInit)
+		: await fetch(url, requestInit);
+	return keptBytes
+		? cutResponseBody(response, keptBytes)
+		: limitResponseBody(response, MAX_TENANT_RESPONSE_BYTES);
 }
 
 function isShutdownAbort(error: unknown): boolean {
@@ -160,13 +185,6 @@ const GOOGLE_AI_STUDIO_FILE_TTL_MS = 48 * 60 * 60 * 1000;
 const VIDEO_RESOLUTION_768P = "768p";
 const VIDEO_DEFAULT_RESOLUTION = "default";
 const ACTIVE_VIDEO_STATUSES = ["queued", "in_progress"] as const;
-const TERMINAL_VIDEO_STATUS_VALUES: Array<VideoJobRecord["status"]> = [
-	"completed",
-	"failed",
-	"canceled",
-	"expired",
-];
-const TERMINAL_VIDEO_STATUSES = new Set<string>(TERMINAL_VIDEO_STATUS_VALUES);
 
 const REQUESTED_VIDEO_RESOLUTIONS = [
 	"360p",
@@ -735,39 +753,6 @@ function extractStorageUri(body: Record<string, unknown>): string | null {
 	return firstVideo && typeof firstVideo.gcsUri === "string"
 		? firstVideo.gcsUri
 		: null;
-}
-
-function extractError(body: Record<string, unknown>): VideoJobRecord["error"] {
-	const candidate =
-		body.error && typeof body.error === "object"
-			? (body.error as Record<string, unknown>)
-			: undefined;
-
-	if (!candidate) {
-		return null;
-	}
-
-	return {
-		code: typeof candidate.code === "string" ? candidate.code : undefined,
-		message:
-			typeof candidate.message === "string"
-				? candidate.message
-				: "Video generation failed",
-		details: candidate,
-	};
-}
-
-function clientFacingVideoJobError(
-	providerId: string,
-	error: VideoJobRecord["error"],
-): VideoJobRecord["error"] {
-	if (!error || !isStealthProvider(providerId as ProviderId)) {
-		return error;
-	}
-
-	return {
-		message: VIDEO_JOB_PUBLIC_ERROR_TEXT,
-	};
 }
 
 function toUnixTimestamp(value: Date | null): number | null {
@@ -1709,6 +1694,7 @@ async function finalizeVideoJob(job: VideoJobRecord): Promise<void> {
 	if (!currentJob.resultLoggedAt) {
 		const now = new Date();
 		const logId = shortid();
+		let organizationIsCapped = false;
 		const claimedJob = await db.transaction(async (tx) => {
 			const jobToLog = await tx
 				.update(tables.videoJob)
@@ -1736,12 +1722,11 @@ async function finalizeVideoJob(job: VideoJobRecord): Promise<void> {
 				.where(eq(tables.organization.id, jobToLog.organizationId))
 				.limit(1)
 				.then((rows) => rows[0]);
-			const videoOutputCost =
-				jobToLog.status === "completed" ? getVideoOutputCost(jobToLog) : 0;
-			const imageInputCost =
-				jobToLog.status === "completed" ? getVideoImageInputCost(jobToLog) : 0;
-			const tokenCosts =
-				jobToLog.status === "completed" ? getVideoTokenCosts(jobToLog) : null;
+			organizationIsCapped = !!organization && isCappedOrg(organization);
+			const isBilled = isBilledVideoJob(jobToLog);
+			const videoOutputCost = isBilled ? getVideoOutputCost(jobToLog) : 0;
+			const imageInputCost = isBilled ? getVideoImageInputCost(jobToLog) : 0;
+			const tokenCosts = isBilled ? getVideoTokenCosts(jobToLog) : null;
 			const totalCost = getVideoBilledCost(jobToLog);
 			const estimatedCost =
 				jobToLog.status === "completed" &&
@@ -1762,7 +1747,7 @@ async function finalizeVideoJob(job: VideoJobRecord): Promise<void> {
 				jobToLog.upstreamStatusResponse &&
 				typeof jobToLog.upstreamStatusResponse === "object" &&
 				!Array.isArray(jobToLog.upstreamStatusResponse)
-					? extractError(
+					? extractVideoJobError(
 							jobToLog.upstreamStatusResponse as Record<string, unknown>,
 						)
 					: jobToLog.error;
@@ -1835,7 +1820,18 @@ async function finalizeVideoJob(job: VideoJobRecord): Promise<void> {
 						? UnifiedFinishReason.COMPLETED
 						: failureUnifiedFinishReason,
 				hasError: jobToLog.status !== "completed",
-				errorDetails: publicErrorDetails,
+				errorDetails:
+					publicErrorDetails &&
+					jobToLog.status !== "completed" &&
+					jobToLog.usedMode !== "api-keys"
+						? {
+								...publicErrorDetails,
+								customerText: videoLogCustomerText(
+									publicErrorDetails.responseText,
+									jobToLog.error,
+								),
+							}
+						: publicErrorDetails,
 				internalErrorDetails: redactStealthProviderError
 					? rawErrorDetails
 					: undefined,
@@ -1898,9 +1894,23 @@ async function finalizeVideoJob(job: VideoJobRecord): Promise<void> {
 					),
 				);
 
+			// The wallet is debited when the log is billed; until then the gateway
+			// counts this amount against its balance.
+			const holdsWallet =
+				jobToLog.usedMode === "credits" &&
+				!!jobToLog.endCustomerWalletId &&
+				totalCost > 0;
 			await tx
 				.update(tables.videoJob)
-				.set({ logId, ...costFields })
+				.set({
+					logId,
+					...costFields,
+					...(holdsWallet
+						? {
+								upstreamCreateResponse: sql`coalesce(${tables.videoJob.upstreamCreateResponse}, '{}'::jsonb) || ${JSON.stringify({ [VIDEO_WALLET_DEBIT_PENDING_KEY]: totalCost })}::jsonb`,
+							}
+						: {}),
+				})
 				.where(eq(tables.videoJob.id, jobToLog.id));
 
 			return { ...jobToLog, logId, ...costFields };
@@ -1914,12 +1924,28 @@ async function finalizeVideoJob(job: VideoJobRecord): Promise<void> {
 		}
 		if (claimedJob) {
 			currentJob = claimedJob;
+			// What a wallet still owes stays held until its log is billed.
+			if (
+				claimedJob.endCustomerWalletId &&
+				organizationIsCapped &&
+				isSpendCapEnabled()
+			) {
+				await finishWalletVideo(
+					{
+						walletId: claimedJob.endCustomerWalletId,
+						organizationId: claimedJob.organizationId,
+					},
+					claimedJob.id,
+					getVideoBilledCost(claimedJob),
+				);
+			}
 			// Video jobs finalize here, never through the gateway's insertLog
 			// chokepoint. The gateway already advanced the spend-cap counters by
 			// its submission-time estimate, so settle the difference to the
 			// actual credits-billed cost: completed jobs add (or refund) the
-			// delta, failed jobs refund the whole estimate. Wallet-funded and
-			// BYOK jobs bill the org nothing here; mirror organizationBilledCost.
+			// delta, failed jobs refund the whole estimate. BYOK jobs cost the org
+			// nothing, and what a wallet cannot cover is not counted in the
+			// spend caps; mirror organizationBilledCost.
 			if (
 				claimedJob.usedMode === "credits" &&
 				!claimedJob.endCustomerWalletId
@@ -2274,7 +2300,7 @@ async function fetchMinimaxV2Status(
 		mime_type: videoUrl ? "video/mp4" : undefined,
 		error:
 			normalizedStatus === "failed"
-				? (extractError(task) ?? {
+				? (extractVideoJobError(task) ?? {
 						message: "MiniMax video generation failed",
 					})
 				: null,
@@ -2417,7 +2443,7 @@ async function fetchBytedanceStatus(
 		mime_type: videoUrl ? "video/mp4" : undefined,
 		error:
 			rawStatus === "failed"
-				? (extractError(data) ?? {
+				? (extractVideoJobError(data) ?? {
 						message: "ByteDance video generation failed",
 					})
 				: null,
@@ -2640,6 +2666,7 @@ async function fetchUpstreamContentMetadata(
 	);
 	const contentType = response.headers.get("Content-Type") ?? "";
 	if (!contentType.toLowerCase().includes("application/json")) {
+		await response.body?.cancel();
 		return null;
 	}
 	const text = await response.text();
@@ -2673,19 +2700,44 @@ function logVideoJobBookkeepingError(
 	);
 }
 
-async function claimDueVideoJobsForPolling(
-	now: Date,
-): Promise<VideoJobRecord[]> {
-	return await db.transaction(async (tx) => {
-		const jobsToPoll = await tx
+/**
+ * Loads one whole job if it still matches. Jobs are listed by id only, because
+ * each can hold a large prompt, request and provider response.
+ */
+async function loadVideoJob(
+	id: string,
+	condition: ReturnType<typeof and>,
+): Promise<VideoJobRecord | undefined> {
+	try {
+		const [job] = await db
 			.select()
 			.from(tables.videoJob)
-			.where(
-				and(
-					inArray(tables.videoJob.status, [...ACTIVE_VIDEO_STATUSES]),
-					lte(tables.videoJob.nextPollAt, now),
-				),
-			)
+			.where(and(eq(tables.videoJob.id, id), condition))
+			.limit(1);
+		return job;
+	} catch (error) {
+		logger.error(
+			"Error loading video job",
+			error instanceof Error ? error : new Error(String(error)),
+			{ videoJobId: id },
+		);
+		return undefined;
+	}
+}
+
+function activeVideoJob() {
+	return inArray(tables.videoJob.status, [...ACTIVE_VIDEO_STATUSES]);
+}
+
+async function claimDueVideoJobsForPolling(
+	now: Date,
+	claimedUntil: Date,
+): Promise<string[]> {
+	return await db.transaction(async (tx) => {
+		const jobsToPoll = await tx
+			.select({ id: tables.videoJob.id })
+			.from(tables.videoJob)
+			.where(and(activeVideoJob(), lte(tables.videoJob.nextPollAt, now)))
 			.limit(25)
 			.for("update", { skipLocked: true });
 
@@ -2693,33 +2745,31 @@ async function claimDueVideoJobsForPolling(
 			return [];
 		}
 
-		const claimedUntil = new Date(now.getTime() + VIDEO_JOB_POLL_CLAIM_TTL_MS);
+		const ids = jobsToPoll.map((job) => job.id);
 		await tx
 			.update(tables.videoJob)
-			.set({
-				nextPollAt: claimedUntil,
-			})
-			.where(
-				inArray(
-					tables.videoJob.id,
-					jobsToPoll.map((job) => job.id),
-				),
-			);
+			.set({ nextPollAt: claimedUntil })
+			.where(inArray(tables.videoJob.id, ids));
 
-		return jobsToPoll.map((job) => ({
-			...job,
-			nextPollAt: claimedUntil,
-		}));
+		return ids;
 	});
 }
 
 export async function processPendingVideoJobs(): Promise<void> {
 	const now = new Date();
-	const jobsToPoll = await claimDueVideoJobsForPolling(now);
+	const claimedUntil = new Date(now.getTime() + VIDEO_JOB_POLL_CLAIM_TTL_MS);
+	const jobsToPoll = await claimDueVideoJobsForPolling(now, claimedUntil);
 
-	for (const job of jobsToPoll) {
+	for (const id of jobsToPoll) {
 		if (isStopRequested()) {
 			break;
+		}
+		const job = await loadVideoJob(
+			id,
+			and(activeVideoJob(), eq(tables.videoJob.nextPollAt, claimedUntil)),
+		);
+		if (!job) {
+			continue;
 		}
 		// Upstream status failures are expected; they back off and fail the job.
 		let isUpstreamPollFailure = true;
@@ -2784,8 +2834,10 @@ export async function processPendingVideoJobs(): Promise<void> {
 					status,
 					progress,
 					error: clientFacingVideoJobError(
-						job.usedProvider,
-						extractError(enrichedUpstreamStatus),
+						job,
+						status,
+						enrichedUpstreamStatus,
+						isTimedOut ? "timeout" : "provider",
 					),
 					contentUrl:
 						extractContentUrl(enrichedUpstreamStatus) ?? job.contentUrl,
@@ -2906,7 +2958,8 @@ export async function processPendingVideoJobs(): Promise<void> {
 				hasVideoJobTimedOut(job, now) ||
 				nextErrorCount >= VIDEO_JOB_MAX_POLL_ERROR_COUNT
 			) {
-				const failedResponse = hasVideoJobTimedOut(job, now)
+				const isTimedOut = hasVideoJobTimedOut(job, now);
+				const failedResponse = isTimedOut
 					? buildVideoJobTimeoutResponse(job, now, currentStatusResponse)
 					: addRequestedVideoMetadata(job, {
 							...currentStatusResponse,
@@ -2932,8 +2985,10 @@ export async function processPendingVideoJobs(): Promise<void> {
 							status: "failed",
 							progress: 100,
 							error: clientFacingVideoJobError(
-								job.usedProvider,
-								extractError(failedResponse),
+								job,
+								"failed",
+								failedResponse,
+								isTimedOut ? "timeout" : "poll_error_limit",
 							),
 							completedAt: now,
 							lastPolledAt: now,
@@ -2996,27 +3051,30 @@ export async function processPendingVideoJobs(): Promise<void> {
 		}
 	}
 
-	const terminalJobsToFinalize = await db
-		.select()
-		.from(tables.videoJob)
-		.where(
+	const awaitsFinalization = and(
+		inArray(tables.videoJob.status, TERMINAL_VIDEO_STATUS_VALUES),
+		videoBillingNotQuarantined(),
+		or(
+			isNull(tables.videoJob.resultLoggedAt),
 			and(
-				inArray(tables.videoJob.status, TERMINAL_VIDEO_STATUS_VALUES),
-				videoBillingNotQuarantined(),
-				or(
-					isNull(tables.videoJob.resultLoggedAt),
-					and(
-						eq(tables.videoJob.callbackStatus, "pending"),
-						isNull(tables.videoJob.callbackEventId),
-					),
-				),
+				eq(tables.videoJob.callbackStatus, "pending"),
+				isNull(tables.videoJob.callbackEventId),
 			),
-		)
+		),
+	);
+	const terminalJobsToFinalize = await db
+		.select({ id: tables.videoJob.id })
+		.from(tables.videoJob)
+		.where(awaitsFinalization)
 		.limit(25);
 
-	for (const job of terminalJobsToFinalize) {
+	for (const { id } of terminalJobsToFinalize) {
 		if (isStopRequested()) {
 			break;
+		}
+		const job = await loadVideoJob(id, awaitsFinalization);
+		if (!job) {
+			continue;
 		}
 		try {
 			await finalizeVideoJob(job);
@@ -3100,10 +3158,11 @@ async function deliverWebhook(
 			},
 			WEBHOOK_DELIVERY_TIMEOUT_MS,
 			true,
+			MAX_WEBHOOK_RESPONSE_BYTES,
 		);
 		const responseText = (await response.text())
 			.replaceAll("\0", "")
-			.slice(0, 4000);
+			.slice(0, MAX_WEBHOOK_RESPONSE_CHARS);
 
 		if (response.ok) {
 			await db.transaction(async (tx) => {
@@ -3867,8 +3926,42 @@ function getVideoTokenCosts(job: VideoJobRecord): VideoTokenCosts | null {
 			.toNumber(),
 	};
 }
-function getVideoBilledCost(job: VideoJobRecord): number {
+
+/**
+ * xAI can call a job done that has an error or no video. It reports what the
+ * job cost: an explicit zero means nobody was charged, a missing cost does not.
+ */
+function isUnchargedXaiVideoJob(
+	job: VideoJobRecord,
+	status: Record<string, unknown>,
+): boolean {
+	return (
+		getUpstreamVideoUsage(job)?.cost_in_usd_ticks === 0 &&
+		(getReportedVideoError(status) !== null || !job.contentUrl)
+	);
+}
+
+/**
+ * Per provider, the completed jobs it does not charge us for, so the customer
+ * is not charged either. Every other completed job is charged.
+ */
+const UNCHARGED_COMPLETED_VIDEO_JOBS: Partial<
+	Record<string, typeof isUnchargedXaiVideoJob>
+> = {
+	xai: isUnchargedXaiVideoJob,
+};
+
+function isBilledVideoJob(job: VideoJobRecord): boolean {
 	if (job.status !== "completed") {
+		return false;
+	}
+	const status = getVideoStatusResponse(job);
+	const isUncharged = UNCHARGED_COMPLETED_VIDEO_JOBS[job.usedProvider];
+	return !(status && isUncharged?.(job, status));
+}
+
+function getVideoBilledCost(job: VideoJobRecord): number {
+	if (!isBilledVideoJob(job)) {
 		return 0;
 	}
 	const tokenCosts = getVideoTokenCosts(job);

@@ -1,5 +1,6 @@
 import { Decimal } from "decimal.js";
 
+import { holdUnbilledCost } from "@llmgateway/actions";
 import { publishToQueue, LOG_QUEUE } from "@llmgateway/cache";
 import {
 	shortenRejectedLog,
@@ -21,11 +22,13 @@ import {
 	isEuGatewayMode,
 } from "./eu-mode.js";
 import { recordHopLog, recordUnpublishedHopLog } from "./hop-log.js";
+import { getCurrentInflightScope } from "./inflight-scope.js";
 import { getLogErrorCategory } from "./log-error-category.js";
 import { recordProviderKeyUsage } from "./provider-key-rate-limit.js";
 import { recordProviderTokenUsage } from "./provider-rate-limit.js";
 import { markRequestLogged } from "./request-log-context.js";
 import { recordSpend } from "./spend-limit.js";
+import { HOLD_TIMEOUT_MS, withTimeout } from "./spend-reservation.js";
 import {
 	redactErrorDetails,
 	shouldRedactProviderError,
@@ -33,6 +36,22 @@ import {
 import { isUpstreamFailure } from "./upstream-finish-reason.js";
 
 import type { InferInsertModel, log } from "@llmgateway/db";
+
+const MAX_FINISH_REASON_LENGTH = 512;
+
+/** The finish reason to store: a custom provider can send any value. */
+export function toStoredFinishReason(
+	finishReason: unknown,
+): string | null | undefined {
+	if (finishReason === null || finishReason === undefined) {
+		return finishReason;
+	}
+	const text =
+		typeof finishReason === "string"
+			? finishReason
+			: JSON.stringify(finishReason);
+	return text.slice(0, MAX_FINISH_REASON_LENGTH);
+}
 
 /**
  * Check if a finish reason is expected to map to UNKNOWN
@@ -363,10 +382,12 @@ function toDecimalOrZero(value: number | string | null | undefined): Decimal {
 /**
  * The portion of a log's cost that actually drains `organization.credits`, which
  * is what the per-org spend caps are meant to bound. Mirrors the worker's debit
- * rules in `batchProcessLogs` exactly — blended `log.cost` would overstate it:
+ * rules in `batchProcessLogs`, except for wallet shortfalls — blended `log.cost`
+ * would overstate it:
  *
  * - end-user wallet rows debit `wallet.balance` for inference, so only their
- *   data-storage cost hits the org;
+ *   data-storage cost counts here. The part a wallet cannot cover is known only
+ *   when the worker bills the row, which counts it then (`settleWalletSpend`);
  * - BYOK (`usedMode: "api-keys"`) rows pay the provider directly, so again only
  *   data storage hits the org;
  * - cached rows are not charged for inference;
@@ -390,6 +411,59 @@ export function organizationBilledCost(logData: LogInsertData): number {
 	return toDecimalOrZero(logData.billingCost ?? logData.cost)
 		.plus(storage)
 		.toNumber();
+}
+
+/**
+ * Until the worker bills a wallet's row, its cost stays held, if the request
+ * held any (see spend-reservation.ts). Mirrors the worker's wallet debit. Once
+ * Redis has confirmed a row, a second call for it changes nothing; until then
+ * it tries again.
+ */
+export async function holdWalletCost(
+	logData: LogInsertData,
+	logId: string,
+): Promise<void> {
+	const hold = getCurrentInflightScope()?.spendHold;
+	const walletId = logData.endCustomerWalletId;
+	if (
+		!walletId ||
+		hold?.wallet?.walletId !== walletId ||
+		!hold.judged ||
+		hold.heldLogIds.has(logId) ||
+		logData.cached
+	) {
+		return;
+	}
+	const cost = toDecimalOrZero(logData.billingCost ?? logData.cost).toNumber();
+	if (
+		cost > 0 &&
+		(await holdUnbilledCost(hold.wallet, logId, cost, hold.field))
+	) {
+		hold.heldLogIds.add(logId);
+	}
+}
+
+/**
+ * `holdWalletCost` for a row that is written after the response, when the hold
+ * of the request has ended. The response waits for it, but not for a Redis that
+ * does not answer.
+ */
+export async function holdWalletCostEarly(
+	logData: LogInsertData,
+	logId: string,
+): Promise<void> {
+	try {
+		await withTimeout(
+			holdWalletCost(logData, logId),
+			HOLD_TIMEOUT_MS,
+			"early cost",
+		);
+	} catch (error) {
+		logger.warn("Wallet cost not held before the response", {
+			organizationId: logData.organizationId,
+			reason: String(error),
+		});
+	}
 }
 
 /**
@@ -519,6 +593,7 @@ export async function insertLog(
 		}
 	}
 
+	logData.finishReason = toStoredFinishReason(logData.finishReason);
 	if (logData.unifiedFinishReason === undefined) {
 		if (logData.canceled) {
 			logData.unifiedFinishReason = UnifiedFinishReason.CANCELED;
@@ -608,14 +683,18 @@ export async function insertLog(
 	// Maintain per-org daily/monthly spend-cap counters. Single DRY chokepoint
 	// for every request path; swallows its own Redis errors so logging is never
 	// blocked.
-	await recordSpend(logData.organizationId, organizationBilledCost(logData));
+	const id = logData.id ?? shortid();
+	await Promise.all([
+		recordSpend(logData.organizationId, organizationBilledCost(logData)),
+		holdWalletCost(logData, id),
+	]);
 	await recordRateLimitUsage(logData);
 
 	// A stable id makes the worker's insert idempotent: a retried or redelivered
 	// message hits ON CONFLICT (id) DO NOTHING instead of billing twice.
 	const queued: QueuedLogData = {
 		...logData,
-		id: logData.id ?? shortid(),
+		id,
 		enqueuedAt: Date.now(),
 	};
 	try {

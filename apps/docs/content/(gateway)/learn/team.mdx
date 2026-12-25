@@ -54,6 +54,14 @@ Use **Project admin** for someone who needs to manage a project's settings and a
 
 Pending invitations reserve a seat. The Members card shows the current seat count and plan limit, and **Add Member** is disabled when the limit is reached. The default limit is **5 seats**, raised to **100** with [Enterprise](https://llmgateway.io/enterprise) access (an organization-specific override may apply; [contact us](mailto:contact@llmgateway.io) if you need more).
 
+### Remove a member
+
+Removing a member ends their access and deactivates their personal API keys. Pending invitations to their current and former main addresses are revoked, also when a colleague has a former one now. Signing in with SSO or Google does not add them again, and neither does a directory sync that still lists them; [Audit logs](/features/audit-logs) show when that happened, at most once a week per person. Members who remove themselves can join again.
+
+LLM Gateway recognizes a removed person by three things: their account, the ID your directory (SCIM) has for them if it was recorded, and their main address, which is that of the account or the `userName` or primary email the directory sent for it, now or earlier. Removing `jane@acme.com` also covers `jane+tag@acme.com`. Other addresses in a directory profile, such as a shared mailbox, do not count, and what happens to other people does not change someone's removal. A removed person whom the directory sends as a new person, with a new ID and a new main address, cannot be recognized, so also end their access in your identity provider.
+
+To bring someone back, send a new invitation with **Add Member**, to the address of their account or the one your identity provider has for them now. If an older invitation to that address is still listed under **Pending Invitations**, revoke it first. A directory sync then applies the invited role and projects as well, once the address is confirmed or on a verified SSO domain. A colleague who has the former main address of a removed person also needs a new invitation from after the removal. If your directory (SCIM) removed the person, assigning them there again is enough.
+
 ## Organization teams
 
 Open **Teams** to group developers under a shared project, IAM, and budget policy. One developer can belong to one organization team; other roles cannot be assigned. Promoting a Developer to Project admin clears their team assignment.

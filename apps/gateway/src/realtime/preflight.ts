@@ -27,6 +27,10 @@ import { CodedHTTPException } from "@/lib/error-response.js";
 import { throwIamException, validateRequestModelAccess } from "@/lib/iam.js";
 import { getOrganizationBlockReason } from "@/lib/organization-access.js";
 import { forwardedSafetyIdentifier } from "@/lib/safety-identifier.js";
+import {
+	assertKeyCreatorVerified,
+	type UnverifiedWarning,
+} from "@/lib/unverified-account.js";
 
 import {
 	createUpstreamClientRequestId,
@@ -80,6 +84,8 @@ export interface RealtimePreflightInput {
 
 export interface RealtimePreflightResult {
 	apiKey: GatewayApiKey;
+	/** Shared by every later check of the session, so it is warned about once. */
+	unverifiedWarning: UnverifiedWarning;
 	project: Project;
 	organization: Organization;
 	sessionType: RealtimeSessionType;
@@ -154,6 +160,7 @@ function toConnectError(error: unknown): RealtimeConnectError {
 			error.status,
 			error instanceof CodedHTTPException ? error.code : "request_rejected",
 			error.message,
+			{ cause: error.cause },
 		);
 	}
 	throw error;
@@ -225,6 +232,12 @@ async function runRealtimePreflightInner(
 			"Unauthorized: This LLMGateway API token is not active (it may be disabled or deleted).",
 		);
 	}
+	const unverifiedWarning: UnverifiedWarning = { logged: false };
+	await assertKeyCreatorVerified(
+		input.token,
+		"/v1/realtime",
+		unverifiedWarning,
+	);
 
 	let sessionType: RealtimeSessionType = input.live ? "live" : "realtime";
 	let match = transcriptionIntent
@@ -513,6 +526,7 @@ async function runRealtimePreflightInner(
 
 	return {
 		apiKey,
+		unverifiedWarning,
 		project,
 		organization,
 		sessionType,

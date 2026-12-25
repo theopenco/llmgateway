@@ -12,7 +12,7 @@ import {
 	getActiveUserOrganizationIds,
 	getApiKeyScope,
 	getUserProjectIds,
-	userHasProjectAccess,
+	userCanReadRequest,
 } from "@/utils/authorization.js";
 import { createRoute } from "@/utils/create-route.js";
 import { scrubMessagesBase64 } from "@/utils/scrub-messages-base64.js";
@@ -43,6 +43,7 @@ import {
 	rootModelIdSql,
 } from "@llmgateway/db";
 import { LOG_ERROR_TYPES } from "@llmgateway/shared";
+import { toCustomerLog } from "@llmgateway/shared/customer-log";
 import { buildSignedGatewayVideoLogContentUrl } from "@llmgateway/shared/video-access";
 
 import type { ServerTypes } from "@/vars.js";
@@ -211,7 +212,7 @@ const logSchema = z.object({
 	toolChoice: toolChoice.nullable(),
 	toolResults: toolResults.nullable(),
 	hasError: z.boolean().nullable(),
-	errorDetails: errorDetails.nullable(),
+	errorDetails: errorDetails.omit({ customerText: true }).nullable(),
 	errorCategory: z.enum(LOG_ERROR_CATEGORIES).nullable(),
 	cost: z.number().nullable(),
 	inputCost: z.number().nullable(),
@@ -922,7 +923,7 @@ logs.openapi(get, async (c) => {
 	}
 
 	const enrichedLogs = await withNames(
-		await enrichLogsWithVideoContentUrls(paginatedLogs),
+		await enrichLogsWithVideoContentUrls(paginatedLogs.map(toCustomerLog)),
 	);
 
 	const logsForResponse = enrichedLogs.map((log) => {
@@ -1125,7 +1126,7 @@ logs.openapi(getById, async (c) => {
 			.where(eq(tables.log.requestId, id))
 			.limit(1);
 	});
-	const [log] = await withNames(found);
+	const [log] = await withNames(found.map(toCustomerLog));
 
 	// An inaccessible log answers exactly like a missing one, so the response
 	// never confirms that an id exists outside the caller's access.
@@ -1135,19 +1136,7 @@ logs.openapi(getById, async (c) => {
 		throw notFound();
 	}
 
-	// Verify the user can access this log's project (RBAC-aware: developers are
-	// limited to their granted projects).
-	if (!(await userHasProjectAccess(user.id, log.projectId))) {
-		throw notFound();
-	}
-
-	// Within a granted project, a developer may still only read their own keys'
-	// requests — the payload carries the full prompt and completion.
-	const scope = await getApiKeyScope(user.id, [log.projectId]);
-	if (
-		scope.restrictedProjectIds.includes(log.projectId) &&
-		!scope.ownApiKeyIds.includes(log.apiKeyId)
-	) {
+	if (!(await userCanReadRequest(user.id, log))) {
 		throw notFound();
 	}
 

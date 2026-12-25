@@ -11,6 +11,7 @@ import { parseVideoDataUrl, type RequestVideo } from "@/lib/video-hash.js";
 import {
 	fromGeminiAnswers,
 	getDecisionsUpstreamPath,
+	getSystemOneModel,
 	type DecisionWireFormat,
 	geminiDecisionInputTokens,
 } from "@llmgateway/actions";
@@ -20,10 +21,13 @@ import { toGeminiDecisionRequest } from "./gemini-translation.js";
 import { handleDecisionRequest } from "./handle-decision-request.js";
 import { loadDecisionImage } from "./load-decision-image.js";
 import {
+	asRecord,
 	decisionInputHasPart,
 	fromTypeSafeResponse,
+	loadClefImages,
 	loadPerplexityImages,
 	loadTypeSafeAssets,
+	planClefImages,
 	planPerplexityImages,
 	planTypeSafeImages,
 	toPerplexityDecisionRequest,
@@ -389,7 +393,11 @@ decisions.openapi(createDecision, async (c): Promise<any> => {
 			safetyIdentifier,
 			wireFormat,
 		) => {
-			const path = getDecisionsUpstreamPath(providerId, wireFormat);
+			const path = getDecisionsUpstreamPath(
+				providerId,
+				wireFormat,
+				upstreamModel,
+			);
 			if (wireFormat === "gemini") {
 				return { path, ...toGeminiDecisionRequest(upstreamModel, request) };
 			}
@@ -439,6 +447,26 @@ decisions.openapi(createDecision, async (c): Promise<any> => {
 						: {}),
 				};
 			}
+			if (providerId === "cloudflare") {
+				const { urls, refs } = planClefImages(request.input);
+				return {
+					path,
+					body: toTypeSafeRequest(
+						getSystemOneModel(providerId, upstreamModel),
+						request,
+						refs,
+					),
+					...(urls.length > 0
+						? {
+								loadBody: async (signal) => ({
+									images: await loadClefImages(urls, (url, maxSizeMB) =>
+										loadDecisionImage(url, maxSizeMB, signal),
+									),
+								}),
+							}
+						: {}),
+				};
+			}
 			const images = planTypeSafeImages(request.input);
 			const body = toTypeSafeRequest(upstreamModel, request, images.refs);
 			return {
@@ -465,7 +493,17 @@ decisions.openapi(createDecision, async (c): Promise<any> => {
 					: {}),
 			};
 		},
-		normalizeResponse: (_providerId, upstream, responseModel, wireFormat) => {
+		normalizeResponse: (
+			providerId,
+			upstreamBody,
+			responseModel,
+			wireFormat,
+		) => {
+			// Cloudflare wraps the System One answer in its API envelope.
+			const upstream =
+				providerId === "cloudflare" && wireFormat === "system-one"
+					? asRecord(upstreamBody.result)
+					: upstreamBody;
 			let body: Record<string, unknown>;
 			switch (wireFormat) {
 				case "openai":

@@ -129,6 +129,7 @@ How it decides:
 - It needs at least one shadow classifier. The first one, in the order they are configured, that returned a verdict counts.
 - "No verdict" means that part of the request's text was never scored, and nothing that was scored is a violation. A violation in the scored part stands as the deciding verdict. A failed image check alone does not count, and neither does a request without text.
 - **Groups the fallback may block** defaults to child safety and cyber abuse. If **Block only selected groups** is on, the group must be selected there too. Other matches are only recorded.
+- By default the internal classifier reads the whole conversation and OpenAI only the latest turn. With **Enforce**, a request can then be blocked for text in an earlier turn that OpenAI passed. To avoid this, set **Internal classifier input** to **Latest turn only**.
 - It reads text, never images. It does not open child-safety review cases, count toward automatic suspension or child-safety statistics, or decide for the low-trust image policy.
 - If no shadow classifier has a verdict either, the request goes through and is recorded as having no verdict.
 - Flagged requests are preserved under the same rules as the deciding classifier's, marked as decided by the fallback. **Content filter → Classifier comparison** lists what the fallback decided, flagged and blocked, separately from the deciding numbers.
@@ -191,7 +192,15 @@ Managed credentials cover the same axes as the environment variables they replac
 - Several credentials per provider, selected with the same health-aware routing
   as the comma-separated env lists.
 - A per-credential audience (all organizations / enterprise plans / DevPass and
-  Chat plans), mirroring the `__ENTERPRISE` and `__PLANS` suffixes below.
+  Chat plans), mirroring the `__ENTERPRISE` and `__PLANS` suffixes below. An
+  "all organizations" credential also serves a plan that has no credential of
+  its own. To rule that out, choose **Selected kinds** and tick any of pay
+  as you go, enterprise plans and DevPass and Chat plans: the credential then
+  serves exactly those, next to their other credentials, and is never a fallback
+  for the rest. A kind left without a credential cannot use the provider, and its
+  environment variables stay unused. Set it once every gateway runs a release
+  that has the setting; older releases ignore it, so deactivate such a credential
+  before rolling back to one.
 - A region, mirroring the `{ENV_VAR}__{REGION}` overrides. Required for
   providers with no global region, optional otherwise.
 - An optional list of allowed models, for accounts that only have part of the
@@ -201,7 +210,8 @@ Managed credentials cover the same axes as the environment variables they replac
   leaves out models you removed from the list yourself. Models without a live
   test, such as video generation, stay manual. Each
   run is listed under the credential's sync history.
-- Optional dedicated organizations, searchable by name, email or id. An
+- Optional dedicated organizations, searchable by name, email or id. The table
+  hides these credentials until you turn on **Show dedicated**. An
   organization with an active dedicated credential for a provider uses its
   dedicated credentials for that provider's credits-mode traffic (still billed
   to its credits). By default it is locked to them, never using shared ones or

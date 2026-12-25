@@ -89,8 +89,10 @@ import {
 	errorWindowOption,
 } from "@/lib/provider-key-error-window";
 import {
+	mergeVisibleOrder,
 	providerKeySelectionPositions,
 	providerKeySelectionOrder,
+	reorderVisibleKeys,
 } from "@/lib/provider-key-selection";
 import { formatUsd, isInRotation } from "@/lib/provider-key-spend";
 import {
@@ -151,6 +153,48 @@ const VARIANT_ENV_SUFFIXES: Record<Variant, string | null> = {
 
 const VARIANT_ORDER: Variant[] = ["default", "enterprise", "plans"];
 
+/** The same kinds as a pick list, where "default" is not a catch-all. */
+const KIND_LABELS: Record<Variant, string> = {
+	default: "Pay as you go",
+	enterprise: "Enterprise plans",
+	plans: "DevPass / Chat plans",
+};
+
+/** "Applies to" value that opens the pick list of organization kinds. */
+const SELECTED_KINDS = "selected";
+
+/** Kinds a new pick list starts from: everyone the current setting can reach. */
+function reachableKinds(variant: Variant): Variant[] {
+	return variant === "default" ? VARIANT_ORDER : [variant];
+}
+
+function kindList(kinds: Variant[]): string {
+	return kinds.map((kind) => KIND_LABELS[kind]).join(", ");
+}
+
+function excludedKinds(audience: Variant[]): Variant[] {
+	return VARIANT_ORDER.filter((kind) => !audience.includes(kind));
+}
+
+/** What limiting a credential to these kinds means for them and the others. */
+function audienceHint(audience: Variant[]): string {
+	if (audience.length === 0) {
+		return "Select at least one.";
+	}
+	const excluded = excludedKinds(audience);
+	const plans = audience.filter((kind) => kind !== "default");
+	return [
+		excluded.length > 0
+			? `Never used for ${kindList(excluded)}, not even as a fallback. Without another credential they cannot use this provider.`
+			: "Serves every kind, also those with a credential of their own.",
+		plans.length > 0
+			? `All ${kindList(plans)} traffic moves to the credentials set for it: with only this one, retries have no second.`
+			: "",
+	]
+		.filter(Boolean)
+		.join(" ");
+}
+
 /**
  * Sentinel for "no region pinned". Radix Select cannot hold an empty string as
  * an item value, and the API models an unpinned credential as a null region.
@@ -163,9 +207,11 @@ const ANY_REGION = "__any__";
  */
 const ALL_PROVIDERS = "__all__";
 
-type VariantCounts = Record<Variant, number>;
+/** Credentials covering each kind, and how many there are: one can cover several. */
+type VariantCounts = Record<Variant | "total", number>;
 
 const NO_CREDENTIALS: VariantCounts = {
+	total: 0,
 	default: 0,
 	enterprise: 0,
 	plans: 0,
@@ -190,10 +236,6 @@ const MODEL_KIND_LABELS: Record<ProviderModelKind, string> = {
 	video: "Video models",
 	decision: "Decision models",
 };
-
-function totalOf(counts: VariantCounts): number {
-	return counts.default + counts.enterprise + counts.plans;
-}
 
 interface ProviderCredentialsManagerProps {
 	credentials: ProviderCredential[];
@@ -230,7 +272,7 @@ type EnvCredential = ProviderCredentialCatalogEntry["envCredentials"][number];
  * the managed credentials so an operator sees every key that can serve a
  * provider in one table. Read-only by nature: it can only be changed by
  * redeploying, so there is no edit/delete and it takes no part in reordering.
- * `superseded` marks it visibly unused once the provider has any managed
+ * `superseded` marks it visibly unused once the provider has any shared managed
  * credential for customers — the gateway then ignores every variable of that provider,
  * whatever audience or region the credential is scoped to.
  */
@@ -419,6 +461,10 @@ function usageMetric(
 	}
 }
 
+function isDedicatedCredential(credential: ProviderCredential): boolean {
+	return credential.dedicatedOrganizations.length > 0;
+}
+
 function isDeletedCredential(credential: ProviderCredential): boolean {
 	return (
 		credential.status === "deleted" || credential.status === "pending_deletion"
@@ -479,7 +525,11 @@ function RotationPosition({
 		return (
 			<span
 				className="text-xs tabular-nums text-muted-foreground"
-				title={`Step ${position} within this provider, audience and region. Round-robin members share one pool; ordered keys keep individual positions before or after it.`}
+				title={`Step ${position} within this provider, audience and region${
+					isDedicatedCredential(credential)
+						? ", among credentials dedicated to exactly the same organizations"
+						: ""
+				}. Round-robin members share one pool; ordered keys keep individual positions before or after it.`}
 			>
 				{position}
 				{credential.selectionStrategy === "round_robin" ? " · Pool" : ""}
@@ -591,7 +641,7 @@ function ManagedCredentialCells({
 					))}
 			</TableCell>
 			<TableCell className="text-sm">
-				{credential.dedicatedOrganizations.length > 0 ? (
+				{isDedicatedCredential(credential) ? (
 					<>
 						<Badge
 							variant="outline"
@@ -613,6 +663,18 @@ function ManagedCredentialCells({
 								: "Locked to dedicated"}
 						</div>
 					</>
+				) : credential.audience ? (
+					<div
+						className="flex flex-col items-start gap-1"
+						title="Serves exactly these organizations, never the others, not even as a fallback."
+					>
+						{kindList(credential.audience)}
+						{excludedKinds(credential.audience).map((kind) => (
+							<Badge key={kind} variant="outline" className="text-[11px]">
+								Not {KIND_LABELS[kind]}
+							</Badge>
+						))}
+					</div>
 				) : (
 					(VARIANT_LABELS[credential.variant as Variant] ?? credential.variant)
 				)}
@@ -756,6 +818,7 @@ export function ProviderCredentialsManager({
 	// The page reads `deleted` server-side to decide whether the API returns
 	// soft-deleted credentials at all.
 	const showDeleted = searchParams.get("deleted") === "1";
+	const showDedicated = searchParams.get("dedicated") === "1";
 	const sort = parseSort(searchParams.get("sort"));
 	// Read server-side too: the page asks the API for this window's series.
 	const usageWindow = resolveCredentialPeriod({
@@ -867,17 +930,25 @@ export function ProviderCredentialsManager({
 		return groups;
 	}, [credentials]);
 
-	// Every provider with a listed credential, in the API's provider order.
+	const isVisible = useCallback(
+		(credential: ProviderCredential) =>
+			showDedicated || !isDedicatedCredential(credential),
+		[showDedicated],
+	);
+
+	// Visible credentials of every provider that has any, in the API's provider
+	// order. A provider whose credentials are all hidden stays, with a count of 0.
 	const providerCounts = useMemo(() => {
 		const counts = new Map<string, number>();
 		for (const credential of credentials) {
 			counts.set(
 				credential.provider,
-				(counts.get(credential.provider) ?? 0) + 1,
+				(counts.get(credential.provider) ?? 0) +
+					(isVisible(credential) ? 1 : 0),
 			);
 		}
 		return counts;
-	}, [credentials]);
+	}, [credentials, isVisible]);
 
 	const catalogById = useMemo(
 		() => new Map(catalog.map((entry) => [entry.id, entry])),
@@ -897,21 +968,19 @@ export function ProviderCredentialsManager({
 		for (const credential of liveCredentials) {
 			// Dedicated credentials serve only their organizations, not an audience.
 			if (
-				credential.dedicatedOrganizations.length > 0 ||
+				isDedicatedCredential(credential) ||
 				credential.trafficScope === "internal"
 			) {
 				continue;
 			}
-			const current = counts.get(credential.provider) ?? {
-				default: 0,
-				enterprise: 0,
-				plans: 0,
+			const next = {
+				...(counts.get(credential.provider) ?? NO_CREDENTIALS),
 			};
-			const variant = credential.variant as Variant;
-			counts.set(credential.provider, {
-				...current,
-				[variant]: (current[variant] ?? 0) + 1,
-			});
+			next.total += 1;
+			for (const kind of credential.audience ?? [credential.variant]) {
+				next[kind] += 1;
+			}
+			counts.set(credential.provider, next);
 		}
 		return counts;
 	}, [liveCredentials]);
@@ -986,13 +1055,13 @@ export function ProviderCredentialsManager({
 				label: "All providers",
 				annotation: (
 					<Badge variant="secondary" className="text-[11px]">
-						{credentials.length}
+						{credentials.filter(isVisible).length}
 					</Badge>
 				),
 			},
 			...options,
 		];
-	}, [providerCounts, catalogById, credentials.length]);
+	}, [providerCounts, catalogById, credentials, isVisible]);
 
 	const matchesProviderFilter = useCallback(
 		(provider: string) =>
@@ -1000,9 +1069,8 @@ export function ProviderCredentialsManager({
 		[providerFilter],
 	);
 
-	// Display-only: `order` keeps every provider so the counts in the create
-	// dialog and the reorder payloads stay whole. Filtering by provider also
-	// leaves each shown group complete, which the reorder endpoint requires.
+	// Display-only: `order` keeps every credential, dedicated ones included,
+	// because the reorder endpoint requires a provider's complete list.
 	const visibleProviders = useMemo(
 		() => Array.from(providerCounts.keys()).filter(matchesProviderFilter),
 		[providerCounts, matchesProviderFilter],
@@ -1015,14 +1083,17 @@ export function ProviderCredentialsManager({
 			return [];
 		}
 		return credentials
-			.filter((credential) => matchesProviderFilter(credential.provider))
+			.filter(
+				(credential) =>
+					matchesProviderFilter(credential.provider) && isVisible(credential),
+			)
 			.map((credential) => ({
 				credential,
 				metric: usageMetric(credential, sort),
 			}))
 			.sort((a, b) => b.metric - a.metric)
 			.map(({ credential }) => credential);
-	}, [credentials, sort, matchesProviderFilter]);
+	}, [credentials, sort, matchesProviderFilter, isVisible]);
 
 	/**
 	 * Rotation position per credential id, counting only the credentials the
@@ -1055,15 +1126,17 @@ export function ProviderCredentialsManager({
 		[catalog],
 	);
 
-	// Providers with an ACTIVE managed credential for customers. The gateway stops reading a
-	// provider's environment the moment it has one — whatever that credential's
-	// audience or region — so every env key of such a provider is unused.
+	// Providers with an ACTIVE shared credential for customers. The gateway stops
+	// reading a provider's environment the moment it has one — whatever that
+	// credential's audience or region — so every env key of such a provider is
+	// unused. Dedicated credentials leave it in use for other organizations.
 	const managedProviders = useMemo(() => {
 		const set = new Set<string>();
 		for (const credential of liveCredentials) {
 			if (
 				credential.status === "active" &&
-				credential.trafficScope !== "internal"
+				credential.trafficScope !== "internal" &&
+				!isDedicatedCredential(credential)
 			) {
 				set.add(credential.provider);
 			}
@@ -1086,6 +1159,21 @@ export function ProviderCredentialsManager({
 				.sort(),
 		[envByProvider, providerCounts, matchesProviderFilter],
 	);
+
+	const dedicatedCount = useMemo(
+		() =>
+			credentials.filter(
+				(credential) =>
+					isDedicatedCredential(credential) &&
+					matchesProviderFilter(credential.provider),
+			).length,
+		[credentials, matchesProviderFilter],
+	);
+
+	const onlyHiddenCredentials =
+		dedicatedCount > 0 &&
+		visibleProviders.every((provider) => providerCounts.get(provider) === 0) &&
+		!Array.from(envByProvider.keys()).some(matchesProviderFilter);
 
 	const resetUpdate = updateMutation.reset;
 	const resetDelete = deleteMutation.reset;
@@ -1144,26 +1232,37 @@ export function ProviderCredentialsManager({
 		);
 	}
 
-	function applyReorder(provider: string, ids: string[]) {
+	function applyReorder(provider: string, visibleIds: string[]) {
 		if (!preDragOrder.current) {
 			preDragOrder.current = new Map(order);
 		}
-		setOrder((current) => new Map(current).set(provider, ids));
+		setOrder((current) =>
+			new Map(current).set(
+				provider,
+				mergeVisibleOrder(current.get(provider) ?? [], visibleIds),
+			),
+		);
 	}
 
-	function commitReorder(provider: string, ids: string[]) {
+	function commitReorder(provider: string, visibleIds: string[]) {
 		const snapshot = preDragOrder.current;
 		preDragOrder.current = null;
 		if (!snapshot) {
 			return;
 		}
 
-		const keys = ids.flatMap((id) => {
+		const visibleKeys = visibleIds.flatMap((id) => {
 			const credential = credentialById.get(id);
 			return credential ? [credential] : [];
 		});
-		const groupedIds = providerKeySelectionOrder(keys, isInRotation).map(
-			({ id }) => id,
+		// Merge into the stored order, not the regrouped one on screen, so saving
+		// never moves a hidden credential.
+		const groupedIds = reorderVisibleKeys(
+			liveCredentials
+				.filter((credential) => credential.provider === provider)
+				.map(({ id }) => id),
+			visibleKeys,
+			isInRotation,
 		);
 		setOrder((current) => new Map(current).set(provider, groupedIds));
 		setSavingProvider(provider);
@@ -1240,10 +1339,11 @@ export function ProviderCredentialsManager({
 
 			<TabsContent value="credentials" className="flex flex-col gap-2">
 				<p className="text-xs text-muted-foreground">
-					Positions are per provider, audience and region. Eligible round-robin
-					keys share one pool at their earliest member’s position. Ordered keys
-					keep individual positions before or after the pool. Model access,
-					health and limits can change eligibility.
+					Positions are per provider, audience and region, with dedicated
+					credentials numbered separately for each set of organizations.
+					Eligible round-robin keys share one pool at their earliest member’s
+					position. Ordered keys keep individual positions before or after the
+					pool. Model access, health and limits can change eligibility.
 				</p>
 				<div className="flex flex-wrap items-center justify-between gap-3">
 					<EnvSourceNote
@@ -1252,6 +1352,21 @@ export function ProviderCredentialsManager({
 						envKeyCount={envKeyCount}
 					/>
 					<div className="ml-auto flex flex-wrap items-center gap-4">
+						<div
+							className="flex items-center gap-2"
+							title="Credentials pinned to specific organizations"
+						>
+							<Switch
+								id="show-dedicated-credentials"
+								checked={showDedicated}
+								onCheckedChange={(checked) =>
+									setParam("dedicated", checked ? "1" : null)
+								}
+							/>
+							<Label htmlFor="show-dedicated-credentials" className="text-sm">
+								Show dedicated ({dedicatedCount})
+							</Label>
+						</div>
 						<div className="flex items-center gap-2">
 							<Switch
 								id="show-deleted-credentials"
@@ -1383,6 +1498,25 @@ export function ProviderCredentialsManager({
 									</TableCell>
 								</TableRow>
 							</TableBody>
+						) : onlyHiddenCredentials ? (
+							<TableBody>
+								<TableRow>
+									<TableCell
+										colSpan={12}
+										className="py-10 text-center text-muted-foreground"
+									>
+										Every credential here is dedicated to specific
+										organizations.{" "}
+										<button
+											type="button"
+											className="underline underline-offset-2"
+											onClick={() => setParam("dedicated", "1")}
+										>
+											Show dedicated
+										</button>
+									</TableCell>
+								</TableRow>
+							</TableBody>
 						) : (
 							// One tbody per provider: several are valid inside a table and
 							// stack seamlessly, and it makes dragging a row into another
@@ -1390,8 +1524,13 @@ export function ProviderCredentialsManager({
 							<>
 								{sort === "order" ? (
 									visibleProviders.map((provider) => {
-										const ids = order.get(provider) ?? [];
-										const deleted = deletedByProvider.get(provider) ?? [];
+										const ids = (order.get(provider) ?? []).filter((id) => {
+											const credential = credentialById.get(id);
+											return credential && isVisible(credential);
+										});
+										const deleted = (
+											deletedByProvider.get(provider) ?? []
+										).filter(isVisible);
 										return (
 											<Fragment key={provider}>
 												{ids.length > 0 && !isAdmin ? (
@@ -1513,6 +1652,7 @@ export function ProviderCredentialsManager({
 								token: values.token,
 								comment: values.comment || undefined,
 								variant: values.variant,
+								audience: values.audience,
 								selectionStrategy: values.selectionStrategy,
 								region: values.region || undefined,
 								config: values.config,
@@ -1561,6 +1701,7 @@ export function ProviderCredentialsManager({
 								...(values.token ? { token: values.token } : {}),
 								comment: values.comment || null,
 								variant: values.variant,
+								audience: values.audience,
 								selectionStrategy: values.selectionStrategy,
 								region: values.region || null,
 								// A deleted credential keeps its status; the API rejects any.
@@ -1643,6 +1784,8 @@ interface CredentialFormValues {
 	token: string;
 	comment: string;
 	variant: Variant;
+	/** Exactly the organization kinds served; null means `variant` decides. */
+	audience: Variant[] | null;
 	selectionStrategy: "ordered" | "round_robin";
 	region: string;
 	status: "active" | "inactive";
@@ -1874,6 +2017,9 @@ function CredentialDialog({
 	const [comment, setComment] = useState(credential?.comment ?? "");
 	const [variant, setVariant] = useState<Variant>(
 		(credential?.variant as Variant) ?? "default",
+	);
+	const [audience, setAudience] = useState<Variant[] | null>(
+		credential?.audience ?? null,
 	);
 	const [selectionStrategy, setSelectionStrategy] = useState<
 		"ordered" | "round_robin"
@@ -2175,7 +2321,7 @@ function CredentialDialog({
 	const providerOptions = useMemo(
 		() =>
 			catalog.map((entry) => {
-				const count = totalOf(credentialCounts.get(entry.id) ?? NO_CREDENTIALS);
+				const count = credentialCounts.get(entry.id)?.total ?? 0;
 				return {
 					value: entry.id,
 					label: entry.name,
@@ -2216,6 +2362,11 @@ function CredentialDialog({
 			setError("Max spend must be a non-negative number.");
 			return;
 		}
+		if (audience?.length === 0) {
+			setError("Select at least one kind of organization.");
+			document.getElementById(`audience-${VARIANT_ORDER[0]}`)?.focus();
+			return;
+		}
 		const parsedRateLimits = parseProviderKeyRateLimitInputs(rateLimits);
 		if ("error" in parsedRateLimits) {
 			setError(parsedRateLimits.error);
@@ -2227,6 +2378,7 @@ function CredentialDialog({
 			token,
 			comment,
 			variant,
+			audience,
 			selectionStrategy,
 			region: effectiveRegion,
 			status,
@@ -2465,6 +2617,7 @@ function CredentialDialog({
 								// The API only accepts internal-only credentials unscoped.
 								if (value === "internal") {
 									setVariant("default");
+									setAudience(null);
 									setDedicatedOrganizations([]);
 								}
 							}}
@@ -2506,8 +2659,15 @@ function CredentialDialog({
 							</Select>
 							<Label htmlFor="variant">Applies to</Label>
 							<Select
-								value={variant}
-								onValueChange={(value) => setVariant(value as Variant)}
+								value={audience ? SELECTED_KINDS : variant}
+								onValueChange={(value) => {
+									if (value === SELECTED_KINDS) {
+										setAudience(reachableKinds(variant));
+										return;
+									}
+									setAudience(null);
+									setVariant(value as Variant);
+								}}
 								disabled={isDedicated || isInternalOnly}
 							>
 								<SelectTrigger id="variant">
@@ -2522,20 +2682,50 @@ function CredentialDialog({
 												: ""}
 										</SelectItem>
 									))}
+									<SelectItem value={SELECTED_KINDS}>Selected kinds</SelectItem>
 								</SelectContent>
 							</Select>
-							<p className="text-xs text-muted-foreground">
+							{audience
+								? VARIANT_ORDER.map((kind) => (
+										<div key={kind} className="flex items-center gap-2">
+											<Checkbox
+												id={`audience-${kind}`}
+												checked={audience.includes(kind)}
+												aria-invalid={audience.length === 0}
+												aria-describedby="audience-hint"
+												onCheckedChange={(checked) =>
+													setAudience(
+														VARIANT_ORDER.filter((entry) =>
+															entry === kind
+																? checked === true
+																: audience.includes(entry),
+														),
+													)
+												}
+											/>
+											<Label
+												htmlFor={`audience-${kind}`}
+												className="font-normal"
+											>
+												{KIND_LABELS[kind]}
+											</Label>
+										</div>
+									))
+								: null}
+							<p id="audience-hint" className="text-xs text-muted-foreground">
 								{isInternalOnly
 									? "Internal checks belong to no plan, so this stays on all organizations."
 									: isDedicated
 										? "Serves only the dedicated organizations below, whatever their plan."
-										: variant === "default"
-											? "Serves every organization that has no credential for its own audience."
-											: `Serves only these organizations, the way ${
-													selectedEntry?.apiKeyEnvVar
-														? `${selectedEntry.apiKeyEnvVar}${VARIANT_ENV_SUFFIXES[variant]}`
-														: `an ${VARIANT_ENV_SUFFIXES[variant]} env var`
-												} would. They fall back to an "All organizations" credential when none is set here.`}
+										: audience
+											? audienceHint(audience)
+											: variant === "default"
+												? "Serves every organization that has no credential for its own audience."
+												: `Serves only these organizations, the way ${
+														selectedEntry?.apiKeyEnvVar
+															? `${selectedEntry.apiKeyEnvVar}${VARIANT_ENV_SUFFIXES[variant]}`
+															: `an ${VARIANT_ENV_SUFFIXES[variant]} env var`
+													} would. They fall back to an "All organizations" credential when none is set here.`}
 							</p>
 						</div>
 						<div className="flex flex-col gap-2">
@@ -2597,6 +2787,7 @@ function CredentialDialog({
 								// The API only accepts dedicated credentials for every plan.
 								if (next.length > 0) {
 									setVariant("default");
+									setAudience(null);
 								}
 							}}
 						/>
@@ -2944,7 +3135,9 @@ function CredentialDialog({
 					</div>
 
 					{shownError ? (
-						<p className="text-sm text-destructive">{shownError}</p>
+						<p role="alert" className="text-sm text-destructive">
+							{shownError}
+						</p>
 					) : null}
 				</div>
 

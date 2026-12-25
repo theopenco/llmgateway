@@ -36,6 +36,14 @@ export function imageFormatFromBase64(b64: string): ImageFormat | undefined {
 	return isSvgDocument(b64) ? "svg" : undefined;
 }
 
+// Raster formats only: an SVG served as a generic binary is not trusted as an image.
+export function sniffRasterImageMimeType(bytes: Buffer): string | undefined {
+	const format = imageFormatFromBase64(
+		bytes.subarray(0, 12).toString("base64"),
+	);
+	return format && format !== "svg" ? imageMimeType(format) : undefined;
+}
+
 const SVG_PREFIX_BASE64_CHARS = 2048;
 const SVG_PROLOG = /^(?:\s+|<\?xml[^>]*\?>|<!--[\s\S]*?-->|<!DOCTYPE[^>]*>)*/i;
 

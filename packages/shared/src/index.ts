@@ -204,6 +204,8 @@ export {
 	VIDEO_PROXY_REDIS_TTL_SECONDS,
 } from "./video-proxy.js";
 
+export { VIDEO_WALLET_DEBIT_PENDING_KEY } from "./video-wallet-debit.js";
+
 export { selectLoadBalancedItem } from "./load-balance.js";
 
 export {
@@ -310,6 +312,10 @@ export {
 } from "./onboarding.js";
 
 export {
+	ADDITIONAL_BLOCK_GROUP_NAMES,
+	BLOCK_GROUP_CATEGORIES,
+	BLOCK_GROUP_RULE_PREFIXES,
+	CONTENT_FILTER_ADDITIONAL_BLOCK_GROUPS,
 	CONTENT_FILTER_BLOCK_GROUPS,
 	CONTENT_FILTER_CLASSIFIERS,
 	CONTENT_FILTER_CSAM_CATEGORY,
@@ -324,7 +330,10 @@ export {
 	euContentFilterSettingsInputSchema,
 	GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE,
 	GATEWAY_CONTENT_FILTER_MESSAGE,
+	getContentFilterCategoryAdditionalGroup,
 	getContentFilterCategoryGroup,
+	getContentFilterGroupCoverage,
+	getContentFilterRuleAdditionalGroup,
 	getContentFilterRuleGroup,
 	getGatewayContentFilterMessage,
 	INTERNAL_CLASSIFIER_MODEL,
@@ -332,6 +341,7 @@ export {
 	parseContentFilterSettings,
 	parseEuContentFilterSettings,
 	toEuContentFilterSettings,
+	type ContentFilterAdditionalBlockGroup,
 	type ContentFilterBlockGroup,
 	type ContentFilterClassifier,
 	type ContentFilterFallbackMode,
@@ -524,9 +534,11 @@ export {
 	resolveTrustTierOverride,
 	SPEND_TIER_DEFAULTS,
 	spendDailyKey,
+	spendHoldKey,
 	spendMonthlyKey,
 	spendUtcDateKey,
 	spendUtcMonthKey,
+	walletHoldKey,
 	TOPUP_VELOCITY_RESERVATION_TTL_SECONDS,
 	TOPUP_VELOCITY_WINDOW_MS,
 	topUpVelocityKey,
@@ -608,3 +620,4 @@ export {
 } from "./system-banner.js";
 
 export { buildVideoUsage, type VideoUsage } from "./video-usage.js";
+export { MODERATION_MODEL_ID, MODERATION_PROVIDER_ID } from "./moderation.js";

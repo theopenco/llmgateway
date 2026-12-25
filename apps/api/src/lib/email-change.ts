@@ -6,12 +6,25 @@ import { hashPassword, verifyPassword } from "better-auth/crypto";
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
-import { apiAuth, redisClient } from "@/auth/config.js";
+import { apiAuth, isSSOEnforcedForEmail, redisClient } from "@/auth/config.js";
+import { getSignInProtection } from "@/auth/sign-in-protection-settings.js";
+import {
+	getReservedSignupDomains,
+	isReservedDomain,
+} from "@/auth/signup-domain-guard.js";
 import { flagUserIfAbusiveIp } from "@/lib/account-risk.js";
+import { recordEmailChange } from "@/lib/member-removals.js";
+import {
+	hasRecentProviderSignIn,
+	PROVIDER_SIGN_IN_PROOF_MINUTES,
+} from "@/lib/recent-provider-sign-in.js";
 import { moveResendContact } from "@/lib/resend-contacts.js";
+import { getBlockedSignupEmailDomains } from "@/utils/email-domain-blocking.js";
+import { validateEmail } from "@/utils/email-validation.js";
 import { sendTransactionalEmail } from "@/utils/email.js";
 
 import { and, db, eq, gt, like, ne, sql, tables } from "@llmgateway/db";
+import { logger, toError } from "@llmgateway/logger";
 import { getClientIpFromHeaders } from "@llmgateway/shared/client-ip";
 
 const EMAIL_CHANGE_TTL_MS = 60 * 60 * 1000;
@@ -77,13 +90,95 @@ end
 return 1
 `;
 
+/**
+ * What a pending change is bound to: the linked sign-in accounts and the
+ * password hash, if any. Whatever changes it (a new password, a linked or
+ * removed provider) voids the change.
+ */
+function signInMethodsProof(
+	accounts: Pick<
+		typeof tables.account.$inferSelect,
+		"id" | "providerId" | "password"
+	>[],
+): string {
+	const passwordHash = accounts.find(
+		({ providerId }) => providerId === "credential",
+	)?.password;
+	const ids = accounts.map(({ id }) => id).sort();
+	return JSON.stringify([passwordHash ?? null, ...ids]);
+}
+
+async function assertNoEnforcedSSO(
+	email: string,
+	database?: Parameters<typeof isSSOEnforcedForEmail>[1],
+): Promise<void> {
+	if (await isSSOEnforcedForEmail(email, database)) {
+		throw new HTTPException(400, {
+			message:
+				"The organization behind this email domain requires signing in with SSO.",
+		});
+	}
+}
+
+async function getRefusedDomains(): Promise<{
+	blocked: string[];
+	reserved: string[];
+}> {
+	const [blocked, { reservedDomains }] = await Promise.all([
+		getBlockedSignupEmailDomains(),
+		getSignInProtection(),
+	]);
+	return { blocked, reserved: getReservedSignupDomains(reservedDomains) };
+}
+
+/** The checks email sign-up applies to an address, so a change is no way around them. */
+async function assertEmailMaySignUp(
+	email: string,
+	refused: Awaited<ReturnType<typeof getRefusedDomains>>,
+	database?: Parameters<typeof assertNoEnforcedSSO>[1],
+): Promise<void> {
+	if (process.env.HOSTED === "true") {
+		const { valid, message } = validateEmail(email, refused.blocked);
+		if (!valid) {
+			throw new HTTPException(400, { message });
+		}
+	}
+	await assertNoEnforcedSSO(email, database);
+	// Sign-up lets invited and staff addresses at these domains through. Here
+	// every one is refused: telling them apart would show who they are.
+	if (isReservedDomain(email, refused.reserved)) {
+		throw new HTTPException(400, {
+			message: "This email domain is not available for email changes.",
+		});
+	}
+}
+
+function pendingChangeId(userId: string): string {
+	return `email-change:${userId}`;
+}
+
+/**
+ * Sends a confirmation link to the new address; nothing about the account
+ * changes until it is opened. Proof is the current password or, for an
+ * unverified account that has none, a sign-in with its provider in the last
+ * minutes. A taken address gets the same answer and a mail, so the form does not
+ * tell who has an account.
+ */
 export async function requestEmailChange(
 	user: typeof tables.user.$inferSelect,
 	newEmail: string,
 	currentPassword: string | undefined,
 	headers: Headers,
+	sessionId: string | undefined,
 ): Promise<void> {
-	if (!currentPassword) {
+	const accounts = await db.query.account.findMany({
+		where: { userId: { eq: user.id } },
+		columns: { id: true, providerId: true, password: true },
+	});
+	const passwordHash = accounts.find(
+		({ providerId }) => providerId === "credential",
+	)?.password;
+	if (passwordHash && !currentPassword) {
 		throw new HTTPException(400, {
 			message: "Your current password is required to change your email address",
 		});
@@ -99,37 +194,33 @@ export async function requestEmailChange(
 		)) !== 1
 	) {
 		throw new HTTPException(429, {
-			message: "Too many password attempts. Try again in an hour.",
+			message: passwordHash
+				? "Too many password attempts. Try again in an hour."
+				: "Too many attempts. Try again in an hour.",
 		});
 	}
-	const account = await db.query.account.findFirst({
-		where: { userId: user.id, providerId: "credential" },
-	});
-	const { password } = await apiAuth.$context;
-	if (
-		!account?.password ||
-		!(await password.verify({
-			hash: account.password,
-			password: currentPassword,
-		}))
+	if (passwordHash) {
+		const { password } = await apiAuth.$context;
+		if (
+			!(await password.verify({
+				hash: passwordHash,
+				password: currentPassword ?? "",
+			}))
+		) {
+			throw new HTTPException(401, {
+				message: "Current password is incorrect",
+			});
+		}
+	} else if (
+		user.emailVerified ||
+		!sessionId ||
+		!(await hasRecentProviderSignIn(redisClient, sessionId))
 	) {
-		throw new HTTPException(401, { message: "Current password is incorrect" });
-	}
-	const [existing] = await db
-		.select({ id: tables.user.id })
-		.from(tables.user)
-		.where(
-			and(
-				sql`lower(${tables.user.email}) = ${newEmail}`,
-				ne(tables.user.id, user.id),
-			),
-		)
-		.limit(1);
-	if (existing) {
-		throw new HTTPException(400, {
-			message: "That email address is already in use",
+		throw new HTTPException(403, {
+			message: `To change your email address, sign out, sign in again with Google or GitHub, and make the change within ${PROVIDER_SIGN_IN_PROOF_MINUTES} minutes.`,
 		});
 	}
+	await assertEmailMaySignUp(newEmail, await getRefusedDomains());
 
 	if (process.env.NODE_ENV === "production" && !process.env.RESEND_API_KEY) {
 		throw new HTTPException(503, {
@@ -153,20 +244,39 @@ export async function requestEmailChange(
 
 	const token = randomBytes(32).toString("hex");
 	const identifier = `email-change:${hashIdentifier(token)}`;
-	const pending = {
-		identifier,
-		value: JSON.stringify({
-			userId: user.id,
-			email: user.email,
-			newEmail,
-			credentialProof: await hashPassword(account.password),
-		}),
-		expiresAt: new Date(Date.now() + EMAIL_CHANGE_TTL_MS),
-	};
-	await db
-		.insert(tables.verification)
-		.values({ id: `email-change:${user.id}`, ...pending })
-		.onConflictDoUpdate({ target: tables.verification.id, set: pending });
+	const credentialProof = await hashPassword(signInMethodsProof(accounts));
+	const [taken] = await db
+		.select({ id: tables.user.id })
+		.from(tables.user)
+		.where(
+			and(
+				sql`lower(${tables.user.email}) = ${newEmail}`,
+				ne(tables.user.id, user.id),
+			),
+		)
+		.limit(1);
+	if (taken) {
+		// A new request replaces the pending one here too: a link that still works
+		// would tell that the address is taken.
+		await db
+			.delete(tables.verification)
+			.where(eq(tables.verification.id, pendingChangeId(user.id)));
+	} else {
+		const pending = {
+			identifier,
+			value: JSON.stringify({
+				userId: user.id,
+				email: user.email,
+				newEmail,
+				credentialProof,
+			}),
+			expiresAt: new Date(Date.now() + EMAIL_CHANGE_TTL_MS),
+		};
+		await db
+			.insert(tables.verification)
+			.values({ id: pendingChangeId(user.id), ...pending })
+			.onConflictDoUpdate({ target: tables.verification.id, set: pending });
+	}
 
 	const url = new URL(
 		"/confirm-email-change",
@@ -179,18 +289,30 @@ export async function requestEmailChange(
 			to: user.email,
 			subject: "Email change requested for your LLM Gateway account",
 			text: "A change to your account email was requested. Your current address remains active until the new address is confirmed. If this wasn't you, reset your password to cancel the request and contact support.",
-			strict: true,
+			// A mistyped address may refuse mail, which must not stop its correction.
+			strict: user.emailVerified,
 			logSafe: true,
 		});
-		await sendTransactionalEmail({
+		const sent = await sendTransactionalEmail({
 			to: newEmail,
-			subject: "Confirm your new LLM Gateway email",
-			text: `Confirm this email address for your LLM Gateway account:\n\n${url.toString()}\n\nThis link expires in one hour. After confirmation, sign in again with your new address. If you didn't request this, ignore this email.`,
+			...(taken
+				? {
+						subject: "Your LLM Gateway email address",
+						text: "Someone asked to use this email address for another LLM Gateway account. It already belongs to an account, so nothing was changed. If this was you, sign in with this address, or use a different one for the other account. If it wasn't you, ignore this email.",
+					}
+				: {
+						subject: "Confirm your new LLM Gateway email",
+						text: `Confirm this email address for your LLM Gateway account:\n\n${url.toString()}\n\nThis link expires in one hour. After confirmation, sign in again${passwordHash ? " with your new address" : " the way you did before"}. If you didn't request this, ignore this email.`,
+					}),
 			strict: true,
 			logSafe: true,
 		});
+		// Other environments only log mail and always report it as not sent.
+		if (!sent && process.env.NODE_ENV === "production") {
+			throw new Error("Mail to the new address was skipped");
+		}
 		const previewDirectory = process.env.EMAIL_CHANGE_PREVIEW_DIR;
-		if (process.env.NODE_ENV === "development" && previewDirectory) {
+		if (process.env.NODE_ENV === "development" && previewDirectory && !taken) {
 			await mkdir(previewDirectory, { recursive: true, mode: 0o700 });
 			await writeFile(
 				join(previewDirectory, `${hashIdentifier(token)}.txt`),
@@ -202,7 +324,11 @@ export async function requestEmailChange(
 		await db
 			.delete(tables.verification)
 			.where(eq(tables.verification.identifier, identifier));
-		throw error;
+		logger.error("Failed to send an email change message", toError(error));
+		throw new HTTPException(503, {
+			message:
+				"We could not send the email. Please try again in a few minutes.",
+		});
 	}
 }
 
@@ -210,6 +336,8 @@ export async function confirmEmailChange(
 	token: string,
 	headers: Headers,
 ): Promise<void> {
+	// Read first: inside the transaction it would take a second connection.
+	const refused = await getRefusedDomains();
 	const updated = await db
 		.transaction(async (tx) => {
 			const [pending] = await tx
@@ -242,29 +370,30 @@ export async function confirmEmailChange(
 				.from(tables.user)
 				.where(eq(tables.user.id, change.userId))
 				.for("update");
-			const [account] = await tx
+			const accounts = await tx
 				.select()
 				.from(tables.account)
-				.where(
-					and(
-						eq(tables.account.userId, change.userId),
-						eq(tables.account.providerId, "credential"),
-					),
-				)
+				.where(eq(tables.account.userId, change.userId))
 				.for("update");
+			const hasPassword = accounts.some(({ password }) => password);
 			if (
 				!user ||
 				user.email !== change.email ||
-				!account?.password ||
+				// Its old address must not become free for another sign-up.
+				user.status === "deactivated" ||
+				(!hasPassword && user.emailVerified) ||
 				!(await verifyPassword({
 					hash: change.credentialProof,
-					password: account.password,
+					password: signInMethodsProof(accounts),
 				}))
 			) {
 				throw new HTTPException(400, {
 					message: "This email change link is no longer valid",
 				});
 			}
+			// The rules may have changed since the request; enforced SSO would even
+			// end the way back in.
+			await assertEmailMaySignUp(change.newEmail, refused, tx);
 			const [existing] = await tx
 				.select({ id: tables.user.id })
 				.from(tables.user)
@@ -284,6 +413,7 @@ export async function confirmEmailChange(
 				.update(tables.user)
 				.set({ email: change.newEmail, emailVerified: true })
 				.where(eq(tables.user.id, change.userId));
+			await recordEmailChange(tx, user, change.newEmail);
 			await tx
 				.delete(tables.session)
 				.where(eq(tables.session.userId, change.userId));

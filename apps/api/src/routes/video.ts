@@ -2,7 +2,7 @@ import { OpenAPIHono } from "@hono/zod-openapi";
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
-import { userHasOrganizationAccess } from "@/utils/authorization.js";
+import { userCanReadRequest } from "@/utils/authorization.js";
 import { createRoute } from "@/utils/create-route.js";
 
 import { db } from "@llmgateway/db";
@@ -146,15 +146,8 @@ video.openapi(getVideoStatus, async (c) => {
 		},
 	});
 
-	if (!job) {
-		throw new HTTPException(404, { message: "Video not found" });
-	}
-
-	const hasAccess = await userHasOrganizationAccess(
-		user.id,
-		job.organizationId,
-	);
-	if (!hasAccess) {
+	// A video the caller may not read answers exactly like a missing one.
+	if (!job || !(await userCanReadRequest(user.id, job))) {
 		throw new HTTPException(404, { message: "Video not found" });
 	}
 

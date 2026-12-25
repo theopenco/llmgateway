@@ -67,6 +67,7 @@ import {
 	formSafetyIdentifierFields,
 } from "@/lib/safety-identifier.js";
 import { assertSpendLimit } from "@/lib/spend-limit.js";
+import { clientFacingUpstreamFailureMessage } from "@/lib/stealth-provider-errors.js";
 import { isTimeoutError } from "@/lib/timeout-config.js";
 import { usageWithCostSchema, withUsageCost } from "@/lib/usage-cost.js";
 
@@ -1052,9 +1053,14 @@ transcriptions.openapi(createTranscription, async (c): Promise<any> => {
 				return c.json(
 					{
 						error: {
-							message: isTimeout
-								? `Upstream provider timeout: ${fetchError.message}`
-								: `Failed to connect to provider: ${fetchError.message}`,
+							message: clientFacingUpstreamFailureMessage(
+								providerId,
+								isTimeout
+									? "Upstream provider timeout"
+									: "Failed to connect to provider",
+								fetchError.message,
+								credentialSource,
+							),
 							type: isTimeout ? "upstream_timeout" : "upstream_error",
 							param: null,
 							code: isTimeout ? "timeout" : "fetch_failed",

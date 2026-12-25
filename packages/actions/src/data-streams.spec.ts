@@ -38,6 +38,7 @@ const API_KEY_ID = "data-stream-spec-key";
 const STREAM_ID = "data-stream-spec-stream";
 const ONE_MINUTE_MS = 60_000;
 const TEN_MINUTES_MS = 600_000;
+const ONE_SECOND_MS = 1000;
 const ONE_HOUR_MS = 3_600_000;
 const SIGNING_SECRET = ["whsec", "spec", "0123456789abcdef"].join("_");
 
@@ -74,6 +75,16 @@ describe("data streams", () => {
 					authorization: req.headers.authorization,
 				});
 				res.statusCode = status;
+				if (status === 507) {
+					const send = () => {
+						while (!res.destroyed && res.write("x".repeat(65_536))) {
+							// Fills the socket buffer.
+						}
+					};
+					res.on("drain", send);
+					send();
+					return;
+				}
 				res.end(status === 200 ? "ok" : "bo\0om");
 			});
 		});
@@ -131,6 +142,7 @@ describe("data streams", () => {
 	});
 
 	afterEach(async () => {
+		await db.delete(tables.log).where(eq(tables.log.organizationId, ORG_ID));
 		await db
 			.delete(tables.organization)
 			.where(eq(tables.organization.id, ORG_ID));
@@ -213,6 +225,28 @@ describe("data streams", () => {
 		expect(received).toHaveLength(1);
 	});
 
+	test("sends the general reason for old free text on a block", async () => {
+		await db.insert(tables.auditLog).values({
+			id: "old-block",
+			createdAt: new Date(Date.now() - 60_000),
+			organizationId: ORG_ID,
+			userId: USER_ID,
+			action: "organization.block",
+			resourceType: "organization",
+			resourceId: ORG_ID,
+			metadata: { blockReason: "internal free text", source: "admin" },
+		});
+		const stream = await seedStream(new Date(Date.now() - TEN_MINUTES_MS));
+		expect(await runDataStream(stream)).toEqual({ delivered: 1 });
+		expect(received[0]?.raw).not.toContain("internal free text");
+		expect(received[0]?.body.events[0]).toMatchObject({
+			metadata: {
+				blockReason: "Activity that violates our Terms of Use",
+				source: "admin",
+			},
+		});
+	});
+
 	test("does not redeliver rows whose created_at has microseconds", async () => {
 		// One statement, so both rows share the database's now() to the microsecond.
 		await db.insert(tables.auditLog).values(
@@ -231,6 +265,82 @@ describe("data streams", () => {
 		expect(await runDataStream(stream)).toEqual({ delivered: 2 });
 		expect(await runDataStream(await reload())).toEqual({ delivered: 0 });
 		expect(received).toHaveLength(1);
+	});
+
+	async function seedLargeAudit(createdAt: Date) {
+		await db.insert(tables.auditLog).values(
+			["l1", "l2", "l3", "l4", "l5"].map((id) => ({
+				id,
+				createdAt,
+				organizationId: ORG_ID,
+				userId: USER_ID,
+				action: "project.create" as const,
+				resourceType: "project" as const,
+				metadata: {
+					// The third is above the batch limit on its own.
+					resourceName: "n".repeat((id === "l3" ? 17 : 7) * 1024 * 1024),
+				},
+			})),
+		);
+	}
+
+	const receivedIds = () =>
+		received.map(({ body }) => body.events.map((event) => event.id));
+
+	test("splits large events over several batches", async () => {
+		const old = new Date(Date.now() - TEN_MINUTES_MS);
+		await seedLargeAudit(old);
+		const stream = await seedStream(new Date(old.getTime() - 1000));
+
+		expect(await runDataStream(stream)).toEqual({ delivered: 5 });
+		expect(receivedIds()).toEqual([["l1", "l2"], ["l3"], ["l4", "l5"]]);
+		expect((await reload()).cursorId).toBe("l5");
+	});
+
+	test("replays large events over several batches", async () => {
+		const old = new Date(Date.now() - TEN_MINUTES_MS);
+		await seedLargeAudit(old);
+		const stream = await seedStream(new Date(Date.now() - ONE_SECOND_MS), {
+			replayFrom: new Date(old.getTime() - 1000),
+			replayTo: new Date(old.getTime() + 1000),
+		});
+
+		expect(await runDataStream(stream)).toEqual({ delivered: 5 });
+		expect(receivedIds()).toEqual([["l1", "l2"], ["l3"], ["l4", "l5"]]);
+		expect((await reload()).replayFrom).toBeNull();
+	});
+
+	test("exports the beginning of a long finish reason", async () => {
+		const old = new Date(Date.now() - TEN_MINUTES_MS);
+		const finishReason = "r".repeat(1_000_000);
+		await db.insert(tables.log).values(
+			["r1", "r2", "r3"].map((id) => ({
+				id,
+				requestId: id,
+				createdAt: old,
+				organizationId: ORG_ID,
+				projectId: PROJECT_ID,
+				apiKeyId: API_KEY_ID,
+				duration: 1,
+				requestedModel: "custom/m",
+				requestedProvider: "p".repeat(7 * 1024 * 1024),
+				usedModel: "custom/m",
+				usedProvider: "custom",
+				responseSize: 1,
+				finishReason,
+				mode: "api-keys" as const,
+				usedMode: "api-keys" as const,
+			})),
+		);
+		const stream = await seedStream(new Date(old.getTime() - 1000), {
+			source: "request_logs",
+		});
+
+		expect(await runDataStream(stream)).toEqual({ delivered: 3 });
+		expect(receivedIds()).toEqual([["r1", "r2"], ["r3"]]);
+		expect(received[1].body.events[0].finishReason).toBe(
+			finishReason.slice(0, 512),
+		);
 	});
 
 	test("exports request log metadata only, never prompts or completions", async () => {
@@ -327,6 +437,15 @@ describe("data streams", () => {
 		const recovered = await reload();
 		expect(recovered.lastError).toBeNull();
 		expect(recovered.failureCount).toBe(0);
+	});
+
+	test("keeps the start of an error that never ends", async () => {
+		const old = new Date(Date.now() - TEN_MINUTES_MS);
+		await seedAudit(["e1"], old);
+		const stream = await seedStream(new Date(old.getTime() - 1000));
+		status = 507;
+		const { error } = await runDataStream(stream);
+		expect(error).toBe(`Destination responded 507: ${"x".repeat(300)}`);
 	});
 
 	test("retry delay doubles per failure and is capped", () => {

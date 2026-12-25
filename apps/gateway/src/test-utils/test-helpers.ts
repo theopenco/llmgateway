@@ -38,7 +38,7 @@ export async function getOrganizationSafetyIdentifier(
  * E2E hooks also keep the log queue: a concurrent suite's `beforeEach` would
  * otherwise drop the log row a sibling test is waiting for.
  */
-export async function clearCache({ keepLogQueue = false } = {}) {
+export async function clearCache({ keepLogQueue = false, keep = "" } = {}) {
 	let cursor = "0";
 	do {
 		const [nextCursor, keys] = await redisClient.scan(cursor, "COUNT", 1000);
@@ -46,7 +46,8 @@ export async function clearCache({ keepLogQueue = false } = {}) {
 		const deletable = keys.filter(
 			(key) =>
 				!key.startsWith(RESPONSES_STORAGE_KEY_PREFIX) &&
-				!(keepLogQueue && key.startsWith(LOG_QUEUE)),
+				!(keepLogQueue && key.startsWith(LOG_QUEUE)) &&
+				!(keep && key.startsWith(keep)),
 		);
 		if (deletable.length > 0) {
 			await redisClient.unlink(...deletable);

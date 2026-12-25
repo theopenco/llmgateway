@@ -1,6 +1,7 @@
 import { OpenAPIHono } from "@hono/zod-openapi";
 
 import { apiAuth as auth } from "@/auth/config.js";
+import { assertMayCallRoute } from "@/lib/unverified-account-gate.js";
 
 import { db } from "@llmgateway/db";
 import { accountBlockMessage } from "@llmgateway/shared/account-block";
@@ -28,6 +29,7 @@ import { adminLicense } from "./admin-license.js";
 import { adminLimitHits } from "./admin-limit-hits.js";
 import { adminLoad } from "./admin-load.js";
 import { adminModelVerifications } from "./admin-model-verifications.js";
+import { adminOrgBlocks } from "./admin-org-blocks.js";
 import { adminOrgDetails } from "./admin-org-details.js";
 import { adminProviderAccess } from "./admin-provider-access.js";
 import adminProviderCredentials from "./admin-provider-credentials.js";
@@ -95,10 +97,19 @@ routes.use("/*", async (c, next) => {
 
 	const user = await db.query.user.findFirst({
 		where: { id: { eq: session.user.id } },
-		columns: { status: true, blockReason: true },
+		columns: {
+			id: true,
+			status: true,
+			blockReason: true,
+			emailVerified: true,
+			createdAt: true,
+		},
 	});
 	if (user?.status === "deactivated") {
 		return c.json({ message: accountBlockMessage(user.blockReason) }, 403);
+	}
+	if (user) {
+		await assertMayCallRoute(c, user);
 	}
 
 	c.set("user", session.user);
@@ -120,6 +131,7 @@ routes.route("/admin", adminLicense);
 routes.route("/admin", admin);
 routes.route("/admin", adminProviderCredentials);
 routes.route("/admin", adminOrgDetails);
+routes.route("/admin", adminOrgBlocks);
 routes.route("/admin", adminProviderAccess);
 routes.route("/admin", adminRoutingAnalytics);
 routes.route("/admin", adminContentFilter);

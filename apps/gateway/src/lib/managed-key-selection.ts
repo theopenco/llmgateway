@@ -11,6 +11,7 @@ import { isTrackedKeyHealthy } from "./api-key-health.js";
 type PoolOrder = { kind: "round_robin"; ids: string[] } | { kind: "ordered" };
 type SelectionState = Map<string, Promise<PoolOrder>>;
 const selectionContext = new AsyncLocalStorage<SelectionState>();
+const DEGRADED_REQUEST = "degraded";
 const CURSOR_TTL_SECONDS = 24 * 60 * 60;
 const CURSOR_TIMEOUT_MS = 100;
 const ADVANCE_CURSOR =
@@ -32,6 +33,10 @@ interface SelectionOptions {
 	selectionScope?: string;
 	excludedKeyIds: ReadonlySet<string>;
 	advanceRoundRobin?: boolean;
+	/** Rotate over the eligible keys alone, so skipped keys leave no uneven gap. */
+	spreadEvenly?: boolean;
+	/** A failed cursor keeps the rest of the request on ordered keys. */
+	degradeRequest?: boolean;
 }
 
 function poolKey(items: ManagedKey[], options: SelectionOptions): string {
@@ -162,6 +167,17 @@ export async function selectRotatedManagedKey<T extends ManagedKey>(
 	if (eligible.length === 0) {
 		return selectOrdered(available);
 	}
+	if (options.spreadEvenly) {
+		// One cursor per set of keys, whatever the scope: moderation model names
+		// come from the caller.
+		return await selectFromPool(
+			eligible,
+			eligible,
+			{ ...options, selectionScope: undefined },
+			selectOrdered,
+			false,
+		);
+	}
 	return await selectFromPool(eligible, items, options, selectOrdered, false);
 }
 
@@ -177,7 +193,7 @@ async function selectFromPool<T extends ManagedKey>(
 	}
 	const key = poolKey(pool, options);
 	const state = turnPerRequest ? selectionContext.getStore() : undefined;
-	let order = state?.get(key);
+	let order = state?.get(DEGRADED_REQUEST) ?? state?.get(key);
 	if (!order) {
 		// Per-call turns rotate over the whole pool and take the next eligible
 		// key, so exclusions that change between calls cannot starve a key.
@@ -186,6 +202,9 @@ async function selectFromPool<T extends ManagedKey>(
 	}
 	const selection = await order;
 	if (selection.kind === "ordered") {
+		if (options.degradeRequest) {
+			selectionContext.getStore()?.set(DEGRADED_REQUEST, order);
+		}
 		return selectOrdered(eligible);
 	}
 	for (const id of selection.ids) {

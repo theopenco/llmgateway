@@ -3,6 +3,7 @@ import { Decimal } from "decimal.js";
 import { logger, toError } from "@llmgateway/logger";
 
 import {
+	countInternalCall,
 	hasContentFilterCredential,
 	reportContentFilterCredentialResult,
 	resolveContentFilterCredential,
@@ -303,13 +304,17 @@ interface EngineCredential {
 async function resolveEngineCredential(
 	adapter: EngineAdapter,
 	requestId: string,
+	organizationId: string,
 ): Promise<EngineCredential | undefined> {
 	const fromEnv = process.env[adapter.apiKeyEnv];
 	if (fromEnv) {
 		return { apiKey: fromEnv };
 	}
 	const provider = adapter.platformProvider;
-	if (!provider || !(await hasContentFilterCredential(provider))) {
+	if (
+		!provider ||
+		!(await hasContentFilterCredential(provider, organizationId))
+	) {
 		return undefined;
 	}
 	// A platform credential goes to its own base URL, which may be a proxy.
@@ -317,6 +322,7 @@ async function resolveEngineCredential(
 		provider,
 		adapter.platformPath ?? "",
 		`web-search:${requestId}`,
+		organizationId,
 	);
 	return credential.providerToken
 		? {
@@ -332,11 +338,16 @@ export async function runInternalWebSearch(
 	queries: string[],
 	tool: WebSearchTool,
 	requestId: string,
+	organizationId: string,
 ): Promise<InternalWebSearch | null> {
 	const adapter = ENGINE_ADAPTERS[engine];
 	let credential: EngineCredential | undefined;
 	try {
-		credential = await resolveEngineCredential(adapter, requestId);
+		credential = await resolveEngineCredential(
+			adapter,
+			requestId,
+			organizationId,
+		);
 	} catch (error) {
 		logger.error("Internal web search skipped: credential unavailable", {
 			requestId,
@@ -372,6 +383,12 @@ export async function runInternalWebSearch(
 			body: JSON.stringify(request.body),
 			signal,
 		});
+	const countAttempt = (status: number) => {
+		if (platform) {
+			countInternalCall(platform, `${engine}-web-search`, status);
+		}
+	};
+	let answered = false;
 	try {
 		let res: Response;
 		try {
@@ -385,6 +402,7 @@ export async function runInternalWebSearch(
 				engine,
 				error: toError(error).message,
 			});
+			countAttempt(0);
 			res = await send();
 		}
 		if (res.status >= 500 && !signal.aborted) {
@@ -393,11 +411,18 @@ export async function runInternalWebSearch(
 				engine,
 				status: res.status,
 			});
+			countAttempt(res.status);
 			res = await send();
 		}
 		const errorBody = res.ok ? undefined : await res.text();
+		answered = true;
 		if (platform) {
-			reportContentFilterCredentialResult(platform, res.status, errorBody);
+			reportContentFilterCredentialResult(
+				platform,
+				`${engine}-web-search`,
+				res.status,
+				errorBody,
+			);
 		}
 		if (errorBody !== undefined) {
 			logger.error("Internal web search failed", {
@@ -416,6 +441,9 @@ export async function runInternalWebSearch(
 			engineCostUsd: parsed.engineCostUsd,
 		};
 	} catch (error) {
+		if (!answered) {
+			countAttempt(0);
+		}
 		const err = toError(error);
 		logger.error("Internal web search failed", {
 			requestId,

@@ -29,6 +29,17 @@ needed. Missing Airside models stop being offered. Keep shared canonical models
 and historical DB rows. Remove provider-specific adapters only when no longer
 needed.
 
+Never write a database migration that changes a specific model, provider,
+mapping or Airside listing. Static mappings change in `packages/models`. An Airside
+listing changes in Airside or admin; a maintainer delists one under **Admin →
+Providers → the provider → Airside listings**; there is no scheduled delist.
+Deactivating a static mapping does not stop an Airside listing under the same
+model id, so list the active ones in the PR.
+
+Removing a provider from the catalogue deactivates its catalogue mappings, and
+its database row unless Airside uses it, at the next worker start; nothing has to
+be cleaned up by hand.
+
 Configure new production platform credentials in **Admin → Provider credentials**.
 Use `LLM_*` environment keys for local testing, not production credential setup.
 
@@ -63,7 +74,7 @@ Apply these to every change in `packages/models`:
 
 - Write each model and provider mapping in full as a plain object literal in the `models` array. Duplicated fields are preferred here; small shared `const` values are fine, but no helper (e.g. `makeModel(...)`) builds definition objects.
 - A mapping on `origin/main` is never removed: historical usage and analytics reference it. Retire it with `deactivatedAt: new Date("YYYY-MM-DD")`. Mappings added only on the current branch may be removed. Exceptions: a whole provider may be removed once its `deactivatedAt` has passed, or with explicit user authorization when it stopped serving, and an Airside-configured provider per [Providers](#providers). Keep shared canonical models, logs, usage aggregates and history.
-- Set `deactivatedAt` at least 7 days out for a mapping that still serves live requests, or on the provider's announced retirement date. A same-day or retroactive date requires the mapping to be unable to serve any live request today, or to now serve a different model: when the upstream retires the model or repoints its `externalId` (an alias moved to a new snapshot), deactivate the old mapping on that date and route traffic to a new model entry. Move any virtual alias (`aliasesAreVirtual`, e.g. `-latest`) to the new entry in the same change. A rejected parameter, a missing capability, or flaky quality is a metadata fix (`jsonOutput`, `vision`, `reasoningEfforts`, `supportedToolChoices`, `stability: "unstable"`, `test: "skip"`) or a gateway fix; leave the mapping active and say so in the PR.
+- Set `deactivatedAt` at least 7 days out for a mapping that still serves live requests, or on the provider's announced retirement date. A same-day or retroactive date requires the mapping to be unable to serve any live request today, or to now serve a different model: when the upstream retires the model or repoints its `externalId` (an alias moved to a new snapshot), deactivate the old mapping on that date, route traffic to a new model entry, and set `replacedBy` to its id on the old mapping so the `410` names it. Move any virtual alias (`aliasesAreVirtual`, e.g. `-latest`) to the new entry in the same change. A rejected parameter, a missing capability, or flaky quality is a metadata fix (`jsonOutput`, `vision`, `reasoningEfforts`, `supportedToolChoices`, `stability: "unstable"`, `test: "skip"`) or a gateway fix; leave the mapping active and say so in the PR.
 - Write per-token prices (`inputPrice`, `outputPrice`, `cachedInputPrice`, …) in `e-6` notation so the coefficient reads as USD per million tokens (`"1.4e-6"`). `requestPrice` (flat USD per request) and `perSecondPrice` are exempt.
 - One model definition has at most one mapping per `providerId`; regional variants go in that mapping's `regions` array. Lookups key on `(providerId, region)`, so a second same-provider mapping silently resolves to the first and bills at its prices. A distinct upstream deployment (e.g. a priority router with its own `externalId` and pricing) gets its own model entry and `id`.
 - A mapping with both `peakPricing` and `regions` gives every region with its own rates its own full `peakPricing` block; flat overrides alone inherit the base peak tiers.

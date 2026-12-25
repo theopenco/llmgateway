@@ -25,6 +25,7 @@ import {
 	startDailyBeacon,
 	stopDailyBeacon,
 } from "./lib/beacon.js";
+import { drainSignInRecords } from "./lib/sign-in-record.js";
 import { posthog } from "./posthog.js";
 
 import type { NodeSDK } from "@opentelemetry/sdk-node";
@@ -184,6 +185,9 @@ const gracefulShutdown = async (signal: string, server: ServerType) => {
 
 		logger.info("Stopping daily beacon schedule");
 		stopDailyBeacon();
+
+		// No sign-in starts any more; finish the records of the last ones.
+		await drainSignInRecords(BACKGROUND_DRAIN_MS);
 
 		// Events are sent in batches; without this a deploy drops the last one.
 		// It rejects on timeout, which must not skip the steps below.

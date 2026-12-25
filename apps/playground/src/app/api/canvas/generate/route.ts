@@ -4,7 +4,7 @@ import { canvasStreamFailure } from "@/lib/canvas-stream";
 import { describeGatewayError } from "@/lib/gateway-error";
 import { getUser } from "@/lib/getUser";
 import { DEFAULT_CANVAS_MODEL } from "@/lib/model-preferences";
-import { resolvePlaygroundKey } from "@/lib/playground-key";
+import { missingKeyMessage, resolvePlaygroundKey } from "@/lib/playground-key";
 import { readJsonBody } from "@/lib/read-json-body";
 
 import { createLLMGateway } from "@llmgateway/ai-sdk-provider";
@@ -53,7 +53,7 @@ export async function POST(req: Request) {
 	const finalApiKey = headerApiKey || (await resolvePlaygroundKey(req));
 
 	if (!finalApiKey) {
-		return new Response(JSON.stringify({ error: "Missing API key" }), {
+		return new Response(JSON.stringify({ error: missingKeyMessage(req) }), {
 			status: 400,
 		});
 	}

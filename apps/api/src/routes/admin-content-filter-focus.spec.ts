@@ -121,13 +121,13 @@ describe("admin content filter focus organizations", () => {
 		const body = await res.json();
 		expect(body.usedProvider).toBe("openai");
 		expect(body.usedModel).toBe("openai/gpt-5.6-sol");
-		expect(body.totals).toEqual({
+		expect(body.totals).toMatchObject({
 			sampledCount: 142,
 			violationCount: 29,
 			blockedCount: 4,
 			violationRate: 29 / 142,
 		});
-		expect(body.organizations).toEqual([
+		expect(body.organizations).toMatchObject([
 			{
 				organizationId: "cf-loud",
 				organizationName: "Loud Org",

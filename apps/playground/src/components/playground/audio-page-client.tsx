@@ -23,13 +23,18 @@ import {
 } from "@/hooks/useStudioModelUrl";
 import { useUser } from "@/hooks/useUser";
 import { getModelAudioConfig } from "@/lib/audio-gen";
-import { initialAudioModels, voiceForModel } from "@/lib/audio-models";
+import {
+	initialAudioModels,
+	matchVoice,
+	voiceForModel,
+} from "@/lib/audio-models";
 import { playgroundProjectHeaders } from "@/lib/constants";
 import {
 	chatPlanCreditErrorMessage,
 	isInsufficientCreditsError,
 	organizationCreditErrorMessage,
 } from "@/lib/credit-error";
+import { requestEnsuredKey } from "@/lib/ensure-key-request";
 import { mapModels } from "@/lib/mapmodels";
 import {
 	AUDIO_MODEL_COOKIE,
@@ -41,6 +46,7 @@ import { estimateAudioCost } from "@/lib/studio-rate";
 
 import { isOrganizationAdmin } from "@llmgateway/shared/organization-roles";
 import { usePostHog } from "@llmgateway/shared/posthog-lazy";
+import { reportEmailNotVerified } from "@llmgateway/shared/unverified-accounts-client";
 
 import type { AudioBackup } from "@/hooks/usePendingAudio";
 import type { AudioFormat, AudioGalleryItem } from "@/lib/audio-gen";
@@ -269,11 +275,7 @@ export default function AudioPageClient({
 				return;
 			}
 			try {
-				const response = await fetch("/api/ensure-playground-key", {
-					method: "POST",
-					headers: { "Content-Type": "application/json" },
-					body: JSON.stringify({ projectId }),
-				});
+				const response = await requestEnsuredKey(projectId);
 				if (response.ok && selectedProject.id === projectId) {
 					ensuredProjectRef.current = projectId;
 				}
@@ -318,12 +320,12 @@ export default function AudioPageClient({
 			const savedVoice =
 				item.models.find((m) => m.modelId === selection[0])?.voice ??
 				item.voice;
-			if (
+			const restoredVoice =
 				savedVoice &&
 				selection[0] &&
-				configFor(selection[0]).voices.includes(savedVoice)
-			) {
-				setVoice(savedVoice);
+				matchVoice(savedVoice, configFor(selection[0]).voices);
+			if (restoredVoice) {
+				setVoice(restoredVoice);
 			}
 		},
 		[availableModels, selectedModels, configFor, restoreModels],
@@ -333,9 +335,7 @@ export default function AudioPageClient({
 	// deps would clobber the user's explicit selection on every re-render.
 	useEffect(() => {
 		const config = primaryConfig;
-		if (!config.voices.includes(voice)) {
-			setVoice(config.defaultVoice);
-		}
+		setVoice((current) => voiceForModel(current, config));
 		if (!config.availableFormats.includes(audioFormat)) {
 			setAudioFormat(config.defaultFormat);
 		}
@@ -482,6 +482,7 @@ export default function AudioPageClient({
 										: {}),
 								}),
 							});
+							await reportEmailNotVerified(response);
 
 							if (!response.ok) {
 								const errorData = await response.json().catch(() => null);

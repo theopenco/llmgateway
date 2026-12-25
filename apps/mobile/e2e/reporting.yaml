@@ -29,6 +29,7 @@ env:
 - assertVisible: "You reported and hid this reply."
 - takeScreenshot: artifacts/report-group-hidden
 - tapOn: "New discussion"
+- tapOn: "Start over"
 - tapOn:
     id: "field-discussion-topic"
 - inputText: "Discuss the second topic"

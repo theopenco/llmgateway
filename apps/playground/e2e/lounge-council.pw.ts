@@ -1,5 +1,7 @@
 import { expect, test } from "@playwright/test";
 
+import { KEY_EMAIL_NOT_VERIFIED_MESSAGE } from "@llmgateway/shared/unverified-accounts";
+
 import type { Page } from "@playwright/test";
 
 async function signIn(page: Page) {
@@ -189,6 +191,48 @@ test("council stop prevents another turn and keeps the discussion resumable", as
 	release();
 	expect(requests).toBe(1);
 });
+
+for (const [when, answer] of [
+	[
+		"before the reply",
+		{
+			status: 403,
+			body: JSON.stringify({ error: KEY_EMAIL_NOT_VERIFIED_MESSAGE }),
+		},
+	],
+	[
+		"in the reply stream",
+		{
+			contentType: "text/event-stream",
+			headers: { "x-vercel-ai-ui-message-stream": "v1" },
+			body: `data: ${JSON.stringify({ type: "error", errorText: KEY_EMAIL_NOT_VERIFIED_MESSAGE })}\n\ndata: [DONE]\n\n`,
+		},
+	],
+] as const) {
+	test(`council opens the verification dialog when refused ${when}`, async ({
+		page,
+	}) => {
+		await signIn(page);
+		await page.goto("/group");
+		await inviteModel(page, "gpt-4o-mini", "GPT-4o Mini");
+		await inviteModel(page, "gpt-4o", "GPT-4o");
+		await page
+			.getByRole("textbox", { name: "Bring a question to the table" })
+			.fill("Debate whether to launch early.");
+		await page.route("**/api/chat", (route) => route.fulfill(answer));
+		await page.getByRole("button", { name: "Start discussion" }).click();
+		const dialog = page.getByRole("dialog", {
+			name: "Verify your email address",
+		});
+		await expect(dialog).toBeVisible();
+		await page.keyboard.press("Escape");
+		await expect(
+			page
+				.getByRole("alert")
+				.filter({ hasText: KEY_EMAIL_NOT_VERIFIED_MESSAGE }),
+		).toBeVisible();
+	});
+}
 
 test("only active funded regular organizations are offered", async ({
 	page,

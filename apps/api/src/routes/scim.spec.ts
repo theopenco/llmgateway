@@ -1045,6 +1045,28 @@ describe("scim audit logging", () => {
 		});
 	});
 
+	test("a group update of more than 1 MiB is applied", async () => {
+		const userId = await provisionUser("large-group@example.com");
+		const created = await app.request("/scim/v2/Groups", {
+			method: "POST",
+			headers: scimHeaders(),
+			body: JSON.stringify({ displayName: "Everyone" }),
+		});
+		const { id: groupId } = (await created.json()) as { id: string };
+
+		const updated = await app.request(`/scim/v2/Groups/${groupId}`, {
+			method: "PUT",
+			headers: scimHeaders(),
+			body: JSON.stringify({
+				members: [{ value: userId, display: "a".repeat(2 * 1024 * 1024) }],
+			}),
+		});
+		expect(updated.status).toBe(200);
+		expect(await updated.json()).toMatchObject({
+			members: [{ value: userId }],
+		});
+	});
+
 	test("mapped roles are revoked when the member leaves the group", async () => {
 		await db.insert(tables.ssoRoleMapping).values({
 			organizationId: ORG_ID,

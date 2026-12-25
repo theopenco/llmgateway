@@ -5,6 +5,8 @@
 
 import { HTTPException } from "hono/http-exception";
 
+import { DbCircuitOpenError } from "@llmgateway/cache";
+
 import type { ServerTypes } from "@/vars.js";
 import type { Context } from "hono";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
@@ -19,6 +21,20 @@ export class CodedHTTPException extends HTTPException {
 	) {
 		super(status, { message: options.message });
 		this.code = options.code;
+	}
+}
+
+/** When to try again if `cause` is an unavailable database. */
+export function getRetryAfter(cause: unknown): string | undefined {
+	return cause instanceof DbCircuitOpenError
+		? cause.retryAfterSeconds.toString()
+		: undefined;
+}
+
+export function setRetryAfter(c: Context, cause: unknown): void {
+	const retryAfter = getRetryAfter(cause);
+	if (retryAfter) {
+		c.header("Retry-After", retryAfter);
 	}
 }
 
@@ -196,7 +212,14 @@ export function renderGatewayError(
 ) {
 	const jsonStatus = status as ContentfulStatusCode;
 	if (c.req.path.startsWith("/v1/messages")) {
-		return c.json(buildAnthropicErrorBody({ message, status }), jsonStatus);
+		return c.json(
+			buildAnthropicErrorBody({
+				message,
+				status,
+				...(code && { details: { error_code: code } }),
+			}),
+			jsonStatus,
+		);
 	}
 	return c.json(buildOpenAIErrorBody({ message, status, code }), jsonStatus);
 }

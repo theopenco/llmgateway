@@ -15,13 +15,16 @@ import { useRefreshCredits } from "@/hooks/useRefreshCredits";
 import { useUser } from "@/hooks/useUser";
 import { playgroundProjectHeaders } from "@/lib/constants";
 import { readCouncil } from "@/lib/council-session";
+import { requestEnsuredKey } from "@/lib/ensure-key-request";
 import { mapModels } from "@/lib/mapmodels";
 import { isGroupChatModel } from "@/lib/model-studio";
 import { shouldDisableFallback } from "@/lib/no-fallback";
+import { getErrorMessage } from "@/lib/utils";
 
 import { getProviderIcon } from "@llmgateway/shared/components";
 import { councilInstruction } from "@llmgateway/shared/council";
 import { usePostHog } from "@llmgateway/shared/posthog-lazy";
+import { reportRefusalMessage } from "@llmgateway/shared/unverified-accounts-client";
 
 import type { GroupMessage } from "@/lib/council-session";
 import type { ApiModel, ApiProvider } from "@/lib/fetch-models";
@@ -170,6 +173,8 @@ function Council({
 		throttle: 50,
 		onError: (e) => {
 			setError(e.message);
+			// A refusal before the reply arrives as the route's JSON answer.
+			reportRefusalMessage(getErrorMessage(e));
 			stoppedRef.current = true;
 		},
 		onFinish: ({ message, isAbort }) => {
@@ -247,11 +252,7 @@ function Council({
 		try {
 			// Refreshes this project's key when another browser rotated it; the
 			// server keeps the key and every seat below names the project.
-			const ensured = await fetch("/api/ensure-playground-key", {
-				method: "POST",
-				headers: { "Content-Type": "application/json" },
-				body: JSON.stringify({ projectId: selectedProject.id }),
-			});
+			const ensured = await requestEnsuredKey(selectedProject.id);
 			if (!ensured.ok) {
 				throw new Error(
 					"Could not prepare this organization for chat. Please try again.",

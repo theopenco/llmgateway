@@ -80,6 +80,24 @@ describe("public providers stats", () => {
 		await deleteAll();
 	});
 
+	test("leaves out an inactive provider until it is active again", async () => {
+		await seedMinute(1, {
+			logsCount: 10,
+			totalTimeToFirstToken: 800,
+			timeToFirstTokenCount: 4,
+		});
+		for (const status of ["inactive", "active"] as const) {
+			await db
+				.update(tables.provider)
+				.set({ status })
+				.where(eq(tables.provider.id, PROVIDER_ID));
+			await redisClient.flushdb();
+			resetLocalPublicResponseCache();
+			const stats = await fetchProviderStats();
+			expect(stats?.logsCount).toBe(status === "active" ? 10 : undefined);
+		}
+	});
+
 	test.each(["24h", "7d", "30d"])(
 		"omits deleted providers but retains history (%s)",
 		async (window) => {

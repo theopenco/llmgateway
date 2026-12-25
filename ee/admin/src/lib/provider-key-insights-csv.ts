@@ -27,6 +27,7 @@ export interface ProviderKeyCsvPoint extends ErrorSplit {
 export interface ProviderKeyCsvModel extends ErrorSplit {
 	usedModel: string;
 	usedProvider: string;
+	internal: boolean;
 	cacheCount: number;
 	lengthLimitCount: number;
 	contentFilterCount: number;
@@ -235,6 +236,7 @@ export function buildProviderKeyReportCsv(
 				[
 					"usedModel",
 					"usedProvider",
+					"internal",
 					...ERROR_SPLIT_COLUMNS,
 					"lengthLimitCount",
 					"contentFilterCount",
@@ -246,6 +248,7 @@ export function buildProviderKeyReportCsv(
 				report.models.map((model) => [
 					model.usedModel,
 					model.usedProvider,
+					model.internal,
 					...errorSplitCells(model, format),
 					formatCsvNumber(model.lengthLimitCount, format),
 					formatCsvNumber(model.contentFilterCount, format),

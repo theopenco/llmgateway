@@ -1366,6 +1366,7 @@ mockOpenAIServer.on("POST", chatCompletionPaths, async (c) => {
 			}
 
 			if (hasUserMessageTrigger(chatMessages, "TRIGGER_STALLED_STREAM")) {
+				notifyMockCheckpoint("TRIGGER_STALLED_STREAM");
 				await delay(4000);
 				return;
 			}
@@ -1906,6 +1907,42 @@ mockOpenAIServer.post("/providers/microsoft/v1/systemone", async (c) => {
 		body: await c.req.text(),
 	});
 	return await mockOpenAIServer.fetch(forwarded);
+});
+
+// Cloudflare runs Clef by model id, with images in its own `images` array, and
+// wraps answers and errors in its API envelope.
+mockOpenAIServer.post("/run/@cf/cloudflare/clef-2", async (c) => {
+	const body = await c.req.json();
+	const envelope = (result: unknown, errors: unknown[]) => ({
+		result,
+		success: errors.length === 0,
+		errors,
+		messages: [],
+	});
+	const imagesValid = (body.images ?? []).every(
+		(image: { content_type?: string; base64?: string }) =>
+			/^image\/(png|jpeg|webp)$/.test(image.content_type ?? "") && image.base64,
+	);
+	if (body.model !== "clef-2" || body.assets !== undefined || !imagesValid) {
+		return c.json(
+			envelope({}, [{ code: 5006, message: "AiError: Bad input" }]),
+			400,
+		);
+	}
+	const response = await mockOpenAIServer.fetch(
+		new Request(new URL("/v1/systemone", c.req.url), {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify(body),
+		}),
+	);
+	if (!response.ok) {
+		return c.json(
+			envelope({}, [{ code: 3030, message: "AiError: Clef rejected this" }]),
+			response.status as 400,
+		);
+	}
+	return c.json(envelope(await response.json(), []));
 });
 
 // Azure serves OpenAI Decisions under /openai on the resource host.
