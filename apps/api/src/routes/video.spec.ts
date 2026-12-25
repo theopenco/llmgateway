@@ -7,6 +7,8 @@ import { db, tables, eq } from "@llmgateway/db";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 import { verifyVideoJobContentAccessToken } from "@llmgateway/shared/video-access";
 
+import type { OrganizationRole } from "@llmgateway/shared/organization-roles";
+
 const SECRET_ENV = "LLM_VIDEO_CONTENT_JWT_SECRET";
 const ALLOW_DEV_ENV = "VIDEO_CONTENT_TOKEN_ALLOW_DEV";
 const OVERDUE_MS = 10 * 60 * 1000;
@@ -243,6 +245,115 @@ describe("GET /video/{videoId}", () => {
 			expect(await db.query.log.findMany()).toHaveLength(0);
 		},
 	);
+
+	describe("project access", () => {
+		const read = async () => {
+			vi.stubEnv(SECRET_ENV, "video-content-secret");
+			const res = await app.request("/video/video-id", {
+				headers: { Cookie: token },
+			});
+			return { status: res.status, content: (await res.json()).content };
+		};
+
+		const setRole = async (role: OrganizationRole) => {
+			await db
+				.update(tables.userOrganization)
+				.set({ role })
+				.where(eq(tables.userOrganization.id, "user-org-id"));
+		};
+
+		const setCreator = async (createdBy: string) => {
+			await db
+				.update(tables.apiKey)
+				.set({ createdBy })
+				.where(eq(tables.apiKey.id, "api-key-id"));
+		};
+
+		const grantProject = async (projectId: string) => {
+			await db
+				.insert(tables.userProject)
+				.values({ userOrganizationId: "user-org-id", projectId });
+		};
+
+		beforeEach(async () => {
+			await db.insert(tables.project).values({
+				id: "other-project-id",
+				name: "Other Project",
+				organizationId: "org-id",
+			});
+			await db.insert(tables.user).values({
+				id: "teammate-id",
+				name: "Teammate",
+				email: "teammate@example.com",
+				emailVerified: true,
+			});
+			await setCreator("teammate-id");
+		});
+
+		const hidden = { status: 404, content: undefined };
+		const signed = {
+			status: 200,
+			content: [expect.objectContaining({ type: "video" })],
+		};
+
+		test.each(["developer", "project_admin"] as const)(
+			"hides a video of another project from a %s",
+			async (role) => {
+				await setRole(role);
+				await setCreator("test-user-id");
+				await grantProject("other-project-id");
+				expect(await read()).toEqual(hidden);
+			},
+		);
+
+		test("hides a video of a deleted project, like its logs", async () => {
+			expect(await read()).toEqual(signed);
+			await db
+				.update(tables.project)
+				.set({ status: "deleted" })
+				.where(eq(tables.project.id, "project-id"));
+			expect(await read()).toEqual(hidden);
+		});
+
+		test("shows a developer only the videos of their own keys", async () => {
+			await setRole("developer");
+			await grantProject("project-id");
+			expect(await read()).toEqual(hidden);
+
+			await setCreator("test-user-id");
+			expect(await read()).toEqual(signed);
+		});
+
+		test("hides a video once the developer's team loses the project", async () => {
+			await setRole("developer");
+			await grantProject("project-id");
+			await setCreator("test-user-id");
+			await db.insert(tables.organizationTeam).values({
+				id: "team-id",
+				organizationId: "org-id",
+				name: "Team",
+			});
+			await db
+				.update(tables.userOrganization)
+				.set({ teamId: "team-id" })
+				.where(eq(tables.userOrganization.id, "user-org-id"));
+			expect(await read()).toEqual(hidden);
+		});
+
+		test("shows a project admin every video of their projects", async () => {
+			await setRole("project_admin");
+			await grantProject("project-id");
+			expect(await read()).toEqual(signed);
+		});
+
+		test.each(["owner", "admin"] as const)(
+			"shows an %s every video of the organization",
+			async (role) => {
+				await setRole(role);
+				expect(await read()).toEqual(signed);
+			},
+		);
+	});
 
 	test("does not sign quarantined playback for a caller outside the organization", async () => {
 		await quarantineCompletedJob();

@@ -6,6 +6,7 @@ import { getStopSignal, isStopRequested } from "@/shutdown.js";
 
 import {
 	adjustOrgSpend,
+	finishWalletVideo,
 	managedCredentialOptions,
 	readProviderKey,
 	resolvePinnedVideoEnvCredential,
@@ -59,10 +60,13 @@ import {
 	buildGatewayVideoLogContentUrl,
 	buildVideoUsage,
 	getVideoProxyRedisKey,
+	isCappedOrg,
 	isContentFilterErrorText,
 	isProviderUrlGuardEnabled,
+	isSpendCapEnabled,
 	toStorableRow,
 	VIDEO_PROXY_REDIS_TTL_SECONDS,
+	VIDEO_WALLET_DEBIT_PENDING_KEY,
 } from "@llmgateway/shared";
 import { getLicensedOrganizationEnvVariant } from "@llmgateway/shared/enterprise-license";
 import {
@@ -70,6 +74,10 @@ import {
 	getVideoStorageExpiryDate,
 	parseGcsUri,
 } from "@llmgateway/shared/gcs";
+import {
+	cutResponseBody,
+	limitResponseBody,
+} from "@llmgateway/shared/limit-response";
 import { fetchSafeUserUrl } from "@llmgateway/shared/url-safety-node";
 import { buildSignedGatewayVideoLogContentUrl } from "@llmgateway/shared/video-access";
 import {
@@ -103,16 +111,24 @@ const VIDEO_JOB_PUBLIC_ERROR_STATUS_CODE = 502;
 const VIDEO_JOB_PUBLIC_ERROR_STATUS_TEXT = "Bad Gateway";
 const VIDEO_JOB_PUBLIC_ERROR_TEXT = `Upstream provider error (${VIDEO_JOB_PUBLIC_ERROR_STATUS_CODE} ${VIDEO_JOB_PUBLIC_ERROR_STATUS_TEXT})`;
 
+// A finished job can hold its video, as base64.
+const MAX_TENANT_RESPONSE_BYTES = 128 * 1024 * 1024;
+// Room for the characters kept of a webhook response, at four bytes each.
+const MAX_WEBHOOK_RESPONSE_CHARS = 4000;
+const MAX_WEBHOOK_RESPONSE_BYTES = 4 * MAX_WEBHOOK_RESPONSE_CHARS;
+
 /**
  * `tenantControlled` marks a URL a customer can point anywhere (BYOK base URL,
  * webhook target): it then gets the SSRF guard — https, public addresses
- * checked at connect time, no redirects.
+ * checked at connect time, no redirects — and a bounded body: a larger one
+ * fails, or keeps only its first `keptBytes` if given.
  */
-function fetchWithSignals(
+async function fetchWithSignals(
 	url: string,
 	init: RequestInit,
 	timeoutMs: number,
 	tenantControlled = false,
+	keptBytes?: number,
 ): Promise<Response> {
 	const stopSignal = getStopSignal();
 	const timeoutSignal = AbortSignal.timeout(timeoutMs);
@@ -120,9 +136,15 @@ function fetchWithSignals(
 		...init,
 		signal: AbortSignal.any([stopSignal, timeoutSignal]),
 	};
-	return tenantControlled && isProviderUrlGuardEnabled()
-		? fetchSafeUserUrl(url, requestInit)
-		: fetch(url, requestInit);
+	if (!tenantControlled) {
+		return await fetch(url, requestInit);
+	}
+	const response = isProviderUrlGuardEnabled()
+		? await fetchSafeUserUrl(url, requestInit)
+		: await fetch(url, requestInit);
+	return keptBytes
+		? cutResponseBody(response, keptBytes)
+		: limitResponseBody(response, MAX_TENANT_RESPONSE_BYTES);
 }
 
 function isShutdownAbort(error: unknown): boolean {
@@ -1734,6 +1756,7 @@ async function finalizeVideoJob(job: VideoJobRecord): Promise<void> {
 	if (!currentJob.resultLoggedAt) {
 		const now = new Date();
 		const logId = shortid();
+		let organizationIsCapped = false;
 		const claimedJob = await db.transaction(async (tx) => {
 			const jobToLog = await tx
 				.update(tables.videoJob)
@@ -1761,6 +1784,7 @@ async function finalizeVideoJob(job: VideoJobRecord): Promise<void> {
 				.where(eq(tables.organization.id, jobToLog.organizationId))
 				.limit(1)
 				.then((rows) => rows[0]);
+			organizationIsCapped = !!organization && isCappedOrg(organization);
 			const videoOutputCost =
 				jobToLog.status === "completed" ? getVideoOutputCost(jobToLog) : 0;
 			const imageInputCost =
@@ -1923,9 +1947,23 @@ async function finalizeVideoJob(job: VideoJobRecord): Promise<void> {
 					),
 				);
 
+			// The wallet is debited when the log is billed; until then the gateway
+			// counts this amount against its balance.
+			const holdsWallet =
+				jobToLog.usedMode === "credits" &&
+				!!jobToLog.endCustomerWalletId &&
+				totalCost > 0;
 			await tx
 				.update(tables.videoJob)
-				.set({ logId, ...costFields })
+				.set({
+					logId,
+					...costFields,
+					...(holdsWallet
+						? {
+								upstreamCreateResponse: sql`coalesce(${tables.videoJob.upstreamCreateResponse}, '{}'::jsonb) || ${JSON.stringify({ [VIDEO_WALLET_DEBIT_PENDING_KEY]: totalCost })}::jsonb`,
+							}
+						: {}),
+				})
 				.where(eq(tables.videoJob.id, jobToLog.id));
 
 			return { ...jobToLog, logId, ...costFields };
@@ -1939,12 +1977,28 @@ async function finalizeVideoJob(job: VideoJobRecord): Promise<void> {
 		}
 		if (claimedJob) {
 			currentJob = claimedJob;
+			// What a wallet still owes stays held until its log is billed.
+			if (
+				claimedJob.endCustomerWalletId &&
+				organizationIsCapped &&
+				isSpendCapEnabled()
+			) {
+				await finishWalletVideo(
+					{
+						walletId: claimedJob.endCustomerWalletId,
+						organizationId: claimedJob.organizationId,
+					},
+					claimedJob.id,
+					getVideoBilledCost(claimedJob),
+				);
+			}
 			// Video jobs finalize here, never through the gateway's insertLog
 			// chokepoint. The gateway already advanced the spend-cap counters by
 			// its submission-time estimate, so settle the difference to the
 			// actual credits-billed cost: completed jobs add (or refund) the
-			// delta, failed jobs refund the whole estimate. Wallet-funded and
-			// BYOK jobs bill the org nothing here; mirror organizationBilledCost.
+			// delta, failed jobs refund the whole estimate. BYOK jobs cost the org
+			// nothing, and what a wallet cannot cover is not counted in the
+			// spend caps; mirror organizationBilledCost.
 			if (
 				claimedJob.usedMode === "credits" &&
 				!claimedJob.endCustomerWalletId
@@ -2665,6 +2719,7 @@ async function fetchUpstreamContentMetadata(
 	);
 	const contentType = response.headers.get("Content-Type") ?? "";
 	if (!contentType.toLowerCase().includes("application/json")) {
+		await response.body?.cancel();
 		return null;
 	}
 	const text = await response.text();
@@ -3156,10 +3211,11 @@ async function deliverWebhook(
 			},
 			WEBHOOK_DELIVERY_TIMEOUT_MS,
 			true,
+			MAX_WEBHOOK_RESPONSE_BYTES,
 		);
 		const responseText = (await response.text())
 			.replaceAll("\0", "")
-			.slice(0, 4000);
+			.slice(0, MAX_WEBHOOK_RESPONSE_CHARS);
 
 		if (response.ok) {
 			await db.transaction(async (tx) => {

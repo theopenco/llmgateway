@@ -16,6 +16,10 @@ import {
 } from "@/auth/signup-domain-guard.js";
 import { app } from "@/index.js";
 import { drainBackgroundTasks } from "@/lib/background-tasks.js";
+import {
+	drainSignInRecords,
+	setSignInRecordsEnabled,
+} from "@/lib/sign-in-record.js";
 import { checkIpAbuse } from "@/utils/abuse-ip.js";
 import { sendTransactionalEmail } from "@/utils/email.js";
 
@@ -176,6 +180,39 @@ describe("email verification at sign-in", () => {
 				)
 			).status,
 		).toBe(200);
+	});
+
+	test("a refused sign-in leaves no sign-in record", async () => {
+		vi.stubEnv("SIGN_IN_EMAIL_VERIFICATION", "all");
+		await setSignInRecordsEnabled(true);
+		try {
+			const refused = await createUser("record-refused", {
+				verified: false,
+				createdAt: monthAgo(),
+			});
+			const accepted = await createUser("record-accepted", {
+				verified: true,
+				createdAt: monthAgo(),
+			});
+			const statuses: number[] = [];
+			for (const { email } of [refused, accepted]) {
+				const response = await post(
+					"/auth/sign-in/email",
+					{ email, password },
+					freshIp(),
+				);
+				statuses.push(response.status);
+			}
+			expect(statuses).toEqual([403, 200]);
+			await drainSignInRecords(10_000);
+			const records = await db.query.signInRecord.findMany({
+				where: { userId: { in: [refused.id, accepted.id] } },
+				columns: { userId: true },
+			});
+			expect(records).toEqual([{ userId: accepted.id }]);
+		} finally {
+			await setSignInRecordsEnabled(false);
+		}
 	});
 
 	test("`all` sends a link instead of a session to an unverified account", async () => {

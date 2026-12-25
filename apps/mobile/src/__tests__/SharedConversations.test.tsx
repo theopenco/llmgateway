@@ -6,6 +6,7 @@ import {
 	waitFor,
 } from "@testing-library/react-native";
 import { Settings } from "react-native";
+import { EnrichedMarkdownText } from "react-native-enriched-markdown";
 
 import { client } from "@/api/client";
 import { SharedConversations } from "@/screens/SharedConversations";
@@ -33,6 +34,9 @@ jest.mock("@/api/client", () => ({
 	},
 	client: { GET: jest.fn(), POST: jest.fn() },
 	queryClient: { invalidateQueries: jest.fn() },
+}));
+jest.mock("react-native-enriched-markdown", () => ({
+	EnrichedMarkdownText: jest.fn(() => null),
 }));
 jest.mock("@/lib/export-file", () => ({ exportFile: jest.fn() }));
 jest.mock("@/config", () => ({
@@ -94,6 +98,53 @@ test.each([
 	);
 	expect(await report(user)).toBe(link);
 	expect(client.GET).toHaveBeenCalledWith(route, expect.anything());
+});
+
+test("loads no image that the author of a public link picked", async () => {
+	const web = "https://pictures.example.com/pier.png";
+	const inline = "data:image/png;base64,iVBORw0KGgo=";
+	jest.mocked(client.GET).mockResolvedValue({
+		data: {
+			share: {
+				title: "Shared notes",
+				allowForking: false,
+				messages: [
+					{
+						id: "reply",
+						role: "assistant",
+						content: `![Pier](${web})`,
+						reasoning: `![Thought][pier]\n\n[pier]: ${web}`,
+						images: JSON.stringify([
+							{ image_url: { url: web } },
+							{ image_url: { url: inline } },
+						]),
+					},
+				],
+			},
+		},
+	} as never);
+	const user = await show();
+	await user.type(
+		screen.getByLabelText("Shared link"),
+		"https://lounge.llmgateway.io/share/public-share",
+	);
+	await user.press(
+		screen.getByRole("button", { name: "Open shared conversation" }),
+	);
+	await user.press(
+		await screen.findByRole("button", { name: "Show reasoning" }),
+	);
+
+	const markdown = jest
+		.mocked(EnrichedMarkdownText)
+		.mock.calls.map(([props]) => props.markdown);
+	expect(markdown).toContain(`!\u200B[Pier](${web})`);
+	expect(markdown).toContain(`!\u200B[Thought][pier]\n\n[pier]: ${web}`);
+	expect(screen.getByLabelText("Image 2.png").props.source).toEqual({
+		uri: inline,
+	});
+	expect(screen.queryByLabelText("Image 1.png")).toBeNull();
+	expect(screen.getByRole("button", { name: "Open Image 1.png" })).toBeTruthy();
 });
 
 test("reports a workspace share with the address that opens it", async () => {

@@ -12,6 +12,9 @@ describe("mapInternalErrorTypeToAnthropic", () => {
 		);
 		expect(mapInternalErrorTypeToAnthropic("gateway_error")).toBe("api_error");
 		expect(mapInternalErrorTypeToAnthropic("upstream_error")).toBe("api_error");
+		expect(mapInternalErrorTypeToAnthropic("upstream_timeout")).toBe(
+			"timeout_error",
+		);
 	});
 
 	it("preserves canonical Anthropic types (including ones not exposed internally)", () => {

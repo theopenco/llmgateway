@@ -21,7 +21,7 @@ description: Build and change LLM Gateway Next.js frontends — apps/ui, apps/pl
 
 ## Navigation and layout
 
-- Use `next/link` for internal links and `next/navigation`'s router for programmatic navigation.
+- Use `next/link` for internal links and `next/navigation`'s router for programmatic navigation. Exception: `apps/playground`'s public shares (`/share/:id`) have a content policy that belongs to the document, so enter and leave them with a full page load.
 - Keep inline links in prose attached to nearby words with a non-breaking space or a short `whitespace-nowrap` wrapper.
 - New org-level dashboard pages live under `apps/ui/src/app/dashboard/[orgId]/org/`; every other segment there is parsed as a `projectId`.
 - Portaled popovers inside a `Dialog` use the shared `DialogSafePopover` (`packages/shared/src/components/ui/popover.tsx`), which stays inside the dialog's scroll lock.

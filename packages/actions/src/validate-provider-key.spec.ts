@@ -264,6 +264,23 @@ describe("validateProviderKey error reporting", () => {
 		expect(warnSpy).toHaveBeenCalled();
 	});
 
+	it("reads only the start of an error that never ends", async () => {
+		const cancel = vi.fn();
+		const body = new ReadableStream<Uint8Array>({
+			pull: (controller) => controller.enqueue(new Uint8Array(65_536)),
+			cancel,
+		});
+		vi.spyOn(globalThis, "fetch").mockResolvedValue(
+			new Response(body, { status: 401, statusText: "Unauthorized" }),
+		);
+		const result = await validateProviderKey("openai", "sk-test");
+		expect(result).toMatchObject({
+			valid: false,
+			error: expect.stringContaining("401 Unauthorized"),
+		});
+		expect(cancel).toHaveBeenCalledOnce();
+	});
+
 	it("falls back to status text when the body carries no message", async () => {
 		vi.spyOn(globalThis, "fetch").mockResolvedValue(
 			new Response("not json", { status: 401, statusText: "Unauthorized" }),

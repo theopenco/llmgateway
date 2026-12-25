@@ -8,7 +8,15 @@ import {
 import { notifyHighRiskAccount } from "@/utils/discord.js";
 
 import { logAuditEvent } from "@llmgateway/audit";
-import { and, cdb, db, eq, inArray, tables } from "@llmgateway/db";
+import {
+	addOrganizationNote,
+	and,
+	cdb,
+	db,
+	eq,
+	inArray,
+	tables,
+} from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 import { getClientIpFromHeaders } from "@llmgateway/shared/client-ip";
 
@@ -63,6 +71,23 @@ export async function flagUserIfAbusiveIp(options: {
 			.where(eq(tables.user.id, userId));
 
 		const organizationIds = await syncUserRiskFlagToOrganizations(userId);
+		// Why staff find the account restricted. A failed note never skips the
+		// alert below.
+		for (const organizationId of organizationIds) {
+			try {
+				await addOrganizationNote(db, {
+					organizationId,
+					category: "fraud",
+					body: `Automatic high-risk flag at ${source}: ${describeAbuseReport(report)}.`,
+				});
+			} catch (error) {
+				logger.error(
+					"Failed to note the high-risk flag",
+					error instanceof Error ? error : new Error(String(error)),
+					{ userId, organizationId },
+				);
+			}
+		}
 
 		logger.warn("Account flagged as high risk", {
 			userId,

@@ -5,6 +5,7 @@ import {
 	gte,
 	inArray,
 	isNotNull,
+	isNull,
 	lt,
 	ne,
 	notInArray,
@@ -220,7 +221,7 @@ async function suspendOrganization(
 }
 
 /** A confirmed case, or an open one with an automatic suspension. */
-const caseHoldsSuspension = or(
+export const caseHoldsSuspension = or(
 	eq(childSafetyReviewCase.status, "suspended"),
 	and(
 		eq(childSafetyReviewCase.status, "open"),
@@ -265,18 +266,30 @@ async function lockOrganization(
 }
 
 /**
- * Whether a review case holds the organization suspended: a confirmed one, or
- * an open one with an automatic suspension. Decided by the case, because an
- * admin block or disable overwrites or outlives the organization's own state.
- * Locks the organization row, so a decision in flight counts: call it in the
- * transaction that would make the organization active.
+ * Puts the suspension of a held organization back after the admin block over
+ * it was lifted. The case is stamped too, so that closing it lifts the
+ * suspension also when it was confirmed while the block was in force. Call it
+ * in the transaction that lifts the block, with the organization row locked.
  */
-export async function isHeldByChildSafetyReview(
+export async function resumeChildSafetySuspension(
 	tx: Executor,
 	organizationId: string,
-): Promise<boolean> {
-	await lockOrganization(tx, organizationId);
-	return await isHeldByCase(tx, organizationId);
+): Promise<void> {
+	const c = childSafetyReviewCase;
+	await tx
+		.update(organization)
+		.set({ status: "inactive", blockReason: CHILD_SAFETY_REVIEW_BLOCK_REASON })
+		.where(eq(organization.id, organizationId));
+	await tx
+		.update(c)
+		.set({ suspendedAt: new Date() })
+		.where(
+			and(
+				eq(c.organizationId, organizationId),
+				caseHoldsSuspension,
+				isNull(c.suspendedAt),
+			),
+		);
 }
 
 /** Whether a reviewer cleared the organization (dismiss or restore) lately. */

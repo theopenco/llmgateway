@@ -166,7 +166,6 @@
 			"terser@>=5 <5.51.3": "^5.51.3",
 			"ws@>=6 <6.2.7": "^6.2.7",
 			"ws@>=7 <7.5.14": "^7.5.14",
-			"unzipper@<0.12.4": "^0.12.4",
 			"@eslint-react/ast>typescript@*": "-",
 			"@eslint-react/core>typescript@*": "-",
 			"@eslint-react/eslint-plugin>typescript@*": "-",
@@ -338,8 +337,7 @@
 			"react-native-enriched-markdown@1.0.2": "patches/react-native-enriched-markdown@1.0.2.patch",
 			"react-native-audio-api@0.13.3": "patches/react-native-audio-api@0.13.3.patch",
 			"brace-expansion@5.0.12": "patches/brace-expansion@5.0.12.patch",
-			"braces@3.0.3": "patches/braces@3.0.3.patch",
-			"exceljs@4.4.0": "patches/exceljs@4.4.0.patch"
+			"braces@3.0.3": "patches/braces@3.0.3.patch"
 		}
 	},
 	"dependencies": {

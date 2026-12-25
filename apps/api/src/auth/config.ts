@@ -19,6 +19,7 @@ import {
 	signInProtection,
 	signUpHidesExistingAccounts,
 } from "@/auth/sign-in-protection.js";
+import { signInRecorder } from "@/auth/sign-in-recorder.js";
 import {
 	resolveSignupApp,
 	resolveSignupMethod,
@@ -1057,7 +1058,8 @@ export const apiAuth: ReturnType<typeof instrumentBetterAuth> =
 						}
 					},
 				}),
-				// Registered last so its hooks run after the app's own.
+				// Registered after the app's plugins so its hooks run after the app's
+				// own.
 				signInProtection({
 					redis: redisClient,
 					isHosted,
@@ -1067,6 +1069,8 @@ export const apiAuth: ReturnType<typeof instrumentBetterAuth> =
 					consumeAccountCreationSlot: recordAccountCreationForIp,
 					accountCreationLimitError,
 				}),
+				// Last: it records only what every hook above accepted.
+				signInRecorder(),
 			],
 			emailAndPassword: {
 				enabled: true,
