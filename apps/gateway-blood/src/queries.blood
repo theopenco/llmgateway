@@ -74,14 +74,14 @@ pub const ORGANIZATION_COLUMNS: [str; 97] = [
     "default_developer_period_usage_duration_unit", "max_api_key_lifetime_days",
 ]
 
-pub const PROVIDER_KEY_COLUMNS: [str; 40] = [
+pub const PROVIDER_KEY_COLUMNS: [str; 41] = [
     "id", "created_at", "updated_at", "token_ciphertext", "token_masked", "token_hash", "provider", "name",
     "description", "base_url", "options", "custom_models_only", "forward_cache_control",
     "forward_safety_identifier", "compliance_attestation", "status", "deletion_requested_at", "managed",
-    "comment", "carrier_submitted", "config", "variant", "dedicated_organization_ids", "dedicated_fallback",
-    "traffic_scope", "region", "usage_limit", "usage", "allowed_models", "model_sync_excluded",
-    "model_sync_enabled", "max_rpm", "max_rpd", "max_tpm", "max_tpd", "rate_limit_mode", "model_rate_limits",
-    "sort_order", "selection_strategy", "organization_id",
+    "comment", "carrier_submitted", "config", "variant", "dedicated_organization_ids", "audience",
+    "dedicated_fallback", "traffic_scope", "region", "usage_limit", "usage", "allowed_models",
+    "model_sync_excluded", "model_sync_enabled", "max_rpm", "max_rpd", "max_tpm", "max_tpd", "rate_limit_mode",
+    "model_rate_limits", "sort_order", "selection_strategy", "organization_id",
 ]
 
 pub const VIDEO_JOB_COLUMNS: [str; 51] = [
@@ -101,9 +101,9 @@ pub const KEY_CAP_COLUMNS: [str; 8] = [
     "id", "provider", "rate_limit_mode", "max_rpm", "max_rpd", "max_tpm", "max_tpd", "model_rate_limits",
 ]
 
-pub const KEY_SCOPE_COLUMNS: [str; 15] = [
-    "id", "provider", "variant", "dedicated_organization_ids", "dedicated_fallback", "region", "base_url",
-    "config", "allowed_models", "max_rpm", "max_rpd", "max_tpm", "max_tpd", "rate_limit_mode",
+pub const KEY_SCOPE_COLUMNS: [str; 16] = [
+    "id", "provider", "variant", "audience", "dedicated_organization_ids", "dedicated_fallback", "region",
+    "base_url", "config", "allowed_models", "max_rpm", "max_rpd", "max_tpm", "max_tpd", "rate_limit_mode",
     "model_rate_limits",
 ]
 

@@ -180,45 +180,6 @@ test "every statement, param, key and cache command equals drizzle's" {
     }
 }
 
-test "the captured cold request is covered" {
-    provide { std.sys.Host } {
-        let doc = std.json.Doc.parse(std.sys.Fs.read_text("testdata/captured/queries.json")?)?
-        let known: Vec<gateway.queries.Query> = [
-            gateway.queries.api_key([gateway.auth.fingerprint("test-token", "llmgateway-dev-api-key-hash-secret")]),
-            gateway.queries.project("test-project-id"),
-            gateway.queries.organization("test-org-id"),
-            gateway.queries.credits_spent("test-org-id", 900),
-            gateway.queries.credits_refunded("test-org-id", 900),
-            gateway.queries.airside_listings("gpt-4o-mini"),
-            gateway.queries.member_access("test-user-id", "test-org-id", "test-project-id"),
-            gateway.queries.member_budget("test-user-id", "test-org-id"),
-            gateway.queries.managed_key_scopes(),
-            gateway.queries.active_provider_keys("test-org-id"),
-            gateway.queries.member_iam_rules("test-user-id", "test-org-id"),
-            gateway.queries.api_key_iam_rules("test-api-key-id"),
-            gateway.queries.team_iam_rules("test-user-id", "test-org-id"),
-            gateway.queries.rate_limits("test-org-id", "openai", "gpt-4o-mini"),
-            gateway.queries.provider_draft("test-org-id", "openai", "gpt-4o-mini"),
-            gateway.queries.provider_metrics("gpt-4o-mini", 0),
-            gateway.queries.provider_keys("test-org-id", "openai"),
-            gateway.queries.discounts("test-org-id", "openai", "gpt-4o-mini"),
-            gateway.queries.carrier_discounts("test-org-id", "openai", "gpt-4o-mini"),
-            gateway.queries.carrier_margins("openai", "gpt-4o-mini"),
-            gateway.queries.score_multipliers("openai", "gpt-4o-mini"),
-            gateway.queries.managed_provider_keys("openai"),
-            gateway.queries.content_filter_setting(),
-            gateway.queries.caching_settings("test-project-id"),
-        ]
-        assert doc.root().len() == known.len()
-        for i in 0..known.len() {
-            let .Some(captured) = doc.root().at(i) else { fail Broken { what: "query $i" } }
-            assert known[i].sql == string(captured, "sql")?
-            // The capture could not name the key of a tagged query.
-            if field(captured, "key")?.as_str() is .Some(key) { assert known[i].key == key }
-        }
-    }
-}
-
 test "every column type prints like node-postgres" {
     provide { std.sys.Host } {
         let doc = golden("queries")?

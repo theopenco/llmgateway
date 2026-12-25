@@ -385,6 +385,7 @@ const COLUMNS = [
 	"config",
 	"variant",
 	"dedicatedOrganizationIds",
+	"audience",
 	"dedicatedFallback",
 	"trafficScope",
 	"region",
@@ -404,6 +405,17 @@ const COLUMNS = [
 	"organizationId",
 ];
 const cells = (row) => COLUMNS.map((name) => row[name] ?? null);
+/** The kinds of organizations a key serves. `variant` is then the first of them. */
+const AUDIENCES = [
+	[],
+	["default"],
+	["enterprise"],
+	["plans"],
+	["default", "enterprise"],
+	["enterprise", "default"],
+];
+const withAudience = (row) =>
+	storedRow({ ...row, variant: row.audience?.[0] ?? row.variant });
 let ids = 0;
 function storedRow(fields) {
 	const id = `key-${String(ids++).padStart(4, "0")}`;
@@ -428,6 +440,7 @@ function storedRow(fields) {
 		config: null,
 		variant: "default",
 		dedicatedOrganizationIds: null,
+		audience: null,
 		dedicatedFallback: false,
 		trafficScope: "all",
 		region: null,
@@ -548,8 +561,9 @@ for (let round = 0; round < 150 * scale; round++) {
 	const special = chance(0.4);
 	// Half of the pools have much in common, or keys would hardly ever take turns.
 	const calm = chance(0.5);
+	const named = chance(0.3);
 	const rows = Array.from({ length: pick([1, 2, 3, 4, 5]) }, () =>
-		storedRow({
+		withAudience({
 			provider,
 			managed: true,
 			organizationId: null,
@@ -557,6 +571,7 @@ for (let round = 0; round < 150 * scale; round++) {
 			variant: calm
 				? "default"
 				: pick(["default", "default", "default", "enterprise"]),
+			audience: named ? pick(AUDIENCES) : null,
 			dedicatedOrganizationIds: special
 				? pick([null, null, ["org-1"], ["org-2", "org-3"]])
 				: null,
@@ -696,6 +711,7 @@ const SCOPES = [
 	"id",
 	"provider",
 	"variant",
+	"audience",
 	"dedicatedOrganizationIds",
 	"dedicatedFallback",
 	"region",
@@ -715,12 +731,13 @@ for (let round = 0; round < 60 * scale; round++) {
 	const rows = Array.from({ length: pick([0, 1, 2, 4, 6]) }, () => {
 		const provider = pick(fleet);
 		const { region: zones } = exporter.describeProvider(provider);
-		return storedRow({
+		return withAudience({
 			provider,
 			managed: true,
 			organizationId: null,
 			region: zones ? pick([null, zones.default, pick(zones.known)]) : null,
 			variant: pick(["default", "default", "enterprise"]),
+			audience: chance(0.4) ? pick(AUDIENCES) : null,
 			dedicatedOrganizationIds: pick([null, null, null, ["org-1"], ["org-3"]]),
 			dedicatedFallback: chance(0.5),
 			allowedModels: pick([null, null, [MODEL], ["other"]]),
@@ -740,13 +757,16 @@ for (let round = 0; round < 60 * scale; round++) {
 	setEnv(env);
 	stub.rows = { "providerKey:managedProviderScopes": rows };
 	const model = chance(0.7) ? MODEL : undefined;
-	const variant = pick([undefined, "enterprise"]);
+	const kind = pick([undefined, "enterprise"]);
+	// Regions are looked at for the default variant, whatever the organization is.
+	const variant = chance(0.5) ? kind : undefined;
 	const found = await cached.findManagedProviderAvailability(
 		variant,
 		model,
 		new Set(limited),
 		undefined,
 		"org-1",
+		kind,
 	);
 	const covered = fleet.flatMap((id) => {
 		const { region: zones } = exporter.describeProvider(id);
@@ -773,6 +793,7 @@ for (let round = 0; round < 60 * scale; round++) {
 		env,
 		model,
 		variant,
+		kind,
 		configured: [...found.configured].sort(),
 		usable: [...found.usable].sort(),
 		defaultUsable: [...found.defaultRegionUsable].sort(),

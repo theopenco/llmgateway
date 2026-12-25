@@ -705,11 +705,15 @@ pub fn variant_of(r: gateway.server.Reactor, c: gateway.chat.Chat) -> gateway.cr
     if c.organization is .Some(o) && o.enterprise && r.cfg.licence is .Everything { .Enterprise } else { .Default }
 }
 
-priv fn availability_of(r: gateway.server.Reactor, c: gateway.chat.Chat, model: Option<str>, variant: gateway.credentials.Variant) -> gateway.credentials.Availability {
+/// What the platform's stored keys can serve. The regions are looked at for the default variant, before there is a
+/// model.
+priv fn availability_of(r: gateway.server.Reactor, c: gateway.chat.Chat, model: Option<str>) -> gateway.credentials.Availability {
     let keys = scope_rows(c)
     let states: Vec<gateway.credentials.Standing> = []
     for key in keys { states.push(gateway.credentials.Standing { limited: c.choice.full_scopes.contains(key.id) }) }
-    gateway.credentials.availability(keys, r.catalogue.providers, states, c.organization_id, model, variant)
+    let kind = variant_of(r, c)
+    let variant: gateway.credentials.Variant = if model is .None { .Default } else { kind }
+    gateway.credentials.availability(keys, r.catalogue.providers, states, c.organization_id, model, variant, kind)
 }
 
 /// The platform's stored keys, as far as routing knows them.
@@ -735,7 +739,7 @@ pub fn ask_covered(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u
     if c.mode is .ApiKeys { return false }
     if gateway.purse.ask_windows(mut r, mut c, f, scopes_for(c, .None), "", .Wide, false) { return true }
     c.choice.full_scopes = gateway.purse.limited(c)
-    c.choice.zones = .Some(availability_of(r, c, .None, .Default))
+    c.choice.zones = .Some(availability_of(r, c, .None))
     false
 }
 
@@ -760,7 +764,7 @@ priv fn ask_lock_caps(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f
 
 /// Which of `ids` have a credential, in the way the project pays.
 priv fn available_of(r: gateway.server.Reactor, c: gateway.chat.Chat, own: [str], ids: [str], model: str) -> Vec<str> {
-    let found = availability_of(r, c, .Some(model.clone()), variant_of(r, c))
+    let found = availability_of(r, c, .Some(model.clone()))
     gateway.choose.available(c.mode, own, ids, { id =>
         if r.catalogue.provider(id) is .Some(provider) { gateway.credentials.serves(provider, found, r.cfg.environment) } else { false }
     })
@@ -1565,16 +1569,19 @@ priv fn auto(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) ne
         .AutoKeys => {
             if gateway.purse.ask_windows(mut r, mut c, f, usable_keys(r, c), "", .Wide, false) { return }
             c.choice.full_wide = gateway.purse.limited(c)
-            gateway.chat.to(r, mut c, .AutoPairs)
-            if !(c.mode is .ApiKeys) { gateway.chat.read(mut r, f, gateway.queries.managed_key_scopes(), gateway.chat.SCOPES) }
-            if !(c.mode is .Credits) { gateway.chat.read(mut r, f, gateway.queries.custom_models(c.organization_id), gateway.chat.CUSTOM_MODELS) }
-            gateway.chat.read(mut r, f, gateway.queries.airside_pairs(), gateway.chat.PAIRS)
+            if c.mode is .ApiKeys {
+                ask_pairs(mut r, mut c, f)
+                return
+            }
+            gateway.chat.to(r, mut c, .AutoCapped)
+            gateway.chat.read(mut r, f, gateway.queries.managed_key_scopes(), gateway.chat.SCOPES)
+        },
+        .AutoCapped => {
+            if gateway.purse.ask_windows(mut r, mut c, f, scope_rows(c), "", .Wide, false) { return }
+            c.choice.full_scopes_wide = gateway.purse.limited(c)
+            ask_pairs(mut r, mut c, f)
         },
         .AutoPairs => {
-            if !(c.mode is .ApiKeys) {
-                if gateway.purse.ask_windows(mut r, mut c, f, scope_rows(c), "", .Wide, false) { return }
-                c.choice.full_scopes_wide = gateway.purse.limited(c)
-            }
             let tokens = gateway.chat_request.input_tokens_estimate(c.request)
             c.choice.models = gateway.choose.auto_models(r.catalogue, tokens)
             c.choice.context = gateway.choose.auto_context(tokens, c.request.max_tokens)
@@ -1656,6 +1663,13 @@ priv fn auto(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) ne
             done(mut r, mut c, f)
         },
     }
+}
+
+/// Which carriers list a model, and which models of its own the organization has.
+priv fn ask_pairs(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) {
+    gateway.chat.to(r, mut c, .AutoPairs)
+    if !(c.mode is .Credits) { gateway.chat.read(mut r, f, gateway.queries.custom_models(c.organization_id), gateway.chat.CUSTOM_MODELS) }
+    gateway.chat.read(mut r, f, gateway.queries.airside_pairs(), gateway.chat.PAIRS)
 }
 
 priv fn without_full(rows: Vec<gateway.credentials.KeyRow>, full: Vec<str>) -> Vec<gateway.credentials.KeyRow> {

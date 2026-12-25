@@ -20,12 +20,12 @@ pub enum Step {
     GateKey, GateProject, GateOrganization, GateSpend, GateRate, GateSlot, GateTier,
     // Who is calling and what they may do.
     Key, Listings, Project, Member, MemberGrant, TeamGrant, Policies, PolicyKeys, PolicySpend, ProjectSpend, ProjectPeriod,
-    Organization, FreshCredits, Scopes, FreshAgain, Pins, ImageSlot, ImageTier, Rules,
+    Organization, FreshCredits, Again, Scopes, FreshAgain, Pins, ImageSlot, ImageTier, Rules,
     // Which provider serves it.
     Session, CapRules, CapDrafts, CapWindows, Traffic, Usage, Discounts, Carriers, Adjustments, NamedCap, NamedKeys, NamedRank,
     CapFallbackKeys, CapFallbackScopes, CapFallbackCaps, CapFallbackRank, CapFallbackLeft, NamedHealth, UptimeKeys, UptimeScopes, UptimeCaps,
     UptimeTraffic, UptimeRank, UptimeLeft, ListedKeys, ListedTraffic, Listed, Regions, OpenKeys, OpenScopes, OpenCaps, OpenTraffic, OpenRank, Conversation,
-    Preferred, Demoted, AutoKeys, AutoPairs, AutoScopes, AutoScopesAgain, AutoFind, AutoSession, AutoCaps, AutoDiscount, AutoCarrier, AutoTraffic, AutoRank, AutoFallback, AutoFallbackTerms,
+    Preferred, Demoted, AutoKeys, AutoCapped, AutoPairs, AutoScopes, AutoScopesAgain, AutoFind, AutoSession, AutoCaps, AutoDiscount, AutoCarrier, AutoTraffic, AutoRank, AutoFallback, AutoFallbackTerms,
     Pair,
     // What pays for it, and what the provider gets besides the request.
     CapSpend, SpendCaps, OwnKeys, NoOwnKeys, PlatformKeys, PlatformKeysAgain, Turn, Count, SessionKept, TokenReady, Filter, FilterTrust, Caching, FilterAgain, Signatures,
@@ -846,7 +846,7 @@ pub fn advance(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std.s
     match c.step {
         .GateKey | .GateProject | .GateOrganization | .GateSpend | .GateRate | .GateSlot | .GateTier => gates(mut r, mut c, f),
         .Key | .Listings | .Project | .Member | .MemberGrant | .TeamGrant | .Policies | .PolicyKeys | .PolicySpend | .ProjectSpend
-            | .ProjectPeriod | .Organization | .FreshCredits | .Scopes | .FreshAgain | .Pins | .ImageSlot | .ImageTier | .Rules => identity(mut r, mut c, f),
+            | .ProjectPeriod | .Organization | .FreshCredits | .Again | .Scopes | .FreshAgain | .Pins | .ImageSlot | .ImageTier | .Rules => identity(mut r, mut c, f),
         .CapSpend | .SpendCaps | .OwnKeys | .NoOwnKeys | .PlatformKeys | .PlatformKeysAgain | .Turn | .Count | .SessionKept | .TokenReady | .Filter
             | .FilterTrust | .Caching | .FilterAgain | .Signatures | .Thinking | .Replays | .HoldSpend | .HoldDiscounts | .HoldCarrier | .Hold | .RetryOwn | .RetryOwnAgain | .RetryNoOwn
             | .RetryPlatform | .RetryPlatformAgain | .RetryTurn | .KeyWindows => gateway.purse.advance(mut r, mut c, f),
@@ -1051,6 +1051,10 @@ priv fn identity(mut r: gateway.server.Reactor, mut c: Chat, f: u64) needs { std
         },
         .ProjectSpend => ask_project_period(mut r, mut c, f),
         .ProjectPeriod => ask_credentials(mut r, mut c, f),
+        .Again => {
+            to(r, mut c, .Scopes)
+            if c.mode is .ApiKeys { advance(mut r, mut c, f) } else { read(mut r, f, gateway.queries.managed_key_scopes(), SCOPES) }
+        },
         .Scopes => {
             if gateway.choice.ask_covered(mut r, mut c, f) { return }
             if out_of_credits(c) {
@@ -1153,11 +1157,11 @@ priv fn check_organization(mut r: gateway.server.Reactor, mut c: Chat, f: u64) n
     ask_pins(mut r, mut c, f)
 }
 
-/// The organization again, and which credentials the platform and the project hold.
+/// The organization again and which credentials the project holds. Those of the platform are looked at once the kind
+/// of the organization is known.
 priv fn ask_credentials(mut r: gateway.server.Reactor, mut c: Chat, f: u64) {
-    to(r, mut c, .Scopes)
+    to(r, mut c, .Again)
     read(mut r, f, gateway.queries.organization(c.organization_id), ORGANIZATION)
-    if !(c.mode is .ApiKeys) { read(mut r, f, gateway.queries.managed_key_scopes(), SCOPES) }
     if c.mode is .Hybrid { read(mut r, f, gateway.queries.active_provider_keys(c.organization_id), ACTIVE_KEYS) }
 }
 
