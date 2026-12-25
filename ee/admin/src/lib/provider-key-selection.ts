@@ -8,6 +8,8 @@ interface SelectionKey {
 	trafficScope?: "all" | "customer" | "internal";
 	dedicatedOrganizations?: readonly { id: string }[];
 	allowedModels?: readonly string[] | null;
+	/** Requests the gateway skips the key for before it looks at the kinds. */
+	skippedFor?: readonly string[];
 }
 
 /**
@@ -41,20 +43,33 @@ function isShared(key: SelectionKey): boolean {
 /**
  * Providers where a key without a list follows the old rule, as the API's
  * `defaultAudience` decides: one of their shared keys has no list, and active
- * lists do not hold enterprise and DevPass for every model yet. Input is all
- * keys not deleted.
+ * lists do not hold enterprise and DevPass for everything it serves yet. Input
+ * is all keys not deleted.
  */
 export function oldKindRuleProviders(
-	keys: readonly (SelectionKey & { status: string | null })[],
+	keys: readonly (SelectionKey & {
+		status: string | null;
+		skippedFor: readonly string[];
+	})[],
 ): Set<string> {
 	const shared = keys.filter(isShared);
+	const standsIn = (listed: (typeof keys)[number]) =>
+		!listed.allowedModels?.length &&
+		listed.skippedFor.every((requests) =>
+			shared.every(
+				(key) =>
+					key.provider !== listed.provider ||
+					!!key.audience ||
+					key.skippedFor.includes(requests),
+			),
+		);
 	const holds = (provider: string, kind: string) =>
 		shared.some(
 			(key) =>
 				key.provider === provider &&
 				key.status === "active" &&
-				!key.allowedModels?.length &&
-				key.audience?.includes(kind),
+				key.audience?.includes(kind) &&
+				standsIn(key),
 		);
 	return new Set(
 		shared
@@ -103,9 +118,19 @@ function selectionScope(
 	key: SelectionKey,
 	keys: readonly SelectionKey[],
 ): string {
-	// Keys serving different kinds of organizations are never one pool: a kind
-	// left out of one would get the other's order wrong.
-	return JSON.stringify([key.provider, key.region, servedGroups(key, keys)]);
+	// One pool only for keys the gateway chooses among for the same requests: a
+	// request that takes just one of them would get the keys between them in
+	// another order.
+	return JSON.stringify([
+		key.provider,
+		key.region,
+		servedGroups(key, keys),
+		// Without a list a key also stands in for one that a request cannot use.
+		!key.audience,
+		[...(key.allowedModels ?? [])].sort(),
+		key.skippedFor ?? [],
+		key.trafficScope ?? "all",
+	]);
 }
 /** Keep each eligible pool together at its first member without mutating persisted order. */
 export function providerKeySelectionOrder<T extends SelectionKey>(

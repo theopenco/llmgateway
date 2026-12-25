@@ -2071,7 +2071,7 @@ function CredentialDialog({
 	// A credential without a list joins the rule of its provider.
 	const providerHasOldRule = oldRuleProviders.has(provider);
 	const canKeepOldKindRule =
-		!credential?.audience &&
+		(!credential?.audience || credential.kindsUnsettled) &&
 		(providerHasOldRule ||
 			(credential !== undefined && hasOldKindRule(credential)));
 	const keepsOldKindRule = canKeepOldKindRule && !kindsChanged;

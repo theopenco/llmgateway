@@ -172,18 +172,20 @@ const CHECK_PROVIDERS: readonly string[] = ["openai", "typesafe"];
 /**
  * Hold until the transaction ends that nobody else changes the credentials or
  * settings `findUncheckedRequestsRisk` and `assertSettingsCoverEveryKind`
- * judge: two saves that are fine alone can leave a gap together. The worker
- * does not take it, a credential at its spend limit is always switched off.
+ * judge: two saves that are fine alone can leave a gap together. For any other
+ * provider it holds its credentials only, which `defaultAudience` judges. The
+ * worker does not take it, a credential at its spend limit is always switched
+ * off.
  */
 export async function lockCheckCoverage(
 	tx: Pick<typeof db, "execute">,
 	provider?: string,
 ): Promise<void> {
-	if (provider === undefined || CHECK_PROVIDERS.includes(provider)) {
-		await tx.execute(
-			sql`SELECT pg_advisory_xact_lock(hashtext('internal-check-coverage'))`,
-		);
-	}
+	const name =
+		provider === undefined || CHECK_PROVIDERS.includes(provider)
+			? "internal-check-coverage"
+			: `provider-credentials:${provider}`;
+	await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${name}))`);
 }
 
 /**

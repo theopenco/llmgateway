@@ -5,6 +5,7 @@ import { apiAuth } from "@/auth/config.js";
 import { app } from "@/index.js";
 import { resolveVerificationCredential } from "@/lib/model-verification.js";
 import { resetModelSearchRowsMemo } from "@/routes/internal-models.js";
+import { whileSwitchingOff } from "@/testing-credential-lock.js";
 import { createTestUser, deleteAll } from "@/testing.js";
 import * as discordUtils from "@/utils/discord.js";
 import * as emailUtils from "@/utils/email.js";
@@ -639,6 +640,7 @@ describe("airside provider portal", () => {
 					"kinds-replaced",
 					"kinds-replaced-list",
 					"kinds-picked",
+					"kinds-locked",
 				]),
 			);
 		await deleteAll();
@@ -1401,6 +1403,45 @@ describe("airside provider portal", () => {
 			expect(serialized).not.toHaveProperty(field);
 		}
 		expect(JSON.stringify(listed)).not.toContain("obsolete-");
+	});
+
+	it("approves a first model while its provider gets a credential from an admin", async () => {
+		process.env.ADMIN_FULL_ACCESS_EMAILS = "ops@mistral.ai";
+		await setUserEmail("ops@mistral.ai");
+		const company = await createCompany(cookie);
+		const { id } = await claimProvider(cookie, company.id);
+		await activateClaim();
+		const { model } = await (await createModel(cookie, company.id)).json();
+		const claim = await db.query.providerClaim.findFirst({
+			where: { id: { eq: id } },
+		});
+		// The fixture links the key: put it back to await the approval.
+		const pendingId = claim!.providerKeyId!;
+		await db
+			.update(tables.providerClaim)
+			.set({ providerKeyId: null, pendingProviderKeyId: pendingId })
+			.where(eq(tables.providerClaim.id, id));
+		const approved = await whileSwitchingOff(
+			claim!.providerId,
+			pendingId,
+			async () =>
+				await app.request(
+					`/admin/airside/filings/${model.pendingFiling.id}/approve`,
+					json(cookie),
+				),
+			// Adding one links it to the claim last: the approval must not hold
+			// the claim while it waits, or neither gets on.
+			async (tx) =>
+				await tx
+					.select({ id: tables.providerClaim.id })
+					.from(tables.providerClaim)
+					.where(eq(tables.providerClaim.id, id))
+					.for("update", { noWait: true }),
+		);
+		expect(approved.status).toBe(200);
+		expect(
+			await db.query.providerClaim.findFirst({ where: { id: { eq: id } } }),
+		).toMatchObject({ providerKeyId: pendingId, pendingProviderKeyId: null });
 	});
 
 	it("approves descriptive and narrowing metadata after credential rotation without a new proof", async () => {
@@ -4622,7 +4663,11 @@ describe("airside provider portal", () => {
 		const approve = async (
 			providerId: string,
 			others: { status?: "active" | "inactive"; audience: Audience }[],
-			options: { submitted?: Audience; replaced?: Audience } = {},
+			options: {
+				submitted?: Audience;
+				replaced?: Audience;
+				switchingOff?: string;
+			} = {},
 		) => {
 			await db
 				.insert(tables.provider)
@@ -4664,10 +4709,14 @@ describe("airside provider portal", () => {
 					pendingProviderKeyId: pendingId,
 				})
 				.returning();
-			const res = await app.request(
-				`/admin/airside/claims/${claim.id}/provider-key/approve`,
-				json(cookie, {}),
-			);
+			const send = async () =>
+				await app.request(
+					`/admin/airside/claims/${claim.id}/provider-key/approve`,
+					json(cookie, {}),
+				);
+			const res = options.switchingOff
+				? await whileSwitchingOff(providerId, options.switchingOff, send)
+				: await send();
 			expect(res.status).toBe(200);
 			const key = await db.query.providerKey.findFirst({
 				where: { id: { eq: pendingId } },
@@ -4698,6 +4747,14 @@ describe("airside provider portal", () => {
 				submitted: ["default"],
 			}),
 		).toEqual(["default"]);
+		// Another save switches the list off, and is not committed yet.
+		expect(
+			await approve(
+				"kinds-locked",
+				[{ audience: null }, { audience: [...everyKind] }],
+				{ switchingOff: "kinds-locked-1" },
+			),
+		).toBeNull();
 	});
 
 	it("preserves catalogue-owned credentials and identity after removal and revocation", async () => {

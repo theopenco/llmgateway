@@ -142,8 +142,9 @@ describe("provider key selection positions", () => {
 	});
 	test("names the providers where a key without a list follows the old rule", () => {
 		const everyone = ["default", "enterprise", "plans"];
-		const old = { ...key("old"), status: "active" };
-		const listed = { ...key("new"), status: "active", audience: everyone };
+		const stored = { status: "active", skippedFor: [] };
+		const old = { ...key("old"), ...stored };
+		const listed = { ...key("new"), ...stored, audience: everyone };
 		const providersOf = (...keys: Parameters<typeof oldKindRuleProviders>[0]) =>
 			oldKindRuleProviders(keys).size;
 		expect(providersOf(old)).toBe(1);
@@ -151,6 +152,12 @@ describe("provider key selection positions", () => {
 		expect(providersOf(old, { ...listed, status: "inactive" })).toBe(1);
 		// The old key still serves the models the list leaves out.
 		expect(providersOf(old, { ...listed, allowedModels: ["a"] })).toBe(1);
+		// So does one that is not skipped where the listed one is.
+		const outsideEu = { skippedFor: ["eu"] };
+		expect(providersOf(old, { ...listed, ...outsideEu })).toBe(1);
+		expect(
+			providersOf({ ...old, ...outsideEu }, { ...listed, ...outsideEu }),
+		).toBe(0);
 		// The lists already hold what the old key had: it is a stray one.
 		expect(providersOf(old, listed)).toBe(0);
 		expect(providersOf(listed)).toBe(0);
@@ -368,6 +375,48 @@ describe("merging a reorder of the visible keys", () => {
 		]);
 		const split = [key("a", "round_robin"), key("b"), key("c", "round_robin")];
 		expect(reorderVisibleKeys(full, split)).toEqual(["a", "c", "hidden", "b"]);
+	});
+	test("never swaps two keys that nobody moved", () => {
+		const kinds = { audience: ["enterprise", "plans"], allowedModels: ["a"] };
+		const B = key("B");
+		const A = key("A", "round_robin");
+		const D = { ...key("D"), ...kinds };
+		const dedicated = { dedicatedOrganizations: [{ id: "org" }] };
+		const hidden = [
+			{ ...key("h1", "round_robin"), ...dedicated },
+			{ ...key("h2"), ...dedicated },
+		];
+		// Each takes requests that A does not, or the other way round, so B is
+		// tried between the two for some of them.
+		for (const difference of [
+			{ audience: ["default"] },
+			{ allowedModels: ["a"] },
+			{ skippedFor: ["eu"] },
+			{ trafficScope: "customer" as const },
+		]) {
+			const C = { ...key("C", "round_robin"), ...difference };
+			expect(
+				providerKeySelectionOrder([C, B, A, D]).map(({ id }) => id),
+			).toEqual(["C", "B", "A", "D"]);
+			for (const stored of [
+				[C, B, A, D],
+				[hidden[0], C, B, hidden[1], A, D],
+			]) {
+				const saved = reorderVisibleKeys(
+					stored.map(({ id }) => id),
+					[D, ...providerKeySelectionOrder([C, B, A])],
+				);
+				expect(saved.filter((id) => !id.startsWith("h"))).toEqual([
+					"D",
+					"C",
+					"B",
+					"A",
+				]);
+				expect(saved.map((id, slot) => id.startsWith("h") && slot)).toEqual(
+					stored.map(({ id }, slot) => id.startsWith("h") && slot),
+				);
+			}
+		}
 	});
 	test("is the new order when nothing is hidden", () => {
 		expect(mergeVisibleOrder(["a", "b"], ["b", "a"])).toEqual(["b", "a"]);

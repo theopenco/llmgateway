@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { app } from "@/index.js";
+import { whileSwitchingOff } from "@/testing-credential-lock.js";
 import {
 	aggregateLogsForTesting,
 	createTestUser,
@@ -68,6 +69,8 @@ interface Credential {
 	comment: string | null;
 	variant: string;
 	audience: string[] | null;
+	kindsUnsettled: boolean;
+	skippedFor: string[];
 	selectionStrategy: "ordered" | "round_robin";
 	trafficScope: "all" | "customer" | "internal";
 	region: string | null;
@@ -363,6 +366,224 @@ describe("admin provider credentials", () => {
 		expect(
 			(await list()).find((credential) => credential.id === "stray")?.audience,
 		).toEqual(ALL_KINDS);
+	});
+
+	describe("a new credential without a list", () => {
+		const row = (
+			id: string,
+			provider: string,
+			values: Partial<typeof tables.providerKey.$inferInsert> = {},
+		) => ({
+			id,
+			provider,
+			managed: true,
+			organizationId: null,
+			...encryptProviderKeyForStorage(`test-${id}-token`, id, null),
+			...values,
+		});
+		const everyKind = {
+			audience: ["default", "enterprise", "plans"] as (
+				"default" | "enterprise" | "plans"
+			)[],
+		};
+		const added = async (body: Record<string, unknown>) => {
+			const res = await create({
+				token: `test-added-${crypto.randomUUID()}`,
+				skipValidation: true,
+				...body,
+			});
+			expect(res.status).toBe(201);
+			return ((await res.json()) as { credential: Credential }).credential;
+		};
+
+		test("takes nothing from an unconverted one a list cannot stand in for", async () => {
+			const outsideEu = { baseUrl: "https://us.example.com" };
+			await db.insert(tables.providerKey).values([
+				// The EU gateway skips the listed one before it looks at the kinds.
+				row("eu-old", "alibaba", { region: "eu-frankfurt" }),
+				row("us-listed", "alibaba", {
+					region: "us-virginia",
+					config: outsideEu,
+					...everyKind,
+				}),
+				// So does a flex request, which a regional Vertex one cannot take.
+				row("global-old", "google-vertex", { config: { project: "p" } }),
+				row("regional-listed", "google-vertex", {
+					config: { project: "p", region: "europe-west1" },
+					...everyKind,
+				}),
+				// Neither one serves the EU gateway: the old one lost its kinds.
+				row("proxy-old", "mistral", { config: outsideEu }),
+				row("proxy-listed", "mistral", { config: outsideEu, ...everyKind }),
+			]);
+			// The rule is the provider's, so it holds in every region pool.
+			for (const region of ["eu-frankfurt", "us-virginia", "cn-beijing"]) {
+				const { audience } = await added({ provider: "alibaba", region });
+				expect(audience, region).toBeNull();
+			}
+			const vertex = { provider: "google-vertex", config: { project: "p" } };
+			expect((await added(vertex)).audience).toBeNull();
+			expect((await added({ provider: "mistral" })).audience).toEqual(
+				ALL_KINDS,
+			);
+
+			// A list that reaches the EU gateway too has taken them there as well.
+			await db
+				.update(tables.providerKey)
+				.set({ config: {} })
+				.where(eq(tables.providerKey.id, "us-listed"));
+			expect(
+				(await added({ provider: "alibaba", region: "eu-frankfurt" })).audience,
+			).toEqual(ALL_KINDS);
+			expect(
+				Object.fromEntries(
+					(await list()).map(({ id, skippedFor }) => [id, skippedFor]),
+				),
+			).toMatchObject({
+				"us-listed": [],
+				"regional-listed": ["service_tier"],
+				"proxy-listed": ["eu"],
+			});
+		});
+
+		test("gets the kinds that are right when it is written", async () => {
+			await db
+				.insert(tables.providerKey)
+				.values([
+					row("old", "mistral"),
+					row("listed", "mistral", { ...everyKind }),
+				]);
+			// Switched off while the new token is checked at the provider.
+			vi.stubEnv("E2E_TEST", "true");
+			validateProviderKeyMock.mockClear();
+			validateProviderKeyMock.mockImplementationOnce(async () => {
+				await db
+					.update(tables.providerKey)
+					.set({ status: "inactive" })
+					.where(eq(tables.providerKey.id, "listed"));
+				return { valid: true };
+			});
+			expect(
+				await added({ provider: "mistral", skipValidation: false }),
+			).toMatchObject({ variant: "default", audience: null });
+			expect(validateProviderKeyMock).toHaveBeenCalledTimes(1);
+
+			// Switched off by a save that has the lock but is not committed yet.
+			await db
+				.update(tables.providerKey)
+				.set({ status: "active" })
+				.where(eq(tables.providerKey.id, "listed"));
+			const { audience } = await whileSwitchingOff(
+				"mistral",
+				"listed",
+				async () => await added({ provider: "mistral" }),
+			);
+			expect(audience).toBeNull();
+		});
+	});
+
+	test("refuses an old form when a save in between narrowed the kinds", async () => {
+		const res = await create({
+			provider: "mistral",
+			token: "test-old-form-token",
+			skipValidation: true,
+		});
+		const { credential } = (await res.json()) as { credential: Credential };
+		vi.stubEnv("E2E_TEST", "true");
+		validateProviderKeyMock.mockClear();
+		validateProviderKeyMock.mockImplementationOnce(async () => {
+			await db
+				.update(tables.providerKey)
+				.set({ audience: ["default"] })
+				.where(eq(tables.providerKey.id, credential.id));
+			return { valid: true };
+		});
+		// "All organizations", as the form from before the list sends it.
+		const refused = await app.request(
+			`/admin/provider-credentials/${credential.id}`,
+			{
+				method: "PATCH",
+				headers: { Cookie: cookie, "Content-Type": "application/json" },
+				body: JSON.stringify({
+					comment: "from an old tab",
+					token: "test-old-form-new-token",
+					variant: "default",
+					audience: null,
+				}),
+			},
+		);
+		expect(validateProviderKeyMock).toHaveBeenCalledTimes(1);
+		expect(refused.status).toBe(400);
+		expect(await refused.text()).toContain("Reload the page");
+		expect(await list()).toMatchObject([
+			{ comment: null, audience: ["default"] },
+		]);
+	});
+
+	test("settles the kinds of a carrier's key that is switched on by hand", async () => {
+		await db.insert(tables.providerCompany).values({
+			id: "carrier-company",
+			name: "Carrier",
+		});
+		const every = ["default", "enterprise", "plans"] as const;
+		const row = (
+			id: string,
+			values: Partial<typeof tables.providerKey.$inferInsert> = {},
+		) => ({
+			id,
+			provider: "mistral",
+			managed: true,
+			organizationId: null,
+			...encryptProviderKeyForStorage(`test-${id}-token`, id, null),
+			...values,
+		});
+		const filed = { status: "inactive" as const, carrierSubmitted: true };
+		await db
+			.insert(tables.providerKey)
+			.values([
+				row("old"),
+				row("filed", { ...filed, audience: [...every] }),
+				row("approved", { ...filed, audience: [...every] }),
+			]);
+		await db.insert(tables.providerClaim).values({
+			providerCompanyId: "carrier-company",
+			providerId: "mistral",
+			kind: "catalogue",
+			status: "active",
+			matchedDomain: "example.com",
+			providerKeyId: "approved",
+			pendingProviderKeyId: "filed",
+		});
+		const patch = async (id: string, body: Record<string, unknown>) => {
+			const res = await app.request(`/admin/provider-credentials/${id}`, {
+				method: "PATCH",
+				headers: { Cookie: cookie, "Content-Type": "application/json" },
+				body: JSON.stringify({ skipValidation: true, ...body }),
+			});
+			expect(res.status).toBe(200);
+			return ((await res.json()) as { credential: Credential }).credential;
+		};
+		const before = await list();
+		// Not in service yet, so nothing to settle.
+		expect((await patch("filed", { comment: "renamed" })).audience).toEqual(
+			every,
+		);
+		expect(
+			(await patch("filed", { comment: "on", status: "active" })).audience,
+		).toBeNull();
+		// Kinds the admin names, and a key in service before, are left alone.
+		await patch("filed", { status: "inactive", audience: [...every] });
+		expect(
+			(await patch("filed", { status: "active", audience: [...every] }))
+				.audience,
+		).toEqual(every);
+		expect((await patch("approved", { status: "active" })).audience).toEqual(
+			every,
+		);
+		// The form offers the kinds of such a key as not picked yet.
+		expect(
+			before.filter((key) => key.kindsUnsettled).map(({ id }) => id),
+		).toEqual(["filed"]);
 	});
 
 	test("derives the kinds from the row it saves, not the one it read", async () => {

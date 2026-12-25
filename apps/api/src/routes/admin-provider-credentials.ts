@@ -18,6 +18,9 @@ import {
 import {
 	defaultAudience,
 	listsEveryKind,
+	picksNoKinds,
+	SKIPPED_REQUESTS,
+	skippedRequests,
 	takesAudience,
 } from "@/lib/managed-key-kinds.js";
 import {
@@ -93,6 +96,7 @@ import {
 	gte,
 	deletedProviderKeyStatus,
 	inArray,
+	isNotNull,
 	isRemovedProviderKeyStatus,
 	lt,
 	notInArray,
@@ -209,6 +213,13 @@ const credentialSchema = z.object({
 	 * active one with a list, when lists replaced that rule.
 	 */
 	audience: z.array(variantSchema).nullable(),
+	/**
+	 * A carrier filed this key, and nobody picked its kinds yet: they are settled
+	 * when it goes into service, unless the save names them.
+	 */
+	kindsUnsettled: z.boolean(),
+	/** Requests it is skipped for whatever the kind, besides other models. */
+	skippedFor: z.array(z.enum(SKIPPED_REQUESTS)),
 	selectionStrategy: selectionStrategySchema,
 	region: z.string().nullable(),
 	status: z
@@ -420,6 +431,7 @@ type CredentialRow = typeof tables.providerKey.$inferSelect;
  */
 interface CredentialContext {
 	carrierKeyIds: Set<string>;
+	pendingCarrierKeyIds: Set<string>;
 	organizations: Map<string, DedicatedOrganization>;
 }
 
@@ -444,13 +456,14 @@ async function findDedicatedOrganizations(
 async function loadCredentialContext(
 	rows: CredentialRow[],
 ): Promise<CredentialContext> {
-	const [carrierKeyIds, organizations] = await Promise.all([
+	const [carrierKeyIds, pendingIds, organizations] = await Promise.all([
 		linkedCarrierKeyIds(),
+		pendingCarrierKeyIds(),
 		findDedicatedOrganizations([
 			...new Set(rows.flatMap((row) => row.dedicatedOrganizationIds ?? [])),
 		]),
 	]);
-	return { carrierKeyIds, organizations };
+	return { carrierKeyIds, pendingCarrierKeyIds: pendingIds, organizations };
 }
 
 /**
@@ -652,6 +665,11 @@ function toCredential(row: CredentialRow, context: CredentialContext) {
 		comment: row.comment,
 		variant: row.variant,
 		audience: row.audience,
+		kindsUnsettled:
+			context.pendingCarrierKeyIds.has(row.id) &&
+			row.status === "inactive" &&
+			picksNoKinds(row),
+		skippedFor: skippedRequests(row),
 		selectionStrategy: row.selectionStrategy,
 		region: row.region,
 		status: row.status,
@@ -850,6 +868,18 @@ async function linkedCarrierKeyIds(): Promise<Set<string>> {
 			claim.providerKeyId ? [claim.providerKeyId] : [],
 		),
 	);
+}
+
+/** Credentials a carrier filed that still await their approval. */
+async function pendingCarrierKeyIds(
+	executor: Pick<typeof db, "select"> = db,
+): Promise<Set<string>> {
+	const { pendingProviderKeyId } = tables.providerClaim;
+	const claims = await executor
+		.select({ id: pendingProviderKeyId })
+		.from(tables.providerClaim)
+		.where(isNotNull(pendingProviderKeyId));
+	return new Set(claims.flatMap(({ id }) => id ?? []));
 }
 
 interface CustomCarrierTarget {
@@ -2700,27 +2730,31 @@ adminProviderCredentials.openapi(createCredential, async (c) => {
 	// Generate the id up front so the AAD — which binds the ciphertext to the
 	// row id and the managed scope — can be computed before the INSERT.
 	const id = shortid();
-	const audience = takesAudience({ dedicatedOrganizationIds, trafficScope })
-		? (submittedAudience ?? (await defaultAudience(db, body.provider, id)))
-		: null;
-	const variant = audience?.[0] ?? "default";
 	// A first managed credential retires the env vars, so even adding one can
 	// leave the filter without a credential.
-	const next: CoverageKey = {
-		id,
-		provider: body.provider,
-		status: "active",
-		variant,
-		audience,
-		trafficScope,
-		dedicatedOrganizationIds,
+	const credentialToAdd = async (
+		executor: Pick<typeof db, "select">,
+	): Promise<CoverageKey> => {
+		const audience = takesAudience({ dedicatedOrganizationIds, trafficScope })
+			? (submittedAudience ??
+				(await defaultAudience(executor, body.provider, id)))
+			: null;
+		return {
+			id,
+			provider: body.provider,
+			status: "active",
+			variant: audience?.[0] ?? "default",
+			audience,
+			trafficScope,
+			dedicatedOrganizationIds,
+		};
 	};
 	const earlyRisk = await findUncheckedRequestsRisk(
 		db,
 		await getContentFilterSettings(),
 		body.provider,
 		id,
-		next,
+		await credentialToAdd(db),
 	);
 	if (earlyRisk && !body.allowUncheckedRequests) {
 		return c.json(
@@ -2745,6 +2779,9 @@ adminProviderCredentials.openapi(createCredential, async (c) => {
 			? undefined
 			: await findActiveCustomCarrier(body.provider);
 	const result = await writeCredential(async (tx) => {
+		await lockCheckCoverage(tx, body.provider);
+		// Again under the lock: the other credentials may have changed since.
+		const next = await credentialToAdd(tx);
 		const risk = await findRiskBeforeWrite(tx, body.provider, id, next);
 		if (risk && !body.allowUncheckedRequests) {
 			return { refused: risk };
@@ -2764,8 +2801,8 @@ adminProviderCredentials.openapi(createCredential, async (c) => {
 				tokenMasked: maskToken(body.token),
 				tokenHash: getApiKeyFingerprint(body.token),
 				comment: body.comment?.trim() || null,
-				variant,
-				audience,
+				variant: next.variant,
+				audience: next.audience,
 				dedicatedOrganizationIds,
 				dedicatedFallback: body.dedicatedFallback ?? false,
 				trafficScope,
@@ -3138,6 +3175,7 @@ adminProviderCredentials.openapi(updateCredential, async (c) => {
 		// other: judge them on the locked row, another save may have changed it.
 		const next = { ...current, ...updates };
 		const takesKinds = takesAudience(next);
+		refuseRetiredKinds(body, takesKinds ? current : null);
 		if (
 			(submittedAudience && !takesKinds) ||
 			(next.dedicatedOrganizationIds && next.trafficScope === "internal")
@@ -3150,8 +3188,16 @@ adminProviderCredentials.openapi(updateCredential, async (c) => {
 		if (!takesKinds) {
 			updates.audience = null;
 			updates.variant = "default";
-		} else if (submittedAudience || !takesAudience(current)) {
-			// One that joins the shared fleet serves what a new one does.
+		} else if (
+			submittedAudience ||
+			!takesAudience(current) ||
+			(next.status === "active" &&
+				current.status !== "active" &&
+				picksNoKinds(current) &&
+				(await pendingCarrierKeyIds(tx)).has(id))
+		) {
+			// One that joins the shared fleet serves what a new one does, and so
+			// does a carrier's key put into service here, not by its approval.
 			updates.audience =
 				submittedAudience ?? (await defaultAudience(tx, existing.provider, id));
 			updates.variant = updates.audience?.[0] ?? "default";

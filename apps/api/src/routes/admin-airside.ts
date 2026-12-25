@@ -30,11 +30,8 @@ import {
 	errorScopeSchema,
 	listIgnoredErrorMatchers,
 } from "@/lib/error-filters.js";
-import {
-	defaultAudience,
-	listsEveryKind,
-	takesAudience,
-} from "@/lib/managed-key-kinds.js";
+import { lockCheckCoverage } from "@/lib/internal-check-coverage.js";
+import { defaultAudience, picksNoKinds } from "@/lib/managed-key-kinds.js";
 import {
 	incidentErrorTypesSchema,
 	incidentsResponseSchema,
@@ -646,6 +643,8 @@ adminAirside.openapi(approveFiling, async (c) => {
 				.where(eq(tables.providerDraftModel.id, filing.draftModelId))
 				.$withCache(false);
 			if (draft) {
+				// Before the claim, the order adding a credential takes.
+				await lockCheckCoverage(tx, draft.providerId);
 				await tx
 					.select({ id: tables.providerClaim.id })
 					.from(tables.providerClaim)
@@ -1153,6 +1152,7 @@ async function promotePendingProviderKey(
 	claim: typeof tables.providerClaim.$inferSelect,
 	pendingId: string,
 ) {
+	await lockCheckCoverage(tx, claim.providerId);
 	const updated = await tx
 		.update(tables.providerClaim)
 		.set({ providerKeyId: pendingId, pendingProviderKeyId: null })
@@ -1183,16 +1183,11 @@ async function promotePendingProviderKey(
 		.$withCache(false);
 	// A carrier picks no kinds, so its key gets the default of the provider as
 	// it is now. Kinds an admin picked meanwhile stay.
-	const picksNoKinds =
-		pending &&
-		takesAudience(pending) &&
-		pending.variant === "default" &&
-		(!pending.audience || listsEveryKind(pending.audience));
 	await tx
 		.update(tables.providerKey)
 		.set({
 			status: "active",
-			...(picksNoKinds
+			...(pending && picksNoKinds(pending)
 				? { audience: await defaultAudience(tx, claim.providerId, pendingId) }
 				: {}),
 		})

@@ -205,7 +205,10 @@ Managed credentials cover the same axes as the environment variables they replac
   Admin marks them **Not converted**: edit each, tick **Convert to exactly these
   kinds** and save. A new credential there follows the old rule too until you
   convert it, unless active lists without allowed models already name both
-  enterprise and DevPass and Chat plans: then it gets all kinds.
+  enterprise and DevPass and Chat plans: then it gets all kinds. A list does not
+  count while an unconverted credential serves something the listed one cannot:
+  the EU gateway, which skips a base URL outside the EU, or flex and priority
+  requests, which skip a Google Vertex region.
 - From the start of that upgrade until it is live, neither add nor edit
   credentials. Then reload the admin page and check which credentials it marks
   **Not converted**. The previous version saves a credential for all
