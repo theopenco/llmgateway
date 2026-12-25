@@ -3,7 +3,7 @@ import { HTTPException } from "hono/http-exception";
 
 import { detectCodingAgentFromUserAgent } from "@/chat/tools/detect-coding-agent.js";
 import {
-	extractSseEventData,
+	sseFrameData,
 	createSseLineNormalizer,
 	getStreamError,
 } from "@/chat/tools/extract-sse-event-data.js";
@@ -127,7 +127,7 @@ import {
 	calculateDataStorageCost,
 	errorFinishReasonDetails,
 	getUnifiedFinishReason,
-	holdWalletCost,
+	holdWalletCostEarly,
 	isContentFilterFinishReason,
 	isLengthLimitFinishReason,
 	insertLog as _insertLog,
@@ -1544,13 +1544,23 @@ const CODING_PLAN_CACHED_INPUT_FILTER_REASON =
 const SMART_ROUTING_MEDIUM_EFFORT_MIN_MAX_TOKENS = 8192;
 const SMART_ROUTING_HIGH_EFFORT_MIN_MAX_TOKENS = 16384;
 
-// Responses `response.created` echoes the request's tools and instructions, so
-// the peek must hold more than one small event.
-const IMMEDIATE_STREAM_ERROR_PEEK_LIMIT = 256 * 1024;
+// Most bytes held per stream while waiting for output, plus one network chunk.
+// An unfinished event also exists as decoded text, so memory peaks at a few
+// times this. Responses lifecycle events echo the request's tools and
+// instructions, so several large events must fit.
+const IMMEDIATE_STREAM_ERROR_PEEK_LIMIT = 4 * 1024 * 1024;
+
+// An unfinished frame past this size that starts another `data:` line is a
+// stream without blank-line separators, which only the stream parser can split.
+const UNSEPARATED_FRAME_LIMIT = 256 * 1024;
+
+// Past this size a held response counts as started when the client leaves.
+const OPENING_EVENTS_LIMIT = 256 * 1024;
 
 // Lifecycle events providers send before any output. An error right after them
 // (e.g. an Azure 429 at sequence_number 1) is still retryable.
 const STREAM_PREAMBLE_EVENT_TYPES = new Set([
+	"response.queued",
 	"response.created",
 	"response.in_progress",
 	"message_start",
@@ -1571,14 +1581,57 @@ function findLastStreamingToolCall<T>(
 	return null;
 }
 
-function isStreamPreambleEvent(parsedEvent: unknown): boolean {
-	return (
-		!!parsedEvent &&
+function streamEventType(parsedEvent: unknown): string | undefined {
+	return !!parsedEvent &&
 		typeof parsedEvent === "object" &&
 		"type" in parsedEvent &&
-		typeof parsedEvent.type === "string" &&
-		STREAM_PREAMBLE_EVENT_TYPES.has(parsedEvent.type)
-	);
+		typeof parsedEvent.type === "string"
+		? parsedEvent.type
+		: undefined;
+}
+
+function isStreamPreambleEvent(parsedEvent: unknown): boolean {
+	return STREAM_PREAMBLE_EVENT_TYPES.has(streamEventType(parsedEvent) ?? "");
+}
+
+const hiddenStreamEventSchema = z.object({
+	type: z.string(),
+	item: z
+		.object({ type: z.string(), encrypted_content: z.unknown().optional() })
+		.optional(),
+	part: z.object({ text: z.string().optional() }).optional(),
+	content_block: z.object({ type: z.string() }).optional(),
+});
+
+/**
+ * Events that open a block or close an empty one. transformStreamingToOpenai
+ * gives the client nothing readable for them, so an error after them is still
+ * retryable. A finished reasoning item with encrypted content is output: the
+ * client gets that payload.
+ */
+function isHiddenStreamEvent(parsedEvent: unknown): boolean {
+	const event = hiddenStreamEventSchema.safeParse(parsedEvent).data;
+	switch (event?.type) {
+		case "response.output_item.added":
+			return event.item?.type === "reasoning";
+		case "response.output_item.done":
+			return event.item?.type === "reasoning" && !event.item.encrypted_content;
+		case "response.reasoning_summary_part.added":
+			return !event.part?.text;
+		// Text these close was sent by its own delta, which released the stream.
+		case "response.reasoning_summary_text.done":
+		case "response.reasoning_summary_part.done":
+		case "response.reasoning_text.done":
+		case "content_block_stop":
+			return true;
+		case "content_block_start":
+			return (
+				event.content_block?.type === "thinking" ||
+				event.content_block?.type === "text"
+			);
+		default:
+			return false;
+	}
 }
 
 function inferStreamingErrorStatusCode(
@@ -1692,11 +1745,20 @@ interface ProviderStreamTiming {
 	backpressured?: boolean;
 }
 
+/** What one attempt holds back, for a client that leaves in the meantime. */
+interface HeldStream {
+	chunks: Uint8Array[];
+	/** Usage or a started response is held: a cancel bills from these events. */
+	started: boolean;
+}
+
 export async function inspectImmediateStreamingProviderError(
 	response: Response,
 	provider: Provider,
 	timing?: ProviderStreamTiming,
 	rejectEmptyStream = false,
+	onBlockStart?: () => void,
+	held: HeldStream = { chunks: [], started: false },
 ): Promise<
 	| {
 			response: Response;
@@ -1737,40 +1799,47 @@ export async function inspectImmediateStreamingProviderError(
 
 	const reader = response.body.getReader();
 	const decoder = new TextDecoder();
-	const replayChunks: Uint8Array[] = [];
-	let peekBuffer = "";
+	const normalizeChunk = createSseLineNormalizer();
+	const replayChunks = held.chunks;
+	let heldBytes = 0;
+	// Text of the frame still being received, kept in parts so a large event is
+	// joined once instead of on every chunk.
+	let frameParts: string[] = [];
+	let frameLength = 0;
+	let frameTail = "";
+	let blockStarted = false;
 	// Model chains only: a stream that ends with nothing but lifecycle events,
 	// keepalives or [DONE] produced no output, so the next model can serve it.
-	const emptyStream = () => {
+	let onlyLifecycle = true;
+	const isLifecycleFrame = (frame: string) => {
 		if (
-			peekBuffer
-				.split(/[\r\n]/)
+			frame
+				.split("\n")
 				.some(
 					(line) => line.trim() && !/^(?:data:|event:|id:|retry:|:)/.test(line),
 				)
 		) {
 			return false;
 		}
-		return extractSseEventData(peekBuffer + "\n\n").every((data) => {
-			if (data === "[DONE]") {
-				return true;
-			}
-			try {
-				const event: unknown = JSON.parse(data);
-				return !getStreamError(event) && isStreamPreambleEvent(event);
-			} catch {
-				return false;
-			}
-		});
+		const data = sseFrameData(frame);
+		if (!data || data === "[DONE]") {
+			return true;
+		}
+		try {
+			const event: unknown = JSON.parse(data);
+			return !getStreamError(event) && isStreamPreambleEvent(event);
+		} catch {
+			return false;
+		}
 	};
 
 	try {
-		peek: while (peekBuffer.length < IMMEDIATE_STREAM_ERROR_PEEK_LIMIT) {
+		peek: while (heldBytes < IMMEDIATE_STREAM_ERROR_PEEK_LIMIT) {
 			const { done, value } = await reader.read();
 			if (done) {
 				if (rejectEmptyStream) {
-					peekBuffer += decoder.decode();
-					if (emptyStream()) {
+					const rest = frameParts.join("") + normalizeChunk(decoder.decode());
+					if (onlyLifecycle && rest.split("\n\n").every(isLifecycleFrame)) {
 						return missingBody();
 					}
 				}
@@ -1779,12 +1848,39 @@ export async function inspectImmediateStreamingProviderError(
 
 			timing?.arrivals.set(value, Date.now());
 			replayChunks.push(value);
-			peekBuffer += decoder.decode(value, { stream: true });
+			heldBytes += value.byteLength;
+			held.started ||= heldBytes >= OPENING_EVENTS_LIMIT;
+			const text = normalizeChunk(decoder.decode(value, { stream: true }));
+			frameParts.push(text);
+			frameLength += text.length;
+			const recent = frameTail + text;
+			if (!recent.includes("\n\n")) {
+				if (
+					frameLength > UNSEPARATED_FRAME_LIMIT &&
+					recent.includes("\ndata:")
+				) {
+					break;
+				}
+				frameTail = recent.slice(-5);
+				continue;
+			}
+			const frames = frameParts.join("").split("\n\n");
+			const rest = frames.pop() ?? "";
+			frameParts = [rest];
+			frameLength = rest.length;
+			frameTail = rest.slice(-5);
 
 			let parsedEvent: unknown = null;
 			let openAiCompatibleStreamError: Record<string, unknown> | null = null;
-			for (const eventData of extractSseEventData(peekBuffer)) {
-				if (rejectEmptyStream && eventData === "[DONE]" && emptyStream()) {
+			for (const frame of frames) {
+				if (rejectEmptyStream) {
+					onlyLifecycle &&= isLifecycleFrame(frame);
+				}
+				const eventData = sseFrameData(frame);
+				if (!eventData) {
+					continue;
+				}
+				if (rejectEmptyStream && eventData === "[DONE]" && onlyLifecycle) {
 					await reader.cancel();
 					return missingBody();
 				}
@@ -1798,9 +1894,20 @@ export async function inspectImmediateStreamingProviderError(
 				if (openAiCompatibleStreamError) {
 					break;
 				}
+				if (isStreamPreambleEvent(parsedEvent)) {
+					held.started ||=
+						streamEventType(parsedEvent) === "response.queued" ||
+						extractTokenUsage(parsedEvent, provider).promptTokens !== null;
+					continue;
+				}
 				// Output has started; anything later is a mid-stream error.
-				if (!isStreamPreambleEvent(parsedEvent)) {
+				if (!isHiddenStreamEvent(parsedEvent)) {
 					break peek;
+				}
+				if (!blockStarted) {
+					blockStarted = true;
+					held.started = true;
+					onBlockStart?.();
 				}
 			}
 
@@ -1817,6 +1924,14 @@ export async function inspectImmediateStreamingProviderError(
 				inferredStatusCode,
 				errorResponseText,
 			);
+			// No retry helps these, and the mid-stream path owns their response
+			// and billing once the provider has started working.
+			if (
+				blockStarted &&
+				(errorType === "content_filter" || errorType === "client_error")
+			) {
+				break;
+			}
 			const blockedSafetyIdentifier =
 				hasBlockedSafetyIdentifierError(errorResponseText);
 			const errorMessage = blockedSafetyIdentifier
@@ -1861,14 +1976,15 @@ export async function inspectImmediateStreamingProviderError(
 			// Ignore cancellation errors - the response body is no longer needed.
 		}
 
+		const timedOut = isTimeoutError(error);
 		return {
 			response,
 			immediateError: {
-				errorCode: "stream_read_error",
+				errorCode: timedOut ? "timeout" : "stream_read_error",
 				errorMessage:
 					error instanceof Error ? error.message : String(error ?? ""),
 				errorResponseText: "",
-				errorType: "upstream_error",
+				errorType: timedOut ? "upstream_timeout" : "upstream_error",
 				inferredStatusCode: 502,
 				statusText: "stream_read_error",
 			},
@@ -1879,6 +1995,33 @@ export async function inspectImmediateStreamingProviderError(
 		response: replayProviderResponse(response, reader, replayChunks, timing),
 		immediateError: null,
 	};
+}
+
+/** The held part of a stream whose client left, ending in the abort. */
+function replayCanceledResponse(response: Response, chunks: Uint8Array[]) {
+	const remaining = chunks.values();
+	return new Response(
+		new ReadableStream<Uint8Array>(
+			{
+				pull(controller) {
+					const next = remaining.next();
+					if (next.done) {
+						controller.error(
+							new DOMException("This operation was aborted", "AbortError"),
+						);
+					} else {
+						controller.enqueue(next.value);
+					}
+				},
+			},
+			{ highWaterMark: 0 },
+		),
+		{
+			status: response.status,
+			statusText: response.statusText,
+			headers: new Headers(response.headers),
+		},
+	);
 }
 
 function replayProviderResponse(
@@ -8947,7 +9090,7 @@ chat.openapi(completions, async (c) => {
 		}
 		const id = logData.id ?? shortid();
 		logData = { ...logData, id };
-		await holdWalletCost(logData, id);
+		await holdWalletCostEarly(logData, id);
 		// Never hold the response for a background evaluation: publish the row
 		// once it settles.
 		const deferredWrite = Promise.all([
@@ -11698,6 +11841,8 @@ chat.openapi(completions, async (c) => {
 					let immediateError: Awaited<
 						ReturnType<typeof inspectImmediateStreamingProviderError>
 					>["immediateError"] = null;
+					// Per attempt, so a failed one never reaches a later bill.
+					const held: HeldStream = { chunks: [], started: false };
 					perAttemptStartTime = Date.now();
 					try {
 						// Clear any tier served by a previous attempt so a fallback
@@ -11816,15 +11961,26 @@ chat.openapi(completions, async (c) => {
 									transportProvider,
 									streamTiming,
 									!!modelChain,
+									// Reasoning can take minutes: commit the headers so
+									// keepalives flow. Only this model's keys and
+									// providers can still take over.
+									() => modelChain?.commitStream?.(),
+									held,
 								),
 							);
 							res = inspected.response;
 							immediateError = inspected.immediateError;
 						}
 					} catch (error) {
+						const heldResponse = res;
 						res = undefined;
 						c.req.raw.signal.removeEventListener("abort", onAbort);
 						if (clientDisconnected()) {
+							if (heldResponse && held.started) {
+								// Parse what is held so the cancel bills reported usage.
+								res = replayCanceledResponse(heldResponse, held.chunks);
+								break;
+							}
 							await respondCanceledStreaming();
 							return;
 						}
@@ -12704,6 +12860,9 @@ chat.openapi(completions, async (c) => {
 							inferredStatusCode,
 							statusText,
 						} = immediateError;
+						// Logs and the model chain treat a timeout as a provider failure.
+						const failureReason =
+							errorType === "upstream_timeout" ? "upstream_error" : errorType;
 
 						if (hasBlockedSafetyIdentifierError(errorResponseText)) {
 							reportBlockedSafetyIdentifier({
@@ -12804,7 +12963,7 @@ chat.openapi(completions, async (c) => {
 							!(await consumeProviderRateLimit(usedProvider, false))
 								.rateLimited;
 						const chainAdvance = advancesModelChain({
-							type: errorType,
+							type: failureReason,
 							status: inferredStatusCode,
 							text: errorResponseText,
 							streamCode: errorCode,
@@ -12870,7 +13029,7 @@ chat.openapi(completions, async (c) => {
 							responseSize: errorResponseText.length,
 							content: null,
 							reasoningContent: null,
-							finishReason: errorType,
+							finishReason: failureReason,
 							promptTokens: null,
 							completionTokens: null,
 							totalTokens: null,
