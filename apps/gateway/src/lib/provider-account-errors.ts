@@ -1,5 +1,7 @@
+import { getStreamError } from "@/chat/tools/extract-sse-event-data.js";
 import { inferStreamingErrorStatusCode } from "@/chat/tools/infer-streaming-error-status-code.js";
 import { parseRetryAfterMs } from "@/chat/tools/openai-content-filter.js";
+import { namesAccount } from "@/lib/account-wording.js";
 import {
 	buildUpstreamErrorClientPayload,
 	redactedProviderErrorText,
@@ -8,7 +10,6 @@ import {
 
 import { isOwnMessage } from "@llmgateway/shared/customer-log";
 import {
-	ACCOUNT_WORDING_PATTERN,
 	getFinishReasonFromError,
 	hasBlockedSafetyIdentifierError,
 	hasExhaustedProviderAccountError,
@@ -81,6 +82,8 @@ export function platformErrorMessage(opts: {
 	credentialSource: RoutingCredentialSource;
 	/** The provider's code and type of an error inside a stream. */
 	codes?: unknown[];
+	/** The customer's own body, whose names the provider may quote. */
+	request?: unknown;
 }): string | null {
 	if (
 		opts.credentialSource === "byok" ||
@@ -95,7 +98,7 @@ export function platformErrorMessage(opts: {
 	if (!isRequestError) {
 		return PLATFORM_PROVIDER_ERROR_MESSAGE;
 	}
-	return ACCOUNT_WORDING_PATTERN.test(opts.responseText)
+	return namesAccount(opts.responseText, opts.request)
 		? PLATFORM_PROVIDER_REJECTION_MESSAGE
 		: null;
 }
@@ -105,8 +108,9 @@ export function platformEmbeddedErrorMessage(opts: {
 	error: Record<string, unknown>;
 	responseText: string;
 	credentialSource: RoutingCredentialSource;
+	request?: unknown;
 }): string | null {
-	const { error, responseText, credentialSource } = opts;
+	const { error, responseText, credentialSource, request } = opts;
 	return platformErrorMessage({
 		finishReason: getFinishReasonFromError(
 			inferStreamingErrorStatusCode(error, responseText),
@@ -115,7 +119,41 @@ export function platformEmbeddedErrorMessage(opts: {
 		responseText,
 		credentialSource,
 		codes: [error.code, error.type],
+		request,
 	});
+}
+
+/**
+ * The provider's `code` and `param` next to a hidden text. A refused request
+ * keeps them, so clients still see which part of it is wrong. A stealth
+ * provider's code can carry its name.
+ */
+export function hiddenErrorFields(opts: {
+	message: string;
+	provider: string;
+	error: Record<string, unknown> | null;
+	request: unknown;
+}): { code: string | null; param: string | null } {
+	const keep = (value: unknown) =>
+		opts.message === PLATFORM_PROVIDER_REJECTION_MESSAGE &&
+		!shouldRedactProviderError(opts.provider) &&
+		typeof value === "string" &&
+		value &&
+		!namesAccount(value, opts.request)
+			? value
+			: null;
+	return { code: keep(opts.error?.code), param: keep(opts.error?.param) };
+}
+
+/** The error object of a provider's error body or stream event. */
+export function parseProviderError(
+	text: string,
+): Record<string, unknown> | null {
+	try {
+		return getStreamError(JSON.parse(text));
+	} catch {
+		return null;
+	}
 }
 
 /**
@@ -136,27 +174,43 @@ export function streamErrorBody(opts: {
 	responseText: string;
 	/** Anthropic's machine-readable detail, e.g. `error_code`. */
 	details?: Record<string, unknown>;
+	request: unknown;
 }) {
-	const { message, code, responseText, errorType: type } = opts;
-	const platformMessage = platformErrorMessage({
-		finishReason: type,
-		responseText,
-		credentialSource: opts.credentialSource,
-		codes: [code, opts.providerType],
-	});
+	const { message, code, errorType: type, request } = opts;
+	const hiddenMessage = (responseText: string) =>
+		platformErrorMessage({
+			finishReason: type,
+			responseText,
+			credentialSource: opts.credentialSource,
+			codes: [code, opts.providerType],
+			request,
+		});
+	let { responseText } = opts;
+	let platformMessage = hiddenMessage(responseText);
+	const error =
+		platformMessage === PLATFORM_PROVIDER_REJECTION_MESSAGE
+			? parseProviderError(responseText)
+			: null;
+	if (error) {
+		// The fields around the error, not the error, may name our account.
+		const errorText = JSON.stringify({ error });
+		if (!hiddenMessage(errorText)) {
+			responseText = errorText;
+			platformMessage = null;
+		}
+	}
 	if (platformMessage && (responseText || !isOwnMessage(502, message))) {
-		// Clients act on a known request code, e.g. by shortening the input.
-		const keepsCode =
-			!responseText ||
-			(platformMessage === PLATFORM_PROVIDER_REJECTION_MESSAGE &&
-				isRequestErrorCode(code) &&
-				!ACCOUNT_WORDING_PATTERN.test(code) &&
-				!shouldRedactProviderError(opts.provider));
+		const kept = hiddenErrorFields({
+			message: platformMessage,
+			provider: opts.provider,
+			error: { code, param: opts.param ?? error?.param },
+			request,
+		});
 		return {
 			message: platformMessage,
 			type,
-			code: keepsCode ? code : type,
-			param: null,
+			code: responseText ? (kept.code ?? type) : code,
+			param: kept.param,
 			responseText: responseText && platformMessage,
 		};
 	}

@@ -36,6 +36,8 @@ export interface NormalizeStreamingErrorOptions {
 	 * way, but keeps the gateway's own message and never shows a provider's 4xx.
 	 */
 	platformKey?: boolean;
+	/** The customer's own body, whose names the provider may quote. */
+	request?: unknown;
 }
 
 export interface NormalizedStreamingError {
@@ -181,8 +183,16 @@ export function isUpstreamTermination(error: unknown): boolean {
 export function normalizeStreamingError(
 	options: NormalizeStreamingErrorOptions,
 ): NormalizedStreamingError {
-	const { error, provider, model, bufferSnapshot, phase, redact, platformKey } =
-		options;
+	const {
+		error,
+		provider,
+		model,
+		bufferSnapshot,
+		phase,
+		redact,
+		platformKey,
+		request,
+	} = options;
 
 	const errorName =
 		error instanceof Error
@@ -233,6 +243,7 @@ export function normalizeStreamingError(
 					error: trailingUpstreamError,
 					responseText: bufferSnapshot ?? "",
 					credentialSource: "platform",
+					request,
 				})
 			: terminated
 				? null

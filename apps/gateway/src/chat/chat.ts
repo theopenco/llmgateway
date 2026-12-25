@@ -154,6 +154,7 @@ import {
 } from "@/lib/prompt-template.js";
 import {
 	PLATFORM_PROVIDER_ERROR_MESSAGE,
+	hiddenErrorFields,
 	platformEmbeddedErrorMessage,
 	platformErrorMessage,
 	streamErrorBody,
@@ -1655,8 +1656,13 @@ const minimaxErrorSchema = z.object({ status_code: z.number() });
  */
 function hideProviderErrorFields<T extends object>(
 	answer: T,
-	credentialSource: RoutingCredentialSource,
+	context: {
+		provider: string;
+		credentialSource: RoutingCredentialSource;
+		request: unknown;
+	},
 ): T {
+	const { credentialSource } = context;
 	if (credentialSource === "byok") {
 		return answer;
 	}
@@ -1676,15 +1682,25 @@ function hideProviderErrorFields<T extends object>(
 		const message = platformEmbeddedErrorMessage({
 			error: details,
 			responseText,
-			credentialSource,
+			...context,
 		});
 		if (!message) {
 			return part;
 		}
+		const { code, param } = hiddenErrorFields({
+			message,
+			error: details,
+			...context,
+		});
 		return {
 			...part,
 			error: isObject
-				? { message, type: "upstream_error", code: "upstream_error" }
+				? {
+						message,
+						type: "upstream_error",
+						code: code ?? "upstream_error",
+						...(param && { param }),
+					}
 				: message,
 		};
 	};
@@ -12801,6 +12817,7 @@ chat.openapi(completions, async (c) => {
 									requestedModel: initialRequestedModel,
 									usedInternalModel,
 									credentialSource: currentCredentialSource(),
+									request: rawBody,
 								});
 							} else {
 								const clientPayload = buildUpstreamErrorClientPayload(
@@ -13132,6 +13149,7 @@ chat.openapi(completions, async (c) => {
 														message: errorMessage,
 														code: errorCode,
 														providerType: statusText,
+														request: rawBody,
 														responseText: errorResponseText,
 														details:
 															extractAnthropicErrorDetailsFromJson(
@@ -13991,6 +14009,7 @@ chat.openapi(completions, async (c) => {
 															message: errorMessage,
 															code: errorCode,
 															providerType: openAiCompatibleStreamError.type,
+															request: rawBody,
 															param: openAiCompatibleStreamError.param,
 															responseText: errorResponseText,
 														}),
@@ -14041,6 +14060,7 @@ chat.openapi(completions, async (c) => {
 												message: awsBedrockStreamError.message,
 												code: awsBedrockStreamError.eventType,
 												responseText: awsBedrockStreamError.responseText,
+												request: rawBody,
 											}),
 										}),
 										id: String(eventId++),
@@ -14125,10 +14145,11 @@ chat.openapi(completions, async (c) => {
 									searchStart = eventEnd;
 									continue;
 								}
-								transformedData = hideProviderErrorFields(
-									transformedData,
-									currentCredentialSource(),
-								);
+								transformedData = hideProviderErrorFields(transformedData, {
+									provider: usedProvider,
+									credentialSource: currentCredentialSource(),
+									request: rawBody,
+								});
 
 								// Text block boundaries, citations and web search/fetch
 								// blocks only matter to the /v1/messages layer that rebuilds
@@ -14978,6 +14999,7 @@ chat.openapi(completions, async (c) => {
 							// chat.ts:8335 / chat.ts:9254. The internal log stays raw.
 							redact: shouldRedactProviderError(usedProvider),
 							platformKey: currentCredentialSource() === "platform",
+							request: rawBody,
 						});
 
 						const upstreamReadErrorMeta = {
@@ -15248,6 +15270,7 @@ chat.openapi(completions, async (c) => {
 									error: trailingUpstreamError,
 									responseText,
 									credentialSource: currentCredentialSource(),
+									request: rawBody,
 								})
 							: PLATFORM_PROVIDER_ERROR_MESSAGE;
 						const hiddenText =
@@ -15256,6 +15279,15 @@ chat.openapi(completions, async (c) => {
 								: shouldRedactProviderError(usedProvider)
 									? redactedProviderErrorText(statusCode)
 									: null;
+						const kept = hiddenErrorFields({
+							message: hiddenText ?? "",
+							provider: usedProvider,
+							error: trailingUpstreamError && {
+								...trailingUpstreamError,
+								code: errorCode,
+							},
+							request: rawBody,
+						});
 						try {
 							await writeSSEAndCache({
 								event: "error",
@@ -15268,8 +15300,10 @@ chat.openapi(completions, async (c) => {
 												? hiddenText
 												: errorMessage,
 										type: "upstream_error",
-										code: hiddenText ? "stream_truncated" : errorCode,
-										param: null,
+										code: hiddenText
+											? (kept.code ?? "stream_truncated")
+											: errorCode,
+										param: kept.param,
 										responseText:
 											hiddenText && (!onPlatformKey || hasBufferedNonWhitespace)
 												? hiddenText
@@ -17301,6 +17335,7 @@ chat.openapi(completions, async (c) => {
 						requestedModel: initialRequestedModel,
 						usedInternalModel,
 						credentialSource: currentCredentialSource(),
+						request: rawBody,
 					}),
 					res.status as 400,
 				);
@@ -17557,7 +17592,14 @@ chat.openapi(completions, async (c) => {
 							error: imageError,
 							responseText: sseErrorText,
 							credentialSource: currentCredentialSource(),
+							request: rawBody,
 						});
+				const kept = hiddenErrorFields({
+					message: platformMessage ?? "",
+					provider: usedProvider,
+					error: imageError,
+					request: rawBody,
+				});
 				return c.json(
 					{
 						error: {
@@ -17567,7 +17609,7 @@ chat.openapi(completions, async (c) => {
 								: (imageError.type ?? "upstream_error"),
 							param: null,
 							code: platformMessage
-								? "upstream_error"
+								? (kept.code ?? "upstream_error")
 								: (imageError.code ?? "upstream_error"),
 							requestedProvider,
 							usedProvider,
@@ -18369,10 +18411,11 @@ chat.openapi(completions, async (c) => {
 		...transformedMetadata,
 		...buildFinalResponseMetadata(costs.discount ?? null),
 	};
-	transformedResponse = hideProviderErrorFields(
-		transformedResponse,
-		currentCredentialSource(),
-	);
+	transformedResponse = hideProviderErrorFields(transformedResponse, {
+		provider: usedProvider,
+		credentialSource: currentCredentialSource(),
+		request: rawBody,
+	});
 
 	// Extract plugin IDs for logging
 	const pluginIds = plugins?.map((p) => p.id) ?? [];

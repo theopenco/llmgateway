@@ -1,4 +1,8 @@
-import { platformErrorMessage } from "@/lib/provider-account-errors.js";
+import {
+	hiddenErrorFields,
+	parseProviderError,
+	platformErrorMessage,
+} from "@/lib/provider-account-errors.js";
 import {
 	blockedSafetyIdentifierErrorBody,
 	hasBlockedSafetyIdentifierError,
@@ -20,6 +24,8 @@ interface ClientErrorContext {
 	requestedModel?: string;
 	usedInternalModel?: string;
 	credentialSource: RoutingCredentialSource;
+	/** The customer's own body, whose names the provider may quote. */
+	request?: unknown;
 }
 
 /**
@@ -50,14 +56,22 @@ export function normalizeClientErrorBody(
 		responseText: errorResponseText,
 	});
 	if (platformMessage || shouldRedactProviderError(context.usedProvider)) {
+		const kept = platformMessage
+			? hiddenErrorFields({
+					message: platformMessage,
+					provider: context.usedProvider,
+					error: parseProviderError(errorResponseText),
+					request: context.request,
+				})
+			: null;
 		return {
 			error: {
 				message:
 					platformMessage ??
 					`Error from provider ${context.usedProvider}: ${context.status} ${canonicalStatusText(context.status)}`,
 				type: context.finishReason,
-				param: null,
-				code: context.finishReason,
+				param: kept?.param ?? null,
+				code: kept?.code ?? context.finishReason,
 				requestedProvider: context.requestedProvider,
 				usedProvider: context.usedProvider,
 				requestedModel: context.requestedModel,

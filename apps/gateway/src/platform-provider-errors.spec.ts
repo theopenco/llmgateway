@@ -407,8 +407,9 @@ describe("provider errors on platform credentials", () => {
 
 		it("hides the text of a refused request that names our account", async () => {
 			const error = {
-				...ACCOUNT_ERROR,
 				message: `Request refused for projects/${ACCOUNT}`,
+				type: "invalid_request_error",
+				code: "invalid_value",
 			};
 			await mockProvider("openai", "platform", json(400, { error }));
 
@@ -601,6 +602,226 @@ describe("provider errors on platform credentials", () => {
 			message: PLATFORM_PROVIDER_REJECTION_MESSAGE,
 			responseText: PLATFORM_PROVIDER_REJECTION_MESSAGE,
 			details: { statusCode: 400 },
+		});
+	});
+
+	describe("a refused request that quotes the customer's own names", () => {
+		const IMAGE_URL = "https://img.example/projects/sketch/cat.png";
+		const REQUEST = {
+			messages: [
+				{
+					role: "user",
+					content: [
+						{ type: "text", text: "hi" },
+						{ type: "image_url", image_url: { url: IMAGE_URL } },
+					],
+				},
+			],
+			tools: [
+				{
+					type: "function",
+					function: {
+						name: "lookup",
+						parameters: {
+							type: "object",
+							properties: { billing: { type: "text" }, api_key: {} },
+						},
+					},
+				},
+			],
+		};
+		const PARAM = "tools[0].function.parameters";
+		const refusal = (message: string, fields?: object) => ({
+			message,
+			type: "invalid_request_error",
+			param: PARAM,
+			code: "invalid_function_parameters",
+			...fields,
+		});
+		const FIELD = "Invalid schema: 'text' is not a type in 'billing'";
+		const HIDDEN_NUMBER = "123456789012";
+
+		const PATHS: [string, boolean, (error: object) => Response][] = [
+			["a JSON answer", false, (error) => json(400, { error })() as Response],
+			["a stream", true, (error) => json(400, { error })() as Response],
+			["the first event", true, (error) => body([frame({ error })])],
+			["a later event", true, (error) => body([OUTPUT, frame({ error })])],
+			[
+				"a cut stream",
+				true,
+				(error) => body([OUTPUT, JSON.stringify({ error })]),
+			],
+		];
+
+		const ask = (stream: boolean) =>
+			send("/v1/chat/completions", {
+				model: "openai/gpt-4o-mini",
+				stream,
+				...REQUEST,
+			});
+
+		describe.each(PATHS)("in %s", (_, stream, reply) => {
+			it.each([
+				["a tool field", FIELD],
+				["a tool field with a separator", "Invalid schema in 'api_key'"],
+				["an image address", `Could not load ${IMAGE_URL}`],
+			])("keeps the reason: %s", async (_name, message) => {
+				await mockProvider("openai", "platform", () => reply(refusal(message)));
+
+				const res = await ask(stream);
+
+				const error = readError(res.text);
+				expect(error).toMatchObject({
+					message,
+					code: "invalid_function_parameters",
+				});
+				expect(res.text).toContain(PARAM);
+			});
+
+			it.each([
+				["a project number", `Not allowed for project ${HIDDEN_NUMBER}`],
+				[
+					"a project number next to a tool field",
+					`${FIELD}. Not allowed for project ${HIDDEN_NUMBER}`,
+				],
+				["a longer project name", "Not allowed for projects/sketch-internal"],
+				["a shorter project name", "Not allowed for projects/sket"],
+			])("hides the text, not the code: %s", async (_name, message) => {
+				await mockProvider("openai", "platform", () => reply(refusal(message)));
+
+				const res = await ask(stream);
+
+				expect(readError(res.text)).toMatchObject({
+					message: PLATFORM_PROVIDER_REJECTION_MESSAGE,
+					code: "invalid_function_parameters",
+					param: PARAM,
+				});
+				expect(res.text).not.toContain("Not allowed");
+				expect(res.text).not.toContain(HIDDEN_NUMBER);
+				expect(await storedErrors()).toContain(message);
+			});
+
+			it("hides a code and a param that name our account", async () => {
+				await mockProvider("openai", "platform", () =>
+					reply(
+						refusal("Not allowed", {
+							code: `project ${HIDDEN_NUMBER}`,
+							param: "projects/internal",
+						}),
+					),
+				);
+
+				const res = await ask(stream);
+
+				expect(readError(res.text)).toMatchObject({
+					message: PLATFORM_PROVIDER_REJECTION_MESSAGE,
+					param: null,
+				});
+				expect(res.text).not.toContain(HIDDEN_NUMBER);
+				expect(res.text).not.toContain("projects/internal");
+			});
+		});
+
+		it("keeps the reason when the connection closes after it", async () => {
+			await mockProvider("openai", "platform", () =>
+				body(
+					[OUTPUT, JSON.stringify({ error: refusal(FIELD) })],
+					socketError(),
+				),
+			);
+
+			expect(readError((await ask(true)).text).message).toBe(FIELD);
+		});
+
+		it.each([
+			[FIELD, FIELD, "invalid_function_parameters"],
+			[
+				`Not allowed for project ${HIDDEN_NUMBER}`,
+				PLATFORM_PROVIDER_REJECTION_MESSAGE,
+				"invalid_function_parameters",
+			],
+		])("applies inside an HTTP 200: %s", async (sent, message, code) => {
+			await mockProvider(
+				"openai",
+				"platform",
+				json(200, {
+					id: "cmpl-1",
+					object: "chat.completion",
+					created: 1,
+					model: "m",
+					choices: [
+						{
+							index: 0,
+							message: { role: "assistant", content: null },
+							finish_reason: "error",
+							error: refusal(sent),
+						},
+					],
+				}),
+			);
+
+			const res = await ask(false);
+
+			expect(JSON.parse(res.text).choices[0].error).toMatchObject({
+				message,
+				code,
+				param: PARAM,
+			});
+		});
+
+		it.each([false, true])(
+			"changes nothing on the customer's own key, stream %s",
+			async (stream) => {
+				const error = refusal(`Not allowed for project ${HIDDEN_NUMBER}`);
+				await mockProvider("openai", "own", json(400, { error }));
+
+				expect(readError((await ask(stream)).text)).toEqual(error);
+			},
+		);
+
+		it("applies to a Messages request", async () => {
+			await mockProvider(
+				"openai",
+				"platform",
+				json(400, { error: refusal(FIELD) }),
+			);
+
+			const res = await send("/v1/messages", {
+				model: "openai/gpt-4o-mini",
+				max_tokens: 10,
+				messages: [{ role: "user", content: "hi" }],
+				tools: [
+					{
+						name: "lookup",
+						input_schema: {
+							type: "object",
+							properties: { billing: { type: "text" } },
+						},
+					},
+				],
+			});
+
+			expect(res.status, res.text).toBe(400);
+			expect(res.text).toContain(FIELD);
+		});
+
+		it("judges the error of an event, not the fields around it", async () => {
+			await mockProvider("openai", "platform", () =>
+				body([
+					frame({
+						type: "response.failed",
+						response: {
+							project: `project ${HIDDEN_NUMBER}`,
+							error: refusal(FIELD),
+						},
+					}),
+				]),
+			);
+
+			const res = await ask(true);
+
+			expect(readError(res.text).message).toBe(FIELD);
+			expect(res.text).not.toContain(HIDDEN_NUMBER);
 		});
 	});
 

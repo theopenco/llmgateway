@@ -90,4 +90,24 @@ describe("normalizeClientErrorBody", () => {
 		expect(result.error.usedProvider).toBe("quartz");
 		expect(JSON.stringify(result)).not.toContain("SecretVendor");
 	});
+
+	it("shows no code of a stealth provider next to a hidden text", () => {
+		const body = JSON.stringify({
+			error: {
+				message: "Not allowed for project 123456789012",
+				code: "secretvendor_invalid",
+				param: "secretvendor.input",
+			},
+		});
+
+		const result = normalizeClientErrorBody(body, {
+			...ctx,
+			usedProvider: "quartz",
+		});
+
+		expect(result).toMatchObject({
+			error: { param: null, code: "client_error" },
+		});
+		expect(JSON.stringify(result)).not.toContain("secretvendor");
+	});
 });
