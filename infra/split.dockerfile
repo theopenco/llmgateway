@@ -174,9 +174,10 @@ WORKDIR /app/apps/gateway-blood
 RUN node scripts/export-catalogue.mjs
 RUN blood pkg fetch && blood build gateway.main -o bin/gateway
 
-# Its tests, which no image needs
+# Its tests, which no image needs. The compiler moves folders of its cache, which overlayfs refuses for those of an
+# earlier layer.
 FROM gateway-blood-builder AS gateway-blood-test
-RUN blood test
+RUN rm -rf /root/.cache/blood/v1/ws && blood test
 
 FROM debian:12-slim AS runtime
 
