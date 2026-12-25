@@ -3,6 +3,8 @@ import { EventEmitter } from "node:events";
 import { Decimal } from "decimal.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { checkProviderRateLimit } from "@/lib/provider-rate-limit.js";
+
 import { authorizeAccount, availableCredits } from "./account-gate.js";
 import { closeRealtimeSessionRecord, recordLiveUsage } from "./billing.js";
 import { LiveProxySession } from "./live-session.js";
@@ -389,6 +391,18 @@ describe("LiveProxySession", () => {
 		await flush();
 		expect(client.sent.at(-1)).toContain("session.closed");
 		expect(client.closed).toEqual([{ code: 1000, reason: "client_closed" }]);
+	});
+
+	it("counts a charge once the credits can be read", async () => {
+		vi.mocked(availableCredits).mockResolvedValueOnce(null);
+		const { upstreamSends, session } = await startedSession();
+		upstreamSends({ type: "session.usage.updated", usage: { seconds: 14 } });
+		await flush();
+		expect(checkProviderRateLimit).not.toHaveBeenCalled();
+		upstreamSends({ type: "session.usage.updated", usage: { seconds: 15 } });
+		await flush();
+		expect(checkProviderRateLimit).toHaveBeenCalledTimes(2);
+		session.shutdown(1000, "test");
 	});
 
 	it("reports no refusal once the client has closed the session", async () => {

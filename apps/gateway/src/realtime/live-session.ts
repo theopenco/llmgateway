@@ -636,7 +636,6 @@ export class LiveProxySession {
 			}
 			return;
 		}
-		this.accountReadAt = Date.now();
 		if (this.preflight.usedMode === "credits") {
 			// Between charges the balance is enough: it follows within seconds, and
 			// what is not settled yet takes a read of the log.
@@ -646,7 +645,10 @@ export class LiveProxySession {
 						authorization.organization,
 					)
 				: getRealtimeCreditBalance(authorization.organization);
-			if (available !== null && available.lessThanOrEqualTo(0)) {
+			if (available === null) {
+				return;
+			}
+			if (available.lessThanOrEqualTo(0)) {
 				this.refuse(
 					"insufficient_credits",
 					"Organization has insufficient credits to continue this session.",
@@ -654,8 +656,9 @@ export class LiveProxySession {
 				return;
 			}
 		}
+		this.accountReadAt = Date.now();
 		// Each charge counts as one request. Between charges a session makes none.
-		while (this.uncheckedCharges > 0) {
+		while (this.uncheckedCharges > 0 && !this.finalized && !this.pendingClose) {
 			this.uncheckedCharges--;
 			const rateLimit = await checkProviderRateLimit(
 				this.preflight.project.organizationId,
