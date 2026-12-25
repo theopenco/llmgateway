@@ -499,7 +499,11 @@ import {
 	normalizeStreamingError,
 } from "./tools/normalize-streaming-error.js";
 import { toOpenAiAnnotations } from "./tools/openai-annotations.js";
-import { buildOpenAIContentFilterImageInputs } from "./tools/openai-content-filter.js";
+import {
+	buildOpenAIContentFilterImageInputs,
+	createOpenAIImageModeration,
+	withoutFailedImages,
+} from "./tools/openai-content-filter.js";
 import { readAwsEventStream } from "./tools/parse-aws-eventstream.js";
 import { parseModelInput } from "./tools/parse-model-input.js";
 import { parseProviderResponse } from "./tools/parse-provider-response.js";
@@ -6692,6 +6696,9 @@ chat.openapi(completions, async (c) => {
 		webSearchLoopRound?.followUp && imageSafetyActive
 			? async () => false
 			: imageSafetyScan?.imagesCleared;
+	// One moderation call per image, whichever filter or check reads it. Only an
+	// image the env filter failed on goes out again.
+	const imageModeration = createOpenAIImageModeration();
 	const envFilterClassifier: ContentFilterClassifier | null =
 		contentFilterMethod === "keywords" ? null : contentFilterMethod;
 	const envContentFilterResult: ContentFilterCheckResult | null =
@@ -6709,6 +6716,7 @@ chat.openapi(completions, async (c) => {
 						imagesAllowed: openAiContentFilterAllowed,
 						openaiScope: "full",
 						imagesCleared,
+						imageModeration,
 					},
 				)
 			: null;
@@ -8974,6 +8982,7 @@ chat.openapi(completions, async (c) => {
 			// The env filter never saw the markup image.
 			existing: image_config?.markup ? null : envContentFilterResult,
 			imagesCleared,
+			imageModeration: withoutFailedImages(imageModeration),
 			origin: {
 				endpoint: "chat",
 				model: usedInternalModel,
