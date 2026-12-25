@@ -49,6 +49,14 @@ function urlHostForLog(url: string): string {
 	return URL.canParse(url) ? new URL(url).host : "invalid";
 }
 
+function hasUrlCredentials(url: string): boolean {
+	if (!URL.canParse(url)) {
+		return false;
+	}
+	const { username, password } = new URL(url);
+	return username !== "" || password !== "";
+}
+
 /**
  * Generates a user-friendly error message for image size limits
  */
@@ -233,6 +241,14 @@ export async function processImageUrl(
 			host: urlHostForLog(url),
 		});
 		throw new RequestError("Image URLs must use HTTPS protocol in production");
+	}
+
+	// `fetch` throws on a URL with credentials, which is the caller's input.
+	if (hasUrlCredentials(url)) {
+		logger.warn("Image URL with credentials rejected", {
+			host: urlHostForLog(url),
+		});
+		throw new RequestError("Image URLs must not include credentials");
 	}
 
 	// SSRF: remote content must not resolve to an internal host. This also
