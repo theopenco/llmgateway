@@ -12,14 +12,21 @@ import { createRoute, OpenAPIHono, z } from "@hono/zod-openapi";
 import { HTTPException } from "hono/http-exception";
 import { describe, expect, it, vi } from "vitest";
 
-import { parseContentEncoding, requestBodyMiddleware } from "./request-body.js";
+import { internalApiOriginHeaders } from "@/lib/api-origin.js";
+import { resolveOrganizationIdForToken } from "@/lib/org-rate-limit.js";
+
+import {
+	MAX_BODY_BYTES_WITHOUT_KEY,
+	parseContentEncoding,
+	requestBodyMiddleware,
+} from "./request-body.js";
 
 import type * as OrgRateLimit from "@/lib/org-rate-limit.js";
 import type { AddressInfo } from "node:net";
 
 vi.mock("@/lib/org-rate-limit.js", async (importOriginal) => ({
 	...(await importOriginal<typeof OrgRateLimit>()),
-	resolveOrganizationIdForToken: async () => "org-id",
+	resolveOrganizationIdForToken: vi.fn(async () => "org-id"),
 }));
 
 const payload = {
@@ -161,5 +168,59 @@ describe("requestBodyMiddleware", () => {
 		expect((await res.json()).message).toBe(
 			"Request body is not valid gzip data",
 		);
+	});
+
+	it.each([
+		[
+			"a small declared body",
+			{ "content-length": String(MAX_BODY_BYTES_WITHOUT_KEY) },
+			0,
+		],
+		[
+			"a larger one",
+			{ "content-length": String(MAX_BODY_BYTES_WITHOUT_KEY + 1) },
+			1,
+		],
+		["a hop inside the gateway", internalApiOriginHeaders("messages"), 0],
+	])("looks up the key for %s", async (_, headers, lookups) => {
+		vi.mocked(resolveOrganizationIdForToken).mockClear();
+		const res = await createApp().request("/v1/chat/completions", {
+			method: "POST",
+			headers: {
+				"content-type": "application/json",
+				authorization: "Bearer key",
+				...headers,
+			},
+			body: json,
+		});
+		expect(res.status).toBe(200);
+		expect(resolveOrganizationIdForToken).toHaveBeenCalledTimes(lookups);
+	});
+
+	it("hands the route a body of many small chunks in one piece", async () => {
+		const app = new OpenAPIHono();
+		app.use("*", requestBodyMiddleware);
+		app.post("/", async (c) => {
+			const sizes: number[] = [];
+			for await (const chunk of c.req.raw.body!) {
+				sizes.push(chunk.byteLength);
+			}
+			return c.json(sizes);
+		});
+		let left = 40_000;
+		const res = await app.request("/", {
+			method: "POST",
+			body: new ReadableStream<Uint8Array>({
+				pull(controller) {
+					controller.enqueue(new Uint8Array(4));
+					left -= 4;
+					if (left === 0) {
+						controller.close();
+					}
+				},
+			}),
+			duplex: "half",
+		} as RequestInit);
+		expect(await res.json()).toEqual([40_000]);
 	});
 });

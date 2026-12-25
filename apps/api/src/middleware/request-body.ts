@@ -39,12 +39,38 @@ function openEscape(json: string): string {
 /** Says of each chunk of a body whether it completes a NUL character. */
 function createNulScanner(type: "form" | "json") {
 	let end = "";
-	return (chunk: Uint8Array): boolean => {
+	return (chunk: Buffer): boolean => {
 		// Only ASCII is looked for, so one character per byte is enough.
-		const text = end + Buffer.from(chunk).toString("latin1");
+		const text = end + chunk.toString("latin1");
 		end = type === "form" ? text.slice(-2) : openEscape(text);
 		return bodyContainsNul(text, type);
 	};
+}
+
+/** Size up to which small chunks of a body are joined. */
+export const JOINED_CHUNK_BYTES = 16 * 1024;
+
+/**
+ * The next chunk of a body, or undefined at its end. Small chunks are joined:
+ * the route holds all of them, and each takes far more memory than its bytes.
+ */
+async function readChunk(
+	reader: ReadableStreamDefaultReader<Uint8Array>,
+): Promise<Buffer | undefined> {
+	const joined = Buffer.allocUnsafe(JOINED_CHUNK_BYTES);
+	let length = 0;
+	while (length < joined.length) {
+		const { done, value } = await reader.read();
+		if (done) {
+			break;
+		}
+		if (length + value.byteLength > joined.length) {
+			return Buffer.concat([joined.subarray(0, length), value]);
+		}
+		joined.set(value, length);
+		length += value.byteLength;
+	}
+	return length > 0 ? joined.subarray(0, length) : undefined;
 }
 
 /**
@@ -72,11 +98,17 @@ export const requestBodyMiddleware: MiddlewareHandler<ServerTypes> = async (
 	});
 	const completesNul =
 		type && !isStripeWebhook ? createNulScanner(type) : undefined;
+	const reader = raw.body.getReader();
 	let bytes = 0;
 	let refusal: HTTPException | undefined;
-	const checked = raw.body.pipeThrough(
-		new TransformStream<Uint8Array, Uint8Array>({
-			transform(chunk, controller) {
+	const body = new ReadableStream<Uint8Array>(
+		{
+			async pull(controller) {
+				const chunk = await readChunk(reader);
+				if (!chunk) {
+					controller.close();
+					return;
+				}
 				bytes += chunk.byteLength;
 				const maxBytes = c.get("user")
 					? MAX_BODY_BYTES
@@ -94,14 +126,13 @@ export const requestBodyMiddleware: MiddlewareHandler<ServerTypes> = async (
 					controller.enqueue(chunk);
 				}
 			},
-		}),
+		},
+		{ highWaterMark: 0 },
 	);
-	c.req.raw = new Request(raw, {
-		body: checked,
-		duplex: "half",
-	} as RequestInit);
+	c.req.raw = new Request(raw, { body, duplex: "half" } as RequestInit);
 	await next();
-	if (refusal) {
+	// Already the answer if the route let the failed read through.
+	if (refusal && c.error !== refusal) {
 		throw refusal;
 	}
 };

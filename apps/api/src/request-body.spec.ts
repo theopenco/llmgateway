@@ -1,14 +1,19 @@
+import { Hono } from "hono";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 
 import { app } from "@/index.js";
 import {
+	JOINED_CHUNK_BYTES,
 	MAX_BODY_BYTES,
 	MAX_BODY_BYTES_SIGNED_OUT,
+	requestBodyMiddleware,
 } from "@/middleware/request-body.js";
 import { createTestUser, deleteAll } from "@/testing.js";
 
 import { db } from "@llmgateway/db";
 import { NUL_CHARACTER_MESSAGE } from "@llmgateway/shared";
+
+import type { ServerTypes } from "@/vars.js";
 
 describe("request bodies", () => {
 	let token: string;
@@ -113,35 +118,62 @@ describe("request bodies", () => {
 		expect(read - MAX_BODY_BYTES).toBeLessThan(256 * 1024);
 	});
 
-	test.each([
-		["\\u0000", true],
-		["\\\\\\u0000", true],
-		["\\\\u0000", false],
-		["\\u0001", false],
-	])("finds a NUL in %s sent in small chunks: %s", async (title, isFound) => {
-		const body = new TextEncoder().encode(
-			`{"model":"gpt-4o-mini","title":"${title}"}`,
-		);
-		for (let size = 1; size < 8; size++) {
-			let sent = 0;
-			const response = await app.request("/chats", {
-				method: "POST",
-				headers: { "Content-Type": "application/json", Cookie: token },
-				body: new ReadableStream<Uint8Array>({
-					pull(controller) {
-						controller.enqueue(body.slice(sent, sent + size));
-						sent += size;
-						if (sent >= body.length) {
-							controller.close();
-						}
-					},
-				}),
-				duplex: "half",
-			} as RequestInit);
-			const answer = await response.text();
-			expect(answer.includes("NUL character")).toBe(isFound);
-		}
+	function streamInChunks(text: string, size: number) {
+		const bytes = new TextEncoder().encode(text);
+		let sent = 0;
+		return new ReadableStream<Uint8Array>({
+			pull(controller) {
+				controller.enqueue(bytes.slice(sent, sent + size));
+				sent += size;
+				if (sent >= bytes.length) {
+					controller.close();
+				}
+			},
+		});
+	}
+
+	test("small chunks reach the route joined", async () => {
+		const route = new Hono<ServerTypes>();
+		route.use("*", requestBodyMiddleware);
+		route.post("/", async (c) => {
+			const sizes: number[] = [];
+			for await (const chunk of c.req.raw.body!) {
+				sizes.push(chunk.byteLength);
+			}
+			return c.json(sizes);
+		});
+		const response = await route.request("/", {
+			method: "POST",
+			body: streamInChunks("a".repeat(40_000), 3),
+			duplex: "half",
+		} as RequestInit);
+		const sizes = (await response.json()) as number[];
+		expect(sizes).toHaveLength(3);
+		expect(sizes.reduce((sum, size) => sum + size)).toBe(40_000);
 	});
+
+	test.each([
+		["application/json", "\\u0000", true],
+		["application/json", "\\\\\\u0000", true],
+		["application/json", "\\\\u0000", false],
+		["application/json", "\\u0001", false],
+		["application/x-www-form-urlencoded", "%00", true],
+	])(
+		"in a %s body, %s on the edge of a chunk is a NUL: %s",
+		async (contentType, text, isNul) => {
+			for (let before = 0; before <= text.length; before++) {
+				const start = '{"name":"'.padEnd(JOINED_CHUNK_BYTES - before, "a");
+				const response = await app.request("/auth/sign-up/email", {
+					method: "POST",
+					headers: { "Content-Type": contentType },
+					body: streamInChunks(`${start}${text}"}`, 1024),
+					duplex: "half",
+				} as RequestInit);
+				const answer = await response.text();
+				expect(answer.includes("NUL character")).toBe(isNul);
+			}
+		},
+	);
 
 	test.each(["state=a%00", "state=a\0"])(
 		"the form %j answers 400",
@@ -176,8 +208,16 @@ describe("request bodies", () => {
 		expect(response.status).toBe(401);
 	});
 
-	test("the Stripe webhook decides on its own events", async () => {
-		const response = await send("/stripe/webhook", '{"id":"a\\u0000"}');
-		expect(await response.text()).toContain("stripe-signature");
+	test("the text of a Stripe event is not checked", async () => {
+		const response = await app.request("/stripe/webhook", {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				"stripe-signature": "t=1,v1=a",
+			},
+			body: '{"id":"a\\u0000"}',
+		});
+		expect(response.status).toBe(400);
+		expect(await response.text()).not.toContain("NUL character");
 	});
 });
