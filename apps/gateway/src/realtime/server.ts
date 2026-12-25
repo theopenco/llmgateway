@@ -31,7 +31,11 @@ import {
 	CLIENT_SECRET_PREFIX,
 	getClientSecretRecord,
 } from "./client-secrets.js";
-import { connectUpstream, discardUpstream } from "./connect-upstream.js";
+import {
+	connectUpstream,
+	discardUpstream,
+	maxMessageBytes,
+} from "./connect-upstream.js";
 import { ElevenLabsRealtimeProxySession } from "./elevenlabs-session.js";
 import { buildElevenLabsRealtimeQuery } from "./elevenlabs.js";
 import { RealtimeConnectError } from "./errors.js";
@@ -49,9 +53,6 @@ import type {
 import type { IncomingMessage, Server } from "node:http";
 import type { Duplex } from "node:stream";
 import type { WebSocket } from "ws";
-
-const maxMessageBytes = () =>
-	Number(process.env.REALTIME_MAX_MESSAGE_BYTES) || 8 * 1024 * 1024;
 
 /**
  * Any live proxy session, regardless of upstream protocol. The server only
@@ -450,6 +451,7 @@ export function attachRealtimeServer(server: Server): RealtimeServer {
 			// mint-time preflight is only an early error path, this one is the
 			// authority for revocation, IAM, credits, and races.
 			let preflight: RealtimePreflightResult;
+			const authorizedAt = Date.now();
 			try {
 				preflight = await runRealtimePreflight({
 					token,
@@ -692,6 +694,7 @@ export function attachRealtimeServer(server: Server): RealtimeServer {
 						clientSocket,
 						upstreamSocket: upstream,
 						preflight,
+						authorizedAt,
 						gatewayToken: token!,
 						requestedModel: requestedModel!,
 						sessionRecordId: sessionRecord.id,
