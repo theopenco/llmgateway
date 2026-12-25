@@ -1457,6 +1457,7 @@ export async function batchProcessLogs(): Promise<number> {
 			// walletId; the first logId per wallet links the usage_debit
 			// ledger row back to a gateway log.
 			const walletCosts = new Map<string, Decimal>();
+			const walletPremiumCosts = new Map<string, Decimal>();
 			const walletLogIds = new Map<string, string[]>();
 			const addOrgCost = (
 				orgId: string,
@@ -1613,6 +1614,10 @@ export async function batchProcessLogs(): Promise<number> {
 
 				if (effectiveCost && effectiveCost.greaterThan(0) && !row.cached) {
 					const apiKeyCost = effectiveCost;
+					const premium = Boolean(
+						row.used_model &&
+						premiumModelIds.has(usedModelBaseId(row.used_model)),
+					);
 					const usageEvent = {
 						cost: apiKeyCost,
 						createdAt: row.created_at,
@@ -1637,6 +1642,15 @@ export async function batchProcessLogs(): Promise<number> {
 							row.end_customer_wallet_id,
 							currentWalletCost.plus(apiKeyCost),
 						);
+						if (premium) {
+							walletPremiumCosts.set(
+								row.end_customer_wallet_id,
+								(
+									walletPremiumCosts.get(row.end_customer_wallet_id) ??
+									new Decimal(0)
+								).plus(apiKeyCost),
+							);
+						}
 						walletLogIds.set(row.end_customer_wallet_id, [
 							...(walletLogIds.get(row.end_customer_wallet_id) ?? []),
 							row.id,
@@ -1649,13 +1663,7 @@ export async function batchProcessLogs(): Promise<number> {
 					// credits; api-keys mode pays the provider directly (BYOK), so
 					// only the storage cost above is billed.
 					if (row.used_mode === "credits") {
-						addToBucket(
-							apiKeyCost,
-							Boolean(
-								row.used_model &&
-								premiumModelIds.has(usedModelBaseId(row.used_model)),
-							),
-						);
+						addToBucket(apiKeyCost, premium);
 					}
 				}
 
@@ -1733,7 +1741,17 @@ export async function batchProcessLogs(): Promise<number> {
 				const walletCost = Decimal.min(totalCost, Decimal.max(0, prevBalance));
 				const shortfall = totalCost.minus(walletCost);
 				if (shortfall.greaterThan(0)) {
-					addOrgCost(lockedWallet.organizationId, "other", shortfall, false);
+					// Like a plan pool, the wallet pays for premium usage first.
+					const premiumShortfall = Decimal.max(
+						0,
+						(walletPremiumCosts.get(walletId) ?? new Decimal(0)).minus(
+							walletCost,
+						),
+					);
+					const regularShortfall = shortfall.minus(premiumShortfall);
+					const orgId = lockedWallet.organizationId;
+					addOrgCost(orgId, "other", premiumShortfall, true);
+					addOrgCost(orgId, "other", regularShortfall, false);
 					logger.info("Charged a wallet shortfall to the organization", {
 						walletId,
 						organizationId: lockedWallet.organizationId,
@@ -2053,7 +2071,11 @@ export async function batchProcessLogs(): Promise<number> {
 								: new Decimal(0);
 						await deductFromPlanPool(orgId, pool, take, premiumTake);
 						remaining = remaining.minus(take);
-						remainingPremium = remainingPremium.minus(premiumTake);
+						// The chat pool pays for other usage first, then for premium.
+						remainingPremium = Decimal.min(
+							remainingPremium.minus(premiumTake),
+							remaining,
+						);
 					}
 					return {
 						remaining: remaining.plus(premiumOverflow).plus(dailyOverflow),

@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto";
+import { setTimeout as sleep } from "node:timers/promises";
 
+import { Decimal } from "decimal.js";
 import { HTTPException } from "hono/http-exception";
 
 import {
@@ -38,7 +40,11 @@ import {
 	type ScopeSpendHold,
 } from "./inflight-scope.js";
 import { requestLogContext } from "./request-log-context.js";
-import { checkSpendLimit, endUserLimitError } from "./spend-limit.js";
+import {
+	checkSpendLimit,
+	endUserLimitError,
+	type SpendLimitResult,
+} from "./spend-limit.js";
 
 import type { ProviderModelMapping } from "@llmgateway/models";
 import type { Context } from "hono";
@@ -95,10 +101,11 @@ const MICROS_PER_USD = 1_000_000;
 export const UNKNOWN_MAX_OUTPUT_TOKENS = 32_768;
 
 /**
- * Give up on the tier lookup, the cost estimate and the reservation round
- * trip, each after this long, and fail open.
+ * Give up on the tier lookup, the cost estimate, the reservation round trip, the
+ * Redis reads that judge a wallet's request and the early hold of its cost, each
+ * after this long, and fail open.
  */
-const RESERVE_TIMEOUT_MS = 250;
+export const HOLD_TIMEOUT_MS = 250;
 
 /** Release retry delays; after the last one the lease cleans up. */
 const RELEASE_RETRY_DELAYS_MS = [200, 1_000, 5_000];
@@ -527,13 +534,19 @@ export interface SpendHoldResult {
 	shortfallUsd?: number;
 }
 
+interface HoldWallet {
+	id: string;
+	balance: string;
+	updatedAt: Date;
+}
+
 interface SpendHoldOptions {
 	org: SpendCapOrg;
 	estimateUsd: number;
 	/** Credits the org may spend (balance plus plan pools); not with a wallet. */
 	availableCreditsUsd?: number;
 	/** The end-user wallet that pays first. Only caps limit what it cannot. */
-	wallet?: { id: string; balance: string; updatedAt: Date };
+	wallet?: HoldWallet;
 	enforce: boolean;
 }
 
@@ -544,7 +557,7 @@ function microsArg(usd: number | undefined): string {
 
 class SpendHoldTimeoutError extends Error {}
 
-async function withTimeout<T>(
+export async function withTimeout<T>(
 	promise: Promise<T>,
 	ms: number,
 	step: string,
@@ -704,26 +717,55 @@ function reportShadow(
 }
 
 /**
+ * `checkSpendLimit` under a deadline: the check of a wallet that follows a
+ * reservation must not wait for the Redis that the reservation gave up on.
+ */
+async function checkWalletCap(org: SpendCapOrg): Promise<SpendLimitResult> {
+	try {
+		return await withTimeout(
+			checkSpendLimit(org, { record: false }),
+			HOLD_TIMEOUT_MS,
+			"cap check",
+		);
+	} catch (error) {
+		logger.warn("Wallet cap check failed open", {
+			organizationId: org.id,
+			reason: String(error),
+		});
+		return { allowed: true };
+	}
+}
+
+/**
  * Like `assertSpendLimit`, for a wallet that cannot cover its request: refuses
- * it with `enforce`, and returns what to report with `shadow`.
+ * it with `enforce`, and returns what to report with `shadow`. A `knownCap` is
+ * not read again: that read could fail open and lose a cap that is reached.
  */
 async function judgeShortfall(
 	c: Pick<Context, "header">,
 	org: SpendCapOrg,
 	shortfallUsd = 0,
+	knownCap?: SpendLimitResult,
 ): Promise<ShadowOutcome | undefined> {
 	if (shortfallUsd <= 0) {
 		return undefined;
 	}
 	const mode = getSpendHoldMode();
-	const enforce = mode === "enforce";
-	const { allowed, period, retryAfter } = await checkSpendLimit(org, {
-		record: enforce,
-	});
+	const { allowed, period, retryAfter } =
+		knownCap ?? (await checkWalletCap(org));
 	if (allowed) {
 		return undefined;
 	}
-	if (enforce) {
+	if (mode === "enforce") {
+		logger.info("Reached org spend cap rejected", {
+			organizationId: org.id,
+			limit: period,
+		});
+		// Not awaited: tracking must not delay the rejection (it never throws).
+		void recordLimitHit({
+			organizationId: org.id,
+			limitType: period === "daily" ? "spend_cap_daily" : "spend_cap_monthly",
+		});
 		throw endUserLimitError(c, retryAfter);
 	}
 	return {
@@ -734,26 +776,122 @@ async function judgeShortfall(
 }
 
 /**
+ * What a wallet's hash holds, and the balance stored with it. Fail-open, like
+ * the holds.
+ */
+async function sumWalletHolds(
+	hash: Promise<Record<string, string>>,
+	{ videos }: { videos: boolean },
+): Promise<{
+	heldUsd: Decimal;
+	stored?: { balanceUsd: Decimal; expiresAt: number; version: number };
+}> {
+	try {
+		const { balance, ...holds } = await hash;
+		let heldUsd = new Decimal(0);
+		for (const [field, value] of Object.entries(holds)) {
+			const [micros, expiresAt] = value.split("|").map(Number);
+			if ((videos || !isWalletVideoHold(field)) && expiresAt > Date.now()) {
+				heldUsd = heldUsd.plus(new Decimal(micros).div(MICROS_PER_USD));
+			}
+		}
+		if (!balance) {
+			return { heldUsd };
+		}
+		const [micros, expiresAt, version] = balance.split("|").map(Number);
+		const balanceUsd = new Decimal(micros).div(MICROS_PER_USD);
+		return { heldUsd, stored: { balanceUsd, expiresAt, version } };
+	} catch (error) {
+		logger.error("Error reading wallet holds:", error as Error);
+		return { heldUsd: new Decimal(0) };
+	}
+}
+
+/**
  * USD that running and not yet billed requests hold of a wallet. A video's own
- * check reads the other videos from their jobs. Fail-open, like the holds.
+ * check reads the other videos from their jobs.
  */
 export async function getWalletHeldUsd(
 	walletId: string,
-	{ videos }: { videos: boolean },
-): Promise<number> {
+	options: { videos: boolean },
+): Promise<Decimal> {
+	const hash = redisClient.hgetall(walletHoldKey(walletId));
+	return (await sumWalletHolds(hash, options)).heldUsd;
+}
+
+/** Whole micro-USD like the holds, so an exact fit is not lost to float error. */
+function roundUsd(value: Decimal.Value): Decimal {
+	return new Decimal(value).toDecimalPlaces(6);
+}
+
+/** How often a wallet's holds are read again until they fit its balance. */
+const HOLDS_POLL_MS = 25;
+
+/**
+ * What a wallet has left besides its holds, never more than its balance. Usage
+ * is debited from the balance first and its holds end right after. In between, a
+ * newer and lower balance already lacks a cost that is still held, or it was
+ * refunded and lacks nothing. Where that decides over `neededUsd`, this waits
+ * for the holds to follow. When they do not, they count as debited: like the
+ * holds, that fails open.
+ */
+async function getWalletLeftUsd(
+	walletId: string,
+	wallet: HoldWallet | undefined,
+	neededUsd: Decimal,
+): Promise<Decimal> {
+	const deadline = Date.now() + HOLD_TIMEOUT_MS;
+	for (;;) {
+		// Read after the balance, so a request that was billed in between left its
+		// newer balance here.
+		const { heldUsd, stored } = await sumWalletHolds(
+			withTimeout(
+				redisClient.hgetall(walletHoldKey(walletId)),
+				HOLD_TIMEOUT_MS,
+				"wallet read",
+			),
+			{ videos: true },
+		);
+		const version = wallet ? walletVersion(wallet) : 0;
+		let balance = roundUsd(wallet?.balance ?? 0);
+		if (
+			wallet &&
+			stored &&
+			stored.version > version &&
+			stored.expiresAt > Date.now()
+		) {
+			balance = stored.balanceUsd;
+		}
+		const beforeDebit = Decimal.max(balance, stored?.balanceUsd ?? balance);
+		const leftUsd = Decimal.min(balance, beforeDebit.minus(heldUsd));
+		if (
+			!stored ||
+			stored.version >= version ||
+			leftUsd.lessThan(neededUsd) ||
+			balance.minus(heldUsd).greaterThanOrEqualTo(neededUsd) ||
+			Date.now() >= deadline
+		) {
+			return Decimal.max(0, leftUsd);
+		}
+		await sleep(HOLDS_POLL_MS);
+	}
+}
+
+/**
+ * The wallet as it is now. With `shadow` a failed read must not end a request,
+ * which then goes by the wallet it has.
+ */
+async function readCurrentWallet(
+	wallet: HoldWallet,
+): Promise<HoldWallet | undefined> {
 	try {
-		const holds = await redisClient.hgetall(walletHoldKey(walletId));
-		return Object.entries(holds).reduce((sum, [field, value]) => {
-			const [micros, expiresAt] = value.split("|").map(Number);
-			const counts =
-				field !== "balance" &&
-				(videos || !isWalletVideoHold(field)) &&
-				expiresAt > Date.now();
-			return counts ? sum + fromMicros(micros) : sum;
-		}, 0);
+		return await findWalletByIdFresh(wallet.id);
 	} catch (error) {
-		logger.error("Error reading wallet holds:", error as Error);
-		return 0;
+		if (getSpendHoldMode() === "enforce") {
+			throw error;
+		}
+		logger.error("Error reading the current wallet:", error as Error);
+		return wallet;
 	}
 }
 
@@ -765,12 +903,16 @@ async function judgeUnheldWallet(
 	c: Pick<Context, "header">,
 	{ org, wallet, estimate }: AssertSpendHoldOptions,
 ): Promise<HoldJudgement | undefined> {
-	if (!wallet || (await checkSpendLimit(org, { record: false })).allowed) {
+	if (!wallet) {
+		return undefined;
+	}
+	const cap = await checkWalletCap(org);
+	if (cap.allowed) {
 		return undefined;
 	}
 	let estimateUsd: number | null;
 	try {
-		estimateUsd = await withTimeout(estimate(), RESERVE_TIMEOUT_MS, "estimate");
+		estimateUsd = await withTimeout(estimate(), HOLD_TIMEOUT_MS, "estimate");
 	} catch (error) {
 		logger.warn("Wallet estimate failed open", {
 			organizationId: org.id,
@@ -778,11 +920,14 @@ async function judgeUnheldWallet(
 		});
 		return undefined;
 	}
-	const heldUsd = await getWalletHeldUsd(wallet.id, { videos: true });
-	const current = await findWalletByIdFresh(wallet.id);
-	const leftUsd = Math.max(0, Number(current?.balance ?? 0) - heldUsd);
-	const shortfallUsd = Math.max(0, (estimateUsd ?? 0) - leftUsd);
-	return { shortfallUsd, shadow: await judgeShortfall(c, org, shortfallUsd) };
+	const current = await readCurrentWallet(wallet);
+	const neededUsd = roundUsd(estimateUsd ?? 0);
+	const leftUsd = await getWalletLeftUsd(wallet.id, current, neededUsd);
+	const shortfallUsd = Decimal.max(0, neededUsd.minus(leftUsd)).toNumber();
+	return {
+		shortfallUsd,
+		shadow: await judgeShortfall(c, org, shortfallUsd, cap),
+	};
 }
 
 /**
@@ -816,17 +961,14 @@ export async function assertSpendHold(
 	try {
 		judged = await holdOrReject(c, options);
 		// Covered by a cached balance, so a reached cap needs the current one.
-		if (
-			!judged?.shortfallUsd &&
-			(await checkSpendLimit(org, { record: false })).allowed
-		) {
+		if (!judged?.shortfallUsd && (await checkWalletCap(org)).allowed) {
 			reportShadow(c, judged?.shadow);
 			return;
 		}
 	} catch (error) {
 		refusal = error as Error;
 	}
-	const current = await findWalletByIdFresh(wallet.id);
+	const current = await readCurrentWallet(wallet);
 	if (current && walletVersion(current) > walletVersion(wallet)) {
 		c.header("Retry-After", undefined);
 		judged = await holdOrReject(c, { ...options, wallet: current });
@@ -871,14 +1013,14 @@ async function holdOrReject(
 		// Earlier gates may not have resolved the tier yet; bound it like the rest.
 		const tier = await withTimeout(
 			resolveTier(),
-			RESERVE_TIMEOUT_MS,
+			HOLD_TIMEOUT_MS,
 			"tier lookup",
 		);
 		if (tier.tier <= getSpendHoldMaxTier()) {
 			// A slow price or discount lookup must not hold the request up either.
 			estimateUsd = await withTimeout(
 				options.estimate(),
-				RESERVE_TIMEOUT_MS,
+				HOLD_TIMEOUT_MS,
 				"estimate",
 			);
 			if (estimateUsd === null) {
@@ -893,7 +1035,7 @@ async function holdOrReject(
 					estimateUsd,
 					enforce: mode === "enforce",
 				}),
-				RESERVE_TIMEOUT_MS,
+				HOLD_TIMEOUT_MS,
 				"reservation",
 			);
 		}
