@@ -1146,7 +1146,7 @@ export const apiAuth: ReturnType<typeof instrumentBetterAuth> =
 
 Setting a new password also confirms this email address. It signs out every device and removes the other sign-in methods of the account: passkeys and linked logins such as Google, GitHub or SSO. You have to add them again afterwards: passkeys in the dashboard, linked logins by signing in with one that uses this email address. If your company's SSO does not accept this email address, an administrator first has to add and verify its domain on the SSO connection.
 
-Your API keys stay active. Review them in the dashboard after you sign in.`
+Your API keys stay active. Review them in the dashboard after you sign in. Also review the members of your organization: people who were added before stay members.`
 							: "";
 					const text = `Hey${user.name ? ` ${user.name}` : ""},
 

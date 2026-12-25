@@ -1039,6 +1039,9 @@ describe("sign-in methods after a password reset", () => {
 		expect(text).toContain(removalNotice);
 		expect(text).toContain("add and verify its domain on the SSO connection");
 		expect(text).toContain("Your API keys stay active. Review them");
+		expect(text).toContain(
+			"Also review the members of your organization: people who were added before stay members.",
+		);
 	});
 
 	test.each([{ emailVerified: true }, { status: "deactivated" as const }])(
