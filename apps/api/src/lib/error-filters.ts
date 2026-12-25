@@ -41,6 +41,11 @@ interface IgnoredErrorMatcherTarget {
 	statusCode: number | null;
 }
 
+// The serialized error details without `customerText`, which says what the
+// customer read and is no part of the error. Quotes inside a stored text are
+// escaped, so only the key itself matches.
+const errorDetailsText = sql`regexp_replace(${tables.log.errorDetails}::text, ',"customerText":"[a-z]+"', '')`;
+
 // Builds an OR chain across all stored matchers so expected upstream errors
 // can be treated as non-errors. A substring pattern is matched
 // case-insensitively against the serialized error details JSON (covering
@@ -54,7 +59,7 @@ export function buildIgnoredErrorMatchExpr(
 			const conditions = [];
 			if (matcher.pattern !== null) {
 				conditions.push(
-					sql`${tables.log.errorDetails}::text ILIKE ${`%${escapeLikePattern(matcher.pattern)}%`}`,
+					sql`${errorDetailsText} ILIKE ${`%${escapeLikePattern(matcher.pattern)}%`}`,
 				);
 			}
 			if (matcher.statusCode !== null) {
@@ -81,7 +86,7 @@ export function buildIgnoredErrorsClause(
 // error details JSON, so stealth-provider errors are searchable too.
 export function buildErrorMessageMatchExpr(message: string) {
 	const pattern = `%${escapeLikePattern(message)}%`;
-	return sql`COALESCE(${tables.log.errorDetails}::text ILIKE ${pattern} OR ${tables.log.internalErrorDetails}::text ILIKE ${pattern}, false)`;
+	return sql`COALESCE(${errorDetailsText} ILIKE ${pattern} OR ${tables.log.internalErrorDetails}::text ILIKE ${pattern}, false)`;
 }
 
 export async function listIgnoredErrorMatchers() {

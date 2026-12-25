@@ -9,4 +9,4 @@ export const PLATFORM_PROVIDER_REJECTION_MESSAGE =
  * carries it keeps its status but loses the provider's text.
  */
 export const ACCOUNT_WORDING_PATTERN =
-	/\bapi[ _-]?key\b|\bbilling\b|\bcredit balance\b|\bprojects?\/[\w-]+|\bproject (?:number|id)?\s*[:#]?\s*\d{6,}|\b(?:org|proj)[-_][A-Za-z0-9]{8,}/i;
+	/\bapi[ _-]?key\b|\bbilling\b|\bcredit balance\b|\bprojects?\/[\w-]+|\bproject (?:number|id)?\s*(?:[:#]\s*)?\d{6,}|\b(?:org|proj)[-_][A-Za-z0-9]{8,}/i;
