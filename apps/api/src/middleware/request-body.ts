@@ -22,8 +22,17 @@ export const MAX_BODY_BYTES = 100 * 1024 * 1024;
  */
 export const MAX_BODY_BYTES_SIGNED_OUT = 1024 * 1024;
 
-function bodyTooLarge(maxBytes: number): HTTPException {
-	return new HTTPException(413, {
+/**
+ * Fails the read of a refused body. Better Auth reads the body itself and logs
+ * every error as a server fault, unless its name says that it is an answer.
+ */
+class BodyRefusal extends HTTPException {
+	public override readonly name = "APIError";
+	public readonly statusCode = this.status;
+}
+
+function bodyTooLarge(maxBytes: number): BodyRefusal {
+	return new BodyRefusal(413, {
 		message: `Request body exceeds ${maxBytes} bytes`,
 	});
 }
@@ -121,7 +130,7 @@ export const requestBodyMiddleware: MiddlewareHandler<ServerTypes> = async (
 	const completesNul = type && createNulScanner(type);
 	const reader = raw.body.getReader();
 	let bytes = 0;
-	let refusal: HTTPException | undefined;
+	let refusal: BodyRefusal | undefined;
 	const body = new ReadableStream<Uint8Array>(
 		{
 			async pull(controller) {
@@ -138,7 +147,7 @@ export const requestBodyMiddleware: MiddlewareHandler<ServerTypes> = async (
 				if (bytes > maxBytes) {
 					refusal = bodyTooLarge(maxBytes);
 				} else if (completesNul?.(chunk)) {
-					refusal = new HTTPException(400, { message: NUL_CHARACTER_MESSAGE });
+					refusal = new BodyRefusal(400, { message: NUL_CHARACTER_MESSAGE });
 				}
 				if (refusal) {
 					controller.error(refusal);
