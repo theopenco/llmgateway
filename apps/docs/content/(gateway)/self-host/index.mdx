@@ -335,8 +335,9 @@ them on: an older worker fails batch requests that should wait.
   unverified account created, or only logs them with the key's organization ID,
   once per realtime session.
   A key keeps working when an owner of its organization is verified.
-  A realtime session that is already open ends at its next response, a GPT-Live
-  one within about five seconds.
+  The gateway picks up a changed setting within a minute. From then on an open
+  realtime session ends at its next response, a GPT-Live one within about five
+  seconds.
   Platform secret keys count too: they create no end-user sessions and credit no
   wallets while refused.
 
