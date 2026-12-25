@@ -204,7 +204,7 @@ function audienceHint(audience: Variant[]): string {
 /** Shown while a credential still follows the rule from before the list. */
 const OLD_KIND_RULE_HINT: Record<Variant, string> = {
 	default:
-		"Old rule: also serves enterprise, DevPass and Chat plans, but only where the provider has no other credential for them. Convert it to use the list instead.",
+		"Old rule: also serves enterprise, DevPass and Chat plans, but only where the provider has no other credential for them that allows the model. Convert it to use the list instead.",
 	enterprise:
 		"Old rule: where this credential is switched off or does not allow the model, the provider's other ones serve enterprise plans, but not while it is at a rate limit. Convert it to use the list instead.",
 	plans:

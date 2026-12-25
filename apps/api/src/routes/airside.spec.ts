@@ -633,6 +633,12 @@ describe("airside provider portal", () => {
 					"mistral",
 					"acme-sky",
 					"retired-catalogue",
+					"kinds-alone",
+					"kinds-old",
+					"kinds-stray",
+					"kinds-replaced",
+					"kinds-replaced-list",
+					"kinds-picked",
 				]),
 			);
 		await deleteAll();

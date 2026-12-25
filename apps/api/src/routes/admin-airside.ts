@@ -1179,6 +1179,7 @@ async function promotePendingProviderKey(
 		.select()
 		.from(tables.providerKey)
 		.where(eq(tables.providerKey.id, pendingId))
+		.for("update")
 		.$withCache(false);
 	// A carrier picks no kinds, so its key gets the default of the provider as
 	// it is now. Kinds an admin picked meanwhile stay.
