@@ -82,10 +82,15 @@ import {
 import { assertOrganizationUsable } from "@/lib/organization-access.js";
 import { parseBufferedResponse } from "@/lib/parse-buffered-response.js";
 import { trackPendingWork } from "@/lib/pending-work.js";
-import { providerAccountErrorResponse } from "@/lib/provider-account-errors.js";
+import {
+	PLATFORM_PROVIDER_ERROR_MESSAGE,
+	platformEmbeddedErrorMessage,
+	providerAccountErrorResponse,
+} from "@/lib/provider-account-errors.js";
 import { markRequestLogged } from "@/lib/request-log-context.js";
 import { clientSafetyIdentifierFields } from "@/lib/safety-identifier.js";
 import { assertSpendLimit } from "@/lib/spend-limit.js";
+import { clientFacingUpstreamFailureMessage } from "@/lib/stealth-provider-errors.js";
 import { createCombinedSignal, isTimeoutError } from "@/lib/timeout-config.js";
 import { usageCost } from "@/lib/usage-cost.js";
 import { toHttpsDashScopeResultUrl } from "@/speech/dashscope-result-url.js";
@@ -95,6 +100,7 @@ import {
 	prepareSpeechStream,
 	isNonAudioSpeechResponse,
 	speechPayloadPrefix,
+	SpeechStreamError,
 } from "@/speech/speech-stream.js";
 
 import { RedirectError } from "@llmgateway/actions";
@@ -117,6 +123,7 @@ import {
 	resolveVertexTokenType,
 } from "@llmgateway/models";
 import { getClientIpFromRequest } from "@llmgateway/shared/client-ip";
+import { isOwnMessage } from "@llmgateway/shared/customer-log";
 
 import type { RoutingAttempt } from "@/chat/tools/retry-with-fallback.js";
 import type { ServerTypes } from "@/vars.js";
@@ -1858,9 +1865,14 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 				return c.json(
 					{
 						error: {
-							message: isTimeout
-								? `Upstream provider timeout: ${fetchError.message}`
-								: `Failed to connect to provider: ${fetchError.message}`,
+							message: clientFacingUpstreamFailureMessage(
+								providerId,
+								isTimeout
+									? "Upstream provider timeout"
+									: "Failed to connect to provider",
+								fetchError.message,
+								credentialSource,
+							),
 							type: isTimeout ? "upstream_timeout" : "upstream_error",
 							param: null,
 							code: isTimeout ? "timeout" : "fetch_failed",
@@ -2269,10 +2281,25 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 						"x-request-id": requestId,
 					});
 				} catch (error) {
+					const { message } = toError(error);
+					const providerError =
+						error instanceof SpeechStreamError
+							? error.providerError
+							: undefined;
 					return c.json(
 						{
 							error: {
-								message: toError(error).message,
+								message:
+									credentialSource === "byok" || isOwnMessage(502, message)
+										? message
+										: providerError
+											? (platformEmbeddedErrorMessage({
+													provider: providerId,
+													error: providerError,
+													responseText: JSON.stringify(providerError),
+													credentialSource,
+												}) ?? message)
+											: PLATFORM_PROVIDER_ERROR_MESSAGE,
 								type: "upstream_error",
 								param: null,
 								code: "no_audio",
@@ -2529,8 +2556,21 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 							error: {
 								message:
 									downloadError !== null
-										? `Failed to download synthesized audio: ${downloadError}`
-										: (dashScopeJson.message ??
+										? clientFacingUpstreamFailureMessage(
+												providerId,
+												"Failed to download synthesized audio",
+												downloadError,
+												credentialSource,
+											)
+										: ((dashScopeJson.message
+												? platformEmbeddedErrorMessage({
+														provider: providerId,
+														error: { ...dashScopeJson },
+														responseText: upstreamText,
+														credentialSource,
+													})
+												: null) ??
+											dashScopeJson.message ??
 											"The model did not return any audio. The content may have been filtered."),
 								type: redirectBlocked ? "client_error" : "upstream_error",
 								param: null,

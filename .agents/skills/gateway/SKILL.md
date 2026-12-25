@@ -113,8 +113,17 @@ provider's text. Real client errors pass through, as does a 403 for a raw voice
 id the customer sent. `Retry-After` on the 502 means throttled: the batch worker
 requeues without counting the attempt, so keep it off other 502s.
 `x-should-retry: false` stops pointless SDK retries. New endpoints call the
-helper the same way. Not yet aligned: chat, which still returns the provider's
-text on platform keys.
+helper the same way.
+
+Chat keeps its own statuses and hides the same texts: HTTP errors take
+`platformErrorMessage`, errors inside a stream `streamErrorBody` (same file).
+Both need the customer's own body as `request`: a wording the provider quotes
+from it, such as a tool field `billing`, does not count (`namesAccount`). A
+refused request keeps its `code`, `param` and `details.error_code`
+(`hiddenErrorFields`).
+Network errors on every endpoint take `clientFacingUpstreamFailureMessage`. A
+message the gateway writes itself stays readable only if `customer-log.ts` in
+`packages/shared` lists it.
 
 `/v1/videos` does the same once key rotation and provider fallback are
 exhausted. `fetchUpstreamJson` throws `UpstreamVideoError` with the upstream
