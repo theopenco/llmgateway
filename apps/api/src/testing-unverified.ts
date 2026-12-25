@@ -119,14 +119,22 @@ export async function signInWithGoogle(
 	});
 }
 
+const cookiesOf = (response: Response) =>
+	response.headers
+		.getSetCookie()
+		.map((cookie) => cookie.split(";")[0])
+		.join("; ");
+
 /**
- * Signs in through a company's own identity provider. Its answers are ours
- * here; the plugin, the account it creates and the join are real.
+ * Returns from a company's own identity provider. Its answers are ours here;
+ * the plugin, the account it creates and the join are real. `sharedPath` uses
+ * the callback address that does not name the connection.
  */
-export async function signInThroughCompany(
+export async function returnFromCompany(
 	address: string,
 	organizationId: string,
-): Promise<{ Cookie: string }> {
+	{ sharedPath = false } = {},
+): Promise<Response> {
 	const providerId = `${organizationId}-sso`;
 	const issuer = "https://idp.example.com";
 	await db
@@ -176,19 +184,21 @@ export async function signInThroughCompany(
 		expect(start.status).toBe(200);
 		const { url } = (await start.json()) as { url: string };
 		const state = new URL(url).searchParams.get("state")!;
-		const cookieOf = (response: Response) =>
-			response.headers
-				.getSetCookie()
-				.map((cookie) => cookie.split(";")[0])
-				.join("; ");
-		const callback = await app.request(
-			`/auth/sso/callback/${providerId}?code=test&state=${state}`,
-			{ headers: { Cookie: cookieOf(start) } },
-		);
-		const Cookie = cookieOf(callback);
-		expect(Cookie).toContain("session_token");
-		return { Cookie };
+		const path = `/auth/sso/callback${sharedPath ? "" : `/${providerId}`}`;
+		return await app.request(`${path}?code=test&state=${state}`, {
+			headers: { Cookie: cookiesOf(start) },
+		});
 	} finally {
 		idp.mockRestore();
 	}
+}
+
+/** Signs in through a company's own identity provider. */
+export async function signInThroughCompany(
+	address: string,
+	organizationId: string,
+): Promise<{ Cookie: string }> {
+	const Cookie = cookiesOf(await returnFromCompany(address, organizationId));
+	expect(Cookie).toContain("session_token");
+	return { Cookie };
 }
