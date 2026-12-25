@@ -1,5 +1,7 @@
 import { redactedProviderErrorText } from "@/lib/stealth-provider-errors.js";
 
+import { ResponseTooLargeError } from "@llmgateway/shared/limit-response";
+
 import { extractErrorCause } from "./extract-error-cause.js";
 import { parseTrailingUpstreamError } from "./parse-trailing-upstream-error.js";
 
@@ -142,13 +144,16 @@ function safeStringifyError(error: unknown): string {
 /**
  * True when the failure is an expected upstream-side socket close (the provider
  * or client closed the connection mid-request, e.g. undici's
- * "terminated: other side closed" / ECONNRESET), rather than a gateway bug.
- * Callers use this to log such disconnects at warn severity instead of raising
- * server-error alerts.
+ * "terminated: other side closed" / ECONNRESET) or an answer cut off for its
+ * size, rather than a gateway bug. Callers use this to log such disconnects at
+ * warn severity instead of raising server-error alerts.
  */
 export function isUpstreamTermination(error: unknown): boolean {
 	if (!(error instanceof Error)) {
 		return false;
+	}
+	if (error instanceof ResponseTooLargeError) {
+		return true;
 	}
 
 	const normalizedMessage = error.message.trim().toLowerCase();
@@ -206,7 +211,9 @@ export function normalizeStreamingError(
 		: "Streaming Read Error";
 	const message = terminated
 		? (trailingMessage ??
-			"Upstream stream terminated unexpectedly before completion")
+			(error instanceof ResponseTooLargeError
+				? rawMessage
+				: "Upstream stream terminated unexpectedly before completion"))
 		: `Streaming error: ${rawMessage}`;
 	const responseText = cause ? `${rawMessage} | cause: ${cause}` : rawMessage;
 

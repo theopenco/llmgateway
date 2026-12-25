@@ -2206,12 +2206,18 @@ describe("return of a removed member", () => {
 			async () =>
 				await asOwner("PATCH", `/admin/organizations/${ORG_ID}/status`, {
 					status: "deleted",
+					category: "other",
+					internalComment: "Test",
 				}),
 		],
 		[
 			"an admin's block",
 			async () =>
-				await asOwner("POST", `/admin/organizations/${ORG_ID}/block`, {}),
+				await asOwner("POST", `/admin/organizations/${ORG_ID}/block`, {
+					category: "other",
+					internalComment: "Test",
+					reason: "Activity that violates our Terms of Use",
+				}),
 		],
 		[
 			"an admin's block of its only member",
@@ -2229,7 +2235,11 @@ describe("return of a removed member", () => {
 				return await asOwner(
 					"POST",
 					"/admin/organizations/removal-blocked/block",
-					{},
+					{
+						category: "other",
+						internalComment: "Test",
+						reason: "Activity that violates our Terms of Use",
+					},
 				);
 			},
 		],

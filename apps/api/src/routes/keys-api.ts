@@ -1769,9 +1769,9 @@ interface MutableApiKeyAccess {
 
 /**
  * Load the keys a user can reach (RBAC-aware project access) together with the
- * permission to change them. Shared by the single and bulk mutation routes so
- * both apply the same rules. Keys outside the user's projects and deleted keys
- * are omitted.
+ * permission to change them. Shared by the routes that change a key and the one
+ * that reads its IAM rules, so all apply the same rules. Keys outside the
+ * user's projects and deleted keys are omitted.
  */
 async function loadMutableApiKeys(
 	userId: string,
@@ -2997,31 +2997,12 @@ keysApi.openapi(listIamRules, async (c) => {
 
 	const { id } = c.req.param();
 
-	const projectIds = await getUserProjectIds(user.id);
-
-	const apiKey = await db.query.apiKey.findFirst({
-		where: {
-			id: {
-				eq: id,
-			},
-			projectId: {
-				in: projectIds,
-			},
-		},
-		with: {
-			project: true,
-		},
-	});
-
-	if (!apiKey) {
+	// Developers only see their own keys, so a teammate's key answers exactly
+	// like a missing one.
+	const access = (await loadMutableApiKeys(user.id, [id])).get(id);
+	if (!access?.canMutate) {
 		throw new HTTPException(404, {
 			message: "API key not found",
-		});
-	}
-
-	if (!apiKey.project) {
-		throw new HTTPException(404, {
-			message: "Project not found for API key",
 		});
 	}
 

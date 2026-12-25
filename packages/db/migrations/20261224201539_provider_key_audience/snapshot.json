@@ -1,0 +1,49 @@
+{
+  "type": "diff",
+  "version": "9",
+  "dialect": "postgres",
+  "id": "f876dff3-b96a-492c-b718-70117c03c77e",
+  "prevIds": [
+    "ba3a6997-e38a-4cd8-a414-d9ae518b4d71",
+    "36342296-7c3b-4d00-b735-ffa0d3ae93bc",
+    "b960e886-6ded-4b72-b23b-59efaabeefa5"
+  ],
+  "footprints": [
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "provider_key",
+        "audience"
+      ],
+      "writes": [
+        "s|col|public.provider_key.audience",
+        "n|col|public.provider_key.audience",
+        "e|col|public.provider_key.audience"
+      ],
+      "reads": [
+        "n|tbl|public.provider_key",
+        "n|sch|public"
+      ]
+    }
+  ],
+  "deltas": [
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "provider_key",
+        "name": "audience",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 1,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    }
+  ]
+}

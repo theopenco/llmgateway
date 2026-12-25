@@ -622,6 +622,34 @@ describe("videos", () => {
 			);
 		});
 
+		test("keeps an enterprise organization off a credential that excludes it", async () => {
+			await harness.setProjectMode("credits");
+			await harness.setOrganizationPlan("enterprise");
+			await cdb
+				.insert(tables.providerKey)
+				.values(managedAtlasKey("atlas-default", 0));
+			const draft = await submit({ prompt, draft: true });
+			setMockVideoStatus(draft.upstreamId, "completed");
+			await processPendingVideoJobs();
+			await cdb
+				.update(tables.providerKey)
+				.set({ audience: ["default", "plans"] })
+				.where(eq(tables.providerKey.id, "atlas-default"));
+
+			for (const body of [{ prompt }, { draft_id: draft.id }]) {
+				const { status } = await request(body);
+				expect(status).toBeGreaterThanOrEqual(400);
+				expect(status).not.toBe(429);
+			}
+			expect(getMockVideos()).toHaveLength(1);
+
+			await harness.setOrganizationPlan("pro");
+			await clearCache();
+			expect((await submit({ prompt })).managedProviderKeyId).toBe(
+				"atlas-default",
+			);
+		});
+
 		test.each([false, true])(
 			"requires a successful check under the current blocking policy to reuse a Kling frame draft (logged=%s)",
 			async (logged) => {

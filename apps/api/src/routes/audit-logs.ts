@@ -16,6 +16,7 @@ import {
 	auditLogActions,
 	auditLogResourceTypes,
 } from "@llmgateway/db";
+import { customerAuditMetadata } from "@llmgateway/shared/account-block";
 import { hasOrganizationEnterpriseFeature } from "@llmgateway/shared/enterprise-license";
 
 import type { ServerTypes } from "@/vars.js";
@@ -257,7 +258,7 @@ auditLogs.openapi(getAuditLogs, async (c) => {
 		action: log.action,
 		resourceType: log.resourceType,
 		resourceId: log.resourceId,
-		metadata: log.metadata,
+		metadata: customerAuditMetadata(log.metadata),
 		user: log.userEmail
 			? {
 					id: log.userId,

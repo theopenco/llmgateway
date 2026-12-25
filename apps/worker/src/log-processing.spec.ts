@@ -8,8 +8,10 @@ import {
 	describe,
 	expect,
 	test,
+	vi,
 } from "vitest";
 
+import { changeWalletHolds, holdUnbilledCost } from "@llmgateway/actions";
 import { CREDIT_CHANGES_CHANNEL, redisClient } from "@llmgateway/cache";
 import {
 	cdb,
@@ -17,6 +19,7 @@ import {
 	isNull,
 	db,
 	organizationCacheTag,
+	sql,
 	tables,
 	log,
 	organization,
@@ -28,6 +31,10 @@ import {
 	getDevPlanDailyLimit,
 	getDevPlanPremiumWeeklyLimit,
 	LOUNGE_SOURCE,
+	spendDailyKey,
+	spendHoldKey,
+	spendMonthlyKey,
+	walletHoldKey,
 } from "@llmgateway/shared";
 import { BATCH_SOURCE } from "@llmgateway/shared/batch";
 
@@ -173,6 +180,407 @@ describe("Log Processing", () => {
 			expect(processedLog).toBeTruthy();
 			expect(processedLog!.processedAt).toBeTruthy();
 			expect(processedLog!.processedAt).toBeInstanceOf(Date);
+		});
+
+		describe("end-user wallets", () => {
+			const VIDEO = "google-vertex/veo-3.1-generate-preview";
+			const PREMIUM = "anthropic/claude-fable-5";
+			const addUsage = async (
+				balance: string,
+				costs: number[],
+				models: string[] = [],
+			) => {
+				const owner = { organizationId: testOrg.id, projectId: testProject.id };
+				const [customer] = await db
+					.insert(tables.endCustomer)
+					.values({ ...owner, externalId: randomUUID() })
+					.returning();
+				const [wallet] = await db
+					.insert(tables.wallet)
+					.values({ ...owner, endCustomerId: customer.id, balance })
+					.returning();
+				await db.insert(log).values(
+					costs.map((cost, index) => ({
+						...owner,
+						requestId: randomUUID(),
+						apiKeyId: testApiKey.id,
+						endCustomerWalletId: wallet.id,
+						cost,
+						usedMode: "credits" as const,
+						duration: 1,
+						requestedModel: "veo-3.1-generate-preview",
+						requestedProvider: "google-vertex",
+						usedModel: models[index] ?? VIDEO,
+						usedProvider: "google-vertex",
+						responseSize: 0,
+						mode: "credits" as const,
+					})),
+				);
+				return wallet;
+			};
+
+			const billWallet = async (balance: string, costs: number[]) => {
+				const wallet = await addUsage(balance, costs);
+				await batchProcessLogs();
+
+				const [updated] = await db
+					.select()
+					.from(tables.wallet)
+					.where(eq(tables.wallet.id, wallet.id));
+				const [org] = await db
+					.select()
+					.from(organization)
+					.where(eq(organization.id, testOrg.id));
+				const ledger = await db
+					.select()
+					.from(tables.walletLedger)
+					.where(eq(tables.walletLedger.walletId, wallet.id));
+				return {
+					balance: Number(updated.balance),
+					credits: Number(org.credits),
+					ledger: ledger.map((row) => [
+						row.type,
+						Number(row.amount),
+						Number(row.balanceAfter),
+					]),
+				};
+			};
+
+			const waitForLockWait = async () =>
+				await vi.waitFor(async () => {
+					const waiting = await db
+						.select({ pid: sql`pid` })
+						.from(sql`pg_stat_activity`)
+						.where(
+							sql`datname = current_database() and wait_event_type = 'Lock'`,
+						);
+					expect(waiting.length).toBeGreaterThan(0);
+				});
+
+			test("locks the organization before the wallet", async () => {
+				await addUsage("5", [1]);
+				let billing: Promise<unknown> = Promise.resolve();
+				await db.transaction(async (tx) => {
+					await tx
+						.select({ id: organization.id })
+						.from(organization)
+						.where(eq(organization.id, testOrg.id))
+						.for("no key update");
+					billing = batchProcessLogs();
+					await waitForLockWait();
+					const free = await db
+						.select({ id: tables.wallet.id })
+						.from(tables.wallet)
+						.where(eq(tables.wallet.organizationId, testOrg.id))
+						.for("update", { skipLocked: true });
+					expect(free).toHaveLength(1);
+				});
+				await billing;
+			});
+
+			test("others can add rows for the organization and wallet meanwhile", async () => {
+				// Billed first; the batch then waits for the other wallet.
+				const billed = await addUsage("5", [1]);
+				const wallet = await addUsage("5", [1]);
+				let billing: Promise<unknown> = Promise.resolve();
+				await db.transaction(async (tx) => {
+					await tx
+						.select({ id: tables.wallet.id })
+						.from(tables.wallet)
+						.where(eq(tables.wallet.id, wallet.id))
+						.for("update");
+					billing = batchProcessLogs();
+					await waitForLockWait();
+					await db.transaction(async (other) => {
+						await other.execute(sql`set local lock_timeout = '500ms'`);
+						await other.insert(tables.endCustomer).values({
+							organizationId: testOrg.id,
+							projectId: testProject.id,
+							externalId: randomUUID(),
+						});
+						const owner = {
+							organizationId: testOrg.id,
+							projectId: testProject.id,
+						};
+						await other.insert(tables.endUserSession).values({
+							...owner,
+							endCustomerId: billed.endCustomerId,
+							walletId: billed.id,
+							createdBy: testApiKey.createdBy,
+							tokenHash: randomUUID(),
+							expiresAt: new Date(Date.now() + 60_000),
+						});
+						await other.insert(tables.videoJob).values({
+							...owner,
+							apiKeyId: testApiKey.id,
+							endCustomerWalletId: billed.id,
+							requestId: randomUUID(),
+							mode: "credits",
+							usedMode: "credits",
+							model: "veo-3.1-generate-preview",
+							usedProvider: "google-vertex",
+							usedModel: "veo-3.1-generate-preview",
+							upstreamId: randomUUID(),
+							prompt: "A quiet lake",
+						});
+					});
+				});
+				await billing;
+				const [paid] = await db
+					.select({ balance: tables.wallet.balance })
+					.from(tables.wallet)
+					.where(eq(tables.wallet.id, billed.id));
+				expect(Number(paid.balance)).toBe(4);
+			});
+
+			test("a wallet pays for what its balance covers", async () => {
+				expect(await billWallet("5", [1, 1.5])).toEqual({
+					balance: 2.5,
+					credits: 100,
+					ledger: [["usage_debit", -2.5, 2.5]],
+				});
+			});
+
+			test("the organization pays the part a wallet cannot cover", async () => {
+				expect(await billWallet("1", [3.2, 0.8])).toEqual({
+					balance: 0,
+					credits: 97,
+					ledger: [["usage_debit", -1, 0]],
+				});
+			});
+
+			describe("of a DevPass organization", () => {
+				const bill = async (
+					balance: string,
+					usage: [string, number][],
+					plan: Partial<typeof organization.$inferInsert> = {},
+				) => {
+					await db
+						.update(organization)
+						.set({
+							kind: "devpass",
+							devPlan: "pro",
+							devPlanCreditsLimit: "158",
+							devPlanCreditsUsed: "50",
+							devPlanPremiumCreditsUsed: "0",
+							devPlanPremiumWeekStart: new Date(),
+							...plan,
+						})
+						.where(eq(organization.id, testOrg.id));
+					await addUsage(
+						balance,
+						usage.map(([, cost]) => cost),
+						usage.map(([model]) => model),
+					);
+					await batchProcessLogs();
+					const org = await db.query.organization.findFirst({
+						where: { id: { eq: testOrg.id } },
+					});
+					return {
+						plan: Number(org!.devPlanCreditsUsed) - 50,
+						premium: Number(org!.devPlanPremiumCreditsUsed),
+						credits: Number(org!.credits),
+					};
+				};
+
+				test.each<[string, string, [string, number][], number, number]>([
+					["premium usage", "1", [[PREMIUM, 3]], 2, 2],
+					["other usage", "1", [[VIDEO, 3]], 2, 0],
+					[
+						"both, the premium part first from the wallet",
+						"1",
+						[
+							[VIDEO, 2],
+							[PREMIUM, 3],
+							[PREMIUM, 0.5],
+						],
+						4.5,
+						2.5,
+					],
+					[
+						"both, with the premium part covered",
+						"4",
+						[
+							[PREMIUM, 3],
+							[VIDEO, 2],
+						],
+						1,
+						0,
+					],
+					["nothing", "5", [[PREMIUM, 3]], 0, 0],
+				])(
+					"counts a shortfall from %s towards the premium allowance",
+					async (_, balance, usage, planCost, premium) => {
+						const billed = await bill(balance, usage);
+						expect(billed.plan).toBeCloseTo(planCost, 6);
+						expect(billed.premium).toBeCloseTo(premium, 6);
+						expect(billed.credits).toBe(100);
+					},
+				);
+
+				test("charges a premium shortfall past the allowance to the credits", async () => {
+					const premium = getDevPlanPremiumWeeklyLimit("pro");
+					const billed = await bill("1", [[PREMIUM, 3]], {
+						devPlanPremiumCreditsUsed: premium.toString(),
+						devPlanPaygEnabled: true,
+					});
+					expect(billed).toEqual({ plan: 0, premium, credits: 98 });
+				});
+
+				test.each<[string, [string, number][], number]>([
+					["premium usage", [[PREMIUM, 3]], 1.5],
+					// The other usage is what the chat plan pays for first.
+					[
+						"both",
+						[
+							[PREMIUM, 2.2],
+							[VIDEO, 0.8],
+						],
+						1.2,
+					],
+				])(
+					"does not count %s that the chat plan paid for as the dev plan's",
+					async (_, usage, premium) => {
+						// $1 left in the dev plan and $0.50 in the chat plan.
+						const billed = await bill("1", usage, {
+							devPlanCreditsUsed: "157",
+							chatPlan: "plus",
+							chatPlanCreditsLimit: "19",
+							chatPlanCreditsUsed: "18.5",
+						});
+						expect(billed.plan - 107).toBeCloseTo(1.5, 6);
+						expect(billed.premium).toBeCloseTo(premium, 6);
+						expect(billed.credits).toBe(100);
+					},
+				);
+			});
+
+			describe("in the spend counters of the organization", () => {
+				const read = async () => ({
+					day: Number(
+						await redisClient.get(spendDailyKey(testOrg.id, Date.now())),
+					),
+					month: Number(
+						await redisClient.get(spendMonthlyKey(testOrg.id, Date.now())),
+					),
+				});
+				const holds = async (walletId: string) =>
+					[
+						...(await redisClient.hkeys(walletHoldKey(walletId))),
+						...(await redisClient.hkeys(spendHoldKey(testOrg.id))),
+					].filter((field) => field !== "balance");
+				/** What the gateway leaves for every finished request. */
+				const holdRows = async (walletId: string, balance: string) => {
+					const rows = await db
+						.select({ id: log.id, cost: log.cost })
+						.from(log)
+						.where(eq(log.endCustomerWalletId, walletId));
+					const owner = { walletId, organizationId: testOrg.id };
+					await changeWalletHolds(owner, {
+						wallet: { balance, updatedAt: new Date(1) },
+					});
+					for (const row of rows) {
+						await holdUnbilledCost(owner, row.id, row.cost ?? 0);
+					}
+				};
+
+				beforeEach(() => vi.stubEnv("GATEWAY_SPEND_CAPS_ENABLED", "true"));
+				afterEach(() => vi.unstubAllEnvs());
+
+				test("a shortfall counts once and ends the holds", async () => {
+					const before = await read();
+					const wallet = await addUsage("1", [3.2, 0.8]);
+					const covered = await addUsage("5", [2]);
+					await holdRows(wallet.id, "1");
+					expect(await holds(wallet.id)).toHaveLength(3);
+
+					await batchProcessLogs();
+					await batchProcessLogs();
+					const after = await read();
+					expect(after.day - before.day).toBeCloseTo(3, 6);
+					expect(after.month - before.month).toBeCloseTo(3, 6);
+					expect(await holds(wallet.id)).toEqual([]);
+					expect(
+						Object.values(await redisClient.hgetall(walletHoldKey(covered.id))),
+					).toEqual([expect.stringMatching(/^3000000[|]/)]);
+				});
+
+				test.each(["caps switched off", "an enterprise plan"])(
+					"nothing is counted or kept with %s",
+					async (reason) => {
+						if (reason === "caps switched off") {
+							vi.stubEnv("GATEWAY_SPEND_CAPS_ENABLED", "false");
+						} else {
+							await db
+								.update(organization)
+								.set({ plan: "enterprise" })
+								.where(eq(organization.id, testOrg.id));
+						}
+						const before = await read();
+						const wallet = await addUsage("1", [3]);
+						await batchProcessLogs();
+						expect(await read()).toEqual(before);
+						expect(await redisClient.exists(walletHoldKey(wallet.id))).toBe(0);
+					},
+				);
+
+				test("an empty wallet replaces an older balance", async () => {
+					const wallet = await addUsage("0", [3]);
+					await holdRows(wallet.id, "5");
+					await batchProcessLogs();
+					expect(
+						await redisClient.hget(walletHoldKey(wallet.id), "balance"),
+					).toMatch(/^0[|]/);
+				});
+
+				test("a batch that fails and runs again counts it once", async () => {
+					const before = await read();
+					const wallet = await addUsage("1", [4]);
+					await holdRows(wallet.id, "1");
+					const transaction = db.transaction.bind(db);
+					const failed = vi.fn();
+					const start = vi.spyOn(db, "transaction");
+					// The first one takes the lock, the second one bills.
+					start.mockImplementationOnce(transaction).mockImplementationOnce(
+						async (run) =>
+							await transaction(async (tx) => {
+								await run(tx);
+								failed(
+									await tx.query.wallet.findFirst({
+										where: { id: { eq: wallet.id } },
+										columns: { balance: true },
+									}),
+								);
+								throw new Error("Rolled back");
+							}),
+					);
+					expect(await batchProcessLogs()).toBe(0);
+					start.mockRestore();
+					const [[debited]] = failed.mock.calls;
+					expect(Number(debited.balance)).toBe(0);
+					const stored = await db.query.wallet.findFirst({
+						where: { id: { eq: wallet.id } },
+					});
+					expect(Number(stored?.balance)).toBe(1);
+					expect(await read()).toEqual(before);
+					expect(await holds(wallet.id)).toHaveLength(2);
+
+					await batchProcessLogs();
+					expect((await read()).day - before.day).toBeCloseTo(3, 6);
+					expect(await holds(wallet.id)).toEqual([]);
+				});
+			});
+
+			test.each(["0", "-2"])(
+				"the organization pays while the balance is %s",
+				async (balance) => {
+					expect(await billWallet(balance, [3])).toEqual({
+						balance: Number(balance),
+						credits: 97,
+						ledger: [],
+					});
+				},
+			);
 		});
 
 		test("should deduct credits from organization for credit mode logs", async () => {

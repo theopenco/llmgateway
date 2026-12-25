@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 
 import { redactedProviderErrorText } from "@/lib/stealth-provider-errors.js";
 
+import { ResponseTooLargeError } from "@llmgateway/shared/limit-response";
+
 import {
 	isUpstreamTermination,
 	normalizeStreamingError,
@@ -330,6 +332,19 @@ describe("isUpstreamTermination", () => {
 		expect(
 			isUpstreamTermination(new Error("fetch failed", { cause: reset })),
 		).toBe(true);
+	});
+
+	it("detects an answer cut off for its size and says so", () => {
+		const error = new ResponseTooLargeError(128 * 1024 * 1024);
+		expect(isUpstreamTermination(error)).toBe(true);
+		const { client } = normalizeStreamingError({
+			error,
+			provider: "custom",
+			model: "tenant-model",
+			phase: "upstream_read",
+		});
+		expect(client.message).toBe("Response body is larger than 128 MB");
+		expect(client.details.statusCode).toBe(502);
 	});
 
 	it("does not flag genuine gateway-side errors", () => {

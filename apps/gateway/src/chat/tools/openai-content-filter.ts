@@ -600,12 +600,14 @@ function createFailedOpenAIContentFilterResult(
  * Whether a moderation call could be made at all. Lets deployments without an
  * OpenAI credential skip the tiered filter instead of failing open per request.
  */
-export async function hasOpenAIContentFilterCredential(): Promise<boolean> {
+export async function hasOpenAIContentFilterCredential(
+	organizationId: string,
+): Promise<boolean> {
 	// EU mode: OpenAI moderation runs outside the EU.
 	if (isEuGatewayMode()) {
 		return false;
 	}
-	return await hasContentFilterCredential("openai");
+	return await hasContentFilterCredential("openai", organizationId);
 }
 
 /**
@@ -630,6 +632,7 @@ async function runOpenAIContentFilterRequest(
 	const spreadKeys = await isModerationKeySpreadEnabled();
 	let credential = await resolveOpenAIModerationCredential(
 		spreadKeys,
+		context.organizationId,
 		new Set(),
 	);
 	for (let attempt = 1; ; attempt++) {
@@ -736,7 +739,11 @@ async function resolveRetryCredential(
 	signal: AbortSignal,
 ): Promise<ContentFilterCredential | undefined> {
 	try {
-		return await resolveOpenAIModerationCredential(spreadKeys, avoidIds);
+		return await resolveOpenAIModerationCredential(
+			spreadKeys,
+			context.organizationId,
+			avoidIds,
+		);
 	} catch (error) {
 		if (signal.aborted || isCancellationError(error)) {
 			throw error;
@@ -758,12 +765,14 @@ async function resolveRetryCredential(
  */
 async function resolveOpenAIModerationCredential(
 	spreadKeys: boolean,
+	organizationId: string,
 	avoidIds: ReadonlySet<string>,
 ): Promise<ContentFilterCredential> {
 	return await resolveContentFilterCredential(
 		"openai",
 		OPENAI_MODERATION_PATH,
 		OPENAI_MODERATION_MODEL,
+		organizationId,
 		avoidIds,
 		spreadKeys ? { spreadPastIds: getRateLimitedModerationKeyIds() } : {},
 	);
