@@ -122,6 +122,7 @@ Token counts the provider reported are used as they are. If it reported none bef
 
 - What that turn left in the provider's prompt cache costs the cached input price. The rest is new input.
 - Without an earlier turn, or once the provider's cache has expired, the whole prompt is new input.
+- A canceled turn counts as an earlier turn too, so canceling the same prompt again is not charged in full again. Requests with web search are the exception.
 - New input costs the cache write price where the request makes the provider write a cache, else the input price.
 
 For this, the gateway keeps the token counts of a turn, never its text, for as long as the provider keeps its cache: 5 to 60 minutes.

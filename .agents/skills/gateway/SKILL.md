@@ -148,7 +148,9 @@ conversation's last reported turn, kept in Redis as counts (`prompt_usage:*`).
 The invariants, tested in `test-utils/canceled-request-cost.ts` per endpoint: a
 canceled request never costs more than the same request completed when a turn is
 remembered, never 0 once the provider was called, and is one log row. Its
-`estimatedCost` is false only when the provider counted everything.
+`estimatedCost` is false only when the provider counted everything. Every
+completed request hashes its whole prompt for this, through `digestMessage`: it
+gives the event loop back after a millisecond and only samples images and files.
 
 `abandonedResponseMiddleware` cancels the body of a response whose client is
 gone, so that its writer finishes. It has to stay the outermost middleware.

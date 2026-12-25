@@ -388,6 +388,27 @@ export function describeCanceledRequestCost(path: Path) {
 				);
 			});
 
+			test("the same first turn canceled again is charged as cached", async () => {
+				const first = await cancel(opening, "opening");
+				expect(first).toMatchObject({
+					promptTokens: "8000",
+					cachedTokens: null,
+					cacheWriteTokens: "8000",
+				});
+				const repeat = await cancel(opening, "opening");
+				expect(repeat).toMatchObject({
+					promptTokens: "8000",
+					cachedTokens: "8000",
+					cacheWriteTokens: null,
+					estimatedCost: true,
+				});
+				expect(repeat.cost!).toBeGreaterThan(0);
+				expect(repeat.cost!).toBeLessThan(first.cost! / 5);
+				// A turn the provider counts costs what it always does.
+				const log = await complete(opening, FIRST_USAGE);
+				expect(log).toMatchObject({ cost: 0.030095, estimatedCost: false });
+			});
+
 			test("another session is not used", async () => {
 				await complete({ ...opening, session: "one" }, FIRST_USAGE);
 				expect(
@@ -622,7 +643,10 @@ export function describeCanceledRequestCost(path: Path) {
 				async () => {
 					const extra = { service_tier: "flex" };
 					const flex = await cancel({ ...call, extra }, "request");
-					const standard = await cancel(call, "request");
+					const standard = await cancel(
+						{ ...call, session: "other" },
+						"request",
+					);
 					expect(flex.promptTokens).toBe(standard.promptTokens);
 					expect(flex.cost).toBeCloseTo(standard.cost! / 2, 10);
 				},

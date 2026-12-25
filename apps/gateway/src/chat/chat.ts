@@ -8203,6 +8203,7 @@ chat.openapi(completions, async (c) => {
 			{ messages, tools },
 			requestBody,
 			explicitCacheUsed,
+			!!webSearchTool,
 		);
 	// A canceled request may end before the provider names the tier it serves.
 	// Flex is the cheaper one, so it is assumed when it was asked for.

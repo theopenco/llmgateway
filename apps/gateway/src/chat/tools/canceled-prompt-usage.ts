@@ -9,6 +9,13 @@ import {
 import { estimateChatMessageTokens } from "@llmgateway/shared";
 import { getApiKeyHashSecret } from "@llmgateway/shared/api-key-hash";
 
+import {
+	createPause,
+	digestMessage,
+	type Pause,
+	withoutMarkers,
+} from "./prompt-digest.js";
+
 import type { CompletionsRequest } from "@/chat/schemas/completions.js";
 
 // A canceled request usually ends before the provider reports its usage. Its
@@ -38,11 +45,6 @@ const MARKED_CACHE_PROVIDERS = new Set([
 /** With its value: a tool can have a parameter of the same name. */
 const CACHE_MARKER =
 	/"(?:cache_control|cachePoint)":\{[^{}]*"type":"(?:ephemeral|default)"[^{}]*\}|"prompt_cache_breakpoint":\{"mode":"explicit"\}/g;
-const MARKER_FIELDS = new Set([
-	"cache_control",
-	"tool_result_cache_control",
-	"prompt_cache_breakpoint",
-]);
 
 const toTokens = (chars: number) => Math.round(chars / 4);
 
@@ -82,7 +84,7 @@ interface Turn {
 }
 
 interface Boundary {
-	key: string;
+	digest: string;
 	/** Text up to here, in characters. */
 	chars: number;
 	/** Whether text is all there is up to here. */
@@ -115,39 +117,26 @@ function isTextOnly({ content }: Message): boolean {
 	);
 }
 
-const withoutMarkers = (key: string, value: unknown) =>
-	MARKER_FIELDS.has(key) ? undefined : value;
-
-/**
- * The same for a message whose cache markers moved on to a later one. Its texts
- * may have been sent apart only to mark the last, so they count as one.
- */
-function serializeMessage(message: Message): string {
-	const { content } = message;
-	const parts: unknown[] = [];
-	let text: string | null = null;
-	for (const part of Array.isArray(content) ? content : [content ?? ""]) {
-		if (typeof part === "string") {
-			text = (text ?? "") + part;
-		} else if (part.type === "text") {
-			text = (text ?? "") + part.text;
-		} else {
-			parts.push(text, part);
-			text = null;
-		}
+/** One boundary per message: the prompt up to and including it. */
+async function promptBoundaries(
+	{ messages, tools }: Prompt,
+	pause: Pause,
+): Promise<Boundary[]> {
+	const toolText = tools?.length ? JSON.stringify(tools, withoutMarkers) : "";
+	let digest = createHash("sha256").update(toolText).digest("hex");
+	let chars = toolText.length;
+	let textOnly = true;
+	const boundaries: Boundary[] = [];
+	for (const message of messages) {
+		digest = await digestMessage(digest, message, pause);
+		chars += messageChars(message);
+		textOnly &&= isTextOnly(message);
+		boundaries.push({ digest, chars, textOnly });
 	}
-	return JSON.stringify(
-		{ ...message, content: [...parts, text] },
-		withoutMarkers,
-	);
+	return boundaries;
 }
 
-/** One boundary per message: the prompt up to and including it. */
-function promptBoundaries(
-	scope: PromptUsageScope,
-	{ messages, tools }: Prompt,
-): Boundary[] {
-	const secret = getApiKeyHashSecret();
+function redisKey(scope: PromptUsageScope, { digest }: Boundary): string {
 	const owner = JSON.stringify([
 		scope.organizationId,
 		scope.providerKeyId ?? null,
@@ -156,32 +145,14 @@ function promptBoundaries(
 		scope.region ?? null,
 		scope.model,
 	]);
-	const toolText = tools?.length ? JSON.stringify(tools, withoutMarkers) : "";
-	let digest = createHash("sha256").update(toolText).digest("hex");
-	let chars = toolText.length;
-	let textOnly = true;
-	const firstKey = messages.length - 1 - MAX_NEW_MESSAGES;
-	return messages.map((message, index) => {
-		digest = createHash("sha256")
+	return (
+		KEY_PREFIX +
+		createHmac("sha256", getApiKeyHashSecret())
+			.update(HMAC_DOMAIN)
+			.update(owner)
 			.update(digest)
-			.update(serializeMessage(message))
-			.digest("hex");
-		chars += messageChars(message);
-		textOnly &&= isTextOnly(message);
-		return {
-			key:
-				index < firstKey
-					? ""
-					: KEY_PREFIX +
-						createHmac("sha256", secret)
-							.update(HMAC_DOMAIN)
-							.update(owner)
-							.update(digest)
-							.digest("hex"),
-			chars,
-			textOnly,
-		};
-	});
+			.digest("hex")
+	);
 }
 
 function cachesOnlyMarked(
@@ -223,10 +194,11 @@ function implicitlyCovered(
 
 function store(
 	scope: PromptUsageScope,
-	key: string,
+	at: Boundary,
 	turn: Turn,
 	written1h: boolean,
 	explicitCacheUsed: boolean,
+	onlyIfNew = false,
 ) {
 	const ttl = !cachesOnlyMarked(scope, explicitCacheUsed)
 		? DEFAULT_TTL_SECONDS
@@ -235,9 +207,13 @@ function store(
 			: MARKED_TTL_SECONDS;
 	// Never awaited, nor queued for a lost connection: no request depends on it.
 	if (redisClient.status === "ready") {
-		redisClient
-			.pipeline()
-			.set(key, `${turn.promptTokens}:${turn.coveredTokens}`, "EX", ttl)
+		const key = redisKey(scope, at);
+		const counts = `${turn.promptTokens}:${turn.coveredTokens}`;
+		const pipeline = redisClient.pipeline();
+		(onlyIfNew
+			? pipeline.set(key, counts, "EX", ttl, "NX")
+			: pipeline.set(key, counts, "EX", ttl)
+		)
 			.exec()
 			.then((results) => {
 				const error = results?.[0]?.[0];
@@ -264,18 +240,17 @@ export function rememberPromptUsage(
 		return;
 	}
 	const { cacheWriteTokens, cacheWrite1hTokens } = usage;
-	// Hashing a long prompt takes a moment; let the response finish first.
-	setImmediate(() => {
-		const { key, chars } = promptBoundaries(scope, prompt).at(-1)!;
+	const remember = async () => {
+		const end = (await promptBoundaries(prompt, createPause())).at(-1)!;
 		const promptTokens = searched
-			? Math.min(usage.promptTokens, toTokens(chars))
+			? Math.min(usage.promptTokens, toTokens(end.chars))
 			: usage.promptTokens;
 		const coveredTokens = reportsCacheWrites(scope, explicitCacheUsed)
 			? usage.cachedTokens + cacheWriteTokens
 			: implicitlyCovered(scope, promptTokens);
 		store(
 			scope,
-			key,
+			end,
 			{
 				promptTokens,
 				coveredTokens: Math.min(promptTokens, coveredTokens),
@@ -283,14 +258,21 @@ export function rememberPromptUsage(
 			cacheWrite1hTokens > 0 && cacheWrite1hTokens >= cacheWriteTokens,
 			explicitCacheUsed,
 		);
+	};
+	// The response goes first.
+	setImmediate(() => {
+		remember().catch((error: unknown) => {
+			logger.warn("Failed to keep a turn's prompt usage", toError(error));
+		});
 	});
 }
 
 /** The longest earlier turn of this conversation, unless Redis is slow. */
 async function recallTurn(
+	scope: PromptUsageScope,
 	boundaries: Boundary[],
 ): Promise<{ turn: Turn; at: Boundary } | null> {
-	const candidates = boundaries.filter(({ key }) => key).reverse();
+	const candidates = boundaries.slice(-1 - MAX_NEW_MESSAGES).reverse();
 	if (candidates.length === 0 || redisClient.status !== "ready") {
 		return null;
 	}
@@ -299,7 +281,7 @@ async function recallTurn(
 		const results = await Promise.race([
 			redisClient
 				.pipeline()
-				.mget(candidates.map(({ key }) => key))
+				.mget(candidates.map((boundary) => redisKey(scope, boundary)))
 				.exec(),
 			new Promise<null>((resolve) => {
 				timer = setTimeout(() => resolve(null), RECALL_TIMEOUT_MS);
@@ -333,11 +315,12 @@ async function recallTurn(
  * What a request asks the provider to write to its cache: all but the last
  * `unwrittenChars` of the prompt. Null when it writes nothing.
  */
-function cacheWriteScope(
+async function cacheWriteScope(
 	scope: PromptUsageScope,
 	requestBody: unknown,
 	explicitCacheUsed: boolean,
-): { unwrittenChars: number; oneHour: boolean } | null {
+	pause: Pause,
+): Promise<{ unwrittenChars: number; oneHour: boolean } | null> {
 	if (
 		scope.mapping?.cacheWriteInputPrice === undefined ||
 		!reportsCacheWrites(scope, explicitCacheUsed) ||
@@ -371,6 +354,7 @@ function cacheWriteScope(
 		} else if (markers.length > 0) {
 			unwrittenChars += json.length;
 		}
+		await pause();
 	}
 	return markers.length > 0
 		? {
@@ -389,10 +373,18 @@ export async function estimateCanceledPromptUsage(
 	prompt: Prompt,
 	requestBody: unknown,
 	explicitCacheUsed: boolean,
+	/** A repeat has to pay for its search again, so it must not be recognized. */
+	searches: boolean,
 ): Promise<PromptUsage & { fromEarlierTurn: boolean }> {
-	const boundaries = promptBoundaries(scope, prompt);
+	const pause = createPause();
+	const boundaries = await promptBoundaries(prompt, pause);
 	const end = boundaries.at(-1);
-	const written = cacheWriteScope(scope, requestBody, explicitCacheUsed);
+	const written = await cacheWriteScope(
+		scope,
+		requestBody,
+		explicitCacheUsed,
+		pause,
+	);
 	const withWrites = (
 		promptTokens: number,
 		cachedTokens: number,
@@ -404,7 +396,7 @@ export async function estimateCanceledPromptUsage(
 		cacheWrite1hTokens: written?.oneHour ? cacheWriteTokens : 0,
 	});
 
-	const recalled = await recallTurn(boundaries);
+	const recalled = await recallTurn(scope, boundaries);
 	if (!end || !recalled) {
 		// Images are part of the prompt unless the model prices them apart.
 		const images =
@@ -416,14 +408,29 @@ export async function estimateCanceledPromptUsage(
 		const writable = written
 			? promptTokens - toTokens(written.unwrittenChars)
 			: 0;
-		return {
-			...withWrites(
-				promptTokens,
-				0,
-				writable >= minimumTokens(scope) ? writable : 0,
-			),
-			fromEarlierTurn: false,
-		};
+		const usage = withWrites(
+			promptTokens,
+			0,
+			writable >= minimumTokens(scope) ? writable : 0,
+		);
+		if (end && !searches) {
+			// A repeat finds the prompt cached and does not pay for it in full.
+			store(
+				scope,
+				end,
+				{
+					promptTokens,
+					coveredTokens: reportsCacheWrites(scope, explicitCacheUsed)
+						? usage.cacheWriteTokens
+						: implicitlyCovered(scope, promptTokens),
+				},
+				written?.oneHour ?? false,
+				explicitCacheUsed,
+				// Redis may only have been too slow to return a reported turn.
+				true,
+			);
+		}
+		return { ...usage, fromEarlierTurn: false };
 	}
 
 	const { turn, at } = recalled;
@@ -455,7 +462,7 @@ export async function estimateCanceledPromptUsage(
 		// The provider has read the addition too: a repeat finds it cached.
 		store(
 			scope,
-			end.key,
+			end,
 			{
 				promptTokens: usage.promptTokens,
 				coveredTokens: reportsCacheWrites(scope, explicitCacheUsed)

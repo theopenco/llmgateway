@@ -1,4 +1,6 @@
-import { beforeEach, describe, expect, test } from "vitest";
+import { createHash, createHmac } from "node:crypto";
+
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { redisClient } from "@llmgateway/cache";
 
@@ -88,12 +90,14 @@ describe("canceled prompt usage", () => {
 		messages: Messages,
 		body: unknown = {},
 		tools?: unknown[],
+		searches = false,
 	) {
 		return await estimateCanceledPromptUsage(
 			scope,
 			{ messages, tools },
 			body,
 			false,
+			searches,
 		);
 	}
 
@@ -234,7 +238,10 @@ describe("canceled prompt usage", () => {
 			});
 			const system = [{ type: "text", text: "a", ...marker }];
 			expect(
-				await estimate(anthropic, prompt, { system, messages }),
+				await estimate({ ...anthropic, organizationId: "other" }, prompt, {
+					system,
+					messages,
+				}),
 			).toMatchObject({ cacheWriteTokens: 6000, cacheWrite1hTokens: 0 });
 		});
 
@@ -294,9 +301,170 @@ describe("canceled prompt usage", () => {
 			expect(
 				await tokens([image], {
 					...openai,
+					organizationId: "other",
 					mapping: mapping({ imageInputPrice: "1e-6" }),
 				}),
 			).toBe(1);
+		});
+	});
+
+	test("a prompt canceled twice is new input only once", async () => {
+		const prompt = [user(5000)];
+		const first = { promptTokens: 5000, cachedTokens: 0 };
+		const repeat = { promptTokens: 5000, cachedTokens: 5000 };
+		expect(await estimate(openai, prompt)).toMatchObject({
+			...first,
+			cacheWriteTokens: 5000,
+		});
+		expect(await estimate(openai, prompt)).toMatchObject({
+			...repeat,
+			cacheWriteTokens: 0,
+		});
+		expect(await estimate(implicit, prompt)).toMatchObject(first);
+		expect(await estimate(implicit, prompt)).toMatchObject(repeat);
+		// Nothing was marked for the cache.
+		expect(await estimate(anthropic, prompt)).toMatchObject(first);
+		expect(await estimate(anthropic, prompt)).toMatchObject(first);
+		// The provider's count replaces the estimate.
+		await remember(openai, prompt, usage(6000, 0, 5900));
+		expect(await estimate(openai, prompt)).toMatchObject({
+			promptTokens: 6000,
+			cachedTokens: 5900,
+		});
+	});
+
+	test("an estimate does not replace a count Redis was too slow to return", async () => {
+		const prompt = [user(5000)];
+		await remember(openai, prompt, usage(6000, 0, 5900));
+		const pipeline = redisClient.pipeline.bind(redisClient);
+		vi.spyOn(redisClient, "pipeline").mockImplementationOnce(() => {
+			const slow = pipeline();
+			vi.spyOn(slow, "exec").mockReturnValue(new Promise(() => {}));
+			return slow;
+		});
+		expect((await estimate(openai, prompt)).fromEarlierTurn).toBe(false);
+		vi.restoreAllMocks();
+		expect(await estimate(openai, prompt)).toMatchObject({
+			promptTokens: 6000,
+			cachedTokens: 5900,
+		});
+	});
+
+	test("a prompt with a search stays new input", async () => {
+		for (let repeat = 0; repeat < 2; repeat++) {
+			expect(
+				await estimate(openai, [user(5000)], {}, undefined, true),
+			).toMatchObject({ cachedTokens: 0, fromEarlierTurn: false });
+		}
+	});
+
+	describe("the work after a response", () => {
+		const hash = Object.getPrototypeOf(createHash("sha256"));
+		const hmac = Object.getPrototypeOf(createHmac("sha256", "key"));
+
+		afterEach(() => {
+			vi.restoreAllMocks();
+		});
+
+		const withImage = (url: string): Messages => [
+			{ role: "user", content: [{ type: "image_url", image_url: { url } }] },
+		];
+		const imageUrl = (chars: number) =>
+			`data:image/png;base64,${"QUJD".repeat(chars / 4)}`;
+
+		test("reads a bounded part of an image or file", async () => {
+			const update = vi.spyOn(hash, "update");
+			const data = imageUrl(4_000_000);
+			const messages: Messages = [
+				...withImage(data),
+				{
+					role: "user",
+					content: [
+						{ type: "input_audio", input_audio: { data, format: "wav" } },
+						{ type: "file", file: { filename: "a.pdf", file_data: data } },
+					],
+				},
+				{ role: "tool", tool_call_id: "1", content: data },
+			];
+			await remember(openai, messages, usage(2000));
+			const read = update.mock.calls.reduce(
+				(sum, [chunk]) => sum + (chunk as string | Buffer).length,
+				0,
+			);
+			expect(read).toBeGreaterThan(0);
+			expect(read).toBeLessThan(1_200_000);
+			expect((await estimate(openai, messages)).fromEarlierTurn).toBe(true);
+		});
+
+		test("tells images of the same length apart", async () => {
+			const data = imageUrl(3_000_000);
+			await remember(openai, withImage(data), usage(2000));
+			for (const at of [30, 700_001, 1_500_000, 2_999_900]) {
+				const other = `${data.slice(0, at)}${"x".repeat(60)}${data.slice(at + 60)}`;
+				expect(other).toHaveLength(data.length);
+				expect(
+					(await estimate(openai, withImage(other), {}, undefined, true))
+						.fromEarlierTurn,
+				).toBe(false);
+			}
+		});
+
+		test("reads a text completely, wherever it is split", async () => {
+			const text = "🙂 data ".repeat(40_000);
+			const split = (at: number): Messages => [
+				{
+					role: "user",
+					content: [
+						{ type: "text", text: text.slice(0, at) },
+						{ type: "text", text: text.slice(at) },
+					],
+				},
+			];
+			await remember(openai, split(100_000), usage(9000));
+			for (const at of [0, 1, 65_537]) {
+				expect((await estimate(openai, split(at))).fromEarlierTurn).toBe(true);
+			}
+			const changed = `${text.slice(0, 200_001)}x${text.slice(200_002)}`;
+			expect(
+				(await estimate(openai, [{ role: "user", content: changed }]))
+					.fromEarlierTurn,
+			).toBe(false);
+		});
+
+		test("hands the event loop back in between", async () => {
+			let turns = 0;
+			let running = true;
+			const count = () => {
+				turns++;
+				if (running) {
+					setImmediate(count);
+				}
+			};
+			const digest = vi.spyOn(hmac, "digest");
+			rememberPromptUsage(
+				openai,
+				{ messages: [user(5_000_000)], tools: undefined },
+				usage(9000),
+				false,
+				false,
+			);
+			setImmediate(count);
+			await vi.waitFor(() => expect(digest).toHaveBeenCalled(), {
+				timeout: 4000,
+				interval: 1,
+			});
+			running = false;
+			expect(turns).toBeGreaterThan(5);
+		});
+
+		test("calculates one key", async () => {
+			const digest = vi.spyOn(hmac, "digest");
+			await remember(
+				openai,
+				Array.from({ length: 80 }, () => user(1)),
+				usage(2000),
+			);
+			expect(digest).toHaveBeenCalledTimes(1);
 		});
 	});
 

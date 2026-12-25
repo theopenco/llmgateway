@@ -1,0 +1,126 @@
+import { createHash } from "node:crypto";
+
+import type { CompletionsRequest } from "@/chat/schemas/completions.js";
+
+type Message = CompletionsRequest["messages"][number];
+
+/** Hashing shares the event loop with every live request: at most this long. */
+const MAX_BLOCK_MS = 1;
+const SLICE_CHARS = 64 * 1024;
+/** How much of an image or file is read. A smaller one is read completely. */
+const SAMPLE_CHARS = 256 * 1024;
+/** Read completely: a PNG ends with the checksum of its pixels. */
+const END_CHARS = 4 * 1024;
+/** Longer strings are hashed as they are instead of being serialized. */
+const MAX_INLINE_CHARS = 256;
+const DATA_URL = /^data:[\w.+-]+\/[\w.+-]+(?:;[^;,]{1,100}){0,5};base64,/;
+const MARKER_FIELDS = new Set([
+	"cache_control",
+	"tool_result_cache_control",
+	"prompt_cache_breakpoint",
+]);
+
+export const withoutMarkers = (key: string, value: unknown) =>
+	MARKER_FIELDS.has(key) ? undefined : value;
+
+/** Hands the event loop back once the caller has held it for long enough. */
+export type Pause = () => Promise<void>;
+
+export function createPause(): Pause {
+	let since = performance.now();
+	return async () => {
+		if (performance.now() - since >= MAX_BLOCK_MS) {
+			await new Promise((resolve) => setImmediate(resolve));
+			since = performance.now();
+		}
+	};
+}
+
+/**
+ * Characters spread evenly over an image or file, and its end. Closely enough
+ * that a small change shows: a JPEG can stay the same everywhere else.
+ */
+function* sample(data: string): Generator<string | Buffer> {
+	const step = data.length / SAMPLE_CHARS;
+	for (let start = 0; start < SAMPLE_CHARS; start += SLICE_CHARS) {
+		const chars = Buffer.allocUnsafe(SLICE_CHARS);
+		for (let index = 0; index < SLICE_CHARS; index++) {
+			chars[index] = data.charCodeAt(Math.floor((start + index) * step));
+		}
+		yield chars;
+	}
+	yield data.slice(-END_CHARS);
+}
+
+function* slices(text: string): Generator<string> {
+	for (let start = 0; start < text.length; start += SLICE_CHARS) {
+		yield text.slice(start, start + SLICE_CHARS);
+	}
+}
+
+/**
+ * A message as short JSON, which holds the length of every longer string, and
+ * those strings. Cache markers are left out, they move on to later messages.
+ * Neighboring texts count as one: they may have been sent apart only to mark
+ * the last.
+ */
+function outline({ content, ...message }: Message) {
+	const strings: { value: string; isData: boolean }[] = [];
+	const shorten = (isPart: boolean) => (key: string, value: unknown) => {
+		if (typeof value !== "string" || value.length <= MAX_INLINE_CHARS) {
+			return withoutMarkers(key, value);
+		}
+		strings.push({ value, isData: isPart || DATA_URL.test(value) });
+		return { length: value.length };
+	};
+	const parts: unknown[] = [];
+	let texts: string[] = [];
+	const endText = () => {
+		const isData = DATA_URL.test(texts[0] ?? "");
+		for (const value of isData ? [texts.join("")] : texts) {
+			strings.push({ value, isData });
+		}
+		parts.push(texts.reduce((sum, text) => sum + text.length, 0));
+		texts = [];
+	};
+	for (const part of Array.isArray(content) ? content : [content ?? ""]) {
+		if (typeof part === "string") {
+			texts.push(part);
+		} else if (part.type === "text") {
+			texts.push(part.text);
+		} else {
+			endText();
+			parts.push(JSON.stringify(part, shorten(true)));
+		}
+	}
+	endText();
+	return {
+		json: JSON.stringify([parts, JSON.stringify(message, shorten(false))]),
+		strings,
+	};
+}
+
+/** The digest of a prompt that goes on with `message` after `previous`. */
+export async function digestMessage(
+	previous: string,
+	message: Message,
+	pause: Pause,
+): Promise<string> {
+	const hash = createHash("sha256").update(previous);
+	const { json, strings } = outline(message);
+	hash.update(json);
+	for (const { value, isData } of strings) {
+		const sampled = isData && value.length > SAMPLE_CHARS;
+		for (const chunk of sampled ? sample(value) : slices(value)) {
+			if (typeof chunk === "string") {
+				// UTF-16, so that it does not matter where a text is cut.
+				hash.update(chunk, "utf16le");
+			} else {
+				hash.update(chunk);
+			}
+			await pause();
+		}
+	}
+	await pause();
+	return hash.digest("hex");
+}
