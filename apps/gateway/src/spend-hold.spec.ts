@@ -4,13 +4,13 @@ import { app } from "@/app.js";
 import {
 	estimateMaxRequestCostUsd,
 	resetSpendHoldsForTests,
-	spendHoldKey,
 } from "@/lib/spend-reservation.js";
 import { createGatewayApiTestHarness } from "@/test-utils/gateway-api-test-harness.js";
 
 import { encryptProviderKeyForStorage } from "@llmgateway/actions";
 import { redisClient } from "@llmgateway/cache";
 import { cdb, db, tables } from "@llmgateway/db";
+import { spendHoldKey } from "@llmgateway/shared";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 
 /**

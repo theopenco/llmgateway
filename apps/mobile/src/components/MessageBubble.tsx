@@ -153,20 +153,24 @@ function Pictures({
 export function AttachmentList({
 	attachments,
 	report,
+	isPublic,
 }: {
 	attachments: Attachment[];
 	report?: (attachment: Attachment) => ReportSubject;
+	/** Anyone may have picked them: a picture from the web only opens on a tap. */
+	isPublic?: boolean;
 }) {
-	const pictures = attachments.filter((item) =>
-		item.mediaType.startsWith("image/"),
-	);
+	const isPicture = (item: Attachment) =>
+		item.mediaType.startsWith("image/") &&
+		(!isPublic || item.url.startsWith("data:"));
+	const pictures = attachments.filter(isPicture);
 	return (
 		<>
 			{pictures.length > 0 && (
 				<Pictures attachments={pictures} report={report} />
 			)}
 			{attachments
-				.filter((item) => !item.mediaType.startsWith("image/"))
+				.filter((item) => !isPicture(item))
 				.map((attachment) => (
 					<FileAttachment key={attachment.id} attachment={attachment} />
 				))}
@@ -178,7 +182,13 @@ function text(value: unknown) {
 	return typeof value === "string" && value ? value : undefined;
 }
 
-function Reasoning({ children }: { children: string }) {
+function Reasoning({
+	children,
+	isPublic,
+}: {
+	children: string;
+	isPublic?: boolean;
+}) {
 	const [open, setOpen] = useState(false);
 	return (
 		<>
@@ -206,7 +216,7 @@ function Reasoning({ children }: { children: string }) {
 						borderLeftColor: colors.subtle,
 					}}
 				>
-					<Markdown>{children}</Markdown>
+					<Markdown isPublic={isPublic}>{children}</Markdown>
 				</View>
 			)}
 		</>
@@ -238,6 +248,7 @@ export function MessageBubble({
 	onToolAnswer,
 	busy,
 	reportable = true,
+	isPublic,
 }: {
 	message: ChatMessage;
 	onEdit?: () => void;
@@ -246,6 +257,7 @@ export function MessageBubble({
 	onToolAnswer?: (id: string, approved: boolean) => void;
 	busy?: boolean;
 	reportable?: boolean;
+	isPublic?: boolean;
 }) {
 	const safety = useSafety();
 	const [copied, setCopied] = useState<string>();
@@ -308,7 +320,9 @@ export function MessageBubble({
 					gap: 10,
 				}}
 			>
-				{!!message.reasoning && <Reasoning>{message.reasoning}</Reasoning>}
+				{!!message.reasoning && (
+					<Reasoning isPublic={isPublic}>{message.reasoning}</Reasoning>
+				)}
 				<ToolCalls
 					parts={message.toolParts ?? []}
 					busy={busy}
@@ -320,10 +334,11 @@ export function MessageBubble({
 							{message.content}
 						</Text>
 					) : (
-						<Markdown>{message.content}</Markdown>
+						<Markdown isPublic={isPublic}>{message.content}</Markdown>
 					))}
 				<AttachmentList
 					attachments={message.attachments}
+					isPublic={isPublic}
 					report={
 						isUser || !reportable
 							? undefined
@@ -356,7 +371,12 @@ export function MessageBubble({
 						</Pressable>
 						{showPrevious &&
 							message.previousReplies.map((reply) => (
-								<MessageBubble key={reply.id} message={reply} busy />
+								<MessageBubble
+									key={reply.id}
+									message={reply}
+									busy
+									isPublic={isPublic}
+								/>
 							))}
 					</>
 				)}

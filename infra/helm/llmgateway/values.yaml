@@ -57,8 +57,9 @@ auth:
   # -- (required) Secret used for signing auth tokens (32+ characters)
   authSecret: ""
   # -- (required) HMAC secret for hashing API keys and deriving the BYOK
-  # encryption-at-rest data key
-  gatewayApiKeyHashSecret: "change-me-to-a-random-secret"
+  # encryption-at-rest data key. To rotate it, put the new secret in front of
+  # the old one, separated by a comma.
+  gatewayApiKeyHashSecret: ""
   # -- Shared secret letting the API tell the gateway a request is the
   # onboarding wizard's first call, which is served without charging for it. A
   # brand new organization has 0 credits, so without this the first thing a user
@@ -394,7 +395,9 @@ postgresql:
     tag: "17-alpine"
     pullPolicy: IfNotPresent
   user: postgres
-  password: "changeme"
+  # -- (required) Applied when the data volume is created. Change it in the
+  # database first when it already exists.
+  password: ""
   database: llmgateway
   port: 5432
   persistence:
@@ -427,7 +430,7 @@ redis:
     repository: redis
     tag: "8-alpine"
     pullPolicy: IfNotPresent
-  # -- Redis password (leave empty for no authentication)
+  # -- (required) Redis password
   password: ""
   port: 6379
   persistence:
@@ -461,7 +464,7 @@ storageRedis:
     repository: redis
     tag: "8-alpine"
     pullPolicy: IfNotPresent
-  # -- Redis password (leave empty for no authentication)
+  # -- (required) Redis password
   password: ""
   port: 6379
   persistence:
@@ -482,6 +485,16 @@ externalStorageRedis:
   password: ""
   # -- Connect over TLS 1.3
   tls: false
+
+# =============================================================================
+# Network policy
+# Only the API, gateway and worker reach the built-in PostgreSQL and Redis.
+# Needs a network plugin that enforces NetworkPolicy; others ignore it.
+# =============================================================================
+networkPolicy:
+  enabled: true
+  # -- More peers to let in, e.g. a backup job (list of NetworkPolicyPeer)
+  extraFrom: []
 
 # =============================================================================
 # Ingress

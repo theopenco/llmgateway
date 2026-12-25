@@ -4,12 +4,12 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
 
+import { ContentFilterProviderLists } from "@/components/content-filter-provider-lists";
 import {
 	DEFAULT_IMAGE_SAFETY,
 	ImageSafetySettingsFields,
 	type ImageSafetySettings,
 } from "@/components/image-safety-settings-fields";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
@@ -31,26 +31,22 @@ import { canWrite } from "@/lib/admin-role";
 import { useAdminRole } from "@/lib/admin-role-context";
 import { apiErrorMessage } from "@/lib/api-error";
 import { blockGroupHint } from "@/lib/content-filter-groups";
+import {
+	providerLists,
+	providerListsBody,
+	type ContentFilterProvider,
+	type ProviderEdits,
+} from "@/lib/content-filter-providers";
 import { useApi } from "@/lib/fetch-client";
 
 import {
 	CONTENT_FILTER_ADDITIONAL_BLOCK_GROUPS,
 	CONTENT_FILTER_BLOCK_GROUPS,
 } from "@llmgateway/shared";
-import { MultiProviderSelector } from "@llmgateway/shared/components";
 
 import type { ContentFilterSettingsInput } from "@/lib/admin-settings";
 import type { AnyBlockGroup, BlockGroup } from "@/lib/content-filter-groups";
 import type { ContentFilterAdditionalBlockGroup } from "@llmgateway/shared";
-
-interface ContentFilterProvider {
-	id: string;
-	name: string;
-	color: string | null;
-	enabled: boolean;
-	enforced: boolean;
-	devPassEnforced: boolean;
-}
 
 type Classifier = ContentFilterSettingsInput["classifier"];
 
@@ -428,25 +424,27 @@ export function ContentFilterSettingsForm({
 			sexualThreshold: String(policy.sexualThreshold),
 		};
 	});
-	const [providerIds, setProviderIds] = useState<string[]>(() =>
-		settings.providers.filter((p) => p.enabled).map((p) => p.id),
-	);
-	const [enforceProviderIds, setEnforceProviderIds] = useState<string[]>(() =>
-		settings.providers.filter((p) => p.enforced).map((p) => p.id),
+	// The list the last save answered with, until the refreshed page replaces it.
+	const [savedProviders, setSavedProviders] = useState<{
+		replaces: ContentFilterProvider[];
+		providers: ContentFilterProvider[];
+	} | null>(null);
+	const providers =
+		savedProviders?.replaces === settings.providers
+			? savedProviders.providers
+			: settings.providers;
+	const [providerEdits, setProviderEdits] = useState<ProviderEdits>({});
+	const { enforceProviderIds, devPassEnforceProviderIds } = providerLists(
+		providers,
+		providerEdits,
 	);
 	const [enforceSampleRate, setEnforceSampleRate] = useState(
 		String(settings.enforceSampleRatePercent),
 	);
-	const [devPassEnforceProviderIds, setDevPassEnforceProviderIds] = useState<
-		string[]
-	>(() => settings.providers.filter((p) => p.devPassEnforced).map((p) => p.id));
 	const anyEnforced =
 		enforce ||
 		enforceProviderIds.length > 0 ||
 		devPassEnforceProviderIds.length > 0;
-	const allSelected =
-		settings.providers.length > 0 &&
-		providerIds.length >= settings.providers.length;
 	// Client-side validation; API failures come from the mutation.
 	const [validationError, setValidationError] = useState<string | null>(null);
 	const [saved, setSaved] = useState(false);
@@ -620,8 +618,6 @@ export function ContentFilterSettingsForm({
 			enabled,
 			sampleRatePercent: rate,
 			enforce,
-			enforceProviderIds,
-			devPassEnforceProviderIds,
 			enforceSampleRatePercent: enforceRate,
 			enforceEnterprise: savedEnforceEnterprise,
 			internalScope,
@@ -634,12 +630,17 @@ export function ContentFilterSettingsForm({
 						blockGroups.includes(g),
 					)
 				: [],
-			providerIds,
+			...providerListsBody(providers, providerEdits),
 			imageSafety: savedImageSafety,
 			videoSafety: savedVideoSafety,
 		};
 		const options = {
-			onSuccess: () => {
+			onSuccess: (data: { providers: ContentFilterProvider[] }) => {
+				setSavedProviders({
+					replaces: settings.providers,
+					providers: data.providers,
+				});
+				setProviderEdits({});
 				setEnforceEnterprise(savedEnforceEnterprise);
 				setFallbackModeEdit(null);
 				setFallbackGroupsEdit(null);
@@ -1579,114 +1580,16 @@ export function ContentFilterSettingsForm({
 				</div>
 			</div>
 
-			<div className="space-y-2">
-				<div className="flex items-center justify-between gap-3">
-					<p className="text-sm font-medium">Providers</p>
-					{!readOnly && (
-						<Button
-							type="button"
-							variant="outline"
-							size="sm"
-							disabled={pending || settings.providers.length === 0}
-							onClick={() => {
-								setSaved(false);
-								setProviderIds(
-									allSelected ? [] : settings.providers.map((p) => p.id),
-								);
-							}}
-						>
-							{allSelected ? "Unselect all" : "Select all"}
-						</Button>
-					)}
-				</div>
-				<p className="text-xs text-muted-foreground">
-					Only requests routed to an enabled provider are moderated.{" "}
-					{providerIds.length} of {settings.providers.length} selected.
-				</p>
-				{readOnly ? (
-					<div className="flex flex-wrap gap-2">
-						{settings.providers
-							.filter((p) => p.enabled)
-							.map((p) => (
-								<Badge key={p.id} variant="secondary">
-									{p.name}
-								</Badge>
-							))}
-					</div>
-				) : (
-					<MultiProviderSelector
-						providers={settings.providers}
-						selectedProviders={providerIds}
-						onProvidersChange={(next) => {
-							setSaved(false);
-							setProviderIds(next);
-						}}
-						placeholder="Search and select providers..."
-					/>
-				)}
-			</div>
-
-			<div className="space-y-2">
-				<p className="text-sm font-medium">Blocking providers</p>
-				<p className="text-xs text-muted-foreground">
-					A share of requests routed to these providers, set by the blocking
-					sample rate, is checked before the provider call and blocked on a
-					violation, even while blocking is off for everyone else. The rest are
-					monitored log-only at the sample rate above. These providers do not
-					need to be in the provider list. The enterprise and log-only
-					organization exemptions still apply.
-				</p>
-				{readOnly ? (
-					<div className="flex flex-wrap gap-2">
-						{settings.providers
-							.filter((p) => p.enforced)
-							.map((p) => (
-								<Badge key={p.id} variant="secondary">
-									{p.name}
-								</Badge>
-							))}
-					</div>
-				) : (
-					<MultiProviderSelector
-						providers={settings.providers}
-						selectedProviders={enforceProviderIds}
-						onProvidersChange={(next) => {
-							setSaved(false);
-							setEnforceProviderIds(next);
-						}}
-						placeholder="Search and select blocking providers..."
-					/>
-				)}
-			</div>
-
-			<div className="space-y-2">
-				<p className="text-sm font-medium">DevPass blocking providers</p>
-				<p className="text-xs text-muted-foreground">
-					Extra blocking providers for DevPass organizations only. They behave
-					like the blocking providers above, at the same blocking sample rate.
-				</p>
-				{readOnly ? (
-					<div className="flex flex-wrap gap-2">
-						{settings.providers
-							.filter((p) => p.devPassEnforced)
-							.map((p) => (
-								<Badge key={p.id} variant="secondary">
-									{p.name}
-								</Badge>
-							))}
-					</div>
-				) : (
-					<MultiProviderSelector
-						providers={settings.providers}
-						selectedProviders={devPassEnforceProviderIds}
-						onProvidersChange={(next) => {
-							setSaved(false);
-							setDevPassEnforceProviderIds(next);
-						}}
-						placeholder="Search and select DevPass blocking providers..."
-					/>
-				)}
-			</div>
+			<ContentFilterProviderLists
+				providers={providers}
+				edits={providerEdits}
+				onEditsChange={(edits) => {
+					setSaved(false);
+					setProviderEdits(edits);
+				}}
+				pending={pending}
+				readOnly={readOnly}
+			/>
 
 			<div className="space-y-2">
 				<Label htmlFor={fieldId("enforce-sample-rate")}>

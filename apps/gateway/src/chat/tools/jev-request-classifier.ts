@@ -416,6 +416,7 @@ export async function classifyRequest(
 			"typesafe",
 			JEV_SYSTEMONE_PATH,
 			JEV_CLASSIFIER_MODEL,
+			context.project.organizationId,
 		);
 
 		pending = credential;

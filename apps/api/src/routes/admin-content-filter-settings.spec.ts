@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { app } from "@/index.js";
 import {
@@ -7,7 +7,8 @@ import {
 } from "@/lib/content-filter-settings.js";
 import { createTestUser, deleteAll } from "@/testing.js";
 
-import { db } from "@llmgateway/db";
+import { encryptProviderKeyForStorage } from "@llmgateway/actions";
+import { db, eq, tables } from "@llmgateway/db";
 import { providers } from "@llmgateway/models";
 import {
 	DEFAULT_IMAGE_SAFETY_SETTINGS,
@@ -49,7 +50,11 @@ describe("admin content filter settings", () => {
 			enforce: false,
 			enforceEnterprise: false,
 		});
-		expect(body.providers).toHaveLength(providers.length);
+		expect(
+			body.providers.filter(
+				(p: { source: string }) => p.source === "catalogue",
+			),
+		).toHaveLength(providers.length);
 		expect(body.providers.every((p: { enabled: boolean }) => !p.enabled)).toBe(
 			true,
 		);
@@ -349,7 +354,15 @@ describe("admin content filter settings", () => {
 		expect(
 			(await getContentFilterSettings()).devPassEnforceProviderIds,
 		).toEqual(["anthropic"]);
-		expect((await save({ devPassEnforceProviderIds: [] })).status).toBe(200);
+		expect(
+			(
+				await save({
+					providerEdits: {
+						devPassEnforceProviderIds: { remove: ["anthropic"] },
+					},
+				})
+			).status,
+		).toBe(200);
 		expect(
 			(await getContentFilterSettings()).devPassEnforceProviderIds,
 		).toEqual([]);
@@ -512,6 +525,103 @@ describe("admin content filter settings", () => {
 		}
 	});
 
+	describe("credentials of the providers it calls", () => {
+		const save = async (settings: Record<string, unknown>) =>
+			await app.request("/admin/settings/content-filter", {
+				method: "PUT",
+				headers: { Cookie: cookie, "Content-Type": "application/json" },
+				body: JSON.stringify({
+					enabled: true,
+					providerIds: ["anthropic"],
+					sampleRatePercent: 100,
+					enforce: false,
+					enforceEnterprise: false,
+					classifier: "openai",
+					...settings,
+				}),
+			});
+		const seedKey = async (
+			id: string,
+			values: Partial<typeof tables.providerKey.$inferInsert>,
+		) =>
+			await db.insert(tables.providerKey).values({
+				id,
+				provider: "openai",
+				managed: true,
+				organizationId: null,
+				...encryptProviderKeyForStorage("test-token", id, null),
+				...values,
+			});
+
+		beforeEach(() => {
+			vi.stubEnv("LLM_OPENAI_API_KEY", "");
+			vi.stubEnv("LLM_TYPESAFE_API_KEY", "");
+		});
+
+		afterEach(() => {
+			vi.unstubAllEnvs();
+		});
+
+		test("refuses a classifier that would check only some kinds", async () => {
+			await seedKey("no-ent", { audience: ["default", "plans"] });
+			await seedKey("typesafe", { provider: "typesafe" });
+			const jev = { classifier: "jev", moderateImages: false };
+			expect((await save(jev)).status).toBe(200);
+			const before = await getContentFilterSettings();
+
+			for (const settings of [
+				{ classifier: "openai" },
+				{ ...jev, moderateImages: true },
+				{ ...jev, shadowClassifiers: ["openai"] },
+			]) {
+				const res = await save(settings);
+				expect(res.status).toBe(409);
+				const { message } = (await res.json()) as { message: string };
+				expect(message).toContain("for enterprise organizations");
+				expect(message).toContain('"Internal checks only"');
+			}
+			expect(await getContentFilterSettings()).toEqual(before);
+
+			await seedKey("internal", { trafficScope: "internal" });
+			expect((await save({ classifier: "openai" })).status).toBe(200);
+
+			// The gap came by itself, for example at a spend limit: other settings
+			// can still be saved, and the filter can be turned off.
+			await db
+				.update(tables.providerKey)
+				.set({ status: "inactive" })
+				.where(eq(tables.providerKey.id, "internal"));
+			expect((await save({ sampleRatePercent: 50 })).status).toBe(200);
+			expect((await save({ providerIds: ["anthropic", "xai"] })).status).toBe(
+				409,
+			);
+			expect((await save({ enabled: false })).status).toBe(200);
+		});
+
+		test("saves whatever credentials there are while none has an audience", async () => {
+			const keySets: Partial<typeof tables.providerKey.$inferInsert>[][] = [
+				[],
+				[{}],
+				[{ variant: "enterprise" }],
+				[{ variant: "plans" }, { trafficScope: "customer" }],
+				[{ trafficScope: "internal" }],
+				[{ trafficScope: "customer" }],
+			];
+			for (const [set, keys] of keySets.entries()) {
+				await db.delete(tables.providerKey);
+				for (const [index, values] of keys.entries()) {
+					await seedKey(`key-${set}-${index}`, values);
+				}
+				for (const classifier of ["internal", "openai", "jev"]) {
+					expect((await save({ classifier })).status).toBe(200);
+					expect((await getContentFilterSettings()).classifier).toBe(
+						classifier,
+					);
+				}
+			}
+		});
+	});
+
 	describe("EU settings", () => {
 		const saveEu = (body: Record<string, unknown>) =>
 			app.request("/admin/settings/content-filter/eu", {
@@ -534,7 +644,11 @@ describe("admin content filter settings", () => {
 				preserveFlaggedPayloads: false,
 				preserveFlaggedPayloadsEnterprise: false,
 			});
-			expect(body.providers).toHaveLength(providers.length);
+			expect(
+				body.providers.filter(
+					(p: { source: string }) => p.source === "catalogue",
+				),
+			).toHaveLength(providers.length);
 		});
 
 		test("requires authentication", async () => {

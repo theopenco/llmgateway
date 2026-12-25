@@ -665,6 +665,47 @@ describe("cached-queries SWR integration", () => {
 			).toBe(false);
 		});
 
+		it.each([
+			["membership", () => cdb.delete(userOrganization)],
+			["personal grant", () => cdb.delete(userProject)],
+			["team grant", () => cdb.delete(organizationTeamProject)],
+		])("a removed %s leaves no answer to fall back on", async (_, revoke) => {
+			await db.insert(organizationTeam).values({
+				id: "test-team-swr",
+				organizationId: testOrgId,
+				name: "SWR Team",
+			});
+			await db
+				.update(userOrganization)
+				.set({ role: "developer", teamId: "test-team-swr" })
+				.where(eq(userOrganization.id, "test-user-org-swr"));
+			await db.insert(userProject).values({
+				userOrganizationId: "test-user-org-swr",
+				projectId: testProjectId,
+			});
+			await db
+				.insert(organizationTeamProject)
+				.values({ teamId: "test-team-swr", projectId: testProjectId });
+			const access = () =>
+				memberHasEffectiveProjectAccess(testUserId, testOrgId, testProjectId);
+			expect(await access()).toBe(true);
+			await waitForSwrMirrorWrites();
+			const breakPostgres = () =>
+				vi.spyOn(cdb, "select").mockImplementation(() => {
+					throw new Error("postgres unavailable");
+				});
+			let selectSpy = breakPostgres();
+			expect(await access()).toBe(true);
+			selectSpy.mockRestore();
+
+			await revoke();
+			selectSpy = breakPostgres();
+			await expect(access()).rejects.toThrow("postgres unavailable");
+
+			selectSpy.mockRestore();
+			expect(await access()).toBe(false);
+		});
+
 		it("throws when SWR mirror is gone and DB errors", async () => {
 			await findApiKeyByToken(testApiKeyToken);
 			await waitForSwrMirrorWrites();

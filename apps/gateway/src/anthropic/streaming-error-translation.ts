@@ -26,6 +26,8 @@ export function mapInternalErrorTypeToAnthropic(
 	switch (internalType) {
 		case "client_error":
 			return "invalid_request_error";
+		case "upstream_timeout":
+			return "timeout_error";
 		case "gateway_error":
 		case "upstream_error":
 			return "api_error";
