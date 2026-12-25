@@ -1,0 +1,47 @@
+{
+  "type": "diff",
+  "version": "9",
+  "dialect": "postgres",
+  "id": "35c2089e-9333-4c0b-8742-cea6b71f371b",
+  "prevIds": [
+    "f876dff3-b96a-492c-b718-70117c03c77e"
+  ],
+  "footprints": [
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "organization",
+        "blood_gateway_enabled"
+      ],
+      "writes": [
+        "s|col|public.organization.blood_gateway_enabled",
+        "n|col|public.organization.blood_gateway_enabled",
+        "e|col|public.organization.blood_gateway_enabled"
+      ],
+      "reads": [
+        "n|tbl|public.organization",
+        "n|sch|public"
+      ]
+    }
+  ],
+  "deltas": [
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "organization",
+        "name": "blood_gateway_enabled",
+        "type": "boolean",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": "false",
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    }
+  ]
+}

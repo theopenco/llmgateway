@@ -517,6 +517,9 @@ export const organization = snakeCase.table(
 		// it reads the `log` table on a schedule, so each org is sized first.
 		dataStreamsEnabled: boolean().notNull().default(false),
 		requestLogExportEnabled: boolean().notNull().default(false),
+		// Set by a platform admin: the gateway forwards this organization's requests
+		// to the one at BLOOD_GATEWAY_URL.
+		bloodGatewayEnabled: boolean().notNull().default(false),
 		paymentFailureCount: integer().notNull().default(0),
 		lastPaymentFailureAt: timestamp(),
 		paymentFailureStartedAt: timestamp(),
@@ -5705,6 +5708,7 @@ export const auditLogActions = [
 	"organization.sso_auto_join.update",
 	"organization.provider_access_update",
 	"organization.api_key_lifetime.update",
+	"organization.blood_gateway.update",
 	// Project
 	"project.create",
 	"project.update",
@@ -6033,6 +6037,8 @@ export const platformAuditLogActions = [
 	// Block lifted, or its customer-visible reason changed, by a platform admin.
 	"organization.unblock",
 	"organization.block_reason.update",
+	// Master switch for forwarding organizations to the Blood gateway.
+	"blood_gateway_settings.update",
 ] as const;
 
 export type PlatformAuditLogAction = (typeof platformAuditLogActions)[number];
@@ -6129,6 +6135,12 @@ export interface ContentFilterSettingsAuditMetadata {
 	>;
 }
 
+/** Metadata of a `blood_gateway_settings.update` entry. */
+export interface BloodGatewaySettingsAuditMetadata {
+	actorEmail: string;
+	enabled: boolean;
+}
+
 /**
  * Platform-wide counterpart of `audit_log` for resources no organization owns,
  * such as managed provider credentials.
@@ -6152,6 +6164,7 @@ export const platformAuditLog = snakeCase.table(
 			| ChildSafetyReviewAuditMetadata
 			| AbuseReportAuditMetadata
 			| ContentFilterSettingsAuditMetadata
+			| BloodGatewaySettingsAuditMetadata
 		>(),
 	},
 	(table) => [

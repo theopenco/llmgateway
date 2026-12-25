@@ -12,6 +12,7 @@ import {
 	type OrganizationBlockAuditMetadata,
 	type PlatformAuditLogAction,
 	type ProviderKeyAudienceAuditMetadata,
+	type BloodGatewaySettingsAuditMetadata,
 } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 
@@ -58,6 +59,7 @@ export interface LogPlatformAuditEventParams {
 		| OrganizationBlockAuditMetadata
 		| AbuseReportAuditMetadata
 		| ContentFilterSettingsAuditMetadata
+		| BloodGatewaySettingsAuditMetadata
 		| ProviderKeyAudienceAuditMetadata;
 }
 
