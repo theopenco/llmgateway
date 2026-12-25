@@ -1,3 +1,4 @@
+import { bodyLimit } from "hono/body-limit";
 import { HTTPException } from "hono/http-exception";
 
 import {
@@ -21,8 +22,19 @@ export const MAX_BODY_BYTES = 100 * 1024 * 1024;
  */
 export const MAX_BODY_BYTES_SIGNED_OUT = 1024 * 1024;
 
-// Stripe retries an event until it is accepted, so its text is not checked.
+function bodyTooLarge(maxBytes: number): HTTPException {
+	return new HTTPException(413, {
+		message: `Request body exceeds ${maxBytes} bytes`,
+	});
+}
+
 const STRIPE_WEBHOOK_PATH = "/stripe/webhook";
+const limitStripeEvent = bodyLimit({
+	maxSize: MAX_BODY_BYTES_SIGNED_OUT,
+	onError: () => {
+		throw bodyTooLarge(MAX_BODY_BYTES_SIGNED_OUT);
+	},
+});
 
 const NUL_ESCAPE = "\\u0000";
 
@@ -86,9 +98,12 @@ export const requestBodyMiddleware: MiddlewareHandler<ServerTypes> = async (
 	c,
 	next,
 ) => {
+	if (c.req.path === STRIPE_WEBHOOK_PATH) {
+		// Stripe retries an event until it is accepted, so its text is not checked.
+		return await limitStripeEvent(c, next);
+	}
 	const { raw } = c.req;
-	const isStripeWebhook = c.req.path === STRIPE_WEBHOOK_PATH;
-	if (!isStripeWebhook && raw.url.includes("%00")) {
+	if (raw.url.includes("%00")) {
 		throw new HTTPException(400, { message: NUL_CHARACTER_MESSAGE });
 	}
 	if (raw.method === "GET" || raw.method === "HEAD" || !raw.body) {
@@ -99,8 +114,7 @@ export const requestBodyMiddleware: MiddlewareHandler<ServerTypes> = async (
 		method: raw.method,
 		contentType: raw.headers.get("content-type") ?? undefined,
 	});
-	const completesNul =
-		type && !isStripeWebhook ? createNulScanner(type) : undefined;
+	const completesNul = type && createNulScanner(type);
 	const reader = raw.body.getReader();
 	let bytes = 0;
 	let refusal: HTTPException | undefined;
@@ -118,9 +132,7 @@ export const requestBodyMiddleware: MiddlewareHandler<ServerTypes> = async (
 						? MAX_BODY_BYTES
 						: MAX_BODY_BYTES_SIGNED_OUT;
 				if (bytes > maxBytes) {
-					refusal = new HTTPException(413, {
-						message: `Request body exceeds ${maxBytes} bytes`,
-					});
+					refusal = bodyTooLarge(maxBytes);
 				} else if (completesNul?.(chunk)) {
 					refusal = new HTTPException(400, { message: NUL_CHARACTER_MESSAGE });
 				}
