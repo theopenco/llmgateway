@@ -397,6 +397,13 @@ import {
 } from "./tools/anthropic-safeguards.js";
 import { buildRoutingAttempt } from "./tools/build-routing-attempt.js";
 import {
+	estimateCanceledPromptUsage,
+	type Prompt,
+	type PromptUsage,
+	type PromptUsageScope,
+	rememberPromptUsage,
+} from "./tools/canceled-prompt-usage.js";
+import {
 	canceledStreamOutputTokens,
 	type ImageReport,
 	measureStreamedOutput,
@@ -8166,6 +8173,102 @@ chat.openapi(completions, async (c) => {
 	// Set when the mapping declares how its endpoint takes web search. Such a
 	// search is billed only on evidence in the response, never inferred.
 	const usedWebSearchFormat = () => getUsedProviderMapping()?.webSearchFormat;
+
+	const promptUsageScope = (): PromptUsageScope => ({
+		organizationId: project.organizationId,
+		providerKeyId: providerKey?.id,
+		sessionId,
+		provider: usedProvider!,
+		transport: transportProvider,
+		region: usedRegion,
+		model: usedInternalModel,
+		mapping: customPricingMapping ?? getUsedProviderMapping(),
+	});
+	const sentPrompt = (): Prompt => ({
+		messages,
+		tools,
+		responseFormat: response_format,
+		webSearchTool: webSearchTool ?? cachedOnlyWebSearchTool,
+	});
+	const rememberReportedPrompt = (
+		usage: PromptUsage,
+		searches: number | null,
+	) => {
+		if (!isImageGeneration && shouldBillCancelledRequests()) {
+			rememberPromptUsage(
+				promptUsageScope(),
+				sentPrompt(),
+				usage,
+				!!searches,
+				explicitCacheUsed,
+			);
+		}
+	};
+	const estimateCanceledPrompt = async () =>
+		await estimateCanceledPromptUsage(
+			promptUsageScope(),
+			sentPrompt(),
+			requestBody,
+			explicitCacheUsed,
+			!!webSearchTool,
+		);
+	// A canceled request may end before the provider names the tier it serves.
+	// Flex is the cheaper one, so it is assumed when it was asked for.
+	const canceledServiceTier = () =>
+		servedServiceTier ??
+		(getForwardedServiceTier(
+			usedInternalModel,
+			usedProvider!,
+			usedRegion,
+			service_tier,
+			configIndex,
+			envVariant,
+		) === "flex"
+			? "flex"
+			: null);
+	// Whether the current attempt reached the provider.
+	let providerCalled = false;
+	/** A request canceled without output or usage: its prompt, estimated. */
+	const priceCanceledPrompt = async (searches: number | null) => {
+		if (!providerCalled) {
+			return null;
+		}
+		const { fromEarlierTurn, ...usage } = await estimateCanceledPrompt();
+		const costs = await calculateCosts(
+			usedInternalModel,
+			usedProvider!,
+			usedRegion ?? null,
+			usage.promptTokens,
+			0, // No completion tokens
+			usage.cachedTokens,
+			undefined, // Nothing to estimate from, both counts are given
+			null, // No reasoning tokens
+			0, // No output images
+			undefined,
+			inputImageCountFor(usedInternalModel),
+			// The earlier turn shows what the conversation costs without one.
+			fromEarlierTurn ? null : searches,
+			project.organizationId,
+			undefined, // imageQuality
+			null, // reportedImageInputTokens
+			null, // reportedImageOutputTokens
+			{
+				cacheWriteTokens: usage.cacheWriteTokens,
+				cacheWrite1hTokens: usage.cacheWrite1hTokens,
+				explicitCacheUsed,
+				servedServiceTier: canceledServiceTier(),
+				customPricing: customPricingMapping,
+			},
+		);
+		return {
+			...costs,
+			promptTokens: costs.promptTokens ?? usage.promptTokens,
+			// An estimate of none is no count.
+			cachedTokens: usage.cachedTokens || null,
+			cacheWriteTokens: usage.cacheWriteTokens || null,
+			cacheWrite1hTokens: usage.cacheWrite1hTokens || null,
+		};
+	};
 	const imageGenProviderMapping = getUsedProviderMapping();
 	let airsideCustomBaseUrl = await resolveAirsideProviderBaseUrl(usedProvider);
 	let transportProvider = getProviderApiTransport(
@@ -9130,7 +9233,8 @@ chat.openapi(completions, async (c) => {
 					error: toError(error),
 				});
 			});
-		if (modelChain && !logData.retried) {
+		// An error answer would otherwise be logged a second time meanwhile.
+		if (!logData.retried) {
 			markRequestLogged(logData.id);
 		}
 		// A background response waits for this row to learn what it billed.
@@ -11581,51 +11685,13 @@ chat.openapi(completions, async (c) => {
 
 					// Calculate costs for cancelled request if billing is enabled
 					const billCancelled = shouldBillCancelledRequests();
-					let cancelledCosts: Awaited<
-						ReturnType<typeof calculateCosts>
-					> | null = null;
-					let estimatedPromptTokens: number | null = null;
-
-					if (billCancelled) {
-						// Estimate prompt tokens from messages
-						const tokenEstimation = estimateTokens(
-							usedProvider!,
-							messages,
-							null,
-							null,
-							null,
-						);
-						estimatedPromptTokens = tokenEstimation.calculatedPromptTokens;
-
-						// Calculate costs based on prompt tokens only (no completion yet)
-						// If web search tool was enabled, count it as 1 search for billing
-						cancelledCosts = await calculateCosts(
-							usedInternalModel,
-							usedProvider!,
-							usedRegion ?? null,
-							estimatedPromptTokens,
-							0, // No completion tokens yet
-							null, // No cached tokens
-							{
-								prompt: messages
-									.map((m) => messageContentToString(m.content))
-									.join("\n"),
-								completion: "",
-							},
-							null, // No reasoning tokens
-							0, // No output images
-							undefined,
-							inputImageCountFor(usedInternalModel),
-							// Bill for web search if it was enabled, except where only
-							// response evidence may count one
-							webSearchTool && !usedWebSearchFormat() ? 1 : null,
-							project.organizationId,
-							undefined, // imageQuality
-							null, // reportedImageInputTokens
-							null, // reportedImageOutputTokens
-							{ servedServiceTier, customPricing: customPricingMapping },
-						);
-					}
+					const cancelledCosts = billCancelled
+						? await priceCanceledPrompt(
+								// If web search tool was enabled, count it as 1 search for
+								// billing, except where only response evidence may count one
+								webSearchTool && !usedWebSearchFormat() ? 1 : null,
+							)
+						: null;
 
 					const baseLogEntry = createLogEntry(
 						requestId,
@@ -11674,19 +11740,15 @@ chat.openapi(completions, async (c) => {
 						content: null,
 						reasoningContent: null,
 						finishReason: "canceled",
-						promptTokens: billCancelled
-							? (
-									cancelledCosts?.promptTokens ?? estimatedPromptTokens
-								)?.toString()
-							: null,
+						promptTokens: cancelledCosts?.promptTokens.toString() ?? null,
 						completionTokens: billCancelled ? "0" : null,
-						totalTokens: billCancelled
-							? (
-									cancelledCosts?.promptTokens ?? estimatedPromptTokens
-								)?.toString()
-							: null,
+						totalTokens: cancelledCosts?.promptTokens.toString() ?? null,
 						reasoningTokens: null,
-						cachedTokens: null,
+						cachedTokens: cancelledCosts?.cachedTokens?.toString() ?? null,
+						cacheWriteTokens:
+							cancelledCosts?.cacheWriteTokens?.toString() ?? null,
+						cacheWrite1hTokens:
+							cancelledCosts?.cacheWrite1hTokens?.toString() ?? null,
 						hasError: false,
 						streamed: true,
 						canceled: true,
@@ -11694,6 +11756,7 @@ chat.openapi(completions, async (c) => {
 						inputCost: cancelledCosts?.inputCost ?? null,
 						outputCost: cancelledCosts?.outputCost ?? null,
 						cachedInputCost: cancelledCosts?.cachedInputCost ?? null,
+						cacheWriteInputCost: cancelledCosts?.cacheWriteInputCost ?? null,
 						requestCost: cancelledCosts?.requestCost ?? null,
 						webSearchCost: cancelledCosts?.webSearchCost ?? null,
 						imageInputTokens:
@@ -11706,14 +11769,14 @@ chat.openapi(completions, async (c) => {
 							cancelledCosts?.audioInputTokens?.toString() ?? null,
 						audioInputCost: cancelledCosts?.audioInputCost ?? null,
 						cost: cancelledCosts?.totalCost ?? null,
-						estimatedCost: cancelledCosts?.estimatedCost ?? false,
+						estimatedCost: cancelledCosts !== null,
 						discount: cancelledCosts?.discount ?? null,
 						pricingTier: cancelledCosts?.pricingTier ?? null,
 						pricingPeriod: cancelledCosts?.pricingPeriod ?? null,
 						dataStorageCost: billCancelled
 							? calculateDataStorageCost(
-									cancelledCosts?.promptTokens ?? estimatedPromptTokens,
-									null,
+									cancelledCosts?.promptTokens ?? null,
+									cancelledCosts?.cachedTokens ?? null,
 									0,
 									null,
 									retentionLevel,
@@ -11929,6 +11992,7 @@ chat.openapi(completions, async (c) => {
 						);
 
 						// Create a combined signal for both timeout and cancellation
+						providerCalled = false;
 						const fetchSignal = createStreamingCombinedSignal(
 							requestCanBeCanceled ? controller : undefined,
 							routingCfg,
@@ -11942,6 +12006,7 @@ chat.openapi(completions, async (c) => {
 							c.req.raw.signal.throwIfAborted();
 							modelChain.deadline.throwIfAborted();
 						}
+						providerCalled = !fetchSignal.aborted;
 						res = await fetchProvider(
 							url,
 							{
@@ -13271,6 +13336,8 @@ chat.openapi(completions, async (c) => {
 				let fullReasoningContent = "";
 				let finishReason: string | null = null;
 				let promptTokens = null;
+				// Whether `promptTokens` is the provider's count, not an estimate.
+				let promptReported = false;
 				let completionTokens: number | null = null;
 				let lastOutputCount: StreamedOutputCount | null = null;
 				let imageReport: ImageReport | null = null;
@@ -14455,6 +14522,7 @@ chat.openapi(completions, async (c) => {
 										usage.prompt_tokens > 0
 									) {
 										promptTokens = usage.prompt_tokens;
+										promptReported = true;
 									}
 									if (
 										usage.completion_tokens !== undefined &&
@@ -14770,6 +14838,7 @@ chat.openapi(completions, async (c) => {
 								);
 								if (usage.promptTokens !== null) {
 									promptTokens = usage.promptTokens;
+									promptReported = usage.promptTokens > 0;
 								}
 								if (usage.completionTokens !== null) {
 									completionTokens = usage.completionTokens;
@@ -15151,6 +15220,16 @@ chat.openapi(completions, async (c) => {
 							(calculatedPromptTokens ?? 0) + (calculatedCompletionTokens ?? 0);
 					}
 
+					let canceledUsageEstimated = false;
+					if (canceled && !promptReported && shouldBillCancelledRequests()) {
+						const usage = await estimateCanceledPrompt();
+						calculatedPromptTokens = usage.promptTokens;
+						cachedTokens = usage.cachedTokens || null;
+						cacheCreationTokens = usage.cacheWriteTokens || null;
+						cacheCreation1hTokens = usage.cacheWrite1hTokens || null;
+						calculatedTotalTokens =
+							usage.promptTokens + (calculatedCompletionTokens ?? 0);
+					}
 					if (canceled) {
 						const delivered = streamedOutput();
 						if (imageReport) {
@@ -15165,6 +15244,12 @@ chat.openapi(completions, async (c) => {
 									getUsedProviderMapping()?.maxOutput ?? Infinity,
 								) * (n ?? 1),
 						});
+						canceledUsageEstimated =
+							!promptReported ||
+							!lastOutputCount ||
+							(lastOutputCount.isOpening
+								? delivered.text + delivered.reasoning > 0
+								: outputTokens !== lastOutputCount.tokens);
 						if (outputTokens !== completionTokens) {
 							calculatedCompletionTokens = outputTokens;
 							// A reported total can hold tokens that are in neither count, such
@@ -15433,7 +15518,9 @@ chat.openapi(completions, async (c) => {
 								audioInputTokens,
 								cachedAudioInputTokens,
 								explicitCacheUsed,
-								servedServiceTier,
+								servedServiceTier: canceled
+									? canceledServiceTier()
+									: servedServiceTier,
 								customPricing: customPricingMapping,
 								allowOutputEstimate,
 							},
@@ -15832,6 +15919,16 @@ chat.openapi(completions, async (c) => {
 						// Always send [DONE] at the end of streaming if not already sent
 						if (!doneSent) {
 							try {
+								if (canceled) {
+									// For /v1/responses, which reads this in process.
+									await writeSSEAndCache({
+										event: "canceled",
+										data: JSON.stringify({
+											message: "Request canceled by client",
+										}),
+										id: String(eventId++),
+									});
+								}
 								await writeSSEAndCache({
 									event: "done",
 									data: "[DONE]",
@@ -16155,7 +16252,9 @@ chat.openapi(completions, async (c) => {
 						audioInputTokens: costs.audioInputTokens?.toString() ?? null,
 						audioInputCost: costs.audioInputCost ?? null,
 						cost: costs.totalCost,
-						estimatedCost: costs.estimatedCost,
+						estimatedCost:
+							costs.estimatedCost ||
+							(canceledUsageEstimated && billCancelledRequests),
 						discount: costs.discount,
 						pricingTier: costs.pricingTier,
 						pricingPeriod: costs.pricingPeriod,
@@ -16173,6 +16272,23 @@ chat.openapi(completions, async (c) => {
 						toolResults: streamingToolCalls,
 						toolChoice: tool_choice,
 					});
+
+					if (
+						promptReported &&
+						promptTokens &&
+						streamingError === null &&
+						costs.totalCost
+					) {
+						rememberReportedPrompt(
+							{
+								promptTokens,
+								cachedTokens: cachedTokens ?? 0,
+								cacheWriteTokens: cacheCreationTokens ?? 0,
+								cacheWrite1hTokens: cacheCreation1hTokens ?? 0,
+							},
+							webSearchCount,
+						);
+					}
 
 					// Report key health for the selected token source
 					if (envVarName !== undefined) {
@@ -16282,45 +16398,10 @@ chat.openapi(completions, async (c) => {
 		const canceledNonStreamingPluginIds = plugins?.map((p) => p.id) ?? [];
 
 		const billCancelled = shouldBillCancelledRequests();
-		let cancelledCosts: Awaited<ReturnType<typeof calculateCosts>> | null =
-			null;
-		let estimatedPromptTokens: number | null = null;
-
-		if (billCancelled) {
-			const tokenEstimation = estimateTokens(
-				usedProvider!,
-				messages,
-				null,
-				null,
-				null,
-			);
-			estimatedPromptTokens = tokenEstimation.calculatedPromptTokens;
-
-			cancelledCosts = await calculateCosts(
-				usedInternalModel,
-				usedProvider!,
-				usedRegion ?? null,
-				estimatedPromptTokens,
-				0, // No completion tokens
-				null, // No cached tokens
-				{
-					prompt: messages
-						.map((m) => messageContentToString(m.content))
-						.join("\n"),
-					completion: "",
-				},
-				null, // No reasoning tokens
-				0, // No output images
-				undefined,
-				inputImageCountFor(usedInternalModel),
-				webSearchTool ? 1 : null, // Bill for web search if it was enabled
-				project.organizationId,
-				undefined, // imageQuality
-				null, // reportedImageInputTokens
-				null, // reportedImageOutputTokens
-				{ servedServiceTier, customPricing: customPricingMapping },
-			);
-		}
+		// If web search tool was enabled, count it as 1 search for billing
+		const cancelledCosts = billCancelled
+			? await priceCanceledPrompt(webSearchTool ? 1 : null)
+			: null;
 
 		const baseLogEntry = createLogEntry(
 			requestId,
@@ -16369,15 +16450,14 @@ chat.openapi(completions, async (c) => {
 			content: null,
 			reasoningContent: null,
 			finishReason: "canceled",
-			promptTokens: billCancelled
-				? (cancelledCosts?.promptTokens ?? estimatedPromptTokens)?.toString()
-				: null,
+			promptTokens: cancelledCosts?.promptTokens.toString() ?? null,
 			completionTokens: billCancelled ? "0" : null,
-			totalTokens: billCancelled
-				? (cancelledCosts?.promptTokens ?? estimatedPromptTokens)?.toString()
-				: null,
+			totalTokens: cancelledCosts?.promptTokens.toString() ?? null,
 			reasoningTokens: null,
-			cachedTokens: null,
+			cachedTokens: cancelledCosts?.cachedTokens?.toString() ?? null,
+			cacheWriteTokens: cancelledCosts?.cacheWriteTokens?.toString() ?? null,
+			cacheWrite1hTokens:
+				cancelledCosts?.cacheWrite1hTokens?.toString() ?? null,
 			hasError: false,
 			streamed: false,
 			canceled: true,
@@ -16385,6 +16465,7 @@ chat.openapi(completions, async (c) => {
 			inputCost: cancelledCosts?.inputCost ?? null,
 			outputCost: cancelledCosts?.outputCost ?? null,
 			cachedInputCost: cancelledCosts?.cachedInputCost ?? null,
+			cacheWriteInputCost: cancelledCosts?.cacheWriteInputCost ?? null,
 			requestCost: cancelledCosts?.requestCost ?? null,
 			webSearchCost: cancelledCosts?.webSearchCost ?? null,
 			imageInputTokens: cancelledCosts?.imageInputTokens?.toString() ?? null,
@@ -16394,14 +16475,14 @@ chat.openapi(completions, async (c) => {
 			audioInputTokens: cancelledCosts?.audioInputTokens?.toString() ?? null,
 			audioInputCost: cancelledCosts?.audioInputCost ?? null,
 			cost: cancelledCosts?.totalCost ?? null,
-			estimatedCost: cancelledCosts?.estimatedCost ?? false,
+			estimatedCost: cancelledCosts !== null,
 			discount: cancelledCosts?.discount ?? null,
 			pricingTier: cancelledCosts?.pricingTier ?? null,
 			pricingPeriod: cancelledCosts?.pricingPeriod ?? null,
 			dataStorageCost: billCancelled
 				? calculateDataStorageCost(
-						cancelledCosts?.promptTokens ?? estimatedPromptTokens,
-						null,
+						cancelledCosts?.promptTokens ?? null,
+						cancelledCosts?.cachedTokens ?? null,
 						0,
 						null,
 						retentionLevel,
@@ -16608,6 +16689,7 @@ chat.openapi(completions, async (c) => {
 			// Non-streaming requests use a shorter timeout (default 80s).
 			// When we're forcing upstream SSE for openai/azure gpt-image-* (to
 			// dodge Azure's 122s sync wall), use the longer streaming timeout.
+			providerCalled = false;
 			const fetchSignal = forceImageStreamUpstream
 				? createStreamingCombinedSignal(
 						requestCanBeCanceled ? controller : undefined,
@@ -16634,6 +16716,7 @@ chat.openapi(completions, async (c) => {
 				c.req.raw.signal.throwIfAborted();
 				modelChain.deadline.throwIfAborted();
 			}
+			providerCalled = !fetchSignal.aborted;
 			res = await fetchProvider(
 				url,
 				{
@@ -18579,6 +18662,18 @@ chat.openapi(completions, async (c) => {
 		toolResults,
 		toolChoice: tool_choice,
 	});
+
+	if (promptTokens && !failedResponse && costs.totalCost) {
+		rememberReportedPrompt(
+			{
+				promptTokens,
+				cachedTokens: cachedTokens ?? 0,
+				cacheWriteTokens: cacheCreationTokens ?? 0,
+				cacheWrite1hTokens: cacheCreation1hTokens ?? 0,
+			},
+			webSearchCount,
+		);
+	}
 
 	if (!failedResponse) {
 		if (envVarName !== undefined) {

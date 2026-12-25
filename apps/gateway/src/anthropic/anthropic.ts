@@ -1393,6 +1393,8 @@ anthropic.openapi(messages, async (c) => {
 				: {}),
 		},
 		body: JSON.stringify(openaiRequest),
+		// The client's disconnect cancels the upstream call in the chat handler.
+		signal: c.req.raw.signal,
 	});
 	forwardRateLimitHeaders(c, response);
 

@@ -57,6 +57,7 @@ import { withManagedKeySelection } from "./lib/managed-key-selection.js";
 import { ProviderKeyRateLimitError } from "./lib/provider-key-rate-limit.js";
 import { mcpHandler } from "./mcp/mcp.js";
 import { registerMcpOAuthRoutes } from "./mcp/oauth.js";
+import { abandonedResponseMiddleware } from "./middleware/abandoned-response.js";
 import { corsMiddleware } from "./middleware/cors.js";
 import { euRegionMiddleware } from "./middleware/eu-region.js";
 import {
@@ -131,6 +132,8 @@ export const app = new OpenAPIHono<ServerTypes>();
 
 setInternalRequestHandler(async (path, init) => await app.request(path, init));
 
+// Outermost, so it sees the response that would be sent.
+app.use("*", abandonedResponseMiddleware);
 app.use("*", async (_c, next) => await withManagedKeySelection(next));
 
 const honoRequestLogger = createHonoRequestLogger({ service: "gateway" });
