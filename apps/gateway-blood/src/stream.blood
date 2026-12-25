@@ -85,11 +85,16 @@ pub struct Stream {
     priv saw_done: bool = false,
     /// The stream has given its last answer: `Done`, `Defer` or `Failed`. Later bytes are ignored.
     priv over: bool = false,
-    /// Whether an event came that is neither an error nor a mere greeting. Until then the client gets
-    /// nothing, because the request may still go elsewhere.
+    /// Whether an event came that the client can read. Until then it gets nothing, because the request may still go
+    /// elsewhere.
     priv opened: bool = false,
     priv held: std.bytes.Bytes,
     priv peeked: u64 = 0,
+    /// Whether the provider has queued the request or named what the prompt costs, and whether it has begun to think
+    /// or to write.
+    priv accepted: bool = false,
+    priv working: bool = false,
+    priv frame: Frame = .Between,
     /// An error at the start that may not be complete yet.
     priv waits: bool = false,
     priv template: Template,
@@ -173,6 +178,16 @@ priv fn Units.count(mut u: Units, text: [u8], has_halves: bool) -> u64 {
     u.units
 }
 
+/// Where the reader is among the lines of an event, which an empty one ends.
+@derive(Copy, Eq)
+priv enum Frame {
+    Between,
+    /// At the end of a line that was an event by itself.
+    Line,
+    /// Behind it, but still in the same event.
+    Inside,
+}
+
 /// An event that was no JSON, as logged.
 priv struct Damage {
     /// Its first 5000 characters.
@@ -216,8 +231,10 @@ priv const SCAN_ALWAYS: u64 = 65_536
 /// A buffer that has grown larger than this is given back once it is empty.
 priv const SPARE_ROOM: u64 = 524_288
 
-/// After this much without a real event the stream counts as begun.
-priv const PEEK_LIMIT: u64 = 262_144
+/// After this much without anything to read the client gets what there is.
+priv const PEEK_LIMIT: u64 = 4_194_304
+/// After this much the provider counts as at work.
+priv const START_LIMIT: u64 = 262_144
 
 /// The line TypeScript writes every 15 seconds while a stream is open.
 pub const KEEPALIVE: str = ": ping\n"
@@ -259,8 +276,8 @@ pub fn Stream.for_route(req: gateway.types.ChatRequest, route: gateway.types.Rou
     s
 }
 
-/// Whether the answer has begun: something came that is more than a greeting.
-pub fn Stream.has_begun(s: Stream) -> bool { s.opened }
+/// Whether the provider is at work. A client that leaves then pays for what it has counted.
+pub fn Stream.is_underway(s: Stream) -> bool { s.opened || s.accepted || s.working || s.peeked >= START_LIMIT }
 
 /// Whether a choice has ended in failure.
 pub fn Stream.has_failed(s: Stream) -> bool { s.failed_reason is .Some(_) }
@@ -435,7 +452,9 @@ priv fn scan(mut s: Stream, data: [u8], at_end: bool, mut out: std.bytes.Bytes) 
         let line_end = std.bytes.find_byte(data, at, size, '\n')
         if !std.bytes.starts_with(data[at..], b"data:") {
             if line_end == size { break }
-            let is_quiet = data[at] == ':' || line_end == at
+            let is_empty = line_end == at
+            let is_quiet = data[at] == ':' || is_empty
+            if is_empty { s.frame = if s.frame is .Line { .Inside } else { .Between } }
             at = line_end + 1
             if is_quiet { done = at }
             continue
@@ -447,9 +466,12 @@ priv fn scan(mut s: Stream, data: [u8], at_end: bool, mut out: std.bytes.Bytes) 
             done = at
             continue
         }
+        // TypeScript joins the lines of an event before it looks at them. Two whole ones make no JSON.
+        if s.frame is .Inside { s.opened = true }
         let closed = at_end || (line_end + 1 < size && data[line_end + 1] == '\n')
         if looks_whole(value) && event(mut s, value, closed, at_end, mut out) {
             if is_waiting(mut s) { break }
+            s.frame = .Line
             at = line_end
             done = at
             continue
@@ -458,11 +480,13 @@ priv fn scan(mut s: Stream, data: [u8], at_end: bool, mut out: std.bytes.Bytes) 
         let blank = find_blank_line(data, line_end)
         if blank == line_end {
             settle_text(mut s, value, data, line_end, mut out)
+            s.frame = .Line
             at = line_end
             done = at
             continue
         }
         if !joined_event(mut s, data, at, blank, at_end, mut out) || is_waiting(mut s) { break }
+        s.frame = .Line
         at = blank
         done = at
     }
@@ -562,16 +586,21 @@ priv fn read_json(mut s: Stream, value: [u8], closed: bool, at_end: bool, mut ou
     let root = doc.root()
     if !gateway.completion.is_tidy(root) { return read_json(mut s, gateway.completion.printed(root), closed, at_end, mut out) }
     if gateway.retry.reported(root) is .Some(failed) {
+        // What no retry helps ends the stream like an error in its middle once the provider is at work.
+        let is_final = s.working && (failed.reason is .ContentFilter | .ClientError)
         if !s.opened && !closed {
             s.waits = true
-        } else if !s.opened && !at_end {
+        } else if !s.opened && !at_end && !is_final {
             s.rejection = .Some(move failed)
         } else {
             on_error(mut s, move failed)
         }
         return true
     }
-    if !s.opened && !is_greeting(root) { s.opened = true }
+    if !s.opened {
+        if is_hidden(root) { s.working = true } else if !is_greeting(root) { s.opened = true }
+        if text_is(root, "type", "response.queued") { s.accepted = true }
+    }
     let mark = out.len()
     let holes = Holes {}
     let plain = read_event(mut s, root, mut out, mut holes) catch {
@@ -581,6 +610,7 @@ priv fn read_json(mut s: Stream, value: [u8], closed: bool, at_end: bool, mut ou
             false
         }
     }
+    if s.usage.prompt_tokens is .Some(_) { s.accepted = true }
     // A half can also come from an earlier event: a thought is told again with its signature.
     if s.has_halves { gateway.halves.unmark(mut out, mark) }
     s.template.ready = plain && !s.has_halves && learn(mut s.template, value, root, out.view_of()[mark..], mark, holes)
@@ -591,9 +621,35 @@ priv fn read_json(mut s: Stream, value: [u8], closed: bool, at_end: bool, mut ou
 priv fn is_greeting(root: std.json.DocNode) -> bool {
     let .Some(kind) = root.get("type") else { return false }
     match kind.as_str() ?? "" {
-        "response.created" | "response.in_progress" | "message_start" | "ping" | "keepalive" => true,
+        "response.queued" | "response.created" | "response.in_progress" | "message_start" | "ping" | "keepalive" => true,
         _ => false,
     }
+}
+
+/// `isHiddenStreamEvent`: events that open a block or close one without telling anything new. An error after them can
+/// still be tried elsewhere. Reasoning that ends with its encrypted payload does tell something.
+priv fn is_hidden(root: std.json.DocNode) -> bool {
+    let .Some(kind) = root.get("type") else { return false }
+    let item = root.get("item")
+    let block = root.get("content_block")
+    let part = root.get("part")
+    // The TypeScript gateway checks the shape of all three, whatever the event is.
+    for named in [item, block] { if named is .Some(node) && !(node.is_object() && node.get("type") is .Some(name) && name.as_str() is .Some(_)) { return false } }
+    let told: Option<std.json.DocNode> = if part is .Some(node) { if !node.is_object() { return false } else { node.get("text") } } else { .None }
+    if told is .Some(text) && text.as_str() is .None { return false }
+    let is_reasoning = item is .Some(node) && text_is(node, "type", "reasoning")
+    match kind.as_str() ?? "" {
+        "response.output_item.added" => is_reasoning,
+        "response.output_item.done" => if item is .Some(node) { is_reasoning && !gateway.completion.is_truthy(node.get("encrypted_content")) } else { false },
+        "response.reasoning_summary_part.added" => !gateway.completion.is_truthy(told),
+        "response.reasoning_summary_text.done" | "response.reasoning_summary_part.done" | "response.reasoning_text.done" | "content_block_stop" => true,
+        "content_block_start" => if block is .Some(node) { text_is(node, "type", "thinking") || text_is(node, "type", "text") } else { false },
+        _ => false,
+    }
+}
+
+priv fn text_is(node: std.json.DocNode, key: str, text: str) -> bool {
+    if node.get(key) is .Some(value) { (value.as_str() ?? "") == text } else { false }
 }
 
 /// An error in the middle of a stream ends it. A content filter's counts as the answer.

@@ -101,8 +101,14 @@ pub fn unconnected(cause: Cause, peer: Peer) -> gateway.retry.Failed {
     gateway.retry.Failed { stage: .Connect, status: 0, status_text: "TypeError", text: "fetch failed", reason: .UpstreamError, why: .Some(why) }
 }
 
-/// The stream of a 200 broke while nothing but its preamble had come.
-pub fn unopened(cause: Cause) -> gateway.retry.Failed { gateway.retry.broken_opening(if cause is .TimedOut { TIMEOUT } else { "terminated" }) }
+/// The stream of a 200 broke before the client could read any of it.
+pub fn unopened(cause: Cause) -> gateway.retry.Failed {
+    if !(cause is .TimedOut) { return gateway.retry.broken_opening("terminated") }
+    let failed = gateway.retry.broken_opening(TIMEOUT)
+    failed.timed_out = true
+    failed.code = "timeout"
+    failed
+}
 
 /// The body of a 200 that is no stream broke off. `status` is the provider's.
 pub fn unfinished(cause: Cause, status: u64) -> gateway.retry.Failed {
@@ -278,7 +284,8 @@ priv fn error_json(failed: gateway.retry.Failed, who: Who, streamed: bool) -> st
 /// The error a stream reports itself. `param` is JSON.
 priv fn push_reported_fields(mut f: Fields, failed: gateway.retry.Failed, who: Who, tells: bool, param: str) {
     let message = if who.stealth { redacted(failed.status) } else { failed.message.clone() }
-    f.begin(who, tells, message, failed.reason.name(), if who.stealth { failed.reason.name().to_owned() } else { failed.code.clone() }, false)
+    let kind = if failed.timed_out { "upstream_timeout" } else { failed.reason.name().to_owned() }
+    f.begin(who, tells, message, kind, if who.stealth { kind.clone() } else { failed.code.clone() }, false)
     f.raw("param", if who.stealth || param.is_empty() { "null" } else { param })
     if !(who.moved && tells) { f.text("responseText", if who.stealth { redacted(failed.status) } else { failed.text.clone() }) }
 }

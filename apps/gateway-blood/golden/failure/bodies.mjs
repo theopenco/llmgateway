@@ -833,6 +833,46 @@ const errors = [
 	{ message: "x", details: [1] },
 	{ message: "x", details: "text" },
 ];
+const reasoning = (more) => ({ type: "reasoning", ...more });
+/** Events that open a block or close one, and some that look like them. */
+const hidden = [
+	{ type: "response.output_item.added", item: reasoning() },
+	{ type: "response.output_item.added", item: { type: "message" } },
+	{ type: "response.output_item.added", item: null },
+	{ type: "response.output_item.added" },
+	{ type: "response.output_item.done", item: reasoning() },
+	{
+		type: "response.output_item.done",
+		item: reasoning({ encrypted_content: "" }),
+	},
+	{
+		type: "response.output_item.done",
+		item: reasoning({ encrypted_content: "gAAA" }),
+	},
+	{ type: "response.output_item.done", item: { type: "function_call" } },
+	{ type: "response.reasoning_summary_part.added", part: { text: "" } },
+	{ type: "response.reasoning_summary_part.added", part: { text: "Hm" } },
+	{ type: "response.reasoning_summary_part.added", part: { text: null } },
+	{ type: "response.reasoning_summary_part.added" },
+	{ type: "response.reasoning_summary_text.done", text: "Hm" },
+	{ type: "response.reasoning_summary_part.done", part: { text: "Hm" } },
+	{ type: "response.reasoning_summary_part.done", part: [] },
+	{ type: "response.reasoning_text.done", item: { type: 5 } },
+	{ type: "response.reasoning_text.done" },
+	{ type: "response.reasoning_text.delta", delta: "" },
+	{ type: "response.content_part.added", part: { text: "" } },
+].map((event) => [data({ type: "response.created" }), data(event)]);
+hidden.push(
+	...[
+		{ type: "content_block_start", content_block: { type: "thinking" } },
+		{ type: "content_block_start", content_block: { type: "text", text: "" } },
+		{ type: "content_block_start", content_block: { type: "tool_use" } },
+		{ type: "content_block_start", content_block: {} },
+		{ type: "content_block_stop" },
+		{ type: "content_block_stop", content_block: null },
+		{ type: "content_block_delta", delta: {} },
+	].map((event) => [data({ type: "message_start" }), data(event)]),
+);
 export const openings = [
 	[chunk],
 	[],
@@ -888,8 +928,25 @@ export const openings = [
 	['data: {"\\u0065rror":{"message":"escaped"}}\n\n'],
 	[data([1])],
 	[data("null")],
-	// Up to 256 KB are held back.
-	...[26_000, 26_300].map((size) => [
+	// The provider is at work, but there is nothing to read yet.
+	...hidden.flatMap((events) => [
+		[...events, data({ error: { message: "late" } })],
+		[
+			...events,
+			data({ error: { message: "no", type: "invalid_request_error" } }),
+		],
+		[...events, data({ error: { message: "no", code: "content_filter" } })],
+	]),
+	[
+		data({ type: "response.queued" }),
+		data({ error: { message: "no", type: "invalid_request_error" } }),
+	],
+	[
+		data({ type: "ping" }).replace("\n\n", "\n") + data({ type: "ping" }),
+		data({ error: { message: "late" } }),
+	],
+	// Up to 4 MB are held back.
+	...[419_000, 419_500].map((size) => [
 		...Array(10).fill(`: ${"x".repeat(size)}\n\n`),
 		data({ error: {} }),
 	]),

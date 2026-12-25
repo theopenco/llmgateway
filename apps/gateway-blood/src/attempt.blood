@@ -60,7 +60,7 @@ pub struct Attempt {
     pub broken: Option<gateway.failure.Cause> = .None,
     /// The client left while the provider was working.
     pub canceled: bool = false,
-    /// The provider's stream has begun: more than a greeting has arrived.
+    /// The provider is at work on the stream, see [[gateway.stream.Stream.is_underway]].
     pub streaming: bool = false,
     pub pinged_ms: i64 = 0,
     /// When the address of the provider was asked for.
@@ -664,7 +664,7 @@ priv fn on_events(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u6
     c.attempt.stream.now_ms = r.now_ms
     r.scratch.clear()
     let progress = gateway.stream.feed(mut c.attempt.stream, r.body, mut r.scratch)
-    c.attempt.streaming = c.attempt.streaming || (r.body.len() > 0 && c.attempt.stream.has_begun())
+    c.attempt.streaming = c.attempt.streaming || (r.body.len() > 0 && c.attempt.stream.is_underway())
     if last && (progress is .More || progress is .FirstToken) { progress = gateway.stream.end(mut c.attempt.stream, mut r.scratch) }
     if c.attempt.stream.first_token && c.attempt.first_token_ms is .None { c.attempt.first_token_ms = .Some(r.now_ms - c.attempt.called_ms) }
     if c.attempt.stream.reasoning.len() > 0 && c.attempt.first_reasoning_ms is .None {
@@ -974,7 +974,8 @@ priv fn log_failure(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: 
     let .Some(failed) = c.attempt.failed.clone() else { return }
     let id: str = if c.attempt.next is .GiveUp { c.log_id.clone() } else { gateway.ids.short_id(mut r.entropy, 20) }
     note(r, mut c, failed.status.to_u16(), failed.error_type().to_owned(), id)
-    if failed.reason is .ContentFilter && !(failed.stage is .Body) {
+    // Only a refusal with an error status can cost a fee.
+    if failed.reason is .ContentFilter && failed.stage is .Status {
         gateway.ending.ask_discounts(mut r, mut c, f, .FailedDiscounts)
     } else {
         gateway.ending.ask_margins(mut r, mut c, f, .FailedCarrier)

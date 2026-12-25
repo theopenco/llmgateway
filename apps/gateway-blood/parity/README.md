@@ -150,6 +150,7 @@ tenants of four account ages, because the trust tier decides limits, spend holds
 | `managed`                                   | `managed.mjs`  | the platform's keys in the database         |
 | `refusal`                                   | `refusals.mjs` | what a model lacks, budgets, bad bodies     |
 | `retry`                                     | `retries.mjs`  | the next provider, the next key, nobody     |
+| `held`                                      | `held.mjs`     | errors before the client can read anything  |
 | `images` `images-deferred`                  | `images.mjs`   | Gemini models that answer with images       |
 | `video`                                     | `videos.mjs`   | downloads of finished videos                |
 
