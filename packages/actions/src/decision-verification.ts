@@ -15,6 +15,7 @@ import {
 } from "./get-provider-endpoint.js";
 import { getProviderHeaders } from "./get-provider-headers.js";
 import { redactToken } from "./provider-key/redact.js";
+import { readProbeText } from "./read-probe-text.js";
 import { parseFileDataUrl } from "./transform-google-messages.js";
 import { RED_IMAGE_DATA_URL } from "./verification-image.js";
 
@@ -401,7 +402,7 @@ async function sendDecisionRequest(
 				),
 				signal: AbortSignal.timeout(120_000),
 			});
-			const text = await response.text();
+			const text = await readProbeText(response);
 			if (!response.ok) {
 				return response.status === 404
 					? `${upstreamErrorMessage(text, response.status)}. Decision models must be served on POST ${path}.`

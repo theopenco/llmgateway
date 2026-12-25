@@ -3,6 +3,7 @@ import { isEuGatewayMode } from "@/lib/eu-mode.js";
 
 import { logger, toError } from "@llmgateway/logger";
 
+import { reportSkippedContentCheck } from "./content-filter-skips.js";
 import {
 	checkInternalContentFilter,
 	hasInternalContentFilterCredential,
@@ -106,14 +107,15 @@ function moderationFailed(result: ContentFilterCheckResult): boolean {
 
 export async function hasClassifierCredential(
 	classifier: ContentFilterClassifier,
+	organizationId: string,
 ): Promise<boolean> {
 	switch (classifier) {
 		case "jev":
-			return await hasJevContentFilterCredential();
+			return await hasJevContentFilterCredential(organizationId);
 		case "internal":
 			return hasInternalContentFilterCredential();
 		case "openai":
-			return await hasOpenAIContentFilterCredential();
+			return await hasOpenAIContentFilterCredential(organizationId);
 	}
 }
 
@@ -121,12 +123,13 @@ export async function hasClassifierCredential(
 async function isClassifierAvailable(
 	classifier: ContentFilterClassifier,
 	options: {
+		context: Pick<GatewayContentFilterContext, "organizationId">;
 		classifierAllowed: (classifier: ContentFilterClassifier) => boolean;
 	},
 ): Promise<boolean> {
 	return (
 		options.classifierAllowed(classifier) &&
-		(await hasClassifierCredential(classifier))
+		(await hasClassifierCredential(classifier, options.context.organizationId))
 	);
 }
 
@@ -136,6 +139,7 @@ async function isClassifierAvailable(
  */
 export async function isDecidingClassifierAvailable(options: {
 	plan: TieredContentFilterPlan;
+	context: Pick<GatewayContentFilterContext, "organizationId">;
 	classifierAllowed: (classifier: ContentFilterClassifier) => boolean;
 	existing?: ContentFilterCheckResult | null;
 }): Promise<boolean> {
@@ -360,6 +364,13 @@ export async function evaluateContentFilterWithClassifiers(options: {
 		result = existing;
 	} else {
 		if (!(await isClassifierAvailable(plan.classifier, options))) {
+			if (options.classifierAllowed(plan.classifier)) {
+				reportSkippedContentCheck({
+					classifier: plan.classifier,
+					check: "deciding",
+					organizationId: context.organizationId,
+				});
+			}
 			return null;
 		}
 		result = await runContentFilterClassifier(
@@ -549,7 +560,12 @@ async function runImageCheck(
 	requestSignal: AbortSignal | undefined,
 	imageModeration: OpenAIImageModeration | undefined,
 ): Promise<(OpenAIContentFilterCheckResult & { durationMs: number }) | null> {
-	if (!(await hasOpenAIContentFilterCredential())) {
+	if (!(await hasOpenAIContentFilterCredential(context.organizationId))) {
+		reportSkippedContentCheck({
+			classifier: "openai",
+			check: "images",
+			organizationId: context.organizationId,
+		});
 		return null;
 	}
 	const startTime = performance.now();

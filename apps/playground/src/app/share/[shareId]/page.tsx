@@ -1,9 +1,10 @@
-import Link from "next/link";
+import { headers } from "next/headers";
 import { notFound } from "next/navigation";
 import { cache } from "react";
 
 import { ReadOnlyChatMessages } from "@/components/playground/chat-ui";
 import { ForkChatButton } from "@/components/playground/fork-chat-button";
+import { ReloadPage } from "@/components/reload-page";
 import { Wordmark } from "@/components/ui/wordmark";
 import { parsePlaygroundMessageMetadata } from "@/lib/message-metadata";
 import { createServerApiClient } from "@/lib/server-api";
@@ -186,6 +187,13 @@ export default async function SharedChatPage({
 }: {
 	params: Promise<{ shareId: string }>;
 }) {
+	// The content policy (next.config.ts) belongs to the document. A client
+	// navigation, such as the return from login, would show the chat in another
+	// one, so it is told to load this page instead.
+	if ((await headers()).get("sec-fetch-dest") === "empty") {
+		return <ReloadPage />;
+	}
+
 	const { shareId } = await params;
 	const data = await getSharedChat(shareId);
 
@@ -249,9 +257,11 @@ export default async function SharedChatPage({
 			/>
 			<div className="mx-auto flex min-h-screen w-full max-w-5xl flex-col px-4 py-8">
 				<header className="mx-auto w-full max-w-4xl pb-4">
-					<Link href="/" className="flex w-fit items-center gap-2">
+					{/* Loads the page anew: a client navigation would keep this page's
+					    content policy (next.config.ts). */}
+					<a href="/" className="flex w-fit items-center gap-2">
 						<Wordmark />
-					</Link>
+					</a>
 					<h1 className="mt-8 text-3xl font-semibold tracking-normal">
 						{data.share.title}
 					</h1>
@@ -266,7 +276,7 @@ export default async function SharedChatPage({
 					</div>
 				</header>
 				<div className="min-h-0 flex-1 pb-20">
-					<ReadOnlyChatMessages messages={messages} />
+					<ReadOnlyChatMessages messages={messages} isPublic />
 				</div>
 				{data.share.allowForking ? (
 					<ForkChatButton shareId={data.share.id} />
@@ -300,7 +310,9 @@ function toUiMessage(message: SharedMessage): UIMessage {
 			const parsedAudios = JSON.parse(message.audios) as unknown;
 			if (Array.isArray(parsedAudios)) {
 				for (const audio of parsedAudios.filter(isStoredAudioPart)) {
-					if (!audio.url) {
+					// The Lounge stores recordings inline. Any other address is one the
+					// author picked, and a player contacts it before anyone presses play.
+					if (!audio.url?.startsWith("data:")) {
 						continue;
 					}
 					parts.push({

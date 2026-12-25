@@ -1,0 +1,37 @@
+{{- /* An upgrade with --reuse-values lacks the chart's own networkPolicy. */}}
+{{- $policy := .Values.networkPolicy | default dict }}
+{{- if and (dig "enabled" true $policy) (or .Values.postgresql.enabled .Values.redis.enabled .Values.storageRedis.enabled) }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "llmgateway.fullname" . }}-datastores
+  labels:
+    {{- include "llmgateway.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "llmgateway.selectorLabels" . | nindent 6 }}
+    matchExpressions:
+      - key: app.kubernetes.io/component
+        operator: In
+        values: [postgresql, redis, redis-storage]
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "llmgateway.selectorLabels" . | nindent 14 }}
+            matchExpressions:
+              - key: app.kubernetes.io/component
+                operator: In
+                values: [api, gateway, worker]
+        {{- with $policy.extraFrom }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: 5432
+        - protocol: TCP
+          port: 6379
+{{- end }}
