@@ -17,6 +17,7 @@ import { assertClientIpHeaderConfigured } from "@llmgateway/shared/client-ip";
 import { getEnterpriseLicenseStatus } from "@llmgateway/shared/enterprise-license";
 
 import { app, healthChecker } from "./app.js";
+import { bloodGateway } from "./lib/blood-gateway.js";
 import { assertEuGatewayInfraConfig } from "./lib/eu-mode.js";
 import { drainPendingWork, pendingWorkCount } from "./lib/pending-work.js";
 import {
@@ -66,6 +67,7 @@ let metricsServer: ServerType | null = null;
 let realtime: RealtimeServer | null = null;
 let stopEnvInventoryPublisher: (() => void) | null = null;
 let stopReadinessGate: (() => void) | null = null;
+let stopBloodGatewayRefresh: (() => void) | undefined;
 
 async function startServer() {
 	// IAM IP allow-lists fail closed without a client IP, so refuse to serve
@@ -164,6 +166,8 @@ async function startServer() {
 	// keys of its own to report.
 	stopEnvInventoryPublisher = startProviderEnvInventoryPublisher();
 
+	stopBloodGatewayRefresh = bloodGateway?.start();
+
 	return server;
 }
 
@@ -253,6 +257,7 @@ const gracefulShutdown = async (signal: string, server: ServerType) => {
 	stopEnvInventoryPublisher?.();
 	stopEnvInventoryPublisher = null;
 	stopReadinessGate?.();
+	stopBloodGatewayRefresh?.();
 
 	try {
 		// Stop accepting new realtime sessions, then let the live calls hang up
@@ -331,6 +336,7 @@ const gracefulShutdown = async (signal: string, server: ServerType) => {
 
 		logger.info("Closing upstream dispatcher");
 		await closeUpstreamDispatcher();
+		await bloodGateway?.close();
 
 		// Flush batched analytics before the process winds down — posthog-node
 		// buffers events (~10s), and a redeploy would otherwise drop the tail.

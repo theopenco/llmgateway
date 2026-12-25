@@ -66,6 +66,8 @@ import {
 	userOrganization as userOrganizationTable,
 	userProject as userProjectTable,
 	wallet as walletTable,
+	BLOOD_GATEWAY_CACHE_TAG,
+	BLOOD_GATEWAY_SETTING_ID,
 } from "@llmgateway/db";
 import { managedKeySelectionsTotal } from "@llmgateway/instrumentation/metrics";
 import { logger } from "@llmgateway/logger";
@@ -535,6 +537,36 @@ export async function getContentFilterSettings(): Promise<ContentFilterSettings>
 	);
 	// Normalized on every read, whatever the cache holds.
 	return eu ? toEuContentFilterSettings(settings) : settings;
+}
+
+const BLOOD_GATEWAY_ORGANIZATIONS_TTL_SECONDS = 10;
+
+/**
+ * Ids of the organizations whose requests go to the Blood gateway; none while
+ * the master switch is off. The admin API evicts the tag on every change.
+ */
+export async function getBloodGatewayOrganizationIds(): Promise<string[]> {
+	return await swrWrap(
+		"bloodGateway:organizations",
+		[organizationTableName, systemSettingTableName],
+		async () => {
+			const rows = await db
+				.select({ id: organizationTable.id })
+				.from(organizationTable)
+				.where(
+					and(
+						eq(organizationTable.bloodGatewayEnabled, true),
+						sql`not exists (select 1 from ${systemSettingTable} where ${systemSettingTable.id} = ${BLOOD_GATEWAY_SETTING_ID} and not ${systemSettingTable.enabled})`,
+					),
+				)
+				.$withCache({
+					tag: BLOOD_GATEWAY_CACHE_TAG,
+					autoInvalidate: false,
+					config: { ex: BLOOD_GATEWAY_ORGANIZATIONS_TTL_SECONDS },
+				});
+			return rows.map((row) => row.id);
+		},
+	);
 }
 
 /**

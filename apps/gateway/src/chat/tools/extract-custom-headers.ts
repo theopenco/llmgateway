@@ -1,3 +1,5 @@
+import { PASSED_ON_HEADER } from "@/lib/blood-forward.js";
+
 export function extractCustomHeaders(c: any): Record<string, string> {
 	return customHeadersFrom(c.req.raw.headers.entries());
 }
@@ -7,8 +9,14 @@ export function customHeadersFrom(
 ): Record<string, string> {
 	const customHeaders: Record<string, string> = {};
 	for (const [key, value] of headers) {
-		if (value !== undefined && key.toLowerCase().startsWith("x-llmgateway-")) {
-			const suffix = key.toLowerCase().substring("x-llmgateway-".length);
+		const name = key.toLowerCase();
+		if (
+			value !== undefined &&
+			name.startsWith("x-llmgateway-") &&
+			// Between the two gateways, not metadata of the caller.
+			name !== PASSED_ON_HEADER
+		) {
+			const suffix = name.substring("x-llmgateway-".length);
 			customHeaders[suffix] = Array.isArray(value) ? value.join(", ") : value;
 		}
 	}

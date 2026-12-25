@@ -113,6 +113,17 @@ export const gatewayRequestsShedTotal = new Counter({
 	registers: [metricsRegistry],
 });
 
+// Requests of organizations opted in to the Blood gateway
+// (apps/gateway/src/lib/blood-gateway.ts). transport is http or websocket;
+// outcome is answered, client_closed or failed (once sent, never retried), or
+// unreachable or paused (circuit open), which this gateway served itself.
+export const gatewayBloodForwardsTotal = new Counter({
+	name: "gateway_blood_forwards_total",
+	help: "Requests of organizations opted in to the Blood gateway, by outcome",
+	labelNames: ["transport", "outcome"] as const,
+	registers: [metricsRegistry],
+});
+
 // In-flight spend holds (apps/gateway/src/lib/spend-reservation.ts). result is
 // admitted, rejected, shadow_rejected (shadow mode would have rejected),
 // shadow_cap_reached (it would have because the cap in reason was already

@@ -8,6 +8,7 @@ import {
 	reportTrackedKeyError,
 	reportTrackedKeySuccess,
 } from "@/lib/api-key-health.js";
+import { bloodGateway } from "@/lib/blood-gateway.js";
 import { logRealtimeClientError } from "@/lib/client-error-log.js";
 import { getRetryAfter } from "@/lib/error-response.js";
 import { parseApiTokenFromHeaders } from "@/lib/extract-api-token.js";
@@ -22,6 +23,7 @@ import {
 	closeRealtimeSessionRecord,
 	createRealtimeSessionRecord,
 } from "./billing.js";
+import { tunnelUpgrade } from "./blood-tunnel.js";
 import {
 	findRealtimeMapping,
 	findRealtimeTranscriptionMapping,
@@ -50,6 +52,7 @@ import type {
 	RealtimePreflightResult,
 	RealtimeSessionType,
 } from "./preflight.js";
+import type { BloodGateway } from "@/lib/blood-gateway.js";
 import type { IncomingMessage, Server } from "node:http";
 import type { Duplex } from "node:stream";
 import type { WebSocket } from "ws";
@@ -221,6 +224,32 @@ function extractClientIp(req: IncomingMessage): string | undefined {
 	return getClientIpFromNodeHeaders(req.headers);
 }
 
+/**
+ * A connection to the Blood gateway when the caller's organization is opted in
+ * to it. Null for everybody else, and for credentials refused below.
+ */
+async function connectToBlood(
+	gateway: BloodGateway,
+	req: IncomingMessage,
+	live: boolean,
+): Promise<Duplex | null> {
+	let token = extractToken(req);
+	const secret = extractSubprotocolSecret(parseOfferedSubprotocols(req));
+	if (secret) {
+		if (token || live) {
+			return null;
+		}
+		try {
+			token = (await getClientSecretRecord(secret))?.token;
+		} catch {
+			return null;
+		}
+	}
+	return token && (await gateway.wants(token, req.headers))
+		? await gateway.connect()
+		: null;
+}
+
 export interface RealtimeServer {
 	/**
 	 * Number of currently active proxy sessions.
@@ -334,6 +363,36 @@ export function attachRealtimeServer(server: Server): RealtimeServer {
 					"Realtime sessions are temporarily unavailable.",
 				);
 				return;
+			}
+
+			// Before anything is refused, counted or logged: the Blood gateway does
+			// all of it for the organizations it serves.
+			if (bloodGateway?.active) {
+				const upstream = await connectToBlood(bloodGateway, req, live);
+				if (upstream && accepting) {
+					upgraded = true;
+					const tunnel = tunnelUpgrade(
+						req,
+						socket,
+						head,
+						upstream,
+						(answered) => {
+							sessions.delete(tunnel);
+							if (!answered) {
+								writeHttpError(
+									socket,
+									502,
+									"upstream_connect_failed",
+									"Upstream connection terminated",
+									requestId,
+								);
+							}
+						},
+					);
+					sessions.add(tunnel);
+					return;
+				}
+				upstream?.destroy();
 			}
 
 			if (url.href.includes("%00")) {

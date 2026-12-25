@@ -45,6 +45,7 @@ import { imagesRoute } from "./images/route.js";
 import { airsideInference } from "./internal/airside-inference.js";
 import { keyRoute } from "./key/route.js";
 import { backpressureMiddleware } from "./lib/backpressure.js";
+import { bloodGateway } from "./lib/blood-gateway.js";
 import { isRequestBodyAbort } from "./lib/client-abort.js";
 import {
 	CodedHTTPException,
@@ -57,6 +58,7 @@ import { withManagedKeySelection } from "./lib/managed-key-selection.js";
 import { ProviderKeyRateLimitError } from "./lib/provider-key-rate-limit.js";
 import { mcpHandler } from "./mcp/mcp.js";
 import { registerMcpOAuthRoutes } from "./mcp/oauth.js";
+import { bloodGatewayMiddleware } from "./middleware/blood-gateway.js";
 import { corsMiddleware } from "./middleware/cors.js";
 import { euRegionMiddleware } from "./middleware/eu-region.js";
 import {
@@ -130,6 +132,14 @@ This document: https://api.llmgateway.io/openapi.json (mirrored at https://llmga
 export const app = new OpenAPIHono<ServerTypes>();
 
 setInternalRequestHandler(async (path, init) => await app.request(path, init));
+
+// First of all: the Blood gateway counts, limits, logs, traces and answers CORS
+// itself, and a request it passes on comes back through everything below. Any
+// later and one request would count twice, or have its body read or its headers
+// rewritten before it is passed on.
+if (bloodGateway) {
+	app.use("*", bloodGatewayMiddleware(bloodGateway));
+}
 
 app.use("*", async (_c, next) => await withManagedKeySelection(next));
 
