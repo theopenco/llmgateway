@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { encryptProviderKeyForStorage } from "@llmgateway/actions";
 import { db, tables } from "@llmgateway/db";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
+import { toCustomerLog } from "@llmgateway/shared/customer-log";
 
 import { app } from "./app.js";
 import { resetKeyHealth } from "./lib/api-key-health.js";
@@ -12,6 +13,17 @@ import {
 } from "./lib/provider-account-errors.js";
 import { createGatewayApiTestHarness } from "./test-utils/gateway-api-test-harness.js";
 import { waitForLogs } from "./test-utils/test-helpers.js";
+
+type Log = Awaited<ReturnType<typeof waitForLogs>>[number];
+
+/** Every status code a customer reads on a row, own key or not. */
+function customerStatuses(log: Log) {
+	const { errorDetails, routingMetadata } = toCustomerLog(log);
+	return {
+		row: errorDetails?.statusCode,
+		attempts: routingMetadata?.routing?.map((attempt) => attempt.status_code),
+	};
+}
 
 interface EndpointCase {
 	name: string;
@@ -276,10 +288,17 @@ describe("provider account errors on non-chat endpoints", () => {
 		};
 	}
 
-	async function finalLog(expectedCount: number) {
+	/** The status on the row and on every attempt it lists. */
+	function expectCustomerStatus(log: Log, status: number) {
+		const { row, attempts } = customerStatuses(log);
+		expect(row).toBe(status);
+		expect(new Set(attempts ?? [status])).toEqual(new Set([status]));
+	}
+
+	async function finalLog(expectedCount: number, failed = true) {
 		const logs = await waitForLogs(expectedCount);
 		expect(logs).toHaveLength(expectedCount);
-		for (const log of logs) {
+		for (const log of logs.filter((entry) => failed || entry.hasError)) {
 			expect(Number(log.cost ?? 0)).toBe(0);
 		}
 		const last = logs.find((log) => !log.retried);
@@ -388,6 +407,7 @@ describe("provider account errors on non-chat endpoints", () => {
 			expect(log.finishReason).toBe("upstream_error");
 			expect(log.errorDetails?.statusCode).toBe(429);
 			expect(log.errorDetails?.responseText).toContain(QUOTA_TEXT);
+			expectCustomerStatus(log, 502);
 		});
 
 		it("answers a platform-key 401 with a neutral 502", async () => {
@@ -407,6 +427,7 @@ describe("provider account errors on non-chat endpoints", () => {
 			const log = await finalLog(2);
 			expect(log.finishReason).toBe("gateway_error");
 			expect(log.errorDetails?.statusCode).toBe(401);
+			expectCustomerStatus(log, 502);
 		});
 
 		it.each([
@@ -446,6 +467,10 @@ describe("provider account errors on non-chat endpoints", () => {
 				const log = await finalLog(2);
 				expect(log.errorDetails?.statusCode).toBe(reply.status);
 				expect(log.errorDetails?.responseText).toContain(reply.message);
+				expectCustomerStatus(
+					log,
+					reply.status === 402 || reply.status === 403 ? 502 : reply.status,
+				);
 			},
 		);
 
@@ -475,6 +500,15 @@ describe("provider account errors on non-chat endpoints", () => {
 
 			expect(attempts).toEqual(tokens);
 			expect(res.status, res.text).toBe(200);
+
+			// The row that succeeded still lists the failed attempt.
+			const log = await finalLog(2, false);
+			const stored = log.routingMetadata?.routing?.map((a) => a.status_code);
+			expect(stored ?? [429, 200]).toEqual([429, 200]);
+			expect(customerStatuses(log)).toEqual({
+				row: undefined,
+				attempts: stored && [502, 200],
+			});
 		});
 
 		it.each(["badRequest", "tooLarge", "unprocessable"] as const)(

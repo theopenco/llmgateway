@@ -27,6 +27,24 @@ const PLATFORM_VIDEO_JOB_REJECTION: VideoJobError = {
 	message: PLATFORM_PROVIDER_REJECTION_MESSAGE,
 };
 
+/**
+ * Tells the log's customer reader which text the API gives for this job, so
+ * that the log row can keep the provider's own.
+ */
+export function videoLogCustomerText(
+	storedText: string,
+	jobError: VideoJobError | null,
+): "stored" | "rejection" | "neutral" {
+	switch (jobError?.message) {
+		case storedText:
+			return "stored";
+		case PLATFORM_PROVIDER_REJECTION_MESSAGE:
+			return "rejection";
+		default:
+			return "neutral";
+	}
+}
+
 /** Fields that echo the customer's input, whose wording proves nothing. */
 const ECHOED_INPUT_KEYS = new Set([
 	"input",

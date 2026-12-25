@@ -13,7 +13,11 @@ import {
 	providers,
 } from "@llmgateway/models";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
-import { PLATFORM_PROVIDER_ERROR_MESSAGE } from "@llmgateway/shared/provider-errors";
+import { toCustomerLog } from "@llmgateway/shared/customer-log";
+import {
+	PLATFORM_PROVIDER_ERROR_MESSAGE,
+	PLATFORM_PROVIDER_REJECTION_MESSAGE,
+} from "@llmgateway/shared/provider-errors";
 import {
 	estimateVideoCostUsd,
 	estimateVideoInputDurationSeconds,
@@ -1641,7 +1645,24 @@ describe("error of a failed video job", () => {
 		expect(callback).toMatchObject({ status: "failed" });
 		// The API answers with the same stored error.
 		expect(callback?.error).toEqual(job?.error);
-		return { job: job!, log: logs[0], polls };
+		// So does the log, on our key without the provider's own answer.
+		const log = logs[0];
+		const shown = toCustomerLog(log);
+		expect(shown.errorDetails?.responseText).toBe(job?.error?.message);
+		expect(shown).toEqual(
+			log.usedMode === "api-keys"
+				? log
+				: {
+						...log,
+						errorDetails: {
+							statusCode: 502,
+							statusText: log.errorDetails?.statusText,
+							responseText: job?.error?.message,
+						},
+						upstreamResponse: null,
+					},
+		);
+		return { job: job!, log, polls };
 	}
 
 	test("our key: polling errors about our account stay out of the job error and the callback", async () => {
@@ -1768,6 +1789,66 @@ describe("error of a failed video job", () => {
 		},
 	);
 
+	test("our key: a refused request keeps its reason without stored payloads", async () => {
+		await createFailingJob({
+			usedMode: "credits",
+			provider: "minimax",
+			model: "minimax-hailuo-2-3",
+		});
+		await db
+			.update(tables.organization)
+			.set({ retentionLevel: "none" })
+			.where(eq(tables.organization.id, organizationId));
+		const base_resp = { status_code: 2013, status_msg: "invalid params" };
+		const { log } = await failJob([
+			() => Response.json({ status: "Fail", base_resp }),
+		]);
+
+		expect(log).toMatchObject({
+			rawResponse: null,
+			upstreamResponse: null,
+			unifiedFinishReason: "upstream_error",
+		});
+		expect(toCustomerLog(log).errorDetails?.responseText).toBe(
+			"invalid params",
+		);
+	});
+
+	test.each([
+		{
+			code: "InvalidParameter",
+			message: "The duration exceeds your plan quota",
+			shown: PLATFORM_PROVIDER_REJECTION_MESSAGE,
+			reason: "upstream_error",
+		},
+		{
+			code: "Throttling",
+			message: "Too many requests, flagged as content_policy_violation",
+			shown: PLATFORM_PROVIDER_ERROR_MESSAGE,
+			reason: "content_filter",
+		},
+	])(
+		"our key: the log hides what the API hides, $code",
+		async ({ code, message, shown, reason }) => {
+			await createFailingJob({
+				usedMode: "credits",
+				provider: "atlascloud",
+				model: "kling-v3-0",
+			});
+			const { log } = await failJob([
+				() =>
+					Response.json({
+						code: 200,
+						data: { status: "failed", error: { code, message } },
+					}),
+			]);
+
+			expect(log.unifiedFinishReason).toBe(reason);
+			expect(log.errorDetails?.responseText).toBe(message);
+			expect(toCustomerLog(log).errorDetails?.responseText).toBe(shown);
+		},
+	);
+
 	test.each([
 		{ loc: ["body", "duration"], type: "literal_error", kept: true },
 		{ loc: ["body", "prompt"], type: "downstream_service_error", kept: false },
@@ -1850,12 +1931,108 @@ describe("error of a failed video job", () => {
 		expect(JSON.stringify(job.error)).not.toContain("our-video");
 	});
 
-	test("our key: a completed job shows no error object", async () => {
-		await createFailingJob({ usedMode: "credits" });
-		respond({ status: "completed", error: { code: "", message: "" } });
-		const { job } = await pollAndRead();
-		expect(job).toMatchObject({ status: "completed", error: null });
+	const emptyError = { code: "", message: "" };
+	const billingError = { code: "Notice", message: "Billing warning" };
+
+	test.each([
+		{ name: "an empty error", answer: { error: emptyError }, kept: true },
+		{ name: "account wording", answer: { error: billingError }, kept: false },
+		{
+			name: "a code without a text",
+			answer: { error: { code: "Billing", message: "" } },
+			kept: false,
+		},
+		{
+			name: "other wording",
+			answer: { error: { message: "Low balance on the shared account" } },
+			kept: false,
+		},
+		{ name: "a plain text", answer: { error: "Billing warning" }, kept: false },
+		{
+			name: "account wording outside an error field",
+			answer: { error: emptyError, message: "Billing warning" },
+			kept: false,
+		},
+		{ name: "another message", answer: { message: "Success" }, kept: true },
+		{
+			name: "an error in a nested answer",
+			answer: { error: null, data: { error: billingError } },
+			kept: false,
+		},
+	])(
+		"our key: a completed job shows no error, $name",
+		async ({ answer, kept }) => {
+			await createFailingJob({ usedMode: "credits" });
+			respond({ status: "completed", ...answer });
+			const { job, logs } = await pollAndRead();
+
+			expect(job).toMatchObject({ status: "completed", error: null });
+			const [log] = logs;
+			expect(log).toMatchObject({
+				finishReason: "completed",
+				hasError: false,
+				rawResponse: { id: jobId, object: "video", status: "completed" },
+				upstreamResponse: answer,
+			});
+			if (
+				"error" in answer &&
+				typeof answer.error === "object" &&
+				answer.error
+			) {
+				expect(log.errorDetails?.responseText).toBe(answer.error.message);
+			}
+			expect(toCustomerLog(log)).toEqual({
+				...log,
+				errorDetails: null,
+				upstreamResponse: kept ? log.upstreamResponse : null,
+			});
+		},
+	);
+
+	test("the customer's own key: a completed job keeps the provider's error", async () => {
+		await createFailingJob({ usedMode: "api-keys" });
+		respond({ status: "completed", error: billingError });
+		const [log] = (await pollAndRead()).logs;
+
+		expect(log.errorDetails?.responseText).toBe(billingError.message);
+		expect(toCustomerLog(log)).toEqual(log);
 	});
+
+	test.each([
+		{ retentionLevel: "retain", answer: { status: "failed" } },
+		{
+			retentionLevel: "retain",
+			answer: { status: "failed", message: accountText },
+		},
+		{ retentionLevel: "none", answer: { status: "failed" } },
+	] as const)(
+		"our key: a failed job without an error keeps its answer, $retentionLevel",
+		async ({ retentionLevel, answer }) => {
+			await createFailingJob({ usedMode: "credits" });
+			await db
+				.update(tables.organization)
+				.set({ retentionLevel })
+				.where(eq(tables.organization.id, organizationId));
+			respond(answer);
+			const { job, logs } = await pollAndRead();
+
+			expect(job).toMatchObject({ status: "failed", error: null });
+			const [log] = logs;
+			expect(log).toMatchObject({ hasError: true, errorDetails: null });
+			const shown = toCustomerLog(log);
+			expect(shown).toEqual({ ...log, upstreamResponse: null });
+			if (retentionLevel === "none") {
+				expect(shown.rawResponse).toBeNull();
+			} else {
+				expect(shown.rawResponse).toMatchObject({
+					id: jobId,
+					object: "video",
+					status: "failed",
+					error: null,
+				});
+			}
+		},
+	);
 });
 
 test("logs a finished job with a long request id", async () => {

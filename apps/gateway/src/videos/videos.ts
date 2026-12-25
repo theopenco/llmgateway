@@ -7902,11 +7902,13 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 							attempt.provider === score.providerId && attempt.succeeded,
 					)
 						? undefined
-						: routingAttempts.find(
-								(attempt) =>
-									attempt.provider === score.providerId &&
-									attempt.succeeded === false,
-							);
+						: routingAttempts
+								.filter(
+									(attempt) =>
+										attempt.provider === score.providerId &&
+										attempt.succeeded === false,
+								)
+								.at(-1);
 					return failedAttempt
 						? {
 								...score,
