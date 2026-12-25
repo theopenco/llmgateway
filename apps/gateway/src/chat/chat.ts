@@ -13131,6 +13131,7 @@ chat.openapi(completions, async (c) => {
 														errorType,
 														message: errorMessage,
 														code: errorCode,
+														providerType: statusText,
 														responseText: errorResponseText,
 														details:
 															extractAnthropicErrorDetailsFromJson(
@@ -13989,6 +13990,7 @@ chat.openapi(completions, async (c) => {
 															errorType,
 															message: errorMessage,
 															code: errorCode,
+															providerType: openAiCompatibleStreamError.type,
 															param: openAiCompatibleStreamError.param,
 															responseText: errorResponseText,
 														}),

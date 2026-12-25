@@ -66,6 +66,10 @@ function retryHeaders(opts: {
 const REQUEST_ERROR_CODE_PATTERN =
 	/^(?:InvalidParameter|DataInspection)|^(?:context_length_exceeded|string_above_max_length|invalid_(?:prompt|value|input_image|base64_image|image(?:_format|_mode|_url)?)|image_(?:generation_user_error|too_large|too_small|parse_error|file_too_large|file_not_found|content_policy_violation)|unsupported_image_media_type|empty_image_file|failed_to_download_image)$/;
 
+function isRequestErrorCode(code: unknown): boolean {
+	return typeof code === "string" && REQUEST_ERROR_CODE_PATTERN.test(code);
+}
+
 /**
  * What a customer reads instead of the provider's text, or null when that text
  * may stay: on their own key, for a content filter block or a blocked safety
@@ -87,10 +91,7 @@ export function platformErrorMessage(opts: {
 	}
 	const isRequestError =
 		opts.finishReason === "client_error" ||
-		opts.codes?.some(
-			(code) =>
-				typeof code === "string" && REQUEST_ERROR_CODE_PATTERN.test(code),
-		);
+		opts.codes?.some(isRequestErrorCode);
 	if (!isRequestError) {
 		return PLATFORM_PROVIDER_ERROR_MESSAGE;
 	}
@@ -129,6 +130,8 @@ export function streamErrorBody(opts: {
 	errorType: string;
 	message: string;
 	code: string;
+	/** The provider's own `type`, which can name a request error too. */
+	providerType?: unknown;
 	param?: unknown;
 	responseText: string;
 	/** Anthropic's machine-readable detail, e.g. `error_code`. */
@@ -139,13 +142,20 @@ export function streamErrorBody(opts: {
 		finishReason: type,
 		responseText,
 		credentialSource: opts.credentialSource,
-		codes: [code],
+		codes: [code, opts.providerType],
 	});
 	if (platformMessage && (responseText || !isOwnMessage(502, message))) {
+		// Clients act on a known request code, e.g. by shortening the input.
+		const keepsCode =
+			!responseText ||
+			(platformMessage === PLATFORM_PROVIDER_REJECTION_MESSAGE &&
+				isRequestErrorCode(code) &&
+				!ACCOUNT_WORDING_PATTERN.test(code) &&
+				!shouldRedactProviderError(opts.provider));
 		return {
 			message: platformMessage,
 			type,
-			code: responseText ? type : code,
+			code: keepsCode ? code : type,
 			param: null,
 			responseText: responseText && platformMessage,
 		};

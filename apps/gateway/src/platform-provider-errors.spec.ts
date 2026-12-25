@@ -487,9 +487,37 @@ describe("provider errors on platform credentials", () => {
 		expect(readError(res.text)).toMatchObject(TOO_LONG);
 	});
 
-	it("keeps the code Responses clients act on", async () => {
+	it.each([
+		["as the first event", []],
+		["after output", [OUTPUT]],
+	])("keeps a request error known only by its type %s", async (_, before) => {
+		const error = {
+			message: TOO_LONG.message,
+			type: TOO_LONG.code,
+			code: "request_error",
+		};
 		await mockProvider("openai", "platform", () =>
-			body([failedEvent(TOO_LONG)]),
+			body([...before, frame({ error })]),
+		);
+
+		const res = await chat(true);
+
+		expect(readError(res.text)).toMatchObject({
+			message: error.message,
+			code: error.code,
+		});
+	});
+
+	it.each([
+		["", TOO_LONG.message, TOO_LONG.message],
+		[
+			" when the text names our account",
+			"Too long for project 123456789012",
+			PLATFORM_PROVIDER_REJECTION_MESSAGE,
+		],
+	])("keeps the code Responses clients act on%s", async (_, sent, message) => {
+		await mockProvider("openai", "platform", () =>
+			body([failedEvent({ ...TOO_LONG, message: sent })]),
 		);
 
 		const res = await send("/v1/responses", {
@@ -499,7 +527,8 @@ describe("provider errors on platform credentials", () => {
 		});
 
 		expect(res.text).toContain('"code":"context_length_exceeded"');
-		expect(res.text).toContain(TOO_LONG.message);
+		expect(res.text).toContain(message);
+		expect(res.text).not.toContain("123456789012");
 	});
 
 	it("hides a request error in a stream that names our account", async () => {
