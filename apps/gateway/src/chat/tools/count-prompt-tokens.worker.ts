@@ -12,6 +12,8 @@ export interface CountRequest {
 	ends: Uint32Array;
 	/** Tokens each piece has too many, because it starts or ends in a word. */
 	cuts: Uint8Array;
+	/** How many pieces there are at the end of each sample, if sampled. */
+	samples: Uint32Array;
 	/** `dense`: more tokens for all but plain text, not fewer. */
 	tokenizer: "o200k" | "dense" | "other";
 }
@@ -22,7 +24,7 @@ export interface CountReply {
 	least: number;
 	/** What this tokenizer counts. */
 	all: number;
-	/** The standard deviation of `least`, were the pieces picked by chance. */
+	/** The standard deviation of `least`, were the samples picked by chance. */
 	deviation: number;
 }
 
@@ -60,7 +62,7 @@ function leastTokens(piece: string, counted: number, isDense: boolean) {
 	return others + asianLeast;
 }
 
-function countPieces({ text, ends, cuts, tokenizer }: CountRequest) {
+function countPieces({ text, ends, cuts, samples, tokenizer }: CountRequest) {
 	let least = 0;
 	let all = 0;
 	let start = 0;
@@ -79,11 +81,16 @@ function countPieces({ text, ends, cuts, tokenizer }: CountRequest) {
 	}
 	const perChar = least / text.length;
 	let squares = 0;
+	let piece = 0;
 	start = 0;
-	for (const [index, end] of ends.entries()) {
-		const expected = (end - start) * perChar;
-		squares += (leasts[index] - expected) ** 2;
-		start = end;
+	for (const sample of samples) {
+		let difference = 0;
+		for (; piece < sample; piece++) {
+			const expected = (ends[piece] - start) * perChar;
+			difference += leasts[piece] - expected;
+			start = ends[piece];
+		}
+		squares += difference ** 2;
 	}
 	return { least, all, deviation: Math.sqrt(squares) };
 }

@@ -348,6 +348,19 @@ describe("counting the tokens of a prompt", () => {
 			);
 		});
 
+		test("in long and short texts", async () => {
+			const long = Array.from({ length: 10 }, () => dense.slice(0, 20_000));
+			for (const short of [English.text, "-".repeat(80)]) {
+				const messages = Array.from({ length: 2500 }, () => short);
+				const shortTokens = await tokens(short, OPENAI);
+				let real = await tokens(long, OPENAI);
+				real += shortTokens * messages.length;
+				const counted = await tokens([...long, ...messages], OPENAI);
+				expect(counted).toBeLessThanOrEqual(real);
+				expect(counted).toBeGreaterThan(real * 0.5);
+			}
+		});
+
 		test("with long gaps between words", async () => {
 			const row = `word${" ".repeat(396)}`;
 			const real = (await tokens(row.repeat(100), OPENAI)) / 100;

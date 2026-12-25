@@ -15,8 +15,10 @@ const PIECE_CHARS = 512;
 const MAX_COUNTED_CHARS = 256 * 1024;
 /** What the pieces say about the rest may be too high by this much, */
 const SAMPLE_MARGIN = 0.1;
-/** or by this many standard deviations where the pieces differ a lot. */
+/** or by this many standard deviations where the pieces differ a lot, */
 const SAMPLE_DEVIATIONS = 4;
+/** but not without limit: a prompt could be made cheap that way. */
+const MAX_SAMPLE_MARGIN = 0.5;
 /** For all counts of a canceled request together. */
 const COUNT_TIMEOUT_MS = 10_000;
 /** The longest count takes three seconds, most take milliseconds. */
@@ -138,20 +140,102 @@ async function countPieces(
 	}
 }
 
-/** Where to end a piece so that it does not split a token, if possible. */
-function pieceEnd(text: string, start: number, isSampled: boolean) {
-	const end = start + PIECE_CHARS;
-	if (end >= text.length) {
-		return { end: text.length, splits: false };
+type Pieces = Omit<CountRequest, "id" | "tokenizer">;
+
+/** The index itself, or the next where it would cut a surrogate pair. */
+const wholeIndex = (text: string, index: number) =>
+	/^[\ud800-\udbff][\udc00-\udfff]/.test(text.slice(index - 1, index + 1))
+		? index + 1
+		: index;
+
+/** Copying one string to the worker is faster than copying many. */
+function collectPieces() {
+	let sent = "";
+	const ends: number[] = [];
+	const cuts: number[] = [];
+	return {
+		add(text: string, cut: number) {
+			sent += text;
+			ends.push(sent.length);
+			cuts.push(cut);
+		},
+		pieceCount: () => ends.length,
+		finish: (samples: number[]): Pieces => ({
+			text: sent,
+			ends: Uint32Array.from(ends),
+			cuts: Uint8Array.from(cuts),
+			samples: Uint32Array.from(samples),
+		}),
+	};
+}
+
+async function cutTexts(
+	texts: readonly string[],
+	pause: Pause,
+): Promise<Pieces> {
+	const pieces = collectPieces();
+	for (const text of texts) {
+		for (let start = 0; start < text.length;) {
+			let end = Math.min(text.length, start + PIECE_CHARS);
+			let cut = 0;
+			if (end < text.length) {
+				// A new token starts at the space after a word.
+				const words = /^[^]*\S(?= )/.exec(text.slice(start, end + 1));
+				end = words ? start + words[0].length : wholeIndex(text, end);
+				// A token cut in two is up to two more than it was.
+				cut = words ? 0 : 2;
+			}
+			pieces.add(text.slice(start, end), cut);
+			start = end;
+			await pause();
+		}
 	}
-	// A new token starts at the space after a word. A sample must not end there:
-	// it would leave out the longest gaps between words.
-	const words = !isSampled && /^[^]*\S(?= )/.exec(text.slice(start, end + 1));
-	if (words) {
-		return { end: start + words[0].length, splits: false };
+	return pieces.finish([]);
+}
+
+/** Evenly spread, but in no rhythm that a text could have too. */
+const spread = (index: number) => (index * 0.618034) % 1;
+
+/**
+ * Samples of one length, spread over all texts as if they were one: where a
+ * short text ends, a sample goes on in the next, or long ones would count more.
+ */
+async function sampleTexts(
+	texts: readonly string[],
+	chars: number,
+	pause: Pause,
+): Promise<Pieces> {
+	const pieces = collectPieces();
+	const samples: number[] = [];
+	const gap = (chars - MAX_COUNTED_CHARS) * (PIECE_CHARS / MAX_COUNTED_CHARS);
+	const nextGap = () => gap * 2 * spread(samples.length + 1);
+	let sampleStart = Math.floor(nextGap() / 2);
+	let textStart = 0;
+	for (const text of texts) {
+		const textEnd = textStart + text.length;
+		while (sampleStart < textEnd) {
+			const sampleEnd = sampleStart + PIECE_CHARS;
+			const start = wholeIndex(text, Math.max(0, sampleStart - textStart));
+			const end = wholeIndex(
+				text,
+				Math.min(text.length, sampleEnd - textStart),
+			);
+			// Both ends can be inside a token.
+			pieces.add(
+				text.slice(start, end),
+				(start > 0 ? 1 : 0) + (end < text.length ? 2 : 0),
+			);
+			if (sampleEnd > textEnd) {
+				break;
+			}
+			samples.push(pieces.pieceCount());
+			sampleStart = sampleEnd + Math.floor(nextGap());
+			await pause();
+		}
+		textStart = textEnd;
+		await pause();
 	}
-	const isPair = /[\ud800-\udbff]/.test(text[end - 1]);
-	return { end: isPair ? end - 1 : end, splits: true };
+	return pieces.finish(samples);
 }
 
 /** Tokens a model reads texts as, as far as that is known. */
@@ -162,9 +246,6 @@ export interface TokenCount {
 	most: number;
 }
 
-/** Evenly spread, but in no rhythm that a text could have too. */
-const spread = (index: number) => (index * 0.618034) % 1;
-
 async function countTexts(
 	texts: readonly string[],
 	chars: number,
@@ -173,48 +254,23 @@ async function countTexts(
 	deadline: number,
 ): Promise<TokenCount> {
 	const isSampled = chars > MAX_COUNTED_CHARS;
-	const pieceCount = MAX_COUNTED_CHARS / PIECE_CHARS;
-	const gap = isSampled ? (chars - MAX_COUNTED_CHARS) / pieceCount : 0;
-	const nextGap = () => gap * 2 * spread(ends.length + 1);
-	// Copying one string to the worker is faster than copying many.
-	let sent = "";
-	const ends: number[] = [];
-	const cuts: number[] = [];
-	// Skipped characters carry over, so that many short texts are sampled too.
-	let skip = nextGap() / 2;
-	for (const text of texts) {
-		let start = skip;
-		while (start < text.length) {
-			const from = Math.floor(start);
-			const { end, splits } = pieceEnd(text, from, isSampled);
-			sent += text.slice(from, end);
-			// A token cut in two is up to two more than it was. What a sampled
-			// piece starts with can be the rest of one.
-			cuts.push((splits ? 2 : 0) + (isSampled && from > 0 ? 1 : 0));
-			ends.push(sent.length);
-			start = end + nextGap();
-			await pause();
-		}
-		skip = start - text.length;
-	}
+	const pieces = isSampled
+		? await sampleTexts(texts, chars, pause)
+		: await cutTexts(texts, pause);
 	const { least, all, deviation } = await countPieces(
-		{
-			text: sent,
-			ends: Uint32Array.from(ends),
-			cuts: Uint8Array.from(cuts),
-			tokenizer,
-		},
+		{ ...pieces, tokenizer },
 		deadline,
 	);
-	const perCounted = chars / sent.length;
-	const margin = isSampled
-		? Math.max(least * SAMPLE_MARGIN, deviation * SAMPLE_DEVIATIONS)
-		: 0;
+	const perCounted = chars / pieces.text.length;
+	const margin = Math.min(
+		least * MAX_SAMPLE_MARGIN,
+		Math.max(least * SAMPLE_MARGIN, deviation * SAMPLE_DEVIATIONS),
+	);
 	const mostRatio = tokenizer === "o200k" ? MOST_RATIO : MOST_RATIO_OTHERS;
 	return {
 		// Adding fractions can end just below a whole number.
 		least: isSampled
-			? Math.max(0, Math.floor((least - margin) * perCounted))
+			? Math.floor((least - margin) * perCounted)
 			: Math.floor(least + 1e-6),
 		most: Math.ceil(all * perCounted * mostRatio),
 	};
