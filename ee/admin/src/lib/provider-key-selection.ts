@@ -18,7 +18,7 @@ export function providerKeySelectionPositions(keys: readonly SelectionKey[]) {
 	const positions = new Map<string, number | string>();
 	const scopes = new Map<string, { position: number; pool?: number }>();
 	for (const key of keys) {
-		const steps = servedGroups(key).map((group) => {
+		const steps = servedGroups(key, keys).map((group) => {
 			const scope = JSON.stringify([key.provider, key.region, group]);
 			const state = scopes.get(scope) ?? { position: 0 };
 			scopes.set(scope, state);
@@ -33,8 +33,15 @@ export function providerKeySelectionPositions(keys: readonly SelectionKey[]) {
 	return positions;
 }
 
+function isShared(key: SelectionKey): boolean {
+	return key.trafficScope !== "internal" && !key.dedicatedOrganizations?.length;
+}
+
 /** The groups of requests a key can be chosen for, each with its own order. */
-function servedGroups(key: SelectionKey): string[] {
+function servedGroups(
+	key: SelectionKey,
+	keys: readonly SelectionKey[],
+): string[] {
 	// Customers never see an internal-only key, so it takes no position there.
 	if (key.trafficScope === "internal") {
 		return ["internal"];
@@ -42,13 +49,31 @@ function servedGroups(key: SelectionKey): string[] {
 	if (key.dedicatedOrganizations?.length) {
 		return key.dedicatedOrganizations.map(({ id }) => `organization:${id}`);
 	}
-	return key.audience ?? [`unconverted:${key.variant}`];
+	if (key.audience) {
+		return key.audience;
+	}
+	if (key.variant !== "default") {
+		return [key.variant];
+	}
+	// Not converted: it also serves the kinds without a key of their own.
+	const taken = new Set(
+		keys
+			.filter((other) => other.provider === key.provider && isShared(other))
+			.flatMap((other) => other.audience ?? [other.variant]),
+	);
+	return [
+		"default",
+		...["enterprise", "plans"].filter((kind) => !taken.has(kind)),
+	];
 }
 
-function selectionScope(key: SelectionKey): string {
+function selectionScope(
+	key: SelectionKey,
+	keys: readonly SelectionKey[],
+): string {
 	// Keys serving different kinds of organizations are never one pool: a kind
 	// left out of one would get the other's order wrong.
-	return JSON.stringify([key.provider, key.region, servedGroups(key)]);
+	return JSON.stringify([key.provider, key.region, servedGroups(key, keys)]);
 }
 /** Keep each eligible pool together at its first member without mutating persisted order. */
 export function providerKeySelectionOrder<T extends SelectionKey>(
@@ -57,9 +82,10 @@ export function providerKeySelectionOrder<T extends SelectionKey>(
 ): T[] {
 	const pools = new Map<string, T[]>();
 	const pooledIds = new Set<string>();
-	for (const key of keys) {
-		if (key.selectionStrategy === "round_robin" && isEligible(key)) {
-			const scope = selectionScope(key);
+	const eligible = keys.filter(isEligible);
+	for (const key of eligible) {
+		if (key.selectionStrategy === "round_robin") {
+			const scope = selectionScope(key, eligible);
 			const pool = pools.get(scope) ?? [];
 			pool.push(key);
 			pools.set(scope, pool);
@@ -71,7 +97,7 @@ export function providerKeySelectionOrder<T extends SelectionKey>(
 		if (!pooledIds.has(key.id)) {
 			return [key];
 		}
-		const scope = selectionScope(key);
+		const scope = selectionScope(key, eligible);
 		if (emitted.has(scope)) {
 			return [];
 		}

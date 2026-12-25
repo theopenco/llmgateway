@@ -203,12 +203,15 @@ function audienceHint(audience: Variant[]): string {
 /** Shown while a credential still follows the rule from before the list. */
 const OLD_KIND_RULE_HINT: Record<Variant, string> = {
 	default:
-		"Not converted: also serves enterprise, DevPass and Chat plans, but only where the provider has no other credential for them. Change a kind to replace this rule by the list.",
+		"Old rule: also serves enterprise, DevPass and Chat plans, but only where the provider has no other credential for them. Change a kind to use the list instead.",
 	enterprise:
-		"Not converted: enterprise plans fall back to the provider's other credentials where this one cannot serve. Change a kind to replace this rule by the list.",
+		"Old rule: where this credential is switched off or does not allow the model, the provider's other ones serve enterprise plans, but not while it is at a rate limit. Change a kind to use the list instead.",
 	plans:
-		"Not converted: DevPass and Chat plans fall back to the provider's other credentials where this one cannot serve. Change a kind to replace this rule by the list.",
+		"Old rule: where this credential is switched off or does not allow the model, the provider's other ones serve DevPass and Chat plans, but not while it is at a rate limit. Change a kind to use the list instead.",
 };
+
+const TAKES_FROM_OLD_RULE_HINT =
+	"Enterprise, DevPass and Chat plans ticked here no longer use this provider's credentials marked Not converted.";
 
 /**
  * Sentinel for "no region pinned". Radix Select cannot hold an empty string as
@@ -993,6 +996,14 @@ export function ProviderCredentialsManager({
 		return counts;
 	}, [liveCredentials]);
 
+	const oldRuleProviders = useMemo(
+		() =>
+			new Set(
+				liveCredentials.filter(hasOldKindRule).map(({ provider }) => provider),
+			),
+		[liveCredentials],
+	);
+
 	const regionsInUse = useMemo(
 		() =>
 			liveCredentials.map((credential) => ({
@@ -1572,6 +1583,7 @@ export function ProviderCredentialsManager({
 				<CredentialDialog
 					catalog={catalog}
 					credentialCounts={credentialCounts}
+					oldRuleProviders={oldRuleProviders}
 					regionsInUse={regionsInUse}
 					onClose={() => setCreating(false)}
 					saving={createMutation.isPending}
@@ -1620,6 +1632,7 @@ export function ProviderCredentialsManager({
 					credential={editing}
 					catalogEntry={catalogById.get(editing.provider)}
 					credentialCounts={credentialCounts}
+					oldRuleProviders={oldRuleProviders}
 					regionsInUse={regionsInUse}
 					onClose={() => setEditing(null)}
 					saving={updateMutation.isPending}
@@ -1926,6 +1939,7 @@ function CredentialDialog({
 	credential,
 	catalogEntry,
 	credentialCounts,
+	oldRuleProviders,
 	regionsInUse,
 	onClose,
 	onSubmit,
@@ -1938,6 +1952,8 @@ function CredentialDialog({
 	catalogEntry?: ProviderCredentialCatalogEntry;
 	/** Credentials already stored per provider and audience, keyed by provider id. */
 	credentialCounts: Map<string, VariantCounts>;
+	/** Providers with a shared credential that still follows the old kind rule. */
+	oldRuleProviders: ReadonlySet<string>;
 	/** Provider/region pairs already claimed, for annotating the region options. */
 	regionsInUse: { provider: string; region: string | null }[];
 	onClose: () => void;
@@ -1955,9 +1971,14 @@ function CredentialDialog({
 	const [token, setToken] = useState("");
 	const [comment, setComment] = useState(credential?.comment ?? "");
 	const [kinds, setKinds] = useState<Variant[]>(reachableKinds(credential));
-	const [keepsOldKindRule, setKeepsOldKindRule] = useState(
-		credential !== undefined && hasOldKindRule(credential),
-	);
+	const [kindsChanged, setKindsChanged] = useState(false);
+	// A credential without a list joins the rule of its provider.
+	const providerHasOldRule = oldRuleProviders.has(provider);
+	const keepsOldKindRule =
+		!kindsChanged &&
+		!credential?.audience &&
+		(providerHasOldRule ||
+			(credential !== undefined && hasOldKindRule(credential)));
 	const [selectionStrategy, setSelectionStrategy] = useState<
 		"ordered" | "round_robin"
 	>(credential?.selectionStrategy ?? "ordered");
@@ -2606,7 +2627,7 @@ function CredentialDialog({
 													aria-invalid={kinds.length === 0}
 													aria-describedby="audience-hint"
 													onCheckedChange={(checked) => {
-														setKeepsOldKindRule(false);
+														setKindsChanged(true);
 														setKinds(
 															VARIANT_ORDER.filter((entry) =>
 																entry === kind
@@ -2629,9 +2650,11 @@ function CredentialDialog({
 										? "Internal checks belong to no plan, so this credential takes no kinds."
 										: isDedicated
 											? "Serves only the dedicated organizations below, whatever their plan."
-											: keepsOldKindRule && credential
-												? OLD_KIND_RULE_HINT[credential.variant]
-												: audienceHint(kinds)}
+											: keepsOldKindRule
+												? OLD_KIND_RULE_HINT[credential?.variant ?? "default"]
+												: providerHasOldRule
+													? `${audienceHint(kinds)} ${TAKES_FROM_OLD_RULE_HINT}`
+													: audienceHint(kinds)}
 								</p>
 							</fieldset>
 						</div>

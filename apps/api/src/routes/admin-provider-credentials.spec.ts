@@ -272,10 +272,56 @@ describe("admin provider credentials", () => {
 		expect(await list()).toMatchObject([
 			{ comment: "renamed", variant: "enterprise", audience: null },
 		]);
+		// A new one without a list stays its peer, one with a list is exact.
+		const added = async (body: Record<string, unknown>) => {
+			const res = await create({
+				provider: "mistral",
+				token: "test-new-token",
+				skipValidation: true,
+				...body,
+			});
+			expect(res.status).toBe(201);
+			return ((await res.json()) as { credential: Credential }).credential;
+		};
+		expect(await added({})).toMatchObject({
+			variant: "default",
+			audience: null,
+		});
+		expect((await added({ audience: ALL_KINDS })).audience).toEqual(ALL_KINDS);
+
 		expect(await patch({ ...untouched, audience: ["plans"] })).toBe(200);
-		expect(await list()).toMatchObject([
-			{ variant: "plans", audience: ["plans"] },
-		]);
+		expect(
+			(await list()).find((credential) => credential.id === "old-rule"),
+		).toMatchObject({ variant: "plans", audience: ["plans"] });
+	});
+
+	test("derives the kinds from the row it saves, not the one it read", async () => {
+		const res = await create({
+			provider: "mistral",
+			token: "test-race-token",
+			skipValidation: true,
+		});
+		const { credential } = (await res.json()) as { credential: Credential };
+		const patch = async (body: Record<string, unknown>) =>
+			(
+				await app.request(`/admin/provider-credentials/${credential.id}`, {
+					method: "PATCH",
+					headers: { Cookie: cookie, "Content-Type": "application/json" },
+					body: JSON.stringify(body),
+				})
+			).status;
+		for (let round = 0; round < 5; round++) {
+			expect(
+				await Promise.all([
+					patch({ trafficScope: "internal" }),
+					patch({ trafficScope: "customer" }),
+				]),
+			).toEqual([200, 200]);
+			const [row] = await list();
+			expect(row.audience).toEqual(
+				row.trafficScope === "internal" ? null : ALL_KINDS,
+			);
+		}
 	});
 
 	test("limits a credential to the kinds of organizations it lists", async () => {

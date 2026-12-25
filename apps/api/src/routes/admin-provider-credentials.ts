@@ -88,8 +88,6 @@ import {
 	gte,
 	deletedProviderKeyStatus,
 	inArray,
-	isNull,
-	ne,
 	isRemovedProviderKeyStatus,
 	lt,
 	notInArray,
@@ -161,7 +159,7 @@ adminProviderCredentials.use("/*", adminMiddleware);
 const variantSchema = z.enum(PROVIDER_KEY_VARIANTS);
 /**
  * Organization kinds the credential serves, exactly. Left out or null, a new
- * credential serves every kind and a stored one keeps its list. Not accepted for
+ * credential gets `defaultAudience` and a stored one keeps its list. Not accepted for
  * a credential that is dedicated or for internal checks only.
  */
 const audienceInputSchema = z.array(variantSchema).min(1).nullable().optional();
@@ -201,9 +199,9 @@ const credentialSchema = z.object({
 	/**
 	 * The organization kinds this credential serves, exactly: it is never used
 	 * for the others, not even as a fallback. Null for a credential that is
-	 * dedicated or for internal checks only, and for one stored before lists
-	 * whose provider has a credential for a single kind: that one still falls
-	 * back by `variant`.
+	 * dedicated or for internal checks only, and for one that still falls back
+	 * by `variant`: its provider had a credential for a single kind, or an
+	 * active one with a list, when lists replaced that rule.
 	 */
 	audience: z.array(variantSchema).nullable(),
 	selectionStrategy: selectionStrategySchema,
@@ -589,6 +587,31 @@ function takesAudience(
 	>,
 ): boolean {
 	return !key.dedicatedOrganizationIds && key.trafficScope !== "internal";
+}
+
+/**
+ * What a shared credential serves when nobody names a kind: every kind. While
+ * the provider has other credentials from before the list, null keeps it their
+ * peer: a list would take enterprise, DevPass and Chat plans away from them.
+ */
+async function defaultAudience(
+	executor: Pick<typeof db, "query">,
+	provider: string,
+	id: string,
+): Promise<ProviderKeyVariant[] | null> {
+	const unconverted = await executor.query.providerKey.findFirst({
+		where: {
+			id: { ne: id },
+			managed: { eq: true },
+			provider: { eq: provider },
+			audience: { isNull: true },
+			dedicatedOrganizationIds: { isNull: true },
+			trafficScope: { ne: "internal" },
+			status: { notIn: [...REMOVED_PROVIDER_KEY_STATUSES] },
+		},
+		columns: { id: true },
+	});
+	return unconverted ? null : [...PROVIDER_KEY_VARIANTS];
 }
 
 /**
@@ -2674,10 +2697,6 @@ adminProviderCredentials.openapi(createCredential, async (c) => {
 		dedicatedOrganizationIds,
 		submittedAudience,
 	);
-	const audience = takesAudience({ dedicatedOrganizationIds, trafficScope })
-		? (submittedAudience ?? [...PROVIDER_KEY_VARIANTS])
-		: null;
-	const variant = audience?.[0] ?? "default";
 
 	await validateConfig(body.provider, config);
 	validateRegion(body.provider, region, { required: true });
@@ -2695,6 +2714,10 @@ adminProviderCredentials.openapi(createCredential, async (c) => {
 	// Generate the id up front so the AAD — which binds the ciphertext to the
 	// row id and the managed scope — can be computed before the INSERT.
 	const id = shortid();
+	const audience = takesAudience({ dedicatedOrganizationIds, trafficScope })
+		? (submittedAudience ?? (await defaultAudience(db, body.provider, id)))
+		: null;
+	const variant = audience?.[0] ?? "default";
 	// A first managed credential retires the env vars, so even adding one can
 	// leave the filter without a credential.
 	const next: CoverageKey = {
@@ -3056,14 +3079,6 @@ adminProviderCredentials.openapi(updateCredential, async (c) => {
 			scope.dedicatedOrganizationIds,
 			submittedAudience,
 		);
-		if (!takesAudience(scope)) {
-			updates.audience = null;
-			updates.variant = "default";
-		} else if (submittedAudience || !takesAudience(existing)) {
-			// One that joins the shared fleet serves every kind, as a new one does.
-			updates.audience = submittedAudience ?? [...PROVIDER_KEY_VARIANTS];
-			updates.variant = updates.audience[0];
-		}
 	}
 	if (body.selectionStrategy !== undefined) {
 		updates.selectionStrategy = body.selectionStrategy;
@@ -3102,7 +3117,7 @@ adminProviderCredentials.openapi(updateCredential, async (c) => {
 		}
 	}
 
-	if (Object.keys(updates).length === 0) {
+	if (Object.keys(updates).length === 0 && !submittedAudience) {
 		return c.json(
 			{
 				credential: toCredential(
@@ -3114,20 +3129,6 @@ adminProviderCredentials.openapi(updateCredential, async (c) => {
 		);
 	}
 
-	// Kinds, dedicated organizations and internal checks only exclude each other.
-	// A save that sets one clears the kinds itself; pin the others it does not
-	// write, so a concurrent update of them cannot commit a refused combination.
-	const scopeGuard = and(
-		(updates.audience || updates.trafficScope === "internal") &&
-			updates.dedicatedOrganizationIds === undefined
-			? isNull(tables.providerKey.dedicatedOrganizationIds)
-			: undefined,
-		(updates.audience || updates.dedicatedOrganizationIds) &&
-			updates.trafficScope === undefined
-			? ne(tables.providerKey.trafficScope, "internal")
-			: undefined,
-	);
-
 	// The status predicate pins the deleted-or-not state the read saw, so a
 	// concurrent delete cannot have this write resurrect (or rotate the token
 	// of) a row soft-deleted between the read above and this statement.
@@ -3138,6 +3139,28 @@ adminProviderCredentials.openapi(updateCredential, async (c) => {
 			.from(tables.providerKey)
 			.where(eq(tables.providerKey.id, id))
 			.for("update");
+		// Kinds, dedicated organizations and internal checks only exclude each
+		// other: judge them on the locked row, another save may have changed it.
+		const next = { ...current, ...updates };
+		const takesKinds = takesAudience(next);
+		if (
+			(submittedAudience && !takesKinds) ||
+			(next.dedicatedOrganizationIds && next.trafficScope === "internal")
+		) {
+			throw new HTTPException(409, {
+				message:
+					"The credential's dedicated organizations or use changed while saving. Reload and try again.",
+			});
+		}
+		if (!takesKinds) {
+			updates.audience = null;
+			updates.variant = "default";
+		} else if (submittedAudience || !takesAudience(current)) {
+			// One that joins the shared fleet serves what a new one does.
+			updates.audience =
+				submittedAudience ?? (await defaultAudience(tx, existing.provider, id));
+			updates.variant = updates.audience?.[0] ?? "default";
+		}
 		const risk = await findRiskBeforeWrite(tx, existing.provider, id, {
 			...current,
 			...updates,
@@ -3159,7 +3182,6 @@ adminProviderCredentials.openapi(updateCredential, async (c) => {
 						: notInArray(tables.providerKey.status, [
 								...REMOVED_PROVIDER_KEY_STATUSES,
 							]),
-					scopeGuard,
 				),
 			)
 			.returning();
@@ -3177,12 +3199,6 @@ adminProviderCredentials.openapi(updateCredential, async (c) => {
 	const { updated, previousAudience, risk } = result;
 
 	if (!updated) {
-		if (scopeGuard) {
-			throw new HTTPException(409, {
-				message:
-					"The credential's audience, dedicated organizations or use changed while saving. Reload and try again.",
-			});
-		}
 		throw new HTTPException(404, { message: "Credential not found" });
 	}
 

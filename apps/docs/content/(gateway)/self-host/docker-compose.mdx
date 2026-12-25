@@ -198,9 +198,12 @@ Managed credentials cover the same axes as the environment variables they replac
   environment variables stay unused. This differs from the `__ENTERPRISE` and
   `__PLANS` suffixes below, which fall back to the base variable.
 - Credentials for all organizations from before this list get all kinds when you
-  upgrade. Only a provider that also has a credential for a single kind keeps the
-  old rule, where the others stand in when that one cannot serve. Admin marks
-  its credentials **Not converted**: tick the kinds on each and save.
+  upgrade. Not converted are providers that also have a credential for a single
+  kind, or an active one with a list that names enterprise or DevPass and Chat
+  plans. They keep the old rule: another credential stands in where that one is
+  switched off or does not allow the model, but not while it is at a rate limit.
+  Admin marks them **Not converted**: tick the kinds on each and save. A new
+  credential there follows the old rule too until you pick its kinds.
 - A region, mirroring the `{ENV_VAR}__{REGION}` overrides. Required for
   providers with no global region, optional otherwise.
 - An optional list of allowed models, for accounts that only have part of the

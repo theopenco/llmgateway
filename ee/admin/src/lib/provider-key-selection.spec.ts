@@ -58,6 +58,32 @@ describe("provider key selection positions", () => {
 			["ent", 3],
 		]);
 	});
+	test("counts an unconverted key for the kinds without a key of their own", () => {
+		expect(
+			Array.from(
+				providerKeySelectionPositions([
+					key("old"),
+					{ ...key("new"), audience: ["default", "enterprise", "plans"] },
+				]),
+			),
+		).toEqual([
+			["old", 1],
+			["new", "1–2"],
+		]);
+		expect(
+			Array.from(
+				providerKeySelectionPositions([
+					key("old-ent", "ordered", "enterprise"),
+					key("old"),
+					{ ...key("ent"), audience: ["enterprise"] },
+				]),
+			),
+		).toEqual([
+			["old-ent", 1],
+			["old", 1],
+			["ent", 2],
+		]);
+	});
 	test("does not pool round-robin keys that serve different kinds", () => {
 		const keys = [
 			{ ...key("a", "round_robin"), audience: ["default", "enterprise"] },
