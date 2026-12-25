@@ -910,6 +910,70 @@ export function describeCanceledRequestCost(path: Path) {
 				},
 			);
 
+			test.skipIf(path !== "/v1/chat/completions")(
+				"the cache is written up to the marked text of a tool result with an image",
+				async () => {
+					const requestId = crypto.randomUUID();
+					const abort = new AbortController();
+					const { held } = provider.next({
+						usage: FIRST_USAGE,
+						hold: "request",
+					});
+					const text = (tokens: number, extra?: object) => ({
+						type: "text",
+						text: " a".repeat(tokens),
+						...extra,
+					});
+					const call = {
+						id: "call_1",
+						type: "function",
+						function: { name: "look", arguments: "{}" },
+					};
+					const pixel =
+						"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+					const pending = fetch(`${gatewayUrl}${path}`, {
+						method: "POST",
+						headers: {
+							"Content-Type": "application/json",
+							Authorization: "Bearer real-token",
+							"x-request-id": requestId,
+						},
+						body: JSON.stringify({
+							model: OPENAI,
+							prompt_cache_options: { mode: "explicit" },
+							messages: [
+								{ role: "user", content: "Look" },
+								{ role: "assistant", content: null, tool_calls: [call] },
+								{
+									role: "tool",
+									tool_call_id: "call_1",
+									content: [
+										text(6000, {
+											prompt_cache_breakpoint: { mode: "explicit" },
+										}),
+										text(1000),
+										{
+											type: "image_url",
+											image_url: { url: `data:image/png;base64,${pixel}` },
+										},
+									],
+								},
+							],
+						}),
+						signal: abort.signal,
+					}).catch(() => null);
+					await held;
+					abort.abort();
+					await pending;
+					const log = await logged(requestId);
+					expect(Number(log.promptTokens)).toBeGreaterThan(least(7000));
+					expect(Number(log.cacheWriteTokens)).toBeLessThan(least(6000) + 10);
+					expect(Number(log.cacheWriteTokens)).toBeGreaterThan(
+						least(6000) - 100,
+					);
+				},
+			);
+
 			test("a prompt without text still costs something", async () => {
 				const log = await cancel(
 					{

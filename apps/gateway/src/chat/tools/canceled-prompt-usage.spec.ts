@@ -461,6 +461,42 @@ describe("canceled prompt usage", () => {
 				});
 			});
 
+			test("of a tool result with an image for OpenAI", async () => {
+				const prompt: Messages = [
+					{
+						role: "tool",
+						tool_call_id: "call_1",
+						content: [
+							{ type: "text", text: " a".repeat(10_000) },
+							{ type: "image_url", image_url: { url: "https://a/b.png" } },
+						],
+					},
+				];
+				const marked = { prompt_cache_breakpoint: { mode: "explicit" } };
+				const body = {
+					prompt_cache_options: { mode: "explicit" },
+					input: [
+						{ type: "function_call_output", output: "listed" },
+						{
+							type: "function_call_output",
+							output: [
+								{ type: "input_text", text: " a".repeat(9000), ...marked },
+								{ type: "input_text", text: " a".repeat(1000) },
+								{ type: "input_image", image_url: "https://a/b.png" },
+							],
+						},
+					],
+				};
+				const first = await estimate(openai, prompt, body);
+				expect(first.promptTokens).toBeGreaterThan(10_000);
+				expect(first.cacheWriteTokens).toBeLessThanOrEqual(9000);
+				expect(first.cacheWriteTokens).toBeGreaterThan(9000 - 60);
+				expect(await estimate(openai, prompt, body)).toMatchObject({
+					cachedTokens: first.cacheWriteTokens,
+					cacheWriteTokens: 0,
+				});
+			});
+
 			test("and an argument of a tool call is no marker", async () => {
 				const input = { messages: [message(block(1, marker))] };
 				const messages = [message({ type: "tool_use", name: "post", input })];

@@ -329,6 +329,8 @@ async function recallTurn(
 /** A tool, message or content block of a request body. */
 interface PromptItem {
 	content?: unknown;
+	/** A tool result of the OpenAI Responses API. */
+	output?: unknown;
 	tool_calls?: unknown;
 	cache_control?: { type?: string; ttl?: string };
 	cachePoint?: { type?: string; ttl?: string };
@@ -352,13 +354,14 @@ function markerOf(item: PromptItem): { ttl?: string } | undefined {
 				: undefined;
 }
 
+/** The blocks in an item, or its text. */
+const blocksOf = (item: PromptItem) => asList(item.content ?? item.output);
+
 /** Markers of an item and of the blocks in it, a tool result's included. */
 function markersIn(value: unknown): { ttl?: string }[] {
 	const item = asItem(value);
 	const own = markerOf(item);
-	const nested = Array.isArray(item.content)
-		? item.content.flatMap(markersIn)
-		: [];
+	const nested = blocksOf(item).flatMap(markersIn);
 	return own ? [...nested, own] : nested;
 }
 
@@ -372,7 +375,7 @@ function afterLastMarker(items: readonly unknown[]): unknown[] {
 	return last === -1 || markerOf(marked)
 		? after
 		: [
-				...afterLastMarker(asList(marked.content)),
+				...afterLastMarker(blocksOf(marked)),
 				...asList(marked.tool_calls),
 				...after,
 			];
