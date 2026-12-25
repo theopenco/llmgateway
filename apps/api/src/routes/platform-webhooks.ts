@@ -3,6 +3,7 @@ import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
 import { platformSecretAuth } from "@/lib/platform-secret-auth.js";
+import { assertKeyCreatorMayAct } from "@/lib/unverified-account-gate.js";
 import { createRoute } from "@/utils/create-route.js";
 
 import { db, eq, shortid, tables } from "@llmgateway/db";
@@ -25,6 +26,9 @@ platformWebhooks.use("*", platformSecretAuth);
 // disrupt live event delivery. Reject test mode outright.
 platformWebhooks.use("*", async (c, next) => {
 	const platformKey = c.get("platformKey");
+	if (platformKey) {
+		await assertKeyCreatorMayAct(c, platformKey);
+	}
 	if (platformKey?.mode === "test") {
 		throw new HTTPException(403, {
 			message:

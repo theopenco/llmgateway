@@ -4,6 +4,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 
+import { extractErrorMessage } from "@/components/onboarding/completion-stream";
 import {
 	useAccountDeletionPreview,
 	useDeleteAccount,
@@ -106,7 +107,11 @@ export function AccountClient() {
 	const hasCredentialAccount = user?.accounts?.some(
 		(a) => a.providerId === "credential",
 	);
-	const emailEditable = !!hasCredentialAccount;
+	// Without a password the address can only be corrected before it is
+	// verified; the API then asks for a recent sign-in instead.
+	const emailEditable =
+		!!hasCredentialAccount ||
+		(user?.emailVerified === false && !user.isSsoUser);
 	const emailChanged =
 		emailEditable && email.trim().toLowerCase() !== user?.email?.toLowerCase();
 
@@ -131,7 +136,9 @@ export function AccountClient() {
 				body: {
 					name: name ?? undefined,
 					email: emailChanged ? email : undefined,
-					currentPassword: emailChanged ? currentPassword : undefined,
+					currentPassword: emailChanged
+						? currentPassword || undefined
+						: undefined,
 				},
 			});
 
@@ -147,8 +154,7 @@ export function AccountClient() {
 		} catch (error) {
 			toast({
 				title: "Error",
-				description:
-					error instanceof Error ? error.message : "An error occurred",
+				description: extractErrorMessage(error),
 				variant: "destructive",
 			});
 		}
@@ -230,7 +236,7 @@ export function AccountClient() {
 									</div>
 								)}
 							</div>
-							{emailChanged && (
+							{emailChanged && hasCredentialAccount && (
 								<div className="space-y-2">
 									<Label htmlFor="email-current-password">
 										Current password
@@ -270,7 +276,7 @@ export function AccountClient() {
 								onClick={handleUpdateUser}
 								disabled={
 									updateUserMutation.isPending ||
-									(emailChanged && !currentPassword)
+									(emailChanged && !!hasCredentialAccount && !currentPassword)
 								}
 							>
 								{updateUserMutation.isPending ? "Saving..." : "Save Changes"}

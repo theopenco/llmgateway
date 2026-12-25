@@ -251,6 +251,24 @@ describe("email change confirmation", () => {
 		expect((await signIn("admin@example.com")).status).toBe(401);
 	});
 
+	it("voids a pending change when a sign-in account is linked or removed", async () => {
+		const linked = {
+			id: "linked-account",
+			providerId: "github",
+			accountId: "linked-account",
+			userId: "test-user-id",
+		};
+		await patch({ email: newEmail, currentPassword });
+		await db.insert(tables.account).values(linked);
+		expect((await confirm(confirmationToken())).status).toBe(400);
+
+		sendEmail.mockClear();
+		await patch({ email: newEmail, currentPassword });
+		await db.delete(tables.account).where(eq(tables.account.id, linked.id));
+		expect((await confirm(confirmationToken())).status).toBe(400);
+		expect((await storedUser())?.email).toBe("admin@example.com");
+	});
+
 	it("invalidates old-address reset links while preserving unrelated verifications", async () => {
 		await app.request("/auth/request-password-reset", {
 			method: "POST",
@@ -1314,7 +1332,7 @@ describe("email change confirmation", () => {
 			}
 			sendEmail.mockRejectedValueOnce(new Error("Email delivery unavailable"));
 			expect((await patch({ email: newEmail, currentPassword })).status).toBe(
-				500,
+				503,
 			);
 			expect(
 				await db.query.verification.findFirst({

@@ -46,6 +46,7 @@ import {
 	getEffectiveRateLimit,
 	addApiKeyPeriodDuration,
 	getHourlyBudgetWindowStart,
+	onlySignsInThroughOwnCompany,
 	organizationCacheTag,
 	organizationTeam as organizationTeamTable,
 	organizationTeamIamRule as organizationTeamIamRuleTable,
@@ -85,6 +86,12 @@ import {
 	toEuContentFilterSettings,
 } from "@llmgateway/shared";
 import { isProjectScopedRole } from "@llmgateway/shared/organization-roles";
+import {
+	parseSettingObject,
+	parseUnverifiedAccountSettings,
+	SIGN_IN_PROTECTION_SETTING_ID,
+	type UnverifiedAccountSettings,
+} from "@llmgateway/shared/unverified-accounts";
 
 import {
 	getApiKeyFingerprint,
@@ -567,6 +574,123 @@ export async function getBloodGatewayOrganizationIds(): Promise<string[]> {
 			return rows.map((row) => row.id);
 		},
 	);
+}
+
+const UNVERIFIED_ACCOUNT_SETTINGS_TTL_SECONDS = 60;
+
+/**
+ * What the admin lets unverified accounts do. Pinned to a fixed TTL like the
+ * content filter settings above.
+ */
+export async function getUnverifiedAccountSettings(): Promise<UnverifiedAccountSettings> {
+	return await swrWrap(
+		`systemSetting:${SIGN_IN_PROTECTION_SETTING_ID}:unverified`,
+		[systemSettingTableName],
+		async () => {
+			const rows = await db
+				.select({ value: systemSettingTable.value })
+				.from(systemSettingTable)
+				.where(eq(systemSettingTable.id, SIGN_IN_PROTECTION_SETTING_ID))
+				.limit(1)
+				.$withCache({
+					tag: `system-setting:${SIGN_IN_PROTECTION_SETTING_ID}`,
+					autoInvalidate: false,
+					config: { ex: UNVERIFIED_ACCOUNT_SETTINGS_TTL_SECONDS },
+				});
+			return parseUnverifiedAccountSettings(parseSettingObject(rows[0]?.value));
+		},
+	);
+}
+
+/** Who created an API key, as far as email verification goes (cacheable). */
+export async function findKeyCreatorVerification(
+	userId: string,
+): Promise<Pick<User, "emailVerified" | "createdAt"> | undefined> {
+	const columns = {
+		emailVerified: userTable.emailVerified,
+		createdAt: userTable.createdAt,
+	};
+	const cached = await swrWrap(
+		`userVerification:${userId}`,
+		[userTableName],
+		async () => {
+			const rows = await db
+				.select(columns)
+				.from(userTable)
+				.where(eq(userTable.id, userId))
+				.limit(1);
+			return rows[0];
+		},
+	);
+	if (!cached || cached.emailVerified) {
+		return cached;
+	}
+	// The API verifies emails through the uncached client: read again with a
+	// short TTL, so a key works right after its owner opens the link. No SWR
+	// mirror: in an outage it would serve an old "unverified", while a failed
+	// read lets the request pass.
+	const [fresh] = await readFromPostgres(
+		async () =>
+			await db
+				.select(columns)
+				.from(userTable)
+				.where(eq(userTable.id, userId))
+				.limit(1)
+				.$withCache({
+					tag: `user-verification-fresh:${userId}`,
+					autoInvalidate: false,
+					config: { ex: FRESH_TTL_SECONDS },
+				}),
+	);
+	return fresh;
+}
+
+/**
+ * Whether an account only signs in through its own company, read as fresh as
+ * the unverified state above.
+ */
+export async function isCompanyAccountCached(userId: string): Promise<boolean> {
+	const rows = await readFromPostgres(
+		async () =>
+			await db
+				.select({ id: userTable.id })
+				.from(userTable)
+				.where(and(eq(userTable.id, userId), onlySignsInThroughOwnCompany()))
+				.limit(1)
+				.$withCache({
+					tag: `company-account:${userId}`,
+					autoInvalidate: false,
+					config: { ex: FRESH_TTL_SECONDS },
+				}),
+	);
+	return rows.length > 0;
+}
+
+/** Whether one of an organization's owners has verified their email (cacheable). */
+export async function hasVerifiedOwner(
+	organizationId: string,
+): Promise<boolean> {
+	const rows = await readFromPostgres(
+		async () =>
+			await db
+				.select({ id: userOrganizationTable.id })
+				.from(userOrganizationTable)
+				.innerJoin(userTable, eq(userTable.id, userOrganizationTable.userId))
+				.where(
+					and(
+						eq(userOrganizationTable.organizationId, organizationId),
+						eq(userOrganizationTable.role, "owner"),
+						eq(userTable.emailVerified, true),
+					),
+				)
+				.limit(1)
+				.$withCache({
+					tag: `verified-owner:${organizationId}`,
+					autoInvalidate: false,
+					config: { ex: FRESH_TTL_SECONDS },
+				}),
+	);
+	return rows.length > 0;
 }
 
 /**

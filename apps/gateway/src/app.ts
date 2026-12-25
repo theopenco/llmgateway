@@ -58,6 +58,7 @@ import { withManagedKeySelection } from "./lib/managed-key-selection.js";
 import { ProviderKeyRateLimitError } from "./lib/provider-key-rate-limit.js";
 import { mcpHandler } from "./mcp/mcp.js";
 import { registerMcpOAuthRoutes } from "./mcp/oauth.js";
+import { abandonedResponseMiddleware } from "./middleware/abandoned-response.js";
 import { bloodGatewayMiddleware } from "./middleware/blood-gateway.js";
 import { corsMiddleware } from "./middleware/cors.js";
 import { euRegionMiddleware } from "./middleware/eu-region.js";
@@ -71,6 +72,7 @@ import { requestBodyMiddleware } from "./middleware/request-body.js";
 import { requestIdMiddleware } from "./middleware/request-id.js";
 import { storableTextMiddleware } from "./middleware/storable-text.js";
 import { tracingMiddleware } from "./middleware/tracing.js";
+import { unverifiedAccountMiddleware } from "./middleware/unverified-account.js";
 import { models } from "./models/route.js";
 import { moderationsRoute } from "./moderations/route.js";
 import { ocrRoute } from "./ocr/route.js";
@@ -133,10 +135,13 @@ export const app = new OpenAPIHono<ServerTypes>();
 
 setInternalRequestHandler(async (path, init) => await app.request(path, init));
 
-// First of all: the Blood gateway counts, limits, logs, traces and answers CORS
-// itself, and a request it passes on comes back through everything below. Any
-// later and one request would count twice, or have its body read or its headers
-// rewritten before it is passed on.
+// Outermost, so it sees the response that would be sent.
+app.use("*", abandonedResponseMiddleware);
+
+// Before anything looks at the request: the Blood gateway counts, limits, logs,
+// traces and answers CORS itself, and a request it passes on comes back through
+// everything below. Any later and one request would count twice, or have its
+// body read or its headers rewritten before it is passed on.
 if (bloodGateway) {
 	app.use("*", bloodGatewayMiddleware(bloodGateway));
 }
@@ -178,6 +183,7 @@ app.use("*", keyStatusRateLimitMiddleware);
 // scale with the organization's lifetime spend tier. Only configured `/v1/*`
 // paths are throttled; everything else passes through.
 app.use("*", orgRateLimitMiddleware);
+app.use("*", unverifiedAccountMiddleware);
 
 // Middleware to check for application/json content type on POST requests
 // Excludes /mcp endpoint which handles its own content type validation

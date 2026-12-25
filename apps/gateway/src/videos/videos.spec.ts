@@ -12,7 +12,7 @@ import {
 	beforeEach,
 	afterEach,
 } from "vitest";
-import { processPendingVideoJobs } from "worker";
+import { batchProcessLogs, processPendingVideoJobs } from "worker";
 
 import { app } from "@/app.js";
 import { settleVideoHashStore } from "@/chat/tools/video-hash-store.js";
@@ -6168,6 +6168,584 @@ describe("videos", () => {
 				expect(JSON.parse(text).error).toEqual(answer);
 			},
 		);
+
+		describe("a create answer that is already finished", () => {
+			const accountText = "Quota exceeded for projects/our-cloud-project";
+			const veo = {
+				model: "google-vertex/veo-3.1-generate-preview",
+				size: "1280x720",
+				seconds: 8,
+			};
+			const grok = {
+				model: "xai/grok-imagine-video-1-5-lite",
+				size: "1280x720",
+				seconds: 6,
+			};
+			const muse = {
+				model: "meta/muse-video-2.0",
+				size: "1280x720",
+				seconds: 4,
+			};
+			const omni = {
+				model: "google-ai-studio/gemini-omni-1.1-flash",
+				seconds: 5,
+			};
+			const error = { code: "quota_exceeded", message: accountText };
+			const googleError = { code: 8, message: accountText };
+			const failures = [
+				{
+					name: "google-vertex",
+					body: veo,
+					answer: { name: "operations/1", done: true, error: googleError },
+				},
+				{
+					name: "xai done",
+					body: grok,
+					answer: { request_id: "xai-1", status: "done", error },
+				},
+				{
+					name: "xai failed",
+					body: grok,
+					answer: { request_id: "xai-1", status: "failed", error },
+				},
+				{
+					name: "meta",
+					body: muse,
+					answer: { id: "video_1", status: "completed", error },
+				},
+				{
+					name: "meta with a plain text",
+					body: muse,
+					answer: { id: "video_1", status: "completed", error: accountText },
+				},
+				{
+					name: "bytedance",
+					body: { model: "bytedance/seedance-2-5", seconds: 5, audio: false },
+					answer: {
+						id: "task-1",
+						status: "succeeded",
+						error,
+						usage: { completion_tokens: 100_000 },
+					},
+				},
+				{
+					name: "google-ai-studio",
+					body: omni,
+					answer: { id: "int-1", status: "completed", error: googleError },
+				},
+				{
+					name: "google-ai-studio error list",
+					body: omni,
+					answer: { id: "int-1", status: "completed", errors: [googleError] },
+				},
+				{
+					name: "google-ai-studio failed error list",
+					body: omni,
+					answer: { id: "int-1", status: "failed", errors: [googleError] },
+				},
+			];
+
+			async function seedKey(key: "platform" | "own", model: string) {
+				const provider = model.split("/")[0];
+				vi.stubEnv("GATEWAY_SPEND_CAPS_ENABLED", "true");
+				if (provider === "google-vertex") {
+					vi.stubEnv("LLM_GOOGLE_VERTEX_BASE_URL", mockServerUrl);
+					vi.stubEnv("GOOGLE_CLOUD_PROJECT", "managed-video-project");
+					vi.stubEnv("LLM_GOOGLE_VERTEX_REGION", "us-central1");
+				}
+				await (key === "own" ? seedOwnKey : seedPlatformKeys)(provider);
+			}
+
+			async function submitWithWebhook(body: Record<string, unknown>) {
+				const response = await submit({
+					...body,
+					callback_url: "https://example.com/hook",
+					callback_secret: "test-secret",
+				});
+				const text = await response.text();
+				expect(response.status, text).toBe(200);
+				return JSON.parse(text);
+			}
+
+			/** Everything a job can charge, after two passes of the worker. */
+			async function settle(id: string) {
+				for (let pass = 0; pass < 2; pass++) {
+					await db
+						.update(tables.videoJob)
+						.set({ nextPollAt: new Date(0) })
+						.where(eq(tables.videoJob.id, id));
+					await processPendingVideoJobs();
+					await batchProcessLogs();
+				}
+				const job = await db.query.videoJob.findFirst({ where: { id } });
+				const logs = await db.query.log.findMany();
+				expect(logs).toHaveLength(1);
+				const events = await db.query.webhookDeliveryLog.findMany({
+					where: { videoJobId: id },
+				});
+				const organization = await db.query.organization.findFirst({
+					where: { id: "org-id" },
+				});
+				const apiKey = await db.query.apiKey.findFirst({
+					where: { id: "token-id" },
+				});
+				const providerKeys = await db.query.providerKey.findMany();
+				return {
+					job,
+					log: logs[0],
+					events: events.map((event) => event.eventType),
+					charged: {
+						cost: Number(logs[0].cost),
+						credits: Number(
+							new Decimal(100).minus(organization?.credits ?? 0).toFixed(6),
+						),
+						apiKey: Number(apiKey?.usage),
+						providerKeys: providerKeys.reduce(
+							(sum, key) => sum + Number(key.usage),
+							0,
+						),
+						spendCounter: Number(
+							Number(
+								await redisClient.get(spendDailyKey("org-id", Date.now())),
+							).toFixed(6),
+						),
+					},
+				};
+			}
+
+			const nothing = {
+				cost: 0,
+				credits: 0,
+				apiKey: 0,
+				providerKeys: 0,
+				spendCounter: 0,
+			};
+
+			test.each(
+				failures.flatMap((failure) => [
+					{ ...failure, key: "platform" as const },
+					{ ...failure, key: "own" as const },
+				]),
+			)(
+				"with an error is a failed job that costs nothing: $name, $key key",
+				async ({ key, body, answer }) => {
+					await seedKey(key, body.model);
+					const calls = mockUpstream(200, answer);
+
+					const created = await submitWithWebhook(body);
+
+					expect(created.status).toBe("failed");
+					if (key === "platform") {
+						expect(created.error).toEqual({
+							code: "upstream_error",
+							message: PLATFORM_PROVIDER_ERROR_MESSAGE,
+						});
+					} else {
+						expect(created.error.message).toBe(accountText);
+					}
+
+					const { job, log, events, charged } = await settle(created.id);
+					expect(job).toMatchObject({
+						status: "failed",
+						cost: 0,
+						completedAt: expect.any(Date),
+						upstreamCreateResponse: { llmgateway_reserved_spend_usd: 0 },
+					});
+					expect(job?.error).toEqual(created.error);
+					expect(events).toEqual(["video.failed"]);
+					expect(charged).toEqual(nothing);
+					// The outcome is known, so nothing is polled.
+					expect(calls).toHaveLength(1);
+					expect(log).toMatchObject({
+						hasError: true,
+						finishReason: "upstream_error",
+						errorDetails: { responseText: accountText },
+						upstreamResponse: {
+							status: "failed",
+							error: { message: accountText },
+						},
+					});
+					expect(toCustomerLog(log).errorDetails?.responseText).toBe(
+						key === "platform" ? PLATFORM_PROVIDER_ERROR_MESSAGE : accountText,
+					);
+				},
+			);
+
+			test.each([
+				{
+					...alibaba,
+					answer: {
+						output: {
+							task_id: "task-1",
+							task_status: "FAILED",
+							code: "Throttling",
+							message: accountText,
+						},
+					},
+				},
+				{
+					...atlascloud,
+					answer: {
+						code: 200,
+						data: { id: "task-1", status: "failed", error: accountText },
+					},
+				},
+				{
+					...minimax,
+					answer: {
+						task_id: "task-1",
+						status: "Fail",
+						base_resp: { status_code: 0, status_msg: accountText },
+					},
+				},
+				{
+					...fal,
+					answer: {
+						request_id: "task-1",
+						status: "COMPLETED",
+						error: accountText,
+					},
+				},
+			])(
+				"with an error fails at the first status poll: $provider",
+				async ({ provider, body, answer }) => {
+					await seedKey("platform", provider);
+					mockUpstream(200, answer);
+
+					const created = await submitWithWebhook(body);
+					expect(created).toMatchObject({ status: "queued", error: null });
+
+					const { job, events, charged } = await settle(created.id);
+					expect(job).toMatchObject({
+						status: "failed",
+						error: { message: PLATFORM_PROVIDER_ERROR_MESSAGE },
+					});
+					expect(events).toEqual(["video.failed"]);
+					expect(charged).toEqual(nothing);
+				},
+			);
+
+			const video = { bytesBase64Encoded: "AAAA", mimeType: "video/mp4" };
+			const emptyError = { code: "", message: "" };
+
+			test.each(
+				[
+					{
+						name: "google-vertex",
+						body: veo,
+						answer: {
+							name: "operations/1",
+							done: true,
+							response: { videos: [video] },
+						},
+						status: "completed",
+						price: 3.2,
+					},
+					{
+						name: "meta with an empty error",
+						body: muse,
+						answer: { id: "video_1", status: "completed", error: emptyError },
+						status: "completed",
+						price: 0.32,
+					},
+					{
+						name: "xai",
+						body: grok,
+						answer: { request_id: "xai-1", status: "done", error: emptyError },
+						status: "queued",
+						price: 0.18,
+					},
+				].flatMap((success) => [
+					{ ...success, key: "platform" as const },
+					{ ...success, key: "own" as const },
+				]),
+			)(
+				"without an error completes and is charged once: $name, $key key",
+				async ({ key, body, answer, status, price }) => {
+					await seedKey(key, body.model);
+					mockUpstream(200, answer);
+
+					const created = await submitWithWebhook(body);
+					expect(created.status).toBe(status);
+
+					const { job, events, charged } = await settle(created.id);
+					expect(job).toMatchObject({ status: "completed" });
+					expect(events).toEqual(["video.completed"]);
+					expect(charged).toEqual({
+						cost: price,
+						credits: key === "platform" ? price : 0,
+						apiKey: price,
+						providerKeys: price,
+						spendCounter: key === "platform" ? price : 0,
+					});
+				},
+			);
+
+			test.each([
+				{
+					name: "google-vertex",
+					body: veo,
+					running: { name: "operations/1", done: false },
+					failed: { name: "operations/1", done: true, error: googleError },
+				},
+				{
+					name: "xai with an error",
+					body: grok,
+					running: { request_id: "xai-1", status: "pending", error },
+					failed: { status: "failed", error },
+				},
+			])(
+				"a job still running is queued and can fail later: $name",
+				async ({ body, running, failed }) => {
+					await seedKey("platform", body.model);
+					mockUpstream(200, running);
+
+					const created = await submitWithWebhook(body);
+					expect(created).toMatchObject({ status: "queued", error: null });
+
+					vi.restoreAllMocks();
+					mockUpstream(200, failed);
+					const { job, events, charged } = await settle(created.id);
+					expect(job).toMatchObject({
+						status: "failed",
+						error: { message: PLATFORM_PROVIDER_ERROR_MESSAGE },
+					});
+					expect(events).toEqual(["video.failed"]);
+					expect(charged).toEqual(nothing);
+				},
+			);
+
+			test("without a video is charged once as before: google-ai-studio", async () => {
+				await seedKey("platform", omni.model);
+				mockUpstream(200, { id: "int-1", status: "completed" });
+
+				const created = await submitWithWebhook(omni);
+				expect(created.status).toBe("completed");
+
+				const { job, events, charged } = await settle(created.id);
+				expect(job).toMatchObject({ status: "completed" });
+				expect(events).toEqual(["video.completed"]);
+				expect(charged).toEqual({
+					cost: 0.5068,
+					credits: 0.5068,
+					apiKey: 0.5068,
+					providerKeys: 0.5068,
+					spendCounter: 0.5068,
+				});
+			});
+
+			describe("a status check that calls a job done", () => {
+				const xaiRunning = { request_id: "xai-1", status: "pending" };
+				const xaiVideo = { url: "https://example.com/v.mp4", duration: 6 };
+				const xaiNoVideo = { url: "", duration: 6, respect_moderation: false };
+				const veoRunning = { name: "operations/1", done: false };
+				const free = { usage: { cost_in_usd_ticks: 0 } };
+				const keys = ["platform", "own"] as const;
+				const firstFrame = "data:image/png;base64,aGVsbG8=";
+
+				async function runJob(
+					key: "platform" | "own",
+					body: { model: string; image?: { image_url: string } },
+					running: Record<string, unknown>,
+					done: Record<string, unknown>,
+				) {
+					await seedKey(key, body.model);
+					mockUpstream(200, running);
+					const created = await submitWithWebhook(body);
+					expect(created.status).toBe("queued");
+
+					vi.restoreAllMocks();
+					mockUpstream(200, done);
+					return await settle(created.id);
+				}
+
+				test.each(
+					[
+						{ name: "an error", answer: { error, video: xaiVideo } },
+						{ name: "an error as a text", answer: { error: accountText } },
+						{ name: "an empty video", answer: { video: xaiNoVideo } },
+						{ name: "no video at all", answer: {} },
+					].flatMap((entry) => keys.map((key) => ({ ...entry, key }))),
+				)(
+					"charges nothing when xAI reports a cost of zero for $name, $key key",
+					async ({ key, answer }) => {
+						const { job, log, events, charged } = await runJob(
+							key,
+							{ ...grok, image: { image_url: firstFrame } },
+							xaiRunning,
+							{ ...answer, ...free, status: "done" },
+						);
+						expect(job).toMatchObject({ status: "completed" });
+						expect(events).toEqual(["video.completed"]);
+						expect(charged).toEqual(nothing);
+						expect(log).toMatchObject({
+							videoOutputCost: 0,
+							imageInputCost: 0,
+						});
+					},
+				);
+
+				test.each([
+					{
+						name: "xai with a video, cost zero",
+						body: grok,
+						running: xaiRunning,
+						done: { status: "done", video: xaiVideo, ...free },
+						price: 0.18,
+					},
+					{
+						name: "xai with a video and an empty error, cost zero",
+						body: grok,
+						running: xaiRunning,
+						done: {
+							status: "done",
+							video: xaiVideo,
+							error: { code: "", message: "" },
+							...free,
+						},
+						price: 0.18,
+					},
+					{
+						name: "xai with a video from an earlier answer, cost zero",
+						body: grok,
+						running: { ...xaiRunning, video: xaiVideo },
+						done: { status: "done", ...free },
+						price: 0.18,
+					},
+					{
+						name: "xai no video with a cost and a first frame",
+						body: { ...grok, image: { image_url: firstFrame } },
+						running: xaiRunning,
+						done: { status: "done", usage: { cost_in_usd_ticks: 1 } },
+						price: 0.19,
+					},
+					...[
+						{ name: "with a cost", usage: { cost_in_usd_ticks: 1 } },
+						{ name: "without a cost", usage: {} },
+						{ name: "with an empty cost", usage: { cost_in_usd_ticks: null } },
+						{ name: "without usage", usage: undefined },
+					].flatMap(({ name, usage }) => [
+						{
+							name: `xai error ${name}`,
+							body: grok,
+							running: xaiRunning,
+							done: { status: "done", error, usage },
+							price: 0.18,
+						},
+						{
+							name: `xai no video ${name}`,
+							body: grok,
+							running: xaiRunning,
+							done: { status: "done", video: xaiNoVideo, usage },
+							price: 0.18,
+						},
+					]),
+					{
+						name: "meta error",
+						body: muse,
+						running: { id: "video_1", status: "queued" },
+						done: { id: "video_1", status: "completed", error, ...free },
+						price: 0.32,
+					},
+					{
+						name: "google-vertex filtered",
+						body: veo,
+						running: veoRunning,
+						done: {
+							name: "operations/1",
+							done: true,
+							response: {
+								raiMediaFilteredCount: 1,
+								raiMediaFilteredReasons: ["Blocked. Support codes: 1"],
+							},
+						},
+						price: 3.2,
+					},
+					{
+						name: "google-vertex without a video",
+						body: veo,
+						running: veoRunning,
+						done: { name: "operations/1", done: true, response: {} },
+						price: 3.2,
+					},
+					{
+						name: "bytedance without a video",
+						body: {
+							model: "bytedance/seedance-2-5",
+							size: "1280x720",
+							seconds: 5,
+							audio: false,
+						},
+						running: { id: "task-1", status: "queued" },
+						done: {
+							id: "task-1",
+							status: "succeeded",
+							content: {},
+							usage: { completion_tokens: 108_000 },
+						},
+						price: 1.1556,
+					},
+					{
+						name: "alibaba without a video",
+						body: alibaba.body,
+						running: { output: { task_id: "task-1", task_status: "PENDING" } },
+						done: { output: { task_id: "task-1", task_status: "SUCCEEDED" } },
+						price: 0.2,
+					},
+					{
+						name: "atlascloud without a video",
+						body: atlascloud.body,
+						running: { code: 200, data: { id: "task-1", status: "created" } },
+						done: {
+							code: 200,
+							data: { id: "task-1", status: "completed", outputs: [] },
+						},
+						price: 0.42,
+					},
+					{
+						name: "minimax hailuo without a video",
+						body: minimax.body,
+						running: { task_id: "task-1", base_resp: { status_code: 0 } },
+						done: {
+							task_id: "task-1",
+							status: "Success",
+							base_resp: { status_code: 0 },
+						},
+						price: 0.2802,
+					},
+					{
+						name: "minimax h3 without a video",
+						body: {
+							model: "minimax/minimax-h3",
+							size: "1366x768",
+							seconds: 5,
+						},
+						running: { id: "task-1" },
+						done: { task: { id: "task-1", status: "succeeded" } },
+						price: 0.4,
+					},
+				])(
+					"is charged once as before: $name",
+					async ({ body, running, done, price }) => {
+						const { job, events, charged } = await runJob(
+							"platform",
+							body,
+							running,
+							done,
+						);
+						expect(job).toMatchObject({ status: "completed" });
+						expect(events).toEqual(["video.completed"]);
+						expect(charged).toEqual({
+							cost: price,
+							credits: price,
+							apiKey: price,
+							providerKeys: price,
+							spendCounter: price,
+						});
+					},
+				);
+			});
+		});
 
 		describe("a refused request inside an HTTP 200", () => {
 			const accountText = "Not allowed for projects/our-cloud-project";

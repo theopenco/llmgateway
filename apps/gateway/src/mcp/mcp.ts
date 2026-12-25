@@ -213,7 +213,11 @@ function createMcpServer(
 			let errorMessage: string;
 			try {
 				const errorJson = JSON.parse(errorText);
-				errorMessage = errorJson.message ?? errorJson.error ?? errorText;
+				errorMessage =
+					errorJson.message ??
+					errorJson.error?.message ??
+					errorJson.error ??
+					errorText;
 			} catch {
 				errorMessage = errorText;
 			}

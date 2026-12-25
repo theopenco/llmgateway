@@ -234,7 +234,10 @@ import {
 	isKling45Preview,
 	KLING_DRAFT_TTL_MS,
 } from "@llmgateway/shared/video-generation-config";
-import { clientFacingVideoJobError } from "@llmgateway/shared/video-job-errors";
+import {
+	clientFacingVideoJobError,
+	getReportedVideoError,
+} from "@llmgateway/shared/video-job-errors";
 
 import type { ProviderKeyRateLimitExemption } from "@/lib/provider-key-rate-limit.js";
 import type { ServerTypes } from "@/vars.js";
@@ -3191,6 +3194,19 @@ function normalizeVideoStatus(value: unknown): VideoJobRecord["status"] {
 	}
 }
 
+/**
+ * The error of a create answer that is already finished. Its status can still
+ * say it succeeded, so the error decides.
+ */
+function getFinishedVideoError(
+	answer: Record<string, unknown>,
+): Record<string, unknown> | null {
+	const isFinished =
+		answer.done === true ||
+		["completed", "failed"].includes(normalizeVideoStatus(answer.status));
+	return isFinished ? getReportedVideoError(answer) : null;
+}
+
 function parseTimestamp(value: unknown): Date | null {
 	if (value instanceof Date) {
 		return value;
@@ -5701,7 +5717,8 @@ async function createXaiVideoJob(
 		{
 			...rawResponse,
 			model: upstreamModelName,
-			status: "queued",
+			// Polled for its result, unless the create answer already failed.
+			status: getFinishedVideoError(rawResponse) ? "failed" : "queued",
 			duration: durationSeconds,
 		},
 		videoSize,
@@ -7660,7 +7677,16 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 				);
 				upstreamId = upstreamJob.upstreamId;
 				upstreamRequest = upstreamJob.upstreamRequest;
-				upstreamResponse = upstreamJob.upstreamResponse;
+				const finishedError = getFinishedVideoError(
+					upstreamJob.upstreamResponse,
+				);
+				upstreamResponse = finishedError
+					? {
+							...upstreamJob.upstreamResponse,
+							status: "failed",
+							error: finishedError,
+						}
+					: upstreamJob.upstreamResponse;
 				outputVideoSize = upstreamJob.outputVideoSize ?? videoSize;
 				routingAttempts.push({
 					provider: selectedProviderContext.providerId,
@@ -7934,9 +7960,11 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 
 		const initialStatus = normalizeVideoStatus(upstreamResponse.status);
 		// See estimateVideoSpendUsd: stamped on the job, this counts against the
-		// payer's credits until the worker finalizes the job.
+		// payer's credits until the worker finalizes the job. A failed job costs
+		// nothing.
 		const reservedUsd =
-			selectedProviderContext.usedMode === "credits"
+			selectedProviderContext.usedMode === "credits" &&
+			initialStatus !== "failed"
 				? estimateVideoSpendUsd(
 						selectedProviderMapping,
 						videoSize.resolution,
@@ -8000,11 +8028,7 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 					usedProvider: selectedProviderContext.providerId,
 					usedMode: selectedProviderContext.usedMode,
 				},
-				// A finished Google operation can carry an error.
-				isGoogleVertexVideoProvider(selectedProviderContext.providerId) &&
-					upstreamResponse.done === true
-					? "failed"
-					: initialStatus,
+				initialStatus,
 				upstreamResponse,
 				"provider",
 			),
@@ -8018,7 +8042,9 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 				typeof upstreamResponse.mime_type === "string"
 					? upstreamResponse.mime_type
 					: "video/mp4",
-			completedAt: parseTimestamp(upstreamResponse.completed_at),
+			completedAt:
+				parseTimestamp(upstreamResponse.completed_at) ??
+				(initialStatus === "failed" ? new Date() : null),
 			expiresAt: parseTimestamp(upstreamResponse.expires_at),
 			lastPolledAt: null,
 			nextPollAt: new Date(),
