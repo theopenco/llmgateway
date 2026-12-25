@@ -1255,8 +1255,12 @@ export function ProviderCredentialsManager({
 			const credential = credentialById.get(id);
 			return credential ? [credential] : [];
 		});
+		// Merge into the stored order, not the regrouped one on screen, so saving
+		// never moves a hidden credential.
 		const groupedIds = reorderVisibleKeys(
-			snapshot.get(provider) ?? [],
+			liveCredentials
+				.filter((credential) => credential.provider === provider)
+				.map(({ id }) => id),
 			visibleKeys,
 			isInRotation,
 		);
