@@ -18,7 +18,7 @@ export const MAX_BODY_BYTES = 100 * 1024 * 1024;
  */
 export const MAX_BODY_BYTES_SIGNED_OUT = 1024 * 1024;
 
-// Stripe retries an event until it is accepted, so its handler decides.
+// Stripe retries an event until it is accepted, so its text is not checked.
 const STRIPE_WEBHOOK_PATH = "/stripe/webhook";
 
 const NUL_ESCAPE = "\\u0000";

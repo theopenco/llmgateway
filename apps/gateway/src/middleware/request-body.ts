@@ -13,41 +13,25 @@ import { HTTPException } from "hono/http-exception";
 import { isInternalApiOrigin } from "@/lib/api-origin.js";
 import { parseApiToken } from "@/lib/extract-api-token.js";
 import { resolveOrganizationIdForToken } from "@/lib/org-rate-limit.js";
+import { resolveMcpBearerToken } from "@/mcp/oauth.js";
 
 import type { ServerTypes } from "@/vars.js";
 import type { Context, MiddlewareHandler } from "hono";
 
-/** Size cap for both the encoded body and its decoded output (bomb guard). */
+/** Most a request body may hold, both as sent and decoded. */
 export const MAX_BODY_BYTES = 100 * 1024 * 1024;
 
 /**
- * The cap without a working API key. The body is read before the route refuses
- * the caller, and nothing limits how many such requests anyone sends at once.
+ * Most without a usable API key, and not compressed: the body is read before
+ * the route refuses the caller, and nothing limits how many such requests
+ * anyone sends at once.
  */
 export const MAX_BODY_BYTES_WITHOUT_KEY = 64 * 1024;
 
-interface BodyLimit {
-	maxBytes: number;
-	/** The answer to a larger body. */
-	refusal: HTTPException;
-}
-
-async function getBodyLimit(c: Context<ServerTypes>): Promise<BodyLimit> {
+async function hasUsableKey(c: Context<ServerTypes>): Promise<boolean> {
 	const token = parseApiToken(c);
-	if (token && (await resolveOrganizationIdForToken(token))) {
-		return {
-			maxBytes: MAX_BODY_BYTES,
-			refusal: new HTTPException(413, {
-				message: `Request body exceeds ${MAX_BODY_BYTES} bytes`,
-			}),
-		};
-	}
-	return {
-		maxBytes: MAX_BODY_BYTES_WITHOUT_KEY,
-		refusal: new HTTPException(401, {
-			message: `Unauthorized: A request body over ${MAX_BODY_BYTES_WITHOUT_KEY} bytes needs a valid API key in the Authorization or x-api-key header`,
-		}),
-	};
+	const apiKey = token && (await resolveMcpBearerToken(token));
+	return Boolean(apiKey && (await resolveOrganizationIdForToken(apiKey)));
 }
 
 /** The same request, whose body fails once it is larger than `maxBytes`. */
@@ -144,13 +128,13 @@ function isOutputTooLarge(error: unknown): boolean {
 async function decodeBody(
 	raw: Request,
 	codings: string[],
-	{ maxBytes, refusal }: BodyLimit,
+	refusal: HTTPException,
 ): Promise<Request> {
 	let body: Buffer = Buffer.from(await raw.arrayBuffer());
 	for (const coding of [...codings].reverse()) {
 		const decode = decoders.get(coding)!;
 		try {
-			body = await decode(body, { maxOutputLength: maxBytes });
+			body = await decode(body, { maxOutputLength: MAX_BODY_BYTES });
 		} catch (error) {
 			if (isOutputTooLarge(error)) {
 				throw refusal;
@@ -181,6 +165,10 @@ export const requestBodyMiddleware: MiddlewareHandler<ServerTypes> = async (
 	if (c.req.method === "GET" || c.req.method === "HEAD") {
 		return await next();
 	}
+	// TRACE has no body, but the server reads one that is sent, past any limit.
+	if (c.req.method === "TRACE") {
+		throw new HTTPException(405, { message: "Method Not Allowed" });
+	}
 	const codings = parseContentEncoding(c.req.header("content-encoding"));
 	const unsupported = codings.filter((coding) => !decoders.has(coding));
 	if (unsupported.length > 0) {
@@ -198,23 +186,31 @@ export const requestBodyMiddleware: MiddlewareHandler<ServerTypes> = async (
 		return await next();
 	}
 
-	const limit = await getBodyLimit(c);
-	if (Number(contentLength) > limit.maxBytes) {
-		throw limit.refusal;
+	const hasKey = await hasUsableKey(c);
+	const maxBytes = hasKey ? MAX_BODY_BYTES : MAX_BODY_BYTES_WITHOUT_KEY;
+	const refusal = hasKey
+		? new HTTPException(413, {
+				message: `Request body exceeds ${maxBytes} bytes`,
+			})
+		: new HTTPException(401, {
+				message: `Unauthorized: A request body that is compressed or over ${maxBytes} bytes needs a usable API key in the Authorization or x-api-key header`,
+			});
+	if (Number(contentLength) > maxBytes || (codings.length > 0 && !hasKey)) {
+		throw refusal;
 	}
 	let refused = false;
 	if (contentLength === undefined) {
-		c.req.raw = limitBody(c.req.raw, limit.maxBytes, () => {
+		c.req.raw = limitBody(c.req.raw, maxBytes, () => {
 			refused = true;
-			return limit.refusal;
+			return refusal;
 		});
 	}
 	if (codings.length > 0) {
-		c.req.raw = await decodeBody(c.req.raw, codings, limit);
+		c.req.raw = await decodeBody(c.req.raw, codings, refusal);
 	}
 	await next();
 	// The route may have taken the failed read for malformed input.
 	if (refused) {
-		throw limit.refusal;
+		throw refusal;
 	}
 };

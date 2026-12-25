@@ -10,11 +10,17 @@ import {
 import { serve } from "@hono/node-server";
 import { createRoute, OpenAPIHono, z } from "@hono/zod-openapi";
 import { HTTPException } from "hono/http-exception";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { parseContentEncoding, requestBodyMiddleware } from "./request-body.js";
 
+import type * as OrgRateLimit from "@/lib/org-rate-limit.js";
 import type { AddressInfo } from "node:net";
+
+vi.mock("@/lib/org-rate-limit.js", async (importOriginal) => ({
+	...(await importOriginal<typeof OrgRateLimit>()),
+	resolveOrganizationIdForToken: async () => "org-id",
+}));
 
 const payload = {
 	model: "test-model",
@@ -62,6 +68,7 @@ function createApp() {
 async function post(body: Uint8Array, contentEncoding?: string) {
 	const headers: Record<string, string> = {
 		"content-type": "application/json",
+		authorization: "Bearer key",
 	};
 	if (contentEncoding !== undefined) {
 		headers["content-encoding"] = contentEncoding;
@@ -112,6 +119,7 @@ describe("requestBodyMiddleware", () => {
 				headers: {
 					"content-type": "application/json",
 					"content-encoding": "zstd",
+					authorization: "Bearer key",
 				},
 				body: new Uint8Array(zstdCompressSync(json)),
 			});

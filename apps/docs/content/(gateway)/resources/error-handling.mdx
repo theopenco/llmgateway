@@ -72,7 +72,7 @@ For **gateway-raised** errors (authentication failures, usage limits, validation
 
 A request body can be up to 100 MiB, both as sent and after decompression. A larger one returns `413`. Some endpoints have a lower limit.
 
-Without a valid API key, the limit is 64 KiB and a larger body returns `401`.
+Without a valid API key, a body can be up to 64 KiB and cannot be compressed. Any other body returns `401`.
 
 ## Compressed Request Bodies
 

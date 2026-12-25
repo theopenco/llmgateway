@@ -1,6 +1,6 @@
 import { once } from "node:events";
 import { connect, type AddressInfo } from "node:net";
-import { gzipSync, zstdCompressSync } from "node:zlib";
+import { brotliCompressSync, gzipSync, zstdCompressSync } from "node:zlib";
 
 import { serve } from "@hono/node-server";
 import { beforeEach, describe, expect, test } from "vitest";
@@ -39,7 +39,7 @@ describe("request body limits", () => {
 		);
 	});
 
-	/** Sends a body one byte too large, one without an end, and a small one that decodes too large. */
+	/** Sends too large a body in every way: declared, without an end, and compressed. */
 	async function sendTooMuch(
 		path: string,
 		contentType: string,
@@ -50,35 +50,41 @@ describe("request body limits", () => {
 			"Content-Type": contentType,
 			...(key && { Authorization: `Bearer ${key}` }),
 		};
+		const sendEndless = async (extraHeaders: Record<string, string>) => {
+			let read = 0;
+			const body = new ReadableStream<Uint8Array>({
+				pull(controller) {
+					read += CHUNK.byteLength;
+					controller.enqueue(CHUNK);
+				},
+			});
+			const response = await app.request(path, {
+				method: "POST",
+				headers: { ...headers, ...extraHeaders },
+				body,
+				duplex: "half",
+			} as RequestInit);
+			expect(read - maxBytes).toBeLessThan(4 * CHUNK.byteLength);
+			return response;
+		};
+
 		const declared = new Request(`http://localhost${path}`, {
 			method: "POST",
 			headers: { ...headers, "Content-Length": String(maxBytes + 1) },
 			body: "{}",
 		});
-		const declaredStatus = (await app.request(declared)).status;
-
-		let read = 0;
-		const endless = new ReadableStream<Uint8Array>({
-			pull(controller) {
-				read += CHUNK.byteLength;
-				controller.enqueue(CHUNK);
-			},
-		});
-		const streamed = await app.request(path, {
-			method: "POST",
-			headers,
-			body: endless,
-			duplex: "half",
-		} as RequestInit);
-
-		const encoded = await app.request(path, {
-			method: "POST",
-			headers: { ...headers, "Content-Encoding": "gzip" },
-			body: gzipSync(Buffer.alloc(maxBytes + 1)),
-		});
+		const responses = [
+			await app.request(declared),
+			await sendEndless({}),
+			await sendEndless({ "Content-Encoding": "gzip" }),
+			await app.request(path, {
+				method: "POST",
+				headers: { ...headers, "Content-Encoding": "gzip" },
+				body: gzipSync(Buffer.alloc(maxBytes + 1)),
+			}),
+		];
 		expect(declared.bodyUsed).toBe(false);
-		expect(read - maxBytes).toBeLessThan(4 * CHUNK.byteLength);
-		return [declaredStatus, streamed.status, encoded.status];
+		return responses.map(({ status }) => status);
 	}
 
 	test.each([
@@ -91,24 +97,49 @@ describe("request body limits", () => {
 		["/v1/files", MULTIPART_TYPE],
 		["/v1/images/edits", MULTIPART_TYPE],
 		["/v1/audio/transcriptions", MULTIPART_TYPE],
-	])("%s takes 64 KiB without a working key", async (path, contentType) => {
+	])("%s takes 64 KiB without a usable key", async (path, contentType) => {
 		for (const key of [undefined, "unknown-key", "inactive-key"]) {
 			expect(
 				await sendTooMuch(path, contentType, MAX_BODY_BYTES_WITHOUT_KEY, key),
-			).toEqual([401, 401, 401]);
+			).toEqual([401, 401, 401, 401]);
 		}
 	});
 
-	test("a body of 64 KiB is left to the route", async () => {
-		const response = await app.request("/v1/chat/completions", {
-			method: "POST",
-			headers: { "Content-Type": JSON_TYPE },
-			body: "a".repeat(MAX_BODY_BYTES_WITHOUT_KEY),
-		});
-		expect(response.status).toBe(400);
+	test("a compressed body needs a usable key, whatever its size", async () => {
+		const statuses = [];
+		for (const key of ["unknown-key", "inactive-key", "active-key"]) {
+			const response = await app.request("/v1/chat/completions", {
+				method: "POST",
+				headers: {
+					"Content-Type": JSON_TYPE,
+					"Content-Encoding": "br",
+					Authorization: `Bearer ${key}`,
+				},
+				body: brotliCompressSync("{}"),
+			});
+			statuses.push(response.status);
+		}
+		expect(statuses).toEqual([401, 401, 400]);
 	});
 
-	test("a working key sends more, however it is sent", async () => {
+	test.each([true, false])(
+		"a body of 64 KiB is left to the route (declared: %s)",
+		async (isDeclared) => {
+			const body = "a".repeat(MAX_BODY_BYTES_WITHOUT_KEY);
+			const headers = new Headers({ "Content-Type": JSON_TYPE });
+			if (isDeclared) {
+				headers.set("Content-Length", String(body.length));
+			}
+			const response = await app.request("/v1/chat/completions", {
+				method: "POST",
+				headers,
+				body,
+			});
+			expect(response.status).toBe(400);
+		},
+	);
+
+	test("a usable key sends more, however it is sent", async () => {
 		const headers = {
 			"Content-Type": JSON_TYPE,
 			Authorization: "Bearer active-key",
@@ -144,8 +175,8 @@ describe("request body limits", () => {
 	])("%s answers 413 past 100 MiB and logs it", async (path, contentType) => {
 		expect(
 			await sendTooMuch(path, contentType, MAX_BODY_BYTES, "active-key"),
-		).toEqual([413, 413, 413]);
-		expect(await processLogQueue()).toBe(3);
+		).toEqual([413, 413, 413, 413]);
+		expect(await processLogQueue()).toBe(4);
 		for (const log of await db.query.log.findMany()) {
 			expect(log.errorDetails).toMatchObject({
 				statusCode: 413,
@@ -154,9 +185,13 @@ describe("request body limits", () => {
 		}
 	});
 
-	test.each(["Content-Length: 1000000000", "Transfer-Encoding: chunked"])(
-		"a client that is still sending gets its answer (%s)",
-		async (length) => {
+	test.each([
+		["POST", "Content-Length: 1000000000", 401],
+		["POST", "Transfer-Encoding: chunked", 401],
+		["TRACE", "Transfer-Encoding: chunked", 405],
+	])(
+		"a client that is still sending gets its answer: %s, %s",
+		async (method, length, status) => {
 			const server = serve({ fetch: app.fetch, port: 0 });
 			try {
 				await once(server, "listening");
@@ -164,7 +199,7 @@ describe("request body limits", () => {
 				const socket = connect(port, "127.0.0.1");
 				const answer = once(socket, "data");
 				socket.write(
-					`POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: ${JSON_TYPE}\r\n${length}\r\n\r\n`,
+					`${method} /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: ${JSON_TYPE}\r\n${length}\r\n\r\n`,
 				);
 				const chunk = Buffer.concat([
 					Buffer.from("4000\r\n"),
@@ -172,7 +207,7 @@ describe("request body limits", () => {
 					Buffer.from("\r\n"),
 				]);
 				const sending = setInterval(() => socket.write(chunk), 1);
-				expect(String(await answer)).toMatch(/^HTTP\/1\.1 401 /);
+				expect(String(await answer)).toContain(`HTTP/1.1 ${status} `);
 				clearInterval(sending);
 				socket.destroy();
 			} finally {
