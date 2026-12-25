@@ -117,6 +117,9 @@ jobs:
       - name: Build and conditionally push by digest
         id: build
         continue-on-error: true
+        # A registry upload can hang without an error; the limit fails the step so
+        # the retry below runs. Builds without a stall took at most 12m06s.
+        timeout-minutes: 15
         uses: docker/build-push-action@v7.4.0
         with:
           context: .
@@ -286,6 +289,9 @@ jobs:
       - name: Build and conditionally push by digest
         id: build
         continue-on-error: true
+        # A registry upload can hang without an error; the limit fails the step so
+        # the retry below runs. Builds without a stall took at most 13m16s.
+        timeout-minutes: 15
         uses: docker/build-push-action@v7.4.0
         with:
           context: .
