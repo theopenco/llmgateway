@@ -425,6 +425,163 @@ describe("chat-projects", () => {
 		]);
 	});
 
+	async function uploadWithGatewayError(gatewayError: () => Response | Error) {
+		const project = await createProject(token);
+		vi.spyOn(playgroundKey, "resolvePlaygroundToken").mockResolvedValue(
+			"test-token",
+		);
+		vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+			const result = gatewayError();
+			if (result instanceof Error) {
+				throw result;
+			}
+			return result;
+		});
+		const logError = vi
+			.spyOn(logger, "error")
+			.mockImplementation(() => undefined);
+		const response = await app.request(`/chat-projects/${project.id}/files`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json", Cookie: token },
+			body: JSON.stringify({
+				name: "notes.md",
+				mimeType: "text/markdown",
+				content: "Project reference material.",
+			}),
+		});
+		return {
+			status: response.status,
+			message: (await response.json()).message as string,
+			alerts: logError.mock.calls.length,
+			files: await db.query.chatProjectFile.findMany(),
+		};
+	}
+
+	// The gateway's answers, see `providerAccountErrorResponse`.
+	const OWN_KEY_MESSAGE =
+		"The request failed on your own openai provider key. Provider text";
+	const gatewayError = (
+		status: number,
+		error: { message: string; code: string },
+		headers?: Record<string, string>,
+	) =>
+		Response.json(
+			{ error: { ...error, type: "upstream_error", param: null } },
+			{ status, headers },
+		);
+
+	test.each([
+		["its credential", { "x-should-retry": "false" }],
+		["its account", { "x-should-retry": "false", "Retry-After": "30" }],
+	])(
+		"file indexing answers 400 when the caller's own provider key is refused for %s",
+		async (_name, headers) => {
+			const result = await uploadWithGatewayError(() =>
+				gatewayError(
+					502,
+					{ message: OWN_KEY_MESSAGE, code: "provider_key_error" },
+					headers,
+				),
+			);
+
+			const message = `Your provider key was refused. ${OWN_KEY_MESSAGE}`;
+			expect(result).toMatchObject({
+				status: 400,
+				message,
+				alerts: 0,
+				files: [{ status: "error", error: message }],
+			});
+		},
+	);
+
+	test("retrieval answers 400 when the caller's own provider key is refused", async () => {
+		const { response } = await upload({
+			name: "notes.md",
+			mimeType: "text/markdown",
+			content: "Project reference material.",
+		});
+		expect(response.status).toBe(201);
+		const [file] = await db.query.chatProjectFile.findMany();
+		vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+			gatewayError(
+				502,
+				{ message: OWN_KEY_MESSAGE, code: "provider_key_error" },
+				{ "x-should-retry": "false" },
+			),
+		);
+
+		const res = await app.request(`/chat-projects/${file.projectId}/retrieve`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json", Cookie: token },
+			body: JSON.stringify({ query: "anything" }),
+		});
+		expect(res.status).toBe(400);
+		expect(await res.json()).toMatchObject({
+			message: `Your provider key was refused. ${OWN_KEY_MESSAGE}`,
+		});
+	});
+
+	test.each([
+		[
+			"a refused platform key",
+			() =>
+				gatewayError(
+					502,
+					{ message: "Provider error", code: "upstream_error" },
+					{ "x-should-retry": "false" },
+				),
+			"Provider error",
+		],
+		[
+			"a rate limit on the caller's own key",
+			() =>
+				gatewayError(
+					502,
+					{ message: OWN_KEY_MESSAGE, code: "provider_key_error" },
+					{ "Retry-After": "30" },
+				),
+			OWN_KEY_MESSAGE,
+		],
+		[
+			"a provider timeout on the caller's own key",
+			() =>
+				gatewayError(502, {
+					message: OWN_KEY_MESSAGE,
+					code: "provider_key_error",
+				}),
+			OWN_KEY_MESSAGE,
+		],
+		[
+			"a provider outage",
+			() =>
+				gatewayError(503, {
+					message: "Provider error",
+					code: "upstream_error",
+				}),
+			"Provider error",
+		],
+		[
+			"an upstream timeout",
+			() => gatewayError(504, { message: "Timed out", code: "timeout" }),
+			"Timed out",
+		],
+		[
+			"our own time limit",
+			() => new DOMException("The operation timed out", "TimeoutError"),
+			"Failed to index the file",
+		],
+	])(
+		"file indexing keeps the 502 and its alert for %s",
+		async (_name, error, message) => {
+			expect(await uploadWithGatewayError(error)).toMatchObject({
+				status: 502,
+				message,
+				alerts: 1,
+				files: [{ status: "error", error: message }],
+			});
+		},
+	);
+
 	test.each([true, false])(
 		"file indexing respects an explicit billing key and keeps the personal fallback: %s",
 		async (explicitKey) => {
