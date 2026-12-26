@@ -52,7 +52,12 @@ const conversation = [
 async function prepare(
 	provider: ProviderId,
 	model: string,
-	options: { toolChoice?: ToolChoiceType; useResponsesApi?: boolean } = {},
+	options: {
+		toolChoice?: ToolChoiceType;
+		useResponsesApi?: boolean;
+		tools?: OpenAIToolInput[];
+		parallelToolCalls?: boolean;
+	} = {},
 ): Promise<any> {
 	return await prepareRequestBody(
 		provider,
@@ -67,7 +72,7 @@ async function prepare(
 		undefined,
 		undefined,
 		undefined,
-		[tool("load_skill"), tool("lookup")],
+		options.tools ?? [tool("load_skill"), tool("lookup")],
 		options.toolChoice,
 		undefined,
 		false,
@@ -81,6 +86,20 @@ async function prepare(
 		undefined,
 		undefined,
 		options.useResponsesApi,
+		undefined,
+		undefined,
+		undefined,
+		undefined,
+		undefined,
+		undefined,
+		undefined,
+		undefined,
+		undefined,
+		undefined,
+		undefined,
+		undefined,
+		undefined,
+		options.parallelToolCalls,
 	);
 }
 
@@ -131,6 +150,24 @@ describe("tools added mid-conversation", () => {
 				},
 			},
 		]);
+	});
+
+	it("keeps parallel_tool_calls when no tool is left up front", async () => {
+		const options = {
+			tools: [tool("lookup")],
+			parallelToolCalls: false,
+			useResponsesApi: true,
+		};
+		const openai = await prepare("openai", "gpt-5.4", options);
+		expect(openai).toMatchObject({ parallel_tool_calls: false });
+		expect(openai.tools).toBeUndefined();
+
+		const claude = await prepare("anthropic", "claude-opus-4-8", options);
+		expect(claude.tool_choice).toEqual({
+			type: "auto",
+			disable_parallel_tool_use: true,
+		});
+		expect(claude.tools).toBeUndefined();
 	});
 
 	it.each([

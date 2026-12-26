@@ -47,7 +47,25 @@ export function anthropicToolBetas(
 	) {
 		return [];
 	}
-	const tools = (requestBody as AnthropicRequestBody).tools ?? [];
+	const { tools: topLevelTools = [], messages } =
+		requestBody as AnthropicRequestBody;
+	// Tools added mid-conversation carry their definition in the message.
+	const addedTools = messages.flatMap((message) =>
+		message.role === "system"
+			? message.content.flatMap((block) =>
+					block.type === "tool_addition"
+						? [
+								(
+									block as unknown as {
+										tool: { definition: (typeof topLevelTools)[number] };
+									}
+								).tool.definition,
+							]
+						: [],
+				)
+			: [],
+	);
+	const tools = [...topLevelTools, ...addedTools];
 	const betas: string[] = [];
 	if (
 		usedProvider === "anthropic" &&
@@ -68,13 +86,7 @@ export function anthropicToolBetas(
 	) {
 		betas.push("web-fetch-2025-09-10");
 	}
-	if (
-		(requestBody as AnthropicRequestBody).messages.some(
-			(message) =>
-				message.role === "system" &&
-				message.content.some((block) => block.type === "tool_addition"),
-		)
-	) {
+	if (addedTools.length > 0) {
 		betas.push(INLINE_TOOLS_BETA);
 	}
 	return betas;

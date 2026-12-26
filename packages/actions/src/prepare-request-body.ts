@@ -3937,7 +3937,7 @@ export async function prepareRequestBody(
 				if (
 					acceptsParallelToolCalls &&
 					parallel_tool_calls !== undefined &&
-					responsesBody.tools?.length
+					(responsesBody.tools?.length || toolsToLoad.size > 0)
 				) {
 					responsesBody.parallel_tool_calls = parallel_tool_calls;
 				}
@@ -4796,7 +4796,7 @@ export async function prepareRequestBody(
 			// tool_choice, which rejects it alongside type "none".
 			if (
 				parallel_tool_calls === false &&
-				requestBody.tools?.length &&
+				(requestBody.tools?.length || toolsAddedInPlace.size > 0) &&
 				requestBody.tool_choice?.type !== "none"
 			) {
 				requestBody.tool_choice = {

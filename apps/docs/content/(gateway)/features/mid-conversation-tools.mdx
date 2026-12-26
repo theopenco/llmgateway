@@ -45,7 +45,7 @@ An agent with many skills cannot declare every tool on the first request. On `/v
 }
 ```
 
-The model can call `get_customer` from that point on. Keep the item at the same position on later requests, or use `previous_response_id`, which replays it for you. A stored `conversation` does not keep it: send the tools again on each request.
+The model can call `get_customer` from that point on. Keep the item at the same position on later requests, or use `previous_response_id`, which replays it for you. After `/v1/responses/compact`, send the tools again. With a stored `conversation`, send them on every request; they always go up front there.
 
 ## In place or up front
 
@@ -55,7 +55,7 @@ The model can call `get_customer` from that point on. Keep the item at the same 
 | Claude on Anthropic, where the model allows it | A `tool_addition` block after the user turn or tool result it follows   | Kept          |
 | Everything else                                | The tools in the top-level `tools`, as if declared on the first request | Rewritten     |
 
-In place, the earlier turns stay exactly as the model saw them. Claude accepts tool additions from Claude Opus 4.8 on, with [some exceptions](https://platform.claude.com/docs/en/build-with-claude/mid-conversation-system-messages#mid-conversation-tool-changes); some deployments on Microsoft Foundry take them too. AWS Bedrock and Google Cloud cannot take a new definition mid-conversation.
+In place, the earlier turns stay exactly as the model saw them. Keep at least one tool in the top-level `tools`: on Claude, the first tool added to a conversation without any costs one full cache miss. Claude accepts tool additions from Claude Opus 4.8 on, with [some exceptions](https://platform.claude.com/docs/en/build-with-claude/mid-conversation-system-messages#mid-conversation-tool-changes); some deployments on Microsoft Foundry take them too. AWS Bedrock and Google Cloud cannot take a new definition mid-conversation.
 
 <Callout type="info">
 	Pin the provider (`anthropic/claude-opus-4-8`) when the cache matters. A model

@@ -630,7 +630,9 @@ responses.post("/", async (c) => {
 	const toolRegistry = additionalTools.registry;
 	const declaredToolNames = new Set(
 		(req.tools ?? []).flatMap((tool: Record<string, unknown>) =>
-			typeof tool.name === "string" ? [tool.name] : [],
+			tool.type === "function" && typeof tool.name === "string"
+				? [tool.name]
+				: [],
 		),
 	);
 	if (additionalTools.tools.length > 0) {
@@ -640,6 +642,13 @@ responses.post("/", async (c) => {
 				(tool) => !declaredToolNames.has(tool.name as string),
 			),
 		];
+	}
+	if (req.conversation) {
+		// A conversation does not store these items, so clients resend them and
+		// their position moves each turn. Up front, the prefix stays stable.
+		additionalTools.tools.forEach((tool) =>
+			declaredToolNames.add(tool.name as string),
+		);
 	}
 
 	// Convert Responses API input to chat completions messages
