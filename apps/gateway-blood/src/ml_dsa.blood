@@ -1,0 +1,229 @@
+/// Checks signatures of ML-DSA-65 (FIPS 204), which no quantum computer forges. Only public things are handled, so
+/// nothing here has to take the same time whatever it sees.
+namespace gateway.ml_dsa
+
+pub const SIGNATURE_LEN: u64 = 3309
+pub const PUBLIC_KEY_LEN: u64 = 1952
+
+const Q: u64 = 8_380_417
+const N: u64 = 256
+/// Rows and columns of the matrix.
+const K: u64 = 6
+const L: u64 = 5
+/// Bits dropped from the public key.
+const D: u64 = 13
+/// How many coefficients of the challenge are not zero.
+const TAU: u64 = 49
+const BETA: u64 = 196
+const GAMMA1: u64 = 524_288
+const GAMMA2: u64 = 261_888
+/// The most hints a signature may give.
+const OMEGA: u64 = 55
+const CHALLENGE_LEN: u64 = 48
+
+/// Whether `signature` is one of `message` under `key`, without a context.
+pub fn verify(key: [u8], message: [u8], signature: [u8]) -> bool {
+    if key.len() != PUBLIC_KEY_LEN || signature.len() != SIGNATURE_LEN { return false }
+    let zetas = powers()
+    let challenge = signature[..CHALLENGE_LEN]
+    let z: Vec<Vec<u64>> = []
+    for i in 0..L {
+        let from = CHALLENGE_LEN + i * 640
+        let .Some(poly) = unpack_z(signature[from..(from + 640)]) else { return false }
+        to_ntt(mut poly, zetas)
+        z.push(poly)
+    }
+    let .Some(hints) = unpack_hints(signature[(CHALLENGE_LEN + L * 640)..]) else { return false }
+
+    let bound = std.crypto.Shake256.new()
+    let of_key: [u8; 64] = [0; 64]
+    std.crypto.shake256_into(key, mut of_key)
+    bound.update(of_key)
+    // No context: the kind of signature, then the length of the context.
+    bound.update([0u8, 0u8])
+    bound.update(message)
+    let mu: [u8; 64] = [0; 64]
+    bound.squeeze(mut mu)
+
+    let c = ball(challenge)
+    to_ntt(mut c, zetas)
+    let again = std.crypto.Shake256.new()
+    again.update(mu)
+    for row in 0..K {
+        let sum: Vec<u64> = zeros()
+        for column in 0..L {
+            let a = matrix_entry(key[..32], column.to_u8(), row.to_u8())
+            for i in 0..N { sum[i] = (sum[i] + a[i] * z[column][i]) % Q }
+        }
+        let t = unpack_t1(key[(32 + row * 320)..(32 + (row + 1) * 320)])
+        to_ntt(mut t, zetas)
+        for i in 0..N { sum[i] = (sum[i] + Q - c[i] * t[i] % Q) % Q }
+        from_ntt(mut sum, zetas)
+        let packed: [u8; 128] = [0; 128]
+        for i in 0..N {
+            let high = use_hint(hints[row * N + i], sum[i])
+            packed[i / 2] = packed[i / 2] | (high << (4 * (i % 2))).to_u8()
+        }
+        again.update(packed)
+    }
+    let found: [u8; 48] = [0; 48]
+    again.squeeze(mut found)
+    std.slice.eq(found, challenge)
+}
+
+priv fn zeros() -> Vec<u64> {
+    let found: Vec<u64> = Vec.with_capacity(N)
+    for _i in 0..N { found.push(0) }
+    found
+}
+
+/// The powers of the root of unity in the order the transform takes them.
+priv fn powers() -> Vec<u64> {
+    let found: Vec<u64> = zeros()
+    let power: u64 = 1
+    for i in 0..N {
+        let reversed: u64 = 0
+        for bit in 0u64..8 { if (i >> bit) & 1 == 1 { reversed += 1 << (7 - bit) } }
+        found[reversed] = power
+        power = power * 1753 % Q
+    }
+    found
+}
+
+priv fn to_ntt(mut w: Vec<u64>, zetas: Vec<u64>) {
+    let m: u64 = 0
+    let len: u64 = 128
+    while len >= 1 {
+        let start: u64 = 0
+        while start < N {
+            m += 1
+            let zeta = zetas[m]
+            for j in start..(start + len) {
+                let t = zeta * w[j + len] % Q
+                w[j + len] = (w[j] + Q - t) % Q
+                w[j] = (w[j] + t) % Q
+            }
+            start += 2 * len
+        }
+        len = len / 2
+    }
+}
+
+priv fn from_ntt(mut w: Vec<u64>, zetas: Vec<u64>) {
+    let m: u64 = 256
+    let len: u64 = 1
+    while len < N {
+        let start: u64 = 0
+        while start < N {
+            m -= 1
+            let zeta = Q - zetas[m]
+            for j in start..(start + len) {
+                let t = w[j]
+                w[j] = (t + w[j + len]) % Q
+                w[j + len] = zeta * ((t + Q - w[j + len]) % Q) % Q
+            }
+            start += 2 * len
+        }
+        len = len * 2
+    }
+    // 256 to the power of -1.
+    for i in 0..N { w[i] = w[i] * 8_347_681 % Q }
+}
+
+/// `RejNTTPoly`: one entry of the matrix that belongs to the seed.
+priv fn matrix_entry(seed: [u8], column: u8, row: u8) -> Vec<u64> {
+    let source = std.crypto.Shake128.new()
+    source.update(seed)
+    source.update([column, row])
+    let found: Vec<u64> = Vec.with_capacity(N)
+    while found.len() < N {
+        let three: [u8; 3] = [0; 3]
+        source.squeeze(mut three)
+        let x = three[0].to_u64() + three[1].to_u64() * 256 + (three[2] & 0x7f).to_u64() * 65_536
+        if x < Q { found.push(x) }
+    }
+    found
+}
+
+/// `SampleInBall`.
+priv fn ball(seed: [u8]) -> Vec<u64> {
+    let source = std.crypto.Shake256.new()
+    source.update(seed)
+    let signs: [u8; 8] = [0; 8]
+    source.squeeze(mut signs)
+    let found: Vec<u64> = zeros()
+    let used: u64 = 0
+    for i in (N - TAU)..N {
+        let j: u64 = 256
+        while j > i {
+            let one: [u8; 1] = [0; 1]
+            source.squeeze(mut one)
+            j = one[0].to_u64()
+        }
+        found[i] = found[j]
+        let is_negative = (signs[used / 8] >> (used % 8).to_u8()) & 1 == 1
+        found[j] = if is_negative { Q - 1 } else { 1 }
+        used += 1
+    }
+    found
+}
+
+/// Coefficients of 20 bits each. `None` when one is larger than any signer would send.
+priv fn unpack_z(bytes: [u8]) -> Option<Vec<u64>> {
+    let found: Vec<u64> = Vec.with_capacity(N)
+    for i in 0..(N / 2) {
+        let at = i * 5
+        let low = bytes[at].to_u64() + bytes[at + 1].to_u64() * 256 + (bytes[at + 2] & 0x0f).to_u64() * 65_536
+        let high = (bytes[at + 2] >> 4).to_u64() + bytes[at + 3].to_u64() * 16 + bytes[at + 4].to_u64() * 4096
+        for v in [low, high] {
+            let size = if v <= GAMMA1 { GAMMA1 - v } else { v - GAMMA1 }
+            if size >= GAMMA1 - BETA { return .None }
+            found.push((GAMMA1 + Q - v) % Q)
+        }
+    }
+    .Some(found)
+}
+
+/// Coefficients of 10 bits each, moved back up by the bits the key lacks.
+priv fn unpack_t1(bytes: [u8]) -> Vec<u64> {
+    let found: Vec<u64> = Vec.with_capacity(N)
+    for i in 0..(N / 4) {
+        let word: u64 = 0
+        for j in 0u64..5 { word += bytes[i * 5 + j].to_u64() << (8 * j) }
+        for j in 0u64..4 { found.push(((word >> (10 * j)) & 0x3ff) << D) }
+    }
+    found
+}
+
+/// `HintBitUnpack`: whether each coefficient has a hint. `None` when they are not written the one way they may be.
+priv fn unpack_hints(bytes: [u8]) -> Option<Vec<bool>> {
+    let found: Vec<bool> = Vec.with_capacity(K * N)
+    for _i in 0..(K * N) { found.push(false) }
+    let at: u64 = 0
+    for row in 0..K {
+        let end = bytes[OMEGA + row].to_u64()
+        if end < at || end > OMEGA { return .None }
+        let first = at
+        while at < end {
+            if at > first && bytes[at - 1] >= bytes[at] { return .None }
+            found[row * N + bytes[at].to_u64()] = true
+            at += 1
+        }
+    }
+    for i in at..OMEGA { if bytes[i] != 0 { return .None } }
+    .Some(found)
+}
+
+/// `UseHint`: the high bits of `r`, put right by the hint.
+priv fn use_hint(hint: bool, r: u64) -> u64 {
+    let low = r % (2 * GAMMA2)
+    let is_negative = low > GAMMA2
+    let base = if is_negative { r + 2 * GAMMA2 - low } else { r - low }
+    // The last step before Q belongs to zero.
+    let wraps = base == Q - 1
+    let high = if wraps { 0 } else { base / (2 * GAMMA2) }
+    if !hint { return high }
+    // Of the low bits only the sign counts, and zero is none above.
+    let is_up = !is_negative && low > 0
+    if is_up { (high + 1) % 16 } else { (high + 15) % 16 }
+}

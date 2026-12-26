@@ -1,0 +1,121 @@
+namespace gateway.websocket_tests
+
+priv struct Broken { what: str }
+
+priv fn field(node: std.json.DocNode, key: str) -> std.json.DocNode from { node } fails { Broken } {
+    let .Some(found) = node.get(key) else { fail Broken { what: key.clone() } }
+    found
+}
+
+priv fn number(node: std.json.DocNode, key: str) -> u64 fails { Broken } { (field(node, key)?.as_f64() ?? 0.0).to_u64() }
+
+priv const GOLDEN: str = "testdata/realtime-frames.json"
+
+/// The first half of a SHA-1, as the recording has it.
+priv fn print(data: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    let sum = std.crypto.sha1(data)
+    for byte in sum[0..8] { out.push_hex(byte.to_u64(), 2, .Lower) }
+    out.to_str() ?? ""
+}
+
+priv fn said(incoming: gateway.websocket.Incoming) -> str {
+    match incoming {
+        .Message { data, is_binary } => "${if is_binary { "binary" } else { "text" }} ${data.len()} ${print(data)}",
+        .Ping(data) => {
+            let out = std.bytes.Bytes.new()
+            for byte in data.view_of() { out.push_hex(byte.to_u64(), 2, .Lower) }
+            "ping ${out.to_str() ?? ""}"
+        },
+        .Pong => "pong",
+        .Goodbye { code, reason } => "goodbye $code $reason",
+        .Broken { code, message } => "broken $code $message",
+    }
+}
+
+priv fn input_of(parts: std.json.DocNode) -> std.bytes.Bytes {
+    let all = std.bytes.Bytes.new()
+    let items = parts.elems()
+    while items.next(parts) is .Some(part) {
+        if part.as_str() is .Some(text) {
+            all.push_bytes(gateway.js.from_base64(text))
+            continue
+        }
+        let piece = part.elems()
+        let bytes: Vec<u8> = []
+        while piece.next(part) is .Some(value) {
+            if value.as_str() is .Some(text) { bytes = gateway.js.from_base64(text) }
+            if value.as_f64() is .Some(times) { for _i in 0..times.to_u64() { all.push_bytes(bytes) } }
+        }
+    }
+    all
+}
+
+test "frames are read as ws reads them" {
+    provide { std.sys.Host } {
+        let golden = std.sys.Fs.read_text(GOLDEN)?
+        let doc = std.json.Doc.parse(golden)?
+        let cases = field(doc.root(), "reads")?
+        let seen: u64 = 0
+        let items = cases.elems()
+        while items.next(cases) is .Some(case) {
+            let rules = gateway.websocket.Rules {
+                is_server: field(case, "server")?.as_bool() ?? false,
+                most_bytes: number(case, "most")?,
+                most_fragments: number(case, "fragments")?,
+                most_reads: number(case, "reads")?,
+            }
+            let inflater: Option<gateway.websocket_inflate.Inflater> = if field(case, "deflate")?.as_str() is .Some(kind) { .Some(gateway.websocket_inflate.Inflater.new(kind == "fresh")) } else { .None }
+            let reader = gateway.websocket.Reader.new(rules, inflater)
+            let all = input_of(field(case, "input")?)
+            let events: Vec<str> = []
+            let cuts = field(case, "cuts")?
+            let sizes = cuts.elems()
+            let from: u64 = 0
+            while from < all.len() {
+                let size = if sizes.next(cuts) is .Some(cut) { (cut.as_f64() ?? 0.0).to_u64() } else { all.len() }
+                let to = std.num.min(all.len(), from + size)
+                let at: u64 = 0
+                while reader.next(all.view_of()[from..to], mut at) is .Some(incoming) { events.push(said(incoming)) }
+                from = to
+            }
+            let wanted = field(case, "events")?
+            let list: Vec<str> = []
+            let entries = wanted.elems()
+            while entries.next(wanted) is .Some(entry) { list.push(entry.as_str() ?? "") }
+            let may_stop = case.get("may_stop") is .Some(_) && events.len() == 1 && events[0] == "broken 1007 unexpected end of file"
+            if !may_stop { assert "$seen ${std.text.join(events, "|")}" == "$seen ${std.text.join(list, "|")}" }
+            seen += 1
+        }
+        assert seen == 755
+    }
+}
+
+test "frames are written as ws writes them" {
+    provide { std.sys.Host } {
+        let golden = std.sys.Fs.read_text(GOLDEN)?
+        let doc = std.json.Doc.parse(golden)?
+        let cases = field(doc.root(), "written")?
+        let items = cases.elems()
+        while items.next(cases) is .Some(case) {
+            let payload = std.bytes.Bytes.new()
+            for i in 0..number(case, "length")? { payload.push_byte('a' + (i % 7).to_u8()) }
+            let mask: Option<[u8; 4]> = .None
+            let bytes = field(case, "mask")?
+            if !bytes.is_null() {
+                let key: [u8; 4] = [0; 4]
+                let at: u64 = 0
+                let values = bytes.elems()
+                while values.next(bytes) is .Some(value) {
+                    key[at] = (value.as_f64() ?? 0.0).to_u8()
+                    at += 1
+                }
+                mask = .Some(key)
+            }
+            let out = std.bytes.Bytes.new()
+            gateway.websocket.push_frame(mut out, gateway.websocket.TEXT, payload, mask)
+            assert out.len() == number(case, "size")?
+            assert print(out) == (field(case, "print")?.as_str() ?? "")
+        }
+    }
+}

@@ -9,22 +9,22 @@ const EXPLORATION_RATE: f64 = 0.01
 pub struct Table {
     /// The models inside have no `providers`: those are in the catalogue.
     pub routes: Vec<gateway.types.Route> = [],
+    /// Of retired deployments nothing is known, and nothing is asked.
     pub prices: Vec<gateway.costs.Prices> = [],
-    /// Whether the entry's prices are known. The others stand in for them and are never used.
-    pub priced: Vec<bool> = [],
     /// Whether TypeScript bills nothing but storage: the provider's usual region is not among those the model
     /// is listed in, and it finds no price for it.
     pub unbilled: Vec<bool> = [],
     /// Where the entries of each model begin.
     pub offsets: Vec<u64> = [],
+    /// The entry whole answers are asked for through: mostly the same, else one behind those of all models, whose own
+    /// value here leads back.
+    pub whole: Vec<u64> = [],
 }
 
 /// Moves out of the catalogue what a request needs once its provider is chosen: how that is reached and spoken
 /// to, and what it costs. The catalogue keeps what the choice goes by.
 pub fn Table.take(mut catalogue: gateway.catalogue.Catalogue) -> Table {
     let table = Table {}
-    let nothing = gateway.types.Mapping { provider_id: "", external_id: "", input_price: .Some("0"), output_price: .Some("0") }
-    let .Some(unpriced) = gateway.costs.Prices.from_mapping(nothing) else { return table }
     let total: u64 = 0
     for model in catalogue.models { total += model.providers.len() }
     table.routes = Vec.with_capacity(total)
@@ -34,37 +34,115 @@ pub fn Table.take(mut catalogue: gateway.catalogue.Catalogue) -> Table {
         for i in 0..catalogue.models[m].providers.len() {
             let light = choosable(catalogue.models[m].providers[i])
             let mapping = std.mem.replace(mut catalogue.models[m].providers[i], light)
-            let prices = gateway.costs.Prices.from_mapping(mapping)
-            mapping.routing = .None
-            table.priced.push(prices is .Some(_))
-            table.prices.push(prices ?? unpriced.clone())
-            let route = route_to(catalogue, catalogue.models[m], mapping)
-            table.unbilled.push(is_unlisted(catalogue.models[m], route.mapping, route.location))
-            table.routes.push(route)
+            table.add(settle(catalogue, catalogue.models[m], mapping), table.routes.len())
         }
+    }
+    for m in 0..catalogue.models.len() {
+        for (place, mapping) in std.mem.take(mut catalogue.models[m].searching) {
+            let at = table.offsets[m] + place
+            table.routes[at].searching = .Some(table.routes.len())
+            table.add(settle(catalogue, catalogue.models[m], mapping.clone()), at)
+        }
+        for (place, mapping) in std.mem.take(mut catalogue.models[m].elsewhere) {
+            let at = table.offsets[m] + place
+            let other = table.routes.len()
+            table.add(settle(catalogue, catalogue.models[m], mapping.clone()), at)
+            table.routes[at].elsewhere = .Some(other)
+            table.routes[other].elsewhere = .Some(at)
+        }
+        for (place, mapping) in std.mem.take(mut catalogue.models[m].uncovered) {
+            let at = table.offsets[m] + place
+            table.routes[at].uncovered = .Some(table.routes.len())
+            table.add(settle(catalogue, catalogue.models[m], mapping.clone()), at)
+        }
+    }
+    for i in 0..table.routes.len() {
+        let .Some(traits) = table.routes[i].mapping.whole else { continue }
+        let twin = table.routes[i].clone()
+        twin.mapping.wire = .Responses
+        twin.mapping.responses = .Some(traits.clone())
+        twin.mapping.openai = .None
+        twin.mapping.search = twin.mapping.whole_search.clone()
+        table.whole[i] = table.routes.len()
+        table.whole.push(i)
+        table.prices.push(table.prices[i].clone())
+        table.unbilled.push(table.unbilled[i])
+        table.routes.push(twin)
+    }
+    for i in 0..table.routes.len() {
+        if table.routes[i].mapping.location is .Some(_) || table.routes[i].location is .None { continue }
+        let twin = table.routes[i].clone()
+        twin.location = .None
+        twin.label = "${twin.provider_id}/${twin.model.id}"
+        table.routes[i].unplaced = .Some(table.routes.len())
+        table.whole.push(table.whole[i])
+        table.prices.push(table.prices[i].clone())
+        table.unbilled.push(false)
+        table.routes.push(twin)
     }
     table
 }
 
+priv fn Table.add(mut table: Table, move settled: Settled, whole: u64) {
+    table.whole.push(whole)
+    table.prices.push(settled.prices.clone() ?? gateway.costs.Prices.none())
+    table.unbilled.push(settled.unbilled)
+    table.routes.push(settled.route.clone())
+}
+
+/// One entry of a [[Table]].
+pub struct Settled {
+    pub route: gateway.types.Route,
+    pub prices: Option<gateway.costs.Prices>,
+    pub unbilled: bool,
+}
+
+/// The entry of a mapping of `model`, whose `providers` hold at least what [[choosable]] keeps.
+pub fn settle(catalogue: gateway.catalogue.Catalogue, model: gateway.types.Model, move mapping: gateway.types.Mapping) -> Settled {
+    let prices = gateway.costs.Prices.from_mapping(mapping)
+    let bare = mapping
+    bare.routing = .None
+    let route = route_to(catalogue, model, bare)
+    let unbilled = is_unlisted(model, route.mapping, route.location)
+    Settled { route, prices, unbilled }
+}
+
 /// What the choice of a provider goes by.
-priv fn choosable(m: gateway.types.Mapping) -> gateway.types.Mapping {
+pub fn choosable(m: gateway.types.Mapping) -> gateway.types.Mapping {
     gateway.types.Mapping {
         provider_id: m.provider_id.clone(),
-        external_id: "",
+        // Speech, transcriptions and videos choose nothing and read their mapping in the catalogue.
+        external_id: if m.audio.is_some() || m.video.is_some() { m.external_id.clone() } else { "" },
+        audio: m.audio.clone(),
+        video: m.video.clone(),
         location: m.location.clone(),
+        is_stray: m.is_stray,
         input_price: m.input_price.clone(),
         output_price: m.output_price.clone(),
+        cached_input_price: m.cached_input_price.clone(),
         context_size: m.context_size,
         max_output: m.max_output,
+        data_policy: m.data_policy.clone(),
+        area: m.area,
         tools: m.tools,
         json_output: m.json_output,
         json_output_schema: m.json_output_schema,
         deactivated_at_ms: m.deactivated_at_ms,
+        replaced_by: m.replaced_by.clone(),
+        charges: m.charges,
         reasoning: m.reasoning,
         native: m.native,
         routing: m.routing.clone(),
         takes_prefill: m.takes_prefill,
         extras: m.extras.clone(),
+        search: gateway.search.Shape { native: m.search.native },
+        offer: m.offer.clone(),
+        // Endpoints that choose nothing look their mapping up in the catalogue.
+        decides: m.decides.clone(),
+        embeds: m.embeds.clone(),
+        single: m.single.clone(),
+        regions: m.regions,
+        is_aggregate: m.is_aggregate,
     }
 }
 
@@ -106,6 +184,6 @@ priv fn route_to(catalogue: gateway.catalogue.Catalogue, model: gateway.types.Mo
 pub fn exploration_rate(variable: Option<str>) -> Option<f64> {
     let .Some(text) = variable else { return .Some(EXPLORATION_RATE) }
     if text.trim().is_empty() { return .Some(EXPLORATION_RATE) }
-    let rate = std.num.parse_f64(text.trim()) catch { std.Malformed { .. } => return .None }
+    let rate = gateway.js.number_of(text)
     if rate >= 0.0 && rate <= 1.0 { .Some(rate) } else { .None }
 }

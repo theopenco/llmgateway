@@ -9,6 +9,7 @@ const logSources = new URL(
 const {
 	CLAW_FORK_PATTERN,
 	CODING_AGENTS,
+	getSupportedAgentsList,
 	LEGACY_LOUNGE_SOURCE,
 	LOUNGE_SOURCE,
 } = await import(new URL("shared/dist/index.js", packages).href);
@@ -68,4 +69,5 @@ export const agents = {
 	forks: pattern(CLAW_FORK_PATTERN),
 	forkName: normalizeLogSource("some-claw-fork"),
 	logged: loggedNames(),
+	supported: getSupportedAgentsList(),
 };

@@ -1,0 +1,138 @@
+/// Bodies with every field and every kind of content part the schema knows, as zod reads them. Recorded by
+/// `golden/bodies/readings.mjs`.
+namespace gateway.bodies_tests
+
+/// The parts of a request in one text, as `printed` in readings.mjs writes them.
+priv fn printed(req: gateway.types.ChatRequest, names_model: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    let first = true
+    if names_model { push_text(mut out, "model", .Some(req.model.clone()), mut first) }
+    push(mut out, "messages", .Some(req.messages_json.clone()), mut first)
+    push_text(mut out, "prompt", .Some(req.prompt_text.clone()), mut first)
+    push_number(mut out, "tokens", .Some(req.prompt_tokens_estimate.to_f64()), mut first)
+    push_number(mut out, "images", .Some(req.images.to_f64()), mut first)
+    push_number(mut out, "lastImages", .Some(req.last_user_images.to_f64()), mut first)
+    push_flag(mut out, "hasImages", req.has_images, mut first)
+    push_list(mut out, "audio", req.audio_formats, mut first)
+    push_flag(mut out, "hasDocuments", req.has_documents, mut first)
+    if gateway.chat_request.tools_json(req) is .Some(json) { push(mut out, "tools", .Some(json.to_owned()), mut first) }
+    if gateway.chat_request.tool_choice_json(req) is .Some(json) { push(mut out, "choice", .Some(json.to_owned()), mut first) }
+    push_text(mut out, "effort", req.reasoning_effort, mut first)
+    push_text(mut out, "mode", req.reasoning_mode, mut first)
+    push_number(mut out, "n", req.n, mut first)
+    push_text(mut out, "tier", req.service_tier, mut first)
+    push_list(mut out, "models", req.models, mut first)
+    push(mut out, "managed", req.prompt_json, mut first)
+    push(mut out, "cacheOptions", req.prompt_cache_options_json, mut first)
+    push_number(mut out, "mostInput", req.max_input_price, mut first)
+    push_number(mut out, "mostOutput", req.max_output_price, mut first)
+    push_flag(mut out, "free", req.free_models_only, mut first)
+    push_flag(mut out, "plain", req.no_reasoning, mut first)
+    push_flag(mut out, "search", req.web_search, mut first)
+    push(mut out, "searchOptions", req.web_search_options_json, mut first)
+    push(mut out, "image", req.image_config_json, mut first)
+    push(mut out, "safeguards", req.anthropic_safeguards_json, mut first)
+    push(mut out, "words", req.sensitive_word_check_json, mut first)
+    push_list(mut out, "plugins", req.plugins, mut first)
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+priv fn push(mut out: std.bytes.Bytes, key: str, json: Option<str>, mut first: bool) {
+    let .Some(text) = json else { return }
+    gateway.completion.push_key(mut out, key, mut first)
+    out.push_str(text)
+}
+
+priv fn push_text(mut out: std.bytes.Bytes, key: str, text: Option<str>, mut first: bool) {
+    let .Some(found) = text else { return }
+    gateway.completion.push_key(mut out, key, mut first)
+    gateway.js.push_str(mut out, found)
+}
+
+priv fn push_number(mut out: std.bytes.Bytes, key: str, number: Option<f64>, mut first: bool) {
+    let .Some(x) = number else { return }
+    gateway.completion.push_key(mut out, key, mut first)
+    gateway.js.push_number(mut out, x)
+}
+
+priv fn push_flag(mut out: std.bytes.Bytes, key: str, set: bool, mut first: bool) {
+    push(mut out, key, .Some(if set { "true" } else { "false" }), mut first)
+}
+
+priv fn push_list(mut out: std.bytes.Bytes, key: str, texts: Vec<str>, mut first: bool) {
+    gateway.completion.push_key(mut out, key, mut first)
+    out.push_byte('[')
+    for i in 0..texts.len() {
+        if i > 0 { out.push_byte(',') }
+        gateway.js.push_str(mut out, texts[i])
+    }
+    out.push_byte(']')
+}
+
+test "every field is read as zod reads it" {
+    provide { std.sys.Host } {
+        let golden = std.sys.Fs.read_text("testdata/bodies-readings.json")?
+        let doc = std.json.Doc.parse(golden)?
+        let items = doc.root().elems()
+        assert doc.root().len() >= 100
+        while items.next(doc.root()) is .Some(case) {
+            let body = gateway.completion_tests.text(case, "body")
+            let sent = std.json.Doc.parse(body)?
+            match move gateway.chat_request.parse(body) {
+                .Native(req) => gateway.completion_tests.check_same(body, printed(req, sent.root().get("model").is_some()), gateway.completion_tests.text(case, "reading")),
+                _ => std.test.fail_msg("not read: $body"),
+            }
+        }
+    }
+}
+
+test "headers are joined and read as Latin-1" {
+    let lines = gateway.bodies.folded(b"X-A: 1\r\nCookie: a\r\nx-a:  K\xf6ln \r\ncookie: b\r\nContent-Length: 5\r\ncontent-length: 6\r\n")
+    assert lines.to_str()? == "x-a: 1, K\u{f6}ln\r\ncookie: a; b\r\ncontent-length: 5\r\n"
+}
+
+test "content types are taken for JSON as Hono takes them" {
+    for (value, want) in [
+        ("application/json", true), ("application/json; charset=utf-8;x=1", true), ("application/vnd.api+json", true),
+        ("application/json; charset", false), ("application/json charset=utf-8", false), ("application/json, application/json", false), ("application/jsonp", false),
+        ("text/plain; type=application/json", false), ("application/+json", false), ("application/json;", false),
+    ] { std.test.assert_eq(value, gateway.bodies.is_json_type(value), want) }
+}
+
+test "a compressed body is unpacked, or refused with the coding's name" {
+    let plain = b"{\"model\":\"m\"}"
+    let packed = std.compress.gzip.compress(plain)
+    assert gateway.bodies.unpacked(packed, gateway.bodies.codings("identity, X-GZip"))?.view_of().eq(plain)
+    let frame = std.compress.deflate.deflate(plain)
+    assert gateway.bodies.unpacked(frame, ["deflate"])?.view_of().eq(plain)
+    let failed = try gateway.bodies.unpacked(plain, ["zstd"])
+    assert failed is .Err(why) && why.message == "Request body is not valid zstd data" && why.status == 400
+    assert gateway.bodies.unknown_codings(["gzip", "lzma", "x"]) is .Some(why) && why.status == 415 && why.message.contains("lzma, x.")
+}
+
+test "a body is not unpacked over and over" {
+    let packed: Vec<u8> = b"{}".to_vec()
+    let names: Vec<str> = []
+    for _ in 0..5 {
+        packed = std.compress.gzip.compress(packed)
+        names.push("gzip")
+    }
+    assert std.bytes.eq(gateway.bodies.unpacked(packed, names)?, b"{}")
+    packed = std.compress.gzip.compress(packed)
+    names.push("gzip")
+    let got = try gateway.bodies.unpacked(packed, names)
+    assert got is .Err(why) && why == gateway.refuse.undecodable("gzip")
+}
+
+test "what stands for something else is read as well" {
+    let requests = [
+        "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"n\":1,\"web_search\":false,\"plugins\":[]}",
+        "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"models\":[\"o\"]}",
+        "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"\"}}]}]}",
+        "{\"model\":\"m\",\"messages\":[]}",
+        "{\"model\":\"@prompt/x\"}",
+    ]
+    for body in requests { assert gateway.chat_request.parse(body) is .Native(_) }
+}

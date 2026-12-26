@@ -26,10 +26,17 @@ priv struct ImageReport {
     each: u64,
 }
 
+/// Takes an event's count of the prompt.
+pub fn take_prompt(mut s: Stream, tokens: Option<u64>) {
+    let .Some(n) = tokens else { return }
+    s.usage.prompt_tokens = .Some(n)
+    s.prompt_reported = n > 0
+}
+
 /// Takes in what an event counted, once everything else it brought is in `s`. `tokens` is the output, never an
 /// estimate, and `thought` its part that is reasoning.
 pub fn note_count(mut s: Stream, tokens: Option<u64>, thought: Option<u64>, images: Option<u64> = .None, opens: bool = false) {
-    if images is .Some(reported) { s.image_report = .Some(next_report(s, reported)) }
+    if images is .Some(reported) { s.image_report = .Some(next_report(mut s, reported)) }
     let .Some(total) = tokens else { return }
     let last = s.last_count ?? Count {}
     if total == 0 {
@@ -38,10 +45,8 @@ pub fn note_count(mut s: Stream, tokens: Option<u64>, thought: Option<u64>, imag
     }
     let reasoning = thought ?? 0
     if opens || total != reasoning {
-        for call in mut s.calls {
-            call.counted = call.arguments.len()
-            call.is_counted = true
-        }
+        s.counts += 1
+        s.covers_calls = true
         s.last_count = .Some(Count {
             tokens: total,
             thought: reasoning,
@@ -56,15 +61,31 @@ pub fn note_count(mut s: Stream, tokens: Option<u64>, thought: Option<u64>, imag
     // A count of reasoning alone covers nothing else.
     if last.opens {
         last = Count {}
-        for call in mut s.calls {
-            call.counted = 0
-            call.is_counted = false
-        }
+        s.covers_calls = false
     }
     // It renews that part of a count that covered some, and replaces a lower one that did not.
-    let covers = last.content > 0 || last.refusal > 0 || last.image_tokens > 0 || s.calls.any({ call => call.counted > 0 || (call.is_counted && call.name.len() > 0) })
+    let covers = last.content > 0 || last.refusal > 0 || last.image_tokens > 0 || covers_a_call(s)
     let renewed = if covers { (last.tokens + reasoning).saturating_sub(last.thought) } else { std.num.max(last.tokens, reasoning) }
     s.last_count = .Some(Count { tokens: renewed, thought: reasoning, reasoning: s.reasoning.len(), ..last })
+}
+
+/// Whether the last count covers the name of `call`.
+priv fn is_counted(s: Stream, call: ToolCall) -> bool { s.covers_calls && call.born < s.counts }
+
+/// How many bytes of its arguments it covers.
+priv fn counted(s: Stream, call: ToolCall) -> u64 { if !is_counted(s, call) { 0 } else if call.grown == s.counts { call.covered } else { call.arguments.len() } }
+
+/// The arguments of a call are about to grow. Nothing has to go through all calls when the provider counts.
+priv fn grows(mut call: ToolCall, counts: u64) {
+    if call.grown == counts { return }
+    call.grown = counts
+    call.covered = call.arguments.len()
+}
+
+priv fn covers_a_call(s: Stream) -> bool {
+    if !s.covers_calls { return false }
+    for call in s.calls { if counted(s, call) > 0 || (is_counted(s, call) && call.name.len() > 0) { return true } }
+    false
 }
 
 /// The client is gone. Estimates what no count covers and closes the texts, see [[close_texts]].
@@ -72,10 +93,10 @@ pub fn leave(mut s: Stream) {
     let last = s.last_count ?? Count {}
     let units = units_after(s, s.content, last.content) + units_after(s, s.refusal, last.refusal) + units_after(s, s.reasoning, last.reasoning)
     for call in s.calls {
-        if !call.is_counted { units += units_after(s, call.name, 0) }
-        if call.state == .Text { units += units_after(s, call.arguments, call.counted) }
+        if !is_counted(s, call) { units += units_after(s, call.name, 0) }
+        if call.state == .Text { units += units_after(s, call.arguments, counted(s, call)) }
     }
-    s.uncounted = gateway.completion.estimate_tokens(units) + image_tokens(s).saturating_sub(last.image_tokens)
+    s.uncounted = gateway.completion.estimate_tokens(units).saturating_add(image_tokens(s).saturating_sub(last.image_tokens))
     close_texts(mut s)
 }
 
@@ -87,8 +108,15 @@ priv fn units_after(s: Stream, text: [u8], from: u64) -> u64 {
 /// The output tokens after [[leave]]. The estimated part ends at `most`.
 pub fn left_tokens(s: Stream, most: u64) -> Option<u64> {
     let .Some(last) = s.last_count else { return if s.uncounted == 0 { .None } else { .Some(std.num.min(s.uncounted, most)) } }
-    let output = if last.opens { s.uncounted } else { last.tokens + s.uncounted }
+    let output = if last.opens { s.uncounted } else { last.tokens.saturating_add(s.uncounted) }
     .Some(std.num.max(last.tokens, std.num.min(output, most)))
+}
+
+/// Whether an estimate is in `output`, the tokens of [[left_tokens]].
+pub fn is_left_estimated(s: Stream, output: Option<u64>) -> bool {
+    let .Some(last) = s.last_count else { return true }
+    if !last.opens { return output != .Some(last.tokens) }
+    s.content.len() + s.refusal.len() + s.reasoning.len() > 0 || s.calls.any({ call => call.name.len() + call.arguments.len() > 0 })
 }
 
 /// Those of them that are images, if the provider ever counted any.
@@ -96,15 +124,15 @@ pub fn left_image_tokens(s: Stream) -> Option<u64> { if s.image_report is .Some(
 
 priv fn image_tokens(s: Stream) -> u64 {
     let images = s.google.images
-    if s.image_report is .Some(report) { return report.tokens + images.saturating_sub(report.images) * report.each }
-    images * image_size(s)
+    if s.image_report is .Some(report) { return report.tokens.saturating_add(images.saturating_sub(report.images).saturating_mul(report.each)) }
+    images.saturating_mul(image_size(s))
 }
 
 priv fn image_size(s: Stream) -> u64 { if s.image_sizes.is_empty() { 0 } else { s.image_sizes[0] } }
 
 /// The report after one of `tokens`: as many images of the usual size, and if that does not add up, most of the
 /// delivered ones in sizes of the model, and then images of one size.
-priv fn next_report(s: Stream, tokens: u64) -> ImageReport {
+priv fn next_report(mut s: Stream, tokens: u64) -> ImageReport {
     if s.image_report is .Some(same) && same.tokens == tokens { return same }
     let delivered = s.google.images
     let usual = image_size(s)
@@ -121,9 +149,11 @@ priv fn next_report(s: Stream, tokens: u64) -> ImageReport {
             let count = tokens / size
             if closest is .None || distance(count, delivered) < distance(closest ?? 0, delivered) { closest = .Some(count) }
         }
-        let steps: u64 = 100_000
+        let steps = std.num.min(s.tries_left, 100_000u64)
+        let given = steps
         let held = delivered
-        while held > 0 && !can_hold(tokens, held, s.image_sizes, 0, mut steps) { held -= 1 }
+        while held > 0 && !can_hold(tokens, held, s.image_sizes, 0, mut steps) { held = if steps == 0 { 0 } else { held - 1 } }
+        s.tries_left -= given - steps
         images = if held > 0 { held } else { closest ?? images }
     }
     let is_size = tokens % images == 0 && s.image_sizes.contains(tokens / images) && tokens > 0
@@ -132,13 +162,20 @@ priv fn next_report(s: Stream, tokens: u64) -> ImageReport {
 
 priv fn distance(a: u64, b: u64) -> u64 { if a > b { a - b } else { b - a } }
 
-/// Whether exactly `images` of these sizes make `tokens`. Gives up after `steps`.
+/// Whether exactly `images` of these sizes make `tokens`. Gives up after `steps`. A call is as deep as there are sizes.
 priv fn can_hold(tokens: u64, images: u64, sizes: Vec<u64>, from: u64, mut steps: u64) -> bool {
     if images == 0 { return tokens == 0 }
-    for at in from..sizes.len() {
+    if from >= sizes.len() { return false }
+    let size = sizes[from]
+    if from + 1 == sizes.len() {
+        steps = steps.saturating_sub(1)
+        return size > 0 && tokens % size == 0 && tokens / size == images
+    }
+    if size == 0 { return can_hold(tokens, images, sizes, from + 1, mut steps) }
+    for count in 0..=std.num.min(images, tokens / size) {
         if steps == 0 { return false }
         steps -= 1
-        if sizes[at] > 0 && tokens >= sizes[at] && can_hold(tokens - sizes[at], images - 1, sizes, at, mut steps) { return true }
+        if can_hold(tokens - count * size, images - count, sizes, from + 1, mut steps) { return true }
     }
     false
 }

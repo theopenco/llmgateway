@@ -1,0 +1,361 @@
+/// What a kind of realtime session is made of. A session joins a client's WebSocket to a provider's and lives for up
+/// to hours, so it has no thread: a kind is a state machine that the session loop ([[gateway.realtime_loop]]) owns
+/// and calls with one [[Event]] after the other. It answers with [[Act]]s, which the loop carries out in order.
+/// Whatever takes time (rows, Redis, statements, a download) is a [[Job]] another thread runs; its [[Answer]] comes back
+/// as an event. Nothing in a kind blocks, reads a clock or draws random numbers: a [[Turn]] brings those.
+namespace gateway.realtime
+
+/// The two sockets of a session. A provider's socket can be replaced by a newer one; events only ever come from the
+/// newest.
+@derive(Copy, Eq, Show)
+pub enum Side { Client, Provider }
+
+pub fn Side.other(side: Side) -> Side { if side == .Client { .Provider } else { .Client } }
+
+/// The `readyState` of a socket.
+@derive(Copy, Eq, Show)
+pub enum Door {
+    /// There is none, or it is not open yet.
+    Missing,
+    Open,
+    /// One side has said goodbye. What the other still sends arrives.
+    Closing,
+    Closed,
+}
+
+@derive(Copy, Eq, Show)
+pub enum SessionType { Realtime, Transcription, Live }
+
+/// Which model a job is about: the session's own, or one of [[About.transcribers]].
+@derive(Copy, Eq, Show)
+pub enum Which { Own, Transcriber(u64) }
+
+/// Everything about a session that stays the same while it is open.
+pub struct About {
+    /// The id of its row in `realtime_session`.
+    pub id: str,
+    pub kind: SessionType = .Realtime,
+    /// The caller's gateway key, and the model as the caller asked for it.
+    pub token: str,
+    pub requested_model: str,
+    pub organization_id: str,
+    pub project_id: str,
+    pub project_mode: str,
+    pub api_key_id: str,
+    /// It was noted when it opened that nobody has verified the account behind the key.
+    pub was_noted: bool = false,
+    /// Whether the organization pays with credits and not with a key of its own.
+    pub uses_credits: bool,
+    pub own: gateway.realtime_catalog.Entry,
+    /// The provider's name for the model of `own` with this credential (`getRealtimeUpstreamModel`).
+    pub provider_model: str,
+    /// The transcription models of the session's provider, in the order of the catalogue. They were active when it
+    /// opened, so ask [[gateway.realtime_catalog.find_transcriber]] with the time.
+    pub transcribers: Vec<gateway.realtime_catalog.Entry> = [],
+    /// Those of them, by the catalogue's name, that the key may use (`allowedTranscriptionModelIds`).
+    pub allowed_transcribers: Vec<str> = [],
+    /// `allowedTranscription`: the only one a client secret, or a session that just transcribes, allows. Such a
+    /// session's own mapping is among `transcribers`.
+    pub pinned_transcriber: Option<u64> = .None,
+    pub pinned_instructions: Option<str> = .None,
+    pub pinned_voice: Option<str> = .None,
+    pub source: Option<str> = .None,
+    pub user_agent: Option<str> = .None,
+    pub client_ip: Option<str> = .None,
+    /// The caller's name for its end user, logged on every row.
+    pub client_safety_identifier: Option<str> = .None,
+    /// Logged on every row: the stored key that is used, and the id the provider got with the connection.
+    pub tracked_key_id: Option<str> = .None,
+    pub provider_request_id: Option<str> = .None,
+    /// What the URL says about the provider's own settings, already checked. ElevenLabs alone has any.
+    pub extra_query: str = "",
+    /// When the account was last read before the session opened, in ms.
+    pub authorized_at_ms: i64 = 0,
+    pub limits: Limits = Limits {},
+}
+
+/// The settings of sessions, from the environment.
+pub struct Limits {
+    pub max_session_ms: i64 = 3_600_000,
+    /// Dollars, as written there: it is quoted to clients.
+    pub max_spend: str = "10",
+    pub drain_ms: i64 = 10_000,
+    pub max_buffered: u64 = 4_194_304,
+    pub stuck_ms: i64 = 30_000,
+    pub ping_ms: i64 = 15_000,
+    /// How long a Live session waits for the provider's last word (`REALTIME_LIVE_CLOSE_TIMEOUT_MS`).
+    pub live_close_ms: i64 = 15_000,
+    pub max_message: u64 = 8_388_608,
+}
+
+/// How often a lease is renewed (`LEASE_HEARTBEAT_INTERVAL_MS`).
+pub const HEARTBEAT_MS: i64 = 30_000
+
+pub enum Event {
+    /// A whole message. Text is valid UTF-8, binary data is whatever came.
+    Message { side: Side, data: std.bytes.Bytes, is_binary: bool },
+    /// The other end has said goodbye: the door is `Closing`. Nothing more comes but [[Event.Closed]].
+    Leaving { side: Side },
+    /// The socket is gone, with the code and reason of the goodbye: 1005 without a code, 1006 without a goodbye. What
+    /// `ws` calls an error on the socket comes just before, as `error`.
+    Closed { side: Side, code: u16, reason: str, error: Option<str> },
+    Pong { side: Side },
+    /// The time [[Kind.wakes_at]] named has come. Early and late calls happen: look at the clock.
+    Wake,
+    /// What came of `Act.Ask { id, .. }`.
+    Answered { id: u64, answer: Answer },
+    /// The process ends (`close(1001, "server_shutdown")`).
+    HangUp { code: u16, reason: str },
+    /// How many bytes still wait to be taken by each socket (`bufferedAmount`), said after something was written while
+    /// either is not empty, and once more when both are.
+    Buffered { client: u64, provider: u64 },
+}
+
+pub enum Act {
+    /// A text message. To a door that is not open it is dropped.
+    Send { side: Side, data: std.bytes.Bytes },
+    /// `close(code, reason)`. A reason longer than a frame allows ends the connection without a goodbye.
+    Close { side: Side, code: u16, reason: str },
+    Terminate { side: Side },
+    /// Stops and resumes reading.
+    Pause { side: Side },
+    Resume { side: Side },
+    Ping { side: Side },
+    /// A job whose answer is waited for. Ids are the kind's own; the session is kept until every answer is there.
+    Ask { id: u64, job: Job },
+    /// A job nobody waits for (`void …`).
+    Start(Job),
+    /// The session has ended (`onClosed`). Its sockets close on their own, and what the provider still says
+    /// arrives until they have.
+    Finish,
+    /// A line for the process log.
+    Note(gateway.journal.Line),
+}
+
+/// Work for a thread that may block.
+pub enum Job {
+    /// `authorizeAccount`: [[Answer.Allowed]], [[Answer.Refused]] or [[Answer.Failed]].
+    Authorize { model: Which },
+    /// `availableCredits`: [[Answer.Left]]. `credits` is what [[Answer.Allowed]] said.
+    Credits { credits: str },
+    /// `checkProviderRateLimit`, which counts one request: [[Answer.Rate]] or [[Answer.Failed]].
+    RateLimit { model: Which },
+    /// `getEffectiveDiscount`: [[Answer.Discount]].
+    Discount { model: Which },
+    /// Writes one row of usage and adds it to the session: [[Answer.Recorded]] or [[Answer.Failed]].
+    Record(Usage),
+    /// Opens a provider's socket: [[Answer.Connected]] or [[Answer.Refused]]. From the answer on it is the
+    /// newest one, so close the one before it first. `query` goes behind the `?` of its URL.
+    Connect { query: str },
+    /// `prepareRealtimeImageInput`: [[Answer.Images]] or [[Answer.Refused]].
+    Images { urls: Vec<Option<str>> },
+    /// `validateRealtimeTools`: [[Answer.Checked]] or [[Answer.Refused]].
+    Tools { tools: gateway.value.Value },
+    /// `renewRealtimeLease` and `releaseRealtimeLease`.
+    Renew,
+    Release,
+    /// `markRealtimeSessionUpstream`.
+    Mark { provider_session: str },
+    /// `closeRealtimeSessionRecord`.
+    CloseRecord { failed: bool, reason: str, bytes_in: u64, bytes_out: u64 },
+    /// `logRealtimeTurnDenial`.
+    Denied { code: str, message: str },
+}
+
+@derive(Copy, Eq, Show)
+pub enum Severity {
+    /// The account could not be read.
+    Transient,
+    /// This piece of work alone is refused.
+    Deny,
+    /// The session must not go on.
+    Close,
+}
+
+pub enum Answer {
+    /// `organization.credits`, `"0"` without any.
+    Allowed { credits: str },
+    Refused { code: str, message: str, severity: Severity = .Deny, key_expired: bool = false },
+    /// `None` when it could not be read.
+    Left(Option<gateway.scores.Num>),
+    Rate { allowed: bool, retry_after: Option<u64> },
+    /// A share such as `"0.1"`.
+    Discount(str),
+    /// Not `inserted`: the same usage was there already.
+    Recorded { inserted: bool },
+    /// The function threw. `message` is for the process log.
+    Failed { message: str },
+    Connected,
+    /// The pictures of [[Job.Images]] as `data:` URLs, in the same order.
+    Images(Vec<str>),
+    Checked,
+}
+
+/// One row of `log` for something a session used, without what [[About]] says already. The builders of
+/// [[gateway.realtime_billing]] make it.
+pub struct Usage {
+    /// The mapping it is billed by.
+    pub model: Which,
+    pub requested_model: str,
+    /// `realtimeUsageKey`: a second row with the same one is not written.
+    pub key: str,
+    /// `requestId` behind the session's id and a colon.
+    pub request: str,
+    pub duration_ms: f64 = 0.0,
+    pub response_size: u64 = 0,
+    /// `realtimeUsage.status`.
+    pub status: str,
+    pub finish_reason: Option<str>,
+    pub unified_finish_reason: str,
+    pub has_error: bool = false,
+    pub canceled: bool = false,
+    /// Whether it counts in the session's `responseCount`.
+    pub is_response: bool = false,
+    pub tokens: Tokens = Tokens {},
+    pub costs: Costs,
+    /// The share taken off already.
+    pub discount: gateway.scores.Num,
+    /// `realtimeUsage.usage` and `.pricing`, in order.
+    pub counts: Vec<(str, f64)> = [],
+    pub pricing: Vec<(str, str)> = [],
+}
+
+/// Token columns of a row.
+@derive(Copy)
+pub struct Tokens {
+    pub prompt: f64 = 0.0,
+    pub completion: f64 = 0.0,
+    pub total: f64 = 0.0,
+    pub cached: f64 = 0.0,
+    pub audio_input: f64 = 0.0,
+    pub audio_output: f64 = 0.0,
+    pub image_input: f64 = 0.0,
+}
+
+/// Costs in dollars, exact.
+@derive(Copy)
+pub struct Costs {
+    pub input: gateway.scores.Num = gateway.scores.ZERO,
+    pub cached_input: gateway.scores.Num = gateway.scores.ZERO,
+    pub audio_input: gateway.scores.Num = gateway.scores.ZERO,
+    pub image_input: gateway.scores.Num = gateway.scores.ZERO,
+    pub output: gateway.scores.Num = gateway.scores.ZERO,
+    pub audio_output: gateway.scores.Num = gateway.scores.ZERO,
+    pub total: gateway.scores.Num = gateway.scores.ZERO,
+}
+
+/// What a kind works with during one event.
+pub struct Turn {
+    pub now_ms: i64,
+    /// Where the sockets stand. The closing acts below change it at once, like `readyState`.
+    pub client: Door,
+    pub provider: Door,
+    pub acts: Vec<Act> = [],
+    /// Random bytes for [[Turn.short_id]]. The loop fills them up before every event.
+    pub chance: Vec<u8> = [],
+    priv drawn: u64 = 0,
+    /// How many error events the gateway made up so far, for their ids (`errorEventCounter`). Shared by all
+    /// sessions of a loop.
+    pub errors: u64 = 0,
+}
+
+/// A kind of session. `Kind.open` is a plain function of each kind's own: `open(about, mut turn) -> State`, called when the
+/// client's socket is open, and the provider's unless the kind opens it itself.
+pub trait Kind {
+    fn on(mut s: Self, about: About, move event: Event, mut turn: Turn);
+    /// When it wants [[Event.Wake]], on the clock of [[Turn.now_ms]]. Asked after every event.
+    fn wakes_at(s: Self) -> Option<i64>;
+}
+
+pub fn Turn.new(now_ms: i64, client: Door, provider: Door, move chance: Vec<u8>) -> Turn { Turn { now_ms, client, provider, chance } }
+
+/// Readies a turn for the next event. The loop keeps one from event to event.
+pub fn Turn.begin(mut t: Turn, now_ms: i64, client: Door, provider: Door) {
+    t.now_ms = now_ms
+    t.client = client
+    t.provider = provider
+}
+
+/// Whether random bytes were used, or there never were any.
+pub fn Turn.wants_chance(t: Turn) -> bool { t.drawn > 0 || t.chance.is_empty() }
+
+pub fn Turn.refill(mut t: Turn, move chance: Vec<u8>) {
+    t.chance = chance
+    t.drawn = 0
+}
+
+/// `shortid(n)`, for the ids of events the gateway makes up. They name nothing that has to be secret, so a kind that
+/// draws more than the loop filled in begins again.
+pub fn Turn.short_id(mut t: Turn, n: u64) -> str {
+    let out: str = ""
+    let tries: u64 = 0
+    while out.len() < n && t.chance.len() > 0 && tries < 64 * (n + 1) {
+        let byte = t.chance[t.drawn % t.chance.len()]
+        t.drawn += 1
+        tries += 1
+        let place = (byte & 63).to_u64()
+        if place < gateway.ids.ALPHABET.len() { out.push_byte(gateway.ids.ALPHABET[place] & 127) }
+    }
+    out
+}
+
+pub fn Turn.door(t: Turn, side: Side) -> Door { if side == .Client { t.client } else { t.provider } }
+
+/// `send`, if the door is open. Says whether it was.
+pub fn Turn.send(mut t: Turn, side: Side, move data: std.bytes.Bytes) -> bool {
+    if t.door(side) != .Open { return false }
+    t.acts.push(.Send { side, data })
+    true
+}
+
+pub fn Turn.send_text(mut t: Turn, side: Side, text: [u8]) -> bool {
+    if t.door(side) != .Open { return false }
+    let data = std.bytes.Bytes.with_capacity(text.len())
+    data.push_bytes(text)
+    t.send(side, data)
+}
+
+/// What every `shutdown` does with a socket: `close(code, reason.slice(0, 120))` if it is open.
+pub fn Turn.close(mut t: Turn, side: Side, code: u16, reason: str) {
+    if t.door(side) != .Open { return }
+    if side == .Client { t.client = .Closing } else { t.provider = .Closing }
+    t.acts.push(.Close { side, code, reason: head(reason, 120) })
+}
+
+/// `text.slice(0, units)`, which counts UTF-16 units. Half of a character becomes U+FFFD, as when it is sent.
+pub fn head(text: str, units: u64) -> str {
+    let at: u64 = 0
+    let left = units
+    while at < text.len() && left > 0 {
+        let first = text.byte(at)
+        let (width, cost): (u64, u64) = if first < 128 { (1, 1) } else if first < 224 { (2, 1) } else if first < 240 { (3, 1) } else { (4, 2) }
+        if cost > left {
+            let cut: view str = text[..at]
+            return "$cut\u{fffd}"
+        }
+        left -= cost
+        at += width
+    }
+    let kept: view str = text[..at]
+    kept.to_owned()
+}
+
+pub fn Turn.ping(mut t: Turn, side: Side) { if t.door(side) == .Open { t.acts.push(.Ping { side }) } }
+
+pub fn Turn.pause(mut t: Turn, side: Side) { t.acts.push(.Pause { side }) }
+
+pub fn Turn.resume(mut t: Turn, side: Side) { t.acts.push(.Resume { side }) }
+
+pub fn Turn.ask(mut t: Turn, id: u64, move job: Job) { t.acts.push(.Ask { id, job }) }
+
+pub fn Turn.start(mut t: Turn, move job: Job) { t.acts.push(.Start(job)) }
+
+pub fn Turn.note(mut t: Turn, move line: gateway.journal.Line) { t.acts.push(.Note(line)) }
+
+pub fn Turn.finish(mut t: Turn) { t.acts.push(.Finish) }
+
+/// The mapping a job or a row is about.
+pub fn About.entry(a: About, which: Which) -> view gateway.realtime_catalog.Entry from { a } {
+    if which is .Transcriber(i) && a.transcribers.get_view(i) is .Some(found) { return found }
+    a.own
+}

@@ -1,0 +1,309 @@
+/// `POST /v1/images/generations` and `POST /v1/images/edits` on the desk: a chat with a model that draws, asked in this same
+/// process, and its pictures in OpenAI's shape. Mirrors the handlers of `images.ts`.
+namespace gateway.images
+
+/// Who asks, as far as TypeScript finds out before the chat does it for good (`resolveImageClientErrorLogContext`).
+priv struct Caller {
+    key: gateway.account.Key,
+    project: gateway.account.Project,
+    organization: Option<gateway.account.Organization>,
+    request_id: str,
+    retains: bool,
+}
+
+/// What is known of the caller so far. It is asked for once.
+priv enum Known {
+    Nothing,
+    Nobody,
+    Somebody(Caller),
+}
+
+pub fn serve(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, kind: gateway.images_request.Kind)
+    needs { gateway.desk.Host }
+    fails { gateway.auth.Refusal, gateway.desk.Unavailable, gateway.desk.Left }
+{
+    c.was_read = true
+    let began_ms = gateway.desk.now_ms(d)
+    let who = Known.Nothing
+    let content_type = gateway.svc_account.header(c, "content-type") ?? ""
+    let nobody = gateway.images_request.Logged {}
+    let is_wordy = is_form(kind, content_type)
+    let raw: gateway.value.Value = if is_wordy {
+        form(mut d, mut c, content_type) catch {
+            gateway.auth.Refusal { status, message, .. } => {
+                if status < 500 { log(mut d, mut c, mut who, nobody, status, message, began_ms) }
+                fail gateway.auth.Refusal { status, message }
+            },
+            gateway.desk.Left {} => fail gateway.desk.Left {},
+        }
+    } else if content_type.is_empty() && gateway.desk.body(mut d, mut c)?.is_empty() {
+        // The middleware asks for a type only where there is a body.
+        let message = "Invalid JSON in request body"
+        log(mut d, mut c, mut who, nobody, 400, message, began_ms)
+        fail gateway.auth.Refusal { status: 400, message }
+    } else {
+        gateway.door.json_body(mut d, mut c)?
+    }
+    let reading = gateway.images_request.read(d.catalogue.images, kind, move raw) catch { gateway.zod.Broken { .. } => fail gateway.refuse.unexpected() }
+    let ask = match move reading {
+        .Wrong(issues) => {
+            if !is_wordy {
+                gateway.door.refuse_body(mut d, mut c, issues)
+                return
+            }
+            let message = gateway.images_request.form_issues(issues)
+            log(mut d, mut c, mut who, nobody, 400, message, began_ms)
+            fail gateway.auth.Refusal { status: 400, message }
+        },
+        .Right(found) => found,
+    }
+
+    find_caller(mut d, mut c, mut who)?
+    if who is .Somebody(caller) && caller.organization is .Some(organization) { gateway.svc_account.assert_no_coding_plan(organization, "Image generation is")? }
+    let checked = gateway.images_request.check(mut ask, d.catalogue, began_ms)
+    if checked is .None { checked = gateway.images_request.unusable_picture(ask) }
+    let told = gateway.images_request.logged(ask)
+    if checked is .Some(why) {
+        if why.is_logged { log(mut d, mut c, mut who, told, why.refusal.status, why.refusal.message, began_ms) }
+        fail why.refusal.clone()
+    }
+    let pictures = fetched(mut d, c, ask) catch {
+        gateway.auth.Refusal { status, message, .. } => {
+            log(mut d, mut c, mut who, told, status, message, began_ms)
+            fail gateway.auth.Refusal { status, message }
+        },
+        gateway.desk.Left {} => fail gateway.desk.Left {},
+    }
+    let body = gateway.images_request.chat_body(ask, d.catalogue.images, pictures, began_ms)
+    let retains = if who is .Somebody(caller) { caller.retains } else { false }
+    let chat = asked(mut d, mut c, move body, retains)?
+    let model: str = told.model ?? ""
+    let drawn = drawn_in(mut d, c, chat, model)?
+    if drawn.is_empty() {
+        if !gateway.images_answer.is_filtered(chat) { gateway.desk.tell(d, gateway.images_answer.nothing_line(chat, model, retains)) }
+        gateway.images_answer.nothing_drawn(chat, d.catalogue.images) catch {
+            refusal => {
+                if refusal.status != 500 { fail refusal }
+                // `ExpectedHTTPException`: nothing of ours is broken.
+                gateway.desk.tell(d, gateway.journal.warn("Expected server error").count("status", 500).text("message", refusal.message))
+                fail gateway.auth.Refusal { is_told: true, ..refusal }
+            },
+        }
+    }
+    let answer = gateway.images_answer.answer(ask, chat, move drawn, gateway.desk.now_ms(d) / 1_000)
+    gateway.desk.send_json(mut d, mut c, 200, answer)
+}
+
+// Reading the request
+
+/// Whether a request is read as a form. TypeScript only looks for the words, wherever they are.
+pub fn is_form(kind: gateway.images_request.Kind, content_type: str) -> bool { kind is .Edit && content_type.contains("multipart/form-data") }
+
+priv fn form(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, content_type: str) -> gateway.value.Value needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.desk.Left } {
+    if kind_of(content_type) == "multipart/form-data" {
+        let parts = gateway.desk.multipart(mut d, mut c) catch {
+            // Nothing in TypeScript expects a form that is none.
+            gateway.auth.Refusal { .. } => {
+                c.was_read = false
+                fail gateway.refuse.unexpected()
+            },
+            gateway.desk.Left {} => fail gateway.desk.Left {},
+        }
+        return gateway.images_request.read_form(parts)?
+    }
+    let all = gateway.desk.body(mut d, mut c)?
+    let parts: Vec<gateway.desk.Part> = parts_of(all, content_type) catch { gateway.multipart.Unreadable { .. } => fail gateway.refuse.unexpected() }
+    gateway.images_request.read_form(parts)?
+}
+
+/// `parseBody({ all: true })`: a type that only mentions forms has no fields.
+pub fn parts_of(body: [u8], content_type: str) -> Vec<gateway.desk.Part> fails { gateway.multipart.Unreadable } {
+    let kind = kind_of(content_type)
+    if kind == "multipart/form-data" { return gateway.multipart.read(body, content_type)? }
+    let parts: Vec<gateway.desk.Part> = []
+    if kind != "application/x-www-form-urlencoded" { return parts }
+    for (name, text) in gateway.url.form_pairs(std.text.from_utf8_lossy(body)) {
+        let value = std.bytes.Bytes.new()
+        value.push_str(text)
+        parts.push(gateway.desk.Part { name: name.clone(), value })
+    }
+    parts
+}
+
+priv fn kind_of(content_type: str) -> str { std.text.ascii_lower_str(content_type[..std.text.find_byte_in(content_type, 0, content_type.len(), ';')].trim()) }
+
+// The caller
+
+priv fn find_caller(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, mut who: Known) needs { gateway.desk.Host } fails { gateway.desk.Unavailable } {
+    if !(who is .Nothing) { return }
+    who = .Nobody
+    let .Some(token) = gateway.svc_account.parse_api_token(c) else { return }
+    let .Some(key) = gateway.svc_account.find_api_key_by_token(mut d, token)? else { return }
+    if key.status != "active" { return }
+    let .Some(project) = gateway.svc_account.find_project_by_id(mut d, key.project_id)? else { return }
+    if project.status == "deleted" { return }
+    let organization = gateway.svc_account.find_organization_by_id(mut d, project.organization_id)?
+    let retains = if organization is .Some(found) { gateway.svc_account.retains(d, found, key) } else { false }
+    who = .Somebody(Caller { key: key.clone(), project: project.clone(), organization: organization.clone(), request_id: gateway.svc_log.request_id_of(mut d, mut c), retains })
+}
+
+/// `logImageClientError`. A row that cannot be written changes nothing for the client.
+priv fn log(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, mut who: Known, told: gateway.images_request.Logged, status: u16, message: str, began_ms: i64) needs { gateway.desk.Host } {
+    let found: Option<()> = try find_caller(mut d, mut c, mut who)
+    let .Somebody(caller) = who else { return }
+    if found.is_none() { return }
+    let o = gateway.svc_log.options(d, c, caller.project, caller.key)
+    o.request_id = caller.request_id.clone()
+    o.used_model = gateway.images_request.resolved(d.catalogue.images, told.model)
+    o.used_provider = "llmgateway"
+    o.requested_model = told.model.clone() ?? "auto"
+    o.messages = .List([.Object([gateway.value.named("role", .Text("user")), gateway.value.named("content", .Text(told.prompt.clone()))])])
+    o.api_origin = .Some("images")
+    o.debug_mode = false
+    o.image_config = told.config.clone()
+    o.raw_request = .Object([gateway.value.named("safety_identifier", if told.safety_identifier is .Some(id) { .Text(id.clone()) } else { .Undefined })])
+    let row = gateway.svc_log.create_log_entry(d, o)
+    gateway.log_row.refuse(mut row, status, message, "", .None)
+    gateway.value.drop_key(mut row, "errorCategory")
+    gateway.value.set(mut row, "duration", .Number((gateway.desk.now_ms(d) - began_ms).to_f64()))
+    gateway.value.set(mut row, "errorDetails", gateway.log_row.error_details(status.to_f64(), gateway.images_request.status_text(status), message))
+    if (try gateway.svc_log.insert_log(mut d, mut c, move row, caller.retains)).is_err() { gateway.desk.tell(d, gateway.journal.warn("Images API - failed to log client error").cause(gateway.desk.REDIS_AWAY)) }
+}
+
+// The pictures of an edit
+
+/// As large as pictures here may be, whatever the plan.
+priv fn limits(is_production: bool) -> gateway.contents.Limits { gateway.contents.Limits { plan: "", is_production } }
+
+/// A picture that is in its URL. None for one that has to be fetched.
+pub fn read_here(url: str) -> Option<gateway.images_request.Picture> fails { gateway.contents.Refused } {
+    let text: [u8] = url
+    if !gateway.contents.is_data_url(text) { return .None }
+    let image = gateway.contents.read_image(text, limits(true))?
+    .Some(gateway.images_request.Picture {
+        mime: image.mime.clone(),
+        base64: if image.encoded is .Some(encoded) { encoded.clone() } else { std.text.from_utf8_lossy(text[image.from..image.to]) },
+    })
+}
+
+/// All pictures the model gets to see, those from elsewhere fetched side by side.
+priv fn fetched(mut d: gateway.desk.Desk, c: gateway.desk.Call, ask: gateway.images_request.Ask) -> Vec<gateway.images_request.Picture>
+    needs { gateway.desk.Host }
+    fails { gateway.auth.Refusal, gateway.desk.Left }
+{
+    let is_production = d.cfg.pictures.is_production
+    let list: Vec<Option<gateway.images_request.Picture>> = []
+    let tasks: Vec<gateway.tasks.Task> = []
+    for at in 0..ask.pictures() {
+        let url = ask.picture(at)
+        let picture = read_here(url) catch { gateway.contents.Refused { message, .. } => fail gateway.images_request.invalid_picture(at, message).refusal }
+        if picture.is_none() {
+            gateway.contents.check_address(url, is_production) catch { gateway.contents.Refused { message, .. } => fail gateway.images_request.invalid_picture(at, message).refusal }
+            tasks.push(.Picture(gateway.contents_fetch.Job {
+                remote: gateway.contents.Remote { url: url.to_owned(), step: 0, part: at },
+                limits: limits(is_production),
+                timeout_ms: d.cfg.pictures.fetch_timeout_ms,
+                guards: d.cfg.pictures.guards,
+                trace: .Some(trace_of(d, c)),
+            }))
+        }
+        list.push(picture)
+    }
+    let batch = if tasks.is_empty() { 0 } else { gateway.desk.hand_out(mut d, move tasks) }
+    let pictures: Vec<gateway.images_request.Picture> = []
+    let next: u64 = 0
+    for at in 0..list.len() {
+        if list[at] is .Some(known) {
+            pictures.push(known.clone())
+            continue
+        }
+        let answer = gateway.desk.answer_of(mut d, batch, next)?
+        next += 1
+        match answer {
+            .Some(.Picture(.Got(found))) => pictures.push(gateway.images_request.Picture { mime: found.mime.clone() ?? "", base64: found.base64.clone() }),
+            .Some(.Picture(.Refused(why))) => fail gateway.images_request.invalid_picture(at, why.message).refusal,
+            _ => fail gateway.images_request.invalid_picture(at, "Failed to process image input").refusal,
+        }
+    }
+    pictures
+}
+
+priv fn trace_of(d: gateway.desk.Desk, c: gateway.desk.Call) -> gateway.trace.Trace { gateway.trace.Trace { id: c.trace_id.clone(), is_sampled: gateway.ids.is_sampled(d.cfg.sampled_below, c.trace_id) } }
+
+// The chat
+
+/// `forwardToChatCompletions`.
+priv fn asked(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, move body: std.bytes.Bytes, retains: bool) -> gateway.value.Value
+    needs { gateway.desk.Host }
+    fails { gateway.auth.Refusal, gateway.desk.Left }
+{
+    let headers = inner_headers(mut d, mut c)
+    let inner = gateway.desk.Inner { origin: "images", outlives_client: true, trace_id: .Some(c.trace_id.clone()) }
+    let res = gateway.desk.chat(mut d, move headers, move body, inner) catch {
+        gateway.desk.Left {} => fail gateway.desk.Left {},
+        _ => fail gateway.refuse.unexpected(),
+    }
+    let said = gateway.desk.text(mut d, mut res) catch {
+        gateway.desk.Left {} => fail gateway.desk.Left {},
+        _ => fail gateway.refuse.unexpected(),
+    }
+    for header in res.headers { if is_about_limits(header.name) { c.lines.push("${header.name}: ${header.value}\r\n") } }
+    if res.header(gateway.desk.LOGGED).is_some() { c.is_logged = true }
+    if !res.ok() {
+        let (refusal, kind) = gateway.images_answer.failed(res.status, said)
+        gateway.desk.tell(d, gateway.images_answer.failed_line(refusal, kind, res.status, retains))
+        fail refusal
+    }
+    gateway.value.parse(std.bytes.of_str(said)) catch { std.json.Bad { .. } => {
+        gateway.desk.tell(d, gateway.journal.error("Images API - failed to parse chat completions response").cause("it is no JSON"))
+        fail gateway.auth.Refusal { status: 500, message: "Failed to parse image generation response" }
+    } }
+}
+
+/// `forwardRateLimitHeaders`: `/^(?:retry-after|(?:x-)?ratelimit(?:-[a-z]+)?)$/`.
+priv fn is_about_limits(name: str) -> bool {
+    if name == "retry-after" { return true }
+    let rest: view str = if name.starts_with("x-") { name[2..] } else { name[..] }
+    if !rest.starts_with("ratelimit") { return false }
+    let more: view str = rest[9..]
+    if more.is_empty() { return true }
+    let letters: [u8] = more
+    letters.len() > 1 && letters[0] == '-' && letters[1..].all({ b => b >= 'a' && b <= 'z' })
+}
+
+/// `forwardHeaders`: what the chat has to know of the request it is asked for. Some go empty when the client sent none.
+priv fn inner_headers(mut d: gateway.desk.Desk, mut c: gateway.desk.Call) -> Vec<gateway.desk.Header> needs { gateway.desk.Host } {
+    let list: Vec<gateway.desk.Header> = [
+        gateway.desk.Header { name: "content-type", value: "application/json" },
+        gateway.desk.Header { name: "x-request-id", value: gateway.svc_log.request_id_of(mut d, mut c) },
+    ]
+    for name in ["authorization", "x-api-key", "user-agent", "x-source", "x-debug", "http-referer"] { list.push(gateway.desk.Header { name: name.clone(), value: gateway.svc_account.header(c, name) ?? "" }) }
+    if gateway.svc_account.header(c, "x-no-fallback") is .Some(value) { list.push(gateway.desk.Header { name: "x-no-fallback", value }) }
+    for header in gateway.svc_account.internal_principal_headers(d, c) { list.push(header.clone()) }
+    for header in gateway.svc_log.forwarded_custom_headers(c) { list.push(header.clone()) }
+    list
+}
+
+/// `extractImagesFromChatResponse`. A picture that cannot be fetched is left out.
+priv fn drawn_in(mut d: gateway.desk.Desk, c: gateway.desk.Call, chat: gateway.value.Value, model: str) -> Vec<str> needs { gateway.desk.Host } fails { gateway.desk.Left } {
+    let drawn: Vec<str> = []
+    for found in gateway.images_answer.pictures(chat) {
+        match found {
+            .Here(base64) => drawn.push(base64.clone()),
+            .There(url) => {
+                let guard: gateway.desk.Guard = if d.cfg.pictures.guards { .Content } else { .Provider }
+                let picture = gateway.contents_fetch.fetch(mut d, url, limits(false), d.cfg.pictures.fetch_timeout_ms, guard, .Some(trace_of(d, c))) catch {
+                    gateway.contents.Refused { message, .. } => {
+                        // What follows the question mark may be a signature.
+                        let place: str = url[..(url.find("?") ?? url.len())].clone()
+                        gateway.desk.tell(d, gateway.journal.warn("Images API - failed to fetch image from URL").text("model", model).text("url", gateway.halves.first_units(place, 100)).cause(message))
+                        continue
+                    },
+                    gateway.desk.Left {} => fail gateway.desk.Left {},
+                }
+                drawn.push(std.enc.base64_str(picture.bytes, .Standard))
+            },
+        }
+    }
+    if drawn.is_empty() { gateway.images_answer.pictures_in_text(chat) } else { drawn }
+}

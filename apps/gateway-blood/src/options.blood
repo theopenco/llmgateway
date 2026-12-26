@@ -1,0 +1,431 @@
+/// The rarer wishes of a chat request that decide who may serve it: several answers, a processing tier, a highest
+/// price. The rules are those of `chat.ts`, `service-tier.ts` and `max-price.ts`.
+namespace gateway.options
+
+/// The `offer` of a mapping, written by `scripts/export/options.mjs`.
+@derive(Eq)
+pub struct Offer {
+    /// Whether one request can ask for several answers, at most how many, and whether also for a stream of them.
+    pub choices: bool = false,
+    pub most_choices: Option<f64> = .None,
+    pub streams_choices: bool = true,
+    /// The processing tiers it can be asked for, `flex` and `priority`, and those it can be asked for through a
+    /// credential of a region the catalogue does not list. The second counts where credentials have a region.
+    pub tiers: Vec<str> = [],
+    pub tiers_elsewhere: Vec<str> = [],
+    pub tier_slot: TierSlot = .Early,
+    /// Whether the provider never says which tier it served, so that the one asked for is taken for it.
+    pub hides_tier: bool = false,
+    /// The highest rates of input and output by tier, the first without one. Missing when they are unknown or change.
+    pub ceilings: Vec<Ceiling> = [],
+}
+
+/// Where a provider is told the tier: next to the fields about the caller, behind the format of the answer, at the very
+/// end of the body, or in headers.
+/// `Nowhere` is for a deployment asked over another API, which leaves the tier out.
+@derive(Copy, Eq, Show)
+pub enum TierSlot { Early, Late, End, Headers, Nowhere }
+
+@derive(Eq)
+pub struct Ceiling {
+    pub tier: str,
+    pub input: f64,
+    pub output: f64,
+}
+
+pub fn parse_offer(node: std.json.DocNode) -> Offer fails { gateway.catalogue.Invalid } {
+    Offer {
+        choices: gateway.completion.is_truthy(node.get("choices")),
+        most_choices: gateway.catalogue.optional_number(node, "mostChoices")?,
+        streams_choices: node.get("streamsChoices") is .None,
+        tiers: if node.get("tiers") is .Some(_) { gateway.catalogue.texts(node, "tiers")? } else { [] },
+        tiers_elsewhere: if node.get("tiersElsewhere") is .Some(_) { gateway.catalogue.texts(node, "tiersElsewhere")? } else { [] },
+        tier_slot: match gateway.catalogue.optional_text(node, "tierSlot")? ?? "early" {
+            "early" => .Early,
+            "late" => .Late,
+            "end" => .End,
+            "headers" => .Headers,
+            "nowhere" => .Nowhere,
+            _ => fail gateway.catalogue.Invalid { field: "tierSlot" },
+        },
+        hides_tier: gateway.completion.is_truthy(node.get("hidesTier")),
+        ceilings: parse_ceilings(node)?,
+    }
+}
+
+priv fn parse_ceilings(node: std.json.DocNode) -> Vec<Ceiling> fails { gateway.catalogue.Invalid } {
+    let found: Vec<Ceiling> = []
+    let .Some(rates) = node.get("ceilings") else { return found }
+    let names: [str; 3] = ["", "flex", "priority"]
+    for tier in names {
+        let .Some(pair) = rates.get(tier) else { continue }
+        let .Some(input) = gateway.catalogue.optional_number(pair, "input")? else { fail gateway.catalogue.Invalid { field: "ceilings" } }
+        let .Some(output) = gateway.catalogue.optional_number(pair, "output")? else { fail gateway.catalogue.Invalid { field: "ceilings" } }
+        found.push(Ceiling { tier: tier.clone(), input, output })
+    }
+    found
+}
+
+/// The highest rates of a model an organization entered itself. `others` are what reading, writing or hearing a token of
+/// input may cost instead of `input`. Empty when a price is missing or is no plain number.
+pub fn ceilings_of(input: Option<str>, others: [Option<str>], output: Option<str>) -> Vec<Ceiling> {
+    let .Some(most) = rate_of(input) else { return [] }
+    for other in others {
+        if other is .None { continue }
+        let .Some(rate) = rate_of(other) else { return [] }
+        most = std.num.max(most, rate)
+    }
+    let .Some(output_rate) = rate_of(output) else { return [] }
+    [Ceiling { tier: "", input: most, output: output_rate }]
+}
+
+/// The digits of `highestRate`: no sign and nothing but a number.
+priv fn rate_of(text: Option<str>) -> Option<f64> {
+    let digits = text?
+    if digits.is_empty() || !std.text.is_ascii_digit(digits.byte(0)) { return .None }
+    let rate = std.num.parse_f64(digits) catch { std.Malformed { .. } => return .None }
+    .Some(rate)
+}
+
+// The highest price
+
+/// What a token of input and of output may cost, in dollars, at the tier the request asks for.
+pub struct PriceLimit {
+    pub input: Option<f64> = .None,
+    pub output: Option<f64> = .None,
+    pub tier: str = "",
+}
+
+pub fn price_limit(c: gateway.chat.Chat) -> Option<PriceLimit> {
+    if c.request.max_input_price is .None && c.request.max_output_price is .None { return .None }
+    .Some(PriceLimit { input: c.request.max_input_price, output: c.request.max_output_price, tier: c.options.requested.clone() ?? "" })
+}
+
+/// `priceWithinCeiling`. What a deployment costs has to be known in advance.
+pub fn is_affordable(offer: Offer, limit: PriceLimit) -> bool {
+    offer.ceilings.any { rates => rates.tier == limit.tier && rates.input <= (limit.input ?? std.f64.INFINITY) && rates.output <= (limit.output ?? std.f64.INFINITY) }
+}
+
+pub fn too_dear() -> gateway.auth.Refusal { unroutable("No eligible provider has known, fixed token rates within max_price.", "max_price_exceeded") }
+
+pub fn nobody() -> gateway.auth.Refusal { unroutable("No available provider could be found for auto routing.", "no_available_provider") }
+
+priv fn unroutable(message: str, cause: str) -> gateway.auth.Refusal {
+    gateway.auth.Refusal {
+        status: 400,
+        message: message.clone(),
+        logged: .Some(gateway.auth.Logged { status_text: "Bad Request", cause: cause.clone() }),
+    }
+}
+
+/// Whether the deployment in use costs more than the caller allows. A key can have moved the request to another region.
+pub fn is_too_dear(r: gateway.server.Reactor, c: gateway.chat.Chat) -> bool {
+    let .Some(limit) = price_limit(c) else { return false }
+    let route: view gateway.types.Route = r.routes[c.attempt.route]
+    // Behind the organization's own provider TypeScript only knows the prices of listings.
+    if c.purse.first == "custom" && route.provider_id != "custom" && !gateway.carriers.lists(c, route.provider_id) { return true }
+    !is_affordable(route.mapping.offer, limit)
+}
+
+/// Whether `auto` may only choose free models: the caller says so, or the end user tries out with a test wallet.
+pub fn is_free_only(c: gateway.chat.Chat) -> bool { c.request.free_models_only || gateway.sessions.is_test(c) }
+
+/// The refusal of `auto` when no model fits, for the wishes that keep it from its fallback.
+pub fn no_model(c: gateway.chat.Chat) -> Option<gateway.auth.Refusal> {
+    if price_limit(c) is .Some(_) { return .Some(if c.options.was_too_dear { too_dear() } else { nobody() }) }
+    if is_free_only(c) {
+        return .Some(gateway.auth.Refusal { status: 400, message: "No free models are available for auto routing. Remove free_models_only parameter or use a specific model." })
+    }
+    if c.request.no_reasoning {
+        return .Some(gateway.auth.Refusal { status: 400, message: "No non-reasoning models are available for auto routing. Remove no_reasoning parameter or use a specific model." })
+    }
+    .None
+}
+
+// Processing tiers
+
+/// The rare wishes of a request and what became of them: its tier with the search for credentials that can carry it.
+pub struct State {
+    /// What providers are asked for from now on. A plan's default is dropped when its capacity is used up.
+    pub tier: Option<str> = .None,
+    /// What the log and the answer name.
+    pub requested: Option<str> = .None,
+    /// Whether it is the default of the organization's plan, which gives way, and not the caller's wish, which does not.
+    pub by_plan: bool = false,
+    /// Whether `auto` left out a deployment because of its price.
+    pub was_too_dear: bool = false,
+    /// Whether a retry has written the body anew. TypeScript leaves some settings of the first one out of it.
+    pub is_rewritten: bool = false,
+    /// The ids of the `plugins` as JSON, for the log.
+    pub plugins_json: Option<str> = .None,
+    /// Whether the search is about the plan's default, before anything else is known of the request.
+    priv is_default: bool = false,
+    priv providers: Vec<str> = [],
+    priv at: u64 = 0,
+    priv served: Vec<str> = [],
+    priv own: Vec<gateway.credentials.KeyRow> = [],
+    priv managed: Vec<gateway.credentials.KeyRow> = [],
+}
+
+pub fn State.new() -> State { State {} }
+
+pub fn State.of(req: gateway.types.ChatRequest) -> State {
+    let s = State {}
+    if req.service_tier is .Some(tier) && (tier == "flex" || tier == "priority") {
+        s.tier = .Some(tier.clone())
+        s.requested = .Some(tier.clone())
+    }
+    if !req.plugins.is_empty() {
+        let ids = std.bytes.Bytes.new()
+        for id in req.plugins {
+            ids.push_byte(if ids.is_empty() { '[' } else { ',' })
+            gateway.js.push_str(mut ids, id)
+        }
+        ids.push_byte(']')
+        s.plugins_json = .Some(ids.into_str_lossy())
+    }
+    s
+}
+
+/// `routingMetadata.serviceTierSource`; empty without a tier.
+pub fn State.source(s: State) -> view str from {} {
+    if s.requested is .None { "" } else if s.by_plan { "coding-plan-default" } else { "request" }
+}
+
+/// Whether the deployment serves `tier` through the credential at `index` (`getForwardedServiceTier`). Where credentials
+/// have a region, a deployment without one of its own runs in that of the environment.
+pub fn serves_tier(
+    model: gateway.types.Model, mapping: gateway.types.Mapping, tier: str, access: Option<gateway.endpoint.Access>,
+    e: gateway.credentials.Environment, index: u64, variant: gateway.credentials.Variant,
+) -> bool {
+    let .Some(rule) = access else { return mapping.offer.tiers.contains(tier) }
+    let .Some(zones) = rule.zones else { return mapping.offer.tiers.contains(tier) }
+    if !rule.binds_tiers { return mapping.offer.tiers.contains(tier) }
+    let place: str = zones.default.clone()
+    if mapping.location is .Some(zone) && zone != zones.default {
+        place = zone.clone()
+    } else if gateway.credentials.entry(rule.variables, "region") is .Some(name) && e.entry(name, variant, index) is .Some(zone) {
+        place = zone
+    }
+    let is_regional = false
+    for other in model.providers {
+        if other.provider_id != mapping.provider_id { continue }
+        let .Some(zone) = other.location else { continue }
+        if zone == place { return other.offer.tiers.contains(tier) }
+        is_regional = true
+    }
+    if is_regional { return false }
+    if place == zones.default { mapping.offer.tiers.contains(tier) } else { mapping.offer.tiers_elsewhere.contains(tier) }
+}
+
+priv fn access_of(r: gateway.server.Reactor, provider: str) -> Option<gateway.endpoint.Access> {
+    if r.catalogue.provider(provider) is .Some(entry) { entry.credentials.clone() } else { .None }
+}
+
+pub fn lent(text: Option<str>) -> Option<view str> from { text } { if text is .Some(found) { .Some(found) } else { .None } }
+
+/// The tier the attempt in hand goes out with. `None` for the usual one, also where a plan's default has no place.
+pub fn forwarded(r: gateway.server.Reactor, c: gateway.chat.Chat) -> Option<str> {
+    let tier = c.options.tier.clone()?
+    let index: u64 = if c.purse.key is .Some(key) && key.credential.kind is .Environment { key.credential.index } else { 0 }
+    let mapping = r.routes[c.attempt.route].mapping
+    let model = r.catalogue.models[c.choice.model]
+    if serves_tier(model, mapping, tier, access_of(r, mapping.provider_id), r.cfg.environment, index, gateway.choice.variant_of(r, c)) { .Some(tier) } else { .None }
+}
+
+/// The refusal of a deployment that would serve the request at the usual tier without the caller knowing.
+pub fn dropped_tier(r: gateway.server.Reactor, c: gateway.chat.Chat) -> Option<gateway.auth.Refusal> {
+    if c.options.by_plan { return .None }
+    let tier = c.options.tier.clone()?
+    if forwarded(r, c) is .Some(_) { return .None }
+    let route = r.routes[c.attempt.route]
+    let place: str = if route.location is .Some(zone) { ":$zone" } else { "" }
+    .Some(gateway.auth.Refusal { status: 400, message: "Service tier '$tier' is not available for ${route.provider_id}/${route.model.id}$place." })
+}
+
+/// Whether a deployment of the model serves the tier before a credential is chosen.
+pub fn offers(r: gateway.server.Reactor, c: gateway.chat.Chat, model: gateway.types.Model, mapping: gateway.types.Mapping, tier: str) -> bool {
+    serves_tier(model, mapping, tier, access_of(r, mapping.provider_id), r.cfg.environment, 0, gateway.choice.variant_of(r, c))
+}
+
+pub fn lacks_tier(s: State) -> gateway.choose.Exclusion {
+    if s.by_plan { .PlanFlex } else if s.tier is .Some("priority") { .Priority } else { .Flex }
+}
+
+/// Refuses a tier no deployment of the model has.
+pub fn check_tier(r: gateway.server.Reactor, mut c: gateway.chat.Chat) {
+    let .Some(tier) = c.options.tier.clone() else { return }
+    if gateway.choice.has_deployments(r, c) { return }
+    let model: str = if c.smart.is_on { "smart" } else if c.choice.auto { "auto" } else { r.catalogue.models[c.choice.model].id.clone() }
+    if c.choice.pool.provider is .Some(provider) && provider != "llmgateway" && provider != "custom" { model = "$provider/$model" }
+    let message = "Service tier '$tier' is not available for model $model."
+    let details = std.bytes.Bytes.new()
+    details.push_str("{\"message\":")
+    gateway.js.push_str(mut details, message)
+    details.push_str(",\"service_tier\":")
+    gateway.js.push_str(mut details, tier)
+    details.push_str(",\"model\":")
+    gateway.js.push_str(mut details, model)
+    details.push_byte('}')
+    let cause: str = "unsupported_service_tier"
+    gateway.chat.refuse(mut c, gateway.auth.Refusal {
+        status: 400,
+        message,
+        param: .Some("service_tier"),
+        code: .Some(cause.clone()),
+        is_told: true,
+        logged: .Some(gateway.auth.Logged { status_text: "Bad Request", cause, response_text: .Some(details.into_str_lossy()) }),
+    })
+}
+
+/// Looks whether a coding plan's default tier fits a request that names none. False when nothing has to be asked.
+pub fn ask_default(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) -> bool {
+    let prefers = if c.organization is .Some(o) { o.plans.is_coding() && o.plans.prefers_flex } else { false }
+    if !prefers || c.request.service_tier is .Some(_) { return false }
+    c.options.is_default = true
+    search(mut r, mut c, f, gateway.choice.providers_with_tier(r, c, "flex"))
+    true
+}
+
+/// Looks which of `providers` have a credential that can carry the tier. False without one to carry.
+pub fn ask_keys(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, providers: Vec<str>) -> bool {
+    if c.options.tier is .None { return false }
+    c.options.is_default = false
+    search(mut r, mut c, f, providers)
+    true
+}
+
+priv fn search(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, providers: Vec<str>) {
+    c.options.providers = []
+    for provider in providers { if !c.options.providers.contains(provider) { c.options.providers.push(provider.clone()) } }
+    c.options.at = 0
+    c.options.served = []
+    gateway.chat.to(r, mut c, .TierKeys)
+    gateway.chat.read(mut r, f, gateway.queries.active_provider_keys(c.organization_id), gateway.chat.TIER_KEYS)
+}
+
+pub fn take_rows(mut c: gateway.chat.Chat, rows: std.json.DocNode) {
+    let .Some(found) = gateway.credentials.parse_rows(rows) else {
+        gateway.chat.refuse(mut c, gateway.refuse.unexpected())
+        return
+    }
+    if c.step is .TierKeys { c.options.own = found } else { c.options.managed = found }
+}
+
+pub fn advance(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if c.step is .TierManaged && c.options.providers.get_cloned(c.options.at) is .Some(provider) {
+        if access_of(r, provider) is .Some(access) && gateway.credentials.platform_carries_tier(c.options.managed, access, c.organization_id, gateway.choice.variant_of(r, c), r.cfg.environment) {
+            c.options.served.push(provider)
+        }
+        c.options.at += 1
+    }
+    while c.options.providers.get_cloned(c.options.at) is .Some(provider) {
+        let access = access_of(r, provider)
+        let has_own = c.options.own.any { key => key.provider == provider && gateway.credentials.is_usable(key, r.cfg.base_urls) && gateway.credentials.carries_tier(key, access) }
+        if has_own {
+            c.options.served.push(provider)
+        } else if !(c.mode is .ApiKeys) {
+            gateway.chat.to(r, mut c, .TierManaged)
+            gateway.chat.read(mut r, f, gateway.queries.managed_provider_keys(provider), gateway.chat.TIER_KEYS)
+            return
+        }
+        c.options.at += 1
+    }
+    c.options.own = []
+    c.options.managed = []
+    let served = std.mem.take(mut c.options.served)
+    if !c.options.is_default {
+        gateway.choice.keep_keyed(mut r, mut c, f, served)
+        return
+    }
+    if !served.is_empty() {
+        c.options.tier = .Some("flex")
+        c.options.requested = .Some("flex")
+        c.options.by_plan = true
+    }
+    gateway.chat.check_wishes(mut r, mut c, f)
+}
+
+pub fn no_key(tier: str, provider: Option<str>) -> gateway.auth.Refusal {
+    let whose: str = if provider is .Some(name) { " for $name" } else { "" }
+    gateway.auth.Refusal { status: 400, message: "No provider key is available in a region that supports service tier '$tier'$whose." }
+}
+
+/// Whether a failed attempt is worth another one at the usual tier: only a plan's default gives way to a lack of capacity
+/// (`isFlexUnavailableError`).
+pub fn may_drop(s: State, failed: gateway.retry.Failed) -> bool {
+    if !s.by_plan || s.tier is .None || failed.stage is .Connect | .Body { return false }
+    let text = std.text.ascii_lower_str(failed.text)
+    text.contains("flex_unavailable") || text.contains("flex processing is temporarily unavailable")
+}
+
+// Several answers
+
+/// How many answers a request asks for when it asks for more than one.
+pub fn choices_of(req: gateway.types.ChatRequest) -> Option<f64> {
+    if req.n is .Some(n) && n > 1.0 { .Some(n) } else { .None }
+}
+
+/// TypeScript puts the pieces of a streamed call together by its place in an answer, and several answers would mix.
+pub fn refuses_streamed_calls(req: gateway.types.ChatRequest) -> bool {
+    if choices_of(req) is .None || !req.stream { return false }
+    if req.tools is .Some(tools) { tools.has_functions } else { false }
+}
+
+pub fn no_streamed_calls() -> gateway.auth.Refusal {
+    gateway.auth.Refusal {
+        status: 400,
+        message: "The `n` parameter with values greater than 1 is not supported in combination with `stream: true` and function tools. Use streaming without function tools, send a non-streaming request, or call the API multiple times.",
+        code: .Some("unsupported_parameter_combination"),
+        param: .Some("n"),
+        early: true,
+    }
+}
+
+/// Why a deployment does not give the answers asked for.
+pub fn lack_of_choices(offer: Offer, n: Option<f64>, stream: bool) -> Option<gateway.choose.Exclusion> {
+    let asked = n?
+    if !offer.choices { return .Some(.Choices) }
+    if offer.most_choices is .Some(most) && asked > most { return .Some(.TooManyChoices) }
+    if stream && !offer.streams_choices { .Some(.StreamedChoices) } else { .None }
+}
+
+/// The refusal for the deployment that was chosen.
+pub fn no_choices(offer: Offer, req: gateway.types.ChatRequest, model: str, provider: str) -> Option<gateway.auth.Refusal> {
+    let who = "Model $model with provider $provider"
+    let message = match lack_of_choices(offer, choices_of(req), req.stream)? {
+        .TooManyChoices => {
+            let most = gateway.limits.number_text(offer.most_choices ?? 0.0)
+            "$who supports at most $most choices per request (n <= $most)."
+        },
+        .StreamedChoices => "$who does not support the n parameter for multiple choices with streaming. Send a non-streaming request instead.",
+        _ => "$who does not support the n parameter for multiple choices. Send n separate requests instead.",
+    }
+    .Some(gateway.auth.Refusal { status: 400, message })
+}
+
+/// The refusal when `fit` would serve the request if it asked for one answer. `None` when `n` is not what is wrong.
+pub fn no_provider_for_choices(model: gateway.types.Model, fit: [u64], needs: gateway.choose.Needs) -> Option<gateway.auth.Refusal> {
+    let asked = needs.choices?
+    let able: u64 = 0
+    let mute: u64 = 0
+    let short: u64 = 0
+    let most: f64 = 0.0
+    for at in fit {
+        let .Some(mapping) = model.providers.get_view(at) else { continue }
+        if !mapping.offer.choices { continue }
+        able += 1
+        if !mapping.offer.streams_choices { mute += 1 }
+        if mapping.offer.most_choices is .Some(limit) {
+            if asked > limit { short += 1 }
+            most = std.num.max(most, limit)
+        }
+    }
+    if able == 0 { return .None }
+    if needs.stream && mute == able {
+        return .Some(gateway.auth.Refusal { status: 400, message: "Model ${model.id} does not support the n parameter for multiple choices with streaming. Send a non-streaming request instead." })
+    }
+    if short < able { return .None }
+    let limit = gateway.limits.number_text(most)
+    .Some(gateway.auth.Refusal { status: 400, message: "Model ${model.id} supports at most $limit choices per request (n <= $limit)." })
+}

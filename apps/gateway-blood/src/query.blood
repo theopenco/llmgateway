@@ -1,0 +1,59 @@
+/// The query of an address as Hono reads it (`c.req.queries()`), which is not quite how `URLSearchParams` does.
+namespace gateway.query
+
+/// Names and values in the order they come, a name as often as it is there. `query` may begin with its question mark.
+pub fn pairs(query: str) -> Vec<(str, str)> {
+    let found: Vec<(str, str)> = []
+    let bytes: [u8] = query
+    let at: u64 = if bytes.len() > 0 && bytes[0] == '?' { 1 } else { 0 }
+    while at < bytes.len() {
+        let end = std.bytes.find_byte(bytes, at, bytes.len(), '&')
+        let equals = std.bytes.find_byte(bytes, at, end, '=')
+        let name = decoded(bytes[at..equals])
+        if !name.is_empty() { found.push((name, if equals < end { decoded(bytes[(equals + 1)..end]) } else { "" })) }
+        at = end + 1
+    }
+    found
+}
+
+/// Every value of a name. A schema that wants a text refuses more than one, because Hono hands it a list then.
+pub fn all(pairs: Vec<(str, str)>, name: str) -> Vec<str> {
+    let found: Vec<str> = []
+    for pair in pairs { if pair.0 == name { found.push(pair.1.clone()) } }
+    found
+}
+
+/// A plus is a space. Escapes that are no UTF-8 stay as they are.
+priv fn decoded(text: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let at: u64 = 0
+    while at < text.len() {
+        if text[at] == '+' {
+            out.push_byte(' ')
+            at += 1
+            continue
+        }
+        let end = at
+        while end + 2 < text.len() && text[end] == '%' && is_hex(text[end + 1]) && is_hex(text[end + 2]) { end += 3 }
+        if end == at {
+            out.push_byte(text[at])
+            at += 1
+            continue
+        }
+        let run = gateway.url.percent_decoded(text[at..end])
+        if std.bytes.is_valid_utf8(run) { out.push_bytes(run) } else { out.push_bytes(text[at..end]) }
+        at = end
+    }
+    out.into_str_lossy()
+}
+
+priv fn is_hex(c: u8) -> bool { (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') }
+
+test "names and values come out as Hono reads them" {
+    let read = pairs("?mapped=true&%6dapped=%74rue&+a=1+2&empty&=x&&bad=%zz&half=%e2%82&euro=%e2%82%ac&a=b=c")
+    let told: Vec<str> = []
+    for pair in read { told.push("${pair.0}=${pair.1}") }
+    assert std.text.join(told, "|") == "mapped=true|mapped=true| a=1 2|empty=|bad=%zz|half=%e2%82|euro=€|a=b=c"
+    assert all(read, "mapped").len() == 2
+    assert pairs("").is_empty() && pairs("?").is_empty()
+}

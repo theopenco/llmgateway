@@ -1,0 +1,147 @@
+/// What the endpoints that ask one provider and wait for its whole answer have in common besides the services: reading the
+/// request, the caller and who pays, the routing metadata of a row, and the answers to failures.
+namespace gateway.door
+
+// The request
+
+/// The body, read as the middleware of `@hono/zod-openapi` reads it before the handler.
+pub fn json_body(mut d: gateway.desk.Desk, mut c: gateway.desk.Call) -> gateway.value.Value needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.desk.Left } {
+    if !gateway.messages_route.is_json(gateway.svc_account.header(c, "content-type") ?? "") { fail gateway.auth.Refusal { status: 415, message: "Unsupported Media Type", early: true } }
+    let all = gateway.desk.body(mut d, mut c)?
+    gateway.value.parse(all) catch { std.json.Bad { .. } => fail gateway.refuse.malformed_json() }
+}
+
+/// Answers a body that does not fit the schema.
+pub fn refuse_body(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, issues: Vec<gateway.zod.Issue>) needs { gateway.desk.Host } { gateway.desk.send_json(mut d, mut c, 400, gateway.zod.answer(issues)) }
+
+// Who asks
+
+priv const NO_KEY: str = "Unauthorized: Invalid LLMGateway API token. The token could not be found. Go to the LLMGateway 'API Keys' page to generate a new token."
+priv const INACTIVE_KEY: str = "Unauthorized: This LLMGateway API token is not active (it may be disabled or deleted). Go to the LLMGateway 'API Keys' page to generate a new token."
+
+/// The key of the request, which has to be known and active.
+pub fn key_of(mut d: gateway.desk.Desk, c: gateway.desk.Call) -> gateway.account.Key needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.desk.Unavailable } {
+    let token = gateway.svc_account.extract_api_token(c)?
+    let key = gateway.svc_account.present(gateway.svc_account.find_api_key_by_token(mut d, token)?, 401, NO_KEY)?
+    if key.status != "active" { fail gateway.auth.Refusal { status: 401, message: INACTIVE_KEY.clone() } }
+    key
+}
+
+/// Who pays for the request: project, member, budgets, organization and end-user session, in the order in which every one of
+/// these endpoints asks. Who only reads what was paid for may do so with the budget of the project spent: not `spends`.
+pub fn payer_of(mut d: gateway.desk.Desk, c: gateway.desk.Call, key: gateway.account.Key, spends: bool = true) -> gateway.svc_account.Payer needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.desk.Unavailable } {
+    let project = gateway.svc_account.present(gateway.svc_account.find_project_by_id(mut d, key.project_id)?, 500, "Could not find project")?
+    if project.status == "deleted" { fail gateway.auth.Refusal { status: 410, message: "Project has been archived and is no longer accessible" } }
+    gateway.svc_account.assert_member_project_access(mut d, key, project.organization_id)?
+    gateway.svc_account.assert_member_within_budget(mut d, key.created_by, project.organization_id)?
+    gateway.svc_account.assert_api_key_within_usage_limits(d, key)?
+    if spends { gateway.svc_account.assert_project_within_budget(mut d, project, key)? }
+    let organization = gateway.svc_account.present(gateway.svc_account.find_organization_by_id(mut d, project.organization_id)?, 500, "Could not find organization")?
+    gateway.svc_account.assert_organization_usable(organization)?
+    gateway.svc_account.apply_end_user_session(mut d, c, key, project, organization)?
+}
+
+pub fn wrong_mode(mode: str) -> gateway.auth.Refusal { gateway.auth.Refusal { status: 400, message: "Invalid project mode: $mode" } }
+
+// The provider
+
+/// The headers of a call to `provider` with this credential.
+pub fn headers(d: gateway.desk.Desk, provider: str, token: str, about: gateway.calls.About) -> Vec<gateway.desk.Header> {
+    let all: Vec<(str, str)> = [("Content-Type", "application/json")]
+    let own: Vec<(str, str)> = if d.catalogue.provider(provider) is .Some(known) { known.call.headers_for(token, about) } else { [] }
+    gateway.calls.spread_headers(mut all, own)
+    let sent: Vec<gateway.desk.Header> = []
+    for (name, value) in all { sent.push(gateway.desk.Header { name: name.clone(), value: value.clone() }) }
+    sent
+}
+
+/// The trace a call made for `c` is a part of.
+pub fn trace_of(d: gateway.desk.Desk, c: gateway.desk.Call) -> gateway.trace.Trace {
+    gateway.trace.Trace { id: c.trace_id.clone(), is_sampled: gateway.ids.is_sampled(d.cfg.sampled_below, c.trace_id) }
+}
+
+/// A `POST` as `fetchProvider` makes it. An address the organization named itself is checked when it is connected to, and its
+/// answer is bounded. In the EU only what stays there is asked.
+pub fn request(d: gateway.desk.Desk, c: gateway.desk.Call, url: str, move headers: Vec<gateway.desk.Header>, move body: std.bytes.Bytes, credential: gateway.credentials.Credential) -> gateway.desk.Request
+    fails { gateway.auth.Refusal }
+{
+    if d.cfg.is_eu && !gateway.eu.is_resident_request(url, .Some(body.view_of()), d.catalogue.eu_hosts) {
+        fail gateway.eu.outside()
+    }
+    let is_tenant = credential.kind is .Own && !(credential.base_url.clone() ?? "").is_empty()
+    gateway.desk.Request {
+        method: "POST",
+        url: url.clone(),
+        headers,
+        body: .Bytes(body),
+        guard: if is_tenant && d.world.video.guards { .Tenant } else { .Provider },
+        trace: .Some(trace_of(d, c)),
+        total_ms: .Some(d.cfg.plain_timeout_ms),
+        most_bytes: if is_tenant { .Some(d.cfg.stream_buffer()) } else { .None },
+        cuts_errors: is_tenant,
+    }
+}
+
+/// The provider's id of a request.
+pub fn upstream_request_id(d: gateway.desk.Desk, provider: str, headers: Vec<gateway.desk.Header>) -> Option<str> {
+    let .Some(known) = d.catalogue.provider(provider) else { return .None }
+    known.call.upstream_request_id(gateway.svc_errors.header(headers, "x-request-id"))
+}
+
+// The row
+
+/// The routing metadata of an endpoint whose request can go to one provider only.
+pub fn routing(provider: str, names_provider: bool, credential: gateway.credentials.Credential, attempts: Vec<gateway.choose.Attempt>) -> gateway.value.Value {
+    let is_own = credential.kind is .Own
+    let fields: Vec<gateway.value.Field> = [
+        gateway.value.named("availableProviders", .List([.Text(provider.clone())])),
+        gateway.value.named("selectedProvider", .Text(provider.clone())),
+        gateway.value.named("selectionReason", .Text(if names_provider { "direct-provider-specified" } else { "single-provider-available" })),
+    ]
+    if !credential.hash.is_empty() {
+        fields.push(gateway.value.named("usedApiKeyHash", .Text(credential.hash.clone())))
+        fields.push(gateway.value.named("usedCredentialSource", .Text(if is_own { "byok" } else { "platform" })))
+        if is_own && credential.row_id is .Some(id) { fields.push(gateway.value.named("usedProviderKeyId", .Text(id.clone()))) }
+        if is_own && credential.label is .Some(label) { fields.push(gateway.value.named("usedProviderKeyLabel", .Text(label.clone()))) }
+    }
+    fields.push(gateway.value.named("providerScores", .List([])))
+    if !attempts.is_empty() {
+        let out = std.bytes.Bytes.new()
+        gateway.choose.push_attempts(mut out, attempts)
+        fields.push(gateway.value.named("routing", gateway.value.parse(out) ?? .List([])))
+    }
+    .Object(move fields)
+}
+
+/// What keeping the payload costs.
+pub fn storage(retains: bool, input: Option<f64> = .None, output: Option<f64> = .None) -> str { gateway.log_row.storage_cost(input, output, .Some(if retains { "retain" } else { "none" })) }
+
+// Answers to failures
+
+/// `{ error: { message, type, param: null, code } }`.
+pub fn error_body(message: str, kind: str, code: str) -> std.bytes.Bytes {
+    let error: gateway.value.Value = .Object([
+        gateway.value.named("message", .Text(message.clone())),
+        gateway.value.named("type", .Text(kind.clone())),
+        gateway.value.named("param", .Null),
+        gateway.value.named("code", .Text(code.clone())),
+    ])
+    gateway.value.to_json(.Object([gateway.value.named("error", move error)]))
+}
+
+/// Tells the client that the provider could not be reached or took too long.
+pub fn send_unreached(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, why: gateway.retry.Failed, is_platform: bool, is_stealth: bool) needs { gateway.desk.Host } {
+    let prefix = if why.timed_out { "Upstream provider timeout" } else { "Failed to connect to provider" }
+    let message = gateway.account_errors.failure_message(prefix, why.text, is_platform, is_stealth)
+    let body = if why.timed_out { error_body(message, "upstream_timeout", "timeout") } else { error_body(message, "upstream_error", "fetch_failed") }
+    gateway.desk.send_json(mut d, mut c, if why.timed_out { 504 } else { 502 }, body)
+}
+
+/// Sends the answer of `providerAccountErrorResponse` if there is one, and says whether there was.
+pub fn send_account_error(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, refused: gateway.svc_errors.Refused, headers: Vec<gateway.desk.Header>) -> bool needs { gateway.desk.Host } {
+    let .Some(own) = gateway.svc_errors.provider_account_error_response(refused, headers, gateway.desk.now_ms(d)) else { return false }
+    let lines: str = ""
+    for (name, value) in own.headers { lines.push("${std.text.ascii_lower_str(name)}: $value\r\n") }
+    gateway.desk.send_json(mut d, mut c, own.status, std.bytes.of_str(own.body), lines)
+    true
+}

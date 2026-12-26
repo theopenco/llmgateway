@@ -1,0 +1,400 @@
+/// What goes on after a verdict, once the answer and the log rows do not wait any more: the request is kept for those who
+/// have to report it (`preserveFlaggedContentFilterPayload`), counted (`recordTextChildSafetyStat`), and put before a person
+/// (`reviewChildSafetyHit`). What fails here changes nothing for the request.
+namespace gateway.safety_after
+
+/// The evaluation as the log row has it, and what all classifiers said, shadows included.
+pub struct Found {
+    pub evaluation: str,
+    pub checks: Vec<gateway.safety_verdict.Check>,
+}
+
+pub fn run(mut d: gateway.desk.Desk, ask: gateway.safety.Ask, found: Found) needs { gateway.desk.Host } {
+    // Nothing of this is stored in the EU.
+    if d.cfg.is_eu { return }
+    let .Object(evaluation) = gateway.value.parse(found.evaluation) ?? .Null else { return }
+    let messages = gateway.value.parse(ask.messages_json) ?? .Null
+    let request = Request {
+        request_id: ask.request_id.clone(),
+        organization_id: ask.organization_id.clone(),
+        origin: ask.origin.clone(),
+        provider: ask.plan.provider.clone(),
+        tier: ask.plan.tier.to_i64(),
+        level: ask.plan.level().to_owned(),
+        hashes_pictures: ask.plan.hash_preserved_images,
+        trace: ask.trace.clone(),
+    }
+    for payload in payloads(ask, found, evaluation, messages) { let _ = store(mut d, request, messages, payload) }
+    count(mut d, ask, evaluation, messages)
+    review(mut d, ask, found.checks)
+}
+
+priv fn is_true(fields: Vec<gateway.value.Field>, key: str) -> bool { gateway.value.get_in(fields, key) is .Some(.Bool(true)) }
+
+priv fn names_in(fields: Vec<gateway.value.Field>, key: str) -> Vec<str> {
+    let names: Vec<str> = []
+    if gateway.value.get_in(fields, key) is .Some(.List(items)) { for item in items { if item is .Text(name) { names.push(name.clone()) } } }
+    names
+}
+
+// What is kept
+
+/// Whose request it is, and who judged it.
+pub struct Request {
+    pub request_id: str,
+    pub organization_id: str,
+    pub origin: gateway.safety.Origin,
+    pub provider: str,
+    pub tier: i64,
+    pub level: str,
+    /// The hashes of its pictures are kept.
+    pub hashes_pictures: bool,
+    /// Whoever has its pictures is told of it.
+    pub trace: gateway.trace.Trace,
+}
+
+/// One row to write.
+pub struct Kept {
+    pub classifier: str,
+    pub is_blocked: bool,
+    pub groups: Vec<str>,
+    pub categories: gateway.value.Value,
+    pub scores: gateway.value.Value,
+    pub input_types: gateway.value.Value = .Null,
+    pub category_types: gateway.value.Value = .Null,
+    /// The pictures themselves are kept, for a report. Those at these places come first, and of these the bytes are here.
+    pub keeps_files: bool = false,
+    pub first: Vec<u64> = [],
+    pub fetched: Vec<gateway.flagged_pictures.Fetched> = [],
+    /// Videos behind the pictures, hashes and files.
+    pub films: gateway.flagged_pictures.Kept = gateway.flagged_pictures.Kept {},
+}
+
+/// `getPreservedFlaggedGroups`. Who wants nothing to be kept is only kept for minors.
+priv fn groups_of(ask: gateway.safety.Ask, verdict: Vec<gateway.value.Field>) -> Vec<str> {
+    if !ask.plan.preserve || !is_true(verdict, "violation") { return [] }
+    names_in(verdict, "matchedGroups").filter { group => ask.plan.preserve_groups.contains(group) && (!ask.origin.keeps_nothing || group == "csam") }
+}
+
+priv fn kept_of(verdict: Vec<gateway.value.Field>, classifier: str, groups: Vec<str>) -> Kept {
+    let categories = gateway.value.or_undefined(gateway.value.get_in(verdict, "matchedCategories"))
+    let scores = gateway.value.or_undefined(gateway.value.get_in(verdict, "categoryScores"))
+    Kept {
+        classifier: classifier.clone(),
+        is_blocked: gateway.value.get_in(verdict, "action") is .Some(.Text(action)) && action == "blocked",
+        groups: groups.clone(),
+        categories: if gateway.value.is_nullish(categories) { .List([]) } else { categories },
+        scores: if gateway.value.is_nullish(scores) { .Object([]) } else { scores },
+        input_types: gateway.value.or_null(gateway.value.get_in(verdict, "matchedInputTypes")),
+        category_types: gateway.value.or_null(gateway.value.get_in(verdict, "categoryInputTypes")),
+    }
+}
+
+/// Which rows there are to write: one for the classifier that decides, and one for the shadow that stood in for it.
+priv fn payloads(ask: gateway.safety.Ask, found: Found, evaluation: Vec<gateway.value.Field>, messages: gateway.value.Value) -> Vec<Kept> {
+    let own = groups_of(ask, evaluation)
+    // Pictures beside a prompt about a minor make a request one about minors.
+    let is_minor = ask.plan.preserve && ask.plan.preserve_images && gateway.flagged.count_images(messages) > 0 && has_minors(found.checks, ask.plan.preserve_images_minors)
+    if is_minor && !own.contains("csam") { own.push("csam") }
+    let list: Vec<Kept> = []
+    let stand_in: Vec<gateway.value.Field> = if gateway.value.get_in(evaluation, "fallback") is .Some(.Object(fields)) { fields.clone() } else { [] }
+    let named = gateway.value.text_in(stand_in, "classifier")
+    let theirs: Vec<str> = if named is .Some(_) { groups_of(ask, stand_in) } else { [] }
+    if (theirs.is_empty() || is_true(evaluation, "violation")) && !own.is_empty() {
+        let row = kept_of(evaluation, ask.plan.classifier.name().to_owned(), own)
+        row.keeps_files = is_minor
+        list.push(row)
+    }
+    if named is .Some(classifier) && !theirs.is_empty() {
+        let groups = theirs
+        if !is_true(evaluation, "violation") { for group in own { if !groups.contains(group) { groups.push(group.clone()) } } }
+        let row = kept_of(stand_in, "fallback:$classifier", groups)
+        row.keeps_files = is_minor && !is_true(evaluation, "violation")
+        // It only ever goes by the text.
+        row.input_types = .List([.Text("text")])
+        let types: Vec<gateway.value.Field> = []
+        for category in names_in(stand_in, "matchedCategories") { gateway.value.set(mut types, category.clone(), .List([.Text("text")])) }
+        row.category_types = .Object(types)
+        list.push(row)
+    }
+    list
+}
+
+/// `detectMinorSignal`: only the scores of OpenAI count, who looks at the pictures for the others.
+priv fn has_minors(checks: Vec<gateway.safety_verdict.Check>, bar: f64) -> bool {
+    for check in checks {
+        for result in check.results {
+            if !(check.classifier is .OpenAi) && !result.is_image { continue }
+            if gateway.safety_verdict.score_of(result, gateway.safety_plan.CSAM_CATEGORY) is .Some(score) && score >= bar { return true }
+        }
+    }
+    false
+}
+
+priv const KEEP: str = r#"insert into "content_filter_flagged_payload" ("id", "created_at", "request_id", "organization_id", "project_id", "api_key_id", "endpoint", "provider", "model", "classifier", "tier", "level", "action", "matched_groups", "matched_categories", "category_scores", "matched_input_types", "category_input_types", "payload_ciphertext", "payload_bytes", "payload_truncated", "image_count", "image_hashes", "images_ciphertext", "expires_at") values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25)"#
+priv const KEPT_MS: i64 = 7_776_000_000
+
+priv fn json_of(value: gateway.value.Value) -> gateway.queries.Param { if value is .Null { .Null } else { .Text(gateway.value.to_json(value).into_str_lossy()) } }
+
+priv fn texts(names: Vec<str>) -> gateway.value.Value {
+    let list: Vec<gateway.value.Value> = []
+    for name in names { list.push(.Text(name.clone())) }
+    .List(list)
+}
+
+/// `storeFlaggedPayload`. Answers whether it is written.
+pub fn store(mut d: gateway.desk.Desk, ask: Request, messages: gateway.value.Value, kept: Kept) -> bool needs { gateway.desk.Host } {
+    let now = gateway.desk.now_ms(d)
+    let payload = gateway.flagged.build(messages)
+    let id = gateway.desk.short_id(mut d)
+    let media = if payload.images > 0 && (kept.keeps_files || ask.hashes_pictures) { gateway.flagged_pictures.keep(mut d, messages, kept.keeps_files, ask.hashes_pictures, kept.fetched, kept.first, ask.trace) } else { gateway.flagged_pictures.Kept {} }
+    for entry in kept.films.hashes { media.hashes.push(entry.clone()) }
+    for file in kept.films.files { media.files.push(file.clone()) }
+    let secret = d.cfg.hash_secrets.get_cloned(0) ?? ""
+    let sealed = gateway.flagged.seal(payload.json, id, ask.organization_id, secret, gateway.mcp_oauth.new_nonce(mut d.entropy))
+    let files: Option<str> = .None
+    if media.files.len() > 0 {
+        let whole: gateway.value.Value = .Object([gateway.value.named("version", .Number(1.0)), gateway.value.named("images", .List(media.files))])
+        files = gateway.flagged.seal_files(gateway.value.to_json(whole).into_str_lossy(), id, ask.organization_id, secret, gateway.mcp_oauth.new_nonce(mut d.entropy))
+        if files is .None { sealed = .None }
+    }
+    let written: Option<u64> = if sealed is .Some(text) {
+        (try gateway.desk.execute(mut d, KEEP, [
+            .Text(id), .Text(gateway.queries.iso_time(now, "Z")), .Text(gateway.log_row.indexed(ask.request_id)), .Text(ask.organization_id.clone()),
+            .Text(ask.origin.project_id.clone()), .Text(ask.origin.api_key_id.clone()), .Text(ask.origin.endpoint.clone()), .Text(ask.provider.clone()),
+            .Text(ask.origin.model.clone()), .Text(kept.classifier.clone()), .Int(ask.tier), .Text(ask.level.clone()),
+            .Text(if kept.is_blocked { "blocked" } else { "logged" }), json_of(texts(kept.groups)), json_of(kept.categories), json_of(kept.scores),
+            json_of(kept.input_types), json_of(kept.category_types), .Text(text), .Int(payload.json.len().to_i64()), .Bool(payload.is_cut),
+            .Int(payload.images.to_i64()), if media.hashes.len() > 0 { json_of(.List(media.hashes)) } else { .Null },
+            if files is .Some(shut) { .Text(shut) } else { .Null }, .Text(gateway.queries.iso_time(now + KEPT_MS, "Z")),
+        ])).ok()
+    } else { .None }
+    if written is .None { gateway.desk.tell(d, gateway.journal.error("Failed to preserve flagged content filter payload").cause("the database does not answer").text("requestId", ask.request_id).text("organizationId", ask.organization_id)) }
+    written.is_some()
+}
+
+// The statistics
+
+/// One finding (`ChildSafetyStat`).
+@derive(Eq)
+pub struct Stat {
+    pub tier: str,
+    /// `text`, `image` or `video`.
+    pub media: str,
+    pub is_output: bool = false,
+    pub kind: str = "",
+    pub source: str = "",
+    pub match_type: str = "",
+    pub is_confirmed: bool = false,
+    pub action: str,
+}
+
+priv const COUNT: str = r#"insert into "child_safety_hourly_stats" ("id", "hour_timestamp", "organization_id", "tier", "media", "direction", "kind", "source", "match_type", "confirmed", "action", "count", "backfilled") values "#
+priv const COUNT_MORE: str = r#" on conflict ("hour_timestamp", "organization_id", "tier", "media", "direction", "kind", "source", "match_type", "confirmed", "action") do update set "count" = "child_safety_hourly_stats"."count" + excluded.count, "backfilled" = false, "updated_at" = $1"#
+priv const COUNT_COLUMNS: u64 = 13
+
+/// A week, which no `GATEWAY_TIMEOUT_MS` comes near.
+priv const LONGEST_CHAIN_MS: u64 = 604_800_000
+
+/// `recordInBackground`: adds findings to their hour, all or none. Of the models of one `chain` only the first with any
+/// counts.
+pub fn add_stats(mut d: gateway.desk.Desk, request_id: str, organization_id: str, chain: Option<str>, stats: Vec<Stat>) needs { gateway.desk.Host } {
+    // One statement must not come to the same row twice.
+    let rows: Vec<(Stat, i64)> = []
+    for stat in stats {
+        if rows.find_index({ row => row.0 == stat }) is .Some(at) { rows[at] = (stat.clone(), rows[at].1 + 1) } else { rows.push((stat.clone(), 1)) }
+    }
+    if rows.is_empty() { return }
+    let now = gateway.desk.now_ms(d)
+    if chain is .Some(known) {
+        // Its last model may begin just before the chain has to end, and its verdict comes after that.
+        let keep_ms = std.num.min(d.cfg.whole_timeout_ms, LONGEST_CHAIN_MS).to_i64() * 2
+        if !d.world.state.cases.with({ mut cases => cases.count_chain(known, now, keep_ms) }) { return }
+    }
+    let statement = std.bytes.Bytes.new()
+    statement.push_str(COUNT)
+    let params: Vec<gateway.queries.Param> = [.Text(gateway.queries.iso_time(now, "Z"))]
+    for at in 0..rows.len() {
+        statement.push_str(if at == 0 { "(" } else { ", (" })
+        for column in 0..COUNT_COLUMNS {
+            statement.push_str(if column == 0 { "$$" } else { ", $$" })
+            statement.push_u64(at * COUNT_COLUMNS + column + 2)
+        }
+        statement.push_byte(')')
+        let (stat, count) = rows[at].clone()
+        params.push(.Text(gateway.desk.short_id(mut d)))
+        params.push(.Text(gateway.queries.iso_time(now - now % 3_600_000, "Z")))
+        params.push(.Text(organization_id.clone()))
+        params.push(.Text(stat.tier.clone()))
+        params.push(.Text(stat.media.clone()))
+        params.push(.Text(if stat.is_output { "output" } else { "input" }))
+        params.push(.Text(stat.kind.clone()))
+        params.push(.Text(stat.source.clone()))
+        params.push(.Text(stat.match_type.clone()))
+        params.push(.Bool(stat.is_confirmed))
+        params.push(.Text(stat.action.clone()))
+        params.push(.Int(count))
+        params.push(.Bool(false))
+    }
+    statement.push_str(COUNT_MORE)
+    let written: Option<u64> = (try gateway.desk.execute(mut d, statement.into_str_lossy(), params)).ok()
+    if written is .None {
+        // Another model may still count it.
+        if chain is .Some(known) { d.world.state.cases.with { mut cases => cases.uncount_chain(known) } }
+        gateway.desk.tell(d, gateway.journal.error("Failed to record child-safety stats").cause("the database does not answer").text("requestId", request_id).text("organizationId", organization_id))
+    }
+}
+
+/// `childSafetyTextKind`: what a hit rests on.
+pub fn kind_of(images: u64, input_types: Vec<str>, is_blocked: bool, endpoint: str, emits_images: bool) -> str {
+    if input_types.contains("image") {
+        "image_matched"
+    } else if !is_blocked && (endpoint == "videos" || emits_images) {
+        "output_generated"
+    } else if images > 0 {
+        "image_attached"
+    } else {
+        "text_only"
+    }
+}
+
+/// Counts a request that is about minors in its hour.
+priv fn count(mut d: gateway.desk.Desk, ask: gateway.safety.Ask, evaluation: Vec<gateway.value.Field>, messages: gateway.value.Value) needs { gateway.desk.Host } {
+    if !is_true(evaluation, "violation") || !names_in(evaluation, "matchedGroups").contains("csam") { return }
+    let is_blocked = gateway.value.get_in(evaluation, "action") is .Some(.Text(action)) && action == "blocked"
+    let emits_images = d.catalogue.models.any { model => model.id == ask.origin.model && model.emits_images }
+    let kind = kind_of(gateway.flagged.count_images(messages), names_in(evaluation, "matchedInputTypes"), is_blocked, ask.origin.endpoint, emits_images)
+    add_stats(mut d, ask.request_id, ask.organization_id, ask.chain, [Stat { tier: "text", media: "text", kind, action: if is_blocked { "blocked" } else { "logged" } }])
+}
+
+// The review
+
+/// `ChildSafetyHit`.
+pub struct Hit {
+    pub trigger: str,
+    /// The lower one of the two scores that agree.
+    pub score: f64,
+    pub minors: f64,
+    pub image_sexual: Option<f64>,
+    pub internal_csam: Option<f64>,
+}
+
+/// `detectChildSafetyHit`: two signals have to agree, a picture OpenAI finds sexual or the internal classifier with OpenAI's
+/// score for minors.
+pub fn hit_in(checks: Vec<gateway.safety_verdict.Check>, bars: gateway.safety_plan.Review) -> Option<Hit> {
+    let hit = Hit { trigger: "", score: 0.0, minors: 0.0, image_sexual: .None, internal_csam: .None }
+    for check in checks {
+        for result in check.results {
+            if !(check.classifier is .OpenAi) && !result.is_image { continue }
+            hit.minors = std.num.max(hit.minors, gateway.safety_verdict.score_of(result, gateway.safety_plan.CSAM_CATEGORY) ?? 0.0)
+            if result.is_image { hit.image_sexual = .Some(std.num.max(hit.image_sexual ?? 0.0, gateway.safety_verdict.score_of(result, "sexual") ?? 0.0)) }
+        }
+        if !(check.classifier is .Internal) { continue }
+        for response in check.responses {
+            let answer = gateway.value.parse(response) ?? .Null
+            if !gateway.value.says(answer, "model", gateway.safety_calls.INTERNAL_MODEL) { continue }
+            if gateway.value.get(answer, "results") is .Some(.List(verdicts)) { for verdict in verdicts { hit.internal_csam = .Some(std.num.max(hit.internal_csam ?? 0.0, csam_score(verdict))) } }
+        }
+    }
+    if hit.image_sexual is .Some(sexual) && sexual >= bars.image_sexual && hit.minors >= bars.image_text_minors {
+        hit.trigger = "image_sexual_and_minors"
+        hit.score = std.num.min(sexual, hit.minors)
+        return .Some(hit)
+    }
+    if hit.internal_csam is .Some(internal) && hit.minors >= bars.openai_minors && internal >= bars.internal_csam {
+        hit.trigger = "minors_and_csam"
+        hit.score = std.num.min(hit.minors, internal)
+        return .Some(hit)
+    }
+    .None
+}
+
+/// `internalCsamScore`: how sure it is, when it blocks by a rule about minors.
+priv fn csam_score(verdict: gateway.value.Value) -> f64 {
+    if !(gateway.value.get(verdict, "block") is .Some(.Bool(true))) { return 0.0 }
+    let .Some(.List(reasons)) = gateway.value.get(verdict, "reasons") else { return 0.0 }
+    let is_about_minors = reasons.any { reason => if reason is .Text(rule) { gateway.safety_verdict.group_of_rule(rule) == .Some("csam") } else { false } }
+    if !is_about_minors { return 0.0 }
+    if gateway.value.get(verdict, "score") is .Some(.Number(score)) { score } else { 1.0 }
+}
+
+priv fn push_score(mut out: std.bytes.Bytes, key: str, score: Option<f64>) {
+    out.push_str(key)
+    if score is .Some(x) { gateway.js.push_number(mut out, x) } else { out.push_str("null") }
+}
+
+/// Opens a case for the organization, or adds to the one it has.
+priv fn review(mut d: gateway.desk.Desk, ask: gateway.safety.Ask, checks: Vec<gateway.safety_verdict.Check>) needs { gateway.desk.Host } {
+    let bars = ask.plan.review
+    if !bars.enabled { return }
+    let .Some(hit) = hit_in(checks, bars) else { return }
+    let details = std.bytes.Bytes.new()
+    push_score(mut details, "{\"openaiMinorsScore\":", .Some(hit.minors))
+    push_score(mut details, ",\"openaiImageSexualScore\":", hit.image_sexual)
+    push_score(mut details, ",\"internalCsamScore\":", hit.internal_csam)
+    details.push_str(",\"classifier\":\"")
+    details.push_str(ask.plan.classifier.name())
+    details.push_str("\"}")
+    let pattern = pattern_for(mut d, ask.organization_id, bars)
+    let evidence = gateway.review_case.Evidence {
+        organization_id: ask.organization_id.clone(),
+        source: "content_filter",
+        trigger: hit.trigger.clone(),
+        request_id: ask.request_id.clone(),
+        project_id: .Some(ask.origin.project_id.clone()),
+        api_key_id: .Some(ask.origin.api_key_id.clone()),
+        endpoint: .Some(ask.origin.endpoint.clone()),
+        provider: .Some(ask.plan.provider.clone()),
+        model: .Some(ask.origin.model.clone()),
+        score: .Some(hit.score),
+        details: .Some(details.into_str_lossy()),
+        pattern,
+    }
+    open_case(mut d, evidence)
+}
+
+/// Opens a case or adds to one, and says so in the log of the process.
+pub fn open_case(mut d: gateway.desk.Desk, evidence: gateway.review_case.Evidence) needs { gateway.desk.Host } {
+    let opened: Option<gateway.review_case.Opened> = (try gateway.review_case.open(mut d, evidence)).ok()
+    if opened is .None {
+        // Once more: a moment without Postgres must not lose the case.
+        gateway.desk.tell(d, gateway.journal.warn("Retrying child-safety review case").text("requestId", evidence.request_id).fault("error", "the database does not answer"))
+        let _ = try gateway.desk.pause(mut d, 1_000)
+        opened = (try gateway.review_case.open(mut d, evidence)).ok()
+    }
+    let .Some(found) = opened else {
+        let line = gateway.journal.error("Failed to open child-safety review case").cause("the database does not answer").text("requestId", evidence.request_id)
+        gateway.desk.tell(d, line.text("organizationId", evidence.organization_id).text("trigger", evidence.trigger))
+        return
+    }
+    let line = gateway.journal.warn("child_safety_review_hit").text("requestId", evidence.request_id).text("organizationId", evidence.organization_id).text("trigger", evidence.trigger)
+    // TypeScript tells the score of what was written only.
+    if evidence.source == "content_filter" && evidence.score is .Some(score) { line = line.number("score", score) }
+    gateway.desk.tell(d, line.text("caseId", found.case_id).flag("caseCreated", found.is_new).flag("suspended", found.is_suspended))
+}
+
+/// The pattern of hits that suspends the organization, if any may.
+pub fn pattern_for(mut d: gateway.desk.Desk, organization_id: str, bars: gateway.safety_plan.Review) -> Option<gateway.review_case.Pattern> needs { gateway.desk.Host } {
+    if may_suspend(mut d, organization_id, bars) { .Some(gateway.review_case.Pattern { min_hits: bars.min_hits, min_rate: bars.min_hit_rate }) } else { .None }
+}
+
+priv const STANDING: str = r#"select "plan", (extract(epoch from "created_at") * 1000)::float8 from "organization" where "id" = $1 limit 1"#
+priv const DAY_MS: f64 = 86_400_000.0
+
+/// `isAutoSuspendEligible`: only an organization that is young and has spent little, and nobody on a guess.
+priv fn may_suspend(mut d: gateway.desk.Desk, organization_id: str, bars: gateway.safety_plan.Review) -> bool needs { gateway.desk.Host } {
+    if !bars.auto_suspend { return false }
+    let read: Option<std.json.Doc> = (try gateway.desk.sql(mut d, STANDING, [.Text(organization_id.clone())])).ok()
+    let .Some(rows) = read else { return false }
+    let .Some(row) = rows.root().at(0) else { return false }
+    let plan: Option<str> = if row.at(0) is .Some(cell) { cell.as_str() } else { .None }
+    let created_ms: Option<f64> = if row.at(1) is .Some(cell) { if cell.as_str() is .Some(written) { (try std.num.parse_f64(written)).ok() } else { cell.as_f64() } } else { .None }
+    let .Some(since) = created_ms else { return false }
+    if plan is .None || plan == .Some("enterprise") { return false }
+    let spent: Option<f64> = (try gateway.svc_purse.load_lifetime_spend(mut d, organization_id)).ok()
+    let .Some(dollars) = spent else {
+        gateway.desk.tell(d, gateway.journal.warn("Child-safety auto-suspend skipped: spend lookup failed").text("organizationId", organization_id).fault("error", "the database does not answer"))
+        return false
+    }
+    gateway.desk.now_ms(d).to_f64() - since < bars.max_age_days * DAY_MS && dollars < bars.max_spend
+}

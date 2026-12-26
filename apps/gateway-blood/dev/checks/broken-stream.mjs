@@ -78,9 +78,9 @@ run("node", [`${WT}/apps/gateway/dist/serve.js`], {
 });
 run(BLOOD_BIN, [], {
 	GATEWAY_PORT: "14272",
-	GATEWAY_CATALOGUE: `${WT}/apps/gateway-blood/catalogue.json`,
-	GATEWAY_FALLBACK_URL: "http://127.0.0.1:14271",
-	GATEWAY_DEBUG_PATH: "1",
+	GATEWAY_CATALOGUE:
+		process.env.GATEWAY_CATALOGUE ?? `${WT}/apps/gateway-blood/catalogue.json`,
+	METRICS_PORT: "19272",
 });
 const redis = (...args) =>
 	execFileSync("redis-cli", ["-p", REDIS_PORT, ...args], { encoding: "utf8" });
@@ -105,7 +105,6 @@ const ask = (port, content) =>
 				res.on("end", () =>
 					resolve({
 						status: res.statusCode,
-						path: res.headers["x-gateway-path"],
 						body: Buffer.concat(chunks).toString("utf8"),
 					}),
 				);
@@ -169,7 +168,6 @@ for (const name of Object.keys(shapes)) {
 			body: settle(answer.body),
 			row,
 			duration: row.duration,
-			path: answer.path,
 		});
 	}
 	const [ts, blood] = seen;
@@ -184,7 +182,7 @@ for (const name of Object.keys(shapes)) {
 	const same = ts.body === blood.body && fields.length === 0;
 	failed += same ? 0 : 1;
 	console.log(
-		`${same ? "same" : "DIFF"}  ${name} (${ts.duration} / ${blood.duration} ms), ${blood.path}`,
+		`${same ? "same" : "DIFF"}  ${name} (${ts.duration} / ${blood.duration} ms)`,
 	);
 	if (ts.body !== blood.body || process.argv.includes("--show")) {
 		console.log(

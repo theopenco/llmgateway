@@ -39,9 +39,10 @@ pub fn Unit.name(unit: Unit) -> str {
     }
 }
 
-/// Reads a period from its two columns. `None` when they make no sense, so TypeScript has to decide.
-pub fn span_of(count: i64, unit: str) -> Option<Span> {
-    if count < 1 || count > 8760 { return .None }
+/// Reads a period from its two columns. `None` for an unknown unit.
+pub fn span_of(wanted: i64, unit: str) -> Option<Span> {
+    // No more than the column holds, so that no time overflows.
+    let count = std.num.max(std.num.min(wanted, 2_147_483_647i64), -2_147_483_648i64)
     match unit {
         "hour" => .Some(Span { count, unit: .Hour }),
         "day" => .Some(Span { count, unit: .Day }),
@@ -83,6 +84,9 @@ priv fn first_of_month(at: i64) -> i64 {
 /// oldest hour is dropped when the current one begins (`getHourlyBudgetWindowStart`).
 pub fn window_start(span: Span, now_ms: i64) -> i64 { shifted(this_hour(now_ms), span, -1) + HOUR_MS }
 
+/// When a period that began at `start_ms` is over (`addApiKeyPeriodDuration`).
+pub fn span_end(span: Span, start_ms: i64) -> i64 { shifted(start_ms, span, 1) }
+
 /// The start of the current hour.
 pub fn this_hour(now_ms: i64) -> i64 { now_ms - now_ms % HOUR_MS }
 
@@ -113,7 +117,7 @@ pub fn key_refusal(budget: Budget, used: Used, now_ms: i64) -> Option<gateway.au
     if budget.span is .Some(span) && used.period_started_ms is .Some(started) && now_ms < shifted(started, span, 1) {
         current = used.period
     }
-    if current < limit { return .None }
+    if !(current >= limit) { return .None }
     .Some(used_up(401, "Unauthorized: LLMGateway API key reached its current period usage limit.", code))
 }
 

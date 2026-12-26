@@ -1,0 +1,22 @@
+/// Checks the ranges of gateway.iam against testdata/leftovers-ip.json, which the compiled TypeScript produced.
+namespace gateway.ip_text_tests
+
+test "finds an address in a range when TypeScript does, however both are written" {
+    provide { std.sys.Host } {
+        let doc = std.json.Doc.parse(std.sys.Fs.read_text("testdata/leftovers-ip.json")?)?
+        let wrong: Vec<str> = []
+        let seen: u64 = 0
+        let cases = doc.root().elems()
+        while cases.next(doc.root()) is .Some(case) {
+            let .Some(ip) = case.at(0) else { continue }
+            let .Some(cidr) = case.at(1) else { continue }
+            let .Some(want) = case.at(2) else { continue }
+            let found = gateway.iam.is_in_range(ip.as_str() ?? "", cidr.as_str() ?? "")
+            if found != (want.as_bool() ?? false) { wrong.push("${ip.as_str() ?? ""} in ${cidr.as_str() ?? ""}") }
+            seen += 1
+        }
+        assert wrong.is_empty()
+        assert std.text.join(wrong, ", ") == ""
+        assert seen == 3000
+    }
+}

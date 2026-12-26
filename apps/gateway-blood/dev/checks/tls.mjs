@@ -1,5 +1,5 @@
 // Serves the same mock provider over HTTPS to both gateways and compares what they answer.
-// Usage: bash apps/gateway-blood/dev/check.sh tls
+// Usage: bash apps/gateway-blood/dev/check.sh tls [--1.2]
 import { execFileSync, spawn } from "node:child_process";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import http from "node:http";
@@ -7,6 +7,7 @@ import https from "node:https";
 import { setTimeout as sleep } from "node:timers/promises";
 
 const { WT, BLOOD_BIN, SCRATCH } = process.env;
+const PORT = Number(process.env.CHECK_PORTS ?? 14_259) + 1;
 const pki = `${SCRATCH}/pki`;
 mkdirSync(pki, { recursive: true });
 const ssl = (...args) =>
@@ -86,6 +87,7 @@ const server = https.createServer(
 		key: readFileSync(`${pki}/server-priv.pem`),
 		cert: readFileSync(`${pki}/server.pem`),
 		keepAliveTimeout: 60_000,
+		maxVersion: process.argv.includes("--1.2") ? "TLSv1.2" : "TLSv1.3",
 	},
 	(req, res) => {
 		const chunks = [];
@@ -165,7 +167,7 @@ const server = https.createServer(
 	},
 );
 server.on("secureConnection", () => connections++);
-await new Promise((done) => server.listen(14260, "127.0.0.1", done));
+await new Promise((done) => server.listen(PORT, "127.0.0.1", done));
 
 const children = [];
 process.on("exit", () => children.forEach((child) => child.kill("SIGKILL")));
@@ -174,7 +176,7 @@ const start = (command, args, env) => {
 		cwd: SCRATCH,
 		env: {
 			...process.env,
-			LLM_OPENAI_BASE_URL: "https://localhost:14260",
+			LLM_OPENAI_BASE_URL: `https://localhost:${PORT}`,
 			...env,
 		},
 		stdio: ["ignore", "ignore", "inherit"],
@@ -184,17 +186,25 @@ const start = (command, args, env) => {
 };
 const trust = { NODE_EXTRA_CA_CERTS: `${pki}/ca.pem` };
 const catalogue = {
-	GATEWAY_CATALOGUE: `${WT}/apps/gateway-blood/catalogue.json`,
-	GATEWAY_DEBUG_PATH: "1",
-	GATEWAY_FALLBACK_URL: "http://127.0.0.1:1",
+	GATEWAY_CATALOGUE:
+		process.env.GATEWAY_CATALOGUE ?? `${WT}/apps/gateway-blood/catalogue.json`,
 };
 start("node", [`${WT}/apps/gateway/dist/serve.js`], {
-	GATEWAY_PORT: "14261",
-	METRICS_PORT: "19261",
+	GATEWAY_PORT: String(PORT + 1),
+	METRICS_PORT: String(PORT + 9),
 	...trust,
 });
-start(BLOOD_BIN, [], { GATEWAY_PORT: "14262", ...catalogue, ...trust });
-start(BLOOD_BIN, [], { GATEWAY_PORT: "14263", ...catalogue });
+start(BLOOD_BIN, [], {
+	GATEWAY_PORT: String(PORT + 2),
+	METRICS_PORT: String(PORT + 10),
+	...catalogue,
+	...trust,
+});
+start(BLOOD_BIN, [], {
+	GATEWAY_PORT: String(PORT + 3),
+	METRICS_PORT: String(PORT + 11),
+	...catalogue,
+});
 
 const agent = new http.Agent({ keepAlive: true });
 const ask = (port, content, stream) =>
@@ -219,7 +229,6 @@ const ask = (port, content, stream) =>
 				res.on("end", () =>
 					resolve({
 						status: res.statusCode,
-						path: res.headers["x-gateway-path"],
 						body: Buffer.concat(chunks).toString("utf8"),
 					}),
 				);
@@ -235,8 +244,8 @@ const ask = (port, content, stream) =>
 			}),
 		);
 	});
-for (const port of [14261, 14262]) {
-	for (let i = 0; i < 100; i++) {
+for (const port of [PORT + 1, PORT + 2]) {
+	for (let i = 0; i < 900; i++) {
 		if (
 			await ask(port, "warm", false).then(
 				(r) => r.status === 200,
@@ -265,16 +274,14 @@ for (const [content, stream] of [
 	["cut", true],
 ]) {
 	const [ts, blood] = [
-		await ask(14261, content, stream),
-		await ask(14262, content, stream),
+		await ask(PORT + 1, content, stream),
+		await ask(PORT + 2, content, stream),
 	];
 	const same =
-		ts.status === blood.status &&
-		plain(ts.body) === plain(blood.body) &&
-		blood.path === "blood";
+		ts.status === blood.status && plain(ts.body) === plain(blood.body);
 	failed += same ? 0 : 1;
 	console.log(
-		`${same ? "same" : "DIFF"}  ${content}${stream ? " (stream)" : ""}: ${ts.status}/${blood.status}, ${ts.body.length} characters, path ${blood.path}`,
+		`${same ? "same" : "DIFF"}  ${content}${stream ? " (stream)" : ""}: ${ts.status}/${blood.status}, ${ts.body.length} characters`,
 	);
 	if (!same) {
 		console.log(
@@ -285,7 +292,7 @@ for (const [content, stream] of [
 const before = connections;
 const from = requests;
 for (let i = 0; i < 50; i++) {
-	await ask(14262, "hello", i % 2 === 0);
+	await ask(PORT + 2, "hello", i % 2 === 0);
 }
 console.log(
 	`50 requests in a row through Blood opened ${connections - before} new TLS connections (${requests - from} reached the provider)`,
@@ -293,13 +300,13 @@ console.log(
 await sleep(300);
 const all = await Promise.all(
 	Array.from({ length: 5 }, (_, i) =>
-		ask(14262, i % 2 ? "big" : "hello", i % 2 === 0),
+		ask(PORT + 2, i % 2 ? "big" : "hello", i % 2 === 0),
 	),
 );
 console.log(`5 at once: ${all.map((r) => r.status).join(" ")}`);
-const untrusted = await ask(14263, "hello", false);
+const untrusted = await ask(PORT + 3, "hello", false);
 console.log(
-	`without the private authority: ${untrusted.status} via ${untrusted.path ?? "blood"} (the certificate must be refused, so the closed fallback answers 502)`,
+	`without the private authority: ${untrusted.status} (the certificate must be refused, and that is an error of the provider: 502)`,
 );
 failed += untrusted.status === 502 ? 0 : 1;
 process.exit(failed ? 1 : 0);

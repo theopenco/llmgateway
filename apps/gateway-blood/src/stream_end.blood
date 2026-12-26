@@ -6,7 +6,7 @@ namespace gateway.stream
 priv fn verdict(mut s: Stream) -> Option<gateway.completion.Fault> {
     if s.failed_reason is .Some(reason) { s.finish_reason = .Some(reason.clone()) }
     if s.damage is .Some(_) { return .Some(.Malformed) }
-    if s.wire is .Responses && gateway.responses.finish_at_end(s) is .Some(reason) {
+    if gateway.responses.finish_at_end(s) is .Some(reason) {
         s.unsent_finish_reason = .Some(reason.clone())
         s.finish_reason = .Some(move reason)
     }
@@ -48,7 +48,7 @@ priv fn settle(mut s: Stream) {
     let missing_prompt = (s.usage.prompt_tokens ?? 0) == 0
     let missing_completion = (s.usage.completion_tokens ?? 0) == 0
     if !missing_prompt && !missing_completion { return }
-    if missing_prompt { s.usage.prompt_tokens = .Some(s.prompt_estimate) }
+    if missing_prompt && s.prompt_estimate > 0 { s.usage.prompt_tokens = .Some(s.prompt_estimate) }
     if missing_completion && units + images > 0 { s.usage.completion_tokens = .Some(gateway.completion.estimate_tokens(units) + images) }
     s.usage.total_tokens = .Some((s.usage.prompt_tokens ?? 0) + (s.usage.completion_tokens ?? 0))
 }
@@ -134,9 +134,10 @@ priv fn push_final_usage(s: Stream, costs: gateway.types.Costs, after_done: bool
     let counted = s.usage.clone()
     // The event that answers `[DONE]` says nothing about images.
     if after_done { counted.image_input_tokens = .None }
+    let images: Option<u64> = if after_done { .None } else { costs.image_input_tokens }
     if reported {
         out.push_str(",\"prompt_tokens_details\":")
-        gateway.completion.push_counted_details(mut out, counted, true, true)
+        gateway.completion.push_counted_details(mut out, counted, true, true, images)
     }
     if costs.total is .Some(total) {
         out.push_str(",\"cost\":")
@@ -148,7 +149,7 @@ priv fn push_final_usage(s: Stream, costs: gateway.types.Costs, after_done: bool
     }
     if !reported {
         out.push_str(",\"prompt_tokens_details\":")
-        gateway.completion.push_counted_details(mut out, counted, true, false)
+        gateway.completion.push_counted_details(mut out, counted, true, false, images)
     }
     out.push_str(",\"completion_tokens_details\":")
     gateway.completion.push_completion_details(mut out, .None, reasoning, if after_done { 0 } else { costs.image_output_tokens ?? 0 })
@@ -233,11 +234,10 @@ pub fn push_done(mut s: Stream, mut out: std.bytes.Bytes) {
 // A bad end
 // ---------------------------------------------------------------------------
 
-/// After `Failed`: appends the error event and the final `[DONE]`, worded like TypeScript. An error the
-/// provider reported itself is printed as it is; `gateway.failure` has the wording for a provider whose
-/// errors are hidden and for a blocked organization. With `stealth` nothing of what a cut off stream left
-/// behind is shown.
-pub fn push_failure(mut s: Stream, mut out: std.bytes.Bytes, stealth: bool = false) {
+/// After `Failed`: appends the error event and the final `[DONE]`, worded like TypeScript. `gateway.failure`
+/// has the words for a blocked organization. With `stealth`, and on one of the platform's keys,
+/// nothing of what a cut off stream left behind is shown.
+pub fn push_failure(mut s: Stream, mut out: std.bytes.Bytes, stealth: bool = false, platform: bool = false, excused: Vec<str> = []) {
     let fault = s.fault ?? .Malformed
     let json = std.bytes.Bytes.with_capacity(256)
     json.push_str("{\"error\":{\"message\":")
@@ -247,30 +247,114 @@ pub fn push_failure(mut s: Stream, mut out: std.bytes.Bytes, stealth: bool = fal
         push_error(mut s, json, mut out)
         return
     }
+    if fault is .Thrown {
+        let covered: str = if platform { gateway.account_errors.NEUTRAL } else { gateway.failure.redacted(500) }
+        let is_covered = platform || stealth
+        gateway.js.push_str(mut json, if is_covered { covered.clone() } else { "Streaming error: ${failure_message(s)}" })
+        json.push_str(",\"type\":\"gateway_error\",\"param\":null,\"code\":\"streaming_error\",\"responseText\":")
+        gateway.js.push_str(mut json, if is_covered { move covered } else { s.thrown_over.clone() })
+        json.push_str(",\"details\":{\"statusCode\":500,\"statusText\":\"Streaming Read Error\"")
+        json.push_str(if is_covered { "}}}" } else { ",\"errorName\":\"TypeError\"}}}" })
+        push_error(mut s, json, mut out)
+        return
+    }
     let message = failure_message(s)
     let kind: str = "upstream_error"
     let code: str = "upstream_error"
     let param: str = "null"
     let text = message.clone()
+    let details: str = ""
     if s.reported is .Some(failed) {
         kind = failed.reason.name().to_owned()
-        code = failed.code.clone()
-        if failed.param_json != "" { param = failed.param_json.clone() }
-        text = failed.text.clone()
+        let broken = gateway.account_errors.Broken {
+            reason: failed.reason, status: failed.status, message: failed.message.clone(), code: failed.code.clone(), provider_type: failed.status_text.clone(),
+            param: failed.param_json.clone(), text: failed.text.clone(),
+        }
+        let told = gateway.account_errors.stream_body(broken, platform, stealth, excused)
+        message = told.message.clone()
+        code = told.code.clone()
+        param = told.param.clone()
+        text = told.text.clone()
+        if !told.details.is_empty() { details = ",\"details\":${told.details}" }
     } else if fault is .Truncated {
         let cut = truncation(s)
-        code = if stealth { "stream_truncated" } else { cut.code.clone() }
-        text = if stealth { gateway.failure.redacted(cut.status) } else { truncated_text(s) }
-        if stealth { message = text.clone() }
+        code = cut.code.clone()
+        text = truncated_text(s)
+        let hidden: gateway.account_errors.Hidden = if platform { .Failure } else { .Nothing }
+        let kept = gateway.account_errors.Kept {}
+        if platform && cut.error is .Some(own) && (try std.json.Doc.parse(own)) is .Ok(doc) {
+            hidden = gateway.account_errors.embedded_message(doc.root(), s.pending, true, stealth, excused)
+            kept = gateway.account_errors.fields_of(hidden, doc.root(), .Some(cut.code.clone()), stealth, excused)
+        }
+        let words: Option<str> = .None
+        if hidden.message() is .Some(told) { words = .Some(told) } else if stealth { words = .Some(gateway.failure.redacted(cut.status)) }
+        if words is .Some(told) {
+            // Without an error or a rest of the stream the texts are the gateway's own.
+            if !platform || cut.error is .Some(_) { message = told.clone() }
+            if !platform || !gateway.completion.is_blank(s.pending) { text = told.clone() }
+            code = kept.code ?? "stream_truncated"
+            if kept.param is .Some(name) { param = gateway.account_errors.quoted(name) }
+            if kept.detail is .Some(detail) { details = ",\"details\":{\"error_code\":${gateway.account_errors.quoted(detail)}}" }
+        }
     }
     gateway.js.push_str(mut json, message)
     json.push_str(",\"type\":\"$kind\",\"code\":")
     gateway.js.push_str(mut json, code)
     json.push_str(",\"param\":$param,\"responseText\":")
     gateway.js.push_str(mut json, text)
-    json.push_str("}}")
+    json.push_str("$details}}")
     push_error(mut s, json, mut out)
 }
+
+/// What the process log hears of a stream that has ended, in the words of `chat.ts`. What the model has said is only counted;
+/// `retains` says that the organization keeps its data, which lets damaged events be quoted.
+pub fn lines(s: Stream, request_id: str, provider: str, model: str, retains: bool) -> Vec<gateway.journal.Line> {
+    let list: Vec<gateway.journal.Line> = []
+    if s.damage is .Some(damage) {
+        let line = gateway.journal.warn("Failed to parse streaming JSON").text("errorName", "SyntaxError")
+        if retains {
+            let quoted = gateway.halves.first_units(damage.text, 200)
+            line = line.text("error", damage.why).text("eventData", if damage.length > 200 { "$quoted..." } else { quoted })
+        }
+        list.push(line.text("provider", provider).count("eventLength", damage.length).count("bufferEnd", damage.end).count("bufferLength", damage.size))
+    }
+    if s.reported is .Some(failed) {
+        if failed.code == "malformed_event_stream" {
+            list.push(gateway.journal.error("Malformed AWS EventStream frame").text("provider", provider).text("model", model).count("binaryBufferSize", gateway.converse.pending_bytes(s.converse)))
+            return list
+        }
+        let line = gateway.journal.info("[streaming] Provider SSE error received").text("requestId", request_id).text("provider", provider).text("model", model)
+        line = line.text("errorType", failed.reason.name()).text("errorCode", failed.code).count("inferredStatusCode", failed.status)
+        list.push(line.text("errorMessage", failed.message).text("errorPayload", gateway.halves.first_units(failed.text, 5_000)))
+        return list
+    }
+    let line = match s.fault {
+        .None => {
+            if (s.usage.completion_tokens ?? 0) > 0 || (s.content.len() == 0 && s.calls.len() == 0) || s.is_blocked { return list }
+            let line = gateway.journal.warn("[streaming] Provider reported no completion tokens on a successful stream").text("provider", provider).text("model", model)
+            list.push(line.or_null("finishReason", s.finish_reason.clone()).count("contentLength", units_said(s)).count("toolCallCount", s.calls.len()))
+            return list
+        },
+        .Some(.Overflow) => {
+            list.push(gateway.journal.error("Buffer size exceeded ${gateway.limits.number_text(s.buffer_mb)}MB limit, aborting stream"))
+            return list
+        },
+        .Some(.Truncated) => {
+            let cut = truncation(s)
+            let line = gateway.journal.warn("[streaming] Stream ended without terminal event").text("provider", provider).text("model", model)
+            line = line.count("bufferLength", gateway.js.utf16_len(std.text.from_utf8_lossy(s.pending))).count("fullContentLength", units_said(s))
+            line.flag("hasTrailingUpstreamError", cut.error.is_some()).count("statusCode", cut.status).flag("hasToolCalls", s.calls.len() > 0)
+        },
+        .Some(_) => {
+            let line = gateway.journal.warn(failure_message(s)).text("provider", provider).text("model", model).or_null("finishReason", s.finish_reason.clone())
+            line.count("fullContentLength", units_said(s)).count("streamingToolCallsCount", s.calls.len())
+        },
+    }
+    list.push(line.text("unifiedFinishReason", gateway.log_entry.unified_finish_reason("upstream_error", provider)))
+    list
+}
+
+priv fn units_said(s: Stream) -> u64 { gateway.js.utf16_len(std.text.from_utf8_lossy(s.content)) }
 
 /// The sentence for a failed stream, for the client.
 pub fn failure_message(s: Stream) -> str {
@@ -280,16 +364,53 @@ pub fn failure_message(s: Stream) -> str {
         .Empty => gateway.completion.NOTHING_SAID,
         .UpstreamFailure => "Upstream provider terminated the stream with finish_reason \"$reason\"",
         .Truncated => truncation(s).message.clone(),
-        .Overflow => "Streaming buffer exceeded ${s.buffer_mb}MB limit",
+        .Thrown => if s.thrown.is_empty() { "Cannot read properties of undefined (reading 'arguments')" } else { s.thrown.clone() },
+        .Overflow => "Streaming buffer exceeded ${gateway.limits.number_text(s.buffer_mb)}MB limit",
         _ => "Malformed data in provider stream",
     }
 }
+
+/// The error TypeScript keeps of a stream whose content was at fault, as JSON. `status` is the response's.
+pub fn thrown_json(s: Stream, status: u64, provider: str, model: str, now_ms: i64) -> Option<str> {
+    let place = "\"provider\":${quoted(provider)},\"model\":${quoted(model)}"
+    if s.reported is .Some(failed) {
+        let more = if failed.code == "malformed_event_stream" { ",$place" } else { "" }
+        let details = "\"statusCode\":${failed.status},\"statusText\":${quoted(failed.status_text)},\"responseText\":${quoted(failed.text)}$more"
+        return .Some(thrown(failed.message, failed.reason.name(), failed.code, details))
+    }
+    match s.fault ?? .Malformed {
+        .Empty => .Some(quoted(gateway.completion.NOTHING_SAID)),
+        .UpstreamFailure => {
+            let .Some(trouble) = judge(s, status, provider, model, now_ms, true).trouble else { return .None }
+            let details = "\"statusCode\":${trouble.status},\"statusText\":${quoted(trouble.status_text)},\"responseText\":${quoted(trouble.response_text)}"
+            if (s.finish_reason ?? "") == "error" { details = "$details,\"timestamp\":\"${gateway.queries.iso_time(now_ms, "Z")}\",$place" }
+            .Some(thrown(failure_message(s), "upstream_error", "upstream_finish_reason_error", details))
+        },
+        .Truncated => {
+            let cut = truncation(s)
+            let time = gateway.queries.iso_time(now_ms, "Z")
+            let details = "\"statusCode\":${cut.status},\"statusText\":\"Upstream Stream Terminated\",\"responseText\":${quoted(truncated_text(s))},\"timestamp\":\"$time\",$place,\"bufferLength\":${gateway.js.utf16_len(s.pending)}"
+            .Some(thrown(cut.message, "upstream_error", cut.code, details))
+        },
+        .Overflow => {
+            let sizes = "\"bufferSize\":${gateway.js.utf16_len(s.pending)},\"maxBufferSize\":${gateway.limits.number_text(s.buffer_mb * 1_048_576.0)}"
+            .Some(thrown(failure_message(s), "buffer_overflow", "buffer_overflow", "$sizes,$place"))
+        },
+        _ => .Some(thrown("Failed to parse streaming JSON", "json_parse_error", "json_parse_error", place)),
+    }
+}
+
+priv fn thrown(message: str, kind: str, code: str, details: str) -> str { "{\"message\":${quoted(message)},\"type\":${quoted(kind)},\"code\":${quoted(code)},\"details\":{$details}}" }
+
+priv fn quoted(text: str) -> str { gateway.raw_log.text_of(std.bytes.of_str(text)) }
 
 /// How a stream that just stopped is reported.
 priv struct Truncation {
     status: u64 = 502,
     message: str = "Upstream stream terminated unexpectedly before completion",
     code: str = "stream_truncated",
+    /// The error as JSON.
+    error: Option<str> = .None,
 }
 
 /// Some providers write an error into the stream as bare JSON and hang up. That one is reported then
@@ -307,7 +428,7 @@ priv fn truncation(s: Stream) -> Truncation {
     if error.get("code") is .None || !(error.get("code") is .Some(node) && node.is_str()) {
         code = if error.get("status") is .Some(node) && node.is_str() { node.as_str() ?? "" } else { "stream_truncated" }
     }
-    Truncation { status: gateway.retry.infer_status(error, leftover(s)), message, code }
+    Truncation { status: gateway.retry.infer_status(error, leftover(s)), message, code, error: .Some(gateway.completion.printed(error)) }
 }
 
 /// What a stream that just stopped leaves behind.
@@ -361,7 +482,7 @@ pub fn judge(s: Stream, status: u64, provider: str, model: str, now_ms: i64, ret
         }
     }
     let logged: str = match fault {
-        .Overflow => "gateway_error",
+        .Overflow | .Thrown => "gateway_error",
         .Error => reason.clone(),
         _ => "upstream_error",
     }
@@ -381,10 +502,11 @@ pub fn judge(s: Stream, status: u64, provider: str, model: str, now_ms: i64, ret
                 trouble = gateway.completion.Trouble { status: 502, status_text: "Upstream Stream Error", response_text: if s.failed_event == "" { message.clone() } else { s.failed_event.clone() } }
             }
         },
+        .Thrown => trouble.status_text = "Streaming Read Error",
         .Malformed => if s.damage is .Some(damage) { trouble.response_text = damage_json(damage, provider, model, now_ms, retains) },
         .Overflow => {
             let size = gateway.js.utf16_len(s.pending)
-            trouble.response_text = "{\"message\":\"${failure_message(s)}\",\"type\":\"buffer_overflow\",\"code\":\"buffer_overflow\",\"details\":{\"bufferSize\":$size,\"maxBufferSize\":${s.buffer_mb * 1_048_576},\"provider\":\"$provider\",\"model\":\"$model\"}}"
+            trouble.response_text = "{\"message\":\"${failure_message(s)}\",\"type\":\"buffer_overflow\",\"code\":\"buffer_overflow\",\"details\":{\"bufferSize\":$size,\"maxBufferSize\":${gateway.limits.number_text(s.buffer_mb * 1_048_576.0)},\"provider\":\"$provider\",\"model\":\"$model\"}}"
         },
         _ => {},
     }

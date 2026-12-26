@@ -1,0 +1,754 @@
+/// The request that creates a video, for every provider: `createUpstreamVideoJob` of `videos.ts` up to the call. Pictures can
+/// be twenty megabytes each, so bodies are written straight into bytes.
+namespace gateway.videos_bodies
+
+/// A picture as `processImageUrl` leaves it.
+pub struct Picture {
+    pub mime: str,
+    /// In base64.
+    pub data: str,
+}
+
+/// The video to edit or to go on with.
+pub struct Source {
+    pub url: str,
+    pub is_edit: bool,
+}
+
+pub enum Draft {
+    None,
+    /// A cheap first version.
+    Render,
+    /// Such a version, made again in full.
+    Finalize { upstream_id: str, seconds: i64, audio: bool, has_video: bool },
+}
+
+/// What was asked for.
+pub struct Order {
+    pub external_id: str,
+    pub size: gateway.videos_catalogue.Size,
+    pub prompt: str = "",
+    pub seconds: i64,
+    pub audio: bool = true,
+    pub mode: gateway.videos_catalogue.Mode = .None,
+    pub first: Option<Picture> = .None,
+    pub last: Option<Picture> = .None,
+    pub references: Vec<Picture> = [],
+    pub videos: Vec<str> = [],
+    pub audios: Vec<str> = [],
+    pub source: Option<Source> = .None,
+    /// Whom the organization is known as to a provider that asks.
+    pub identifier: str = "",
+    pub effort: Option<str> = .None,
+    pub draft: Draft = .None,
+    pub seed: Option<i64> = .None,
+}
+
+/// Where a provider that takes links only finds the pictures.
+pub struct Links {
+    pub first: Option<str> = .None,
+    pub last: Option<str> = .None,
+    pub references: Vec<str> = [],
+}
+
+/// How the provider is called.
+pub struct Access {
+    pub provider: str,
+    pub base_url: str,
+    pub token: str,
+    pub request_id: str,
+    /// From [[gateway.calls.Call.headers_for]].
+    pub headers: Vec<(str, str)>,
+    pub vertex: Option<Vertex> = .None,
+    pub forwards_identifier: bool = false,
+}
+
+pub struct Vertex {
+    pub project: str,
+    pub location: str,
+    pub is_oauth: bool = false,
+    /// The folder for the video. Without one it comes back in the answer.
+    pub output_uri: Option<str> = .None,
+}
+
+pub enum Body {
+    Json(std.bytes.Bytes),
+    Form(Vec<gateway.desk.Part>),
+}
+
+pub struct Sent {
+    pub url: str,
+    pub headers: Vec<(str, str)>,
+    pub body: Body,
+    /// What the job's row says was sent, where that is not the body.
+    pub recorded: Option<std.bytes.Bytes> = .None,
+    /// The model's name at the provider.
+    pub name: str,
+    /// The ratio the job is said to have.
+    pub ratio: Option<str> = .None,
+    /// What the video will be, when it follows a picture.
+    pub output: Option<gateway.videos_catalogue.Size> = .None,
+}
+
+/// What `new URL` throws.
+pub struct BadUrl {}
+
+priv struct Json { out: std.bytes.Bytes }
+
+/// The request for a job. Refusals are TypeScript's own, before anybody is asked.
+pub fn build(
+    order: Order, d: gateway.videos_catalogue.Deployment, sizes: Vec<gateway.videos_catalogue.Size>, access: Access, links: Links,
+) -> Sent fails { gateway.auth.Refusal, BadUrl } {
+    match access.provider {
+        "fal-ai" => fal(order, access)?,
+        "atlascloud" => atlas(order, d, access, links)?,
+        "xai" => xai(order, access)?,
+        "openai" => openai(order, d, access)?,
+        "bytedance" => bytedance(order, d, sizes, access)?,
+        "google-vertex" => vertex(order, d, access)?,
+        "minimax" => if d.shape is .MinimaxV2 { minimax_v2(order, access)? } else { minimax(order, access)? },
+        "alibaba" => alibaba(order, d, access)?,
+        "meta" => meta(order, access)?,
+        "google-ai-studio" => ai_studio(order, access)?,
+        _ => fail gateway.auth.Refusal { status: 500, message: "Unsupported video provider: ${access.provider}" },
+    }
+}
+
+priv fn fal(order: Order, access: Access) -> Sent fails { BadUrl } {
+    let first: Option<view Picture> = if order.first is .Some(picture) { .Some(picture) } else { order.references.get_view(0) }
+    let json = begin(order)
+    json.text("prompt", order.prompt)
+    json.whole("duration", order.seconds)
+    json.text("resolution", order.size.resolution)
+    json.text("aspect_ratio", wide_or_tall(order.size))
+    json.flag("generate_audio", order.audio)
+    json.text("reasoning_level", order.effort ?? "high")
+    if first is .Some(picture) { json.picture("image_url", picture) }
+    if order.last is .Some(picture) { json.picture("end_image_url", picture) }
+    Sent {
+        url: joined(access.base_url, "${order.external_id}/${if first is .Some(_) { "image-to-video" } else { "text-to-video" }}")?,
+        headers: [("Authorization", "Key ${access.token}"), ("Content-Type", "application/json")],
+        body: json.end(),
+        name: order.external_id.clone(),
+    }
+}
+
+priv fn xai(order: Order, access: Access) -> Sent fails { BadUrl } {
+    let json = begin(order)
+    json.text("model", order.external_id)
+    json.text("prompt", order.prompt)
+    json.text("size", order.size.size)
+    json.whole("duration", order.seconds)
+    if order.first is .Some(picture) {
+        json.key("image")
+        json.open()
+        json.picture("url", picture)
+        json.close()
+    }
+    posted(access, "v1/videos/generations", move json, order.external_id)?
+}
+
+priv fn openai(order: Order, d: gateway.videos_catalogue.Deployment, access: Access) -> Sent fails { BadUrl } {
+    let has_pictures = !order.references.is_empty()
+    let name = gateway.videos_rules.upstream_name(order.external_id, d, order.size.resolution, if has_pictures { .Reference } else { .None })
+    // The pictures are not repeated here: they are in the form.
+    let json = Json { out: std.bytes.Bytes.with_capacity(256 + order.prompt.len()) }
+    json.out.push_byte('{')
+    json.text("model", name)
+    json.text("prompt", order.prompt)
+    json.text("size", order.size.size)
+    json.text("seconds", "${order.seconds}")
+    let url = joined(access.base_url, "v1/videos")?
+    let headers = access.headers.clone()
+    if !has_pictures {
+        gateway.calls.spread_headers(mut headers, [("Content-Type", "application/json")])
+        return Sent { url, headers, body: json.end(), name }
+    }
+    let parts: Vec<gateway.desk.Part> = [part("model", name), part("prompt", order.prompt), part("size", order.size.size), part("seconds", "${order.seconds}")]
+    json.key("input_reference")
+    json.out.push_byte('[')
+    for at in 0..order.references.len() {
+        let picture = order.references[at]
+        let filename = "input_reference_${at + 1}.${extension(picture.mime)}"
+        parts.push(file_part("input_reference", filename, picture))
+        json.item()
+        json.open()
+        json.text("filename", filename)
+        json.text("mimeType", picture.mime)
+        json.close()
+    }
+    json.out.push_byte(']')
+    let .Json(recorded) = json.end() else { fail BadUrl {} }
+    Sent { url, headers, body: .Form(move parts), recorded: .Some(move recorded), name }
+}
+
+priv fn bytedance(order: Order, d: gateway.videos_catalogue.Deployment, sizes: Vec<gateway.videos_catalogue.Size>, access: Access) -> Sent fails { BadUrl } {
+    let path = "contents/generations/tasks"
+    let json = begin(order)
+    json.text("model", order.external_id)
+    json.key("content")
+    json.out.push_byte('[')
+    if order.draft is .Finalize { upstream_id, .. } {
+        json.out.push_str("{\"type\":\"draft_task\",\"draft_task\":{\"id\":")
+        gateway.js.push_str(mut json.out, upstream_id)
+        json.out.push_str("}}]")
+        json.text("resolution", order.size.resolution)
+        return posted(access, path, move json, order.external_id)?
+    }
+    json.words(order.prompt)
+    if order.first is .Some(picture) { json.shown_picture(picture, "first_frame") }
+    if order.last is .Some(picture) { json.shown_picture(picture, "last_frame") }
+    for picture in order.references { json.shown_picture(picture, "reference_image") }
+    for url in order.videos { json.linked("video_url", url, "reference_video") }
+    for url in order.audios { json.linked("audio_url", url, "reference_audio") }
+    json.out.push_byte(']')
+    // The longer models take no ratio beside a first picture and follow its shape, so the job is recorded with that.
+    let follows = order.first is .Some(_) && d.shape is .SeedanceLong
+    let output: Option<gateway.videos_catalogue.Size> = .None
+    if follows && order.first is .Some(picture) && frame_info(picture) is .Some(info) {
+        output = gateway.videos_rules.size_for_ratio(sizes, d, order.size, gateway.videos_rules.closest_ratio(info.width, info.height))
+    }
+    let ratio: str = if follows { "adaptive" } else { ratio_of(order.size) }
+    json.whole("duration", order.seconds)
+    json.text("ratio", ratio)
+    json.flag("generate_audio", order.audio)
+    json.text("resolution", order.size.resolution)
+    if order.seed is .Some(seed) { json.whole("seed", seed) }
+    if order.draft is .Render { json.flag("draft", true) }
+    let sent = posted(access, path, move json, order.external_id)?
+    sent.ratio = .Some(if output is .Some(size) { ratio_of(size) } else { ratio })
+    sent.output = move output
+    sent
+}
+
+priv fn vertex(order: Order, d: gateway.videos_catalogue.Deployment, access: Access) -> Sent fails { gateway.auth.Refusal, BadUrl } {
+    let .Some(place) = access.vertex else {
+        fail gateway.auth.Refusal { status: 500, message: "Vertex-compatible video generation requires project and region metadata" }
+    }
+    let mode: gateway.videos_catalogue.Mode = if !order.references.is_empty() {
+        .Reference
+    } else if order.first is .Some(_) || order.last is .Some(_) {
+        .Frames
+    } else {
+        .None
+    }
+    let name = gateway.videos_rules.upstream_name(order.external_id, d, order.size.resolution, mode)
+    let json = begin(order)
+    json.out.push_str("\"instances\":[{")
+    json.text("prompt", order.prompt)
+    if order.first is .Some(picture) { json.vertex_picture("image", picture) }
+    if order.last is .Some(picture) { json.vertex_picture("lastFrame", picture) }
+    if !order.references.is_empty() {
+        json.key("referenceImages")
+        json.out.push_byte('[')
+        for picture in order.references {
+            json.item()
+            json.open()
+            json.vertex_picture("image", picture)
+            json.text("referenceType", "asset")
+            json.close()
+        }
+        json.out.push_byte(']')
+    }
+    json.out.push_str("}],\"parameters\":{")
+    json.text("aspectRatio", wide_or_tall(order.size))
+    json.whole("durationSeconds", order.seconds)
+    json.flag("generateAudio", order.audio)
+    json.text("resolution", if order.size.resolution == "1080p" || order.size.resolution == "4k" { order.size.resolution } else { "720p" })
+    json.whole("sampleCount", 1)
+    if place.output_uri is .Some(uri) { json.text("storageUri", uri) }
+    json.close()
+    let url = joined(access.base_url, "v1/projects/${place.project}/locations/${place.location}/publishers/google/models/$name:predictLongRunning")?
+    let headers: Vec<(str, str)> = [("Content-Type", "application/json"), ("x-request-id", access.request_id.clone())]
+    if place.is_oauth {
+        headers.push(("Authorization", "Bearer ${access.token}"))
+    } else {
+        let .Some(parsed) = gateway.url.parse(url) else { fail BadUrl {} }
+        parsed.set_search_param("key", access.token)
+        url = parsed.href()
+    }
+    Sent { url, headers, body: json.end(), name }
+}
+
+priv fn minimax_v2(order: Order, access: Access) -> Sent fails { BadUrl } {
+    let json = begin(order)
+    json.text("model", order.external_id)
+    json.key("content")
+    json.out.push_byte('[')
+    json.words(order.prompt)
+    if order.first is .Some(picture) { json.shown_picture(picture, "first_frame") }
+    if order.last is .Some(picture) { json.shown_picture(picture, "last_frame") }
+    json.out.push_byte(']')
+    json.text("resolution", match order.size.resolution {
+        "480p" => "480P",
+        "2k" => "2K",
+        _ => "768P",
+    })
+    json.whole("duration", order.seconds)
+    json.text("ratio", if order.first is .Some(_) || order.last is .Some(_) { "adaptive" } else { wide_or_tall(order.size) })
+    posted(access, "v2/video_generation", move json, order.external_id)?
+}
+
+priv fn minimax(order: Order, access: Access) -> Sent fails { BadUrl } {
+    let is_large = order.size.resolution == "1080p" || order.size.resolution == "4k"
+    let json = begin(order)
+    json.text("model", order.external_id)
+    json.text("prompt", order.prompt)
+    json.whole("duration", if is_large && order.seconds > 6 { 6 } else { order.seconds })
+    json.text("resolution", if is_large { "1080P" } else { "768P" })
+    if order.first is .Some(picture) { json.picture("first_frame_image", picture) }
+    posted(access, "v1/video_generation", move json, order.external_id)?
+}
+
+priv fn alibaba(order: Order, d: gateway.videos_catalogue.Deployment, access: Access) -> Sent fails { BadUrl } {
+    let json = begin(order)
+    let name = order.external_id.clone()
+    match d.shape {
+        .HappyHorse => {
+            let task = if order.first is .Some(_) { "i2v" } else if !order.references.is_empty() { "r2v" } else { "t2v" }
+            name = "${order.external_id}-$task"
+            json.text("model", name)
+            json.out.push_str(",\"input\":{")
+            json.text("prompt", order.prompt)
+            if order.first is .Some(_) { json.media(order.first, .None, []) } else { json.media(.None, .None, order.references) }
+            json.out.push_str("},\"parameters\":{")
+            json.text("resolution", std.text.ascii_upper_str(order.size.resolution))
+            // A video of a picture follows the picture's shape.
+            if task != "i2v" { json.text("ratio", wide_or_tall(order.size)) }
+            json.whole("duration", order.seconds)
+            json.flag("watermark", false)
+        },
+        .Wan => {
+            json.text("model", name)
+            json.out.push_str(",\"input\":{")
+            json.text("prompt", order.prompt)
+            json.media(order.first, order.last, order.references)
+            json.out.push_str("},\"parameters\":{")
+            json.text("resolution", std.text.ascii_upper_str(order.size.resolution))
+            json.text("ratio", wide_or_tall(order.size))
+            json.whole("duration", order.seconds)
+            json.flag("audio", order.audio)
+        },
+        _ => {
+            json.text("model", name)
+            json.out.push_str(",\"input\":{")
+            json.text("prompt", order.prompt)
+            json.out.push_str("},\"parameters\":{")
+            json.text("size", "${order.size.width}*${order.size.height}")
+            json.whole("duration", order.seconds)
+        },
+    }
+    json.close()
+    let headers: Vec<(str, str)> = [("Content-Type", "application/json"), ("X-DashScope-Async", "enable")]
+    gateway.calls.spread_headers(mut headers, access.headers)
+    Sent { url: joined(access.base_url, "api/v1/services/aigc/video-generation/video-synthesis")?, headers, body: json.end(), name }
+}
+
+/// `sendsOrganizationSafetyIdentifier`.
+pub fn names_organization(access: Access) -> bool { access.provider == "meta" && access.forwards_identifier }
+
+priv fn meta(order: Order, access: Access) -> Sent fails { BadUrl } {
+    let json = begin(order)
+    json.text("model", order.external_id)
+    json.text("prompt", order.prompt)
+    json.whole("duration", order.seconds)
+    json.text("ratio", ratio_of(order.size))
+    json.text("resolution", order.size.resolution)
+    if names_organization(access) { json.text("safety_identifier", order.identifier) }
+    if !order.references.is_empty() {
+        json.key("reference_images")
+        json.out.push_byte('[')
+        for picture in order.references {
+            json.item()
+            json.open()
+            json.picture("image_url", picture)
+            json.close()
+        }
+        json.out.push_byte(']')
+    }
+    posted(access, "v1/videos", move json, order.external_id)?
+}
+
+priv fn ai_studio(order: Order, access: Access) -> Sent fails { BadUrl } {
+    // The tags tell the model that these pictures are the first and the last, and no subjects to show.
+    let text: str = ""
+    if order.first is .Some(_) && !order.prompt.contains("<FIRST_FRAME>") { text.push("<FIRST_FRAME> ") }
+    if order.last is .Some(_) && !order.prompt.contains("<LAST_FRAME>") { text.push("<LAST_FRAME> ") }
+    text.push(order.prompt)
+    let json = begin(order)
+    push_interaction(mut json, order, text, true)
+    // The row is not worth the megabytes of the pictures.
+    let row = Json { out: std.bytes.Bytes.with_capacity(512 + text.len()) }
+    row.out.push_byte('{')
+    push_interaction(mut row, order, text, false)
+    let .Json(recorded) = row.end() else { fail BadUrl {} }
+    let headers: Vec<(str, str)> = [("Content-Type", "application/json"), ("x-goog-api-key", access.token.clone())]
+    gateway.calls.spread_headers(mut headers, access.headers)
+    Sent {
+        url: joined(access.base_url, "v1beta/interactions")?, headers, body: json.end(), recorded: .Some(move recorded), name: order.external_id.clone(),
+    }
+}
+
+priv fn push_interaction(mut json: Json, order: Order, text: str, with_data: bool) {
+    json.text("model", order.external_id)
+    json.key("input")
+    if order.first is .None && order.last is .None && order.references.is_empty() && order.videos.is_empty() && order.source is .None {
+        gateway.js.push_str(mut json.out, text)
+    } else {
+        json.out.push_byte('[')
+        if order.first is .Some(picture) { json.interaction_picture(picture, with_data) }
+        if order.last is .Some(picture) { json.interaction_picture(picture, with_data) }
+        for picture in order.references { json.interaction_picture(picture, with_data) }
+        if order.source is .Some(source) { json.interaction_video(source.url) }
+        for url in order.videos { json.interaction_video(url) }
+        json.words(text)
+        json.out.push_byte(']')
+    }
+    json.flag("background", true)
+    json.out.push_str(",\"response_format\":{\"type\":\"video\",\"delivery\":\"uri\"")
+    // An edit keeps length and shape of its source, a video that goes on its shape.
+    if order.source is .None { json.text("aspect_ratio", wide_or_tall(order.size)) }
+    json.text("resolution", match order.size.resolution {
+        "360p" => "360p",
+        "1080p" => "1080p",
+        "4k" => "4k",
+        _ => "720p",
+    })
+    let is_edit = if order.source is .Some(source) { source.is_edit } else { false }
+    if !is_edit { json.text("duration", "${order.seconds}s") }
+    json.close()
+    if order.source is .Some(_) {
+        json.out.push_str(",\"generation_config\":{\"video_config\":{\"task\":\"${if is_edit { "edit" } else { "extend" }}\"}}")
+    }
+}
+
+// AtlasCloud, which takes links only
+
+/// What `getAtlasCloudImageUrl` is asked about, in its order.
+pub fn wants_links(order: Order, d: gateway.videos_catalogue.Deployment) -> bool { !(order.draft is .Finalize { .. }) && !(d.shape is .KlingPreview) }
+
+/// The refusals before any picture is uploaded.
+pub fn refuse_unlinked(d: gateway.videos_catalogue.Deployment, has_first: bool, has_last: bool, references: u64, audios: Vec<str>) -> Option<gateway.auth.Refusal> {
+    if d.shape is .Fabric && (references == 0 || (audios.get_cloned(0) ?? "").is_empty()) {
+        return .Some(gateway.auth.Refusal { status: 400, message: "VEED Fabric requires one input_reference image and one reference_audios clip" })
+    }
+    if d.shape is .Luma && has_last && !has_first {
+        return .Some(gateway.auth.Refusal { status: 400, message: "Luma Ray requires image when last_frame is provided" })
+    }
+    .None
+}
+
+priv fn atlas(order: Order, d: gateway.videos_catalogue.Deployment, access: Access, links: Links) -> Sent fails { BadUrl } {
+    let name = gateway.videos_rules.upstream_name(order.external_id, d, order.size.resolution, order.mode)
+    let json = Json { out: std.bytes.Bytes.with_capacity(1024 + order.prompt.len()) }
+    json.out.push_byte('{')
+    json.text("model", name)
+    let ratio: Option<str> = .None
+    if order.draft is .Finalize { upstream_id, .. } {
+        json.text("draft_id", upstream_id)
+        json.text("resolution", order.size.resolution)
+    } else if d.shape is .KlingPreview {
+        if !order.prompt.is_empty() { json.text("prompt", order.prompt) }
+        json.whole("duration", order.seconds)
+        json.text("resolution", order.size.resolution)
+        if links.first is .Some(url) { json.text("image", url) }
+        if links.last is .Some(url) { json.text("last_image", url) }
+        if links.first is .None && links.last is .None { ratio = .Some(ratio_of(order.size)) }
+    } else if d.shape is .Fabric {
+        json.text("image_url", links.references.get_cloned(0) ?? "")
+        json.text("audio_url", order.audios.get_cloned(0) ?? "")
+        json.text("resolution", order.size.resolution)
+    } else if d.shape is .Luma {
+        json.text("prompt", order.prompt)
+        json.whole("duration", order.seconds)
+        json.text("resolution", order.size.resolution)
+        if links.first is .Some(url) { json.text("image", url) } else { ratio = .Some(wide_or_tall(order.size)) }
+        if ratio is .Some(shape) { json.text("aspect_ratio", shape) }
+        if links.last is .Some(url) { json.text("last_image", url) }
+    } else {
+        json.text("prompt", order.prompt)
+        json.whole("duration", order.seconds)
+        ratio = .Some(wide_or_tall(order.size))
+        json.text("aspect_ratio", wide_or_tall(order.size))
+        if name.ends_with("/reference-to-video") {
+            let video = order.videos.get_cloned(0) ?? ""
+            json.flag("sound", order.audio && video.is_empty())
+            if !links.references.is_empty() { json.texts("images", links.references) }
+            if !video.is_empty() {
+                json.text("video", video)
+                json.flag("keep_original_sound", false)
+            }
+        } else {
+            if d.takes_sound { json.flag("sound", order.audio) }
+            if links.first is .Some(url) { json.text("image", url) }
+            if links.last is .Some(url) { json.text("end_image", url) }
+            if !links.references.is_empty() { json.texts("reference_image_urls", links.references) }
+            if !order.videos.is_empty() { json.texts("reference_video_urls", order.videos) }
+        }
+    }
+    if d.shape is .KlingPreview && ratio is .Some(shape) { json.text("aspect_ratio", shape) }
+    let sent = posted(access, "api/v1/model/generateVideo", move json, name)?
+    sent.ratio = move ratio
+    sent
+}
+
+/// The upload of one picture to AtlasCloud.
+pub fn upload(access: Access, picture: Picture) -> Sent fails { BadUrl } {
+    Sent {
+        url: joined(access.base_url, "api/v1/model/uploadMedia")?,
+        headers: access.headers.clone(),
+        body: .Form([file_part("file", "input.${extension(picture.mime)}", picture)]),
+        name: "",
+    }
+}
+
+priv const LINK_KEYS: [str; 11] = [
+    "url", "fileUrl", "file_url", "downloadUrl", "download_url", "mediaUrl", "media_url", "temporaryUrl", "temporary_url", "tempUrl", "temp_url",
+]
+
+/// `extractAtlasCloudUploadedMediaUrl`: the first link in the answer to an upload, those under the usual names first.
+pub fn uploaded_link(value: gateway.value.Value) -> Option<str> {
+    match value {
+        .Text(text) => if is_web(text) { .Some(text.clone()) } else { .None },
+        .List(items) => {
+            for item in items { if uploaded_link(item) is .Some(found) { return .Some(found) } }
+            .None
+        },
+        .Object(fields) => {
+            for key in LINK_KEYS {
+                if gateway.value.get_in(fields, key) is .Some(entry) && uploaded_link(entry) is .Some(found) { return .Some(found) }
+            }
+            for field in fields { if !LINK_KEYS.any({ key => key == field.key }) && uploaded_link(field.value) is .Some(found) { return .Some(found) } }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn is_web(text: [u8]) -> bool { starts_low(text, b"http://") || starts_low(text, b"https://") }
+
+/// `/^https:\/\//i`.
+pub fn is_https(text: [u8]) -> bool { starts_low(text, b"https://") }
+
+priv fn starts_low(text: [u8], start: [u8]) -> bool { text.len() >= start.len() && gateway.picture.same_letters(text[..start.len()], start) }
+
+// Shapes and pictures
+
+/// `getVertexAspectRatio`.
+priv fn wide_or_tall(size: gateway.videos_catalogue.Size) -> str { if size.orientation is .Portrait { "9:16" } else { "16:9" } }
+
+/// `getVideoAspectRatio`.
+pub fn ratio_of(size: gateway.videos_catalogue.Size) -> str { gateway.videos_rules.closest_ratio(size.width, size.height).to_owned() }
+
+/// The base64 of 256 kB, which nearly always has the size of a picture.
+priv const HEAD: u64 = 349_528
+
+/// `readVideoFrameInfo`.
+pub fn frame_info(picture: Picture) -> Option<gateway.image_info.Info> {
+    let data: [u8] = picture.data
+    let head = gateway.js.from_base64(data[..std.num.min(data.len(), HEAD)])
+    let found = gateway.image_info.read(head)
+    if found is .Some(_) || data.len() <= HEAD || head.len() < 2 || head[0] != 0xff || head[1] != 0xd8 { return found }
+    // Other parts of a JPEG may stand before the one with the size.
+    gateway.image_info.read(gateway.js.from_base64(data))
+}
+
+/// `validateKlingPreviewFrame`: the ratio of a frame that will do.
+pub fn preview_ratio(picture: Picture) -> str fails { gateway.auth.Refusal } {
+    if frame_info(picture) is .Some(info) && (info.mime == "image/png" || info.mime == "image/jpeg") && info.width >= 300 && info.height >= 300
+        && info.width * 5 >= info.height * 2 && info.width * 2 <= info.height * 5 { return gateway.videos_rules.closest_ratio(info.width, info.height).to_owned() }
+    fail gateway.auth.Refusal {
+        status: 400, message: "Kling 4.5 Preview requires JPEG or PNG frames of at least 300 pixels per side and an aspect ratio between 2:5 and 5:2",
+    }
+}
+
+/// `getVideoImageFileExtension`.
+priv fn extension(mime: str) -> view str from {} {
+    match mime {
+        "image/jpeg" => "jpg",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        _ => "png",
+    }
+}
+
+priv fn file_part(name: str, filename: str, picture: Picture) -> gateway.desk.Part {
+    let value = std.bytes.Bytes.new()
+    value.push_bytes(gateway.js.from_base64(picture.data))
+    // The type a `Blob` keeps.
+    let is_plain = !picture.mime.is_empty() && std.bytes.of_str(picture.mime).all({ c => c >= 0x20 && c <= 0x7e })
+    let kind: str = if is_plain { std.text.ascii_lower_str(picture.mime) } else { "application/octet-stream" }
+    gateway.desk.Part { name: name.clone(), value, filename: .Some(filename.clone()), content_type: .Some(kind) }
+}
+
+/// A field of a form as `FormData` sends it: line ends as `\r\n`, and U+FFFD for half a character.
+priv fn part(name: str, text: str) -> gateway.desk.Part {
+    let whole = gateway.halves.joined(text)
+    let bytes: [u8] = whole
+    let value = std.bytes.Bytes.with_capacity(bytes.len() + 16)
+    let at: u64 = 0
+    while at < bytes.len() {
+        let end = std.bytes.find_byte2(bytes, at, bytes.len(), '\r', '\n')
+        value.push_bytes(bytes[at..end])
+        if end >= bytes.len() { break }
+        value.push_str("\r\n")
+        at = if bytes[end] == '\r' && end + 1 < bytes.len() && bytes[end + 1] == '\n' { end + 2 } else { end + 1 }
+    }
+    gateway.desk.Part { name: name.clone(), value }
+}
+
+/// `joinUrl` for a path without its first slash.
+pub fn joined(base: str, path: str) -> str fails { BadUrl } {
+    let .Some(from) = gateway.url.parse(if base.ends_with("/") { base.clone() } else { "$base/" }) else { fail BadUrl {} }
+    if from.is_opaque { fail BadUrl {} }
+    from.query = .None
+    from.fragment = .None
+    let slash: u64 = 0
+    for at in 0..from.path.len() { if from.path.byte(at) == '/' { slash = at } }
+    let folder = from.path[..slash].clone()
+    from.path = "$folder/"
+    let .Some(found) = gateway.url.parse("${from.href()}$path") else { fail BadUrl {} }
+    found.href()
+}
+
+priv fn posted(access: Access, path: str, move json: Json, name: str) -> Sent fails { BadUrl } {
+    let headers: Vec<(str, str)> = [("Content-Type", "application/json")]
+    gateway.calls.spread_headers(mut headers, access.headers)
+    Sent { url: joined(access.base_url, path)?, headers, body: json.end(), name: name.clone() }
+}
+
+// Writing JSON
+
+/// An object with room for the pictures.
+priv fn begin(order: Order) -> Json {
+    let size: u64 = 2048 + order.prompt.len()
+    if order.first is .Some(picture) { size += picture.data.len() + 128 }
+    if order.last is .Some(picture) { size += picture.data.len() + 128 }
+    for picture in order.references { size += picture.data.len() + 128 }
+    let out = std.bytes.Bytes.with_capacity(size)
+    out.push_byte('{')
+    Json { out: move out }
+}
+
+/// The comma before anything that does not come first.
+priv fn Json.item(mut json: Json) {
+    let last = json.out.view_of()[json.out.len() - 1]
+    if last != '{' && last != '[' { json.out.push_byte(',') }
+}
+
+priv fn Json.key(mut json: Json, name: str) {
+    json.item()
+    json.out.push_str("\"$name\":")
+}
+
+priv fn Json.open(mut json: Json) { json.out.push_byte('{') }
+
+priv fn Json.close(mut json: Json) { json.out.push_byte('}') }
+
+priv fn Json.text(mut json: Json, name: str, value: str) {
+    json.key(name)
+    gateway.js.push_str(mut json.out, value)
+}
+
+priv fn Json.whole(mut json: Json, name: str, value: i64) {
+    json.key(name)
+    json.out.push_str("$value")
+}
+
+priv fn Json.flag(mut json: Json, name: str, value: bool) {
+    json.key(name)
+    json.out.push_str(if value { "true" } else { "false" })
+}
+
+priv fn Json.texts(mut json: Json, name: str, values: Vec<str>) {
+    json.key(name)
+    json.out.push_byte('[')
+    for value in values {
+        json.item()
+        gateway.js.push_str(mut json.out, value)
+    }
+    json.out.push_byte(']')
+}
+
+/// A picture as a data URL.
+priv fn Json.picture(mut json: Json, name: str, picture: Picture) {
+    json.key(name)
+    json.out.push_str("\"data:")
+    gateway.js.push_escaped(mut json.out, picture.mime)
+    json.out.push_str(";base64,")
+    gateway.js.push_escaped(mut json.out, picture.data)
+    json.out.push_byte('"')
+}
+
+priv fn Json.words(mut json: Json, text: str) {
+    json.item()
+    json.out.push_str("{\"type\":\"text\"")
+    json.text("text", text)
+    json.close()
+}
+
+priv fn Json.shown_picture(mut json: Json, picture: Picture, role: str) {
+    json.item()
+    json.out.push_str("{\"type\":\"image_url\",\"image_url\":{")
+    json.picture("url", picture)
+    json.close()
+    json.text("role", role)
+    json.close()
+}
+
+priv fn Json.linked(mut json: Json, kind: str, url: str, role: str) {
+    json.item()
+    json.out.push_str("{\"type\":\"$kind\",\"$kind\":{")
+    json.text("url", url)
+    json.close()
+    json.text("role", role)
+    json.close()
+}
+
+priv fn Json.vertex_picture(mut json: Json, name: str, picture: Picture) {
+    json.key(name)
+    json.open()
+    json.text("bytesBase64Encoded", picture.data)
+    json.text("mimeType", picture.mime)
+    json.close()
+}
+
+/// The pictures of Alibaba's newer models.
+priv fn Json.media(mut json: Json, first: Option<Picture>, last: Option<Picture>, references: [Picture]) {
+    if first is .None && last is .None && references.len() == 0 { return }
+    json.key("media")
+    json.out.push_byte('[')
+    if first is .Some(picture) { json.medium("first_frame", picture) }
+    if last is .Some(picture) { json.medium("last_frame", picture) }
+    for picture in references { json.medium("reference_image", picture) }
+    json.out.push_byte(']')
+}
+
+priv fn Json.medium(mut json: Json, kind: str, picture: Picture) {
+    json.item()
+    json.open()
+    json.text("type", kind)
+    json.picture("url", picture)
+    json.close()
+}
+
+priv fn Json.interaction_picture(mut json: Json, picture: Picture, with_data: bool) {
+    json.item()
+    json.out.push_str("{\"type\":\"image\"")
+    if with_data { json.text("data", picture.data) }
+    json.text("mime_type", picture.mime)
+    json.close()
+}
+
+priv fn Json.interaction_video(mut json: Json, url: str) {
+    json.item()
+    json.out.push_str("{\"type\":\"video\"")
+    json.text("uri", url)
+    json.close()
+}
+
+priv fn Json.end(move json: Json) -> Body {
+    json.out.push_byte('}')
+    gateway.value.settle(mut json.out, 0)
+    .Json(move json.out)
+}

@@ -1,0 +1,510 @@
+/// Everything after a video was created: its state, and its content in the three ways to ask for it (`videos.ts`):
+///
+///     GET /v1/videos/{id}                                 with a key
+///     GET /v1/videos/{id}/content                         with a key
+///     GET /v1/videos/logs/{log id}/content?token=         with a signed link, for clients
+///     GET /v1/video-assets/jobs/{id}/content?token=       with a signed link, for other services of the platform
+///
+/// The bytes of a provider pass on the ferry, see [[gateway.desk.pass_on]], so a download holds no thread.
+namespace gateway.videos_read
+
+@derive(Copy, Eq)
+pub enum What {
+    State,
+    Content,
+    LogContent,
+    AssetContent,
+}
+
+/// A path and the id in it, percent-encoded as it came.
+pub struct Asked {
+    pub what: What,
+    pub id: str,
+}
+
+/// Which of the four a path asks for.
+pub fn asked(path: str) -> Option<Asked> {
+    let parts = path.split("/")
+    // The path begins with a slash, so the first part is empty, and no other is.
+    if parts.len() < 4 || !parts[0].is_empty() || parts[1] != "v1" { return .None }
+    for i in 1..parts.len() { if parts[i].is_empty() { return .None } }
+    if parts[2] == "videos" {
+        if parts.len() == 4 { return .Some(Asked { what: .State, id: parts[3].clone() }) }
+        if parts.len() == 5 && parts[4] == "content" { return .Some(Asked { what: .Content, id: parts[3].clone() }) }
+        if parts.len() == 6 && parts[3] == "logs" && parts[5] == "content" { return .Some(Asked { what: .LogContent, id: parts[4].clone() }) }
+    }
+    if parts[2] == "video-assets" && parts.len() == 6 && parts[3] == "jobs" && parts[5] == "content" { return .Some(Asked { what: .AssetContent, id: parts[4].clone() }) }
+    .None
+}
+
+pub fn serve(mut d: gateway.desk.Desk, mut c: gateway.desk.Call)
+    needs { gateway.desk.Host }
+    fails { gateway.auth.Refusal, gateway.desk.Unavailable, gateway.desk.Rejected, gateway.desk.Left }
+{
+    let .Some(found) = asked(c.path) else { fail refuse(404, "Not Found") }
+    let id = std.text.from_utf8_lossy(gateway.url.percent_decoded(found.id))
+    match found.what {
+        .State => state(mut d, mut c, id)?,
+        .Content => content(mut d, mut c, id)?,
+        .LogContent => log_content(mut d, mut c, id)?,
+        .AssetContent => asset_content(mut d, mut c, id)?,
+    }
+}
+
+priv fn refuse(status: u16, message: str) -> gateway.auth.Refusal { gateway.auth.Refusal { status, message: message.clone() } }
+
+// Who is asking
+
+/// Hono drops the headers set before a handler that answers with a response of its own: what forbids caches to keep it, and
+/// those of the limits. It keeps them where `corsMiddleware` has touched the answer beforehand.
+priv fn as_bytes(d: gateway.desk.Desk, mut c: gateway.desk.Call) {
+    if !d.cfg.origins.is_empty() { return }
+    let kept = ""
+    for line in c.lines.split("\r\n") {
+        if line.is_empty() || line.starts_with("cache-control:") || line.starts_with("ratelimit") || line.starts_with("x-ratelimit-") { continue }
+        kept.push(line)
+        kept.push("\r\n")
+    }
+    c.lines = kept
+}
+
+/// `requireRequestContext`. An exhausted budget of the project does not stop who only reads: not `spends`.
+pub fn caller(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, spends: bool = false) -> (gateway.account.Key, gateway.svc_account.Payer)
+    needs { gateway.desk.Host }
+    fails { gateway.auth.Refusal, gateway.desk.Unavailable }
+{
+    let token = gateway.svc_account.extract_api_token(c)?
+    let .Some(key) = gateway.svc_account.find_api_key_by_token(mut d, token)? else {
+        fail refuse(401, "Unauthorized: Invalid LLMGateway API token. The token could not be found. Go to the LLMGateway 'API Keys' page to generate a new token.")
+    }
+    if key.status != "active" {
+        fail refuse(401, "Unauthorized: This LLMGateway API token is not active (it may be disabled or deleted). Go to the LLMGateway 'API Keys' page to generate a new token.")
+    }
+    if key.session is .None { let _ = gateway.svc_account.get_authenticated_read_access(mut d, mut c)? }
+    let payer = gateway.door.payer_of(mut d, c, key, spends)?
+    // Reading a video has no use for them, but TypeScript asks in the same place for all that is done with videos.
+    if gateway.svc_account.has_organization_enterprise_feature(d, payer.organization, "advanced_routing") { let _ = gateway.desk.rows(mut d, gateway.queries.routing_config(payer.project.id))? }
+    (key, payer)
+}
+
+// The job
+
+/// The rows of a job: from the cache for a moment, or fresh when that is switched off (`findVideoJobCached`).
+pub fn rows_of(mut d: gateway.desk.Desk, query: gateway.queries.Query) -> str
+    needs { gateway.desk.Host }
+    fails { gateway.desk.Unavailable, gateway.desk.Rejected }
+{
+    if query.ttl_seconds > 0 { gateway.desk.rows_text(mut d, query)? } else { gateway.desk.sql_text(mut d, query.sql, query.sent())? }
+}
+
+priv fn parse(mut rows: std.json.Doc, text: str) fails { gateway.desk.Unavailable } { rows.parse_into(text) catch { std.json.Bad { .. } => fail gateway.desk.Unavailable {} } }
+
+/// `requireVideoJobForProject`. The rows are the caller's to keep: the provider's answers in them can be large.
+pub fn job_for(mut d: gateway.desk.Desk, rows: std.json.Doc, key: gateway.account.Key, payer: gateway.svc_account.Payer) -> gateway.videos_job.Job
+    needs { gateway.desk.Host }
+    fails { gateway.auth.Refusal, gateway.desk.Unavailable }
+{
+    let .Some(job) = job_in(rows) else { fail refuse(404, "Video not found") }
+    let wallet: Option<str> = if key.session is .Some(session) { .Some(session.wallet_id.clone()) } else { key.end_customer_wallet_id.clone() }
+    if wallet is .Some(id) && !id.is_empty() && job.end_customer_wallet_id != wallet { fail refuse(404, "Video not found") }
+    // Policies of the organization do not lock anybody out of a video that exists; one of the key itself does.
+    if key.policy is .Some(_) {
+        let choice = gateway.svc_account.Choice { provider: job.used_provider.clone(), model: job.model.clone(), requested: .Some("${job.used_provider}/${job.used_model}") }
+        gateway.svc_account.assert_provider_compliant(mut d, payer.organization, payer.organization.id, key, choice)?
+    }
+    job
+}
+
+priv fn job_in(rows: std.json.Doc) -> Option<gateway.videos_job.Job> { if rows.root().at(0) is .Some(row) { gateway.videos_job.parse(row) } else { .None } }
+
+// The four answers
+
+priv fn state(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, id: str)
+    needs { gateway.desk.Host }
+    fails { gateway.auth.Refusal, gateway.desk.Unavailable, gateway.desk.Rejected }
+{
+    let (key, payer) = caller(mut d, mut c)?
+    let query = gateway.queries.video_job(payer.project.id, id, d.cfg.videos.source.cache_seconds)
+    let text = rows_of(mut d, query)?
+    let rows = std.json.Doc.new()
+    parse(mut rows, text)?
+    let job = job_for(mut d, rows, key, payer)?
+    let .Some(row) = rows.root().at(0) else { fail refuse(404, "Video not found") }
+    let url = gateway.videos_links.public_url(mut d, job, row, .None)
+    // A generated video that screening blocked is not offered for download.
+    if gateway.videos_screen.is_blocked(mut d, job)? { url = .None }
+    let out = std.bytes.Bytes.with_capacity(1_024)
+    gateway.videos_job.push_json(mut out, job, url)
+    gateway.desk.send_json(mut d, mut c, 200, out)
+}
+
+priv fn content(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, id: str)
+    needs { gateway.desk.Host }
+    fails { gateway.auth.Refusal, gateway.desk.Unavailable, gateway.desk.Rejected, gateway.desk.Left }
+{
+    let (key, payer) = caller(mut d, mut c)?
+    let query = gateway.queries.video_job(payer.project.id, id, d.cfg.videos.source.cache_seconds)
+    let text = rows_of(mut d, query)?
+    let rows = std.json.Doc.new()
+    parse(mut rows, text)?
+    let job = job_for(mut d, rows, key, payer)?
+    let .Some(row) = rows.root().at(0) else { fail refuse(404, "Video not found") }
+    gateway.videos_screen.before_serving(mut d, c, job, text)?
+    job_content(mut d, mut c, job, row)?
+}
+
+priv fn asset_content(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, id: str)
+    needs { gateway.desk.Host }
+    fails { gateway.auth.Refusal, gateway.desk.Unavailable, gateway.desk.Rejected, gateway.desk.Left }
+{
+    let token = first_token(c.query) ?? ""
+    let secret = link_secret(d, token)?
+    if token.is_empty() || !gateway.videos_tokens.opens_job(token, id, secret, d.cfg.hash_secrets, gateway.desk.now_ms(d)) { fail bad_link() }
+    let text = gateway.desk.sql_text(mut d, gateway.queries.VIDEO_JOB_BY_ID_SQL, [.Text(id.clone()), .Int(1)])?
+    let rows = std.json.Doc.new()
+    parse(mut rows, text)?
+    let .Some(job) = job_in(rows) else { fail unavailable() }
+    let .Some(row) = rows.root().at(0) else { fail unavailable() }
+    gateway.videos_screen.before_serving(mut d, c, job, text)?
+    job_content(mut d, mut c, job, row)?
+}
+
+priv fn log_content(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, log_id: str)
+    needs { gateway.desk.Host }
+    fails { gateway.auth.Refusal, gateway.desk.Unavailable, gateway.desk.Rejected, gateway.desk.Left }
+{
+    let tokens = tokens_in(c.query)
+    if tokens.len() > 1 {
+        gateway.desk.send_json(mut d, mut c, 400, issue("{\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"token\"\n    ],\n    \"message\": \"Invalid input: expected string, received array\"\n  }"))
+        return
+    }
+    let token = tokens.get_cloned(0) ?? ""
+    if token.is_empty() && tokens.len() == 1 {
+        gateway.desk.send_json(mut d, mut c, 400, issue("{\n    \"origin\": \"string\",\n    \"code\": \"too_small\",\n    \"minimum\": 1,\n    \"inclusive\": true,\n    \"path\": [\n      \"token\"\n    ],\n    \"message\": \"Too small: expected string to have >=1 characters\"\n  }"))
+        return
+    }
+    let secret = link_secret(d, token)?
+    if token.is_empty() || !gateway.videos_tokens.opens_log(token, log_id, secret, gateway.desk.now_ms(d)) { fail bad_link() }
+    let query = gateway.queries.video_job_by_log(log_id, d.cfg.videos.source.cache_seconds)
+    let text = rows_of(mut d, query)?
+    let rows = std.json.Doc.new()
+    parse(mut rows, text)?
+    let .Some(job) = job_in(rows) else { fail unavailable() }
+    let .Some(row) = rows.root().at(0) else { fail unavailable() }
+    gateway.videos_screen.before_serving(mut d, c, job, text)?
+    let count = Option<str>.Some(log_id.clone())
+    let terms = terms_of(d, c)
+    let source = source_url(mut d, log_id, row)
+    if source is .Some(url) {
+        let res = open_url(mut d, terms, url, range_headers(c))?
+        pass(mut d, mut c, move res, .None, count)?
+        return
+    }
+    if !(job.storage_uri ?? "").is_empty() {
+        let .Some(url) = gateway.videos_links.external_url(mut d, job) else { fail unavailable() }
+        if url.is_empty() { fail unavailable() }
+        let res = open_url(mut d, terms, url, range_headers(c))?
+        pass(mut d, mut c, move res, job.content_type, count)?
+        return
+    }
+    if gateway.videos_content.is_with_provider(row, job.used_provider) {
+        let res = open_at_provider(mut d, terms, job, row, range_headers(c))?
+        pass(mut d, mut c, move res, job.content_type, count)?
+        return
+    }
+    let .Some(video) = gateway.videos_content.inline_of(row) else { fail unavailable() }
+    mark_downloaded(mut d, log_id)?
+    send_inline(mut d, mut c, video)?
+}
+
+/// What zod says about the query, as `@hono/zod-openapi` answers it.
+priv fn issue(one: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"success\":false,\"error\":{\"name\":\"ZodError\",\"message\":")
+    gateway.js.push_str(mut out, "[\n  $one\n]")
+    out.push_str("}}")
+    out
+}
+
+priv fn tokens_in(query: str) -> Vec<str> {
+    let found: Vec<str> = []
+    if query.is_empty() { return found }
+    for pair in gateway.url.form_pairs(query[1..].clone()) { if pair.0 == "token" { found.push(pair.1.clone()) } }
+    found
+}
+
+priv fn first_token(query: str) -> Option<str> { tokens_in(query).get_cloned(0) }
+
+/// The secret of links. Without one TypeScript cannot check a token and answers 500, if there is a token.
+priv fn link_secret(d: gateway.desk.Desk, token: str) -> str needs { gateway.desk.Host } fails { gateway.auth.Refusal } {
+    if d.cfg.videos.link_secret is .Some(secret) { return secret.clone() }
+    if token.split(".").len() != 3 { return "" }
+    fail gateway.desk.unexpected(d, "LLM_VIDEO_CONTENT_JWT_SECRET is required unless NODE_ENV is development or VIDEO_CONTENT_TOKEN_ALLOW_DEV is set")
+}
+
+priv fn bad_link() -> gateway.auth.Refusal { refuse(401, "Unauthorized: Invalid or expired video access token.") }
+
+priv fn unavailable() -> gateway.auth.Refusal { refuse(404, "Video content is not available") }
+
+// Where the bytes come from
+
+/// `streamVideoJobContent`.
+priv fn job_content(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, job: gateway.videos_job.Job, row: std.json.DocNode)
+    needs { gateway.desk.Host }
+    fails { gateway.auth.Refusal, gateway.desk.Unavailable, gateway.desk.Rejected }
+{
+    match move open_job(mut d, terms_of(d, c), job, row, range_headers(c))? {
+        .Answer(res) => pass(mut d, mut c, move res, job.content_type, job.log_id)?,
+        .Inline(video) => send_inline(mut d, mut c, video)?,
+    }
+}
+
+/// What stands for the bytes of a video.
+priv enum Opened {
+    Answer(gateway.desk.Response),
+    /// The provider's answer had it in it.
+    Inline(gateway.videos_content.Inline),
+}
+
+/// On whose behalf a video is asked for, and until when it has to be there.
+priv struct Terms {
+    trace: gateway.trace.Trace,
+    until_ns: u64 = std.u64.MAX,
+}
+
+priv fn terms_of(d: gateway.desk.Desk, c: gateway.desk.Call) -> Terms { Terms { trace: gateway.door.trace_of(d, c) } }
+
+priv fn open_job(mut d: gateway.desk.Desk, terms: Terms, job: gateway.videos_job.Job, row: std.json.DocNode, move headers: Vec<gateway.desk.Header>) -> Opened
+    needs { gateway.desk.Host }
+    fails { gateway.auth.Refusal, gateway.desk.Unavailable }
+{
+    if job.status != "completed" { fail refuse(409, "Video is not ready yet. Current status: ${job.status}") }
+    let content_url = job.content_url ?? ""
+    if content_url.is_empty() && (job.storage_uri ?? "").is_empty() {
+        if gateway.videos_content.is_with_provider(row, job.used_provider) { return .Answer(open_at_provider(mut d, terms, job, row, move headers)?) }
+    } else {
+        let url = if job.content_url is .Some(own) { own.clone() } else { gateway.videos_links.external_url(mut d, job) ?? "" }
+        if !url.is_empty() { return .Answer(open_url(mut d, terms, url, move headers)?) }
+    }
+    let .Some(video) = gateway.videos_content.inline_of(row) else { fail unavailable() }
+    .Inline(video)
+}
+
+/// The whole video of a finished job, given as its row, for those who hash or screen it. This is no download anybody counts.
+pub fn open_whole(mut d: gateway.desk.Desk, text: str, until_ns: u64, trace: gateway.trace.Trace) -> gateway.desk.Response needs { gateway.desk.Host } fails { gateway.media_hashes.NoVideo } {
+    let gone = gateway.media_hashes.NoVideo {}
+    let rows = std.json.Doc.new()
+    parse(mut rows, text) catch { gateway.desk.Unavailable {} => fail gone }
+    let .Some(job) = job_in(rows) else { fail gone }
+    let .Some(row) = rows.root().at(0) else { fail gone }
+    // Which key opens it is asked within the same time.
+    gateway.desk.hurry(mut d, std.u64.saturating_sub(until_ns, gateway.desk.now_ns(d)) / 1_000_000)
+    let opened: Option<Opened> = try open_job(mut d, Terms { trace: trace.clone(), until_ns }, job, row, [])
+    let is_in_time = gateway.desk.in_time(mut d)
+    match move opened {
+        .Some(.Answer(res)) => {
+            let answer = res
+            if !is_in_time || !answer.ok() || answer.status is 204 | 205 {
+                gateway.desk.abandon(mut d, mut answer)
+                fail gone
+            }
+            if answer.header("content-type") is .None { answer.headers.push(gateway.desk.Header { name: "content-type", value: job.content_type ?? "video/mp4" }) }
+            answer
+        },
+        .Some(.Inline(video)) => gateway.desk.made_of(std.bytes.Bytes.from_vec(gateway.js.from_base64(video.data)), video.content_type),
+        .None => fail gone,
+    }
+}
+
+/// How long the address of a video is remembered.
+priv const SOURCE_SECONDS: str = "604800"
+
+/// `getVideoSourceUrlFromCacheOrJob`.
+priv fn source_url(mut d: gateway.desk.Desk, log_id: str, row: std.json.DocNode) -> Option<str> needs { gateway.desk.Host } {
+    let key = "video:proxy:source:$log_id"
+    let known = try gateway.desk.redis(mut d, ["get", key.clone()])
+    if known is .Ok(reply) && reply.text() is .Some(url) && !url.is_empty() { return .Some(url) }
+    if known is .Err(_) { gateway.desk.tell(d, gateway.journal.warn("Failed to read video proxy source URL from cache").text("logId", log_id).text("error", gateway.desk.REDIS_AWAY)) }
+    let found = gateway.videos_content.answered_url(row)?
+    if found.is_empty() { return .None }
+    if (try gateway.desk.redis(mut d, ["set", key, found.clone(), "EX", SOURCE_SECONDS])).is_err() { gateway.desk.tell(d, gateway.journal.warn("Failed to cache video proxy source URL").text("logId", log_id).text("error", gateway.desk.REDIS_AWAY)) }
+    .Some(found)
+}
+
+/// `videoRangeHeaders`.
+priv fn range_headers(c: gateway.desk.Call) -> Vec<gateway.desk.Header> {
+    let range = gateway.svc_account.header(c, "range") ?? ""
+    if range.is_empty() { return [] }
+    let condition = gateway.svc_account.header(c, "if-range") ?? ""
+    let headers = [gateway.desk.Header { name: "Range", value: range }]
+    if !condition.is_empty() { headers.push(gateway.desk.Header { name: "If-Range", value: condition }) }
+    headers
+}
+
+priv fn unreached() -> gateway.auth.Refusal { refuse(502, "Failed to fetch video content") }
+
+/// Asks for a video, or for where it is. A redirect of an address a provider has given out counts as no answer. Nobody
+/// waits for the client here: TypeScript goes on without it as well, and the download counts.
+priv fn ask(mut d: gateway.desk.Desk, terms: Terms, url: str, move headers: Vec<gateway.desk.Header>, guard: gateway.desk.Guard, is_issued: bool, most_bytes: Option<u64> = .None) -> gateway.desk.Response
+    needs { gateway.desk.Host }
+    fails { gateway.auth.Refusal }
+{
+    let patience = d.cfg.videos.source.idle_ms
+    let request = gateway.desk.Request { url: url.clone(), headers, guard, redirects: .Shown, trace: .Some(terms.trace.clone()), head_ms: .Some(patience), idle_ms: .Some(patience), most_bytes, heeds_client: false }
+    if terms.until_ns != std.u64.MAX { request.total_ms = .Some(std.u64.saturating_sub(terms.until_ns, gateway.desk.now_ns(d)) / 1_000_000) }
+    let res = gateway.desk.fetch(mut d, move request) catch {
+        gateway.desk.Failed { cause, peer, refused, .. } => {
+            gateway.desk.tell(d, gateway.journal.warn("Failed to fetch video content").text("error", refused ?? gateway.failure.unconnected(cause, peer).text))
+            fail unreached()
+        },
+        gateway.desk.Left {} => fail unreached(),
+    }
+    if res.status == 407 || (is_issued && gateway.retry.is_redirect(res.status.to_u64())) {
+        let why = if res.status == 407 { "fetch failed" } else { "URL redirects are not allowed for security reasons. Use the final URL directly." }
+        gateway.desk.tell(d, gateway.journal.warn("Failed to fetch video content").text("error", why))
+        gateway.desk.abandon(mut d, mut res)
+        fail unreached()
+    }
+    res
+}
+
+/// `fetchProviderIssuedUrl`: an address a provider has given out, which gets none of our keys.
+priv fn open_url(mut d: gateway.desk.Desk, terms: Terms, url: str, move headers: Vec<gateway.desk.Header>) -> gateway.desk.Response
+    needs { gateway.desk.Host }
+    fails { gateway.auth.Refusal }
+{
+    let is_guarded = d.cfg.videos.source.guards
+    let .Some(place) = gateway.url.parse(url) else { fail unreached() }
+    if is_guarded && !gateway.video_source.may_open(place) { fail unreached() }
+    ask(mut d, terms, place.href(), move headers, if is_guarded { .Content } else { .Provider }, true)?
+}
+
+/// `joinUrl`. TypeScript answers 500 when the base is no URL.
+priv fn joined(base: str, path: str) -> str fails { gateway.auth.Refusal } {
+    let .Some(root) = gateway.url.parse(if base.ends_with("/") { base.clone() } else { "$base/" }) else { fail gateway.refuse.unexpected() }
+    let folder = root.path.clone()
+    let end = folder.len()
+    while end > 0 && folder.byte(end - 1) != '/' { end -= 1 }
+    let .Some(whole) = gateway.url.parse("${root.origin()}${folder[..end]}$path") else { fail gateway.refuse.unexpected() }
+    whole.href()
+}
+
+/// `streamDirectUpstreamVideoContent`: the provider hands the video out to who has the key that made it.
+priv fn open_at_provider(mut d: gateway.desk.Desk, terms: Terms, job: gateway.videos_job.Job, row: std.json.DocNode, move range: Vec<gateway.desk.Header>) -> gateway.desk.Response
+    needs { gateway.desk.Host }
+    fails { gateway.auth.Refusal, gateway.desk.Unavailable }
+{
+    let access = gateway.videos_access.access_of(mut d, job, row)?
+    let guard: gateway.desk.Guard = if access.is_own && d.cfg.videos.source.guards { .Tenant } else { .Provider }
+    let headers: Vec<gateway.desk.Header> = []
+    if !job.request_id.is_empty() { headers.push(gateway.desk.Header { name: "x-request-id", value: job.request_id.clone() }) }
+    if gateway.videos_content.file_name(row, job.used_provider) is .Some(file) {
+        for header in move range { headers.push(header) }
+        headers.push(gateway.desk.Header { name: "x-goog-api-key", value: access.token.clone() })
+        return ask(mut d, terms, joined(access.base_url, "v1beta/$file:download?alt=media")?, move headers, guard, false)?
+    }
+    headers.push(gateway.desk.Header { name: "Authorization", value: "Bearer ${access.token}" })
+    if job.used_provider == "minimax" {
+        let url = minimax_url(mut d, terms, access, row, move headers, guard)?
+        return open_url(mut d, terms, url, move range)?
+    }
+    for header in move range { headers.push(header) }
+    ask(mut d, terms, joined(access.base_url, "v1/videos/${job.upstream_id}/content")?, move headers, guard, false)?
+}
+
+/// MiniMax first says where the file is. That address is on another host, which gets no key.
+priv fn minimax_url(mut d: gateway.desk.Desk, terms: Terms, access: gateway.videos_access.Access, row: std.json.DocNode, move headers: Vec<gateway.desk.Header>, guard: gateway.desk.Guard) -> str
+    needs { gateway.desk.Host }
+    fails { gateway.auth.Refusal }
+{
+    let file = gateway.videos_content.minimax_file(row) ?? ""
+    if file.is_empty() { fail refuse(502, "MiniMax video response did not include a file_id for content") }
+    // Behind a key of its own it is the customer's host that answers, as long as it likes.
+    let most: Option<u64> = if access.is_own { .Some(d.cfg.stream_buffer()) } else { .None }
+    let res = ask(mut d, terms, joined(access.base_url, "v1/files/retrieve?file_id=$file")?, move headers, guard, false, most)?
+    if !res.ok() {
+        gateway.desk.abandon(mut d, mut res)
+        fail refuse(502, "Failed to retrieve MiniMax video download URL")
+    }
+    let text: str = gateway.desk.text(mut d, mut res) catch { _ => fail refuse(502, "Upstream connection terminated") }
+    let doc = std.json.Doc.parse(text) catch { std.json.Bad { .. } => fail gateway.refuse.unexpected() }
+    if doc.root().is_null() { fail gateway.refuse.unexpected() }
+    let missing = refuse(502, "MiniMax file retrieve response did not include a download_url")
+    let .Some(details) = doc.root().get("file") else { fail missing }
+    let .Some(url) = details.get("download_url") else { fail missing }
+    if url.is_null() || url.as_str() == .Some("") { fail missing }
+    // Anything but text is no address.
+    url.as_str() ?? ""
+}
+
+// The answer
+
+/// The provider's headers a client gets, next to the length as far as it holds for what goes out.
+priv const PASSED: [str; 5] = ["accept-ranges", "content-range", "content-type", "etag", "last-modified"]
+
+/// `videoProxyResponse`, and the download counts before the client hears of it.
+priv fn pass(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, move res: gateway.desk.Response, content_type: Option<str>, log_id: Option<str>)
+    needs { gateway.desk.Host }
+    fails { gateway.auth.Refusal, gateway.desk.Rejected }
+{
+    let answer = res
+    let status = answer.status
+    let is_good = answer.ok() && status != 204 && status != 205
+    if status != 416 && !is_good {
+        gateway.desk.abandon(mut d, mut answer)
+        fail refuse(502, "Failed to fetch video content from upstream provider")
+    }
+    let lines = if gateway.desk.length_of(answer) is .Some(n) { "content-length: $n\r\n" } else { "" }
+    for name in PASSED {
+        let value = all_of(answer, name)
+        if value is .Some(text) && (!text.is_empty() || name == "content-type") {
+            lines.push("$name: $text\r\n")
+        } else if name == "content-type" {
+            let .Some(kind) = gateway.videos_content.header_type(content_type ?? "video/mp4") else {
+                gateway.desk.abandon(mut d, mut answer)
+                fail gateway.refuse.unexpected()
+            }
+            lines.push("content-type: $kind\r\n")
+        }
+    }
+    let id = log_id ?? ""
+    if is_good && !id.is_empty() { mark_downloaded(mut d, id)? }
+    as_bytes(d, mut c)
+    gateway.desk.pass_on(mut d, mut c, move answer, status, lines)
+}
+
+/// `headers.get(name)`: several of one name are joined.
+priv fn all_of(res: gateway.desk.Response, name: str) -> Option<str> {
+    let found: Option<str> = .None
+    for header in res.headers {
+        if header.name != name { continue }
+        found = .Some(if found is .Some(before) { "$before, ${header.value}" } else { header.value.clone() })
+    }
+    found
+}
+
+/// `inlineVideoResponse`.
+priv fn send_inline(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, video: gateway.videos_content.Inline) needs { gateway.desk.Host } fails { gateway.auth.Refusal } {
+    let .Some(kind) = gateway.videos_content.header_type(video.content_type) else { fail gateway.refuse.unexpected() }
+    let bytes = gateway.js.from_base64(video.data)
+    let part = gateway.videos_content.part_of(bytes.len(), gateway.svc_account.header(c, "range"), gateway.svc_account.header(c, "if-range") is .Some(_))
+    let lines = gateway.videos_content.lines_of(part, bytes.len(), kind)
+    as_bytes(d, mut c)
+    if part.status == 416 {
+        // Without a body there is no word about its length either.
+        gateway.desk.start(mut d, mut c, 416, lines)
+        gateway.desk.finish(mut d, mut c)
+        return
+    }
+    lines.push("content-length: ${part.to - part.from}\r\n")
+    gateway.desk.send(mut d, mut c, part.status, "", bytes.view_of()[part.from..part.to], lines)
+}
+
+/// `markVideoDownloaded`. TypeScript answers 500 when Postgres is away, though the provider has answered.
+priv fn mark_downloaded(mut d: gateway.desk.Desk, log_id: str) needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.desk.Rejected } {
+    let now = gateway.desk.now_ms(d)
+    let _ = gateway.desk.execute(mut d, gateway.queries.COUNT_DOWNLOAD_SQL, gateway.queries.download_params(log_id, now)) catch {
+        gateway.desk.Unavailable {} => fail gateway.refuse.unexpected(),
+        refused => fail refused,
+    }
+}

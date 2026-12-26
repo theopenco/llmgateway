@@ -106,6 +106,12 @@ priv fn stand_in_at(text: [u8], at: u64) -> Option<u64> {
     .Some((text[at + 2] - 0xa0).to_u64() * 64 + (text[at + 3] - 0x80).to_u64())
 }
 
+/// The half a character stands in for.
+pub fn meant_by(code: u32) -> Option<u16> { if code >= 0x10d800 && code <= 0x10dfff { .Some((code - 0x100000).to_u16()) } else { .None } }
+
+/// The character that stands in for a half.
+pub fn stand_in_for(half: u32) -> u32 { half + 0x100000 }
+
 /// The UTF-16 length of a text with halves, each of which is one unit.
 pub fn len(text: [u8]) -> u64 {
     let units = gateway.js.utf16_len(text)
@@ -115,6 +121,77 @@ pub fn len(text: [u8]) -> u64 {
         at = std.bytes.find_byte(text, at + 1, text.len(), 0xf4)
     }
     units
+}
+
+/// `text.slice(0, units)` of a text with halves. A character that is cut in two leaves its first half.
+pub fn first_units(text: str, units: u64) -> str {
+    let bytes: [u8] = text
+    let used: u64 = 0
+    let at: u64 = 0
+    while at < bytes.len() && used < units {
+        let c = bytes[at]
+        let width: u64 = if c < 128 { 1 } else if c < 224 { 2 } else if c < 240 { 3 } else { 4 }
+        let size: u64 = if width == 4 && stand_in_at(bytes, at).is_none() { 2 } else { 1 }
+        if used + size > units {
+            let point = bytes[at..std.num.min(at + 4, bytes.len())]
+            let out = std.bytes.Bytes.with_capacity(at + 4)
+            out.push_bytes(bytes[..at])
+            if point.len() == 4 {
+                let code = ((point[0] & 7).to_u64() << 18) | ((point[1] & 63).to_u64() << 12) | ((point[2] & 63).to_u64() << 6)
+                push_stand_in(mut out, ((code - 0x10000) >> 10) & 0x3ff)
+            }
+            return out.into_str_lossy()
+        }
+        used += size
+        at += width
+    }
+    if at >= bytes.len() { text.clone() } else { text[..at].clone() }
+}
+
+/// `text.slice(-units)` of a text with halves. A character that is cut in two leaves its second half.
+pub fn last_units(text: str, units: u64) -> str {
+    let bytes: [u8] = text
+    let used: u64 = 0
+    let at = bytes.len()
+    while at > 0 && used < units {
+        let start = at - 1
+        while start > 0 && bytes[start] >= 128 && bytes[start] < 192 { start -= 1 }
+        let size: u64 = if at - start == 4 && stand_in_at(bytes, start).is_none() { 2 } else { 1 }
+        if used + size > units {
+            let out = std.bytes.Bytes.with_capacity(bytes.len() - at + 4)
+            let code = ((bytes[at - 2] & 15).to_u64() << 6) | (bytes[at - 1] & 63).to_u64()
+            push_stand_in(mut out, 0x400 + (code & 0x3ff))
+            out.push_bytes(bytes[at..])
+            return out.into_str_lossy()
+        }
+        used += size
+        at = start
+    }
+    if at == 0 { text.clone() } else { text[at..].clone() }
+}
+
+/// The text cut into its UTF-16 units, as JavaScript spreads one. A character of two units comes as its halves.
+pub fn units(text: str) -> Vec<str> {
+    let bytes: [u8] = text
+    let found: Vec<str> = []
+    let at: u64 = 0
+    while at < bytes.len() {
+        let c = bytes[at]
+        let width: u64 = if c < 128 { 1 } else if c < 224 { 2 } else if c < 240 { 3 } else { 4 }
+        let end = std.num.min(at + width, bytes.len())
+        if width == 4 && end == at + 4 && stand_in_at(bytes, at).is_none() {
+            let code = ((c & 7).to_u64() << 18) | ((bytes[at + 1] & 63).to_u64() << 12) | ((bytes[at + 2] & 63).to_u64() << 6) | (bytes[at + 3] & 63).to_u64()
+            for offset in [((code - 0x10000) >> 10) & 0x3ff, 0x400 + (code & 0x3ff)] {
+                let half = std.bytes.Bytes.with_capacity(4)
+                push_stand_in(mut half, offset)
+                found.push(half.into_str_lossy())
+            }
+        } else {
+            found.push(text[at..end].clone())
+        }
+        at = end
+    }
+    found
 }
 
 /// Writes the halves in the JSON behind `from` as JavaScript does, two that belong together as one character.

@@ -195,7 +195,7 @@ priv fn Scene.available(s: Scene, world: World, ids: [str]) -> Vec<str> {
 
 priv fn Scene.metrics(s: Scene, model: gateway.types.Model, list: [u64]) -> Vec<gateway.scores.Metrics> fails { std.Malformed } {
     let found = gateway.scores.metrics(s.rows("metrics"), model, list)?
-    if s.sticky || s.ask.prompt_tokens >= gateway.scores.CACHE_PROMPT_TOKENS {
+    if s.sticky || s.ask.config.caches(s.ask.prompt_tokens) {
         gateway.scores.add_project_usage(mut found, s.rows("usage"), model, list, gateway.scores.CACHE_MIX)
     }
     found
@@ -272,7 +272,8 @@ priv fn Scene.store(s: Scene, model: str) -> gateway.scores.Store {
 /// What the modules made of a request.
 pub enum Outcome {
     Refused { status: u16, message: str, retry_after: Option<i64> }
-    Deferred(str)
+    /// Not theirs to say, and why.
+    Unsettled(str)
     Routed(Routed)
 }
 
@@ -321,16 +322,17 @@ pub fn run(world: World, case: std.json.DocNode, nothing: std.json.DocNode) -> O
     let s = scene_of(case, nothing)?
     let name = text(case, "name")
     match gateway.names.resolve(world.catalogue, name, s.now_ms) {
-        .Refuse(refusal) => refused(refusal),
-        .Defer(why) => .Deferred("$why"),
-        .Auto(model) => run_auto(world, s, model)?,
+        .Refuse(refusal) | .NoRegion { refusal, .. } => refused(refusal),
+        .Stranger => .Unsettled("own provider"),
+        // The catalogue of these tests does not say how it is asked.
+        .Astray(_) => .Unsettled("region of others"),
+        .Auto(model) | .Smart(model) | .Route { model, .. } => run_auto(world, s, model)?,
         .Model(target) => {
             let pool = gateway.choose.Pool.of(target, s.now_ms)
             if s.mode != .ApiKeys { pool.keep_covered(s.owners(false), { mapping => covers(world, mapping) }) }
             let provider = target.provider
             match s.access(world, target.model, pool.mappings, provider, target.alias) {
                 .Denied(reason) => return refused(gateway.iam.refusal(reason)),
-                .Defer(why) => return .Deferred(why.clone()),
                 .Allowed(providers) => pool.allow(providers),
             }
             if case.get("restriction") is .Some(rule) { pool.restrict(rule) }
@@ -342,14 +344,14 @@ pub fn run(world: World, case: std.json.DocNode, nothing: std.json.DocNode) -> O
 /// A request that named a provider.
 priv fn run_pinned(world: World, s: Scene, model: gateway.types.Model, mut pool: gateway.choose.Pool) -> Outcome fails { std.Malformed, std.json.Bad } {
     let id: str = model.id.clone()
-    let .Some(named) = pool.provider else { return .Deferred("no provider") }
+    let .Some(named) = pool.provider else { return .Unsettled("no provider") }
     let requested: str = named.clone()
     let draws = gateway.scores.Draws { seed: count(s.case, "seed") ?? 0 }
     let terms = s.terms(model)?
     let session = s.pin("session", model.id)
     let lock = s.lock(requested)
     let candidates = gateway.choose.pinned_candidates(pool, s.needs, lock)
-    if candidates.is_empty() { return .Deferred("no key for the region") }
+    if candidates.is_empty() { return .Unsettled("no key for the region") }
     let used = candidates[0]
     if candidates.len() > 1 {
         let known = s.metrics(model, candidates)?
@@ -408,7 +410,7 @@ priv fn run_pinned(world: World, s: Scene, model: gateway.types.Model, mut pool:
         let shown = gateway.choose.listed(pool, used, s.needs, lock)
         trace = .Some(gateway.choose.describe(pool, used, shown, s.metrics(model, shown)?, terms, s.ask, lock, mut draws))
     }
-    let .Some(made) = trace else { return .Deferred("no trace") }
+    let .Some(made) = trace else { return .Unsettled("no trace") }
     finish(s, model, used, move made, .Some(requested), rerouted)
 }
 
@@ -421,7 +423,7 @@ priv fn finish(
     requested: Option<str>,
     rerouted: bool,
 ) -> Outcome {
-    let .Some(mapping) = model.providers.get_view(used) else { return .Deferred("no deployment") }
+    let .Some(mapping) = model.providers.get_view(used) else { return .Unsettled("no deployment") }
     let caps = s.peek(model.id, [mapping.provider_id.clone()])
     let in_session = if s.pin("session", model.id) is .Some(pin) { pin.provider == mapping.provider_id } else { false }
     if caps[0].is_limited() {
@@ -523,7 +525,6 @@ priv struct Option_ {
 priv fn run_auto(world: World, s: Scene, pseudo: gateway.types.Model) -> Outcome fails { std.Malformed, std.json.Bad } {
     match s.access(world, pseudo, [0], .Some("llmgateway"), .None) {
         .Denied(reason) => return refused(gateway.iam.refusal(reason)),
-        .Defer(why) => return .Deferred(why.clone()),
         .Allowed(_) => {},
     }
     let draws = gateway.scores.Draws { seed: count(s.case, "seed") ?? 0 }
@@ -537,12 +538,11 @@ priv fn run_auto(world: World, s: Scene, pseudo: gateway.types.Model) -> Outcome
         if s.mode is .Credits { pool.keep_covered([], { mapping => covers(world, mapping) }) }
         match s.access(world, model, listed, .None, .None) {
             .Denied(_) => {},
-            .Defer(why) => return .Deferred(why.clone()),
             .Allowed(providers) => pool.allow(providers),
         }
         let left = gateway.choose.Leftovers {}
         let ids = gateway.choose.providers_of(model, pool.expanded)
-        let fit = gateway.choose.auto_candidates(pool, s.needs, s.available(world, ids), s.locks(), context, s.case.get("restriction"), mut left)
+        let fit = gateway.choose.auto_candidates(pool, s.needs, s.available(world, ids), s.locks(), context, s.case.get("restriction"), .None, mut left)
         let caps = s.peek(model.id, gateway.choose.distinct_providers(model, fit))
         let session = s.pin("session", model.id)
         let session_provider: Option<str> = if session is .Some(pin) { .Some(pin.provider.clone()) } else { .None }
@@ -562,20 +562,19 @@ priv fn run_auto(world: World, s: Scene, pseudo: gateway.types.Model) -> Outcome
     }
     let .Some(chosen) = best else {
         if blocked is .Some(outcome) { return outcome.clone() }
-        let .Some((i, used)) = gateway.choose.auto_fallback(world.catalogue) else { return .Deferred("no fallback") }
+        let .Some((i, used)) = gateway.choose.auto_fallback(world.catalogue) else { return .Unsettled("no fallback") }
         let model = world.catalogue.models[i]
         let pool = gateway.choose.Pool.unnamed(model, s.now_ms)
         let allowed: Vec<str> = []
         match s.access(world, model, pool.everything, .None, .None) {
             .Denied(reason) => return refused(gateway.iam.refusal(reason)),
-            .Defer(why) => return .Deferred(why.clone()),
             .Allowed(providers) => { allowed = providers.clone() },
         }
         if s.case.get("restriction") is .Some(rule) && !gateway.iam.restriction_allows(rule, model.providers[used].provider_id, model.id) {
             return refused(gateway.iam.refusal(gateway.iam.restricted(model.providers[used].provider_id, model.id)))
         }
-        let sampled = (s.sticky || s.ask.prompt_tokens >= gateway.scores.CACHE_PROMPT_TOKENS) && gateway.scores.has_usage(s.rows("usage"), model)
-        let trace = gateway.choose.describe_fallback(pool, allowed, s.case.get("restriction"), used, sampled, s.ask, mut draws)
+        let sampled = (s.sticky || s.ask.config.caches(s.ask.prompt_tokens)) && gateway.scores.has_usage(s.rows("usage"), model)
+        let trace = gateway.choose.describe_fallback(pool, "llmgateway", allowed, s.case.get("restriction"), used, sampled, s.ask, mut draws)
         return with_effort(s, model, pool.mappings, used, finish(s, model, used, trace, .None, false))
     }
     let model = world.catalogue.models[chosen.model]
@@ -583,7 +582,7 @@ priv fn run_auto(world: World, s: Scene, pseudo: gateway.types.Model) -> Outcome
     let terms = s.terms(model)?
     let metrics = s.metrics(model, chosen.candidates)?
     let locations = gateway.choose.best_locations(model, chosen.candidates, chosen.candidates, metrics, terms, s.ask, mut draws)
-    let .Some(picked) = gateway.scores.select(model, chosen.candidates, locations, metrics, terms, s.ask, s.store(model.id), mut draws) else { return .Deferred("nothing scored") }
+    let .Some(picked) = gateway.scores.select(model, chosen.candidates, locations, metrics, terms, s.ask, s.store(model.id), mut draws) else { return .Unsettled("nothing scored") }
     let used = picked.at
     let reason = picked.reason
     let trace = gateway.choose.Trace.of(pool, picked, used, reason, chosen.left.filtered)
@@ -656,14 +655,14 @@ priv fn compare(world: World, case: std.json.DocNode, nothing: std.json.DocNode)
                 let same = status.to_u64() == (count(case, "status") ?? 0) && ours == message && (if retry_after is .Some(n) { "$n" } else { "" }) == (wait ?? "")
                 if same { .Some("") } else { .Some("refused $status $ours") }
             },
-            .Deferred(why) => .Some("deferred $why"),
+            .Unsettled(why) => .Some("unsettled: $why"),
             .Routed(routed) => .Some("routed to ${routed.provider}"),
         }
     }
     match outcome {
         .Refused { status, message, .. } => .Some("refused $status $message"),
         // Without a key for the region TypeScript goes on with the model's id in place of its name upstream.
-        .Deferred(why) => if why == "no key for the region" { .None } else { .Some("deferred $why") },
+        .Unsettled(why) => if why == "no key for the region" { .None } else { .Some("unsettled: $why") },
         .Routed(routed) => {
             let want = std.json.Doc.parse(metadata)?
             let ours = render(mut routed.trace.clone(), want.root())
@@ -700,16 +699,15 @@ test "names mean what they mean to TypeScript" {
             checked += 1
             // The catalogue of this test has a few models only.
             match gateway.names.resolve(world.catalogue, input, (count(case, "nowMs") ?? 0).to_i64()) {
-                .Refuse(refusal) => {
+                .Refuse(refusal) | .NoRegion { refusal, .. } => {
                     assert refusal.message == text(case, "message")
                     assert refusal.status.to_u64() == (count(case, "status") ?? 0)
                 },
-                .Defer(why) => {
-                    if flag(case, "defers") || flag(case, "elsewhere") || why == .DynamicRoute || why == .GatewayModel || why == .NotText { continue }
-                    std.sys.Stdio.write_out("$input defers: $why\n")?
-                    assert false
-                },
+                .Stranger => assert flag(case, "defers"),
+                .Astray(_) => assert flag(case, "elsewhere"),
                 .Auto(_) => assert text(case, "model") == "auto",
+                .Route { name, .. } => assert input == "dynamic/$name",
+                .Smart(_) => assert text(case, "model") == "smart",
                 .Model(target) => {
                     assert target.model.id == text(case, "model")
                     let provider: view str = target.provider ?? ""
@@ -753,15 +751,15 @@ test "numbers round like decimal.js" {
 }
 
 test "addresses match ranges like ipaddr.js" {
-    assert gateway.iam.in_range("203.0.113.7", "203.0.113.0/24") == .Inside
-    assert gateway.iam.in_range("::ffff:203.0.113.7", "203.0.113.7/32") == .Inside
-    assert gateway.iam.in_range("203.0.113.7", "203.0.112.0/24") == .Outside
-    assert gateway.iam.in_range("203.0.113.7", "::/0") == .Outside
-    assert gateway.iam.in_range("2001:db8::1", "2001:db8::/32") == .Inside
-    assert gateway.iam.in_range("2001:db9::1", "2001:db8::/32") == .Outside
-    assert gateway.iam.in_range("203.0.113.7", "203.0.113.7") == .Outside
-    assert gateway.iam.in_range("nonsense!", "0.0.0.0/0") == .Outside
-    assert gateway.iam.in_range("010.0.0.1", "10.0.0.0/8") == .Unclear
+    assert gateway.iam.is_in_range("203.0.113.7", "203.0.113.0/24")
+    assert gateway.iam.is_in_range("::ffff:203.0.113.7", "203.0.113.7/32")
+    assert !gateway.iam.is_in_range("203.0.113.7", "203.0.112.0/24")
+    assert !gateway.iam.is_in_range("203.0.113.7", "::/0")
+    assert gateway.iam.is_in_range("2001:db8::1", "2001:db8::/32")
+    assert !gateway.iam.is_in_range("2001:db9::1", "2001:db8::/32")
+    assert !gateway.iam.is_in_range("203.0.113.7", "203.0.113.7")
+    assert !gateway.iam.is_in_range("nonsense!", "0.0.0.0/0")
+    assert gateway.iam.is_in_range("010.0.0.1", "8.0.0.0/8")
 }
 
 test "random requests are routed, refused and logged as TypeScript does" {

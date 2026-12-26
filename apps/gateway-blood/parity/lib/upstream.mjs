@@ -63,6 +63,8 @@ export class Upstream {
 			body: Buffer.alloc(0),
 			gatewayHungUp: false,
 			at: Date.now(),
+			/** How many were sent something before, not counting what was only fetched. */
+			nth: this.requests.filter(({ method }) => method !== "GET").length,
 		};
 		for (let i = 0; i < req.rawHeaders.length; i += 2) {
 			record.headers.push([req.rawHeaders[i], req.rawHeaders[i + 1]]);

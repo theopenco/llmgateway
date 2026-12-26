@@ -841,7 +841,6 @@ const oneUser = (content) => ({
 
 /** Request bodies the Blood path must not serve itself. */
 export const refusedRequests = [
-	["image", J(user([{ type: "image_url", image_url: { url: "x" } }]))],
 	["null content", J(user(null))],
 	["missing content", J(oneUser({}))],
 	["empty parts", J(user([]))],
@@ -849,13 +848,11 @@ export const refusedRequests = [
 	["messages missing", J({ model: ask.model })],
 	["model missing", J({ messages: ask.messages })],
 	["model number", J({ ...ask, model: 5 })],
-	["prompt model", J({ ...ask, model: "@prompt/x" })],
 	["name null", J(turns(["user", "x", { name: null }]))],
 	["stream null", J({ ...ask, stream: null })],
 	["stream text", J({ ...ask, stream: "true" })],
 	["temperature text", J({ ...ask, temperature: "1" })],
 	["temperature infinite", append('"temperature":1e400')],
-	["models", J({ ...ask, models: ["a"] })],
 	["duplicate model", append('"model":"openai/gpt-4o"')],
 	[
 		"duplicate role",

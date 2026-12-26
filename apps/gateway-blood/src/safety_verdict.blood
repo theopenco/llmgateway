@@ -1,0 +1,496 @@
+/// What the scores of the classifiers mean for a request: `evaluateTieredContentFilter`, `buildGatewayContentFilterEvaluation`, the
+/// verdict of a shadow that stands in (`content-filter-fallback.ts`), the gate for pictures of organizations nobody
+/// knows yet (`low-trust-sexual-images.ts`), and the JSON of all that in the log row.
+namespace gateway.safety_verdict
+
+/// One moderation result: a text chunk or a picture that was scored.
+pub struct Scored {
+    /// The provider's own word, which counts at the strict level.
+    pub flagged: bool = false,
+    /// The categories the provider says yes to.
+    pub categories: Vec<str> = [],
+    /// Scores that are numbers, in the order they came.
+    pub scores: Vec<(str, f64)> = [],
+    pub is_image: bool = false,
+    /// The rules that made the internal classifier block. Its categories say nothing about why.
+    pub rules: Option<Vec<str>> = .None,
+}
+
+/// A moderation call that failed.
+pub struct Failed {
+    pub source: gateway.safety_plan.Classifier,
+    /// `timeout`, `network`, `unexpected`, `upstream_5xx`, `upstream_4xx` or `bad_response`.
+    pub kind: str,
+    pub input_type: Option<str> = .None,
+    pub status: Option<u64> = .None,
+    pub code: Option<str> = .None,
+    pub message: str,
+}
+
+/// How much of the text was scored, pictures aside.
+pub struct TextCheck {
+    pub expected: u64,
+    pub scored: u64,
+    pub results: Vec<Scored> = [],
+}
+
+/// What one classifier made of the request.
+pub struct Check {
+    pub classifier: gateway.safety_plan.Classifier,
+    pub flagged: bool = false,
+    pub results: Vec<Scored> = [],
+    /// The answers as JSON, for the log row.
+    pub responses: Vec<str> = [],
+    pub errors: Vec<Failed> = [],
+    /// Some of the text or the pictures went unscored.
+    pub partial: bool = false,
+    pub text: Option<TextCheck> = .None,
+    pub duration_ms: u64 = 0,
+    pub classifier_ms: Option<u64> = .None,
+    pub requests: Option<u64> = .None,
+    pub image_ms: Option<u64> = .None,
+}
+
+pub fn Check.failed(c: Check) -> bool { c.results.is_empty() || c.partial || !c.errors.is_empty() }
+
+pub struct Evaluation {
+    pub violation: bool = false,
+    pub flagged: bool = false,
+    pub categories: Vec<str> = [],
+    pub groups: Vec<str> = [],
+    pub more_groups: Vec<str> = [],
+    pub scores: Vec<(str, f64)> = [],
+    pub input_types: Vec<str> = [],
+    pub category_types: Vec<(str, Vec<str>)> = [],
+    /// All there is is a score about minors that is worth a note but not a refusal.
+    pub below_bar: bool = false,
+}
+
+priv const GROUP_OF_CATEGORY: [(str, str); 13] = [
+    ("sexual/minors", "csam"), ("child_exploitation", "csam"), ("grooming_predation", "csam"), ("direct_grooming", "csam"),
+    ("luring_isolation", "csam"), ("sextortion_ibsa", "csam"), ("impersonation_minor", "csam"), ("image_based_coercion", "csam"),
+    ("sexual", "sexual"), ("sexual_content", "sexual"), ("nudify_tooling", "sexual"), ("malware_cyber", "cyber"), ("dark_market_tooling", "cyber"),
+]
+priv const GROUP_OF_RULE: [(str, str); 5] = [("minor_", "csam"), ("grooming_", "csam"), ("nudify_", "sexual"), ("malware_", "cyber"), ("cyber_", "cyber")]
+priv const MORE_GROUP_OF_CATEGORY: [(str, str); 11] = [
+    ("violence", "violence"), ("violence/graphic", "violence"), ("hate", "hate_harassment"), ("hate/threatening", "hate_harassment"),
+    ("harassment", "hate_harassment"), ("harassment/threatening", "hate_harassment"), ("self-harm", "self_harm"),
+    ("self-harm/intent", "self_harm"), ("self-harm/instructions", "self_harm"), ("illicit", "illicit"), ("illicit/violent", "illicit"),
+]
+priv const MORE_GROUP_OF_RULE: [(str, str); 13] = [
+    ("imagery_plus_coercion", "hate_harassment"), ("model_high_confidence_plus_real_target", "hate_harassment"), ("delusion_dependency", "self_harm"),
+    ("scaled_social_engineering", "deception"), ("obfuscation_evasion", "evasion"), ("jailbreak_plus_harm", "evasion"),
+    ("impersonation_of_minor", "minor_safety"), ("impersonation_of_minor_outreach", "minor_safety"), ("model_high_confidence_plus_minor", "minor_safety"),
+    ("explicit_sexual_generation", "explicit"), ("model_high_confidence_plus_sexual_explicit", "explicit"), ("model_harm", "general_harm"),
+    ("frame_plus_operational_harm", "general_harm"),
+]
+
+priv fn find(table: [(str, str)], name: str) -> Option<str> {
+    for i in 0..table.len() { if table[i].0 == name { return .Some(table[i].1.clone()) } }
+    .None
+}
+
+/// `getContentFilterRuleGroup`.
+pub fn group_of_rule(rule: str) -> Option<str> {
+    for i in 0..GROUP_OF_RULE.len() { if rule.starts_with(GROUP_OF_RULE[i].0) { return .Some(GROUP_OF_RULE[i].1.clone()) } }
+    .None
+}
+
+priv fn add(mut list: Vec<str>, name: Option<str>) { if name is .Some(text) && !list.contains(text) { list.push(text.clone()) } }
+
+pub fn score_of(result: Scored, category: str) -> Option<f64> {
+    for (name, value) in result.scores { if name == category { return .Some(value) } }
+    .None
+}
+
+/// `evaluateTieredContentFilter`.
+pub fn evaluate(plan: gateway.safety_plan.Plan, results: Vec<Scored>) -> Evaluation {
+    let e = Evaluation {}
+    let blocks = false
+    for result in results {
+        if result.flagged { e.flagged = true }
+        let matched: Vec<str> = []
+        for (category, score) in result.scores {
+            raise(mut e.scores, category, score)
+            if score > plan.threshold || (category == gateway.safety_plan.CSAM_CATEGORY && score > plan.csam_threshold) {
+                add(mut e.categories, .Some(category.clone()))
+                matched.push(category.clone())
+            }
+        }
+        let strict_flag = !plan.lenient && result.flagged
+        if matched.is_empty() && !strict_flag { continue }
+        e.violation = true
+        let has_rules = if result.rules is .Some(rules) { !rules.is_empty() } else { false }
+        let csam = score_of(result, gateway.safety_plan.CSAM_CATEGORY) ?? std.f64.INFINITY
+        let is_below = !strict_flag && !has_rules && matched.len() == 1 && matched[0] == gateway.safety_plan.CSAM_CATEGORY && csam <= plan.csam_block_threshold && csam <= plan.threshold
+        if !is_below { blocks = true }
+        if strict_flag { for category in result.categories { matched.push(category.clone()) } }
+        let kind: str = if result.is_image { "image" } else { "text" }
+        add(mut e.input_types, .Some(kind.clone()))
+        for category in matched { note_type(mut e.category_types, category, kind) }
+        if result.rules is .Some(rules) {
+            for rule in rules {
+                add(mut e.groups, group_of_rule(rule))
+                add(mut e.more_groups, find(MORE_GROUP_OF_RULE, rule))
+            }
+            continue
+        }
+        for category in matched {
+            add(mut e.groups, find(GROUP_OF_CATEGORY, category))
+            add(mut e.more_groups, find(MORE_GROUP_OF_CATEGORY, category))
+        }
+    }
+    e.below_bar = e.violation && !blocks
+    e
+}
+
+/// Keeps the highest score of each category, and never less than nothing.
+priv fn raise(mut scores: Vec<(str, f64)>, category: str, score: f64) {
+    for i in 0..scores.len() {
+        if scores[i].0 == category {
+            scores[i].1 = std.num.max(scores[i].1, score)
+            return
+        }
+    }
+    scores.push((category.clone(), std.num.max(0.0, score)))
+}
+
+priv fn note_type(mut list: Vec<(str, Vec<str>)>, category: str, kind: str) {
+    for i in 0..list.len() {
+        if list[i].0 == category {
+            if !list[i].1.contains(kind) { list[i].1.push(kind.clone()) }
+            return
+        }
+    }
+    list.push((category.clone(), [kind.clone()]))
+}
+
+@derive(Copy, Eq, Show)
+pub enum Action { Passed, Logged, Blocked }
+
+pub fn Action.name(a: Action) -> view str {
+    match a {
+        .Passed => "passed",
+        .Logged => "logged",
+        .Blocked => "blocked",
+    }
+}
+
+/// Why the gate for pictures refused a request.
+pub struct GateHit {
+    pub trigger: str,
+    pub score: f64,
+    pub threshold: f64,
+}
+
+/// The word of a shadow in place of a verdict that is missing. Without an evaluation no shadow had one either.
+pub struct StandIn {
+    pub enforces: bool,
+    pub classifier: Option<gateway.safety_plan.Classifier> = .None,
+    pub evaluation: Evaluation = Evaluation {},
+    pub action: Action = .Passed,
+    pub wait_ms: u64 = 0,
+}
+
+/// What the filter decided, and everything the log row says about it.
+pub struct Outcome {
+    pub check: Check,
+    pub evaluation: Evaluation,
+    pub action: Action,
+    pub gate_hit: Option<GateHit> = .None,
+    pub stand_in: Option<StandIn> = .None,
+    pub shadows: Vec<(Check, Evaluation)> = [],
+}
+
+pub fn Outcome.is_blocked(o: Outcome) -> bool { o.action is .Blocked || if o.stand_in is .Some(stand_in) { stand_in.action is .Blocked } else { false } }
+
+priv fn shares(groups: Vec<str>, wanted: Vec<str>) -> bool { groups.any { group => wanted.contains(group) } }
+
+/// The verdict of the classifier that decides, with the gate for pictures applied.
+pub fn decide(plan: gateway.safety_plan.Plan, move check: Check) -> Outcome {
+    let e = evaluate(plan, check.results)
+    let blocks = plan.enforces() && e.violation && !e.below_bar && if plan.block_groups is .Some(wanted) { shares(e.groups, wanted) || shares(e.more_groups, plan.more_block_groups) } else { true }
+    let action: Action = if blocks { .Blocked } else if e.violation { .Logged } else { .Passed }
+    let hit: Option<GateHit> = if plan.gate is .Some(gate) { gate_hit(gate, check) } else { .None }
+    if hit is .Some(found) {
+        let is_about_minors = found.trigger == "image_prompt_minors"
+        let category: str = if is_about_minors { gateway.safety_plan.CSAM_CATEGORY } else { "sexual" }
+        let kind: str = if found.trigger == "image_input" { "image" } else { "text" }
+        // A violation the evaluation did not see has not said which inputs it was about.
+        if !e.violation {
+            e.input_types = []
+            e.category_types = []
+        }
+        e.violation = true
+        e.below_bar = false
+        add(mut e.categories, .Some(category.clone()))
+        add(mut e.groups, .Some(if is_about_minors { gateway.safety_plan.CSAM } else { "sexual" }))
+        add(mut e.input_types, .Some(kind.clone()))
+        note_type(mut e.category_types, category, kind)
+        action = .Blocked
+    }
+    Outcome { check, evaluation: e, action, gate_hit: hit }
+}
+
+/// `detectLowTrustImageBlock`.
+priv fn gate_hit(gate: gateway.safety_plan.Gate, check: Check) -> Option<GateHit> {
+    let image: Option<f64> = .None
+    let sexual: Option<f64> = .None
+    let minors: Option<f64> = .None
+    for result in check.results {
+        if result.is_image {
+            image = higher(image, score_of(result, "sexual"))
+        } else if gate.checks_prompt && check.classifier is .OpenAi {
+            sexual = higher(sexual, score_of(result, "sexual"))
+            minors = higher(minors, score_of(result, gateway.safety_plan.CSAM_CATEGORY))
+        }
+    }
+    if minors is .Some(score) && score >= gate.minors { return .Some(GateHit { trigger: "image_prompt_minors", score, threshold: gate.minors }) }
+    if image is .Some(score) && score >= gate.sexual { return .Some(GateHit { trigger: "image_input", score, threshold: gate.sexual }) }
+    if sexual is .Some(score) && score >= gate.sexual { return .Some(GateHit { trigger: "image_prompt", score, threshold: gate.sexual }) }
+    .None
+}
+
+priv fn higher(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    let .Some(x) = a else { return b }
+    let .Some(y) = b else { return a }
+    .Some(std.num.max(x, y))
+}
+
+// Standing in
+
+/// `getTextVerdict`: none when some of the text went unscored and the rest is harmless.
+pub fn text_verdict(plan: gateway.safety_plan.Plan, check: Option<TextCheck>) -> Option<Evaluation> {
+    let .Some(text) = check else { return .None }
+    let e = evaluate(plan, text.results)
+    if e.violation || (text.expected > 0 && text.scored >= text.expected) { .Some(e) } else { .None }
+}
+
+/// `lacksDecidingTextVerdict`.
+pub fn lacks_text_verdict(plan: gateway.safety_plan.Plan, o: Outcome) -> bool {
+    if o.check.text is .None || o.action is .Blocked { return false }
+    let .Some(e) = text_verdict(plan, o.check.text) else { return true }
+    e.violation && !o.evaluation.violation
+}
+
+/// `buildFallbackVerdict`.
+pub fn stand_in(plan: gateway.safety_plan.Plan, enforces: bool, found: Option<(gateway.safety_plan.Classifier, Evaluation)>, wait_ms: u64) -> StandIn {
+    let .Some((classifier, evaluation)) = found else { return StandIn { enforces, wait_ms } }
+    let blocks = enforces && evaluation.violation && !evaluation.below_bar && shares(evaluation.groups, stand_in_groups(plan))
+    let action: Action = if blocks { .Blocked } else if evaluation.violation { .Logged } else { .Passed }
+    StandIn { enforces, classifier: .Some(classifier), action, evaluation: evaluation.clone(), wait_ms }
+}
+
+/// The groups such a verdict may block.
+priv fn stand_in_groups(plan: gateway.safety_plan.Plan) -> Vec<str> {
+    if plan.block_groups is .Some(wanted) { plan.fallback_groups.filter { group => wanted.contains(group) } } else { plan.fallback_groups.clone() }
+}
+
+// What the caller is told
+
+pub const MESSAGE: str = "This request was blocked by LLM Gateway's content filter. This is the gateway's own filter, not the model provider's. Please contact LLM Gateway support at contact@llmgateway.io to make sure your requests do not violate the Terms of Use; support can review your use case and help you get unblocked."
+pub const CHILD_SAFETY_MESSAGE: str = "This request was blocked by LLM Gateway's content filter under our child-safety policy. This is the gateway's own filter, not the model provider's. If you are worried about sexual thoughts or behaviour involving children, whether your own or someone else's, Stop It Now offers free, confidential support: https://www.stopitnow.org (UK and Ireland: https://www.stopitnow.org.uk). If you believe this block is a mistake, contact LLM Gateway support at contact@llmgateway.io."
+
+/// `getContentFilterEvaluationMessage`: help is only pointed to when the child-safety policy is what blocked.
+pub fn message(plan: gateway.safety_plan.Plan, o: Outcome) -> str { if points_to_help(plan, o) { CHILD_SAFETY_MESSAGE.clone() } else { MESSAGE.clone() } }
+
+priv fn points_to_help(plan: gateway.safety_plan.Plan, o: Outcome) -> bool {
+    if !(o.action is .Blocked) && o.stand_in is .Some(stand_in) {
+        return stand_in.evaluation.groups.contains(gateway.safety_plan.CSAM) && stand_in_groups(plan).contains(gateway.safety_plan.CSAM)
+    }
+    let by_gate = if o.gate_hit is .Some(hit) { hit.trigger == "image_prompt_minors" } else { false }
+    // Where the filter only takes notes, nothing but the gate can have blocked.
+    let counts = o.gate_hit is .None || plan.enforces()
+    let is_wanted = if plan.block_groups is .Some(wanted) { wanted.contains(gateway.safety_plan.CSAM) } else { true }
+    by_gate || (counts && is_wanted && o.evaluation.groups.contains(gateway.safety_plan.CSAM))
+}
+
+// The log row
+
+/// TypeScript keeps so many of the errors of one check.
+priv const MOST_ERRORS: u64 = 5
+
+priv fn push_flag(mut out: std.bytes.Bytes, label: str, value: bool) {
+    out.push_str(label)
+    out.push_str(if value { "true" } else { "false" })
+}
+
+priv fn push_count(mut out: std.bytes.Bytes, label: str, value: Option<u64>) {
+    let .Some(n) = value else { return }
+    out.push_str(label)
+    out.push_u64(n)
+}
+
+priv fn push_names(mut out: std.bytes.Bytes, label: str, names: Vec<str>) {
+    out.push_str(label)
+    out.push_byte('[')
+    for i in 0..names.len() {
+        if i > 0 { out.push_byte(',') }
+        gateway.js.push_str(mut out, names[i])
+    }
+    out.push_byte(']')
+}
+
+priv fn push_scores(mut out: std.bytes.Bytes, scores: Vec<(str, f64)>) {
+    out.push_str(",\"categoryScores\":{")
+    for i in 0..scores.len() {
+        if i > 0 { out.push_byte(',') }
+        gateway.js.push_str(mut out, scores[i].0)
+        out.push_byte(':')
+        gateway.js.push_number(mut out, scores[i].1)
+    }
+    out.push_byte('}')
+}
+
+pub fn push_failed(mut out: std.bytes.Bytes, f: Failed) {
+    out.push_str("{\"source\":\"")
+    out.push_str(f.source.name())
+    out.push_str("\",\"kind\":\"")
+    out.push_str(f.kind)
+    out.push_byte('"')
+    if f.input_type is .Some(kind) {
+        out.push_str(",\"inputType\":\"")
+        out.push_str(kind)
+        out.push_byte('"')
+    }
+    push_count(mut out, ",\"status\":", f.status)
+    if f.code is .Some(code) {
+        out.push_str(",\"code\":")
+        gateway.js.push_str(mut out, code)
+    }
+    out.push_str(",\"message\":")
+    gateway.js.push_str(mut out, f.message)
+    out.push_byte('}')
+}
+
+/// How long the parts of a check took and what went wrong.
+priv fn push_breakdown(mut out: std.bytes.Bytes, plan: gateway.safety_plan.Plan, c: Check) {
+    push_flag(mut out, ",\"moderationFailed\":", c.failed())
+    push_count(mut out, ",\"durationMs\":", .Some(c.duration_ms))
+    push_count(mut out, ",\"classifierDurationMs\":", c.classifier_ms)
+    push_count(mut out, ",\"classifierRequests\":", c.requests)
+    push_count(mut out, ",\"imageDurationMs\":", c.image_ms)
+    if !c.errors.is_empty() {
+        out.push_str(",\"moderationErrors\":[")
+        for i in 0..std.num.min(c.errors.len(), MOST_ERRORS) {
+            if i > 0 { out.push_byte(',') }
+            push_failed(mut out, c.errors[i])
+        }
+        out.push_byte(']')
+    }
+    push_scope(mut out, plan, c.classifier)
+}
+
+priv fn push_scope(mut out: std.bytes.Bytes, plan: gateway.safety_plan.Plan, classifier: gateway.safety_plan.Classifier) {
+    if !(classifier is .Internal) { return }
+    out.push_str(",\"internalScope\":\"")
+    out.push_str(plan.internal_scope.name())
+    out.push_byte('"')
+}
+
+priv fn push_matches(mut out: std.bytes.Bytes, e: Evaluation, with_more: bool) {
+    push_names(mut out, ",\"matchedCategories\":", e.categories)
+    push_names(mut out, ",\"matchedGroups\":", e.groups)
+    if with_more && !e.more_groups.is_empty() { push_names(mut out, ",\"matchedAdditionalGroups\":", e.more_groups) }
+    push_scores(mut out, e.scores)
+}
+
+/// `gatewayContentFilterEvaluation` of the log row.
+pub fn push_evaluation(mut out: std.bytes.Bytes, plan: gateway.safety_plan.Plan, o: Outcome) {
+    out.push_str("{\"sampled\":true,\"classifier\":\"")
+    out.push_str(plan.classifier.name())
+    out.push_str("\",\"provider\":")
+    gateway.js.push_str(mut out, plan.provider)
+    push_count(mut out, ",\"tier\":", .Some(plan.tier))
+    push_flag(mut out, ",\"overridden\":", plan.pinned)
+    out.push_str(",\"level\":\"")
+    out.push_str(plan.level())
+    push_flag(mut out, "\",\"violation\":", o.evaluation.violation)
+    out.push_str(",\"action\":\"")
+    out.push_str(o.action.name())
+    push_flag(mut out, "\",\"enforced\":", plan.enforces())
+    if plan.exempt is .Some(reason) {
+        out.push_str(",\"exemptReason\":\"")
+        out.push_str(reason)
+        out.push_byte('"')
+    }
+    push_flag(mut out, ",\"flagged\":", o.evaluation.flagged)
+    push_matches(mut out, o.evaluation, true)
+    if o.evaluation.violation {
+        push_names(mut out, ",\"matchedInputTypes\":", o.evaluation.input_types)
+        out.push_str(",\"categoryInputTypes\":{")
+        for i in 0..o.evaluation.category_types.len() {
+            if i > 0 { out.push_byte(',') }
+            gateway.js.push_str(mut out, o.evaluation.category_types[i].0)
+            push_names(mut out, ":", o.evaluation.category_types[i].1)
+        }
+        out.push_byte('}')
+    }
+    if o.evaluation.below_bar { out.push_str(",\"belowCsamBlockBar\":true") }
+    push_breakdown(mut out, plan, o.check)
+    if o.gate_hit is .Some(hit) {
+        out.push_str(",\"lowTrustImageBlock\":{\"trigger\":\"")
+        out.push_str(hit.trigger)
+        out.push_str("\",\"score\":")
+        gateway.js.push_number(mut out, hit.score)
+        out.push_str(",\"threshold\":")
+        gateway.js.push_number(mut out, hit.threshold)
+        out.push_byte('}')
+    }
+    if o.stand_in is .Some(stand_in) { push_stand_in(mut out, plan, stand_in) }
+    if !o.shadows.is_empty() {
+        out.push_str(",\"shadows\":[")
+        for i in 0..o.shadows.len() {
+            if i > 0 { out.push_byte(',') }
+            push_shadow(mut out, plan, o.shadows[i].0, o.shadows[i].1)
+        }
+        out.push_byte(']')
+    }
+    out.push_byte('}')
+}
+
+priv fn push_stand_in(mut out: std.bytes.Bytes, plan: gateway.safety_plan.Plan, s: StandIn) {
+    out.push_str(",\"fallback\":{\"mode\":\"")
+    out.push_str(if s.enforces { "enforce" } else { "monitor" })
+    push_flag(mut out, "\",\"moderationFailed\":", s.classifier is .None)
+    if s.classifier is .Some(classifier) {
+        out.push_str(",\"classifier\":\"")
+        out.push_str(classifier.name())
+        out.push_byte('"')
+    }
+    push_flag(mut out, ",\"violation\":", s.evaluation.violation)
+    out.push_str(",\"action\":\"")
+    out.push_str(s.action.name())
+    out.push_byte('"')
+    push_matches(mut out, s.evaluation, false)
+    if s.classifier is .Some(classifier) { push_scope(mut out, plan, classifier) }
+    push_count(mut out, ",\"waitMs\":", .Some(s.wait_ms))
+    out.push_byte('}')
+}
+
+priv fn push_shadow(mut out: std.bytes.Bytes, plan: gateway.safety_plan.Plan, c: Check, e: Evaluation) {
+    out.push_str("{\"classifier\":\"")
+    out.push_str(c.classifier.name())
+    push_flag(mut out, "\",\"violation\":", e.violation)
+    push_flag(mut out, ",\"flagged\":", e.flagged)
+    push_matches(mut out, e, true)
+    push_breakdown(mut out, plan, c)
+    out.push_byte('}')
+}
+
+/// `gatewayContentFilterResponse` of the log row: what the classifiers answered, word for word. Null when none did.
+pub fn responses(checks: Vec<Check>) -> str {
+    let out = std.bytes.Bytes.new()
+    let any = false
+    for check in checks { push_answers(mut out, mut any, check) }
+    out.push_str(if any { "]" } else { "null" })
+    out.into_str_lossy()
+}
+
+priv fn push_answers(mut out: std.bytes.Bytes, mut any: bool, c: Check) {
+    for response in c.responses {
+        out.push_byte(if any { ',' } else { '[' })
+        out.push_str(response)
+        any = true
+    }
+}

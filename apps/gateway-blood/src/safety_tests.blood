@@ -1,0 +1,485 @@
+/// The content filter against the compiled TypeScript, as golden/safety/generate.mjs recorded it in testdata/safety-*.json.
+namespace gateway.safety_tests
+
+priv struct Broken { what: str }
+
+priv fn golden(name: str) -> std.json.Doc needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let doc = std.json.Doc.new()
+    doc.parse_into_with(std.sys.Fs.read_text("testdata/safety-$name.json")?, std.json.ParseOptions { max_depth: 512 })?
+    doc
+}
+
+priv fn field(node: std.json.DocNode, key: str) -> std.json.DocNode from { node } fails { Broken } {
+    let .Some(found) = node.get(key) else { fail Broken { what: "missing $key" } }
+    found
+}
+
+priv fn item(node: std.json.DocNode, index: u64) -> std.json.DocNode from { node } fails { Broken } {
+    let .Some(found) = node.at(index) else { fail Broken { what: "missing $index" } }
+    found
+}
+
+priv fn text(node: std.json.DocNode, key: str) -> Option<str> { if node.get(key) is .Some(found) { found.as_str() } else { .None } }
+
+priv fn number(node: std.json.DocNode, key: str) -> Option<f64> { if node.get(key) is .Some(found) { found.as_f64() } else { .None } }
+
+priv fn whole(node: std.json.DocNode, key: str) -> Option<i64> { if number(node, key) is .Some(n) { .Some(n.to_i64()) } else { .None } }
+
+priv fn is_set(node: std.json.DocNode, key: str) -> bool { if node.get(key) is .Some(found) { found.as_bool() ?? false } else { false } }
+
+/// Whether two values are the same whatever the order of their fields.
+priv fn same(a: std.json.DocNode, b: std.json.DocNode) -> bool {
+    if a.is_object() && b.is_object() {
+        if a.len() != b.len() { return false }
+        let fields = a.fields()
+        while fields.next(a) is .Some(found) {
+            let .Some(other) = b.get(found.key_str()) else { return false }
+            if !same(found.value, other) { return false }
+        }
+        return true
+    }
+    if a.is_array() && b.is_array() {
+        if a.len() != b.len() { return false }
+        for i in 0..a.len() { if a.at(i) is .Some(x) && b.at(i) is .Some(y) && !same(x, y) { return false } }
+        return true
+    }
+    printed(a) == printed(b)
+}
+
+priv fn printed(node: std.json.DocNode) -> str {
+    let out = std.bytes.Bytes.new()
+    gateway.js.push_node(mut out, node)
+    out.into_str_lossy()
+}
+
+priv fn check_same(label: str, got: str, want: std.json.DocNode) needs { std.test.Asserts } fails { std.json.Bad } {
+    let doc = std.json.Doc.parse(got)?
+    if !same(doc.root(), want) { std.test.assert_eq_str(label, got, printed(want)) }
+}
+
+priv fn who(o: std.json.DocNode) -> gateway.safety_plan.Who {
+    gateway.safety_plan.Who {
+        enterprise: (text(o, "plan") ?? "") == "enterprise",
+        dev_pass: (text(o, "kind") ?? "") == "devpass",
+        created_at_ms: whole(o, "createdAt") ?? 0,
+        trust_pin: whole(o, "trustTierOverride"),
+        filter_pin: whole(o, "contentFilterTierOverride"),
+        log_only: is_set(o, "contentFilterLogOnly"),
+        exempt: is_set(o, "contentFilterExempt"),
+    }
+}
+
+/// The plan for one recorded situation, asked for without knowing the spend first.
+priv fn plan_of(given: std.json.DocNode, now_ms: i64) -> Option<gateway.safety_plan.Plan> fails { Broken } {
+    let hosted = is_set(given, "hosted")
+    let is_eu = is_set(given, "eu")
+    let settings = if is_eu { gateway.safety_plan.eu_settings(text(given, "stored"), hosted) } else { gateway.safety_plan.settings(text(given, "stored"), hosted) }
+    let images = field(given, "images")?
+    let kind = gateway.safety_plan.Images { sent: is_set(images, "hasImageInput"), generated: is_set(images, "generatesImages") }
+    let draws = field(given, "draws")?
+    let pair = (item(draws, 0)?.as_f64() ?? 0.0, item(draws, 1)?.as_f64() ?? 0.0)
+    let limits = gateway.limits.settings { _ => .None }
+    let bars = gateway.safety_plan.Thresholds {}
+    let person = who(field(given, "organization")?)
+    let first = gateway.safety_plan.decide(settings, person, "p1", kind, limits, bars, pair, .None, is_eu, now_ms)
+    let found = if first is .NeedsSpend { gateway.safety_plan.decide(settings, person, "p1", kind, limits, bars, pair, number(given, "spend"), is_eu, now_ms) } else { first }
+    match found {
+        .Run(plan) => .Some(plan.clone()),
+        _ => .None,
+    }
+}
+
+priv struct Line { out: std.bytes.Bytes }
+
+priv fn cell(mut line: Line) { line.out.push_byte(if line.out.len() == 0 { '[' } else { ',' }) }
+
+priv fn put(mut line: Line, value: Option<str>) {
+    cell(mut line)
+    if value is .Some(name) { gateway.js.push_str(mut line.out, name) } else { line.out.push_str("null") }
+}
+
+priv fn put_flag(mut line: Line, value: bool) {
+    cell(mut line)
+    line.out.push_str(if value { "true" } else { "false" })
+}
+
+priv fn put_number(mut line: Line, value: Option<f64>) {
+    cell(mut line)
+    if value is .Some(n) { gateway.js.push_number(mut line.out, n) } else { line.out.push_str("null") }
+}
+
+priv fn put_names(mut line: Line, value: Option<Vec<str>>) {
+    cell(mut line)
+    let .Some(names) = value else {
+        line.out.push_str("null")
+        return
+    }
+    line.out.push_byte('[')
+    for i in 0..names.len() {
+        if i > 0 { line.out.push_byte(',') }
+        gateway.js.push_str(mut line.out, names[i])
+    }
+    line.out.push_byte(']')
+}
+
+priv fn plan_line(p: gateway.safety_plan.Plan) -> str {
+    let line = Line { out: std.bytes.Bytes.new() }
+    put(mut line, .Some(p.provider.clone()))
+    put_number(mut line, .Some(p.tier.to_f64()))
+    put_flag(mut line, p.pinned)
+    put(mut line, .Some(p.level().to_owned()))
+    put(mut line, p.exempt.clone())
+    put_flag(mut line, p.enforces())
+    put(mut line, .Some(p.classifier.name().to_owned()))
+    let shadows: Vec<str> = []
+    for shadow in p.shadows { shadows.push(shadow.name().to_owned()) }
+    put_names(mut line, .Some(shadows))
+    let mode: Option<str> = if p.fallback is .Some(enforces) { .Some(if enforces { "enforce" } else { "monitor" }) } else { .None }
+    put(mut line, mode)
+    put_names(mut line, if p.fallback is .Some(_) { .Some(p.fallback_groups.clone()) } else { .None })
+    put(mut line, .Some(p.internal_scope.name().to_owned()))
+    put(mut line, .Some(p.openai_scope.name().to_owned()))
+    put_flag(mut line, p.moderate_images)
+    put_names(mut line, p.block_groups.clone())
+    put_names(mut line, .Some(p.more_block_groups.clone()))
+    put_number(mut line, .Some(p.csam_threshold))
+    put_number(mut line, .Some(p.csam_block_threshold))
+    put_flag(mut line, p.preserve)
+    put_names(mut line, .Some(p.preserve_groups.clone()))
+    put_flag(mut line, p.preserve_images)
+    put_number(mut line, .Some(p.preserve_images_minors))
+    put_flag(mut line, p.hash_preserved_images)
+    if p.gate is .Some(gate) {
+        put_number(mut line, .Some(gate.sexual))
+        put_number(mut line, .Some(gate.minors))
+        put_flag(mut line, gate.checks_prompt)
+    } else {
+        for _i in 0..3u64 { put(mut line, .None) }
+    }
+    put_flag(mut line, p.review.enabled)
+    put_flag(mut line, p.review.auto_suspend)
+    put_number(mut line, .Some(p.review.openai_minors))
+    put_number(mut line, .Some(p.review.min_hits))
+    line.out.push_byte(']')
+    line.out.into_str_lossy()
+}
+
+test "the filter plans what TypeScript plans" {
+    provide { std.sys.Host } {
+        let doc = golden("plans")?
+        let root = doc.root()
+        let now_ms = whole(root, "now") ?? 0
+        let plans = field(root, "plans")?
+        let looked_at: u64 = 0
+        for i in 0..plans.len() {
+            let one = item(plans, i)?
+            let got = if plan_of(one, now_ms)? is .Some(plan) { plan_line(plan) } else { "none" }
+            if got != "none" { looked_at += 1 }
+            std.test.assert_eq_str("plan $i: ${text(one, "stored") ?? "null"}", got, text(one, "plan") ?? "none")
+        }
+        assert looked_at > 100
+        let bars = field(root, "bars")?
+        for i in 0..bars.len() {
+            let bar = item(bars, i)?
+            let got = gateway.safety_plan.thresholds(item(bar, 0)?.as_str(), item(bar, 1)?.as_str())
+            std.test.assert_eq("strict $i", got.strict, item(bar, 2)?.as_f64() ?? -1.0)
+            std.test.assert_eq("lenient $i", got.lenient, item(bar, 3)?.as_f64() ?? -1.0)
+        }
+    }
+}
+
+priv fn classifier(name: str) -> gateway.safety_plan.Classifier { if name == "openai" { .OpenAi } else if name == "jev" { .Jev } else { .Internal } }
+
+priv fn scored(list: std.json.DocNode) -> Vec<gateway.safety_verdict.Scored> fails { Broken } {
+    let results: Vec<gateway.safety_verdict.Scored> = []
+    for i in 0..list.len() {
+        let one = item(list, i)?
+        let result = gateway.safety_calls.moderation_result(one, (text(one, "input_type") ?? "") == "image")
+        if one.get("rules") is .Some(rules) {
+            let names: Vec<str> = []
+            for r in 0..rules.len() { names.push(item(rules, r)?.as_str() ?? "") }
+            result.rules = .Some(names)
+        }
+        results.push(result)
+    }
+    results
+}
+
+priv fn count(node: std.json.DocNode, key: str) -> Option<u64> { if whole(node, key) is .Some(n) { .Some(n.to_u64()) } else { .None } }
+
+priv fn check_of(node: std.json.DocNode) -> gateway.safety_verdict.Check fails { Broken } {
+    let name = classifier(text(node, "classifier") ?? "")
+    let check = gateway.safety_verdict.Check {
+        classifier: name,
+        results: scored(field(node, "results")?)?,
+        partial: is_set(node, "partialModerationFailed"),
+        duration_ms: count(node, "durationMs") ?? 0,
+        classifier_ms: count(node, "classifierDurationMs"),
+        requests: count(node, "classifierRequests"),
+        image_ms: count(node, "imageDurationMs"),
+    }
+    for _i in 0..field(node, "errors")?.len() { check.errors.push(gateway.safety_calls.thrown(name, .None, true, .None, "fetch failed")) }
+    if node.get("textCheck") is .Some(seen) {
+        check.text = .Some(gateway.safety_verdict.TextCheck { expected: count(seen, "expected") ?? 0, scored: count(seen, "scored") ?? 0, results: scored(field(seen, "results")?)? })
+    }
+    check
+}
+
+test "scores mean what they mean in TypeScript" {
+    provide { std.sys.Host } {
+        let doc = golden("verdicts")?
+        let root = doc.root()
+        let now_ms = whole(root, "now") ?? 0
+        let verdicts = field(root, "verdicts")?
+        assert verdicts.len() > 100
+        for i in 0..verdicts.len() {
+            let one = item(verdicts, i)?
+            let .Some(plan) = plan_of(field(one, "given")?, now_ms)? else { fail Broken { what: "no plan for $i" } }
+            let checks = field(one, "checks")?
+            let outcome = gateway.safety_verdict.decide(plan, check_of(item(checks, 0)?)?)
+            let shadows: Vec<gateway.safety_verdict.Check> = []
+            for s in 1..checks.len() { shadows.push(check_of(item(checks, s)?)?) }
+            if plan.fallback is .Some(enforces) && gateway.safety_verdict.lacks_text_verdict(plan, outcome) {
+                let found: Option<(gateway.safety_plan.Classifier, gateway.safety_verdict.Evaluation)> = .None
+                for shadow in shadows {
+                    if found is .None && gateway.safety_verdict.text_verdict(plan, shadow.text) is .Some(evaluation) { found = .Some((shadow.classifier, evaluation)) }
+                }
+                outcome.stand_in = .Some(gateway.safety_verdict.stand_in(plan, enforces, found, 0))
+            }
+            std.test.assert_eq("blocked $i", outcome.is_blocked(), is_set(one, "blocked"))
+            std.test.assert_eq_str("message $i", gateway.safety_verdict.message(plan, outcome), text(one, "message") ?? "")
+            for shadow in shadows { outcome.shadows.push((shadow.clone(), gateway.safety_verdict.evaluate(plan, shadow.results))) }
+            let out = std.bytes.Bytes.new()
+            gateway.safety_verdict.push_evaluation(mut out, plan, outcome)
+            check_same("evaluation $i", out.into_str_lossy(), field(one, "evaluation")?)?
+        }
+    }
+}
+
+/// A conversation with its long texts written out.
+priv fn conversation(messages: std.json.DocNode) -> str fails { Broken } {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    for i in 0..messages.len() {
+        let message = item(messages, i)?
+        if i > 0 { out.push_byte(',') }
+        if message.get("content") is .Some(content) && content.get("repeat") is .Some(rule) {
+            out.push_str("{\"role\":")
+            gateway.js.push_str(mut out, text(message, "role") ?? "")
+            out.push_str(",\"content\":\"")
+            let unit = item(rule, 0)?.as_str() ?? ""
+            for _n in 0..(item(rule, 1)?.as_u64() ?? 0) { out.push_str(unit) }
+            out.push_str("\"}")
+        } else {
+            gateway.js.push_node(mut out, message)
+        }
+    }
+    out.push_byte(']')
+    out.into_str_lossy()
+}
+
+/// The first or last 20 UTF-16 units.
+priv fn edge(piece: str, at_end: bool) -> str {
+    let units = gateway.js.utf16_len(piece)
+    let from: u64 = if at_end { units - 20 } else { 0 }
+    let out = ""
+    let at: u64 = 0
+    for c in piece.chars() {
+        let wide: u64 = if c > 0xffff { 2 } else { 1 }
+        if at >= from && at + wide <= from + 20 { out.push(std.text.from_scalar(c)) } else if at < from + 20 && at + wide > from { out.push("\u{fffd}") }
+        at += wide
+    }
+    out
+}
+
+priv fn check_pieces(label: str, got: Vec<str>, want: std.json.DocNode) needs { std.test.Asserts } fails { Broken } {
+    std.test.assert_eq("$label count", got.len(), want.len())
+    for i in 0..std.num.min(got.len(), want.len()) {
+        let piece = item(want, i)?
+        if piece.as_str() is .Some(whole_text) {
+            std.test.assert_eq_str("$label $i", got[i].clone(), whole_text)
+            continue
+        }
+        std.test.assert_eq("$label $i length", got[i].len(), item(piece, 0)?.as_u64() ?? 0)
+        std.test.assert_eq_str("$label $i start", edge(got[i], false), item(piece, 1)?.as_str() ?? "")
+        std.test.assert_eq_str("$label $i end", edge(got[i], true), item(piece, 2)?.as_str() ?? "")
+    }
+}
+
+test "classifiers read what TypeScript gives them" {
+    provide { std.sys.Host } {
+        let doc = golden("checks")?
+        let readings = field(doc.root(), "readings")?
+        for i in 0..readings.len() {
+            let one = item(readings, i)?
+            let messages = std.json.Doc.parse(conversation(field(one, "messages")?)?)?
+            let internal = field(one, "internal")?
+            let openai = field(one, "openai")?
+            check_pieces("internal full $i", gateway.safety_text.internal_prompts(messages.root(), .Full), field(internal, "full")?)?
+            check_pieces("internal turn $i", gateway.safety_text.internal_prompts(messages.root(), .LatestTurn), field(internal, "latest_turn")?)?
+            check_pieces("openai full $i", gateway.safety_text.openai_chunks(messages.root(), .Full), field(openai, "full")?)?
+            check_pieces("openai turn $i", gateway.safety_text.openai_chunks(messages.root(), .LatestTurn), field(openai, "latest_turn")?)?
+            check_pieces("images $i", gateway.safety_text.images(messages.root()), field(one, "images")?)?
+        }
+        let request = field(doc.root(), "request")?
+        std.test.assert_eq_str("url", gateway.safety_calls.internal_url(.Some(" http://classifier.test// ")) ?? "", text(request, "url") ?? "")
+        std.test.assert_eq_str("body", gateway.safety_calls.internal_body("user: a \"b\"\u{1}é").into_str_lossy(), text(request, "body") ?? "")
+        assert gateway.safety_calls.internal_url(.None) is .None && gateway.safety_calls.internal_url(.Some("  ")) is .None
+    }
+}
+
+priv fn answer_of(node: std.json.DocNode) -> gateway.safety_calls.Answer {
+    if is_set(node, "late") { return .TimedOut }
+    if is_set(node, "refused") { return .Threw { is_network: true, code: .Some("ECONNREFUSED"), message: "fetch failed: Error: connect ECONNREFUSED 10.0.0.1:80 (code: ECONNREFUSED)" } }
+    if is_set(node, "odd") { return .Threw { is_network: false, code: .None, message: "odd" } }
+    .Got { status: count(node, "status") ?? 0, body: text(node, "body") ?? "" }
+}
+
+test "answers of the internal classifier are read like in TypeScript" {
+    provide { std.sys.Host } {
+        let doc = golden("checks")?
+        let checks = field(doc.root(), "checks")?
+        for i in 0..checks.len() {
+            let one = item(checks, i)?
+            let script = field(one, "answers")?
+            let answers: Vec<gateway.safety_calls.Answer> = []
+            let expired = false
+            for a in 0..script.len() {
+                answers.push(answer_of(item(script, a)?))
+                expired = expired || is_set(item(script, a)?, "late")
+            }
+            let got = gateway.safety_calls.internal_check(script.len(), answers, expired, is_set(one, "eu"))
+            let want = field(one, "found")?
+            std.test.assert_eq("flagged $i", got.flagged, is_set(want, "flagged"))
+            std.test.assert_eq("partial $i", got.partial, is_set(want, "partialModerationFailed"))
+            std.test.assert_eq("requests $i", got.requests ?? 0, count(want, "requestCount") ?? 0)
+            let seen = field(want, "textCheck")?
+            if got.text is .Some(check) {
+                std.test.assert_eq("expected $i", check.expected, count(seen, "expected") ?? 0)
+                std.test.assert_eq("scored $i", check.scored, count(seen, "scored") ?? 0)
+            }
+            std.test.assert_eq("results $i", got.results.len(), field(want, "results")?.len())
+            let errors = std.bytes.Bytes.new()
+            errors.push_byte('[')
+            for e in 0..got.errors.len() {
+                if e > 0 { errors.push_byte(',') }
+                gateway.safety_verdict.push_failed(mut errors, got.errors[e])
+            }
+            errors.push_byte(']')
+            check_same("errors $i", errors.into_str_lossy(), field(want, "errors")?)?
+            let shown = gateway.safety_verdict.responses([got.clone()])
+            check_same("responses $i", if shown == "null" { "[]" } else { shown }, field(want, "responses")?)?
+        }
+    }
+}
+
+test "the operator's filter is on for the same requests as in TypeScript, and finds the same keywords" {
+    provide { std.sys.Host } {
+        let doc = golden("env")?
+        for i in 0..doc.root().len() {
+            let one = item(doc.root(), i)?
+            let set = field(one, "env")?
+            let rules = gateway.safety_env.rules { name => text(set, name) }
+            let mode = text(one, "mode") ?? ""
+            std.test.assert_eq_str("mode $i", if rules is .Some(on) { if on.blocks { "enabled" } else { "monitor" } } else { "disabled" }, mode)
+            let .Some(on) = rules else { continue }
+            std.test.assert_eq_str("method $i", if on.classifier is .Some(classifier) { classifier.name().to_owned() } else { "keywords" }, text(one, "method") ?? "")
+            std.test.assert_eq("applies $i", on.covers(text(one, "model") ?? ""), is_set(one, "applies"))
+            std.test.assert_eq("finds $i", on.finds(field(one, "messages")?), is_set(one, "finds"))
+        }
+    }
+}
+
+test "a flagged request is kept and sealed as in TypeScript" {
+    provide { std.sys.Host } {
+        let doc = golden("flagged")?
+        let cases = field(doc.root(), "kept")?
+        for i in 0..cases.len() {
+            let one = item(cases, i)?
+            let messages = gateway.value.from_node(field(one, "messages")?)
+            let most: u64 = if number(one, "most") is .Some(n) { n.to_u64() } else { 1_048_576 }
+            let got = gateway.flagged.build(messages, most)
+            std.test.assert_eq_str("json $i", got.json, text(one, "json") ?? "")
+            std.test.assert_eq("cut $i", got.is_cut, is_set(one, "truncated"))
+            std.test.assert_eq("images $i", got.images, count(one, "images") ?? 0)
+        }
+        let seals = field(doc.root(), "seals")?
+        for i in 0..seals.len() {
+            let one = item(seals, i)?
+            let want = text(one, "sealed") ?? ""
+            let written: Vec<str> = []
+            for part in want.split(":") { written.push(part.clone()) }
+            let bytes = std.enc.base64_decode_vec(written[3], .UrlNoPad)?
+            let nonce: [u8; 12] = [0; 12]
+            for n in 0u64..12 { nonce[n] = bytes[n] }
+            std.test.assert_eq_str("seal $i", gateway.flagged.seal(text(one, "plain") ?? "", text(one, "row") ?? "", text(one, "organization") ?? "", "golden-hash-secret", nonce) ?? "", want)
+        }
+    }
+}
+
+priv fn scored_of(result: std.json.DocNode) -> gateway.safety_verdict.Scored fails { Broken } {
+    let scored = gateway.safety_verdict.Scored { is_image: text(result, "input_type") is .Some(_) }
+    let scores = field(result, "category_scores")?
+    let fields = scores.fields()
+    while fields.next(scores) is .Some(found) { scored.scores.push((found.key_str(), found.value.as_f64() ?? 0.0)) }
+    scored
+}
+
+test "the same hits open a review as in TypeScript, and the same patterns suspend" {
+    provide { std.sys.Host } {
+        let doc = golden("flagged")?
+        let hits = field(doc.root(), "hits")?
+        for i in 0..hits.len() {
+            let one = item(hits, i)?
+            let given = field(one, "checks")?
+            let checks: Vec<gateway.safety_verdict.Check> = []
+            for c in 0..given.len() {
+                let raw = item(given, c)?
+                let check = gateway.safety_verdict.Check { classifier: classifier_named(text(raw, "classifier") ?? "") }
+                let results = field(raw, "results")?
+                for n in 0..results.len() { check.results.push(scored_of(item(results, n)?)?) }
+                let responses = field(raw, "responses")?
+                for n in 0..responses.len() { check.responses.push(std.text.from_utf8_lossy(item(responses, n)?.raw_bytes())) }
+                checks.push(check)
+            }
+            let bars = gateway.safety_plan.Review { enabled: true, auto_suspend: true, openai_minors: number(one, "minors") ?? 0.9 }
+            let want = field(one, "hit")?
+            let got = gateway.safety_after.hit_in(checks, bars)
+            std.test.assert_eq("hit $i", got is .Some(_), !want.is_null())
+            if got is .Some(hit) {
+                std.test.assert_eq_str("trigger $i", hit.trigger, text(want, "trigger") ?? "")
+                assert hit.score == (number(want, "score") ?? -1.0) && hit.minors == (number(want, "openaiMinorsScore") ?? -1.0)
+                assert hit.image_sexual == number(want, "openaiImageSexualScore") && hit.internal_csam == number(want, "internalCsamScore")
+            }
+        }
+        let patterns = field(doc.root(), "patterns")?
+        for i in 0..patterns.len() {
+            let one = item(patterns, i)?
+            let n: Vec<f64> = []
+            for at in 0u64..5 { n.push(item(one, at)?.as_f64() ?? 0.0) }
+            let pattern = gateway.review_case.Pattern { min_hits: n[0], min_rate: n[1] }
+            std.test.assert_eq("pattern $i", pattern.shows(n[2], n[3], n[4]), item(one, 5)?.as_bool() ?? false)
+        }
+    }
+}
+
+priv fn classifier_named(name: str) -> gateway.safety_plan.Classifier {
+    match name {
+        "openai" => .OpenAi,
+        "jev" => .Jev,
+        _ => .Internal,
+    }
+}
+
+priv fn mapping_of(provider: str) -> gateway.types.Mapping { gateway.types.Mapping { provider_id: provider.clone(), external_id: "m" } }
+
+test "a matched request keeps away from providers that filter by themselves" {
+    let model = gateway.types.Model { id: "m", name: "", family: "", providers: [mapping_of("strict"), mapping_of("open"), mapping_of("strict")] }
+    let providers = [gateway.types.Provider { id: "strict", name: "", filters: true, credentials: .None }, gateway.types.Provider { id: "open", name: "", credentials: .None }]
+    let (kept, excluded) = gateway.choose.steer(providers, model, [0, 1, 2])
+    assert kept == [1]
+    assert excluded == ["strict"]
+    let (all, none) = gateway.choose.steer(providers, model, [0, 2])
+    assert all == [0, 2]
+    assert none.is_empty()
+}

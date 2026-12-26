@@ -1,0 +1,384 @@
+// What the prompt of a canceled request is estimated at, and what a finished one leaves in Redis for that:
+// canceled-prompt.json. Redis is played by a list of answers, so nothing has to run.
+// Usage: WT=<worktree with the built TypeScript> TESTDATA=<folder> node prompt.mjs
+import { createHash } from "node:crypto";
+import { writeFileSync } from "node:fs";
+
+const { WT, TESTDATA } = process.env;
+const SECRET = "golden-secret";
+process.env.GATEWAY_API_KEY_HASH_SECRET = SECRET;
+const { redisClient } = await import(`${WT}/packages/cache/dist/index.js`);
+const { estimateCanceledPromptUsage, rememberPromptUsage } = await import(
+	`${WT}/apps/gateway/dist/chat/tools/canceled-prompt-usage.js`
+);
+const { estimateChatMessageTokens } = await import(
+	`${WT}/packages/shared/dist/index.js`
+);
+
+redisClient.disconnect();
+Object.defineProperty(redisClient, "status", {
+	get: () => "ready",
+	set: () => {},
+});
+let asked;
+let kept;
+let answers = [];
+redisClient.pipeline = () => ({
+	mget: (keys) => {
+		asked = keys;
+		return {
+			exec: async () => [[null, keys.map((_, i) => answers[i] ?? null)]],
+		};
+	},
+	set: (...args) => {
+		kept = ["set", ...args.map(String)];
+		return { exec: async () => [[null, "OK"]] };
+	},
+});
+
+let state = 11;
+const below = (n) => {
+	state = (state * 48271) % 2147483647;
+	return state % n;
+};
+const pick = (list) => list[below(list.length)];
+const maybe = (n, make) => (below(n) === 0 ? make() : undefined);
+
+// Texts too long for a file. The test makes the same ones.
+const LETTERS =
+	"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const letters = (length) =>
+	Array.from({ length }, (_, i) => LETTERS[(i * i * 7 + i) % 64]);
+const MAKE = {
+	B: (n) => letters(n).join(""),
+	T: (n) => "Lorem ipsum dolor. ".repeat(n),
+	W: (n) =>
+		letters(n)
+			.map((c, i) => (i % 1777 === 1776 ? "😀" : i % 1000 === 999 ? "é" : c))
+			.join(""),
+};
+const made = new Map();
+const grown = (json) =>
+	json.replace(/~([BTW])(\d+)~/g, (token, kind, n) => {
+		made.set(token, made.get(token) ?? MAKE[kind](Number(n)));
+		return made.get(token);
+	});
+
+const long = (n) => (n < 5 ? MAKE.T(n) : `~T${n}~`);
+const base64 = (n) => `~B${n}~`;
+const MARKS = [
+	{ type: "ephemeral" },
+	{ type: "ephemeral", ttl: "1h" },
+	{ type: "ephemeral", ttl: "5m" },
+	{ type: "other" },
+];
+const text = () =>
+	pick([
+		"",
+		"Hello",
+		"ünï 😀",
+		"\ud83d half",
+		"tail \ude00",
+		long(1),
+		long(14),
+		`${long(13)}é`,
+		long(60),
+		long(300),
+		long(900),
+		`data:image/png;base64,${base64(300)}`,
+		`data:text/plain;charset=utf-8;name=é;base64,${base64(260)}`,
+		`data:a/b;;base64,${base64(260)}`,
+		`data:a/b;1;2;3;4;5;base64,${base64(260)}`,
+		`data:a/b;1;2;3;4;5;6;base64,${base64(260)}`,
+		`data:a/b;${"p".repeat(101)};base64,${base64(260)}`,
+		"data:image/png;base64,~B300000~",
+		"~B300000~",
+		"data:image/png;base64,~W280000~",
+	]);
+const part = () =>
+	pick([
+		() => ({
+			type: "text",
+			text: text(),
+			cache_control: maybe(3, () => pick(MARKS)),
+		}),
+		() => ({ type: "text", text: text() }),
+		() => ({
+			type: "image_url",
+			image_url: {
+				url: `data:image/png;base64,${pick([base64(100), base64(400), "~B300000~"])}`,
+			},
+		}),
+		() => ({
+			type: "image_url",
+			image_url: { url: "https://example.com/a.png" },
+		}),
+		() => ({
+			type: "input_audio",
+			input_audio: { data: pick([base64(200), base64(900)]), format: "wav" },
+			cache_control: maybe(2, () => pick(MARKS)),
+		}),
+		() => ({
+			type: "file",
+			file: { file_data: base64(500), 2: "b", 1: long(20) },
+		}),
+	])();
+const call = (i) => ({
+	id: `call_${i}`,
+	type: "function",
+	function: { name: "look_up", arguments: pick(["{}", '{"q":"é"}', long(30)]) },
+});
+function message(i) {
+	const role = pick(["user", "assistant", "tool", "system"]);
+	const content = pick([
+		text,
+		text,
+		() => Array.from({ length: below(5) }, part),
+		() => null,
+	])();
+	return {
+		role,
+		content,
+		name: maybe(5, () => "Ann"),
+		tool_calls:
+			role === "assistant" ? maybe(2, () => [call(i), call(i + 1)]) : undefined,
+		tool_call_id: role === "tool" ? `call_${i}` : undefined,
+		tool_result_cache_control: maybe(6, () => pick(MARKS)),
+		reasoning: maybe(6, () => long(20)),
+	};
+}
+const TOOL = {
+	type: "function",
+	function: {
+		name: "look_up",
+		description: long(3),
+		parameters: { type: "object", properties: { q: { type: "string" } } },
+	},
+};
+const FORMATS = [
+	...[undefined, undefined, { type: "text" }, { type: "json_object" }],
+	{
+		type: "json_schema",
+		json_schema: {
+			name: "a",
+			schema: { type: "object", maximum: 1e21, minimum: 0.1 },
+		},
+	},
+];
+const SEARCHES = [
+	...[undefined, undefined, undefined, { type: "web_search", forced: true }],
+	{
+		type: "web_search",
+		user_location: { city: "Köln" },
+		max_uses: 2,
+		allowed_domains: ["a.com"],
+		forced: false,
+	},
+];
+const point = () => ({
+	cachePoint: {
+		type: pick(["default", "other"]),
+		ttl: pick([undefined, "1h"]),
+	},
+});
+const breakpoint = () => ({
+	prompt_cache_breakpoint: { mode: "explicit", ttl: pick([undefined, "1h"]) },
+});
+const block = () =>
+	pick([
+		() => ({ type: "text", text: long(1 + below(200)) }),
+		() => ({
+			type: "text",
+			text: long(1 + below(200)),
+			cache_control: pick(MARKS),
+		}),
+		() => ({
+			type: "image",
+			source: { type: "base64", data: base64(pick([190, 199, 200, 900])) },
+		}),
+		() => ({ image: { source: { bytes: base64(900) } } }),
+		() => ({
+			type: "input_image",
+			image_url: `data:image/png;base64,${base64(400)}`,
+		}),
+		() => ({
+			type: "tool_result",
+			content: [
+				{ type: "text", text: "é", cache_control: pick(MARKS) },
+				{ type: "text", text: long(5) },
+			],
+		}),
+		() => ({ text: long(20) }),
+		point,
+		breakpoint,
+	])();
+const blocks = () => Array.from({ length: 1 + below(4) }, block);
+const turns = () =>
+	Array.from({ length: 1 + below(4) }, () => ({
+		role: "user",
+		content: pick([blocks, blocks, () => long(below(100))])(),
+		tool_calls: maybe(4, () => [call(1)]),
+		cache_control: maybe(6, () => pick(MARKS)),
+	}));
+const body = () => ({
+	model: "m",
+	prompt_cache_options: maybe(2, () => ({
+		mode: pick(["explicit", "implicit"]),
+	})),
+	tools: maybe(2, () => [
+		pick([TOOL, { ...TOOL, cache_control: pick(MARKS) }]),
+	]),
+	toolConfig: maybe(4, () => ({ tools: [point()] })),
+	system: pick([undefined, long(9), [block()], blocks()]),
+	instructions: maybe(4, () => long(4)),
+	messages: pick([turns(), turns(), turns(), undefined, null]),
+	input: maybe(3, turns),
+});
+const caches = [
+	{
+		cacheWriteInputPrice: "0.1",
+		cachedInputPrice: "0.1",
+		minCacheableTokens: 512,
+	},
+	{
+		cacheWriteInputPrice: "0.1",
+		cachedInputPrice: "0.1",
+		imageInputPrice: "0.1",
+	},
+	{ cachedInputPrice: "0.1" },
+	{ cachedInputPrice: "0.1", minCacheableTokens: 4096 },
+	{},
+	undefined,
+];
+
+const sha = (value) => createHash("sha256").update(value).digest("hex");
+const cases = [];
+for (let n = 0; n < 225; n++) {
+	const count = n % 60 === 7 ? 70 : n % 50 === 3 ? 0 : 1 + below(5);
+	const small = JSON.stringify(
+		Array.from({ length: count }, (_, i) =>
+			count === 70 ? { role: "user", content: `${i}` } : message(i),
+		),
+	);
+	// Big texts are slow to hash, and few cases are enough for them.
+	const messages = n % 9 === 0 ? small : small.replace(/~[BW]\d{6}~/g, "short");
+	const tools = pick([
+		undefined,
+		undefined,
+		[],
+		[TOOL],
+		[{ ...TOOL, cache_control: MARKS[0] }],
+	]);
+	const responseFormat = pick(FORMATS);
+	const webSearchTool = pick(SEARCHES);
+	const model = pick(["gpt-6-sol", "other-model", "other-model"]);
+	const mapping = pick(caches);
+	const scope = {
+		organizationId: "org_1",
+		providerKeyId: maybe(3, () => "key_1"),
+		sessionId: maybe(2, () => 'ses "é"'),
+		provider: "p",
+		transport: pick(["anthropic", "aws-bedrock", "alibaba", "openai"]),
+		region: maybe(2, () => "eu"),
+		model,
+		mapping,
+	};
+	const marked = below(2) === 0;
+	const searches = below(4) === 0;
+	const written = JSON.stringify(
+		pick([body, body, body, () => undefined, () => "text"])(),
+	);
+	const sent = written && JSON.parse(grown(written));
+	answers =
+		maybe(2, () => {
+			const list = Array.from({ length: below(count || 1) }, () =>
+				pick([null, "x", "12:", "1:2:3"]),
+			);
+			return [
+				...list,
+				pick(["1500:1400", "40:0", "9000:9000", "2000:0", "100000:512"]),
+			];
+		}) ?? [];
+	const prompt = {
+		messages: JSON.parse(grown(messages)),
+		tools,
+		responseFormat,
+		webSearchTool,
+	};
+	asked = [];
+	kept = null;
+	const estimate = await estimateCanceledPromptUsage(
+		scope,
+		prompt,
+		sent,
+		marked,
+		searches,
+	);
+	const out = [
+		estimate.promptTokens,
+		estimate.cachedTokens,
+		estimate.cacheWriteTokens,
+		estimate.cacheWrite1hTokens,
+		estimate.fromEarlierTurn,
+		kept,
+	];
+	const counts = pick([
+		[1200, 0, 0, 0],
+		[5000, 4000, 900, 900],
+		[5000, 4000, 900, 100],
+		[70, 10, 0, 0],
+		[1024, 2000, 10, 0],
+	]);
+	const searched = below(4) === 0;
+	kept = null;
+	rememberPromptUsage(
+		scope,
+		prompt,
+		{
+			promptTokens: counts[0],
+			cachedTokens: counts[1],
+			cacheWriteTokens: counts[2],
+			cacheWrite1hTokens: counts[3],
+		},
+		searched,
+		marked,
+	);
+	while (count > 0 && !kept) {
+		await new Promise((resolve) => setImmediate(resolve));
+	}
+	cases.push({
+		messages,
+		tools: tools && JSON.stringify(tools),
+		format: responseFormat && JSON.stringify(responseFormat),
+		search:
+			webSearchTool && JSON.stringify({ ...webSearchTool, forced: undefined }),
+		key: scope.providerKeyId,
+		session: scope.sessionId,
+		region: scope.region,
+		model,
+		keepsMore: model === "gpt-6-sol",
+		caching: {
+			writePriced: mapping?.cacheWriteInputPrice !== undefined,
+			readPriced: mapping?.cachedInputPrice !== undefined,
+			least: mapping?.minCacheableTokens,
+			keepsMarked: ["anthropic", "aws-bedrock"].includes(scope.transport),
+			keepsMarkedIfAny: scope.transport === "alibaba",
+			pricesPictures: mapping?.imageInputPrice !== undefined,
+		},
+		marked,
+		searches,
+		pictures:
+			estimateChatMessageTokens(prompt.messages, model) -
+			estimateChatMessageTokens(prompt.messages),
+		body: written ?? "",
+		replies: answers,
+		asks: sha(asked.join("\n")),
+		out,
+		counts,
+		searched,
+		kept,
+	});
+}
+writeFileSync(`${TESTDATA}/canceled-prompt.json`, `${JSON.stringify(cases)}\n`);
+process.stdout.write(`${cases.length} cases\n`);
+process.exit(0);

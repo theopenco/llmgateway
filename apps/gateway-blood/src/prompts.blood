@@ -1,0 +1,426 @@
+/// Managed prompts (`lib/prompt-template.ts`): a `prompt` in the body of a chat, or a `model` of the form
+/// `@prompt/<name>[@<label>|@<version>]`, stands for messages, a model and parameters the project keeps.
+namespace gateway.prompts
+
+/// The prompt a body names.
+pub struct Reference {
+    pub id: str,
+    pub version: Option<f64> = .None,
+    pub label: Option<str> = .None,
+    pub variables: Vec<gateway.value.Field> = [],
+    /// It came as `model`, so the model has to come from the prompt.
+    pub via_model: bool = false,
+}
+
+/// What the database has for a [[Reference]].
+pub struct Found {
+    pub prompt_id: str,
+    pub version: i64,
+    /// Set when a label led to the version.
+    pub label: Option<str>,
+    pub messages: gateway.value.Value,
+    pub model: Option<str>,
+    pub parameters: gateway.value.Value,
+}
+
+/// The version a request used, as its headers and its log row name it.
+pub struct Applied {
+    pub id: str,
+    pub version: i64,
+    pub label: Option<str> = .None,
+}
+
+pub fn Applied.of(found: Found) -> Applied { Applied { id: found.prompt_id.clone(), version: found.version, label: found.label.clone() } }
+
+/// `promptResponseHeaders`, as lines in the order Node.js writes them.
+pub fn Applied.lines(a: Applied) -> str {
+    let label = if a.label is .Some(name) { "x-llmgateway-prompt-label: $name\r\n" } else { "" }
+    "x-llmgateway-prompt-id: ${a.id}\r\n${label}x-llmgateway-prompt-version: ${a.version}\r\n"
+}
+
+const PREFIX: str = "@prompt/"
+const PRODUCTION: str = "production"
+/// The newest version. Nobody stores it as a label.
+const LATEST: str = "latest"
+priv const MAX_VARIABLE: u64 = 100_000
+/// The largest number in a column of Postgres' type `integer`.
+priv const MAX_VERSION: i64 = 2_147_483_647
+priv const MAX_ID: u64 = 100
+priv const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0
+priv const PARAMETERS: [str; 6] = ["temperature", "top_p", "max_tokens", "frequency_penalty", "presence_penalty", "reasoning_effort"]
+
+/// All of these come before chat.ts names the request in its answer.
+priv fn bad(message: str) -> gateway.auth.Refusal { gateway.auth.Refusal { status: 400, message: message.clone(), early: true } }
+
+pub fn no_key() -> gateway.auth.Refusal { gateway.auth.Refusal { status: 401, message: "Unauthorized: a valid LLMGateway API key is required", early: true } }
+
+pub fn not_found(reference: Reference) -> gateway.auth.Refusal {
+    let selector = if reference.version is .Some(version) { "version ${number(version)}" } else { "label '${label_of(reference)}'" }
+    gateway.auth.Refusal { status: 404, message: "Prompt '${reference.id}' $selector not found in this project", early: true }
+}
+
+/// The label looked up for a reference without a version.
+pub fn label_of(reference: Reference) -> str { if reference.label is .Some(label) { label.clone() } else { PRODUCTION.clone() } }
+
+/// `String(n)`.
+priv fn number(n: f64) -> str {
+    let out = std.bytes.Bytes.new()
+    gateway.js.push_number(mut out, n)
+    out.into_str_lossy()
+}
+
+// ---------------------------------------------------------------------------
+// Which prompt
+// ---------------------------------------------------------------------------
+
+/// `parsePromptReference`: the prompt the body names, if it names one.
+pub fn reference(body: gateway.value.Value) -> Option<Reference> fails { gateway.auth.Refusal } {
+    let prompt = gateway.value.get(body, "prompt")
+    let named: Option<Reference> = if gateway.value.text_at(body, "model") is .Some(model) { in_model(model) } else { .None }
+    if prompt is .None && named is .None { return .None }
+    if prompt is .Some(_) && named is .Some(_) { fail bad("Reference a prompt either through 'model' (@prompt/...) or through 'prompt', not both") }
+    let read: Option<Reference> = if prompt is .Some(given) { in_prompt(given) } else { named }
+    if read is .Some(found) && is_valid(found) { return read }
+    fail bad("Invalid 'prompt': expected { id: string, version?: number, label?: string, variables?: object }")
+}
+
+/// `parsePromptModelReference`.
+priv fn in_model(model: str) -> Option<Reference> {
+    if !gateway.validate.is_prompt(model) { return .None }
+    let bytes: [u8] = model
+    let at = std.bytes.find_byte(bytes, PREFIX.len(), bytes.len(), '@')
+    let out = Reference { id: model[PREFIX.len()..at].clone(), via_model: true }
+    if at == bytes.len() { return .Some(out) }
+    let selector = model[(at + 1)..bytes.len()].clone()
+    if bytes[at + 1] >= '1' && bytes[at + 1] <= '9' { out.version = .Some(gateway.js.number_of(selector)) } else { out.label = .Some(selector) }
+    .Some(out)
+}
+
+/// What the types of `promptReferenceSchema` let through.
+priv fn in_prompt(prompt: gateway.value.Value) -> Option<Reference> {
+    let out = Reference { id: gateway.value.text_at(prompt, "id")?.to_owned() }
+    if gateway.value.get(prompt, "version") is .Some(version) {
+        let .Number(n) = version else { return .None }
+        out.version = .Some(n)
+    }
+    if gateway.value.get(prompt, "label") is .Some(label) {
+        let .Text(name) = label else { return .None }
+        out.label = .Some(name.clone())
+    }
+    if gateway.value.get(prompt, "variables") is .Some(variables) {
+        let .Object(fields) = variables else { return .None }
+        for field in fields {
+            if field.key == gateway.chat_options.PROTOTYPE { continue }
+            if !(field.value is .Text(_) | .Number(_) | .Bool(_)) { return .None }
+            out.variables.push(field.clone())
+        }
+    }
+    .Some(out)
+}
+
+priv fn is_valid(reference: Reference) -> bool {
+    let length = gateway.halves.joined(reference.id).char_count()
+    if length == 0 || length > MAX_ID { return false }
+    if reference.version is .Some(n) && (reference.label is .Some(_) || n < 1.0 || n > MAX_SAFE_INTEGER || n != n.trunc()) { return false }
+    if reference.label is .Some(label) { gateway.validate.is_label(label) } else { true }
+}
+
+// ---------------------------------------------------------------------------
+// Looking it up
+// ---------------------------------------------------------------------------
+
+/// `findPromptVersion`, one read after the other: ask [[Search.first]], hand its rows to [[Search.next]], and so on.
+pub struct Search {
+    pub project_id: str,
+    pub reference: Reference,
+    priv prompt_id: Option<str> = .None,
+    priv version: Option<i64> = .None,
+}
+
+pub enum Step {
+    Read(gateway.queries.Query),
+    Found(Found),
+    Missing,
+    /// Postgres has no number for such a version and says so, which ends the request with 500.
+    Broken,
+}
+
+pub fn Search.of(project_id: str, move reference: Reference) -> Search { Search { project_id: project_id.clone(), reference } }
+
+/// The key TypeScript keeps the outcome under (`swrWrap`).
+priv fn Search.lookup(s: Search) -> str {
+    let what = if s.reference.version is .Some(version) { "v${number(version)}" } else { "label:${label_of(s.reference)}" }
+    "prompt:${s.project_id}:${s.reference.id}:$what"
+}
+
+pub fn Search.first(s: Search) -> gateway.queries.Query { gateway.queries.prompt(s.project_id, s.reference.id, s.lookup()) }
+
+pub fn Search.next(mut s: Search, rows: std.json.DocNode) -> Step {
+    let .Some(row) = rows.at(0) else { return .Missing }
+    let .Some(prompt_id) = s.prompt_id.clone() else {
+        let id: str = if row.at(gateway.queries.PROMPT_ID) is .Some(cell) { cell.as_str() ?? "" } else { "" }
+        s.prompt_id = .Some(id.clone())
+        let label = label_of(s.reference)
+        if s.reference.version is .Some(version) { return s.ask(version.to_i64()) }
+        if label != LATEST { return .Read(gateway.queries.prompt_label(id, label, s.lookup())) }
+        let newest: i64 = if row.at(gateway.queries.PROMPT_LATEST) is .Some(cell) { cell.as_i64() ?? 0 } else { 0 }
+        return if newest == 0 { .Missing } else { s.ask(newest) }
+    }
+    if s.version is .None {
+        let .Some(cell) = row.at(0) else { return .Missing }
+        let .Some(version) = cell.as_i64() else { return .Missing }
+        return s.ask(version)
+    }
+    let version: i64 = if row.at(gateway.queries.PROMPT_VERSION) is .Some(cell) { cell.as_i64() ?? 0 } else { 0 }
+    let model: Option<str> = if row.at(gateway.queries.PROMPT_MODEL) is .Some(cell) { cell.as_str() } else { .None }
+    .Found(Found {
+        prompt_id,
+        version,
+        label: if s.reference.version is .None { .Some(label_of(s.reference)) } else { .None },
+        messages: value_at(row, gateway.queries.PROMPT_MESSAGES),
+        model,
+        parameters: value_at(row, gateway.queries.PROMPT_PARAMETERS),
+    })
+}
+
+priv fn Search.ask(mut s: Search, version: i64) -> Step {
+    s.version = .Some(version)
+    if version > MAX_VERSION { return .Broken }
+    .Read(gateway.queries.prompt_version(s.prompt_id.clone() ?? "", version, s.lookup()))
+}
+
+priv fn value_at(row: std.json.DocNode, at: u64) -> gateway.value.Value { if row.at(at) is .Some(cell) { gateway.value.from_node(cell) } else { .Null } }
+
+/// `resolvePromptModel`: the model a body will run on once the chat put its prompt in place of the reference. `None` when it
+/// names no prompt, or a model of its own, or when the prompt is not there, which the chat then says.
+pub fn model_for(mut d: gateway.desk.Desk, body: gateway.value.Value, project_id: str) -> Option<str> needs { gateway.desk.Host } fails { gateway.desk.Unavailable, gateway.desk.Rejected } {
+    let named: Option<Reference> = (try reference(body)).ok() ?? .None
+    let .Some(reference) = named else { return .None }
+    if !reference.via_model && gateway.value.get(body, "model") is .Some(_) { return .None }
+    let search = Search.of(project_id, move reference)
+    let query = search.first()
+    loop {
+        let rows = gateway.desk.rows(mut d, query)?
+        match move search.next(rows.root()) {
+            .Read(next) => query = next,
+            .Found(found) => return found.model.clone(),
+            .Missing => return .None,
+            .Broken => fail gateway.desk.Rejected { code: "22003", message: "no such number of a version" },
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// In a chat of the reactor
+// ---------------------------------------------------------------------------
+
+/// Where a chat stands with its prompt.
+pub struct State {
+    priv reference: Option<Reference> = .None,
+    priv search: Option<Search> = .None,
+    priv next: Step = .Missing,
+    pub applied: Option<Applied> = .None,
+}
+
+pub fn State.new() -> State { State {} }
+
+/// The refusal of a body with a prompt whose caller has no key.
+pub fn without_key(body: [u8]) -> gateway.auth.Refusal {
+    let value = gateway.value.parse(body) catch { std.json.Bad { .. } => return no_key() }
+    match move (try reference(value)) {
+        .Err(refusal) => refusal,
+        .Ok(_) => no_key(),
+    }
+}
+
+/// The body names a prompt: asks whose key it is.
+pub fn begin(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    gateway.chat.to(r, mut c, .PromptKey)
+    let named: Option<Reference> = .None
+    if parsed(r, c, f) is .Some(body) {
+        match move (try reference(body)) {
+            .Err(refusal) => {
+                gateway.chat.refuse(mut c, refusal)
+                gateway.chat.advance(mut r, mut c, f)
+                return
+            },
+            .Ok(found) => named = found,
+        }
+    }
+    c.prompt.reference = named
+    gateway.chat.read(mut r, f, gateway.queries.api_key(c.token_hashes), gateway.chat.PROMPT_ROWS)
+}
+
+priv fn parsed(r: gateway.server.Reactor, c: gateway.chat.Chat, f: u64) -> Option<gateway.value.Value> { (try gateway.value.parse(gateway.attempt.sent_body(r, c, f))).ok() }
+
+/// The project of a key, or of an end user's session, that is switched on.
+priv fn project_of(kind: u16, rows: std.json.DocNode) -> Option<str> {
+    if kind == gateway.chat.PROMPT_ROWS { return gateway.rows.active_project(rows) }
+    let key = gateway.account.session_key(rows)?
+    if key.status == "active" { .Some(key.project_id.clone()) } else { .None }
+}
+
+pub fn take_rows(mut c: gateway.chat.Chat, kind: u16, rows: std.json.DocNode) {
+    if c.step is .PromptKey {
+        let named = std.mem.take(mut c.prompt.reference)
+        if project_of(kind, rows) is .Some(project_id) && move named is .Some(reference) {
+            let search = Search.of(project_id, move reference)
+            c.prompt.next = .Read(search.first())
+            c.prompt.search = .Some(search)
+        } else {
+            gateway.chat.refuse(mut c, no_key())
+        }
+        return
+    }
+    let .Some(search) = std.mem.take(mut c.prompt.search) else { return }
+    let s = search
+    c.prompt.next = s.next(rows)
+    c.prompt.search = .Some(s)
+}
+
+pub fn advance(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    match move std.mem.replace(mut c.prompt.next, .Missing) {
+        .Read(query) => {
+            gateway.chat.to(r, mut c, .Prompt)
+            gateway.chat.read(mut r, f, query, gateway.chat.PROMPT_ROWS)
+        },
+        .Found(found) => fill_in(mut r, mut c, f, found),
+        .Broken => {
+            gateway.chat.refuse(mut c, gateway.auth.Refusal { early: true, ..gateway.refuse.unexpected() })
+            gateway.chat.advance(mut r, mut c, f)
+        },
+        .Missing => {
+            if c.prompt.search is .Some(search) { gateway.chat.refuse(mut c, not_found(search.reference)) }
+            gateway.chat.advance(mut r, mut c, f)
+        },
+    }
+}
+
+priv fn fill_in(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, found: Found) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let .Some(search) = std.mem.take(mut c.prompt.search) else { return }
+    let body = parsed(r, c, f) ?? .Null
+    match move (try expand(body, search.reference, found)) {
+        .Err(refusal) => {
+            gateway.chat.refuse(mut c, refusal)
+            gateway.chat.advance(mut r, mut c, f)
+        },
+        .Ok(whole) => {
+            let applied = Applied.of(found)
+            // The last of the lines that name a gateway's own things, see [[gateway.gates.Marks]].
+            r.flights[f].marks.place.push(applied.lines())
+            c.prompt.applied = .Some(applied)
+            let text = std.bytes.Bytes.new()
+            gateway.value.append_json(mut text, whole)
+            gateway.chat.go_on_with(mut r, mut c, f, text)
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// What it stands for
+// ---------------------------------------------------------------------------
+
+/// `applyPromptReference` once the prompt was found: its messages go first, its model and parameters fill what the
+/// caller left out.
+pub fn expand(body: gateway.value.Value, reference: Reference, found: Found) -> gateway.value.Value fails { gateway.auth.Refusal } {
+    let model: Option<str> = if found.model is .Some(name) && !name.is_empty() { .Some(name.clone()) } else { .None }
+    if reference.via_model && model is .None {
+        fail bad("Prompt '${reference.id}' version ${found.version} has no default model. Set one on the version, or send 'prompt' together with 'model'")
+    }
+    let messages = rendered(found.messages, reference.variables)?
+    let .Object(given) = body else { return body.clone() }
+    let fields = given.clone()
+    gateway.value.drop_key(mut fields, "prompt")
+    if gateway.value.get_in(fields, "messages") is .Some(sent) && sent is .List(own) { for message in own { messages.push(message.clone()) } }
+    gateway.value.set(mut fields, "messages", .List(move messages))
+    if model is .Some(name) && (reference.via_model || gateway.value.get_in(fields, "model") is .None) { gateway.value.set(mut fields, "model", .Text(name.clone())) }
+    let has_effort = if gateway.value.get_in(fields, "reasoning") is .Some(reasoning) { gateway.value.get(reasoning, "effort") is .Some(_) } else { false }
+    for key in PARAMETERS {
+        // The schema takes only one of `reasoning.effort` and `reasoning_effort`, and the caller's goes first.
+        if (key == "reasoning_effort" && has_effort) || gateway.value.get_in(fields, key) is .Some(_) { continue }
+        if gateway.value.get(found.parameters, key) is .Some(value) { gateway.value.set(mut fields, key.clone(), value.to_owned()) }
+    }
+    .Object(move fields)
+}
+
+/// `renderPromptTemplate`.
+priv fn rendered(messages: gateway.value.Value, variables: Vec<gateway.value.Field>) -> Vec<gateway.value.Value> fails { gateway.auth.Refusal } {
+    let .List(list) = messages else { return [] }
+    let missing: Vec<str> = []
+    for message in list {
+        let text = gateway.value.text_at(message, "content") ?? ""
+        let at: u64 = 0
+        while next_variable(text, at) is .Some(slot) {
+            let name = text[slot.name_from..slot.name_to].clone()
+            if gateway.value.find(variables, name) is .None && !missing.contains(name) { missing.push(name) }
+            at = slot.to
+        }
+    }
+    if !missing.is_empty() { fail bad("Missing prompt variables: ${std.text.join(missing, ", ")}") }
+    let ordered = in_order(variables)
+    for (name, value) in ordered {
+        if gateway.halves.len(value) > MAX_VARIABLE { fail bad("Prompt variable '$name' exceeds $MAX_VARIABLE characters") }
+    }
+    let out: Vec<gateway.value.Value> = []
+    for message in list {
+        let content = filled(gateway.value.text_at(message, "content") ?? "", ordered)
+        let role = gateway.value.or_undefined(gateway.value.get(message, "role"))
+        out.push(.Object([gateway.value.named("role", move role), gateway.value.named("content", .Text(move content))]))
+    }
+    out
+}
+
+/// The variables as text, in the order JavaScript lists them.
+priv fn in_order(variables: Vec<gateway.value.Field>) -> Vec<(str, str)> {
+    let indexed: Vec<(u64, u64)> = []
+    for i in 0..variables.len() { if gateway.value.array_index(variables[i].key) is .Some(index) { indexed.push((index, i)) } }
+    indexed.sort_by_key { entry => entry.0 }
+    let out: Vec<(str, str)> = []
+    for (_, i) in indexed { out.push((variables[i].key.clone(), text_of(variables[i].value))) }
+    for field in variables { if gateway.value.array_index(field.key) is .None { out.push((field.key.clone(), text_of(field.value))) } }
+    out
+}
+
+/// `String(value)`.
+priv fn text_of(value: gateway.value.Value) -> str {
+    match value {
+        .Text(text) => text.clone(),
+        .Number(n) => number(n),
+        .Bool(b) => if b { "true" } else { "false" },
+        _ => "",
+    }
+}
+
+priv fn filled(text: str, variables: Vec<(str, str)>) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let at: u64 = 0
+    while next_variable(text, at) is .Some(slot) {
+        out.push_str(text[at..slot.from])
+        let name: view str = text[slot.name_from..slot.name_to]
+        for (known, value) in variables { if known == name { out.push_str(value) } }
+        at = slot.to
+    }
+    out.push_str(text[at..text.len()])
+    out.into_str_lossy()
+}
+
+@derive(Copy)
+priv struct Slot { from: u64, to: u64, name_from: u64, name_to: u64 }
+
+/// The next `{{\s*([A-Za-z_][\w.-]*)\s*}}` from `at` on.
+priv fn next_variable(text: [u8], at: u64) -> Option<Slot> {
+    let from = std.bytes.find(text, at, text.len(), "{{")
+    while from < text.len() {
+        let name_from = gateway.retry.past_space(text, from + 2)
+        let name_to = name_from
+        while name_to < text.len() && (is_letter(text[name_to]) || (name_to > name_from && is_inner(text[name_to]))) { name_to += 1 }
+        let end = gateway.retry.past_space(text, name_to)
+        if name_to > name_from && end + 2 <= text.len() && text[end] == '}' && text[end + 1] == '}' { return .Some(Slot { from, to: end + 2, name_from, name_to }) }
+        from = std.bytes.find(text, from + 1, text.len(), "{{")
+    }
+    .None
+}
+
+priv fn is_letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' }
+
+priv fn is_inner(c: u8) -> bool { (c >= '0' && c <= '9') || c == '.' || c == '-' }

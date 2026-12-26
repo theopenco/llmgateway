@@ -1,0 +1,156 @@
+/// Has the pictures and videos somebody sends for a new video looked at by the operator's moderation service, before any
+/// classifier or provider sees them, and their hashes kept (`videos.ts` with `image-safety.ts` and `video-safety.ts`).
+namespace gateway.videos_scan
+
+/// `VIDEO_URL_VALIDATION_TIMEOUT_MS`.
+priv const ADDRESSES_MS: u64 = 5_000
+
+pub struct Subject {
+    pub organization: gateway.account.Organization,
+    pub about: gateway.videos_log.About,
+    /// Whom the request goes to.
+    pub provider: str,
+    pub trace: gateway.trace.Trace,
+    pub settings: gateway.safety_plan.Settings,
+    /// The prompt and the pictures as messages of a chat.
+    pub messages_json: str,
+    pub has_pictures: bool,
+    /// The videos the client has elsewhere, the one to be edited first.
+    pub videos: Vec<str> = [],
+}
+
+/// Why the request ends here.
+pub struct Stop {
+    pub status: u64,
+    pub message: str,
+    pub is_blocked: bool,
+}
+
+pub struct Looked {
+    pub stop: Option<Stop> = .None,
+    /// Whether OpenAI may see the pictures, unless a scan that goes on has to say so.
+    priv is_free: bool = true,
+    priv aside: Option<gateway.safety_cases.Number> = .None,
+}
+
+/// For a request that brings nothing to look at.
+pub fn nothing() -> Looked { Looked {} }
+
+/// Whether OpenAI may see the pictures by now. Asked once: nobody hears of the scan afterwards.
+pub fn Looked.clearance(it: Looked, d: gateway.desk.Desk) -> gateway.safety.Clearance {
+    let .Some(case) = it.aside else { return if it.is_free { .Free } else { .Withheld } }
+    let is_cleared = d.world.state.cases.with { mut cases => cases.are_cleared(case) }
+    d.world.drop_case(case, gateway.safety_cases.Parts { pictures: true })
+    if is_cleared { .Free } else { .Withheld }
+}
+
+/// Looks at everything the request brings. It waits for those scans that may block it, which end when the client leaves; the
+/// others go on behind it.
+pub fn look(mut d: gateway.desk.Desk, it: Subject) -> Looked needs { gateway.desk.Host } fails { gateway.auth.Refusal } {
+    keep_hashes(d, it)
+    let is_served = !it.organization.content_filter_exempt && d.cfg.filter.moderation_url is .Some(_)
+    let (pictures, films) = (it.settings.image_safety, it.settings.video_safety)
+    let scans_pictures = is_served && it.has_pictures && pictures.is_on(d.cfg.is_eu)
+    let scans_films = is_served && !it.videos.is_empty() && films.is_on(d.cfg.is_eu)
+    let looked = Looked { is_free: !scans_pictures }
+    let asks: Vec<gateway.media_safety.Ask> = []
+    if scans_pictures {
+        if pictures.enforce { asks.push(ask_of(it, false)) } else { looked.aside = .Some(gateway.desk.scan_behind(mut d, ask_of(it, false))) }
+    }
+    if scans_films {
+        if refuse_address(mut d, it.videos) is .Some(refusal) {
+            // The pictures are looked at all the same, for the sake of what may be found.
+            let case = looked.aside
+            if scans_pictures && pictures.enforce { case = .Some(gateway.desk.scan_behind(mut d, ask_of(it, false))) }
+            if case is .Some(number) { d.world.drop_case(number, gateway.safety_cases.Parts { pictures: true }) }
+            fail refusal
+        }
+        if films.enforce {
+            asks.push(ask_of(it, true))
+        } else {
+            let case = gateway.desk.scan_behind(mut d, ask_of(it, true))
+            d.world.drop_case(case, gateway.safety_cases.Parts { pictures: true })
+        }
+    }
+    let outcomes = wait_for(mut d, asks)
+    let is_blocked = outcomes.any({ outcome => outcome.action is .Blocked })
+    if is_blocked { looked.stop = .Some(Stop { status: 403, message: gateway.safety_verdict.CHILD_SAFETY_MESSAGE.clone(), is_blocked }) }
+    for at in 0..outcomes.len() {
+        if !asks[at].is_video { looked.is_free = outcomes[at].action is .Passed }
+        // A block of either kind wins over a scan that has failed, and pictures come first.
+        if outcomes[at].action is .FailedClosed && looked.stop is .None {
+            looked.stop = .Some(Stop { status: 503, message: "${if asks[at].is_video { "Video" } else { "Image" }} screening is temporarily unavailable. Please retry shortly.", is_blocked })
+        }
+    }
+    if looked.stop is .Some(_) && looked.aside is .Some(case) { d.world.drop_case(case, gateway.safety_cases.Parts { pictures: true }) }
+    looked
+}
+
+/// What comes of all of them, side by side.
+priv fn wait_for(mut d: gateway.desk.Desk, asks: Vec<gateway.media_safety.Ask>) -> Vec<gateway.media_safety.Outcome> needs { gateway.desk.Host } {
+    if asks.is_empty() { return [] }
+    let tasks: Vec<gateway.tasks.Task> = []
+    for ask in asks { tasks.push(.Scan(ask.clone())) }
+    d.outlives_client = false
+    let answers: Option<Vec<gateway.tasks.Answer>> = try gateway.desk.all_of(mut d, move tasks)
+    d.outlives_client = true
+    let outcomes: Vec<gateway.media_safety.Outcome> = []
+    for at in 0..asks.len() {
+        if answers is .Some(list) {
+            outcomes.push(if list.get_view(at) is .Some(.Scanned(outcome)) { outcome } else { gateway.media_safety.broken(asks[at].screen) })
+        } else {
+            outcomes.push(gateway.media_safety.given_up(mut d, asks[at]))
+        }
+    }
+    outcomes
+}
+
+priv fn ask_of(it: Subject, is_video: bool) -> gateway.media_safety.Ask {
+    let ask = gateway.media_safety.Ask {
+        is_video,
+        screen: if is_video { it.settings.video_safety } else { it.settings.image_safety },
+        messages_json: it.messages_json.clone(),
+        request_id: it.about.request_id.clone(),
+        organization_id: it.about.organization_id.clone(),
+        who: gateway.svc_safety.who_of(it.organization),
+        origin: gateway.safety.Origin { project_id: it.about.project_id.clone(), api_key_id: it.about.key.id.clone(), endpoint: "videos", model: it.about.model.clone() },
+        provider: .Some(it.provider.clone()),
+        after: gateway.media_safety.after_of(it.settings, it.organization.plan),
+        trace: it.trace.clone(),
+    }
+    if is_video { ask.films = films_of(it.videos) }
+    ask
+}
+
+priv fn films_of(videos: Vec<str>) -> Vec<gateway.media_hashes.Film> {
+    let films: Vec<gateway.media_hashes.Film> = []
+    for url in videos { films.push(gateway.media_hashes.Film { index: films.len(), video: .Url(url.clone()) }) }
+    films
+}
+
+/// A video whose address is not for everybody is refused here, and not sent on because its scan failed. DNS has as long as a scan.
+priv fn refuse_address(mut d: gateway.desk.Desk, videos: Vec<str>) -> Option<gateway.auth.Refusal> needs { gateway.desk.Host } {
+    gateway.desk.hurry(mut d, ADDRESSES_MS)
+    let found: Option<gateway.desk.Unsafe> = .None
+    for url in videos {
+        found = gateway.videos_call.why_unsafe(mut d, url)
+        if found is .Some(_) { break }
+    }
+    if !gateway.desk.in_time(mut d) { found = .Some(gateway.desk.Unsafe { message: "Video URL validation timed out", is_transient: true }) }
+    let .Some(why) = found else { return .None }
+    .Some(gateway.auth.Refusal { status: if why.is_transient { 503 } else { 400 }, message: "Invalid video URL: ${why.message}" })
+}
+
+/// `recordImageHashes` and `recordVideoHashes`.
+priv fn keep_hashes(d: gateway.desk.Desk, it: Subject) {
+    if !gateway.media_hashes.may_store(d.cfg.is_eu, false, it.organization.plan) { return }
+    let owner = gateway.media_hashes.Owner {
+        request_id: it.about.request_id.clone(),
+        organization_id: it.about.organization_id.clone(),
+        project_id: it.about.project_id.clone(),
+        api_key_id: it.about.key.id.clone(),
+        endpoint: "videos",
+    }
+    if it.settings.store_image_hashes && it.has_pictures { gateway.desk.later(d, .Pictures { owner: owner.clone(), messages_json: it.messages_json.clone() }) }
+    if it.settings.store_video_hashes && !it.videos.is_empty() { gateway.desk.later(d, .Videos { owner, films: films_of(it.videos) }) }
+}

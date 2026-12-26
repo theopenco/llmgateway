@@ -1,0 +1,105 @@
+/// The samples of a PNG with 16 bits a channel. The package that decodes pictures keeps the upper eight, which is enough
+/// unless the colours are turned.
+namespace gateway.png_wide
+
+pub struct Picture {
+    pub w: u64,
+    pub h: u64,
+    /// Red, green and blue of each pixel.
+    pub samples: Vec<u16>,
+}
+
+/// First column, first row and the steps of each pass of Adam7.
+priv const PASSES: [[u64; 4]; 7] = [[0, 0, 8, 8], [4, 0, 8, 8], [0, 4, 4, 8], [2, 0, 4, 4], [0, 2, 2, 4], [1, 0, 2, 2], [0, 1, 1, 2]]
+
+/// Reads a file that was decoded before, so whatever is wrong with it answers nothing. With a side longer than `side` it
+/// is sampled down to that square.
+pub fn read(bytes: [u8], side: u64) -> Option<Picture> {
+    if bytes.len() < 33 || side == 0 || bytes[24] != 16 || !(bytes[25] == 2 || bytes[25] == 6) { return .None }
+    let w = std.bytes.load_u32_be(bytes, 16).to_u64()
+    let h = std.bytes.load_u32_be(bytes, 20).to_u64()
+    let pixel: u64 = if bytes[25] == 6 { 8 } else { 6 }
+    let passes: Vec<[u64; 4]> = []
+    if bytes[28] == 0 { passes.push([0, 0, 1, 1]) } else { for pass in PASSES { passes.push(pass) } }
+    let size: u64 = 0
+    for pass in passes {
+        let (across, down) = extent(pass, w, h)
+        if across > 0 { size += down * (1 + across * pixel) }
+    }
+    let packed = data_of(bytes)
+    let raw = try { std.compress.deflate.inflate_zlib(packed, std.compress.deflate.Options { max_out: size + 65_536, size_hint: size })? } catch { _ => return .None }
+    if raw.len() < size { return .None }
+    let is_large = w > side || h > side
+    let (across, down) = if is_large { (side, side) } else { (w, h) }
+    let samples = Vec.filled<u16>(across * down * 3, 0)
+    let at: u64 = 0
+    for pass in passes {
+        let (columns, rows) = extent(pass, w, h)
+        if columns == 0 { continue }
+        let line = columns * pixel
+        let start = at
+        for row in 0u64..rows {
+            if !unfiltered(mut raw, at, line, pixel, row == 0) { return .None }
+            at += line + 1
+        }
+        // Each place of the answer that lies on this pass.
+        for y in 0u64..down {
+            let from_y = if is_large { y * h / side } else { y }
+            if from_y < pass[1] || (from_y - pass[1]) % pass[3] != 0 { continue }
+            let from = start + (from_y - pass[1]) / pass[3] * (line + 1) + 1
+            for x in 0u64..across {
+                let from_x = if is_large { x * w / side } else { x }
+                if from_x < pass[0] || (from_x - pass[0]) % pass[2] != 0 { continue }
+                let place = from + (from_x - pass[0]) / pass[2] * pixel
+                for c in 0u64..3 { samples[(y * across + x) * 3 + c] = std.bytes.load_u16_be(raw, place + c * 2) }
+            }
+        }
+    }
+    .Some(Picture { w: across, h: down, samples })
+}
+
+/// Columns and rows of a pass.
+priv fn extent(pass: [u64; 4], w: u64, h: u64) -> (u64, u64) {
+    let across = if w > pass[0] { (w - pass[0] + pass[2] - 1) / pass[2] } else { 0 }
+    let down = if h > pass[1] { (h - pass[1] + pass[3] - 1) / pass[3] } else { 0 }
+    if across == 0 || down == 0 { (0, 0) } else { (across, down) }
+}
+
+priv fn data_of(bytes: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let at: u64 = 8
+    while at + 12 <= bytes.len() {
+        let end = at + 8 + std.bytes.load_u32_be(bytes, at).to_u64()
+        if end + 4 > bytes.len() { break }
+        if bytes[at + 4..at + 8].eq(b"IDAT") { out.push_bytes(bytes[at + 8..end]) } else if out.len() > 0 { break }
+        at = end + 4
+    }
+    out
+}
+
+/// Undoes the filter of the line whose kind is at `at`.
+@overflow(wrap)
+priv fn unfiltered(mut raw: Vec<u8>, at: u64, line: u64, pixel: u64, is_first: bool) -> bool {
+    let kind = raw[at]
+    if kind > 4 { return false }
+    for i in at + 1..at + 1 + line {
+        let has_left = i > at + pixel
+        let left: u8 = if has_left { raw[i - pixel] } else { 0 }
+        let up: u8 = if is_first { 0 } else { raw[i - line - 1] }
+        let corner: u8 = if has_left && !is_first { raw[i - line - 1 - pixel] } else { 0 }
+        let guess: u8 = match kind {
+            1 => left,
+            2 => up,
+            3 => ((left.to_u64() + up.to_u64()) / 2).to_u8(),
+            4 => paeth(left.to_i64(), up.to_i64(), corner.to_i64()).to_u8(),
+            _ => 0,
+        }
+        raw[i] = raw[i] + guess
+    }
+    true
+}
+
+priv fn paeth(a: i64, b: i64, c: i64) -> i64 {
+    let (by_a, by_b, by_c) = (std.i64.abs(b - c), std.i64.abs(a - c), std.i64.abs(a + b - 2 * c))
+    if by_a <= by_b && by_a <= by_c { a } else if by_b <= by_c { b } else { c }
+}

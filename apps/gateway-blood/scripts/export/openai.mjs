@@ -7,6 +7,8 @@
  */
 import { isDeepStrictEqual } from "node:util";
 
+import { resolved } from "./uncovered.mjs";
+
 const importPackage = async (path) =>
 	await import(new URL(`../../../../packages/${path}`, import.meta.url).href);
 const { getProviderApiTransport, getUpstreamModelId } = await importPackage(
@@ -60,7 +62,7 @@ export async function send(model, mapping, request) {
 		true, // isProd
 		undefined, // maxImageSizeMB
 		undefined, // userPlan
-		undefined, // sensitive_word_check
+		request.sensitive_word_check,
 		undefined, // image_config
 		undefined, // effort
 		false, // imageGenerations
@@ -70,14 +72,14 @@ export async function send(model, mapping, request) {
 		request.prompt_cache_key,
 		request.prompt_cache_retention,
 		request.cache_control_mode,
-		undefined, // n
-		undefined, // service_tier
+		request.n,
+		request.service_tier,
 		request.verbosity,
-		undefined, // prompt_cache_options
+		request.prompt_cache_options,
 		request.session_id,
 		undefined, // reasoning_context
 		"org_probe", // safety_identifier
-		mapping,
+		resolved(mapping),
 		undefined, // reasoning_mode
 		undefined, // providerCacheAutoTtl
 		request.parallel_tool_calls,
@@ -269,7 +271,11 @@ function expectedMessage(traits, message, writesCache = true) {
 			text: part.text,
 			...(part.cache_control &&
 				writesCache &&
-				traits.keepsCacheMarkers && { cache_control: { type: "ephemeral" } }),
+				traits.keepsCacheMarkers && {
+					cache_control: traits.keepsCacheTimes
+						? part.cache_control
+						: { type: "ephemeral" },
+				}),
 		}));
 		const spoken = parts.filter((part) => part.text !== "");
 		sent = {
@@ -318,9 +324,26 @@ const saysNothing = (message) =>
 const tailKey = ({ reasoning_effort, reasoning_max_tokens }, shaped) =>
 	`${reasoning_effort ?? ""}${reasoning_max_tokens === undefined ? "" : "+budget"}${shaped ? "+shaped" : ""}`;
 
+/** The tail for a request: the one that fits most of what it asks for, the effort before the rest. */
+function tailFor(tails, { reasoning_effort, reasoning_max_tokens }, shaped) {
+	for (const effort of [reasoning_effort ?? "", ""]) {
+		for (const budget of reasoning_max_tokens ? ["+budget", ""] : [""]) {
+			for (const shape of shaped ? ["+shaped", ""] : [""]) {
+				if (tails[`${effort}${budget}${shape}`]) {
+					return tails[`${effort}${budget}${shape}`];
+				}
+			}
+		}
+	}
+	return undefined;
+}
+
 function expectedFormat(rule, format) {
 	if (format?.type !== "json_schema") {
 		return format;
+	}
+	if (rule === "bare") {
+		return { type: format.type, json_schema: { schema: SCHEMA } };
 	}
 	const { strict, schema: _, ...named } = format.json_schema;
 	return {
@@ -346,6 +369,16 @@ const expectedTools = (rule, tools) =>
 				: strict !== undefined && { strict }),
 		},
 	}));
+
+/** For models whose cache the caller can fill by hand: nothing else fills it where the project does not want that. */
+function explicitCacheOptions({ cache_control_mode, prompt_cache_options }) {
+	if (cache_control_mode !== "off" && prompt_cache_options) {
+		return { prompt_cache_options };
+	}
+	return ![undefined, "auto"].includes(cache_control_mode)
+		? { prompt_cache_options: { mode: "explicit" } }
+		: {};
+}
 
 /** The text of the body `push_body` in chat_request.blood writes. */
 function expectedBody(traits, request) {
@@ -377,15 +410,19 @@ function expectedBody(traits, request) {
 	const choice =
 		request.tool_choice &&
 		(choices.includes(mode) ? request.tool_choice : "auto");
-	const tail =
-		traits.tails[
-			tailKey(request, tools !== undefined || format !== undefined)
-		] ?? traits.tails[tailKey(request, false)];
+	const tail = tailFor(
+		traits.tails,
+		request,
+		tools !== undefined || format !== undefined,
+	);
+	if (tail.refusal !== undefined) {
+		return tail.refusal;
+	}
 	const limit =
 		request.max_tokens === undefined
 			? undefined
 			: Math.max(request.max_tokens, traits.leastMaxTokens ?? -Infinity);
-	let budget = tail?.budget;
+	let budget = tail.budget;
 	if (budget !== undefined) {
 		budget = request.reasoning_max_tokens ?? budget;
 		if (limit !== undefined && budget >= limit) {
@@ -412,6 +449,7 @@ function expectedBody(traits, request) {
 			request.cache_control_mode !== "off" && {
 				prompt_cache_retention: request.prompt_cache_retention,
 			}),
+		...(traits.explicitCache && explicitCacheOptions(request)),
 		...(request.stream &&
 			traits.asksForUsage && { stream_options: { include_usage: true } }),
 		...(traits.cacheKey === "conversation" && { prompt_cache_key: cached }),
@@ -419,18 +457,25 @@ function expectedBody(traits, request) {
 		temperature: traits.fixedTemperature ?? request.temperature,
 		[traits.maxTokensName]: limit,
 		top_p: request.top_p,
-		frequency_penalty: request.frequency_penalty,
-		presence_penalty: request.presence_penalty,
+		...(!traits.dropsPenalties && {
+			frequency_penalty: request.frequency_penalty,
+			presence_penalty: request.presence_penalty,
+		}),
 		stop: traits.sendsStop ? request.stop : undefined,
 		seed: traits.sendsSeed ? request.seed : undefined,
 	});
-	return tail && `${head.slice(0, -1)}${tail.json}${budget ?? ""}}`;
+	const verbosity =
+		traits.sendsVerbosity && request.verbosity
+			? `,"verbosity":"${request.verbosity}"`
+			: "";
+	return `${head.slice(0, -1)}${tail.json}${budget ?? ""}${verbosity}}`;
 }
 
 const HEAD_FIELDS = new Set([
 	...["model", "messages", "stream", "tools", "parallel_tool_calls"],
 	...["tool_choice", "safety_identifier", "user", "prompt_cache_key"],
 	...["prompt_cache_retention", "stream_options", "response_format"],
+	"prompt_cache_options",
 	...[...SAMPLING, "max_completion_tokens", "stop", "seed"],
 ]);
 
@@ -456,35 +501,36 @@ function tailOf(body, budget) {
 /** The tails for every way to ask for reasoning; those TypeScript refuses are missing. */
 async function tailsOf(model, mapping) {
 	const tails = {};
-	const budgets =
-		mapping.reasoningMaxTokens === true ||
-		mapping.chatTemplateThinkingKey !== undefined
-			? [undefined, 777]
-			: [undefined];
-	for (const reasoning_max_tokens of budgets) {
-		for (const reasoning_effort of mapping.reasoning === true
-			? EFFORTS
-			: [undefined]) {
+	for (const reasoning_max_tokens of [undefined, 777]) {
+		for (const reasoning_effort of EFFORTS) {
 			const asked = { reasoning_effort, reasoning_max_tokens };
+			const said = (tail) =>
+				tail && [
+					tail.json,
+					tail.refusal,
+					// The caller's budget takes the place of any other.
+					reasoning_max_tokens ? tail.budget !== undefined : tail.budget,
+				];
 			for (const extra of [
 				{},
 				{ tools: TOOLS },
 				{ response_format: { type: "json_object" } },
 			]) {
-				let body;
+				let tail;
 				try {
-					body = await send(model, mapping, {
+					const body = await send(model, mapping, {
 						messages: [user],
 						...asked,
 						...extra,
 					});
-				} catch {
-					continue;
+					tail = tailOf(body, reasoning_max_tokens);
+				} catch (error) {
+					tail = { json: "", refusal: error.message };
 				}
-				const tail = tailOf(body, reasoning_max_tokens);
 				const shaped = Object.keys(extra).length > 0;
-				const plain = tails[tailKey(asked, false)];
-				if (!isDeepStrictEqual(tail, plain)) {
+				if (
+					!isDeepStrictEqual(said(tail), said(tailFor(tails, asked, shaped)))
+				) {
 					tails[tailKey(asked, shaped)] = tail;
 				}
 			}
@@ -523,10 +569,32 @@ async function factsOf(model, mapping) {
 	const barely = await body({ max_tokens: 1 });
 	const keyed = await body({ prompt_cache_key: "k" });
 	const tooled = await body({ tools: TOOLS, parallel_tool_calls: false });
-	const forced = await body({ tools: TOOLS, tool_choice: "required" });
+	// A deployment can take one of the two and not the other, or one only while it does not think.
+	const forced = await Promise.all(
+		[CHOICES.required, CHOICES.function].flatMap((tool_choice) =>
+			[undefined, "none"].map((reasoning_effort) =>
+				body({ tools: TOOLS, tool_choice, reasoning_effort }).catch(() => ({})),
+			),
+		),
+	);
+	const silenced = await body({
+		tools: TOOLS,
+		reasoning_effort: "none",
+	}).catch(() => ({}));
 	const formatted = await body({ response_format: FORMAT });
 	const { messages } = await body({ messages: HISTORY });
+	const heard = await body({
+		messages: [
+			{
+				role: "user",
+				content: [
+					{ type: "input_audio", input_audio: { data: "a", format: "wav" } },
+				],
+			},
+		],
+	});
 	const ended = await body({ stop: "x", seed: 1 });
+	const checked = await body({ sensitive_word_check: { status: "DISABLE" } });
 	const maxTokensName = ["max_tokens", "max_completion_tokens"].find(
 		(name) => name in limited,
 	);
@@ -542,12 +610,15 @@ async function factsOf(model, mapping) {
 		systemRole: messages[1].role,
 		dropsEmptyParts: messages[1].content.length === 1,
 		keepsCacheMarkers: "cache_control" in messages.at(-1).content[0],
+		keepsCacheTimes:
+			messages.at(-1).content[1].cache_control?.ttl !== undefined || undefined,
 		fillsAnswers: messages.some(({ tool_calls, content }) =>
 			tool_calls?.some(({ id }) => id === "1") ? content === "" : false,
 		),
 		joinsResultParts:
 			messages.find(({ tool_call_id }) => tool_call_id === "2").content ===
 			"one\ntwo",
+		wrapsAudio: heard.messages[0].content[0].input_audio.data !== "a",
 		identifier:
 			["safety_identifier", "user"].find((name) => name in plain) ?? "",
 		cacheKey:
@@ -557,23 +628,35 @@ async function factsOf(model, mapping) {
 					? "caller"
 					: "",
 		cacheRetentions: retentions,
+		explicitCache:
+			"prompt_cache_options" in (await body({ cache_control_mode: "off" })) ||
+			undefined,
 		asksForUsage: "stream_options" in streamed,
 		maxTokensName,
 		leastMaxTokens:
 			barely[maxTokensName] === 1 ? undefined : barely[maxTokensName],
 		fixedTemperature: plain.temperature,
+		dropsPenalties:
+			!("frequency_penalty" in (await body({ frequency_penalty: 0.1 }))) ||
+			undefined,
 		sendsStop: "stop" in ended,
 		sendsSeed: "seed" in ended,
+		sendsVerbosity:
+			"verbosity" in (await body({ verbosity: "low" })) || undefined,
+		checksWords: "sensitive_word_check" in checked || undefined,
 		choices: await choicesOf(model, mapping),
 		quietChoices: await choicesOf(model, mapping, "none"),
 		sendsParallelToolCalls: "parallel_tool_calls" in tooled,
 		quietsForcedTools:
-			"enable_thinking" in forced && !("enable_thinking" in tooled),
+			forced.some((sent) => "enable_thinking" in sent) &&
+			!("enable_thinking" in tooled) &&
+			!("enable_thinking" in silenced),
 		toolSchemas: matches(REWRITTEN, tooled.tools?.[0].function.parameters),
-		formatSchemas: matches(
-			REWRITTEN,
-			formatted.response_format?.json_schema.schema,
-		),
+		formatSchemas: isDeepStrictEqual(formatted.response_format?.json_schema, {
+			schema: SCHEMA,
+		})
+			? "bare"
+			: matches(REWRITTEN, formatted.response_format?.json_schema.schema),
 		tails: await tailsOf(model, mapping),
 	};
 	const wanted = JSON.stringify(messages);
@@ -631,7 +714,16 @@ function* checks() {
 	for (const name of SAMPLING) {
 		yield { messages: [user], [name]: SAMPLED[name] };
 	}
+	for (const cache_control_mode of ["auto", "passthrough", "off"]) {
+		yield { messages: [user], cache_control_mode };
+		yield {
+			messages: [user],
+			cache_control_mode,
+			prompt_cache_options: { mode: "implicit", ttl: "30m" },
+		};
+	}
 	yield { messages: [user], temperature: 0, max_tokens: 1, stop: "x" };
+	yield { messages: [user], verbosity: "high", tools: TOOLS };
 	for (const type of ["text", "json_object"]) {
 		yield { messages: [user], response_format: { type } };
 	}
@@ -676,11 +768,10 @@ export async function describe(model, mapping) {
 	const { maxTokensName, ...rest } = facts;
 	for (const request of checks()) {
 		const expected = expectedBody(facts, request);
-		// Reasoning TypeScript refuses, or that the model does not do, is handed over.
-		if (expected === undefined) {
-			continue;
-		}
-		const sent = JSON.stringify(await send(model, mapping, request));
+		const sent = await send(model, mapping, request).then(
+			JSON.stringify,
+			({ message }) => message,
+		);
 		if (sent !== expected) {
 			if (process.env.EXPORT_DEBUG) {
 				process.stderr.write(

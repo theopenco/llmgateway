@@ -1,0 +1,125 @@
+/// The answer of `/v1/responses/compact`: what the user said, and a summary of everything else in one opaque item.
+/// Mirrors `responses/tools/convert-chat-to-compaction.ts`.
+namespace gateway.respond_compact
+
+/// What the ids of summaries begin with that this gateway can read back.
+priv const ID_PREFIX: str = "cmp_gw_"
+
+/// `convertChatResponseToCompaction`.
+pub fn compaction(
+    chat: gateway.value.Value,
+    items: Vec<gateway.value.Value>,
+    id: str,
+    created_s: i64,
+    mut entropy: gateway.ids.Entropy,
+) -> gateway.value.Value needs { std.sys.Random } fails { gateway.respond_answer.Thrown } {
+    if chat is .Null { fail gateway.respond_answer.Thrown {} }
+    let summary = summary_of(chat)?
+    let output: Vec<gateway.value.Value> = []
+    for item in items { if user_message(item, mut entropy) is .Some(message) { output.push(message) } }
+    output.push(.Object([
+        gateway.value.named("id", .Text(gateway.respond_answer.new_id(ID_PREFIX, mut entropy))),
+        gateway.value.named("type", .Text("compaction")),
+        gateway.value.named("encrypted_content", .Text(std.enc.base64_str(summary, .Standard))),
+    ]))
+    .Object([
+        gateway.value.named("id", .Text(id.clone())),
+        gateway.value.named("object", .Text("response.compaction")),
+        gateway.value.named("created_at", .Number(created_s.to_f64())),
+        gateway.value.named("output", .List(move output)),
+        gateway.value.named("usage", usage_of(chat)),
+    ])
+}
+
+/// `Buffer.from(content ?? "", "utf8")`: a list gives its numbers as bytes, and what is neither text nor list none at all.
+priv fn summary_of(chat: gateway.value.Value) -> std.bytes.Bytes fails { gateway.respond_answer.Thrown } {
+    let bytes = std.bytes.Bytes.new()
+    let .Some(choice) = gateway.respond_answer.first_choice(chat) else { return bytes }
+    let .Some(message) = gateway.value.get(choice, "message") else { return bytes }
+    let .Some(content) = gateway.value.get(message, "content") else { return bytes }
+    match content {
+        .Null => {},
+        .Text(text) => bytes.push_str(gateway.halves.joined(text)),
+        .List(items) => for item in items {
+            let x: f64 = if item is .Number(n) { n } else if item is .Text(text) { gateway.js.number_of(text) } else if item is .Bool(on) && on { 1.0 } else { 0.0 }
+            let whole = if x.is_finite() { x.trunc() } else { 0.0 }
+            bytes.push_byte((whole - (whole / 256.0).floor() * 256.0).to_u8())
+        },
+        _ => fail gateway.respond_answer.Thrown {},
+    }
+    bytes
+}
+
+/// The usage, with a cost only when it is one.
+priv fn usage_of(chat: gateway.value.Value) -> gateway.value.Value {
+    let usage = gateway.respond_answer.usage_of(chat)
+    let has_cost = if gateway.value.get(usage, "cost") is .Some(cost) { cost is .Number(_) } else { false }
+    let has_details = if gateway.value.get(usage, "cost_details") is .Some(details) { gateway.value.is_truthy(details) } else { false }
+    let fields = gateway.respond_answer.take_fields(mut usage)
+    if !has_cost { gateway.value.drop_key(mut fields, "cost") }
+    if !has_details { gateway.value.drop_key(mut fields, "cost_details") }
+    .Object(move fields)
+}
+
+/// `normalizeOutputItem` for what the compacted output keeps: messages of the user. None for the others.
+priv fn user_message(item: gateway.value.Value, mut entropy: gateway.ids.Entropy) -> Option<gateway.value.Value> needs { std.sys.Random } {
+    let fields: Vec<gateway.value.Field> = []
+    let content: Vec<gateway.value.Value> = []
+    match item {
+        .Object(given) => {
+            if gateway.value.text_at(item, "type") is .Some(type) && type != "message" { return .None }
+            if gateway.value.text_at(item, "role") is .Some(role) && role != "user" { return .None }
+            fields = given.clone()
+            content = parts_of(gateway.value.get(item, "content"))
+        },
+        .List(given) => {
+            for at in 0..given.len() { fields.push(gateway.value.named("$at", given[at].clone())) }
+            content = [input_text("")]
+        },
+        _ => {
+            return .Some(.Object([
+                gateway.value.named("type", .Text("message")),
+                gateway.value.named("id", .Text(gateway.respond_answer.new_id("msg_", mut entropy))),
+                gateway.value.named("status", .Text("completed")),
+                gateway.value.named("role", .Text("user")),
+                gateway.value.named("content", .List([input_text(if gateway.value.is_nullish(item) { "" } else { gateway.aisdk.js_text(item) })])),
+            ]))
+        },
+    }
+    gateway.value.set(mut fields, "type", .Text("message"))
+    if gateway.value.text_in(fields, "id") is .None { gateway.value.set(mut fields, "id", .Text(gateway.respond_answer.new_id("msg_", mut entropy))) }
+    if gateway.value.text_in(fields, "status") is .None { gateway.value.set(mut fields, "status", .Text("completed")) }
+    gateway.value.set(mut fields, "role", .Text("user"))
+    gateway.value.set(mut fields, "content", .List(move content))
+    .Some(.Object(move fields))
+}
+
+priv fn input_text(text: str) -> gateway.value.Value { .Object([gateway.value.named("type", .Text("input_text")), gateway.value.named("text", .Text(text.clone()))]) }
+
+/// `normalizeContent` of the user.
+priv fn parts_of(content: Option<view gateway.value.Value>) -> Vec<gateway.value.Value> {
+    let .Some(found) = content else { return [input_text("")] }
+    match found {
+        .Text(text) => [input_text(text)],
+        .List(parts) => parts.map({ part => part_of(part) }),
+        _ => [input_text("")],
+    }
+}
+
+priv fn part_of(part: gateway.value.Value) -> gateway.value.Value {
+    match part {
+        .Object(fields) => {
+            let type: str = if gateway.value.text_at(part, "type") is .Some(name) { name.to_owned() } else { "" }
+            if type == "input_text" || type == "text" {
+                return if gateway.value.text_at(part, "text") is .Some(text) { input_text(text) } else { input_text("") }
+            }
+            if type != "output_text" { return part.clone() }
+            let full = fields.clone()
+            if gateway.value.get(part, "annotations") is .Some(known) && !gateway.value.is_nullish(known) { return part.clone() }
+            gateway.value.set(mut full, "annotations", .List([]))
+            .Object(move full)
+        },
+        .List(_) => part.clone(),
+        _ => input_text(gateway.aisdk.js_text(part)),
+    }
+}

@@ -3,15 +3,25 @@ Package {
     version: "0.1.0"
     src: "src"
     entry: "gateway.main"
-    ffi: Ffi { symbols: ["getrlimit", "setrlimit"] }
+    ffi: Ffi {
+        symbols: [
+            "getrlimit", "setrlimit", "setsockopt", "socketpair", "pthread_create", "pthread_attr_init", "pthread_attr_setstacksize",
+            "pthread_attr_setdetachstate", "pthread_attr_destroy", "gateway_thread", "gateway_desk_sit", "gateway_main",
+            "gateway_trap_text",
+        ]
+        common: Link { c_sources: ["library/trap.c"] }
+    }
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "redis", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
         Dep { name: "pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "brotli", source: .Blood }
         Dep { name: "decimal", source: .Blood }
         Dep { name: "uint", source: .Blood }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
+        Dep { name: "regex", source: .Blood }
+        Dep { name: "image", source: .Blood }
     ]
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }

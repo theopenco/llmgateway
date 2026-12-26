@@ -285,98 +285,6 @@ const image = {
 	type: "image_url",
 	image_url: { url: "data:image/png;base64,iVBORw0KGgo=" },
 };
-/** Requests that must go to TypeScript, whatever it does with them. */
-const refused = [
-	["null tools", ask({ tools: null })],
-	["choice without tools", { messages: [user], tool_choice: "auto" }],
-	["null choice", ask({ tool_choice: null })],
-	["unknown choice", ask({ tool_choice: "any" })],
-	["choice web search", ask({ tool_choice: { type: "web_search" } })],
-	[
-		"choice allowed tools",
-		ask({ tool_choice: { type: "allowed_tools", tools: [] } }),
-	],
-	["web search", ask({ tools: [{ type: "web_search" }] })],
-	["web search too", ask({ tools: [fn(), { type: "web_search" }] })],
-	["custom tool", ask({ tools: [{ type: "custom", custom: { name: "a" } }] })],
-	["no type", ask({ tools: [{ function: { name: "a" } }] })],
-	["no name", ask({ tools: [{ type: "function", function: {} }] })],
-	["null description", ask({ tools: [fn({ description: null })] })],
-	["null parameters", ask({ tools: [fn({ parameters: null })] })],
-	["parameters list", ask({ tools: [fn({ parameters: [] })] })],
-	["null strict", ask({ tools: [fn({ strict: null })] })],
-	["parallel text", ask({ parallel_tool_calls: "yes" })],
-	[
-		"unnamed call",
-		history(
-			calls([call("a", { function: { name: "", arguments: "" } })]),
-			result("a"),
-		),
-	],
-	[
-		"blank name",
-		history(
-			calls([call("a"), call("b", { function: { name: " ", arguments: "" } })]),
-			result("a"),
-			result("b"),
-		),
-	],
-	["null calls", history(calls(null, { content: "x" }), user)],
-	[
-		"image result",
-		history(calls([call("a")]), result("a", [...text("see"), image])),
-	],
-	["null result", history(calls([call("a")]), result("a", null))],
-	[
-		"result without id",
-		history(calls([call("a")]), { role: "tool", content: "x" }),
-	],
-	[
-		"function role",
-		history(calls([call("a")]), {
-			role: "function",
-			name: "get_weather",
-			content: "x",
-		}),
-	],
-	[
-		"arguments object",
-		history(
-			calls([call("a", { function: { name: "f", arguments: {} } })]),
-			result("a"),
-		),
-	],
-	[
-		"call without id",
-		history(
-			{
-				role: "assistant",
-				content: null,
-				tool_calls: [
-					{ type: "function", function: { name: "f", arguments: "" } },
-				],
-			},
-			result("a"),
-		),
-	],
-	[
-		"calls of a user",
-		history({ role: "user", content: "x", tool_calls: [call("a")] }),
-	],
-	["id of a user", history({ role: "user", content: "x", tool_call_id: "a" })],
-	[
-		"result cache control",
-		history(
-			calls([call("a")]),
-			result("a", "x", { tool_result_cache_control: { type: "ephemeral" } }),
-		),
-	],
-	[
-		"prototype",
-		'{"messages":[{"role":"user","content":"x"}],"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object","__proto__":{}}}}]}',
-	],
-];
-
 const usage = {
 	prompt_tokens: 60,
 	completion_tokens: 17,
@@ -961,7 +869,7 @@ const pick = (catalogue, ported) => {
 };
 
 /** Every case once, taking turns among the providers that ran it, small enough to keep in the repo. */
-const sample = ({ requests: all, refused: handed, answers }) => {
+const sample = ({ requests: all, answers }) => {
 	const kept = [
 		"openai/",
 		"deepinfra/deepseek",
@@ -1006,7 +914,6 @@ const sample = ({ requests: all, refused: handed, answers }) => {
 				label.startsWith("openai/gpt-4o-mini") ||
 				(labels.has(label) && few.includes(name)),
 		),
-		refused: handed,
 		answers: chosen,
 	};
 };
@@ -1018,7 +925,7 @@ export async function record({
 	defaultJson,
 	defaultStream,
 }) {
-	const out = { requests: [], refused: [], answers: [] };
+	const out = { requests: [], answers: [] };
 	const main = "openai/gpt-4o-mini";
 	const { encodeChatMessages } = await import(
 		`${process.env.WT}/apps/gateway/dist/chat/tools/tokenizer.js`
@@ -1070,11 +977,6 @@ export async function record({
 				await ask(label, name, fields);
 			}
 		}
-	}
-	for (const [name, fields] of refused) {
-		const body = bodyOf(main, fields);
-		const { status } = await run(body, defaultJson, false);
-		out.refused.push({ name, label: main, body, status });
 	}
 
 	const asked = (ask_) => ({
@@ -1147,13 +1049,7 @@ export async function record({
 		`${J(sample(out)).replaceAll('{"name":', '\n{"name":')}\n`,
 	);
 	console.log(
-		`${out.requests.length} requests, ${out.refused.length} refused, ${out.answers.length} answers, ${labels.length} labels`,
-	);
-	console.log(
-		out.refused
-			.filter((item) => item.status)
-			.map((item) => `${item.status} ${item.name}`)
-			.join(", "),
+		`${out.requests.length} requests, ${out.answers.length} answers, ${labels.length} labels`,
 	);
 	console.log(`${strange.length} strange`);
 	for (const item of strange.slice(0, 25)) {

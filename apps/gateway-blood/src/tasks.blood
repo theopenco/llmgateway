@@ -1,0 +1,62 @@
+/// Things a thread of the desk does side by side with others, see [[gateway.desk.hand_out]]. To add one: a variant of
+/// [[Task]] with everything it needs, one of [[Answer]], and a line in [[run]].
+namespace gateway.tasks
+
+pub enum Task {
+    /// One call to the internal classifier.
+    Classify { url: str, prompt: str, trace: gateway.trace.Trace, until_ns: u64 },
+    /// All a classifier has to say about the text of a request.
+    Read(gateway.safety.Reading),
+    /// What OpenAI says about a picture of it.
+    Look { url: str, about: gateway.safety_openai.About, until_ns: u64 },
+    /// One search of the web.
+    Search(gateway.web_search.Job),
+    /// Fetches a picture a caller names.
+    Picture(gateway.contents_fetch.Job),
+    /// One request, and all of its answer.
+    Call(gateway.desk.Request),
+    /// Has the moderation service look at pictures or videos.
+    Scan(gateway.media_safety.Ask),
+}
+
+pub enum Answer {
+    Classified(gateway.safety_calls.Answer),
+    Read(gateway.safety.Read),
+    Seen(gateway.safety.Seen),
+    Searched(Option<gateway.web_search.Found>),
+    Picture(gateway.contents_fetch.Outcome),
+    Called(Reply),
+    Scanned(gateway.media_safety.Outcome),
+    /// A trap ended it, or nobody wanted it any more.
+    Lost,
+}
+
+pub enum Reply {
+    Said { status: u16, reason: str, headers: Vec<gateway.desk.Header>, bytes: std.bytes.Bytes },
+    Unheard(gateway.desk.Failed),
+}
+
+/// Sends a request and reads the answer to its end.
+pub fn call(mut d: gateway.desk.Desk, move request: gateway.desk.Request) -> Reply needs { gateway.desk.Host } fails { gateway.desk.Left } {
+    let res = gateway.desk.fetch(mut d, move request) catch {
+        gateway.desk.Left {} => fail gateway.desk.Left {},
+        failed => return .Unheard(failed),
+    }
+    let bytes = gateway.desk.bytes(mut d, mut res) catch {
+        gateway.desk.Left {} => fail gateway.desk.Left {},
+        failed => return .Unheard(failed),
+    }
+    .Said { status: res.status, reason: res.reason.clone(), headers: res.headers.clone(), bytes }
+}
+
+pub fn run(mut d: gateway.desk.Desk, task: Task) -> Answer needs { gateway.desk.Host } fails { gateway.desk.Left } {
+    match task {
+        .Classify { url, prompt, trace, until_ns } => .Classified(gateway.safety.classify(mut d, url, prompt, trace, until_ns)?),
+        .Read(reading) => .Read(gateway.safety.read(mut d, reading)?),
+        .Look { url, about, until_ns } => .Seen(gateway.safety.look(mut d, url, about, until_ns)?),
+        .Search(job) => .Searched(gateway.web_search.run(mut d, job)?),
+        .Picture(job) => .Picture(gateway.contents_fetch.run(mut d, job)?),
+        .Call(request) => .Called(call(mut d, request.clone())?),
+        .Scan(ask) => .Scanned(gateway.media_safety.scan(mut d, ask)?),
+    }
+}

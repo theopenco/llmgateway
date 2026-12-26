@@ -1,0 +1,357 @@
+/// `POST /v1/audio/transcriptions` on the desk: what was said is written down. Mirrors the handler of `transcriptions.ts`:
+/// the form, who asks, the one provider that serves the model with one key after the other, and the bill.
+namespace gateway.transcription
+
+/// What is known of the request once it was let in.
+priv struct Case {
+    ask: gateway.transcript_form.Ask,
+    facts: gateway.audio.Facts,
+    /// The model's id in the catalogue, and its name at the provider.
+    model: str,
+    upstream_model: str,
+    provider: str,
+    location: Option<str>,
+    is_free: bool,
+    names_provider: bool,
+    request_id: str,
+    source: Option<str>,
+    key: gateway.account.Key,
+    payer: gateway.svc_account.Payer,
+    variant: gateway.credentials.Variant,
+    retains: bool,
+    /// The id of the last log row, which earlier ones point to.
+    log_id: str,
+}
+
+/// A credential and where it leads.
+priv struct Attempt {
+    credential: gateway.credentials.Credential,
+    url: str,
+}
+
+pub fn serve(mut d: gateway.desk.Desk, mut c: gateway.desk.Call)
+    needs { gateway.desk.Host }
+    fails { gateway.auth.Refusal, gateway.desk.Unavailable, gateway.desk.Left }
+{
+    gateway.desk.admit(mut d, mut c)?
+    let content_type = gateway.svc_account.header(c, "content-type") ?? ""
+    let end = std.text.find_byte_in(content_type, 0, content_type.len(), ';')
+    if std.text.ascii_lower_str(gateway.bodies.trimmed(content_type[..end])) != "multipart/form-data" {
+        let _ = gateway.svc_log.request_id_of(mut d, mut c)
+        refuse(mut d, mut c, gateway.transcript_form.Wrong { message: "Content-Type must be multipart/form-data for transcription requests", param: .None, code: "invalid_content_type" })
+        return
+    }
+    if !gateway.transcript_form.is_admitted(content_type) { fail gateway.auth.Refusal { status: 415, message: "Unsupported Media Type", early: true } }
+    let parts = gateway.desk.multipart(mut d, mut c)?
+    let reading = gateway.transcript_form.read(parts) catch { gateway.zod.Broken { .. } => fail gateway.refuse.unexpected() }
+    if reading is .Issues(issues) {
+        gateway.door.refuse_body(mut d, mut c, issues)
+        return
+    }
+    let request_id = gateway.svc_log.request_id_of(mut d, mut c)
+    let ask = match move reading {
+        .Right(found) => found,
+        .Wrong(wrong) => {
+            refuse(mut d, mut c, wrong)
+            return
+        },
+        _ => fail gateway.refuse.nul_character(),
+    }
+    let entered = admitted(mut d, mut c, move ask, request_id)?
+    let it = match move entered {
+        .In(found) => found,
+        .Out(wrong) => {
+            refuse(mut d, mut c, wrong)
+            return
+        },
+    }
+    let failed = gateway.calls.FailedKeys.new()
+    let first = resolve(mut d, it, failed)?
+    run(mut d, mut c, it, move first, move failed)?
+}
+
+priv fn refuse(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, wrong: gateway.transcript_form.Wrong) needs { gateway.desk.Host } { gateway.desk.send_json(mut d, mut c, 400, wrong.json()) }
+
+// Who asks
+
+priv enum Entered {
+    In(Case),
+    /// Refused in words of the endpoint's own.
+    Out(gateway.transcript_form.Wrong),
+}
+
+/// Everything that can refuse the request before a key is looked for, in the order of TypeScript.
+priv fn admitted(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, move ask: gateway.transcript_form.Ask, request_id: str) -> Entered
+    needs { gateway.desk.Host }
+    fails { gateway.auth.Refusal, gateway.desk.Unavailable }
+{
+    let key = gateway.door.key_of(mut d, c)?
+    let .Some(found) = gateway.audio.find_transcription(d.catalogue, ask.model, gateway.desk.now_ms(d)) else { return .Out(gateway.transcript_form.no_such_model(ask.model)) }
+    let model = d.catalogue.models[found.model].id.clone()
+    let is_free = d.catalogue.models[found.model].free
+    let mapping = d.catalogue.models[found.model].providers[found.mapping].clone()
+    let provider = mapping.provider_id.clone()
+    gateway.svc_account.assert_eu_resident_candidate(d, ask.model, provider, mapping.location)?
+    if gateway.transcripts.unsupported(provider, ask.options) is .Some(name) {
+        return .Out(gateway.transcript_form.Wrong { message: "Parameter `$name` is not supported by ${ask.model}", param: .Some(name), code: "unsupported_parameter" })
+    }
+    if ask.options.url is .Some(url) && why_unsafe(mut d, url)? is .Some(why) {
+        return .Out(gateway.transcript_form.Wrong { message: "Invalid audio URL: $why", param: .Some("url"), code: "invalid_url" })
+    }
+    let source = gateway.svc_account.validate_source(gateway.svc_account.header(c, "x-source"), gateway.svc_account.header(c, "http-referer"))?
+
+    let payer = gateway.door.payer_of(mut d, c, key)?
+    gateway.svc_account.assert_test_wallet_model_allowed(d, payer.wallet, model)?
+    gateway.svc_account.assert_no_coding_plan(payer.organization, "Transcription is")?
+    let retains = gateway.svc_account.retains(d, payer.organization, key)
+
+    let wish = gateway.account.Wish { model: model.clone(), requested_provider: .Some(provider.clone()), client_ip: c.client_ip.clone() }
+    let _ = gateway.svc_account.assert_request_model_access(mut d, key, payer.project.organization_id, payer.organization, wish)?
+    let choice = gateway.svc_account.Choice { provider: provider.clone(), model: model.clone(), requested: .Some(ask.model.clone()) }
+    gateway.svc_account.assert_provider_compliant(mut d, payer.organization, payer.project.organization_id, key, choice)?
+    let variant = gateway.svc_account.get_licensed_organization_env_variant(d, payer.organization)
+    .In(Case {
+        ask,
+        facts: mapping.audio.clone() ?? gateway.audio.Facts {},
+        model,
+        upstream_model: mapping.external_id.clone(),
+        provider,
+        location: mapping.location.clone(),
+        is_free,
+        names_provider: found.names_provider,
+        request_id: request_id.clone(),
+        source,
+        key,
+        payer,
+        variant,
+        retains,
+        log_id: gateway.desk.short_id(mut d),
+    })
+}
+
+/// Why the provider must not be sent to that URL, which it fetches itself. When DNS is down, that is not the client's fault.
+priv fn why_unsafe(mut d: gateway.desk.Desk, url: str) -> Option<str> needs { gateway.desk.Host } fails { gateway.auth.Refusal } {
+    let start = std.text.ascii_lower_str(gateway.halves.first_units(url, 8))
+    if !start.starts_with("https://") && !start.starts_with("http://") { return .Some("Content URL must use https") }
+    if !d.world.video.guards { return .None }
+    if gateway.url.unsafe_reason(url, "Content URL") is .Some(why) { return .Some(why) }
+    let .Some(parsed) = gateway.url.parse(url) else { return .None }
+    gateway.desk.assert_resolved_host_safe(mut d, parsed.hostname(), "Content URL") catch {
+        gateway.desk.Unsafe { message, is_transient, .. } => {
+            if is_transient { fail gateway.auth.Refusal { status: 503, message } }
+            return .Some(message)
+        },
+    }
+    .None
+}
+
+// Keys
+
+/// `resolveAttempt`: the organization's own key if the project takes those, else one of the platform's.
+priv fn resolve(mut d: gateway.desk.Desk, it: Case, failed: gateway.calls.FailedKeys) -> Attempt needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.desk.Unavailable } {
+    let mode = it.payer.project.mode.clone()
+    let organization_id = it.payer.project.organization_id.clone()
+    let excluded_ids = failed.ids_for(it.provider, .None)
+    let own: Option<gateway.credentials.KeyRow> = .None
+    if mode == "api-keys" || mode == "hybrid" {
+        let search = gateway.svc_keys.Search { scope: it.upstream_model.clone(), excluded: excluded_ids.clone() }
+        own = gateway.svc_keys.find_provider_key(mut d, organization_id, it.provider, search, { row => gateway.credentials.allows(row, it.model) })?
+        if own.is_none() && mode == "api-keys" { fail gateway.refuse.no_provider_key(it.provider) }
+    } else if mode != "credits" {
+        fail gateway.door.wrong_mode(mode)
+    }
+    let credential = if own is .Some(row) {
+        gateway.svc_keys.read_provider_key(d, row)?
+    } else {
+        gateway.svc_purse.assert_credits_available(mut d, it.payer.organization, it.is_free, .DevFirst, mode == "hybrid")?
+        let options = gateway.svc_keys.Options {
+            scope: it.upstream_model.clone(),
+            model: .Some(it.model.clone()),
+            variant: it.variant,
+            organization_id: .Some(organization_id),
+            excluded_indexes: failed.indexes_for(it.provider, .None),
+            excluded_ids,
+        }
+        let platform = gateway.svc_keys.resolve_platform_credential(mut d, it.provider, options)?
+        platform.credential.clone()
+    }
+    gateway.svc_purse.assert_storage_credits(it.payer.organization, it.retains)?
+    if credential.key.is_empty() { fail gateway.auth.Refusal { status: 500, message: "No token" } }
+    let known = d.catalogue.provider(it.provider)
+    let .Some(place) = gateway.calls.base_url(known, credential, d.cfg.environment, it.facts.transcription_url) else { fail gateway.calls.no_base_url(it.provider) }
+    let .Some(path) = gateway.transcripts.path_of(it.provider) else { fail gateway.refuse.unexpected() }
+    Attempt { credential, url: "$place$path" }
+}
+
+/// `resolveNextAttempt`: another key of the same provider, if there is one that can be used.
+priv fn resolve_next(mut d: gateway.desk.Desk, it: Case, mut failed: gateway.calls.FailedKeys, after: Attempt) -> Option<Attempt> needs { gateway.desk.Host } {
+    failed.remember(it.provider, .None, after.credential)
+    let next: Option<Attempt> = try resolve(mut d, it, failed)
+    if next is .Some(found) && gateway.calls.is_same_key(found.credential, after.credential) { return .None }
+    next
+}
+
+// The request
+
+priv fn request(d: gateway.desk.Desk, c: gateway.desk.Call, it: Case, attempt: Attempt, client_request_id: Option<str>) -> gateway.desk.Request needs { gateway.desk.Host } fails { gateway.auth.Refusal } {
+    let about = gateway.calls.About { request_id: it.request_id.clone(), client_request_id: client_request_id.clone(), token_type: .ApiKey }
+    let headers: Vec<(str, str)> = if d.catalogue.provider(it.provider) is .Some(known) { known.call.headers_for(attempt.credential.key, about) } else { [] }
+    gateway.calls.spread_headers(mut headers, gateway.transcripts.headers_of(it.provider, attempt.credential.key))
+    let sent: Vec<gateway.desk.Header> = []
+    for (name, value) in headers { sent.push(gateway.desk.Header { name: name.clone(), value: value.clone() }) }
+    if d.cfg.is_eu && !gateway.eu.is_resident_request(attempt.url, .None, d.catalogue.eu_hosts) {
+        fail gateway.eu.outside()
+    }
+    let is_tenant = attempt.credential.kind is .Own && !(attempt.credential.base_url.clone() ?? "").is_empty()
+    gateway.desk.Request {
+        method: "POST",
+        url: attempt.url.clone(),
+        headers: sent,
+        body: body_of(it),
+        guard: if is_tenant && d.world.video.guards { .Tenant } else { .Provider },
+        trace: .Some(gateway.trace.Trace { id: c.trace_id.clone(), is_sampled: gateway.ids.is_sampled(d.cfg.sampled_below, c.trace_id) }),
+        total_ms: .Some(d.cfg.plain_timeout_ms),
+        most_bytes: if is_tenant { .Some(d.cfg.stream_buffer()) } else { .None },
+        cuts_errors: is_tenant,
+    }
+}
+
+/// `buildTranscriptionBody`.
+priv fn body_of(it: Case) -> gateway.desk.Body {
+    if gateway.transcripts.takes_json(it.provider) {
+        let json = std.bytes.Bytes.new()
+        gateway.transcripts.push_json(mut json, it.provider, it.upstream_model, it.ask.options, it.ask.audio)
+        return .Bytes(json)
+    }
+    let parts: Vec<gateway.desk.Part> = []
+    for (name, value) in gateway.transcripts.form_fields(it.provider, it.upstream_model, it.ask.options) {
+        parts.push(gateway.desk.Part { name: name.clone(), value: std.bytes.Bytes.from_vec(std.bytes.of_str(value)) })
+    }
+    if it.ask.options.url.is_none() && it.ask.options.file is .Some(file) {
+        parts.push(gateway.desk.Part {
+            name: "file",
+            value: it.ask.audio.clone(),
+            filename: .Some(if file.name.is_empty() { "audio" } else { file.name.clone() }),
+            content_type: if file.mime.is_empty() { .None } else { .Some(file.mime.clone()) },
+        })
+    }
+    .Parts(parts)
+}
+
+/// Writes the row of an attempt.
+priv fn log(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, it: Case, attempt: Attempt, client_request_id: Option<str>, outcome: gateway.log_row.Outcome) needs { gateway.desk.Host } fails { gateway.auth.Refusal } {
+    let o = gateway.svc_log.options(d, c, it.payer.project, it.key)
+    o.request_id = it.request_id.clone()
+    if attempt.credential.kind is .Own { o.organization_provider_key_id = attempt.credential.row_id.clone() }
+    o.used_provider_key_id = attempt.credential.row_id.clone()
+    o.used_model = "${it.provider}/${it.model}"
+    o.used_model_mapping = .Some(it.upstream_model.clone())
+    o.used_provider = it.provider.clone()
+    o.requested_model = it.ask.model.clone()
+    o.requested_provider = .Some(it.provider.clone())
+    o.messages = .List([.Object([gateway.value.named("role", .Text("user")), gateway.value.named("content", .Text(gateway.transcript_form.preview(it.ask)))])])
+    o.source = it.source.clone()
+    o.api_origin = .Some("transcriptions")
+    o.raw_request = gateway.transcript_form.raw_request(it.provider, it.upstream_model, it.ask)
+    o.upstream_request = .Object(gateway.transcript_form.summary(it.provider, it.upstream_model, it.ask))
+    o.upstream_client_request_id = client_request_id.clone()
+    let row = gateway.svc_log.create_log_entry(d, o)
+    gateway.log_row.finish(mut row, outcome)
+    gateway.svc_log.insert_log(mut d, mut c, move row, it.retains)?
+}
+
+/// Asks the provider, with one key after the other until one works or none is left, and answers.
+priv fn run(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, it: Case, move first: Attempt, move failed: gateway.calls.FailedKeys)
+    needs { gateway.desk.Host }
+    fails { gateway.auth.Refusal, gateway.desk.Left }
+{
+    let attempt = first
+    let tried = failed
+    let attempts: Vec<gateway.choose.Attempt> = []
+    let known: gateway.calls.Call = if d.catalogue.provider(it.provider) is .Some(provider) { provider.call.clone() } else { gateway.calls.Call {} }
+    loop {
+        let own_log_id = gateway.desk.short_id(mut d)
+        let client_request_id = known.client_request_id(mut d.entropy)
+        let is_platform = !(attempt.credential.kind is .Own)
+        let sent = request(d, c, it, attempt, client_request_id)?
+        let got = gateway.svc_errors.fetch_buffered_provider(mut d, move sent, { json => gateway.transcript_answer.is_answer(it.provider, json) })
+        let o = gateway.log_row.Outcome { id: it.log_id.clone(), duration_ms: got.duration_ms.to_f64(), finish_reason: .Null, data_storage_cost: gateway.door.storage(it.retains) }
+        if got.canceled {
+            o.routing_metadata = gateway.door.routing(it.provider, it.names_provider, attempt.credential, attempts)
+            o.finish_reason = .Text("canceled")
+            o.canceled = true
+            o.retried_by = .Some(.None)
+            log(mut d, mut c, it, attempt, client_request_id, o)?
+            fail gateway.desk.Left {}
+        }
+        if got.failed is .Some(cause) {
+            let why = cause.as_failure()
+            gateway.svc_keys.report_key_error(d, attempt.credential, 0, "", it.upstream_model)
+            let next = resolve_next(mut d, it, mut tried, attempt)
+            if next.is_some() { o.id = own_log_id.clone() }
+            attempts.push(gateway.calls.routing_attempt(it.provider, it.model, 0, if why.timed_out { "upstream_timeout" } else { "network_error" }, false, attempt.credential, o.id))
+            o.routing_metadata = gateway.door.routing(it.provider, it.names_provider, attempt.credential, attempts)
+            o.finish_reason = .Text("upstream_error")
+            o.has_error = true
+            o.error_details = gateway.log_row.error_details(0.0, why.status_text, why.text)
+            o.retried_by = .Some(if next.is_some() { .Some(it.log_id.clone()) } else { .None })
+            log(mut d, mut c, it, attempt, client_request_id, o)?
+            if move next is .Some(other) {
+                attempt = other
+                continue
+            }
+            gateway.door.send_unreached(mut d, mut c, why, is_platform, known.stealth)
+            return
+        }
+
+        let status = got.answer.status
+        o.upstream_request_id = .Some(gateway.door.upstream_request_id(d, it.provider, got.headers))
+        o.response_size = gateway.js.utf16_len(got.text).to_f64()
+        if gateway.buffered.is_ok(status) {
+            gateway.svc_keys.report_key_success(d, attempt.credential, it.upstream_model)
+            let bill = gateway.transcript_form.billed(it.provider, it.facts, got.answer.json, gateway.log_row.used_model(it.provider, it.model, it.location))
+            if bill.lacks_duration { gateway.desk.tell(d, gateway.journal.warn("Transcription response missing duration").text("requestId", it.request_id).text("provider", it.provider).text("model", it.upstream_model)) }
+            attempts.push(gateway.calls.routing_attempt(it.provider, it.model, status.to_u16(), "none", true, attempt.credential, it.log_id))
+            o.routing_metadata = gateway.door.routing(it.provider, it.names_provider, attempt.credential, attempts)
+            o.content = bill.content.clone()
+            o.finish_reason = .Text("stop")
+            o.prompt_tokens = bill.input_tokens
+            o.completion_tokens = bill.output_tokens
+            o.total_tokens = gateway.speech_answer.total(bill.input_tokens, bill.output_tokens)
+            o.input_cost = bill.input_cost
+            o.output_cost = bill.output_cost
+            o.request_cost = bill.request_cost
+            o.cost = bill.cost
+            o.estimated_cost = bill.is_estimate
+            log(mut d, mut c, it, attempt, client_request_id, o)?
+            gateway.desk.send_json(mut d, mut c, 200, bill.body)
+            return
+        }
+
+        gateway.svc_keys.report_key_error(d, attempt.credential, status, got.text, it.upstream_model)
+        let reason = gateway.retry.reason_of(status, got.text)
+        let status_text = got.answer.status_text.clone() ?? ""
+        let next: Option<Attempt> = if reason.may_retry() { resolve_next(mut d, it, mut tried, attempt) } else { .None }
+        if next.is_some() { o.id = own_log_id.clone() }
+        attempts.push(gateway.calls.routing_attempt(it.provider, it.model, status.to_u16(), gateway.retry.error_type(status).to_owned(), false, attempt.credential, o.id))
+        o.routing_metadata = gateway.door.routing(it.provider, it.names_provider, attempt.credential, attempts)
+        o.finish_reason = .Text(reason.name().to_owned())
+        o.has_error = true
+        o.error_details = gateway.log_row.error_details(status.to_f64(), status_text, got.text)
+        o.retried_by = .Some(if next.is_some() { .Some(it.log_id.clone()) } else { .None })
+        log(mut d, mut c, it, attempt, client_request_id, o)?
+        if move next is .Some(other) {
+            attempt = other
+            continue
+        }
+        let refused = gateway.svc_errors.Refused { provider: it.provider.clone(), stealth: known.stealth, status, status_text: status_text.clone(), text: got.text.clone(), reason, is_platform }
+        if gateway.door.send_account_error(mut d, mut c, refused, got.headers) { return }
+        let body = match got.answer.json {
+            .Object(_) | .List(_) => gateway.value.to_json(got.answer.json),
+            .Text(said) => gateway.door.error_body(said, "upstream_error", "upstream_error"),
+            _ => gateway.door.error_body(status_text, "upstream_error", "upstream_error"),
+        }
+        gateway.desk.send_json(mut d, mut c, status.to_u16(), body)
+        return
+    }
+}

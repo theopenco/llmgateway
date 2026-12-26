@@ -59,7 +59,7 @@ export function headersFor(tenant, body, changes = {}) {
 }
 
 /** The builders with defaults of their own: `model`, and any option of a case, such as `env`. */
-export function casesWith({ model, ...defaults }) {
+export function casesWith({ model, headers: always, ...defaults }) {
 	function add(name, options) {
 		if (names.has(name)) {
 			throw new Error(`duplicate case ${name}`);
@@ -75,7 +75,7 @@ export function casesWith({ model, ...defaults }) {
 			method = "POST",
 			path = CHAT,
 			body,
-			headers,
+			headers = always,
 			tenant,
 			hangUpAfter,
 			...rest
@@ -88,7 +88,7 @@ export function casesWith({ model, ...defaults }) {
 				: JSON.stringify(body);
 		const list = Array.isArray(headers)
 			? headers
-			: headersFor(owner, payload, headers);
+			: headersFor(owner, payload, { ...defaults.headers, ...headers });
 		add(name, {
 			tenant: owner,
 			methods: [method],

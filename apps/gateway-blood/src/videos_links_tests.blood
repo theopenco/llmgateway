@@ -1,0 +1,206 @@
+/// Checks links, signed URLs, ranges, rows and fingerprints against testdata/videos-links.json, which the compiled
+/// TypeScript produced.
+namespace gateway.videos_links_tests
+
+priv const LINK_SECRET: str = "golden-link-secret"
+
+priv fn hash_secrets() -> Vec<str> { ["golden-new", "golden-old"] }
+
+priv struct Broken { what: str }
+
+priv fn golden() -> std.json.Doc from {} needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let doc = std.json.Doc.new()
+    doc.parse_into(std.sys.Fs.read_text("testdata/videos-links.json")?)?
+    doc
+}
+
+priv fn part(node: std.json.DocNode, name: str) -> std.json.DocNode from { node } fails { Broken } {
+    let .Some(found) = node.get(name) else { fail Broken { what: name.clone() } }
+    found
+}
+
+priv fn text(node: std.json.DocNode, name: str) -> Option<str> { if node.get(name) is .Some(found) { found.as_str() } else { .None } }
+
+priv fn says(node: std.json.DocNode, name: str) -> str { text(node, name) ?? "" }
+
+priv fn is_true(node: std.json.DocNode, name: str) -> bool { if node.get(name) is .Some(found) { found.as_bool() ?? false } else { false } }
+
+priv fn whole(node: std.json.DocNode, name: str) -> i64 { if node.get(name) is .Some(found) { found.as_i64() ?? 0 } else { 0 } }
+
+test "links are signed and accepted as in TypeScript" {
+    provide { std.sys.Host } {
+        let doc = golden()?
+        let now = whole(doc.root(), "now")
+        let links = part(doc.root(), "links")?
+        assert links.len() >= 20
+        let items = links.elems()
+        while items.next(links) is .Some(node) {
+            let base = says(node, "base").trim()
+            if base.is_empty() { base = "http://localhost:4001" }
+            let id = says(node, "id")
+            std.test.assert_eq(id, gateway.videos_tokens.log_url(base, id, LINK_SECRET, now) ?? "", says(node, "log"))
+        }
+        let opens = part(doc.root(), "opens")?
+        assert opens.len() >= 80
+        let tokens = opens.elems()
+        while tokens.next(opens) is .Some(node) {
+            let token = says(node, "token")
+            let id = says(node, "id")
+            std.test.assert_eq(token, gateway.videos_tokens.opens_log(token, id, LINK_SECRET, now), is_true(node, "log"))
+            std.test.assert_eq(token, gateway.videos_tokens.opens_job(token, id, LINK_SECRET, hash_secrets(), now), is_true(node, "job"))
+        }
+    }
+}
+
+test "URLs of buckets are signed as Google's library does it" {
+    provide { std.sys.Host } {
+        let doc = golden()?
+        let now = whole(doc.root(), "now")
+        let pem = "-----BEGIN PRIVATE KEY-----\n${says(doc.root(), "der")}\n-----END PRIVATE KEY-----\n"
+        let buckets = part(doc.root(), "buckets")?
+        assert buckets.len() >= 20
+        let items = buckets.elems()
+        while items.next(buckets) is .Some(node) {
+            let given = says(node, "seconds")
+            let seconds = gateway.videos_settings.settings({ name => if name == "LLM_GOOGLE_VERTEX_SIGNED_URL_TTL_SECONDS" { .Some(given.clone()) } else { .None } }).signed_seconds
+            let bucket = says(node, "bucket")
+            let path = says(node, "path")
+            std.test.assert_eq(path, gateway.gcs_sign.made_up("https://storage.googleapis.com", bucket, path, seconds), says(node, "madeUp"))
+            let .Some(wanted) = text(node, "url") else {
+                assert seconds > 604_800.0
+                continue
+            }
+            let .Some(plan) = gateway.gcs_sign.draft("https://storage.googleapis.com", bucket, path, says(doc.root(), "email"), seconds.to_u64(), now) else { fail Broken { what: path } }
+            let .Some(signature) = gateway.gcp.sign_sha256(pem, plan.to_sign) else { fail Broken { what: "signature" } }
+            std.test.assert_eq(path, plan.signed(signature) ?? "", wanted)
+        }
+        let lasting = part(doc.root(), "lasting")?
+        let times = lasting.elems()
+        while times.next(lasting) is .Some(node) {
+            let given = says(node, "given")
+            let s = gateway.videos_settings.settings { name => if name == "LLM_GOOGLE_VERTEX_SIGNED_URL_TTL_SECONDS" { .Some(given.clone()) } else { .None } }
+            std.test.assert_eq(given, s.signed_seconds.to_i64(), whole(node, "seconds"))
+        }
+    }
+}
+
+test "a range gets the bytes TypeScript gives" {
+    provide { std.sys.Host } {
+        let doc = golden()?
+        let ranges = part(doc.root(), "ranges")?
+        assert ranges.len() >= 200
+        let items = ranges.elems()
+        while items.next(ranges) is .Some(node) {
+            let size = whole(node, "size").to_u64()
+            let range = text(node, "range")
+            let found = gateway.videos_content.part_of(size, range, text(node, "condition") is .Some(_))
+            let what = "$size ${range ?? "-"}"
+            std.test.assert_eq(what, found.status.to_i64(), whole(node, "status"))
+            std.test.assert_eq(what, "0123456789"[found.from..found.to].clone(), says(node, "body"))
+            let headers = part(node, "headers")?
+            let lines = gateway.videos_content.lines_of(found, size, "video/webm")
+            let wanted = "accept-ranges: ${says(headers, "accept-ranges")}\r\n"
+            if text(headers, "content-range") is .Some(value) { wanted.push("content-range: $value\r\n") }
+            wanted.push("content-type: ${says(headers, "content-type")}\r\n")
+            std.test.assert_eq(what, lines, wanted)
+        }
+    }
+}
+
+test "a provider's word for the type of a video adds no headers to the answer" {
+    assert gateway.videos_content.header_type("video/mp4") == .Some("video/mp4")
+    assert gateway.videos_content.header_type(" video/mp4; codecs=\"avc1\"\r\n") == .Some("video/mp4; codecs=\"avc1\"")
+    for text in ["video/mp4\r\nset-cookie: a=b", "video/mp4\nx: y", "video/mp4\rx: y", "video/\0mp4", "video/mp4\r\n\r\nHTTP/1.1 200 OK", "video/日本"] {
+        assert gateway.videos_content.header_type(text) is .None
+    }
+}
+
+/// A row with nothing in it but the two answers of the provider.
+priv fn row_of(node: std.json.DocNode) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    for i in 0..gateway.queries.VIDEO_JOB_COLUMNS.len() {
+        if i > 0 { out.push_byte(',') }
+        let name: str = match gateway.queries.VIDEO_JOB_COLUMNS[i] {
+            "upstream_status_response" => "status",
+            "upstream_create_response" => "created",
+            _ => "",
+        }
+        if node.get(name) is .Some(answer) { gateway.js.push_node(mut out, answer) } else { out.push_str("null") }
+    }
+    out.push_byte(']')
+    out.into_str_lossy()
+}
+
+test "a row says where the video is" {
+    provide { std.sys.Host } {
+        let doc = golden()?
+        let rows = part(doc.root(), "rows")?
+        assert rows.len() >= 200
+        let items = rows.elems()
+        while items.next(rows) is .Some(node) {
+            let text_of_row = row_of(node)
+            let own = std.json.Doc.parse(text_of_row)?
+            let provider = says(node, "provider")
+            let wanted = part(node, "inline")?
+            let found = gateway.videos_content.inline_of(own.root())
+            std.test.assert_eq(text_of_row, gateway.videos_content.has_inline(own.root()), !wanted.is_null())
+            if found is .Some(video) {
+                std.test.assert_eq(text_of_row, video.data, says(wanted, "bytesBase64Encoded"))
+                std.test.assert_eq(text_of_row, video.content_type, says(wanted, "mimeType"))
+            } else {
+                assert wanted.is_null()
+            }
+            std.test.assert_eq(text_of_row, gateway.videos_content.file_name(own.root(), provider), text(node, "file"))
+            std.test.assert_eq(text_of_row, gateway.videos_content.is_with_provider(own.root(), provider), is_true(node, "direct"))
+            std.test.assert_eq(text_of_row, gateway.videos_content.answered_url(own.root()), text(node, "url"))
+        }
+    }
+}
+
+test "credentials are recognised by their fingerprints" {
+    provide { std.sys.Host } {
+        let doc = golden()?
+        let known = part(doc.root(), "credentials")?
+        let items = known.elems()
+        while items.next(known) is .Some(node) {
+            let provider = says(node, "provider")
+            let base = says(node, "baseUrl")
+            let token = says(node, "token")
+            let key_id = text(node, "keyId")
+            let pin = says(node, "pin")
+            std.test.assert_eq(provider, gateway.videos_pin.pin_of(provider, base, token, key_id, "golden-new"), pin)
+            for name in ["pin", "older"] {
+                let binding = gateway.videos_pin.Binding { pin: text(node, name) }
+                assert binding.fits(provider, base, token, key_id, hash_secrets())
+                assert !binding.fits(provider, base, "$token.", key_id, hash_secrets())
+                assert !binding.fits(provider, base, token, .Some("other"), hash_secrets())
+            }
+        }
+        let notes = part(doc.root(), "notes")?
+        assert notes.len() >= 50
+        let marks = notes.elems()
+        while marks.next(notes) is .Some(node) {
+            let created = part(node, "created")?
+            let what = "${says(node, "provider")} ${says(node, "model")} ${whole(node, "at")}"
+            let binding = gateway.videos_pin.binding_of(if created.is_null() { .None } else { .Some(created) }, says(node, "provider"), says(node, "model"))
+            std.test.assert_eq(what, binding is .Some(_), is_true(node, "binds"))
+            if binding is .Some(b) { std.test.assert_eq(what, b.pin, text(node, "pin")) }
+            let sources = gateway.videos_pin.sources_of(if created.is_null() { .None } else { .Some(created) })
+            let wanted = part(node, "sources")?
+            std.test.assert_eq(what, sources is .Some(_), !wanted.is_null())
+            if sources is .Some(s) {
+                std.test.assert_eq(what, named(s.key), says(wanted, "apiKey"))
+                std.test.assert_eq(what, named(s.base_url), says(wanted, "baseUrl"))
+            }
+        }
+    }
+}
+
+priv fn named(variant: gateway.credentials.Variant) -> str {
+    match variant {
+        .Enterprise => "enterprise",
+        .Plans => "plans",
+        _ => "default",
+    }
+}

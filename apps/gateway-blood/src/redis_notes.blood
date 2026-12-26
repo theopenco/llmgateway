@@ -1,0 +1,71 @@
+/// What the process log says of commands that Redis refused or never answered, in the words TypeScript has where it sends them.
+/// Commands it sends as a pipeline are left out: ioredis has no error for those.
+namespace gateway.redis_notes
+
+/// The error of ioredis for a command it gives up.
+pub const GIVEN_UP: str = "Reached the max retries per request limit (which is 20). Refer to \"maxRetriesPerRequest\" option for details."
+
+/// What Redis objects to, if `root` is an error.
+pub fn objection(tape: redis.RespTape, root: u64) -> Option<str> {
+    if tape.node(root).kind() is .SimpleError | .BulkError { .Some(std.text.from_utf8_lossy(tape.bytes_of(root))) } else { .None }
+}
+
+/// Chat `c` goes on without the reply it asked for as `part`.
+pub fn of_chat(mut r: gateway.server.Reactor, c: gateway.chat.Chat, part: u16, why: str) {
+    let of_pins = match part {
+        gateway.chat.PINS_REPLY => "Failed to read reasoning credential pin",
+        gateway.chat.REPLAY_REPLY => "Failed to read reasoning credential pins",
+        gateway.chat.THINKING_REPLY => "Failed to read rejected thinking",
+        gateway.chat.REFUSED_PINS_REPLY => "Failed to record rejected reasoning",
+        _ => "",
+    }
+    if !of_pins.is_empty() {
+        gateway.chat_journal.tell(mut r, c, gateway.journal.warn(of_pins).text("organizationId", c.organization_id).fault("error", why))
+        return
+    }
+    let line = match part {
+        gateway.chat.RATE_REPLY => gateway.journal.error("Error checking org rate limit:"),
+        gateway.chat.SLOT_REPLY | gateway.chat.IMAGE_SLOT_REPLY => gateway.journal.error("Error acquiring org inflight slot:"),
+        gateway.chat.FREE_REPLY => gateway.journal.error("Error checking free model rate limit:"),
+        gateway.chat.CAPS_REPLY => gateway.journal.error("Error checking org spend limit:"),
+        gateway.chat.HOLD_REPLY => gateway.journal.error("Error reserving in-flight spend:"),
+        gateway.chat.KEY_WINDOW_REPLY => gateway.journal.error("Error reading provider key rate limit:"),
+        gateway.chat.WINDOW_REPLY => gateway.journal.error("Error peeking provider rate limit:"),
+        gateway.chat.SESSION_REPLY => gateway.journal.error("Error getting session provider from Redis:"),
+        gateway.chat.PREFERRED_REPLY => gateway.journal.error(if c.choice.conversation is .Some(_) { "Error getting session provider from Redis:" } else { "Error getting preferred provider from Redis:" }),
+        gateway.chat.TOKEN_REPLY => gateway.journal.warn("Redis read failed for GCP service account token"),
+        _ => return,
+    }
+    gateway.chat_journal.tell(mut r, c, line.cause(why, if r.redis.is_up() { "ReplyError" } else { "MaxRetriesPerRequestError" }))
+}
+
+/// Redis has refused a command nobody waits for. `args` are its words.
+pub fn of_command(mut r: gateway.server.Reactor, args: Vec<Option<str>>, why: str) {
+    let .Some(.Some(name)) = args.get_view(0) else { return }
+    let .Some(.Some(key)) = args.get_view(1) else { return }
+    if words_for(name, key) is .Some(line) { gateway.chat_journal.say(mut r, line.cause(why, "ReplyError")) }
+}
+
+priv fn words_for(name: str, key: str) -> Option<gateway.journal.Line> {
+    if name == "set" {
+        if key.starts_with("org_activity:") { return .Some(gateway.journal.error("Error recording org request activity:")) }
+        if key.starts_with("prompt_usage:") { return .Some(gateway.journal.warn("Failed to store a turn's prompt usage")) }
+        if key.starts_with("session_provider:") { return .Some(gateway.journal.error("Error setting session provider in Redis:")) }
+        if key.starts_with("preferred_provider:") { return .Some(gateway.journal.error("Error setting preferred provider in Redis:")) }
+    }
+    if name == "setex" && key.starts_with("thought_signature:") { return .Some(gateway.journal.error("Failed to cache thought_signature")) }
+    // Each of these is followed by an `expire`, which TypeScript waits for together with it.
+    if key.starts_with("rate_limit:provider_cap:") {
+        if name == "zadd" { return .Some(gateway.journal.error("Error checking provider rate limit:")) }
+        if name == "hincrby" { return .Some(gateway.journal.error("Error recording provider token usage:")) }
+    }
+    if key.starts_with("rate_limit:provider_key") && (name == "zadd" || name == "hincrby") { return .Some(gateway.journal.error("Error recording provider key usage:")) }
+    .None
+}
+
+test "commands are told from each other by their keys" {
+    assert words_for("set", "org_activity:last_request:o") is .Some(line) && line.message == "Error recording org request activity:"
+    assert words_for("zadd", "rate_limit:provider_cap:rpm:o") is .Some(line) && line.message == "Error checking provider rate limit:"
+    assert words_for("expire", "rate_limit:provider_cap:rpm:o") is .None
+    assert words_for("eval", "return 1") is .None
+}

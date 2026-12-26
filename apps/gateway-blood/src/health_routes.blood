@@ -1,0 +1,83 @@
+/// Whether the gateway and what it needs are well, for whoever watches it.
+namespace gateway.health_routes
+
+/// What is wrong with each part, or none.
+pub struct Health {
+    pub redis: Option<str>,
+    pub database: Option<str>,
+}
+
+pub fn Health.is_well(h: Health) -> bool { h.redis is .None && h.database is .None }
+
+/// Everything that is wrong, in a few words.
+pub fn Health.trouble(h: Health) -> str {
+    let words: Vec<str> = []
+    if h.redis is .Some(fault) { words.push(fault.clone()) }
+    if h.database is .Some(fault) { words.push(fault.clone()) }
+    std.text.join(words, ", ")
+}
+
+/// Asks Postgres and both Redis at the same time, `performHealthChecks`.
+pub fn look(mut d: gateway.desk.Desk) -> Health needs { gateway.desk.Host } {
+    let most_ms = d.cfg.deep_health_ms
+    let began = gateway.desk.now_ns(d)
+    let question = gateway.desk.ask_sql(mut d, "select \"d0\".\"id\" as \"id\" from \"user\" as \"d0\" limit $$1", [.Int(1)])
+    let cache = try gateway.desk.redis_batch_within(mut d, [["ping"]], most_ms)
+    let storage = try gateway.desk.storage_batch_within(mut d, [["ping"]], left(d, began, most_ms))
+    let redis_ns = gateway.desk.now_ns(d) - began
+    let row: Option<std.json.Doc> = try gateway.desk.answer_to(mut d, question, left(d, began, most_ms))
+    let database_ns = gateway.desk.now_ns(d) - began
+    Health {
+        redis: if cache is .Ok(_) && storage is .Ok(_) { .None } else { .Some(fault("Redis", "Redis connection failed", redis_ns, most_ms)) },
+        database: if row is .Some(_) { .None } else { .Some(fault("Database", "Database connection failed", database_ns, most_ms)) },
+    }
+}
+
+/// What is left of the time for all of it. An answer that is there already is still heard.
+priv fn left(d: gateway.desk.Desk, began_ns: u64, most_ms: u64) -> u64 needs { gateway.desk.Host } { std.num.max(most_ms.saturating_sub((gateway.desk.now_ns(d) - began_ns) / 1_000_000), 1u64) }
+
+priv fn fault(name: str, words: str, took_ns: u64, most_ms: u64) -> str { if took_ns >= most_ms * 1_000_000 { "$name check timed out" } else { words.clone() } }
+
+/// `GET /health/deep`: asks every time.
+pub fn deep(mut d: gateway.desk.Desk, mut c: gateway.desk.Call) needs { gateway.desk.Host } {
+    let health = look(mut d)
+    let failed: Vec<str> = []
+    if health.redis is .Some(_) { failed.push("Redis") }
+    if health.database is .Some(_) { failed.push("Database") }
+    let is_well = failed.is_empty()
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"message\":")
+    gateway.js.push_str(mut out, if is_well { "OK" } else { "Service Unavailable - ${std.text.join(failed, ", ")} ${if failed.len() == 1 { "is" } else { "are" }} unavailable" })
+    out.push_str(",\"version\":")
+    gateway.js.push_str(mut out, d.cfg.app_version)
+    out.push_str(",\"health\":{\"status\":\"${if is_well { "ok" } else { "error" }}\",\"redis\":")
+    push_part(mut out, health.redis)
+    out.push_str(",\"database\":")
+    push_part(mut out, health.database)
+    out.push_str("}}")
+    gateway.desk.send_json(mut d, mut c, if is_well { 200 } else { 503 }, out)
+}
+
+/// The body of `GET /`, which touches nothing. Before the process is ready it says so, with a 503.
+pub fn front(cfg: gateway.config.Config, client_ip: Option<str>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"message\":\"OK\",\"version\":")
+    gateway.js.push_str(mut out, cfg.app_version)
+    out.push_str(",\"clientIp\":")
+    if client_ip is .Some(ip) { gateway.js.push_str(mut out, ip) } else { out.push_str("null") }
+    out.push_str(",\"clientIpHeader\":")
+    gateway.js.push_str(mut out, cfg.client_ip_header)
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+pub const STARTING: str = "{\"message\":\"Starting: waiting for Postgres and Redis\"}"
+
+priv fn push_part(mut out: std.bytes.Bytes, fault: Option<str>) {
+    out.push_str("{\"connected\":${fault is .None}")
+    if fault is .Some(words) {
+        out.push_str(",\"error\":")
+        gateway.js.push_str(mut out, words)
+    }
+    out.push_byte('}')
+}

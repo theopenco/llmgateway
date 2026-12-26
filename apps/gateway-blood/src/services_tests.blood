@@ -1,0 +1,405 @@
+/// The rules endpoints and chats share, against what golden/services/rules.mjs recorded from the compiled TypeScript.
+namespace gateway.services_tests
+
+priv struct Broken { what: str }
+
+priv fn load(name: str) -> std.json.Doc needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let doc = std.json.Doc.new()
+    doc.parse_into(std.sys.Fs.read_text("testdata/services-$name.json")?)?
+    doc
+}
+
+priv fn field(node: std.json.DocNode, key: str) -> std.json.DocNode from { node } fails { Broken } {
+    let .Some(found) = node.get(key) else { fail Broken { what: "missing $key" } }
+    found
+}
+
+priv fn item(node: std.json.DocNode, at: u64) -> std.json.DocNode from { node } fails { Broken } {
+    let .Some(found) = node.at(at) else { fail Broken { what: "missing $at" } }
+    found
+}
+
+priv fn words(node: std.json.DocNode) -> Option<str> { node.as_str() }
+
+priv fn text_of(node: std.json.DocNode, key: str) -> Option<str> { if node.get(key) is .Some(found) { found.as_str() } else { .None } }
+
+priv fn is_on(node: std.json.DocNode, key: str) -> bool { if node.get(key) is .Some(found) { found.as_bool() ?? false } else { false } }
+
+priv fn list_of(node: std.json.DocNode) -> Vec<str> {
+    let found: Vec<str> = []
+    let items = node.elems()
+    while items.next(node) is .Some(one) { found.push(one.as_str() ?? "") }
+    found
+}
+
+priv fn json(node: std.json.DocNode) -> str {
+    let out = std.bytes.Bytes.new()
+    gateway.js.push_node(mut out, node)
+    out.into_str_lossy()
+}
+
+/// Reports a difference and counts it, so that a run shows all of them.
+priv fn same(what: str, ours: str, theirs: str, mut wrong: u64) needs { std.sys.Stdio } {
+    if ours == theirs { return }
+    wrong += 1
+    if wrong <= 20 { std.sys.Stdio.eprintln("$what: ours $ours, TypeScript $theirs") }
+}
+
+/// A refusal as the goldens write one, `nothing` for none.
+priv fn told(refusal: Option<gateway.auth.Refusal>) -> str {
+    let .Some(found) = refusal else { return "nothing" }
+    "${found.status} ${found.message} ${found.code ?? "none"}"
+}
+
+priv fn expected(node: std.json.DocNode) -> str {
+    if node.get("status") is .Some(status) { "${status.as_i64() ?? 0} ${text_of(node, "message") ?? ""} ${text_of(node, "code") ?? "none"}" } else { "nothing" }
+}
+
+test "addresses are in the ranges ipaddr.js finds them in" {
+    provide { std.sys.Host } {
+        let doc = load("access")?
+        let ranges = field(doc.root(), "ranges")?
+        let wrong: u64 = 0
+        let seen: u64 = 0
+        let items = ranges.elems()
+        while items.next(ranges) is .Some(case) {
+            let client = words(item(case, 0)?) ?? ""
+            let cidr = words(item(case, 1)?) ?? ""
+            same("$client in $cidr", "${gateway.iam.is_in_range(client, cidr)}", "${item(case, 2)?.as_bool() ?? false}", mut wrong)
+            seen += 1
+        }
+        assert wrong == 0
+        assert seen > 700
+    }
+}
+
+/// A model with nothing but what rules read.
+priv fn model_of(node: std.json.DocNode) -> gateway.types.Model fails { Broken } {
+    let model = gateway.types.Model { id: text_of(node, "id") ?? "", name: "", family: "", free: is_on(node, "free") }
+    let list = field(node, "providers")?
+    let items = list.elems()
+    while items.next(list) is .Some(one) {
+        model.providers.push(gateway.types.Mapping {
+            provider_id: text_of(one, "providerId") ?? "",
+            external_id: "",
+            input_price: text_of(one, "inputPrice"),
+            output_price: text_of(one, "outputPrice"),
+        })
+    }
+    model
+}
+
+test "access to models is granted and refused as in TypeScript" {
+    provide { std.sys.Host } {
+        let doc = load("access")?
+        let cases = field(doc.root(), "access")?
+        let wrong: u64 = 0
+        let seen: u64 = 0
+        let items = cases.elems()
+        while items.next(cases) is .Some(case) {
+            let model = model_of(field(case, "model")?)?
+            let request = field(case, "request")?
+            let rules_node = field(case, "rules")?
+            let wish = gateway.account.Wish {
+                stranger: .Some(model.clone()),
+                requested_provider: text_of(request, "requestedProvider"),
+                requested_alias: text_of(request, "requestedModelAlias"),
+                custom_name: text_of(request, "customProviderName"),
+                client_ip: text_of(request, "clientIp"),
+                smart_routing: is_on(request, "smartRouting"),
+                kinds: if request.get("applicableRuleTypes") is .Some(list) { list_of(list) } else { [] },
+            }
+            let organization = gateway.account.Organization {}
+            if field(case, "restriction")?.is_object() { organization.access_restriction_json = .Some(json(field(case, "restriction")?)) }
+            let key = gateway.account.Key {}
+            let scope = field(case, "session")?
+            if scope.is_object() {
+                let session = gateway.account.Session {}
+                if field(scope, "models")?.is_array() { session.models = .Some(list_of(field(scope, "models")?)) }
+                key.session = .Some(session)
+            }
+            let rules = gateway.account.Rules {
+                team: json(field(rules_node, "team")?),
+                member: json(field(rules_node, "member")?),
+                key: json(field(rules_node, "key")?),
+            }
+            let names: Vec<gateway.catalogue.Alias> = []
+            for name in list_of(field(case, "aliases")?) { names.push(gateway.catalogue.Alias { name: name.clone(), model: model.id.clone(), virtual: false }) }
+            let catalogue = gateway.catalogue.Catalogue.of([], [], names)
+            let early = gateway.account.access_without_rules(catalogue, key, organization, wish)
+            let verdict = early ?? gateway.account.access(catalogue, organization, rules, wish)
+            let ours = match verdict {
+                .Allowed(providers) => std.text.join(providers, " "),
+                .Denied(reason) => reason.clone(),
+            }
+            let theirs = if is_on(case, "allowed") { std.text.join(list_of(field(case, "providers")?), " ") } else { text_of(case, "reason") ?? "" }
+            same("case $seen", ours, theirs, mut wrong)
+            same("address in case $seen", "${gateway.account.Rules { key: rules.key.clone() }.admit_address(wish.client_ip)}", "${is_on(case, "addressAllowed")}", mut wrong)
+            seen += 1
+        }
+        assert wrong == 0
+        assert seen >= 400
+    }
+}
+
+priv fn compliance_catalogue(root: std.json.DocNode) -> gateway.catalogue.Catalogue fails { Broken } {
+    let providers: Vec<gateway.types.Provider> = []
+    let list = field(root, "providers")?
+    let items = list.elems()
+    while items.next(list) is .Some(node) {
+        providers.push(gateway.types.Provider {
+            id: text_of(node, "id") ?? "",
+            name: text_of(node, "name") ?? "",
+            compliance: .Some(gateway.compliance.parse_facts(node, field(node, "rules")?)),
+        })
+    }
+    let models: Vec<gateway.types.Model> = []
+    let aliases: Vec<gateway.catalogue.Alias> = []
+    let named = field(root, "aliases")?
+    let nodes = named.elems()
+    while nodes.next(named) is .Some(node) {
+        let id = text_of(node, "id") ?? ""
+        for name in list_of(field(node, "aliases")?) { aliases.push(gateway.catalogue.Alias { name: name.clone(), model: id.clone(), virtual: false }) }
+        models.push(gateway.types.Model { id, name: "", family: "" })
+    }
+    gateway.catalogue.Catalogue.of(models, providers, aliases)
+}
+
+test "compliance policies judge as in TypeScript" {
+    provide { std.sys.Host } {
+        let doc = load("compliance")?
+        let root = doc.root()
+        let catalogue = compliance_catalogue(root)?
+        let claims = gateway.compliance.parse_claims(field(root, "claims")?)
+        let cases = field(root, "verdicts")?
+        let wrong: u64 = 0
+        let seen: u64 = 0
+        let items = cases.elems()
+        while items.next(cases) is .Some(case) {
+            let provider = text_of(case, "provider") ?? ""
+            let name = "case $seen, $provider"
+            seen += 1
+            let model = text_of(case, "model") ?? ""
+            let active = gateway.compliance.active(
+                gateway.compliance.parse_policy(field(case, "organization")?), gateway.compliance.parse_policy(field(case, "key")?),
+            )
+            let retained = if gateway.compliance.retains(text_of(case, "retentionLevel") ?? "", active, false) { "retain" } else { "none" }
+            same("$name retention", retained, text_of(case, "effectiveRetention") ?? "", mut wrong)
+            same("$name training", "${active.blocks_training()}", "${is_on(case, "blocksTraining")}", mut wrong)
+            let question = gateway.compliance.question(catalogue, claims, provider, model)
+            same("$name names", std.text.join(question.deny_refs, " "), std.text.join(list_of(field(case, "denyRefs")?), " "), mut wrong)
+            question.own_key = is_on(case, "isOwn")
+            if field(case, "mapping")?.is_object() { question.mapping = .Some(gateway.compliance.parse_override(field(case, "mapping")?)) }
+            question.custom_name = text_of(case, "customName")
+            if gateway.compliance.parse_attestation(field(case, "attestation")?) is .Some((data, headquarters)) {
+                question.attestation = .Some(data.clone())
+                question.attested_headquarters = headquarters.clone()
+            }
+            let verdict = case.get("verdict")
+            let is_open = if verdict is .Some(node) { node.is_null() } else { true }
+            same("$name open", "${active.is_open()}", "$is_open", mut wrong)
+            let .Some(node) = verdict else { continue }
+            if is_open { continue }
+            same("$name provider", "${gateway.compliance.admits_provider(active, question)}", "${is_on(node, "provider")}", mut wrong)
+            same("$name model", "${gateway.compliance.admits_model(active, question)}", "${is_on(node, "model")}", mut wrong)
+            same("$name reasons", std.text.join(gateway.compliance.failures(active, question), " "), std.text.join(list_of(field(node, "reasons")?), " "), mut wrong)
+            same("$name message", gateway.compliance.block_message(model, .None), text_of(node, "message") ?? "", mut wrong)
+            question.own_key = true
+            same("$name own key", gateway.compliance.own_key_reason(active, [question]) ?? "nothing", text_of(node, "ownKey") ?? "nothing", mut wrong)
+        }
+        assert wrong == 0
+        assert seen >= 400
+    }
+}
+
+test "licences are checked and counted as in TypeScript" {
+    provide { std.sys.Host } {
+        let doc = load("licence")?
+        let root = doc.root()
+        let keys: Vec<gateway.licence.PublicKey> = []
+        let list = field(root, "keys")?
+        let nodes = list.elems()
+        while nodes.next(list) is .Some(node) {
+            keys.push(gateway.licence.PublicKey {
+                id: text_of(node, "id") ?? "",
+                ed25519: text_of(node, "ed25519") ?? "",
+                ml_dsa: text_of(node, "mlDsa"),
+                retires_ms: field(node, "retiresMs")?.as_f64(),
+            })
+        }
+        let chosen = field(root, "chosen")?
+        let cases = field(root, "cases")?
+        let wrong: u64 = 0
+        let good: u64 = 0
+        let items = cases.elems()
+        while items.next(cases) is .Some(case) {
+            let name = text_of(case, "name") ?? ""
+            let licence = gateway.licence.read("production", text_of(case, "token") ?? "", keys)
+            if licence is .Signed(_) { good += 1 }
+            let times = field(case, "at")?
+            let moments = times.elems()
+            while moments.next(times) is .Some(moment) {
+                let now = field(moment, "now")?.as_i64() ?? 0
+                let status = licence.at(now)
+                let theirs = text_of(moment, "status") ?? ""
+                same("$name at $now", status.state, if theirs == "missing" || theirs == "invalid" { "missing_or_invalid" } else { theirs }, mut wrong)
+                same("$name features", std.text.join(status.features, " "), std.text.join(list_of(field(moment, "features")?), " "), mut wrong)
+                let covers = field(moment, "covers")?
+                let at: u64 = 0
+                for asked in [("o1", "enterprise"), ("o2", "enterprise"), ("o1", "pro")] {
+                    same("$name covers $at", "${status.covers(asked.0, asked.1)}", "${item(covers, at)?.as_bool() ?? false}", mut wrong)
+                    at += 1
+                }
+                let granted = field(moment, "granted")?
+                for i in 0..chosen.len() {
+                    let own = item(chosen, i)?
+                    let names: Option<Vec<str>> = if own.is_array() { .Some(list_of(own)) } else { .None }
+                    for hosted in [true, false] {
+                        let position = i * 2 + if hosted { 0 } else { 1 }
+                        let ours = std.text.join(status.features_of("o1", "enterprise", names, hosted), " ")
+                        same("$name grants $position", ours, std.text.join(list_of(item(granted, position)?), " "), mut wrong)
+                    }
+                }
+            }
+        }
+        assert wrong == 0
+        assert good > 5
+        // The vendor's own keys can be read.
+        for key in gateway.licence.public_keys() {
+            assert gateway.js.from_base64(key.ed25519).len() == 44
+            if key.ml_dsa is .Some(second) { assert gateway.js.from_base64(second).len() == 22 + gateway.ml_dsa.PUBLIC_KEY_LEN }
+        }
+        assert gateway.licence.read("development", "", keys).at(0).covers("any", "enterprise")
+    }
+}
+
+priv fn places_of(all: Map<str, gateway.eu.Places>, id: str) -> gateway.eu.Places { all.lookup_str(id) ?? gateway.eu.Places {} }
+
+priv fn pairs(node: std.json.DocNode) -> Vec<(str, str)> { gateway.credentials.entries(node) }
+
+test "the EU ends where TypeScript says" {
+    provide { std.sys.Host } {
+        let doc = load("eu")?
+        let root = doc.root()
+        let hosts = list_of(field(root, "hosts")?)
+        let places: Map<str, gateway.eu.Places> = Map.new()
+        let providers = field(root, "providers")?
+        let nodes = providers.elems()
+        while nodes.next(providers) is .Some(node) { places.insert(text_of(node, "id") ?? "", gateway.eu.parse_places(field(node, "rules")?)?) }
+        let wrong: u64 = 0
+        let seen: u64 = 0
+
+        let requests = field(root, "requests")?
+        let items = requests.elems()
+        while items.next(requests) is .Some(case) {
+            let url = words(item(case, 0)?) ?? ""
+            let body = words(item(case, 1)?)
+            let bytes: Option<[u8]> = if body is .Some(text) { .Some(text) } else { .None }
+            let shown = body.clone() ?? "no body"
+            same("$url with $shown", "${gateway.eu.is_resident_request(url, bytes, hosts)}", "${item(case, 2)?.as_bool() ?? false}", mut wrong)
+            seen += 1
+        }
+        let managed = field(root, "managed")?
+        let keys = managed.elems()
+        while keys.next(managed) is .Some(case) {
+            let key = item(case, 0)?
+            let config = if key.get("config") is .Some(found) { pairs(found) } else { [] }
+            same("managed ${json(key)}", "${gateway.eu.admits_managed_key(text_of(key, "baseUrl"), config, hosts)}", "${item(case, 1)?.as_bool() ?? false}", mut wrong)
+        }
+        let routes = field(root, "routes")?
+        let paths = routes.elems()
+        while paths.next(routes) is .Some(case) {
+            let path = words(item(case, 0)?) ?? ""
+            same(path, "${gateway.eu.is_unavailable(path)}", "${item(case, 1)?.as_bool() ?? false}", mut wrong)
+        }
+        let own = field(root, "ownKeys")?
+        let owned = own.elems()
+        while owned.next(own) is .Some(case) {
+            let provider = words(item(case, 0)?) ?? ""
+            let ours = gateway.eu.admits_own_key(provider, places_of(places, provider), words(item(case, 1)?), pairs(item(case, 2)?))
+            same("own ${json(case)}", "$ours", "${item(case, 3)?.as_bool() ?? false}", mut wrong)
+            seen += 1
+        }
+        let candidates = field(root, "candidates")?
+        let deployments = candidates.elems()
+        while deployments.next(candidates) is .Some(case) {
+            let provider = words(item(case, 0)?) ?? ""
+            same("candidate ${json(case)}", "${gateway.eu.admits(places_of(places, provider), provider, words(item(case, 1)?), false)}", "${item(case, 2)?.as_bool() ?? false}", mut wrong)
+        }
+        let settings = field(root, "settings")?
+        let starts = settings.elems()
+        while starts.next(settings) is .Some(case) {
+            let env = item(case, 0)?
+            let ours = gateway.eu.bad_settings({ name => text_of(env, name) }, hosts)
+            same("settings ${json(env)}", ours ?? "nothing", words(item(case, 1)?) ?? "nothing", mut wrong)
+            seen += 1
+        }
+        let refusals = field(root, "refusals")?
+        same("no deployment", told(.Some(gateway.eu.no_deployment("m\"x"))), expected(item(refusals, 0)?), mut wrong)
+        same("no endpoint", told(.Some(gateway.eu.no_endpoint())), expected(item(refusals, 1)?), mut wrong)
+        same("no search", told(.Some(gateway.eu.no_web_search())), expected(item(refusals, 2)?), mut wrong)
+        assert wrong == 0
+        assert seen > 400
+    }
+}
+
+test "accounts are refused as in TypeScript" {
+    provide { std.sys.Host } {
+        let doc = load("accounts")?
+        let root = doc.root()
+        let now = field(root, "now")?.as_i64() ?? 0
+        let wrong: u64 = 0
+        let organizations = field(root, "organizations")?
+        let items = organizations.elems()
+        while items.next(organizations) is .Some(case) {
+            let o = gateway.account.Organization { status: words(item(case, 0)?) ?? "", block_reason: words(item(case, 1)?), risk_flagged: item(case, 2)?.as_bool() ?? false }
+            same("organization ${json(case)}", told(gateway.account.blocked(o)), expected(item(case, 3)?), mut wrong)
+        }
+        let variants = field(root, "variants")?
+        let kinds = variants.elems()
+        while kinds.next(variants) is .Some(case) {
+            let o = gateway.account.Organization {
+                id: "o", plan: words(item(case, 0)?) ?? "", kind: words(item(case, 1)?) ?? "", dev_plan: words(item(case, 2)?) ?? "", chat_plan: words(item(case, 3)?) ?? "",
+            }
+            let ours = match gateway.account.variant(o, gateway.licence.Licence.Development.at(now)) {
+                .Default => "nothing",
+                .Enterprise => "enterprise",
+                .Plans => "plans",
+            }
+            same("variant ${json(case)}", ours, words(item(case, 4)?) ?? "nothing", mut wrong)
+        }
+        let sessions = field(root, "sessions")?
+        let ended = sessions.elems()
+        while ended.next(sessions) is .Some(case) {
+            let node = item(case, 0)?
+            let session = gateway.account.Session {
+                expires_at_ms: field(node, "expiresAt")?.as_i64(),
+                wallet_id: text_of(node, "walletId") ?? "",
+                wallet_status: text_of(node, "walletStatus") ?? "",
+                end_customer_status: text_of(node, "endCustomerStatus") ?? "",
+                project_status: text_of(node, "projectStatus") ?? "",
+            }
+            same("session ${json(node)}", told(gateway.account.session_refusal(session, now)), expected(item(case, 1)?), mut wrong)
+        }
+        let origins = field(root, "origins")?
+        let sites = origins.elems()
+        while sites.next(origins) is .Some(case) {
+            let project = gateway.account.Project { allowed_origins: list_of(item(case, 1)?) }
+            same("origin ${json(case)}", told(gateway.account.wrong_origin(words(item(case, 0)?), project)), expected(item(case, 2)?), mut wrong)
+        }
+        let test_wallet = gateway.account.Wallet { mode: "test" }
+        same("test wallet", told(gateway.account.test_wallet_refusal(.Some(test_wallet.clone()), false)), expected(field(root, "testWallet")?), mut wrong)
+        assert gateway.account.test_wallet_refusal(.Some(test_wallet), true).is_none()
+        let sources = field(root, "sources")?
+        let named = sources.elems()
+        while named.next(sources) is .Some(case) {
+            let ours = match try gateway.svc_account.validate_source(words(item(case, 0)?), words(item(case, 1)?)) {
+                .Ok(name) => name ?? "nothing",
+                .Err(refusal) => refusal.message,
+            }
+            let theirs = item(case, 2)?
+            same("source ${json(case)}", ours, text_of(theirs, "value") ?? text_of(theirs, "message") ?? "nothing", mut wrong)
+        }
+        assert wrong == 0
+    }
+}

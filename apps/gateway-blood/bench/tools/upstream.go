@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net"
 	"os"
 	"strconv"
@@ -105,11 +106,22 @@ func jsonResponse() []byte {
 	return append(httpChunk([]byte(head), body), "0\r\n\r\n"...)
 }
 
+// embeddingResponse is one vector as large as those of text-embedding-3-small.
+func embeddingResponse() []byte {
+	vector := make([]string, 1536)
+	for i := range vector {
+		vector[i] = strconv.FormatFloat(math.Sin(float64(i+1))/40, 'f', 9, 64)
+	}
+	body := `{"object":"list","data":[{"object":"embedding","index":0,"embedding":[` + strings.Join(vector, ",") + `]}],"model":"text-embedding-3-small","usage":{"prompt_tokens":6,"total_tokens":6}}`
+	return fmt.Appendf(nil, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nConnection: keep-alive\r\nKeep-Alive: timeout=620\r\nContent-Length: %d\r\n\r\n%s", len(body), body)
+}
+
 type provider struct {
-	base   behaviour
-	json   []byte
-	burst  sync.Map
-	served atomic.Int64
+	base       behaviour
+	json       []byte
+	embeddings []byte
+	burst      sync.Map
+	served     atomic.Int64
 }
 
 type burstKey struct {
@@ -216,6 +228,13 @@ func (p *provider) serve(conn net.Conn) {
 			}
 			continue
 		}
+		if bytes.HasPrefix(requestLine, []byte("POST /v1/embeddings ")) {
+			p.served.Add(1)
+			if _, err := conn.Write(p.embeddings); err != nil {
+				return
+			}
+			continue
+		}
 		if !isChat {
 			reply := `{"ok":true}`
 			status := "404 Not Found"
@@ -286,7 +305,8 @@ func runUpstream() {
 			interval: time.Duration(envInt("UPSTREAM_INTERVAL_MS", 0)) * time.Millisecond,
 			ttft:     time.Duration(envInt("UPSTREAM_TTFT_MS", 0)) * time.Millisecond,
 		},
-		json: jsonResponse(),
+		json:       jsonResponse(),
+		embeddings: embeddingResponse(),
 	}
 	listener, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", envInt("UPSTREAM_PORT", 14999)))
 	if err != nil {

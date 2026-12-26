@@ -1,0 +1,179 @@
+namespace gateway.inner_tests
+
+/// Recorded by `golden/inner/bodies.mjs` and `golden/inner/answers.mjs`.
+priv const BODIES: str = "testdata/inner-bodies.json"
+priv const ANSWERS: str = "testdata/inner-answers.json"
+
+priv struct Broken {}
+
+priv fn load_catalogue() -> gateway.catalogue.Catalogue needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, gateway.catalogue.Invalid } {
+    gateway.catalogue.parse(std.sys.Fs.read("testdata/inner-catalogue.json")?)?
+}
+
+/// The route of `provider/model`.
+priv fn route_to(catalogue: gateway.catalogue.Catalogue, label: str) -> gateway.types.Route fails { Broken } {
+    for model in catalogue.models {
+        for mapping in model.providers {
+            if "${mapping.provider_id}/${model.id}" != label { continue }
+            return gateway.types.Route {
+                model: model.clone()
+                mapping: mapping.clone()
+                provider_id: mapping.provider_id.clone()
+                label: label.clone()
+                traits: mapping.answers ?? gateway.types.Traits {}
+            }
+        }
+    }
+    fail Broken {}
+}
+
+priv fn index_in(node: std.json.DocNode, key: str) -> Option<u64> { if node.get(key) is .Some(index) { index.as_u64() } else { .None } }
+
+/// `asked` with a model.
+priv fn client_body(asked: std.json.DocNode) -> std.bytes.Bytes {
+    let body = std.bytes.Bytes.new()
+    body.push_str("{\"model\":\"m\",")
+    let raw = asked.raw_bytes()
+    body.push_bytes(raw[1..])
+    body
+}
+
+test "Anthropic's blocks, marked results and safeguards are sent as by TypeScript" {
+    provide { std.sys.Host } {
+        let catalogue = load_catalogue()?
+        let long: str = ""
+        for _i in 0..1200 { long.push("word ") }
+        let text = std.sys.Fs.read_text(BODIES)?.replace("<long>", long)
+        let doc = std.json.Doc.parse(text)?
+        let root = doc.root()
+        let .Some(requests) = root.get("requests") else { fail Broken {} }
+        let .Some(cases) = root.get("cases") else { fail Broken {} }
+        let wrong: str = ""
+        let items = cases.elems()
+        while items.next(cases) is .Some(case) {
+            let label = gateway.completion_tests.text(case, "label")
+            let route = route_to(catalogue, label)?
+            let .Some(asked) = requests.at(index_in(case, "request") ?? 0) else { fail Broken {} }
+            let name = "$label ${index_in(case, "request") ?? 0}"
+            let .Native(read) = gateway.chat_request.parse(client_body(asked)) else {
+                wrong.push("$name: not read\n")
+                continue
+            }
+            let req = read
+            req.caller = gateway.types.Caller.named(gateway.completion_tests.optional_text(case, "caller") ?? "")
+            let with = gateway.types.Outgoing { cache_mode: gateway.completion_tests.text(case, "mode"), cache_ttl: gateway.completion_tests.text(case, "ttl") }
+            let out = std.bytes.Bytes.new()
+            gateway.wire.push_body(mut out, req, route, with)
+            let want = gateway.completion_tests.text(case, "body")
+            if !std.bytes.eq(out, want) && wrong.len() < 8000 { wrong.push("$name\n got: ${std.text.from_utf8_lossy(out)}\nwant: $want\n") }
+            let betas = gateway.completion_tests.optional_text(case, "betas") ?? ""
+            out.clear()
+            gateway.wire.push_headers(mut out, req, route, with)
+            if betas != "" && !std.bytes.ends_with(out, betas) { wrong.push("$name\n got: ${std.text.from_utf8_lossy(out)}\nwant: $betas\n") }
+        }
+        if wrong != "" { std.test.fail_msg(wrong) }
+        assert cases.len() > 200
+    }
+}
+
+/// What the client gets as the message of a whole answer.
+priv fn message_of(reply: gateway.completion.Reply, label: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let meta = gateway.completion.Meta {
+        request_id: ""
+        log_id: ""
+        organization_id: ""
+        project_id: ""
+        label: label.clone()
+        requested_model: ""
+        used_model: ""
+        used_provider: ""
+        routing: "[]"
+    }
+    gateway.completion.push(mut out, reply, meta, gateway.types.Costs {})
+    let doc = std.json.Doc.parse_bytes(out) catch { std.json.Bad { .. } => return "no JSON" }
+    let .Some(choices) = doc.root().get("choices") else { return "no choices" }
+    let .Some(choice) = choices.at(0) else { return "no choice" }
+    let .Some(message) = choice.get("message") else { return "no message" }
+    gateway.completion.printed(message)
+}
+
+/// The first choice of a stream's first `count` chunks, one a line.
+priv fn choices_of(client: [u8], count: u64) -> str {
+    let found: str = ""
+    let left = count
+    for line in std.text.from_utf8_lossy(client).lines() {
+        if left == 0 { break }
+        if !line.starts_with("data: {") { continue }
+        let json: view str = line[6..]
+        let doc = std.json.Doc.parse(json) catch { std.json.Bad { .. } => continue }
+        let .Some(choices) = doc.root().get("choices") else { continue }
+        let .Some(choice) = choices.at(0) else { continue }
+        found.push(gateway.completion.printed(choice))
+        found.push("\n")
+        left -= 1
+    }
+    found
+}
+
+test "answers tell each endpoint what it needs" {
+    provide { std.sys.Host } {
+        let catalogue = load_catalogue()?
+        let doc = std.json.Doc.parse(std.sys.Fs.read_text(ANSWERS)?)?
+        let root = doc.root()
+        let .Some(cases) = root.get("cases") else { fail Broken {} }
+        let now_ms: i64 = 1_700_000_000_123
+        let wrong: str = ""
+        let items = cases.elems()
+        while items.next(cases) is .Some(case) {
+            let label = gateway.completion_tests.text(case, "label")
+            let route = route_to(catalogue, label)?
+            let caller = gateway.completion_tests.text(case, "caller")
+            let kind = gateway.completion_tests.text(case, "kind")
+            let place = index_in(case, "index") ?? 0
+            let name = "$label for $caller, $kind $place"
+            let req = gateway.types.ChatRequest { model: "m", messages_json: "[]", prompt_text: "", caller: gateway.types.Caller.named(caller) }
+            let .Some(lists) = root.get(kind) else { fail Broken {} }
+            let .Some(list) = lists.get(gateway.completion_tests.text(case, "wire")) else { fail Broken {} }
+            let .Some(given) = list.at(place) else { fail Broken {} }
+            if kind == "whole" {
+                match try gateway.completion.read_answer(gateway.completion.printed(given), req, route, now_ms, 7) {
+                    .Ok(reply) => {
+                        let message = message_of(reply, label)
+                        let want = gateway.completion_tests.text(case, "message")
+                        if message != want { wrong.push("$name\n got: $message\nwant: $want\n") }
+                    },
+                    .Err(fault) => wrong.push("$name: $fault\n"),
+                }
+                continue
+            }
+            req.stream = true
+            let s = gateway.stream.Stream.for_route(req, route)
+            s.now_ms = now_ms
+            s.framed = false
+            let client = std.bytes.Bytes.new()
+            let each = given.elems()
+            while each.next(given) is .Some(event) { let _ = gateway.stream.feed(mut s, "data: ${gateway.completion.printed(event)}\n\n", mut client) }
+            let _ = gateway.stream.end(mut s, mut client)
+            if s.fault is .Some(fault) { wrong.push("$name: $fault\n") }
+            let want: str = ""
+            let .Some(choices) = case.get("choices") else { fail Broken {} }
+            let lines = choices.elems()
+            while lines.next(choices) is .Some(choice) {
+                want.push(choice.as_str() ?? "")
+                want.push("\n")
+            }
+            let got = choices_of(client, choices.len())
+            if got != want { wrong.push("$name\n got: $got\nwant: $want\n") }
+        }
+        if wrong != "" { std.test.fail_msg(wrong) }
+        assert cases.len() > 30
+    }
+}
+
+test "only betas of a review count, whatever their date" {
+    for name in ["dangerous-tool-use-2026-09-01", "auto-mode-classifier-0000-99-99"] { assert gateway.safeguards.is_beta(name) }
+    for name in ["dangerous-tool-use-2026-09-01 ", "dangerous-tool-use-2026-09-1", "dangerous-tool-use-", "", "x-dangerous-tool-use-2026-09-01", "auto-mode-classifier-2026/09/01"] {
+        assert !gateway.safeguards.is_beta(name)
+    }
+}

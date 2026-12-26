@@ -58,10 +58,7 @@ for (const exported of catalogue.models) {
 		let digests = "";
 		for (const [index, [title, body]] of requests.entries()) {
 			const data = read(body);
-			const upstream =
-				traits.streamsOnly && !data.stream
-					? undefined
-					: await sent(model, mappings[at], data);
+			const upstream = await sent(model, mappings[at], data);
 			digests += digest(upstream);
 			// The first body of its kind, whatever the model is called.
 			const shape = upstream?.replace(JSON.stringify(name), "");

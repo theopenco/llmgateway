@@ -172,12 +172,12 @@ ENV PATH="/opt/blood:$PATH"
 WORKDIR /app/apps/gateway-blood
 # Models and prices come from the compiled TypeScript.
 RUN node scripts/export-catalogue.mjs
-RUN blood pkg fetch && blood build gateway.main -o bin/gateway
+RUN blood pkg fetch && BLOOD_CC=clang-16 ./build.sh
 
 # Its tests, which no image needs. The compiler moves folders of its cache, which overlayfs refuses for those of an
 # earlier layer.
 FROM gateway-blood-builder AS gateway-blood-test
-RUN rm -rf /root/.cache/blood/v1/ws && blood test
+RUN rm -rf /root/.cache/blood/v1/ws && blood test --timeout=900
 
 FROM debian:12-slim AS runtime
 

@@ -1,0 +1,69 @@
+/// What the catalogue says about a deployment that answers typed questions, as `scripts/export/decisions.mjs` writes it.
+namespace gateway.decisions_facts
+
+/// `DecisionWireFormat`: how a provider wants its questions.
+@derive(Copy, Eq, Show)
+pub enum Wire {
+    /// A list of questions, which `/v1/decisions` takes itself.
+    OpenAi,
+    /// Questions under names of their own.
+    SystemOne,
+    Gemini,
+}
+
+/// Prices are in USD for one token, as text.
+pub struct Tier {
+    pub name: str,
+    /// The largest input it is for.
+    pub up_to: f64 = std.f64.INFINITY,
+    pub input_price: Option<str> = .None,
+    pub cached_input_price: Option<str> = .None,
+    pub cache_write_input_price: Option<str> = .None,
+}
+
+pub struct Facts {
+    pub wire: Wire,
+    /// The model's name at the provider.
+    pub model: str,
+    pub input_price: Option<str> = .None,
+    pub cached_input_price: Option<str> = .None,
+    pub cache_write_input_price: Option<str> = .None,
+    pub request_price: Option<str> = .None,
+    pub tiers: Vec<Tier> = [],
+    pub sees_pictures: bool = false,
+    /// It says where in a picture something is.
+    pub draws_boxes: bool = false,
+}
+
+pub fn parse(node: std.json.DocNode) -> Facts fails { gateway.catalogue.Invalid } {
+    let tiers: Vec<Tier> = []
+    if node.get("tiers") is .Some(list) {
+        let items = list.elems()
+        while items.next(list) is .Some(item) {
+            let tier = Tier {
+                name: gateway.catalogue.text(item, "name")?,
+                input_price: gateway.catalogue.optional_text(item, "inputPrice")?,
+                cached_input_price: gateway.catalogue.optional_text(item, "cachedInputPrice")?,
+                cache_write_input_price: gateway.catalogue.optional_text(item, "cacheWriteInputPrice")?,
+            }
+            if gateway.catalogue.optional_count(item, "upTo")? is .Some(most) { tier.up_to = most.to_f64() }
+            tiers.push(tier)
+        }
+    }
+    Facts {
+        wire: match gateway.catalogue.text(node, "wire")? {
+            "openai" => .OpenAi,
+            "system-one" => .SystemOne,
+            "gemini" => .Gemini,
+            _ => fail gateway.catalogue.Invalid { field: "decides.wire" },
+        },
+        model: gateway.catalogue.text(node, "model")?,
+        input_price: gateway.catalogue.optional_text(node, "inputPrice")?,
+        cached_input_price: gateway.catalogue.optional_text(node, "cachedInputPrice")?,
+        cache_write_input_price: gateway.catalogue.optional_text(node, "cacheWriteInputPrice")?,
+        request_price: gateway.catalogue.optional_text(node, "requestPrice")?,
+        tiers,
+        sees_pictures: node.get("seesPictures").is_some(),
+        draws_boxes: node.get("drawsBoxes").is_some(),
+    }
+}

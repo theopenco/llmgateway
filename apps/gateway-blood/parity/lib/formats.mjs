@@ -31,13 +31,17 @@ const USAGE = {
 /**
  * `finish` is one of stop, tools, length, filter; without it the tool calls decide. `images` are
  * { data, type, isDraft }, which only Google sends, between the first text and the others; `usage.image`
- * says how many tokens they are.
+ * says how many tokens they are. `searches` are web searches before the text, each with a `query` and its `pages`
+ * ({ url, title }) or `refused`; the text cites the first page of each. `finds` are tools Anthropic's tool search found.
+ * `usage.tier` is the processing tier a provider says it served, and `usage.traffic` what Vertex calls it.
  */
 export function turn({
 	text = TEXT,
 	reasoning = [],
 	tools = [],
 	images = [],
+	searches = [],
+	finds = [],
 	usage = {},
 	finish,
 } = {}) {
@@ -46,6 +50,8 @@ export function turn({
 		reasoning,
 		tools,
 		images,
+		searches,
+		finds,
 		usage: usage && {
 			...USAGE,
 			...(reasoning.length ? {} : { reasoning: 0 }),
@@ -122,7 +128,35 @@ const mistralThinking = (text) => ({
 	thinking: [{ type: "text", text }],
 });
 
-function chatBody({ model, host }, { text, reasoning, tools, usage, finish }) {
+/** Every page once, and the first one of each search, which the text cites. */
+const pagesOf = (searches) => searches.flatMap(({ pages = [] }) => pages);
+const citedOf = (searches) =>
+	searches.flatMap(({ pages = [] }) => pages.slice(0, 1));
+
+/** Z.ai lists the pages beside the choices, the others cite them in the message. */
+const listsPages = (host, searches) =>
+	host.includes("z.ai") && searches.length > 0;
+const zaiPages = (searches) => ({
+	web_search: pagesOf(searches).map(({ url, title }, index) => ({
+		content: `Page ${index + 1}`,
+		icon: "",
+		link: url,
+		media: "",
+		refer: `ref_${index + 1}`,
+		title,
+	})),
+});
+const chatCitations = (searches) => ({
+	annotations: citedOf(searches).map(({ url, title }, index) => ({
+		type: "url_citation",
+		url_citation: { start_index: index, end_index: index + 5, title, url },
+	})),
+});
+
+function chatBody(
+	{ model, host },
+	{ text, reasoning, tools, searches, usage, finish },
+) {
 	const thoughts = reasoning.join("");
 	const words = text.join("");
 	const isMistral = host.includes("mistral") && thoughts;
@@ -131,6 +165,7 @@ function chatBody({ model, host }, { text, reasoning, tools, usage, finish }) {
 		object: "chat.completion",
 		created: CREATED,
 		model,
+		...(usage?.tier && { service_tier: usage.tier }),
 		choices: [
 			{
 				index: 0,
@@ -145,23 +180,28 @@ function chatBody({ model, host }, { text, reasoning, tools, usage, finish }) {
 								thoughts,
 						}),
 					...(tools.length && { tool_calls: tools.map(chatCall) }),
+					...(searches.length > 0 &&
+						!listsPages(host, searches) &&
+						chatCitations(searches)),
 				},
 				logprobs: null,
 				finish_reason: CHAT_FINISH[finish],
 			},
 		],
+		...(listsPages(host, searches) && zaiPages(searches)),
 		usage: chatUsage(host, usage),
 	};
 }
 
 function chatEvents({ model, host, json }, turnOf) {
-	const { text, reasoning, tools, usage, finish } = turnOf;
+	const { text, reasoning, tools, searches, usage, finish } = turnOf;
 	const chunk = (delta, reason = null, more = {}) => ({
 		id: "chatcmpl-parity0002",
 		object: "chat.completion.chunk",
 		created: CREATED,
 		model,
 		choices: [{ index: 0, delta, logprobs: null, finish_reason: reason }],
+		...(usage?.tier && { service_tier: usage.tier }),
 		...more,
 	});
 	const isMistral = host.includes("mistral");
@@ -177,7 +217,13 @@ function chatEvents({ model, host, json }, turnOf) {
 				isMistral ? { content: [mistralThinking(part)] } : { [field]: part },
 			),
 		),
+		...(listsPages(host, searches)
+			? [chunk({ content: "" }, null, zaiPages(searches))]
+			: []),
 		...text.map((content) => chunk({ content })),
+		...(searches.length > 0 && !listsPages(host, searches)
+			? [chunk(chatCitations(searches))]
+			: []),
 		...tools.flatMap(({ id, name, input }, index) => [
 			chunk({
 				tool_calls: [
@@ -233,7 +279,65 @@ const anthropicMessage = (model, more) => ({
 	...more,
 });
 
-function anthropicBody({ model }, { text, reasoning, tools, usage, finish }) {
+/** What the provider's own tools did: a call and its result each. */
+function serverBlocks({ searches, finds }) {
+	const use = (id, name, input) => ({
+		type: "server_tool_use",
+		id: `srvtoolu_01Parity${id}`,
+		name,
+		input,
+	});
+	const result = (id, type, content) => ({
+		type,
+		tool_use_id: `srvtoolu_01Parity${id}`,
+		content,
+	});
+	return [
+		...searches.flatMap(({ query, pages = [], refused }, index) => [
+			use(`S${index}`, "web_search", { query }),
+			result(
+				`S${index}`,
+				"web_search_tool_result",
+				refused
+					? { type: "web_search_tool_result_error", error_code: refused }
+					: pages.map(({ url, title }) => ({
+							type: "web_search_result",
+							url,
+							title,
+							encrypted_content: SIGNATURE,
+							page_age: "June 1, 2026",
+						})),
+			),
+		]),
+		...finds.flatMap((name, index) => [
+			use(`F${index}`, "tool_search_tool_regex", { pattern: name }),
+			result(`F${index}`, "tool_search_tool_result", {
+				type: "tool_search_tool_search_result",
+				tool_references: [{ type: "tool_reference", tool_name: name }],
+			}),
+		]),
+	];
+}
+
+const anthropicCitations = (searches) =>
+	citedOf(searches).map(({ url, title }) => ({
+		type: "web_search_result_location",
+		cited_text: "21 °C, sunny.",
+		url,
+		title,
+		encrypted_index: SIGNATURE,
+	}));
+
+const searchCount = (searches) =>
+	searches.length > 0 && {
+		server_tool_use: {
+			web_search_requests: searches.filter(({ refused }) => !refused).length,
+			web_fetch_requests: 0,
+		},
+	};
+
+function anthropicBody({ model }, turnOf) {
+	const { text, reasoning, tools, searches, usage, finish } = turnOf;
 	return anthropicMessage(model, {
 		content: [
 			...(reasoning.length
@@ -245,7 +349,18 @@ function anthropicBody({ model }, { text, reasoning, tools, usage, finish }) {
 						},
 					]
 				: []),
-			...(text.length ? [{ type: "text", text: text.join("") }] : []),
+			...serverBlocks(turnOf),
+			...(text.length
+				? [
+						{
+							type: "text",
+							text: text.join(""),
+							...(searches.length > 0 && {
+								citations: anthropicCitations(searches),
+							}),
+						},
+					]
+				: []),
 			...tools.map(({ id, name, input }) => ({
 				type: "tool_use",
 				id: `toolu_01Parity${id}`,
@@ -255,11 +370,14 @@ function anthropicBody({ model }, { text, reasoning, tools, usage, finish }) {
 		],
 		stop_reason: ANTHROPIC_FINISH[finish],
 		stop_sequence: null,
-		usage: usage ? anthropicUsage(usage) : undefined,
+		usage: usage
+			? { ...anthropicUsage(usage), ...searchCount(searches) }
+			: undefined,
 	});
 }
 
-function anthropicEvents({ model }, { text, reasoning, tools, usage, finish }) {
+function anthropicEvents({ model }, turnOf) {
+	const { text, reasoning, tools, searches, usage, finish } = turnOf;
 	const blocks = [
 		...(reasoning.length
 			? [
@@ -275,11 +393,32 @@ function anthropicEvents({ model }, { text, reasoning, tools, usage, finish }) {
 					},
 				]
 			: []),
+		...serverBlocks(turnOf).map((block) =>
+			block.input
+				? {
+						start: { ...block, input: {} },
+						deltas: ["", ...pieces(block.input)].map((part) => ({
+							type: "input_json_delta",
+							partial_json: part,
+						})),
+					}
+				: { start: block, deltas: [] },
+		),
 		...(text.length
 			? [
 					{
-						start: { type: "text", text: "" },
-						deltas: text.map((part) => ({ type: "text_delta", text: part })),
+						start: {
+							...(searches.length > 0 && { citations: [] }),
+							type: "text",
+							text: "",
+						},
+						deltas: [
+							...anthropicCitations(searches).map((citation) => ({
+								type: "citations_delta",
+								citation,
+							})),
+							...text.map((part) => ({ type: "text_delta", text: part })),
+						],
 					},
 				]
 			: []),
@@ -309,7 +448,9 @@ function anthropicEvents({ model }, { text, reasoning, tools, usage, finish }) {
 		]),
 		event("message_delta", {
 			delta: { stop_reason: ANTHROPIC_FINISH[finish], stop_sequence: null },
-			usage: usage ? { output_tokens: usage.output } : undefined,
+			usage: usage
+				? { output_tokens: usage.output, ...searchCount(searches) }
+				: undefined,
 		}),
 		event("message_stop"),
 	];
@@ -330,11 +471,22 @@ const googleUsage = (usage) =>
 		candidatesTokenCount: usage.output - usage.reasoning,
 		totalTokenCount: usage.input + usage.output,
 		cachedContentTokenCount: usage.cacheRead || undefined,
-		promptTokensDetails: [{ modality: "TEXT", tokenCount: usage.input }],
+		promptTokensDetails: [
+			{ modality: "TEXT", tokenCount: usage.input },
+			...(usage.pictures
+				? [{ modality: "IMAGE", tokenCount: usage.pictures }]
+				: []),
+			...(usage.audio ? [{ modality: "AUDIO", tokenCount: usage.audio }] : []),
+		],
+		cacheTokensDetails: usage.cachedAudio && [
+			{ modality: "AUDIO", tokenCount: usage.cachedAudio },
+		],
 		candidatesTokensDetails: usage.image && [
 			{ modality: "IMAGE", tokenCount: usage.image },
 		],
 		thoughtsTokenCount: usage.reasoning || undefined,
+		trafficType: usage.traffic,
+		serviceTier: usage.tier,
 	};
 
 function googleParts({ text, reasoning, tools, images }) {
@@ -354,11 +506,29 @@ function googleParts({ text, reasoning, tools, images }) {
 	];
 }
 
-const googleAnswer = (model, parts, usage, finish) => ({
+const grounding = (searches) =>
+	searches.length > 0 && {
+		groundingMetadata: {
+			webSearchQueries: searches.map(({ query }) => query),
+			searchEntryPoint: { renderedContent: "<div></div>" },
+			groundingChunks: pagesOf(searches).map(({ url, title }) => ({
+				web: { uri: url, title },
+			})),
+			groundingSupports: [
+				{
+					segment: { startIndex: 0, endIndex: 5, text: "Hello" },
+					groundingChunkIndices: [0],
+				},
+			],
+		},
+	};
+
+const googleAnswer = (model, parts, usage, finish, searches = []) => ({
 	candidates: [
 		{
 			content: { parts, role: "model" },
 			...(finish && { finishReason: GOOGLE_FINISH[finish] }),
+			...grounding(searches),
 			index: 0,
 		},
 	],
@@ -368,23 +538,23 @@ const googleAnswer = (model, parts, usage, finish) => ({
 });
 
 function googleBody({ model }, turnOf) {
-	const { text, reasoning, tools, images, usage, finish } = turnOf;
+	const { text, reasoning, tools, images, searches, usage, finish } = turnOf;
 	const joined = {
 		text: text.length ? [text.join("")] : [],
 		reasoning: reasoning.length ? [reasoning.join("")] : [],
 		tools,
 		images,
 	};
-	return googleAnswer(model, googleParts(joined), usage, finish);
+	return googleAnswer(model, googleParts(joined), usage, finish, searches);
 }
 
 function googleEvents({ model }, turnOf) {
 	const parts = googleParts(turnOf);
-	const { usage, finish } = turnOf;
+	const { searches, usage, finish } = turnOf;
 	const early = usage && { ...usage, output: usage.reasoning };
 	return [
 		...parts.map((part) => googleAnswer(model, [part], early)),
-		googleAnswer(model, [{ text: "" }], usage, finish),
+		googleAnswer(model, [{ text: "" }], usage, finish, searches),
 	].map((item) => sse(item).replaceAll("\n", "\r\n"));
 }
 
@@ -418,6 +588,7 @@ function responsesObject({ model, host }, turnOf, status, output = []) {
 		object: "response",
 		created_at: CREATED,
 		status: done && isCut ? "incomplete" : status,
+		...(usage?.tier && { service_tier: usage.tier }),
 		error: null,
 		incomplete_details:
 			done && isCut
@@ -464,9 +635,22 @@ const SEARCH_RESULTS = {
 	],
 };
 
-function responsesItems({ json, host }, { text, reasoning, tools }) {
+function responsesItems({ json, host }, { text, reasoning, tools, searches }) {
+	const listsSources = json.include?.includes("web_search_call.action.sources");
 	return [
 		...(host.includes("perplexity") ? [SEARCH_RESULTS] : []),
+		...searches.map(({ query, pages = [] }, index) => ({
+			id: `ws_parity${index}`,
+			type: "web_search_call",
+			status: "completed",
+			action: {
+				type: "search",
+				query,
+				...(listsSources && {
+					sources: pages.map(({ url }) => ({ type: "url", url })),
+				}),
+			},
+		})),
 		...(reasoning.length
 			? [
 					{
@@ -488,7 +672,13 @@ function responsesItems({ json, host }, { text, reasoning, tools }) {
 						content: [
 							{
 								type: "output_text",
-								annotations: [],
+								annotations: citedOf(searches).map(({ url, title }, index) => ({
+									type: "url_citation",
+									end_index: index + 5,
+									start_index: index,
+									title,
+									url,
+								})),
 								logprobs: [],
 								text: text.join(""),
 							},
@@ -553,10 +743,17 @@ function responsesEvents(request, turnOf) {
 			added({ status: "in_progress", content: [] });
 			send("response.content_part.added", {
 				...inPart,
-				part: { ...part, text: "" },
+				part: { ...part, text: "", annotations: [] },
 			});
 			for (const delta of turnOf.text) {
 				send("response.output_text.delta", { ...inPart, delta, logprobs: [] });
+			}
+			for (const [place, annotation] of part.annotations.entries()) {
+				send("response.output_text.annotation.added", {
+					...inPart,
+					annotation_index: place,
+					annotation,
+				});
 			}
 			send("response.output_text.done", {
 				...inPart,
@@ -566,6 +763,11 @@ function responsesEvents(request, turnOf) {
 			send("response.content_part.done", { ...inPart, part });
 		} else if (item === SEARCH_RESULTS) {
 			added({});
+		} else if (item.type === "web_search_call") {
+			added({ status: "in_progress", action: undefined });
+			for (const phase of ["in_progress", "searching", "completed"]) {
+				send(`response.web_search_call.${phase}`, at);
+			}
 		} else {
 			added({ status: "in_progress", arguments: "" });
 			for (const delta of pieces(JSON.parse(item.arguments))) {
@@ -642,7 +844,9 @@ export function awsMessage(headers, payload) {
 		return Buffer.concat([head, text]);
 	});
 	const block = Buffer.concat(names);
-	const body = Buffer.from(JSON.stringify(payload));
+	const body = Buffer.isBuffer(payload)
+		? payload
+		: Buffer.from(JSON.stringify(payload));
 	const prelude = Buffer.alloc(12);
 	prelude.writeUInt32BE(block.length + body.length + 16, 0);
 	prelude.writeUInt32BE(block.length, 4);
@@ -860,6 +1064,29 @@ export function speak(options = {}, { breakWith, ...delivery } = {}) {
 			...delivery,
 			headers: { ...streamHeaders(request.format), ...delivery.headers },
 		})(call);
+	};
+}
+
+/** Begins like `speak` and says no more after so many events, or in the middle of an answer in one piece. */
+export function halt(options, after) {
+	const spoken = turn(options);
+	return (call) => {
+		const request = requestOf(call);
+		const { body, events } = FORMATS[request.format];
+		if (request.isStream) {
+			call.res.writeHead(200, {
+				"content-type": "text/event-stream",
+				...streamHeaders(request.format),
+			});
+			call.res.write(join(events(request, spoken).slice(0, after)));
+			return;
+		}
+		const bytes = Buffer.from(JSON.stringify(body(request, spoken)));
+		call.res.writeHead(200, {
+			"content-type": "application/json",
+			"content-length": bytes.length,
+		});
+		call.res.write(bytes.subarray(0, bytes.length / 2));
 	};
 }
 

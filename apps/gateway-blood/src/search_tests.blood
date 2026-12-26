@@ -1,0 +1,87 @@
+namespace gateway.search_tests
+
+/// Recorded by `golden/search/bodies.mjs`.
+priv const BODIES: str = "testdata/search-bodies.json"
+
+pub struct Broken {}
+
+pub fn load_catalogue() -> gateway.catalogue.Catalogue needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, gateway.catalogue.Invalid } {
+    gateway.catalogue.parse(std.sys.Fs.read("testdata/search-catalogue.json")?)?
+}
+
+/// The route of `provider/model`, `searching` for the one it only searches over.
+pub fn route_to(catalogue: gateway.catalogue.Catalogue, label: str, searching: bool = false) -> gateway.types.Route fails { Broken } {
+    for model in catalogue.models {
+        for at in 0..model.providers.len() {
+            if "${model.providers[at].provider_id}/${model.id}" != label { continue }
+            if !searching { return route_of(model, model.providers[at], label) }
+            for (place, mapping) in model.searching { if place == at { return route_of(model, mapping, label) } }
+        }
+    }
+    fail Broken {}
+}
+
+priv fn route_of(model: gateway.types.Model, mapping: gateway.types.Mapping, label: str) -> gateway.types.Route {
+    gateway.types.Route {
+        model: model.clone()
+        mapping: mapping.clone()
+        provider_id: mapping.provider_id.clone()
+        label: label.clone()
+        traits: mapping.answers ?? gateway.types.Traits {}
+    }
+}
+
+/// `asked` as a body with a model and one message.
+pub fn client_body(asked: std.json.DocNode) -> std.bytes.Bytes {
+    let body = std.bytes.Bytes.new()
+    body.push_str("{\"model\":\"m\"")
+    if asked.get("messages") is .None { body.push_str(",\"messages\":[{\"role\":\"user\",\"content\":\"u\"}]") }
+    let fields = asked.fields()
+    while fields.next(asked) is .Some(field) {
+        let first = false
+        gateway.completion.push_key(mut body, field.key(), mut first)
+        gateway.completion.push_value(mut body, field.value)
+    }
+    body.push_byte('}')
+    body
+}
+
+test "bodies that search match TypeScript's" {
+    provide { std.sys.Host } {
+        let catalogue = load_catalogue()?
+        let doc = std.json.Doc.parse(std.sys.Fs.read_text(BODIES)?)?
+        let root = doc.root()
+        let .Some(requests) = root.get("requests") else { fail Broken {} }
+        let .Some(cases) = root.get("cases") else { fail Broken {} }
+        let checked: u64 = 0
+        let wrong: str = ""
+        let items = cases.elems()
+        while items.next(cases) is .Some(case) {
+            let label = gateway.completion_tests.text(case, "label")
+            let route = route_to(catalogue, label, gateway.completion.is_truthy(case.get("searching")))?
+            let .Some(bodies) = case.get("bodies") else { fail Broken {} }
+            let each = bodies.elems()
+            while each.next(bodies) is .Some(pair) {
+                let .Some(at) = pair.at(0) else { fail Broken {} }
+                let .Some(sent) = pair.at(1) else { fail Broken {} }
+                let .Some(asked) = requests.at(at.as_u64() ?? 0) else { fail Broken {} }
+                let client = client_body(asked)
+                let name = "$label ${std.text.from_utf8_lossy(client)}"
+                match move gateway.chat_request.parse(client) {
+                    .Native(req) => {
+                        if !gateway.search.fold(mut req) { wrong.push("$name: refused\n") }
+                        let out = std.bytes.Bytes.new()
+                        gateway.wire.push_body(mut out, req, route, gateway.types.Outgoing {})
+                        // One failure rarely comes alone, and all of them together say what is wrong.
+                        if !std.bytes.eq(out, sent.as_str_bytes() ?? b"") && wrong.len() < 8000 { wrong.push("$name\n got: ${out.into_str_lossy()}\nwant: ${sent.as_str() ?? ""}\n") }
+                        if gateway.wire.refusal(req, route) is .Some(why) { wrong.push("$name: ${why.message}\n") }
+                    },
+                    _ => wrong.push("$name: not read\n"),
+                }
+                checked += 1
+            }
+        }
+        if wrong != "" { std.test.fail_msg(wrong) }
+        assert checked > 500
+    }
+}

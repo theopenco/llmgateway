@@ -1,0 +1,66 @@
+/// Requests this process makes to endpoints of its own that the desk serves. For chats see [[chat]] and [[ride]].
+namespace gateway.desk
+
+/// The answer to one.
+pub struct Within {
+    pub status: u16,
+    pub body: std.bytes.Bytes,
+}
+
+/// What is asked here is what a client has asked, without a part of its headers and with a few of ours.
+priv const MOST_INNER_HEAD: u64 = 32_768
+
+/// `internalRequest(path)`: has the endpoint at `path` serve a request on this very thread. That takes no other thread, so it
+/// cannot wait for one that waits itself. The limits of the organization, the places under load and the rules for bodies are the
+/// caller's and not asked again; the request has an id and, when it is refused, a log row of its own. After `ms`, or when
+/// whoever waits for this thread is gone, the endpoint hears that its client has left. It is a part of the trace at hand,
+/// [[Desk.trace]]. Only for endpoints that answer whole.
+pub fn within(mut d: Desk, path: str, move headers: Vec<Header>, move body: std.bytes.Bytes, ms: u64) -> Within needs { Host } {
+    let list = headers
+    if !d.trace.id.is_empty() && !d.trace.span.is_empty() { list.push(Header { name: "traceparent", value: "00-${d.trace.id}-${d.trace.span}-0${if d.trace.is_sampled { "1" } else { "0" }}" }) }
+    let trace = d.trace.clone()
+    let client = std.mem.replace(mut d.client, Client { rx: written(move list, move body, path), is_inner: true })
+    let turns = std.mem.replace(mut d.turns, gateway.credentials.Turns {})
+    let leaves_ns = std.mem.replace(mut d.leaves_ns, std.sys.Clock.now() + ms * 1_000_000)
+    let status = serve_within(mut d)
+    let answer = std.mem.replace(mut d.client, client).tx
+    d.trace = trace
+    d.turns = turns
+    d.leaves_ns = leaves_ns
+    let start = std.bytes.find(answer, 0, answer.len(), "\r\n\r\n")
+    answer.consume(std.num.min(start + 4, answer.len()))
+    Within { status, body: answer }
+}
+
+priv fn serve_within(mut d: Desk) -> u16 needs { Host } {
+    let .Some(c) = inner_call(mut d) else { return 431 }
+    if gateway.gates.find(d.catalogue.gates, c.path, true) is .Some(gate) { c.origin = gate.origin.clone() }
+    let why = try gateway.paths.serve(mut d, mut c, gateway.paths.of(c.head, d.client.rx, false) ?? .Unknown)
+    if why is .Err(e) { explain(mut d, mut c, e) }
+    if c.told is .Nothing { explain(mut d, mut c, .Refused(gateway.refuse.unexpected())) }
+    // Whoever has left is told nothing, but his request ends with this.
+    if c.status == 0 { 499 } else { c.status }
+}
+
+/// The request at the front of what the client has sent.
+priv fn inner_call(mut d: Desk) -> Option<Call> needs { Host } {
+    let .Whole { head, end } = gateway.heads.read(d.client.rx, MOST_INNER_HEAD) else { return .None }
+    let c = call_of(mut d, head)
+    let body = std.bytes.Bytes.new()
+    body.push_bytes(d.client.rx.view_of()[end..])
+    c.asked = .Some(body)
+    c.has_body = false
+    .Some(c)
+}
+
+/// The request that begins with `head`, for helpers that ask a [[Call]] what its headers say. It has no body and no answer.
+pub fn call_with(mut d: Desk, head: [u8]) -> Option<Call> needs { Host } {
+    let rx = std.bytes.Bytes.new()
+    rx.push_bytes(head)
+    let trace = d.trace.clone()
+    let client = std.mem.replace(mut d.client, Client { rx, is_inner: true })
+    let found = inner_call(mut d)
+    d.client = client
+    d.trace = trace
+    found
+}

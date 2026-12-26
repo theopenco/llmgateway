@@ -31,12 +31,30 @@ writes its tenants, rate limits and routing metrics there. Nobody else sees them
 
 `--shards n` splits the cases over n processes with ports and a database each, up to 5, and joins
 their reports; failures are printed as they happen, the rest is in `logs/shard-<i>.txt`. One shard is
-four processes that work (six with Blood), so take three on a free machine with ten cores.
+four processes that work, so take three on a free machine with ten cores.
 `--shard i/n` runs one part by itself. A second run of the same shard waits for the first.
 
 The Blood side runs a copy of `bin/gateway` with `bin/catalogue.json`, or `catalogue.json` where that is
 missing, taken when the run starts, so a rebuild does not disturb it. The report names both by hash.
 `GATEWAY_BLOOD_BIN` and `GATEWAY_CATALOGUE` point somewhere else.
+
+In a checkout that holds only this package, `PARITY_WORKTREE` names one with the built TypeScript, `PARITY_SCRATCH` a
+folder for logs, and `PARITY_SLOT` (1 to 20) gives the run a thousand ports and databases of its own.
+
+`realtime.mjs` plays whole sessions over WebSockets with both gateways: what the client hears, what the provider is asked and
+told, how both connections end, Redis, the rows and balances that are left, and that the process ends when it is told to. The
+sessions are in `corpus/sessions.mjs`, the providers in `lib/realtime-providers.mjs`. It wants the same variables and takes parts
+of names, with commas; `SHOW=1` prints what TypeScript did. All of it takes 25 minutes. A session of which only Redis differs
+is played up to three times: whether a check asks before or after the next charge is stored depends on the moment.
+`../bench/realtime.mjs` has many sessions talk at once and looks at memory, processor and what is left behind.
+
+`process.mjs` compares the life of the process in the same way: when it says it is ready, whom it lets in when nobody can say
+whether they may (`unreadable-access`, `unconfirmed-sharing`), what it answers while Postgres or
+Redis is silent or down, its metrics, and what becomes of sessions, streams and new clients after a stop signal. Its case
+`crowd` has more strangers than threads who send slowly or take nothing, `bodies` cuts requests into pieces, `uploads` sends more large ones at once than an organization may have.
+The cases `http-…` (`lib/raw.mjs`) send HTTP as clients rarely write it and compare the bytes that come back: HTTP/1.0, `Expect`, upgrades,
+odd heads and bodies, clients that never finish. `HTTP_ONLY=` takes a part of a name, `HTTP_LONG=1` waits for the limit of a body, ten
+minutes. `cold-…` has the first requests after Postgres went away, `postgres-tls…` a Postgres with a certificate.
 
 ## Providers
 
@@ -48,6 +66,17 @@ environment after the other and restarts both gateways in between.
 - `all`: every provider of the catalogue with a made-up key and, wherever that is possible, no base URL,
   so a gateway has to know the real hosts. Google's service accounts sign with a key pair made for the run.
 - `keys`: the same with two keys per provider.
+- `enforced`: as `all`, where a request is refused when those that run may cost what is left.
+- `guarded`: as `openai`, where addresses named by customers are checked as in production. `filmed`: as `keys`, checked in the same way,
+  with a bucket for videos.
+- `browsers`: as `openai`, for browsers of some sites and with few tries for keys. `eu`: the gateway of the EU.
+- `hurried`: as `all`, where all attempts of a request together have 5 seconds.
+- `europe`: as `all`, for the gateway of the EU.
+- `free`: as `all`, with the models that cost nothing switched on again and a secret for sponsored calls.
+- `machine`: as `all`, inside Google's cloud, where the scripted provider plays the metadata server and the signer.
+- `unsigned`: as `openai`, without the secret for links to videos. `screened`: with a service that judges videos.
+- `keywords`, `judged` and `moderated`: as `openai`, with `LLM_CONTENT_FILTER_MODE` on. `watched`: as `all`, with the filter
+  only watching.
 
 Nothing leaves the machine. In the TypeScript gateway `lib/preload.mjs` swaps the socket of every
 connection to another host; the gateway writes the same bytes it would write to the provider. Blood gets
@@ -82,8 +111,7 @@ One line per case and cache state:
 - `changed`: caches are filled, then a row changes and its table is invalidated, or the first request
   has used up a limit.
 
-`path` is what the Blood gateway says about itself: `blood` or `deferred` to TypeScript. `trips A/B`
-is the number of times each gateway came to Redis (socket reads, so a batch counts once). It is
+`trips A/B` is the number of times each gateway came to Redis (socket reads, so a batch counts once). It is
 information, not a verdict: batching depends on timing.
 
 `ok~order` in the Redis column means the commands were the same but came in another order that changes
@@ -99,10 +127,39 @@ Limits, spend, holds and the log push keep their places. `(attempt n)` means the
 order of the same commands, or one second in the time until a limit ends, and that both sides agreed when
 the case ran again; TypeScript races with itself when it releases the in-flight slot.
 
-At the end there is a table per group: cases, comparisons, served by Blood, deferred, failed, and the
+## Chance or a bug
+
+`--only <case> --times 20` runs a case twenty times without second tries. It says how often it failed, in how many ways
+each side sent its commands (cache traffic aside), and prints those ways. With `--sides ts,ts` it shows what TypeScript does
+to itself. One that always fails is a bug. One in which TypeScript has a single way and Blood several is one too, unless both
+do two things at once and the machine decides. What is known to be chance, all of it in `accepted.json`:
+
+- `main place of the slot`: nothing moved but the place an organization gets back for a request that is over, and what was held
+  for its cost. TypeScript does that when the socket has closed. The stream of `/v1/responses` ends while the chat made for it
+  writes its row, and against itself TypeScript does it in three ways. The same goes for clients that leave.
+- What only the log row waits for (shadow classifiers, scans) runs beside the request, so its commands come anywhere.
+- Reads that begin while the same read is under way become one in both gateways; how often that happens differs.
+- A chat of more than 64 KB makes Blood read the key once more when its body has not come whole with the head (`bodyOver`).
+- A cache entry that lives two seconds (`video-job`) is there or not, depending on how slowly the client reads.
+- Two scans that find something at the same time: the first one blocks the organization and is named in the audit log.
+
+The harness has to keep chance out where it can. A client that leaves (`hangUpAfter: { ms }`) waits until the provider was
+asked, however busy the machine is; `early: true` is for one that leaves before that. How much of a steady stream has come by
+then is chance, so give it `pausing(text, bytes)` and let the client leave in the pause. A case whose failure stays in the
+process needs `poisons`: a key with a control character, for example, makes TypeScript wait for ever for all later https
+connections to the same address (undici 8.12), and every case after it fails with a timeout.
+
+At the end there is a table per group: cases, comparisons, failed, and the
 statuses TypeScript answered with. `report.json` has it as `byGroup`, and with every comparison the
 addresses TypeScript called (`asked`). `the case does not test what it says` means TypeScript did not
 answer with the status the case expects: the case is wrong, not the port.
+
+## What the worker makes of the rows
+
+`PARITY_ROWS=<file> node parity/parity.mjs --start …` keeps the log rows of both gateways, a line per comparison, and
+`node parity/worker.mjs <file>` hands them to the compiled worker, each side's to a database of its own, and compares every
+table afterwards: stored rows, credits, usage of keys and sessions, wallets with their ledger, spend counters. Of ids, durations
+and times it only compares whether they are there. `golden/services/live.mjs` does the same with rows of the desk's services.
 
 ## What is not compared literally
 
@@ -129,9 +186,9 @@ A difference you decide to live with goes into `accepted.json`, with a reason:
 ]
 ```
 
-`case`, `path`, `a` and `b` are regular expressions that must match completely; `"served": "blood"` or
-`"deferred"` limits a rule to requests answered that way. Rules that match
-nothing are printed at the end.
+`case`, `path`, `a` and `b` are regular expressions that must match completely; `"answered": true`
+limits a rule to requests whose client heard an answer, `false` to those whose client left before it did, and
+`"bodyOver": 65536` to those with a longer body. Rules that match nothing are printed at the end.
 
 ## Add a case
 
@@ -140,19 +197,51 @@ has the builders, `lib/answers.mjs` and `lib/formats.mjs` what the provider can 
 the tenants and `lib/metrics.mjs` the history providers are scored by. Ordinary cases rotate over 24
 tenants of four account ages, because the trust tier decides limits, spend holds and filter levels.
 
-| groups                                                 | file           | about                                       |
-| ------------------------------------------------------ | -------------- | ------------------------------------------- |
-| `chat` `text` `params` `http` `upstream` …             | `openai.mjs`   | requests and answers, one provider          |
-| `route/<provider>/<model>`                             | `routes.mjs`   | every active text route, plain and streamed |
-| `format` `params/<parameter>/<api>` `tools` `filtered` | `wires.mjs`    | every API, and hosts with their own habits  |
-| `name` `auto`                                          | `names.mjs`    | names, aliases, regions, scoring            |
-| `mode` `iam` `limits`                                  | `tenants.mjs`  | own keys, access rules, provider limits     |
-| `managed`                                              | `managed.mjs`  | the platform's keys in the database         |
-| `refusal`                                              | `refusals.mjs` | what a model lacks, budgets, bad bodies     |
-| `retry`                                                | `retries.mjs`  | the next provider, the next key, nobody     |
-| `held`                                                 | `held.mjs`     | errors before the client can read anything  |
-| `images` `images-deferred`                             | `images.mjs`   | Gemini models that answer with images       |
-| `video`                                                | `videos.mjs`   | downloads of finished videos                |
+| groups                                                            | file                            | about                                                                                                              |
+| ----------------------------------------------------------------- | ------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| `chat` `text` `params` `http` `upstream` …                        | `openai.mjs`                    | requests and answers, one provider                                                                                 |
+| `route/<provider>/<model>`                                        | `routes.mjs`                    | every active text route, plain and streamed                                                                        |
+| `format` `params/<parameter>/<api>` `tools` `filtered`            | `wires.mjs`                     | every API, and hosts with their own habits                                                                         |
+| `name` `auto`                                                     | `names.mjs`                     | names, aliases, regions, scoring                                                                                   |
+| `mode` `iam` `limits`                                             | `tenants.mjs`                   | own keys, access rules, provider limits                                                                            |
+| `managed`                                                         | `managed.mjs`                   | the platform's keys in the database                                                                                |
+| `refusal`                                                         | `refusals.mjs`                  | what a model lacks, budgets, bad bodies                                                                            |
+| `retry`                                                           | `retries.mjs`                   | the next provider, the next key, nobody                                                                            |
+| `held`                                                            | `held.mjs`                      | errors before the client can read anything                                                                         |
+| `safety`                                                          | `safety.mjs`                    | chats the tiered content filter judges                                                                             |
+| `media`                                                           | `media.mjs`                     | hashes kept of pictures and videos                                                                                 |
+| `images`                                                          | `images.mjs`                    | Gemini models that answer with images                                                                              |
+| `drawings`                                                        | `drawings.mjs`                  | chats with models behind an image API                                                                              |
+| `image-endpoints`                                                 | `image-endpoints.mjs`           | `/v1/images/*`, JSON and forms                                                                                     |
+| `video`                                                           | `videos.mjs`, `videos-read.mjs` | the state of videos and all ways to their bytes                                                                    |
+| `video/scan`                                                      | `videos-scans.mjs`              | finished videos that are screened or hashed                                                                        |
+| `videos-create`                                                   | `videos-create.mjs`             | new videos, with every provider and failure                                                                        |
+| `messages`                                                        | `messages.mjs`                  | `/v1/messages`, on every API and refusal                                                                           |
+| `respond`                                                         | `respond.mjs`                   | responses, conversations, background runs                                                                          |
+| `carriers`, `carriers-auto`, `carriers-rules`, `carriers-wording` | `carriers.mjs` and siblings     | listings of carriers, named and chosen, beside rules, plans and wallets, and those that are asked in a way few are |
+| `listing`                                                         | `listing.mjs`                   | models, keys, credits, the fixed pages                                                                             |
+| `aisdk`                                                           | `aisdk.mjs`                     | the protocol of the AI SDK                                                                                         |
+| `money`                                                           | `money.mjs`                     | who pays, caps and odd counts, every endpoint that costs something                                                 |
+| `holds`                                                           | `holds.mjs`                     | what a chat may cost is held, and given back however it ends                                                       |
+| `search`                                                          | `search.mjs`                    | web searches of providers, server tools                                                                            |
+| `search-loop`                                                     | `search-loop.mjs`               | web searches the gateway runs itself                                                                               |
+| `single`                                                          | `single.mjs`                    | `/v1/rerank`, `/v1/ocr` and `/v1/search`                                                                           |
+| `shared`                                                          | `shared.mjs`                    | coding sessions a project shares                                                                                   |
+| `routing`                                                         | `routing.mjs`                   | projects that set how they are routed                                                                              |
+| `gates`                                                           | `gates.mjs`                     | what surrounds every handler, see below                                                                            |
+| `batches`                                                         | `batches.mjs`                   | files, batches and the rows they leave                                                                             |
+| `bodies`                                                          | `bodies.mjs`                    | odd headers, packed, huge and strange JSON                                                                         |
+| `kept`                                                            | `kept.mjs`                      | the response cache, each on the other's entries                                                                    |
+| `looked-into`                                                     | `looked-into.mjs`               | `x-debug`: raw requests and answers in rows                                                                        |
+
+The cases of `gates` ask for paths that do not exist below those of the endpoints (`/v1/embeddings/nope`): the limits
+and rules of the endpoint count for them, and no handler hides what the middlewares did.
+
+`FUZZ_COUNT=500 FUZZ_SEED=a node parity/parity.mjs --start --quiet --only fuzz/` takes 500 cases of all these files and changes the
+request, the provider's answer or both by the seed (`fuzz.mjs`, `lib/mutate.mjs`, `lib/vocabulary.mjs`): 1,500 take most of an hour. Every result in
+`report.json` says what was changed (`mutations`), `FUZZ_ONLY=7,12` runs some of them again, and `PARITY_SHOW=<file>` keeps what both
+gateways answered, asked and logged. What is accepted of a case is accepted of its variants. A seed means other cases once a file of `corpus/` changes,
+so a finding becomes a case of its own.
 
 Models and prices come from `packages/models/dist`, so a new model gets its cases by itself. `FOUR` is
 the first model with four interchangeable providers, `MANY` the one with the most.
@@ -170,6 +259,7 @@ the first model with four interchangeable providers, `MANY` the one with the mos
 - One provider refusing connections while the others answer: Blood reaches all of them through one
   address. A provider that drops the connection after the request is covered, and so is a refused
   connection of all of them.
-- Models for enterprises (`enterpriseOnly`): they need a signed licence, so only the refusal is compared.
-- `auto` and aliases that depend on Airside listings, and Google keys of customers that are service
-  accounts.
+- A signed licence. The gateways of `--env licensed` run outside of production instead, where everything a licence can
+  grant is there, and with it models for enterprises.
+- The wallet of an end user that changes while a request is judged, and holds that follow a debit late.
+- Google keys of customers that are service accounts.

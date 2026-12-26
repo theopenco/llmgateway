@@ -1,0 +1,526 @@
+/// Spans: what `packages/instrumentation` and the instrumentation of Node.js tell about each request, in the words of
+/// Google Cloud Trace. Here they are made, sampled, kept and written as JSON; `spans_out.blood` sends them.
+///
+/// A request has two, [[of_request]]: one of the server, in which all others lie, and one of its life cycle. Every statement
+/// has one, [[of_statement]], and so has every call, [[Call]].
+namespace gateway.spans
+
+/// `BatchSpanProcessor` with its defaults: how many spans wait at most, how many go at once, and how long they wait.
+pub const MOST_WAITING: u64 = 2_048
+pub const MOST_AT_ONCE: u64 = 512
+pub const REST_NS: u64 = 5_000_000_000
+
+pub struct Settings {
+    /// Spans that went well are kept below it, see [[gateway.ids.is_sampled]].
+    pub well_below: u64 = 0,
+    /// The same for spans of errors.
+    pub errors_below: u64 = 0,
+    /// The two differ, so that a span is judged when it ends.
+    pub settles_late: bool = false,
+    /// What Google calls this machine, as attributes that every span has, each with a comma before it.
+    pub place: str = "",
+    /// The project, or empty when Google has to be asked for it.
+    pub project: str = "",
+    /// `OTEL_SERVICE_NAME`
+    pub service: str = "llmgateway-gateway",
+    /// Where spans go.
+    pub url: str = "https://cloudtrace.googleapis.com",
+    /// How the sampling is described in the process log, and what was wrong with it.
+    pub words: str = "",
+    pub warnings: Vec<str> = [],
+}
+
+/// Reads the settings by their environment names. `host_id` and `host` name the machine.
+pub fn settings(well_below: u64, host_id: str, host: str, get: str -> Option<str>) -> Settings {
+    let rate = get("OTEL_SAMPLE_RATE")
+    let error_rate = get("OTEL_ERROR_SAMPLE_RATE")
+    let warnings: Vec<str> = []
+    let normal = words_of(rate ?? "1")
+    if rate is .Some(raw) && share_of(raw) is .None {
+        warnings.push("Invalid OTEL_SAMPLE_RATE value \"$raw\", using 100% sampling")
+        normal = "100% (always on, invalid rate specified)"
+    }
+    let words = normal.clone()
+    let errors_below = well_below
+    let settles_late = false
+    if error_rate is .Some(raw) {
+        let said = words_of(raw)
+        if share_of(raw) is .None {
+            warnings.push("Invalid OTEL_ERROR_SAMPLE_RATE value \"$raw\", using normal sampling rate for errors")
+            said = "$normal (invalid error rate specified)"
+        } else {
+            errors_below = gateway.config.share_below(raw, well_below)
+        }
+        if error_rate != rate {
+            settles_late = true
+            words = "Normal: $normal, Errors: $said"
+        }
+    }
+    let project = ""
+    for name in ["GOOGLE_CLOUD_PROJECT", "GCLOUD_PROJECT", "gcloud_project", "google_cloud_project"] { if project.is_empty() { project = get(name) ?? "" } }
+    let url = get("GATEWAY_TRACE_URL") ?? ""
+    Settings {
+        well_below,
+        errors_below,
+        settles_late,
+        place: place_of(resource(get("OTEL_RESOURCE_ATTRIBUTES") ?? "", get("OTEL_SERVICE_NAME") ?? "llmgateway-gateway", host_id, host)),
+        project,
+        service: get("OTEL_SERVICE_NAME") ?? "llmgateway-gateway",
+        url: if url.is_empty() { "https://cloudtrace.googleapis.com" } else { url },
+        words: "$words + header-based force sampling",
+        warnings,
+    }
+}
+
+/// The rate a text says, if it is one.
+priv fn share_of(raw: str) -> Option<f64> {
+    let end = raw.len()
+    while end > 0 {
+        if std.text.is_char_boundary(raw, end) && (try std.num.parse_f64(raw[..end])) is .Ok(rate) { return if rate >= 0.0 && rate <= 1.0 { .Some(rate) } else { .None } }
+        end -= 1
+    }
+    .None
+}
+
+priv fn words_of(raw: str) -> str {
+    let rate = share_of(raw) ?? 1.0
+    if rate == 1.0 { "100% (always on)" } else if rate == 0.0 { "0% (never sample)" } else { "${(rate * 100.0 + 0.5).floor().to_u64()}% (ratio-based)" }
+}
+
+// The machine
+
+/// What OpenTelemetry knows about the process. Later pairs win.
+priv fn resource(raw: str, service: str, host_id: str, host: str) -> Map<str, str> {
+    let known: Map<str, str> = Map.new<str, str>()
+    known.insert("host.name", host.clone())
+    if !host_id.is_empty() { known.insert("host.id", host_id.clone()) }
+    // One entry that cannot be read spoils all of them.
+    if entries_of(raw) is .Some(entries) { for (key, value) in entries { known.insert(key.clone(), value.clone()) } }
+    known.insert("service.name", service.clone())
+    known
+}
+
+priv fn entries_of(raw: str) -> Option<Vec<(str, str)>> {
+    let out: Vec<(str, str)> = []
+    for entry in raw.split(",") {
+        if entry.trim().is_empty() { continue }
+        let at = std.bytes.find_byte(entry, 0, entry.len(), '=')
+        if at == entry.len() || entry[(at + 1)..].contains("=") { return .None }
+        let key = decoded(entry[..at].trim())?
+        let value = decoded(entry[(at + 1)..].trim())?
+        if key.is_empty() || key.len() > 255 || value.len() > 255 { return .None }
+        out.push((key, value))
+    }
+    .Some(out)
+}
+
+priv fn decoded(text: str) -> Option<str> {
+    let out = ""
+    (try std.enc.push_percent_decode(mut out, text)).ok()?
+    .Some(out)
+}
+
+priv const ZONE: [str; 2] = ["cloud.availability_zone", "cloud.region"]
+
+/// The attributes `g.co/r/…` of a machine, `mapOtelResourceToMonitoredResource`.
+priv fn place_of(known: Map<str, str>) -> str {
+    let platform = known.get("cloud.platform") ?? ""
+    let kind = "generic_node"
+    let labels: Vec<(str, Vec<str>, str)> = []
+    if platform == "gcp_compute_engine" {
+        kind = "gce_instance"
+        labels = [("zone", ["cloud.availability_zone"], ""), ("instance_id", ["host.id"], "")]
+    } else if platform == "gcp_app_engine" {
+        kind = "gae_instance"
+        labels = [("location", ZONE.to_vec(), ""), ("module_id", ["faas.name"], ""), ("version_id", ["faas.version"], ""), ("instance_id", ["faas.instance"], "")]
+    } else if platform == "aws_ec2" {
+        kind = "aws_ec2_instance"
+        labels = [("instance_id", ["host.id"], ""), ("region", ZONE.to_vec(), ""), ("aws_account", ["cloud.account.id"], "")]
+    } else if known.contains("k8s.cluster.name") {
+        labels = [("location", ZONE.to_vec(), ""), ("cluster_name", ["k8s.cluster.name"], "")]
+        let names_container = known.contains("k8s.container.name")
+        if names_container || known.contains("k8s.pod.name") {
+            kind = if names_container { "k8s_container" } else { "k8s_pod" }
+            labels.push(("namespace_name", ["k8s.namespace.name"], ""))
+            labels.push(("pod_name", ["k8s.pod.name"], ""))
+            if names_container { labels.push(("container_name", ["k8s.container.name"], "")) }
+        } else if known.contains("k8s.node.name") {
+            kind = "k8s_node"
+            labels.push(("node_name", ["k8s.node.name"], ""))
+        } else {
+            kind = "k8s_cluster"
+        }
+    } else if known.contains("service.instance.id") || known.contains("faas.instance") {
+        kind = "generic_task"
+        labels = [
+            ("location", ZONE.to_vec(), "global"), ("namespace", ["service.namespace"], ""), ("job", ["service.name", "faas.name"], ""),
+            ("task_id", ["service.instance.id", "faas.instance"], ""),
+        ]
+    } else {
+        labels = [("location", ZONE.to_vec(), "global"), ("namespace", ["service.namespace"], ""), ("node_id", ["host.id", "host.name"], "")]
+    }
+    let out = std.bytes.Bytes.new()
+    for (label, keys, fallback) in labels {
+        let value: Option<str> = .None
+        for key in keys {
+            let found: str = (known.get(key) ?? "").clone()
+            if value is .None && known.contains(key) && !found.starts_with("unknown_service") { value = .Some(found) }
+        }
+        if value is .None && label == "job" { value = .Some((known.get("service.name") ?? "").clone()) }
+        push_text(mut out, "g.co/r/$kind/$label", value ?? fallback)
+    }
+    out.into_str_lossy()
+}
+
+// Spans
+
+@derive(Copy, Eq)
+pub enum Kind { Internal, Server, Client }
+
+@derive(Eq)
+pub enum Verdict {
+    Unset,
+    Fine,
+    /// With the message, if there is one.
+    Bad(str),
+}
+
+pub struct Span {
+    pub trace_id: str,
+    pub id: str,
+    /// The span it lies in, or empty.
+    pub parent: str,
+    pub name: str,
+    pub kind: Kind,
+    /// Nanoseconds since 1970.
+    pub began_ns: i64,
+    pub ended_ns: i64,
+    pub verdict: Verdict = .Unset,
+    /// The caller asked for it, whatever the rates are.
+    pub is_forced: bool = false,
+    /// It counts as an error for sampling, although it is not marked as one: an answer from 400 on.
+    pub is_refusal: bool = false,
+    /// Its attributes as members of a JSON object, each with a comma before it.
+    pub facts: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+/// Appends an attribute.
+pub fn push_text(mut out: std.bytes.Bytes, name: str, value: str) {
+    push_name(mut out, name)
+    out.push_str("{\"stringValue\":{\"value\":")
+    gateway.js.push_str(mut out, value)
+    out.push_str("}}")
+}
+
+pub fn push_number(mut out: std.bytes.Bytes, name: str, value: i64) {
+    push_name(mut out, name)
+    out.push_str("{\"intValue\":\"$value\"}")
+}
+
+pub fn push_flag(mut out: std.bytes.Bytes, name: str, value: bool) {
+    push_name(mut out, name)
+    out.push_str("{\"boolValue\":$value}")
+}
+
+priv fn push_name(mut out: std.bytes.Bytes, name: str) {
+    out.push_byte(',')
+    gateway.js.push_str(mut out, name)
+    out.push_byte(':')
+}
+
+/// Whether a span that has ended is sent, `FinalStatusSpanProcessor`.
+pub fn Settings.keeps(s: Settings, span: Span) -> bool {
+    if span.is_forced { return true }
+    let is_error = s.settles_late && (span.is_refusal || span.verdict is .Bad(_))
+    gateway.ids.is_sampled(if is_error { s.errors_below } else { s.well_below }, span.trace_id)
+}
+
+/// A request as the middlewares see it.
+pub struct Asked {
+    pub method: str,
+    pub path: str,
+    /// Its whole address, with the query.
+    pub url: str,
+    pub user_agent: Option<str> = .None,
+    pub client_ip: Option<str> = .None,
+    /// `x-force-trace`, if it is there and not empty.
+    pub forces: Option<str> = .None,
+    /// The span of whoever sent the request, or empty.
+    pub parent: str = "",
+}
+
+pub fn is_forcing(value: Option<str>) -> bool { value is .Some(said) && (said == "true" || said == "1") }
+
+/// The two spans of a request that was answered with `status`. `own` is the id of the second one, `size` the header
+/// `content-length` of the answer.
+pub fn of_request(a: Asked, trace: gateway.trace.Trace, own: str, began_ms: i64, now_ns: i64, status: u16, size: str = "") -> Vec<Span> {
+    let life = std.bytes.Bytes.with_capacity(512)
+    push_text(mut life, "lifecycle.service", "llmgateway-gateway-lifecycle")
+    push_text(mut life, "lifecycle.method", a.method)
+    push_text(mut life, "lifecycle.path", a.path)
+    push_text(mut life, "lifecycle.url", a.url)
+    push_number(mut life, "lifecycle.start_time", began_ms)
+    push_number(mut life, "lifecycle.end_time", now_ns / 1_000_000)
+    push_number(mut life, "lifecycle.duration_ms", now_ns / 1_000_000 - began_ms)
+    push_number(mut life, "lifecycle.status_code", status.to_i64())
+    let facts = std.bytes.Bytes.with_capacity(512)
+    push_text(mut facts, "/http/method", a.method)
+    push_text(mut facts, "/http/url", a.url)
+    push_text(mut facts, "/http/route", a.path)
+    push_text(mut facts, "/http/user_agent", a.user_agent ?? "")
+    push_text(mut facts, "http.remote_addr", a.client_ip ?? "")
+    let is_forced = is_forcing(a.forces)
+    if a.forces is .Some(said) && !said.is_empty() { push_text(mut facts, "http.header.x-force-trace", said) }
+    if is_forced { push_flag(mut facts, "sampling.forced", true) }
+    push_number(mut facts, "/http/status_code", status.to_i64())
+    push_text(mut facts, "http.response.size", size)
+    let is_refusal = status >= 400
+    let name = "${a.method} ${a.path}"
+    [
+        Span {
+            trace_id: trace.id.clone(), id: own.clone(), parent: trace.span.clone(), name: "$name - lifecycle", kind: .Internal, began_ns: began_ms * 1_000_000, ended_ns: now_ns,
+            // Its status is under a name the sampler does not know, so an answer below 500 is no error to it.
+            verdict: if status >= 500 { .Bad("Request ended with status $status") } else if is_refusal { .Unset } else { .Fine },
+            facts: life,
+        },
+        Span {
+            trace_id: trace.id.clone(), id: trace.span.clone(), parent: a.parent.clone(), name, kind: .Server, began_ns: began_ms * 1_000_000, ended_ns: now_ns,
+            verdict: if status >= 500 { .Bad("Internal Server Error") } else if is_refusal { .Unset } else { .Fine },
+            is_forced, is_refusal, facts,
+        },
+    ]
+}
+
+/// The longest statement a span shows, `maxQueryTextLength`.
+priv const MOST_SQL: u64 = 5_000
+
+/// A request whose spans are wanted, until it is answered.
+pub struct Root {
+    pub asked: Asked,
+    pub trace: gateway.trace.Trace,
+    /// The id of the span of its life cycle.
+    pub own: str,
+    pub began_ms: i64,
+}
+
+/// Whether anybody wants spans of that trace.
+pub fn Settings.records(s: Settings, trace_id: str) -> bool { gateway.ids.is_sampled(std.num.max(s.well_below, s.errors_below), trace_id) }
+
+pub fn Settings.wants(s: Settings, trace_id: str, forces: Option<str>) -> bool { is_forcing(forces) || s.records(trace_id) }
+
+pub fn Root.answered(root: Root, now_ns: i64, status: u16, size: str = "") -> Vec<Span> { of_request(root.asked, root.trace, root.own, root.began_ms, now_ns, status, size) }
+
+/// A call whose span is wanted, until it is over.
+pub struct Open {
+    pub call: Outward,
+    pub trace: gateway.trace.Trace,
+    pub own: str,
+    pub began_ns: i64,
+}
+
+pub fn Open.closed(o: Open, now_ns: i64) -> Span { of_call(o.call, o.trace, o.own, o.began_ns, now_ns) }
+
+/// What undici calls an error, and its words, taken from Node's words for it: `Error: read ECONNRESET (code: ECONNRESET)`.
+pub fn flaw_of(failed: gateway.retry.Failed) -> (str, str) {
+    let words: str = if failed.why is .Some(why) { why.clone() } else { failed.text.clone() }
+    let name: str = failed.status_text.clone()
+    let mark = "(code: "
+    let at = std.bytes.find(words, 0, words.len(), mark)
+    if at < words.len() {
+        let rest: str = words[(at + mark.len())..].clone()
+        name = rest[..std.bytes.find_byte(rest, 0, rest.len(), ')')].clone()
+        words = words[..at].trim().clone()
+    }
+    let colon = std.bytes.find(words, 0, words.len(), ": ")
+    if colon < words.len() { words = words[(colon + 2)..].clone() }
+    (name, words)
+}
+
+/// `\w`
+priv fn is_word(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' }
+
+/// A statement for Postgres.
+pub fn of_statement(sql: str, trace: gateway.trace.Trace, own: str, began_ns: i64, now_ns: i64, is_well: bool) -> Span {
+    let start = sql.trim()
+    let end: u64 = 0
+    while end < start.len() && is_word(start.byte(end)) { end += 1 }
+    let verb: str = start[..end].clone()
+    let facts = std.bytes.Bytes.with_capacity(sql.len() + 256)
+    push_text(mut facts, "db.system", "postgresql")
+    if !verb.is_empty() { push_text(mut facts, "db.operation", std.text.ascii_upper_str(verb)) }
+    push_text(mut facts, "db.name", "llmgateway")
+    push_text(mut facts, "db.statement", if sql.len() > MOST_SQL { "${sql[..sql.floor_char_boundary(MOST_SQL)]}..." } else { sql.clone() })
+    Span {
+        trace_id: trace.id.clone(), id: own.clone(), parent: trace.span.clone(), kind: .Client, began_ns, ended_ns: now_ns, facts,
+        name: "drizzle.${if verb.is_empty() { "query" } else { std.text.ascii_lower_str(verb.clone()) }}",
+        verdict: if is_well { .Fine } else { .Bad("") },
+    }
+}
+
+/// A call to somebody else, as undici tells it. Google's own names of its parameters that are secrets say nothing here.
+pub struct Outward {
+    pub method: str,
+    pub url: str,
+    /// The header `user-agent` it has.
+    pub agent: str = "node",
+    /// The address that answered.
+    pub peer: str = "",
+    pub peer_port: u16 = 0,
+    /// 0 without an answer.
+    pub status: u16 = 0,
+    /// Why there is no answer, or not all of it: a name and words. None when the call was given up.
+    pub flaw: Option<(str, str)> = .None,
+}
+
+pub fn of_call(o: Outward, trace: gateway.trace.Trace, own: str, began_ns: i64, now_ns: i64) -> Span {
+    let facts = std.bytes.Bytes.with_capacity(768)
+    push_text(mut facts, "http.request.method", o.method)
+    push_text(mut facts, "http.request.method_original", o.method)
+    if gateway.url.parse(o.url) is .Some(u) {
+        let query = without_secrets(u.query ?? "")
+        push_text(mut facts, "url.full", "${u.origin()}${u.path}$query")
+        push_text(mut facts, "url.path", u.path)
+        push_text(mut facts, "url.query", query)
+        push_text(mut facts, "url.scheme", u.scheme)
+        push_text(mut facts, "server.address", u.hostname())
+        push_number(mut facts, "server.port", if u.port is .Some(port) { port.to_i64() } else if u.scheme == "https" { 443 } else { 80 })
+    }
+    push_text(mut facts, "user_agent.original", o.agent)
+    if o.status > 0 {
+        if !o.peer.is_empty() {
+            push_text(mut facts, "network.peer.address", o.peer)
+            push_number(mut facts, "network.peer.port", o.peer_port.to_i64())
+        }
+        push_text(mut facts, "network.protocol.version", "1.1")
+        push_number(mut facts, "http.response.status_code", o.status.to_i64())
+    }
+    let verdict: Verdict = if o.status >= 400 { .Bad("") } else { .Unset }
+    if o.flaw is .Some(flaw) {
+        push_text(mut facts, "error.type", flaw.0)
+        verdict = .Bad(flaw.1.clone())
+    } else if o.status >= 400 {
+        push_text(mut facts, "error.type", "${o.status}")
+    }
+    Span { trace_id: trace.id.clone(), id: own.clone(), parent: trace.span.clone(), name: o.method.clone(), kind: .Client, began_ns, ended_ns: now_ns, verdict, is_refusal: o.status >= 400, facts }
+}
+
+priv const SECRETS: [str; 11] = ["key", "api_key", "apikey", "api-key", "token", "access_token", "sig", "signature", "x-goog-signature", "x-amz-signature", "x-amz-security-token"]
+
+/// A query with keys and signatures blotted out: spans are read by more people than keys are.
+priv fn without_secrets(query: str) -> str {
+    if query.is_empty() { return "" }
+    let out = ""
+    for part in query.split("&") {
+        out.push(if out.is_empty() { "?" } else { "&" })
+        let at = std.bytes.find_byte(part, 0, part.len(), '=')
+        let name = std.text.ascii_lower_str(part[..at].clone())
+        let is_secret = SECRETS.any { secret => secret == name }
+        out.push(if is_secret { "${part[..at]}=REDACTED" } else { part.clone() })
+    }
+    out
+}
+
+// JSON
+
+priv const AGENT: str = "opentelemetry-js 2.12.0; google-cloud-trace-exporter 3.0.0"
+
+/// The body of `traces:batchWrite`.
+pub fn batch(spans: Vec<Span>, project: str, s: Settings) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(spans.len() * 1_024 + 16)
+    out.push_str("{\"spans\":[")
+    for i in 0..spans.len() {
+        if i > 0 { out.push_byte(',') }
+        push_span(mut out, spans[i], project, s)
+    }
+    out.push_str("]}")
+    out
+}
+
+priv fn push_span(mut out: std.bytes.Bytes, span: Span, project: str, s: Settings) {
+    out.push_str("{\"name\":\"projects/$project/traces/${span.trace_id}/spans/${span.id}\",\"spanId\":\"${span.id}\"")
+    if !span.parent.is_empty() { out.push_str(",\"parentSpanId\":\"${span.parent}\"") }
+    out.push_str(",\"displayName\":{\"value\":")
+    gateway.js.push_str(mut out, span.name)
+    out.push_str("},\"startTime\":\"${time_of(span.began_ns)}\",\"endTime\":\"${time_of(span.ended_ns)}\",\"attributes\":{\"attributeMap\":{\"g.co/agent\":{\"stringValue\":{\"value\":\"$AGENT\"}}")
+    if s.settles_late && !span.is_forced { push_text(mut out, "sampling.strategy", "final-status") }
+    out.push_bytes(span.facts)
+    out.push_str(s.place)
+    out.push_str("}},\"sameProcessAsParentSpan\":true,\"spanKind\":\"${if span.kind is .Internal { "INTERNAL" } else if span.kind is .Server { "SERVER" } else { "CLIENT" }}\"")
+    match span.verdict {
+        .Unset => {},
+        .Fine => out.push_str(",\"status\":{\"code\":0}"),
+        .Bad(why) => {
+            out.push_str(",\"status\":{\"code\":2")
+            if !why.is_empty() {
+                out.push_str(",\"message\":")
+                gateway.js.push_str(mut out, why)
+            }
+            out.push_byte('}')
+        },
+    }
+    out.push_byte('}')
+}
+
+priv fn time_of(ns: i64) -> str {
+    let rest = "${ns % 1_000_000 + 1_000_000}"
+    gateway.queries.iso_time(ns / 1_000_000, "${rest[1..]}Z")
+}
+
+// Waiting
+
+/// The spans that wait to be sent.
+pub struct Tray {
+    priv waiting: Vec<Span> = [],
+    /// Since when the first of them waits.
+    priv since_ns: u64 = 0,
+    /// Somebody sends some of them.
+    priv is_sending: bool = false,
+    /// There is nobody to send them to.
+    pub is_shut: bool = false,
+}
+
+pub fn Tray.new() -> Tray { Tray {} }
+
+/// Takes spans in, as many as there is room for. Says whether somebody should send them now.
+pub fn Tray.take(mut t: Tray, spans: Vec<Span>, s: Settings, now_ns: u64) -> bool {
+    if t.is_shut { return false }
+    for span in spans {
+        if t.waiting.len() >= MOST_WAITING { break }
+        if !s.keeps(span) { continue }
+        if t.waiting.is_empty() { t.since_ns = now_ns }
+        t.waiting.push(span.clone())
+    }
+    t.waiting.len() >= MOST_AT_ONCE && t.claim()
+}
+
+/// Whether the oldest have waited long enough and nobody sends them yet. Then the caller has to.
+pub fn Tray.is_due(mut t: Tray, now_ns: u64) -> bool { !t.waiting.is_empty() && now_ns >= t.since_ns + REST_NS && t.claim() }
+
+/// The same without waiting, for the end of the process.
+pub fn Tray.claim(mut t: Tray) -> bool {
+    if t.is_sending { return false }
+    t.is_sending = true
+    true
+}
+
+/// The next spans to send. Whoever has claimed them asks until there are none, which gives the claim back. `all` takes
+/// batches that are not full as well, after the first.
+pub fn Tray.next(mut t: Tray, now_ns: u64, is_first: bool, all: bool) -> Vec<Span> {
+    let n = std.num.min(t.waiting.len(), MOST_AT_ONCE)
+    if n == 0 || (!is_first && !all && n < MOST_AT_ONCE) {
+        t.is_sending = false
+        return []
+    }
+    let batch: Vec<Span> = []
+    let rest: Vec<Span> = []
+    for span in move std.mem.take(mut t.waiting) { if batch.len() < n { batch.push(move span) } else { rest.push(move span) } }
+    t.waiting = rest
+    t.since_ns = now_ns
+    batch
+}
+
+pub fn Tray.shut(mut t: Tray) {
+    t.is_shut = true
+    t.is_sending = false
+    t.waiting = []
+}

@@ -1,0 +1,1310 @@
+/// The client's side of TLS 1.3 (RFC 8446) and 1.2 (RFC 5246), opened the way Node.js opens it: one ClientHello for both
+/// versions, a hybrid key exchange first. `pkg/tls`, which lends the ciphers, the hashes and the check of certificates,
+/// speaks 1.3 without hybrids, and some providers have nothing newer than 1.2.
+///
+/// Of 1.2 only what is still sound is spoken: ECDHE with AES-GCM or ChaCha20-Poly1305. No renegotiation, no compression,
+/// no resumption in either version. This file moves no bytes: what arrives is put into `rx`, what is to be sent is in
+/// `tx` from `sent` on.
+namespace gateway.tls_client
+
+/// Why a connection cannot be made or used.
+@derive(Copy, Eq)
+pub enum Fault {
+    /// The server says so, with this alert.
+    Told(u8),
+    /// Its certificate is not to be trusted.
+    Distrusted(tls.CertError),
+    /// What it sent breaks the protocol. It is told so with this alert.
+    Broken(u8),
+    /// What it sent is not TLS.
+    Foreign,
+}
+
+priv struct Stop { fault: Fault }
+
+@derive(Copy, Eq)
+priv enum Stage {
+    Hello,
+    // 1.3
+    Extensions,
+    Certificate,
+    Proof,
+    Finished,
+    // 1.2
+    OldCertificate,
+    OldKey,
+    OldDone,
+    OldChange,
+    OldFinished,
+    Open,
+    Dead,
+}
+
+@derive(Copy)
+priv struct Suite {
+    code: u16,
+    aead: tls.AeadAlg,
+    hash: tls.HashAlg,
+    is_old: bool = false,
+    /// The server proves itself with an elliptic key, not with RSA.
+    is_elliptic: bool = false,
+}
+
+priv const SUITES: [Suite; 9] = [
+    Suite { code: 0x1301, aead: tls.AeadAlg.Aes128Gcm, hash: tls.HashAlg.Sha256 },
+    Suite { code: 0x1302, aead: tls.AeadAlg.Aes256Gcm, hash: tls.HashAlg.Sha384 },
+    Suite { code: 0x1303, aead: tls.AeadAlg.ChaCha20Poly1305, hash: tls.HashAlg.Sha256 },
+    Suite { code: 0xc02b, aead: tls.AeadAlg.Aes128Gcm, hash: tls.HashAlg.Sha256, is_old: true, is_elliptic: true },
+    Suite { code: 0xc02f, aead: tls.AeadAlg.Aes128Gcm, hash: tls.HashAlg.Sha256, is_old: true },
+    Suite { code: 0xc02c, aead: tls.AeadAlg.Aes256Gcm, hash: tls.HashAlg.Sha384, is_old: true, is_elliptic: true },
+    Suite { code: 0xc030, aead: tls.AeadAlg.Aes256Gcm, hash: tls.HashAlg.Sha384, is_old: true },
+    Suite { code: 0xcca9, aead: tls.AeadAlg.ChaCha20Poly1305, hash: tls.HashAlg.Sha256, is_old: true, is_elliptic: true },
+    Suite { code: 0xcca8, aead: tls.AeadAlg.ChaCha20Poly1305, hash: tls.HashAlg.Sha256, is_old: true },
+]
+
+priv const X25519: u16 = 0x001d
+priv const P256: u16 = 0x0017
+priv const P384: u16 = 0x0018
+priv const X25519_KEM768: u16 = 0x11ec
+priv const P256_KEM768: u16 = 0x11eb
+priv const P384_KEM1024: u16 = 0x11ed
+
+/// `UPSTREAM_TLS_POST_QUANTUM_ONLY`: `POST_QUANTUM_TLS_GROUPS` in TypeScript.
+priv const HYBRIDS: [u16; 3] = [X25519_KEM768, P256_KEM768, P384_KEM1024]
+priv const GROUPS: [u16; 4] = [X25519_KEM768, X25519, P256, P384]
+
+/// What the server may sign with. The last three are for certificates and for 1.2.
+priv const SCHEMES: [u16; 12] = [0x0403, 0x0503, 0x0807, 0x0804, 0x0805, 0x0806, 0x0809, 0x080a, 0x080b, 0x0401, 0x0501, 0x0601]
+
+// Alerts
+priv const UNEXPECTED: u8 = 10
+priv const BAD_MAC: u8 = 20
+priv const OVERFLOW: u8 = 22
+priv const HANDSHAKE: u8 = 40
+priv const ILLEGAL: u8 = 47
+priv const DECODE: u8 = 50
+priv const DECRYPT: u8 = 51
+priv const VERSION: u8 = 70
+priv const INTERNAL: u8 = 80
+priv const MISSING: u8 = 109
+priv const UNSUPPORTED: u8 = 110
+
+// Records
+priv const CHANGE: u8 = 20
+priv const ALERT: u8 = 21
+priv const SHAKE: u8 = 22
+priv const DATA: u8 = 23
+
+priv const MOST_PLAIN: u64 = 16_384
+/// The most a protected record may hold.
+priv const MOST_CIPHER: u64 = 16_640
+/// The most one message of the handshake may hold, a chain of certificates too.
+priv const MOST_MESSAGE: u64 = 131_072
+/// Records in a row without anything for the reader.
+priv const MOST_IDLE: u64 = 32
+/// Records under one key before the next one is taken.
+priv const MOST_SEALED: u64 = 8_388_608
+
+/// One direction of a protected connection.
+priv struct Half {
+    suite: Suite,
+    key: [u8; 32],
+    aes: std.crypto.AesGcmKey,
+    iv: [u8; 12],
+    seq: u64 = 0,
+}
+
+pub struct Conn {
+    pub rx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    pub tx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    pub sent: u64 = 0,
+    stage: Stage = .Hello,
+    name: tls.ServerName,
+    now: std.time.Timestamp,
+    /// All that is random comes from here.
+    seed: [u8; 32],
+    only_hybrids: bool,
+    /// The group a server has asked for instead of those a share was sent for.
+    group: u16 = 0,
+    has_changed: bool = false,
+    kem: std.bytes.Bytes = std.bytes.Bytes.new(),
+    suite: Suite = Suite { code: 0x1301, aead: tls.AeadAlg.Aes128Gcm, hash: tls.HashAlg.Sha256 },
+    /// Every message of the handshake so far.
+    seen: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// Of the message that is arriving.
+    inbox: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// The secret both sides have, at its stage of the key schedule.
+    secret: [u8; 48] = [0; 48],
+    /// What the keys of each direction come from.
+    theirs: [u8; 48] = [0; 48],
+    ours: [u8; 48] = [0; 48],
+    /// None or one of each. In 1.2 `next` waits for the server's ChangeCipherSpec.
+    read: Vec<Half> = [],
+    next: Vec<Half> = [],
+    write: Vec<Half> = [],
+    leaf: std.bytes.Bytes = std.bytes.Bytes.new(),
+    leaf_key: Option<tls.PublicKey> = .None,
+    /// Of a certificate that was refused: whom it is for, and how it was presented.
+    names: str = "",
+    issue: Issue = .Alone,
+    wants_certificate: bool = false,
+    server_random: [u8; 32] = [0; 32],
+    server_share: std.bytes.Bytes = std.bytes.Bytes.new(),
+    is_extended: bool = false,
+    idle: u64 = 0,
+    owes_update: bool = false,
+}
+
+/// How a certificate comes that no known authority stands behind.
+@derive(Copy, Eq)
+priv enum Issue {
+    Alone,
+    SelfSigned,
+    Chained,
+    /// The last of its chain has signed itself.
+    Rooted,
+}
+
+/// Where a handshake stands.
+@derive(Copy, Eq)
+pub enum Step {
+    More,
+    Open,
+    /// It is over. What the server should hear about it is in `tx`.
+    Stopped(Fault),
+}
+
+/// What has arrived on an open connection.
+@derive(Copy, Eq)
+pub enum Arrival {
+    More,
+    /// The server said goodbye.
+    Ended,
+    Stopped(Fault),
+}
+
+/// Begins a handshake with `name`: the ClientHello is in `tx`. `seed` has to be random and new.
+pub fn Conn.new(name: tls.ServerName, seed: [u8; 32], now: std.time.Timestamp, only_hybrids: bool) -> Conn {
+    let c = Conn { name: name.clone(), now, seed, only_hybrids }
+    let hello = std.bytes.Bytes.new()
+    c.push_hello(mut hello, [])
+    c.say(0x0301, hello)
+    c
+}
+
+// ---------------------------------------------------------------------------
+// The handshake
+// ---------------------------------------------------------------------------
+
+/// Takes up what is in `rx`.
+pub fn Conn.step(mut c: Conn, roots: tls.TrustStore) -> Step {
+    let rx = std.mem.replace(mut c.rx, std.bytes.Bytes.new())
+    let at: u64 = 0
+    let fault: Option<Fault> = .None
+    try {
+        while !(c.stage is .Open) && frame(rx, at)? is .Some(end) {
+            c.on_record(rx.view_range(at, at + 5), rx.view_range(at + 5, end), roots)?
+            at = end
+        }
+    } catch { Stop { fault: why } => fault = .Some(why) }
+    rx.consume(at)
+    c.rx = rx
+    if fault is .Some(why) {
+        c.stop(why)
+        return .Stopped(why)
+    }
+    if c.stage is .Open { .Open } else { .More }
+}
+
+/// Where the record at `at` ends, once all of it is there.
+priv fn frame(rx: [u8], at: u64) -> Option<u64> fails { Stop } {
+    let n = rx.len() - at
+    if (n > 0 && (rx[at] < CHANGE || rx[at] > DATA)) || (n > 1 && rx[at + 1] != 3) { fail Stop { fault: .Foreign } }
+    if n < 5 { return .None }
+    let len = std.bytes.load_u16_be(rx, at + 3).to_u64()
+    if len > MOST_CIPHER { fail Stop { fault: .Broken(OVERFLOW) } }
+    if n < 5 + len { .None } else { .Some(at + 5 + len) }
+}
+
+priv fn Conn.on_record(mut c: Conn, head: [u8], body: [u8], roots: tls.TrustStore) fails { Stop } {
+    let kind = head[0]
+    if kind == CHANGE && !(c.suite.is_old && c.stage is .OldFinished) {
+        if body.len() != 1 || body[0] != 1 || c.inbox.len() > 0 { fail Stop { fault: .Broken(UNEXPECTED) } }
+        if c.stage is .OldChange {
+            let next = std.mem.replace(mut c.next, [])
+            c.read = next
+            c.stage = .OldFinished
+            return
+        }
+        // Servers of 1.3 send one for the boxes on the way that expect it.
+        if c.suite.is_old { fail Stop { fault: .Broken(UNEXPECTED) } }
+        return c.rest()?
+    }
+    let plain = std.bytes.Bytes.new()
+    let inner = kind
+    if c.read.is_empty() || (kind == ALERT && !c.suite.is_old) {
+        if body.len() > MOST_PLAIN { fail Stop { fault: .Broken(OVERFLOW) } }
+        plain.push_bytes(body)
+    } else {
+        inner = c.read[0].open(head, body, mut plain)?
+    }
+    if inner == ALERT { return c.on_alert(plain)? }
+    if inner != SHAKE || plain.len() == 0 { fail Stop { fault: .Broken(UNEXPECTED) } }
+    c.inbox.push_bytes(plain)
+    while next_message(mut c.inbox)? is .Some(message) { c.on_message(message, roots)? }
+}
+
+/// Counts a record that brings nothing on.
+priv fn Conn.rest(mut c: Conn) fails { Stop } {
+    c.idle += 1
+    if c.idle > MOST_IDLE { fail Stop { fault: .Broken(UNEXPECTED) } }
+}
+
+priv fn Conn.on_alert(mut c: Conn, alert: [u8]) fails { Stop } {
+    if alert.len() != 2 { fail Stop { fault: .Broken(DECODE) } }
+    // In 1.2 a warning is only that. In 1.3 `user_canceled` is, and a goodbye follows it.
+    let is_warning = alert[0] == 1 && alert[1] != 0 && (c.read.is_empty() || c.suite.is_old || alert[1] == 90)
+    if !is_warning { fail Stop { fault: .Told(alert[1]) } }
+    c.rest()?
+}
+
+/// Takes the first message out of `inbox`, header and all, once it is whole.
+priv fn next_message(mut inbox: std.bytes.Bytes) -> Option<std.bytes.Bytes> fails { Stop } {
+    if inbox.len() < 4 { return .None }
+    let len = std.bytes.load_u24_be(inbox, 1).to_u64()
+    if len > MOST_MESSAGE { fail Stop { fault: .Broken(ILLEGAL) } }
+    if inbox.len() < 4 + len { return .None }
+    let message = std.bytes.Bytes.with_capacity(4 + len)
+    message.push_bytes(inbox.view_range(0, 4 + len))
+    inbox.consume(4 + len)
+    .Some(message)
+}
+
+priv fn Conn.on_message(mut c: Conn, message: [u8], roots: tls.TrustStore) fails { Stop } {
+    let kind = message[0]
+    match c.stage {
+        .Hello if kind == 2 => c.on_hello(message)?,
+        .Extensions if kind == 8 => c.on_extensions(message)?,
+        .Certificate if kind == 13 && !c.wants_certificate => {
+            let r = Reader.of(message)
+            // A context would name a request after the handshake.
+            if r.u8(message)? != 0 { fail Stop { fault: .Broken(ILLEGAL) } }
+            c.wants_certificate = true
+            c.seen.push_bytes(message)
+        },
+        .Certificate | .OldCertificate if kind == 11 => c.on_certificate(message, roots)?,
+        .Proof if kind == 15 => c.on_proof(message)?,
+        .Finished if kind == 20 => c.on_finished(message)?,
+        .OldKey if kind == 12 => c.on_key(message)?,
+        .OldDone if kind == 13 && !c.wants_certificate => {
+            c.wants_certificate = true
+            c.seen.push_bytes(message)
+        },
+        .OldDone if kind == 14 => {
+            if message.len() != 4 || c.inbox.len() > 0 { fail Stop { fault: .Broken(DECODE) } }
+            c.seen.push_bytes(message)
+            c.answer_old()?
+        },
+        .OldFinished if kind == 20 => c.on_old_finished(message)?,
+        // A server that asks for a new handshake before the first is over is to be ignored.
+        .OldCertificate | .OldKey | .OldDone if kind == 0 && message.len() == 4 => c.rest()?,
+        _ => fail Stop { fault: .Broken(UNEXPECTED) },
+    }
+}
+
+priv fn Conn.on_hello(mut c: Conn, message: [u8]) fails { Stop } {
+    let r = Reader.of(message)
+    let version = r.u16(message)?
+    let random = r.take(32)?
+    let session = r.vec8(message)?
+    let code = r.u16(message)?
+    let packing = r.u8(message)?
+    let chosen: Option<u16> = .None
+    let share: Option<Reader> = .None
+    let cookie: Option<Reader> = .None
+    let knows_renegotiation = false
+    let is_extended = false
+    let picked: Option<Reader> = .None
+    let asked: Vec<u16> = []
+    if r.left() > 0 {
+        let all = r.vec16(message)?
+        r.end()?
+        while all.left() > 0 {
+            let kind = all.u16(message)?
+            let body = all.vec16(message)?
+            if asked.contains(kind) { fail Stop { fault: .Broken(ILLEGAL) } }
+            asked.push(kind)
+            match kind {
+                43 => {
+                    chosen = .Some(body.u16(message)?)
+                    body.end()?
+                },
+                51 => share = .Some(body),
+                44 => cookie = .Some(body),
+                0xff01 => {
+                    if body.u8(message)? != 0 { fail Stop { fault: .Broken(HANDSHAKE) } }
+                    body.end()?
+                    knows_renegotiation = true
+                },
+                23 => is_extended = true,
+                16 => picked = .Some(body),
+                0 | 11 => {},
+                _ => fail Stop { fault: .Broken(UNSUPPORTED) },
+            }
+        }
+    }
+    let is_old = chosen is .None
+    if version != 0x0303 || (chosen is .Some(v) && v != 0x0304) || (is_old && c.only_hybrids) { fail Stop { fault: .Broken(VERSION) } }
+    let found: Option<Suite> = .None
+    for suite in SUITES { if suite.code == code && suite.is_old == is_old { found = .Some(suite) } }
+    let .Some(suite) = found else { fail Stop { fault: .Broken(ILLEGAL) } }
+    let echoes = std.bytes.eq(message[session.at..session.end], c.derived("session"))
+    // An old server that says it knows this session would take up one that never was.
+    if packing != 0 || echoes == is_old { fail Stop { fault: .Broken(ILLEGAL) } }
+    if is_old {
+        // A server that has 1.3 marks its answer in an older version: then somebody on the way has removed ours.
+        let mark = message[(random + 24)..(random + 31)]
+        if std.bytes.eq(mark, b"DOWNGRD") && message[random + 31] <= 1 { fail Stop { fault: .Broken(ILLEGAL) } }
+        if c.group != 0 || share is .Some(_) || cookie is .Some(_) { fail Stop { fault: .Broken(ILLEGAL) } }
+        if !knows_renegotiation { fail Stop { fault: .Broken(HANDSHAKE) } }
+        if picked is .Some(body) { check_protocol(message, body)? }
+        for i in 0..32 { c.server_random[i] = message[random + i] }
+        c.is_extended = is_extended
+        c.suite = suite
+        c.seen.push_bytes(message)
+        c.stage = .OldCertificate
+        return
+    }
+    if knows_renegotiation || is_extended || picked is .Some(_) { fail Stop { fault: .Broken(UNSUPPORTED) } }
+    // It speaks under its own keys from here on, or waits for ours.
+    if c.inbox.len() > 0 { fail Stop { fault: .Broken(UNEXPECTED) } }
+    if std.bytes.eq(message[random..(random + 32)], std.crypto.sha256(b"HelloRetryRequest")) {
+        c.retry(message, suite, share, cookie)?
+        return
+    }
+    let .Some(key) = share else { fail Stop { fault: .Broken(MISSING) } }
+    if cookie is .Some(_) || (c.group != 0 && c.suite.code != code) { fail Stop { fault: .Broken(ILLEGAL) } }
+    let group = key.u16(message)?
+    let point = key.vec16(message)?
+    key.end()?
+    let is_offered = if c.group != 0 { group == c.group } else { group == X25519_KEM768 || (group == X25519 && !c.only_hybrids) }
+    if !is_offered { fail Stop { fault: .Broken(ILLEGAL) } }
+    c.suite = suite
+    c.seen.push_bytes(message)
+    let shared = c.agree(group, message[point.at..point.end])?
+    let n = suite.hash.len()
+    let zero: [u8; 48] = [0; 48]
+    let early: [u8; 48] = [0; 48]
+    tls.hkdf_extract(suite.hash, zero[..n], zero[..n], mut early[..n])
+    c.secret = early
+    c.advance_secret(shared)
+    shared.zeroize()
+    let digest = c.digest()
+    tls.derive_secret(suite.hash, c.secret[..n], "s hs traffic", digest[..n], mut c.theirs[..n])
+    tls.derive_secret(suite.hash, c.secret[..n], "c hs traffic", digest[..n], mut c.ours[..n])
+    c.read = [half_of(suite, c.theirs[..n])?]
+    c.write = [half_of(suite, c.ours[..n])?]
+    c.stage = .Extensions
+}
+
+/// Asks again, as the server wants it: with a share for another group, or with its cookie.
+priv fn Conn.retry(mut c: Conn, message: [u8], suite: Suite, share: Option<Reader>, cookie: Option<Reader>) fails { Stop } {
+    if c.group != 0 { fail Stop { fault: .Broken(UNEXPECTED) } }
+    let token: [u8] = message[..0]
+    if cookie is .Some(found) {
+        let body = found
+        let inner = body.vec16(message)?
+        body.end()?
+        token = message[inner.at..inner.end]
+    }
+    if share is .Some(found) {
+        let body = found
+        let group = body.u16(message)?
+        body.end()?
+        let is_known = if c.only_hybrids { group == P256_KEM768 || group == P384_KEM1024 } else { group == P256 || group == P384 }
+        if !is_known { fail Stop { fault: .Broken(ILLEGAL) } }
+        c.group = group
+    } else {
+        if token.len() == 0 { fail Stop { fault: .Broken(ILLEGAL) } }
+        c.group = X25519_KEM768
+    }
+    c.suite = suite
+    let first = c.digest()
+    let n = suite.hash.len()
+    c.seen.clear()
+    c.seen.push_byte(254)
+    c.seen.push_u24_be(n.to_u32())
+    c.seen.push_bytes(first[..n])
+    c.seen.push_bytes(message)
+    c.push_change()
+    let hello = std.bytes.Bytes.new()
+    c.push_hello(mut hello, token)
+    c.say(0x0303, hello)
+}
+
+priv fn Conn.on_extensions(mut c: Conn, message: [u8]) fails { Stop } {
+    let r = Reader.of(message)
+    let all = r.vec16(message)?
+    r.end()?
+    let asked: Vec<u16> = []
+    while all.left() > 0 {
+        let kind = all.u16(message)?
+        let body = all.vec16(message)?
+        if asked.contains(kind) { fail Stop { fault: .Broken(ILLEGAL) } }
+        asked.push(kind)
+        match kind {
+            16 => check_protocol(message, body)?,
+            0 | 10 => {},
+            _ => fail Stop { fault: .Broken(UNSUPPORTED) },
+        }
+    }
+    c.seen.push_bytes(message)
+    c.stage = .Certificate
+}
+
+/// The server's choice has to be the only protocol it was offered.
+priv fn check_protocol(message: [u8], body: Reader) fails { Stop } {
+    if !std.bytes.eq(message[body.at..body.end], b"\x00\x09\x08http/1.1") { fail Stop { fault: .Broken(ILLEGAL) } }
+}
+
+priv fn Conn.on_certificate(mut c: Conn, message: [u8], roots: tls.TrustStore) fails { Stop } {
+    let r = Reader.of(message)
+    if !c.suite.is_old && r.u8(message)? != 0 { fail Stop { fault: .Broken(ILLEGAL) } }
+    let all = r.vec24(message)?
+    r.end()?
+    let chain: Vec<std.bytes.Span> = []
+    while all.left() > 0 {
+        let one = all.vec24(message)?
+        if one.left() == 0 { fail Stop { fault: .Broken(DECODE) } }
+        chain.push(std.bytes.Span { off: one.at.to_u32(), len: one.left().to_u32() })
+        // Nothing was asked for that could be said about a certificate.
+        if !c.suite.is_old && all.vec16(message)?.left() > 0 { fail Stop { fault: .Broken(UNSUPPORTED) } }
+        if chain.len() > 16 { fail Stop { fault: .Broken(ILLEGAL) } }
+    }
+    if chain.is_empty() { fail Stop { fault: .Broken(DECODE) } }
+    let verified = tls.verify_server_chain(roots, message, chain, c.name, c.now) catch {
+        tls.CertRejected { fault, .. } => {
+            let first = message[chain[0].off.to_u64()..(chain[0].off.to_u64() + chain[0].len.to_u64())]
+            let last = chain[chain.len() - 1]
+            c.names = names_of(first)
+            c.issue = if signs_itself(first) {
+                .SelfSigned
+            } else if chain.len() == 1 {
+                .Alone
+            } else if signs_itself(message[last.off.to_u64()..(last.off.to_u64() + last.len.to_u64())]) {
+                .Rooted
+            } else {
+                .Chained
+            }
+            fail Stop { fault: .Distrusted(fault) }
+        },
+    }
+    let from = chain[0].off.to_u64()
+    c.leaf.push_bytes(message[from..(from + chain[0].len.to_u64())])
+    c.leaf_key = .Some(verified.leaf.key)
+    c.seen.push_bytes(message)
+    c.stage = if c.suite.is_old { .OldKey } else { .Proof }
+}
+
+/// CertificateVerify: the server has the key of its certificate.
+priv fn Conn.on_proof(mut c: Conn, message: [u8]) fails { Stop } {
+    let r = Reader.of(message)
+    let code = r.u16(message)?
+    let signature = r.vec16(message)?
+    r.end()?
+    let .Some(key) = c.leaf_key else { fail Stop { fault: .Broken(INTERNAL) } }
+    let .Some(scheme) = tls.SigScheme.from_code(code) else { fail Stop { fault: .Broken(ILLEGAL) } }
+    if !scheme.takes(key) { fail Stop { fault: .Broken(ILLEGAL) } }
+    let digest = c.digest()
+    let signed = std.bytes.Bytes.new()
+    for _ in 0..64 { signed.push_byte(' ') }
+    signed.push_str("TLS 1.3, server CertificateVerify")
+    signed.push_byte(0)
+    signed.push_bytes(digest[..c.suite.hash.len()])
+    tls.verify_signature(scheme.alg(), key, c.leaf, signed, message[signature.at..signature.end]) catch { tls.BadSignature {} => fail Stop { fault: .Broken(DECRYPT) } }
+    c.seen.push_bytes(message)
+    c.stage = .Finished
+}
+
+priv fn Conn.on_finished(mut c: Conn, message: [u8]) fails { Stop } {
+    let n = c.suite.hash.len()
+    let expected = c.finished(c.theirs)
+    if !std.crypto.ct_eq(message[4..], expected[..n]) { fail Stop { fault: .Broken(DECRYPT) } }
+    if c.inbox.len() > 0 { fail Stop { fault: .Broken(UNEXPECTED) } }
+    c.seen.push_bytes(message)
+    let digest = c.digest()
+    let zero: [u8; 48] = [0; 48]
+    c.advance_secret(zero[..n])
+    c.push_change()
+    if c.wants_certificate {
+        let none: [u8; 8] = [11, 0, 0, 4, 0, 0, 0, 0]
+        c.seen.push_bytes(none)
+        c.write[0].seal(SHAKE, none, mut c.tx)?
+    }
+    c.push_finished(c.finished(c.ours), n)?
+    tls.derive_secret(c.suite.hash, c.secret[..n], "s ap traffic", digest[..n], mut c.theirs[..n])
+    tls.derive_secret(c.suite.hash, c.secret[..n], "c ap traffic", digest[..n], mut c.ours[..n])
+    c.read[0].wipe()
+    c.write[0].wipe()
+    c.read = [half_of(c.suite, c.theirs[..n])?]
+    c.write = [half_of(c.suite, c.ours[..n])?]
+    c.settle()
+}
+
+/// ServerKeyExchange of 1.2: the server's share, signed with the key of its certificate.
+priv fn Conn.on_key(mut c: Conn, message: [u8]) fails { Stop } {
+    let r = Reader.of(message)
+    if r.u8(message)? != 3 { fail Stop { fault: .Broken(ILLEGAL) } }
+    c.group = r.u16(message)?
+    if !(c.group == X25519 || c.group == P256 || c.group == P384) { fail Stop { fault: .Broken(ILLEGAL) } }
+    let share = r.vec8(message)?
+    let params_end = r.at
+    let code = r.u16(message)?
+    let signature = r.vec16(message)?
+    r.end()?
+    let .Some(key) = c.leaf_key else { fail Stop { fault: .Broken(INTERNAL) } }
+    if c.suite.is_elliptic == (key is .Rsa { .. }) { fail Stop { fault: .Broken(ILLEGAL) } }
+    let .Some(alg) = old_signature(code, key) else { fail Stop { fault: .Broken(ILLEGAL) } }
+    let signed = std.bytes.Bytes.new()
+    signed.push_bytes(c.derived("random"))
+    signed.push_bytes(c.server_random)
+    signed.push_bytes(message[4..params_end])
+    tls.verify_signature(alg, key, c.leaf, signed, message[signature.at..signature.end]) catch { tls.BadSignature {} => fail Stop { fault: .Broken(DECRYPT) } }
+    c.server_share.push_bytes(message[share.at..share.end])
+    c.seen.push_bytes(message)
+    c.stage = .OldDone
+}
+
+/// How a signature with this code is made in 1.2, where the hash says nothing about the curve and the old padding of RSA
+/// is still in use. Nothing if `key` cannot make it.
+priv fn old_signature(code: u16, key: tls.PublicKey) -> Option<tls.SigAlg> {
+    let is_curve = key is .P256 { .. } | .P384 { .. }
+    let is_plain = if key is .Rsa { form, .. } { form is tls.RsaForm.Rsae } else { false }
+    match code {
+        0x0403 if is_curve => .Some(tls.SigAlg.Ecdsa { hash: tls.HashAlg.Sha256 }),
+        0x0503 if is_curve => .Some(tls.SigAlg.Ecdsa { hash: tls.HashAlg.Sha384 }),
+        0x0401 if is_plain => .Some(tls.SigAlg.RsaPkcs1 { hash: tls.HashAlg.Sha256 }),
+        0x0501 if is_plain => .Some(tls.SigAlg.RsaPkcs1 { hash: tls.HashAlg.Sha384 }),
+        0x0601 if is_plain => .Some(tls.SigAlg.RsaPkcs1 { hash: tls.HashAlg.Sha512 }),
+        _ if code >= 0x0804 && code <= 0x080b => {
+            let scheme = tls.SigScheme.from_code(code)?
+            if scheme.takes(key) { .Some(scheme.alg()) } else { .None }
+        },
+        _ => .None,
+    }
+}
+
+/// What the client says in 1.2 once the server is done: its share, and that it speaks under the new keys now.
+priv fn Conn.answer_old(mut c: Conn) fails { Stop } {
+    if c.wants_certificate { c.say(0x0303, [11, 0, 0, 3, 0, 0, 0]) }
+    let peer = std.mem.replace(mut c.server_share, std.bytes.Bytes.new())
+    let shared = c.agree(c.group, peer)?
+    let mine = std.bytes.Bytes.new()
+    c.push_point(c.group, mut mine)
+    let exchange = std.bytes.Bytes.new()
+    exchange.push_byte(16)
+    exchange.push_u24_be((mine.len() + 1).to_u32())
+    exchange.push_byte(mine.len().to_u8())
+    exchange.push_bytes(mine)
+    c.say(0x0303, exchange)
+    let hash = c.suite.hash
+    let ours = c.derived("random")
+    if c.is_extended {
+        let digest = c.digest()
+        expand(hash, shared, "extended master secret", digest[..hash.len()], [], mut c.secret)
+    } else {
+        expand(hash, shared, "master secret", ours, c.server_random, mut c.secret)
+    }
+    shared.zeroize()
+    let key_len = c.suite.aead.key_len()
+    let iv_len: u64 = if c.suite.aead is .ChaCha20Poly1305 { 12 } else { 4 }
+    let block: [u8; 88] = [0; 88]
+    expand(hash, c.secret, "key expansion", c.server_random, ours, mut block[..(2 * (key_len + iv_len))])
+    let ivs = 2 * key_len
+    c.write = [Half.new(c.suite, block[..key_len], block[ivs..(ivs + iv_len)])?]
+    c.next = [Half.new(c.suite, block[key_len..ivs], block[(ivs + iv_len)..(ivs + 2 * iv_len)])?]
+    std.mem.volatile_zero(mut block)
+    c.push_change()
+    c.push_finished(c.old_finished("client finished"), 12)?
+    c.stage = .OldChange
+}
+
+priv fn Conn.on_old_finished(mut c: Conn, message: [u8]) fails { Stop } {
+    let expected = c.old_finished("server finished")
+    if !std.crypto.ct_eq(message[4..], expected[..12]) { fail Stop { fault: .Broken(DECRYPT) } }
+    if c.inbox.len() > 0 { fail Stop { fault: .Broken(UNEXPECTED) } }
+    c.settle()
+}
+
+/// The handshake is over: forgets what only it needed.
+priv fn Conn.settle(mut c: Conn) {
+    c.stage = .Open
+    c.idle = 0
+    c.forget()
+    std.mem.volatile_zero(mut c.secret)
+}
+
+priv fn Conn.forget(mut c: Conn) {
+    c.kem.zeroize()
+    c.kem = std.bytes.Bytes.new()
+    std.mem.volatile_zero(mut c.seed)
+    c.seen = std.bytes.Bytes.new()
+    c.inbox = std.bytes.Bytes.new()
+    c.leaf = std.bytes.Bytes.new()
+}
+
+// ---------------------------------------------------------------------------
+// What the client says
+// ---------------------------------------------------------------------------
+
+priv fn Conn.push_hello(mut c: Conn, mut out: std.bytes.Bytes, cookie: [u8]) {
+    out.push_bytes(b"\x01\x00\x00\x00\x03\x03")
+    out.push_bytes(c.derived("random"))
+    out.push_byte(32)
+    out.push_bytes(c.derived("session"))
+    let offered = if c.only_hybrids { SUITES[..3] } else { SUITES[..] }
+    out.push_u16_be((2 * offered.len()).to_u16())
+    for suite in offered { out.push_u16_be(suite.code) }
+    out.push_bytes(b"\x01\x00")
+    let all = out.len()
+    out.push_u16_be(0)
+    if c.name is .Dns { name } {
+        let n = name.len().to_u16()
+        out.push_u16_be(0)
+        out.push_u16_be(n + 5)
+        out.push_u16_be(n + 3)
+        out.push_byte(0)
+        out.push_u16_be(n)
+        out.push_str(name)
+    }
+    if !c.only_hybrids {
+        // extended_master_secret, renegotiation_info and ec_point_formats, all for 1.2
+        out.push_bytes(b"\x00\x17\x00\x00\xff\x01\x00\x01\x00\x00\x0b\x00\x02\x01\x00")
+    }
+    let groups = if c.only_hybrids { HYBRIDS[..] } else { GROUPS[..] }
+    push_codes(mut out, 10, groups)
+    push_codes(mut out, 13, SCHEMES)
+    out.push_bytes(b"\x00\x10\x00\x0b\x00\x09\x08http/1.1")
+    out.push_bytes(if c.only_hybrids { b"\x00\x2b\x00\x03\x02\x03\x04"[..] } else { b"\x00\x2b\x00\x05\x04\x03\x04\x03\x03"[..] })
+    if cookie.len() > 0 {
+        out.push_u16_be(44)
+        out.push_u16_be((cookie.len() + 2).to_u16())
+        out.push_u16_be(cookie.len().to_u16())
+        out.push_bytes(cookie)
+    }
+    let shares = std.bytes.Bytes.new()
+    if c.group != 0 && c.group != X25519_KEM768 {
+        c.push_share(c.group, mut shares)
+    } else {
+        c.push_share(X25519_KEM768, mut shares)
+        if !c.only_hybrids && c.group == 0 { c.push_share(X25519, mut shares) }
+    }
+    out.push_u16_be(51)
+    out.push_u16_be((shares.len() + 2).to_u16())
+    out.push_u16_be(shares.len().to_u16())
+    out.push_bytes(shares)
+    set_len(mut out, all, 2)
+    set_len(mut out, 1, 3)
+}
+
+priv fn push_codes(mut out: std.bytes.Bytes, kind: u16, codes: [u16]) {
+    out.push_u16_be(kind)
+    out.push_u16_be((2 * codes.len() + 2).to_u16())
+    out.push_u16_be((2 * codes.len()).to_u16())
+    for code in codes { out.push_u16_be(code) }
+}
+
+/// Fills in the length of what follows the `width` bytes at `at`.
+priv fn set_len(mut out: std.bytes.Bytes, at: u64, width: u64) {
+    let n = out.len() - at - width
+    let all = std.mem.replace(mut out, std.bytes.Bytes.new()).into_vec()
+    for i in 0..width { all[at + i] = (n >> (8 * (width - 1 - i))).to_u8() }
+    out = std.bytes.Bytes.from_vec(move all)
+}
+
+priv fn Conn.push_share(mut c: Conn, group: u16, mut out: std.bytes.Bytes) {
+    let share = std.bytes.Bytes.new()
+    match group {
+        X25519_KEM768 => {
+            c.push_kem(.Kem768, mut share)
+            c.push_point(X25519, mut share)
+        },
+        P256_KEM768 => {
+            c.push_point(P256, mut share)
+            c.push_kem(.Kem768, mut share)
+        },
+        P384_KEM1024 => {
+            c.push_point(P384, mut share)
+            c.push_kem(.Kem1024, mut share)
+        },
+        _ => c.push_point(group, mut share),
+    }
+    out.push_u16_be(group)
+    out.push_u16_be(share.len().to_u16())
+    out.push_bytes(share)
+}
+
+priv fn Conn.push_kem(mut c: Conn, size: gateway.mlkem.Size, mut out: std.bytes.Bytes) {
+    let seed = std.bytes.Bytes.new()
+    seed.push_bytes(c.derived("kem d"))
+    seed.push_bytes(c.derived("kem z"))
+    let (public, private) = gateway.mlkem.pair(size, seed)
+    seed.zeroize()
+    c.kem = private
+    out.push_bytes(public)
+}
+
+/// The client's half of a key exchange without hybrids.
+priv fn Conn.push_point(c: Conn, group: u16, mut out: std.bytes.Bytes) {
+    match group {
+        P256 => tls.p256_public(c.scalar_256(), mut out),
+        P384 => tls.p384_public(c.scalar_384(), mut out),
+        _ => out.push_bytes(std.crypto.x25519_public(c.derived("x25519"))),
+    }
+}
+
+/// 32 bytes from the seed, others for every label.
+priv fn Conn.derived(c: Conn, label: str) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    tls.hmac_into(.Sha256, c.seed, std.bytes.of_str(label), mut out)
+    out
+}
+
+priv fn Conn.scalar_256(c: Conn) -> [u8; 32] {
+    let k = c.derived("p256")
+    while !tls.p256_scalar_valid(k) { k = std.crypto.sha256(k) }
+    k
+}
+
+priv fn Conn.scalar_384(c: Conn) -> [u8; 48] {
+    let k: [u8; 48] = [0; 48]
+    tls.hmac_into(.Sha384, c.seed, b"p384", mut k)
+    while !tls.p384_scalar_valid(k) { tls.hash_into(.Sha384, k.clone(), mut k) }
+    k
+}
+
+/// The secret of both sides, from the server's share.
+priv fn Conn.agree(c: Conn, group: u16, share: [u8]) -> std.bytes.Bytes fails { Stop } {
+    let out = std.bytes.Bytes.with_capacity(80)
+    let (size, kem_at, point): (Option<gateway.mlkem.Size>, u64, u16) = match group {
+        X25519_KEM768 => (.Some(.Kem768), 0, X25519),
+        P256_KEM768 => (.Some(.Kem768), 65, P256),
+        P384_KEM1024 => (.Some(.Kem1024), 97, P384),
+        _ => (.None, 0, group),
+    }
+    let kem_len = if size is .Some(s) { s.cipher_len() } else { 0 }
+    let point_len: u64 = if point == X25519 { 32 } else if point == P256 { 65 } else { 97 }
+    if share.len() != kem_len + point_len { fail Stop { fault: .Broken(ILLEGAL) } }
+    let point_at = if kem_at == 0 { kem_len } else { 0 }
+    if size is .Some(s) && kem_at == 0 { c.push_unsealed(s, share[..kem_len], mut out)? }
+    let peer = share[point_at..(point_at + point_len)]
+    match point {
+        P256 => {
+            let secret = tls.p256_shared(c.scalar_256(), peer) catch { tls.BadKeyShare { .. } => fail Stop { fault: .Broken(ILLEGAL) } }
+            out.push_bytes(secret.expose())
+            secret.wipe()
+        },
+        P384 => {
+            let secret = tls.p384_shared(c.scalar_384(), peer) catch { tls.BadKeyShare { .. } => fail Stop { fault: .Broken(ILLEGAL) } }
+            out.push_bytes(secret.expose())
+            secret.wipe()
+        },
+        _ => out.push_bytes(std.crypto.x25519_shared(c.derived("x25519"), tls.array32(peer)) catch { _ => fail Stop { fault: .Broken(ILLEGAL) } }),
+    }
+    if size is .Some(s) && kem_at > 0 { c.push_unsealed(s, share[kem_at..], mut out)? }
+    out
+}
+
+priv fn Conn.push_unsealed(c: Conn, size: gateway.mlkem.Size, cipher: [u8], mut out: std.bytes.Bytes) fails { Stop } {
+    let .Some(secret) = gateway.mlkem.open(size, c.kem, cipher) else { fail Stop { fault: .Broken(ILLEGAL) } }
+    out.push_bytes(secret)
+}
+
+/// Sends a message of the handshake in the clear.
+priv fn Conn.say(mut c: Conn, version: u16, message: [u8]) {
+    c.seen.push_bytes(message)
+    push_plain(mut c.tx, SHAKE, version, message)
+}
+
+priv fn push_plain(mut tx: std.bytes.Bytes, kind: u8, version: u16, body: [u8]) {
+    tx.push_byte(kind)
+    tx.push_u16_be(version)
+    tx.push_u16_be(body.len().to_u16())
+    tx.push_bytes(body)
+}
+
+/// ChangeCipherSpec. In 1.3 it means nothing, but some boxes on the way want to see one.
+priv fn Conn.push_change(mut c: Conn) {
+    if c.has_changed { return }
+    c.has_changed = true
+    push_plain(mut c.tx, CHANGE, 0x0303, [1])
+}
+
+priv fn Conn.push_finished(mut c: Conn, proof: [u8; 48], n: u64) fails { Stop } {
+    let message = std.bytes.Bytes.new()
+    message.push_byte(20)
+    message.push_u24_be(n.to_u32())
+    message.push_bytes(proof[..n])
+    c.seen.push_bytes(message)
+    c.write[0].seal(SHAKE, message, mut c.tx)?
+}
+
+/// Ends the connection for `why` and tells the server, if it does not know.
+priv fn Conn.stop(mut c: Conn, why: Fault) {
+    let alert: u8 = match why {
+        .Told(_) => 0,
+        .Distrusted(fault) => fault.alert().code(),
+        .Broken(code) => code,
+        .Foreign => VERSION,
+    }
+    if alert != 0 { c.warn(2, alert) }
+    c.wipe()
+}
+
+priv fn Conn.warn(mut c: Conn, level: u8, alert: u8) {
+    if c.write.is_empty() {
+        push_plain(mut c.tx, ALERT, 0x0303, [level, alert])
+    } else {
+        c.write[0].seal(ALERT, [level, alert], mut c.tx) catch { Stop { .. } => {} }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Keys
+// ---------------------------------------------------------------------------
+
+priv fn Conn.digest(c: Conn) -> [u8; 48] {
+    let out: [u8; 48] = [0; 48]
+    tls.hash_into(c.suite.hash, c.seen, mut out[..c.suite.hash.len()])
+    out
+}
+
+/// The next stage of the key schedule of 1.3.
+priv fn Conn.advance_secret(mut c: Conn, input: [u8]) {
+    let hash = c.suite.hash
+    let n = hash.len()
+    let nothing: [u8; 48] = [0; 48]
+    tls.hash_into(hash, [], mut nothing[..n])
+    let salt: [u8; 48] = [0; 48]
+    tls.derive_secret(hash, c.secret[..n], "derived", nothing[..n], mut salt[..n])
+    tls.hkdf_extract(hash, salt[..n], input, mut c.secret[..n])
+    std.mem.volatile_zero(mut salt)
+}
+
+/// What a Finished of 1.3 has to say under the traffic secret `base`.
+priv fn Conn.finished(c: Conn, base: [u8; 48]) -> [u8; 48] {
+    let hash = c.suite.hash
+    let n = hash.len()
+    let key: [u8; 48] = [0; 48]
+    tls.hkdf_expand_label(hash, base[..n], "finished", [], mut key[..n])
+    let out: [u8; 48] = [0; 48]
+    let digest = c.digest()
+    tls.hmac_into(hash, key[..n], digest[..n], mut out[..n])
+    std.mem.volatile_zero(mut key)
+    out
+}
+
+priv fn Conn.old_finished(c: Conn, label: str) -> [u8; 48] {
+    let out: [u8; 48] = [0; 48]
+    let digest = c.digest()
+    expand(c.suite.hash, c.secret, label, digest[..c.suite.hash.len()], [], mut out[..12])
+    out
+}
+
+/// The pseudorandom function of 1.2 over `label`, `a` and `b`.
+priv fn expand(hash: tls.HashAlg, secret: [u8], label: str, a: [u8], b: [u8], mut out: [u8]) {
+    let n = hash.len()
+    let text = std.bytes.Bytes.new()
+    text.push_str(label)
+    text.push_bytes(a)
+    text.push_bytes(b)
+    let turn: [u8; 64] = [0; 64]
+    tls.hmac_into(hash, secret, text, mut turn[..n])
+    let at: u64 = 0
+    let block = std.bytes.Bytes.new()
+    while at < out.len() {
+        block.clear()
+        block.push_bytes(turn[..n])
+        block.push_bytes(text)
+        let piece: [u8; 64] = [0; 64]
+        tls.hmac_into(hash, secret, block, mut piece[..n])
+        for i in 0..std.num.min(n, out.len() - at) { out[at + i] = piece[i] }
+        at += n
+        let next: [u8; 64] = [0; 64]
+        tls.hmac_into(hash, secret, turn[..n], mut next[..n])
+        turn = next
+    }
+}
+
+/// A direction of 1.3 under the traffic secret `secret`.
+priv fn half_of(suite: Suite, secret: [u8]) -> Half fails { Stop } {
+    let key: [u8; 32] = [0; 32]
+    let iv: [u8; 12] = [0; 12]
+    let n = suite.aead.key_len()
+    tls.hkdf_expand_label(suite.hash, secret, "key", [], mut key[..n])
+    tls.hkdf_expand_label(suite.hash, secret, "iv", [], mut iv)
+    let half = Half.new(suite, key[..n], iv)?
+    std.mem.volatile_zero(mut key)
+    half
+}
+
+priv fn Half.new(suite: Suite, key: [u8], iv: [u8]) -> Half fails { Stop } {
+    let none: [u8; 16] = [0; 16]
+    let is_aes = !(suite.aead is .ChaCha20Poly1305)
+    let aes = std.crypto.AesGcmKey.new(if is_aes { key } else { none[..] }) catch { _ => fail Stop { fault: .Broken(INTERNAL) } }
+    let half = Half { suite, key: [0; 32], aes, iv: [0; 12] }
+    if !is_aes { let _ = std.slice.copy_bytes(mut half.key, key) }
+    let _ = std.slice.copy_bytes(mut half.iv, iv)
+    half
+}
+
+priv fn Half.wipe(mut h: Half) {
+    std.mem.volatile_zero(mut h.key)
+    std.mem.volatile_zero(mut h.iv)
+    h.aes.wipe()
+}
+
+/// The nonce of the next record: its number over the vector, or in 1.2 with AES behind the four bytes of it.
+priv fn Half.nonce(h: Half) -> [u8; 12] {
+    let nonce = h.iv
+    std.bytes.store_u64_be_slice(mut nonce, 4, std.bytes.load_u64_be(h.iv, 4) ^ h.seq)
+    nonce
+}
+
+/// What a record of 1.2 is bound to.
+priv fn Half.bound(h: Half, kind: u8, len: u64) -> [u8; 13] {
+    let aad: [u8; 13] = [0, 0, 0, 0, 0, 0, 0, 0, kind, 3, 3, (len >> 8).to_u8(), len.to_u8()]
+    std.bytes.store_u64_be_slice(mut aad, 0, h.seq)
+    aad
+}
+
+priv fn Half.spelled(h: Half) -> bool { h.suite.is_old && !(h.suite.aead is .ChaCha20Poly1305) }
+
+/// Appends one record with `data`, at most [[MOST_PLAIN]] bytes of it.
+priv fn Half.seal(mut h: Half, kind: u8, data: [u8], mut out: std.bytes.Bytes) fails { Stop } {
+    let nonce = h.nonce()
+    let explicit: u64 = if h.spelled() { 8 } else { 0 }
+    let inner: [u8; 1] = [kind]
+    let tail: [u8] = if h.suite.is_old { inner[..0] } else { inner[..] }
+    let len = explicit + data.len() + tail.len() + 16
+    let head: [u8; 5] = [if h.suite.is_old { kind } else { DATA }, 3, 3, (len >> 8).to_u8(), len.to_u8()]
+    let old = h.bound(kind, data.len())
+    let aad: [u8] = if h.suite.is_old { old[..] } else { head[..] }
+    out.reserve(5 + len)
+    out.push_bytes(head)
+    out.push_bytes(nonce[(12 - explicit)..])
+    if h.suite.aead is .ChaCha20Poly1305 {
+        std.crypto.chacha20_poly1305_seal_spans(h.key, nonce, aad, data, [], tail, mut out) catch { _ => fail Stop { fault: .Broken(INTERNAL) } }
+    } else {
+        h.aes.seal_spans(nonce, aad, data, [], tail, mut out) catch { _ => fail Stop { fault: .Broken(INTERNAL) } }
+    }
+    h.seq += 1
+}
+
+/// Appends what the record holds to `out` and answers what kind of record it is.
+priv fn Half.open(mut h: Half, head: [u8], body: [u8], mut out: std.bytes.Bytes) -> u8 fails { Stop } {
+    let mark = out.len()
+    let nonce = h.nonce()
+    let explicit: u64 = if h.spelled() { 8 } else { 0 }
+    if body.len() < explicit + 16 { fail Stop { fault: .Broken(if h.suite.is_old { BAD_MAC } else { DECODE }) } }
+    if !h.suite.is_old && head[0] != DATA { fail Stop { fault: .Broken(UNEXPECTED) } }
+    if h.suite.is_old && head[2] != 3 { fail Stop { fault: .Broken(VERSION) } }
+    for i in 0..explicit { nonce[4 + i] = body[i] }
+    let old = h.bound(head[0], body.len() - explicit - 16)
+    let aad: [u8] = if h.suite.is_old { old[..] } else { head }
+    let sealed = body[explicit..]
+    if h.suite.aead is .ChaCha20Poly1305 {
+        std.crypto.chacha20_poly1305_open(h.key, nonce, aad, sealed, mut out) catch { _ => fail Stop { fault: .Broken(BAD_MAC) } }
+    } else {
+        h.aes.open(nonce, aad, sealed, mut out) catch { _ => fail Stop { fault: .Broken(BAD_MAC) } }
+    }
+    h.seq += 1
+    if out.len() - mark > MOST_PLAIN + (if h.suite.is_old { 0u64 } else { 1u64 }) { fail Stop { fault: .Broken(OVERFLOW) } }
+    if h.suite.is_old { return head[0] }
+    let plain: [u8] = out
+    let end = plain.len()
+    while end > mark && plain[end - 1] == 0 { end -= 1 }
+    if end == mark { fail Stop { fault: .Broken(UNEXPECTED) } }
+    let kind = plain[end - 1]
+    out.truncate(end - 1)
+    kind
+}
+
+// ---------------------------------------------------------------------------
+// The open connection
+// ---------------------------------------------------------------------------
+
+/// Appends what the whole records in `rx` hold to `into`. There may be something to send afterwards.
+pub fn Conn.open(mut c: Conn, mut into: std.bytes.Bytes) -> Arrival {
+    if c.read.is_empty() { return .Stopped(.Broken(INTERNAL)) }
+    let rx = std.mem.replace(mut c.rx, std.bytes.Bytes.new())
+    let at: u64 = 0
+    let arrival: Arrival = .More
+    try {
+        while arrival is .More && frame(rx, at)? is .Some(end) {
+            let mark = into.len()
+            let kind = c.read[0].open(rx.view_range(at, at + 5), rx.view_range(at + 5, end), mut into)?
+            at = end
+            if kind == DATA {
+                if into.len() > mark { c.idle = 0 } else { c.rest()? }
+                if c.inbox.len() > 0 { fail Stop { fault: .Broken(UNEXPECTED) } }
+                continue
+            }
+            let aside = std.bytes.Bytes.new()
+            aside.push_bytes(into.view_range(mark, into.len()))
+            into.truncate(mark)
+            c.rest()?
+            if kind == ALERT {
+                if std.bytes.eq(aside, b"\x01\x00") || std.bytes.eq(aside, b"\x02\x00") { arrival = .Ended } else { c.on_alert(aside)? }
+            } else if kind == SHAKE && aside.len() > 0 {
+                c.inbox.push_bytes(aside)
+                while next_message(mut c.inbox)? is .Some(message) { c.on_late(message)? }
+            } else {
+                fail Stop { fault: .Broken(UNEXPECTED) }
+            }
+        }
+    } catch {
+        Stop { fault } => {
+            c.stop(fault)
+            arrival = .Stopped(fault)
+        },
+    }
+    rx.consume(at)
+    c.rx = rx
+    if c.owes_update && c.tx.len() == 0 { c.update_ours() }
+    arrival
+}
+
+/// A message after the handshake.
+priv fn Conn.on_late(mut c: Conn, message: [u8]) fails { Stop } {
+    if c.suite.is_old {
+        // The server would like to negotiate anew, which may be ignored. Refused, OpenSSL hangs up.
+        if message[0] != 0 || message.len() != 4 { fail Stop { fault: .Broken(UNEXPECTED) } }
+        return
+    }
+    if message[0] == 4 { return }
+    if message[0] != 24 { fail Stop { fault: .Broken(UNEXPECTED) } }
+    if message.len() != 5 || c.inbox.len() > 0 { fail Stop { fault: .Broken(DECODE) } }
+    if message[4] > 1 { fail Stop { fault: .Broken(ILLEGAL) } }
+    c.read[0].wipe()
+    c.read = [half_of(c.suite, next_secret(c.suite.hash, mut c.theirs))?]
+    if message[4] == 1 { c.owes_update = true }
+}
+
+/// The traffic secret after `secret`.
+priv fn next_secret(hash: tls.HashAlg, mut secret: [u8; 48]) -> Vec<u8> {
+    let n = hash.len()
+    let next: [u8; 48] = [0; 48]
+    tls.hkdf_expand_label(hash, secret[..n], "traffic upd", [], mut next[..n])
+    secret = next
+    next[..n].to_vec()
+}
+
+/// Goes on under the next key of ours.
+priv fn Conn.update_ours(mut c: Conn) {
+    c.owes_update = false
+    if c.write.is_empty() { return }
+    try {
+        c.write[0].seal(SHAKE, [24, 0, 0, 1, 0], mut c.tx)?
+        c.write[0].wipe()
+        c.write = [half_of(c.suite, next_secret(c.suite.hash, mut c.ours))?]
+    } catch { Stop { fault } => c.stop(fault) }
+}
+
+/// Puts `data` into `tx`, sealed. False if the connection is over.
+pub fn Conn.seal(mut c: Conn, data: [u8]) -> bool {
+    let at: u64 = 0
+    while at < data.len() {
+        if c.write.is_empty() { return false }
+        if !c.suite.is_old && (c.owes_update || c.write[0].seq >= MOST_SEALED) { c.update_ours() }
+        let end = std.num.min(at + MOST_PLAIN, data.len())
+        c.write[0].seal(DATA, data[at..end], mut c.tx) catch { Stop { .. } => return false }
+        at = end
+    }
+    true
+}
+
+/// Says goodbye, after which nothing more can be sent.
+pub fn Conn.goodbye(mut c: Conn) {
+    if c.stage is .Open && !c.write.is_empty() { c.warn(1, 0) }
+    c.wipe()
+}
+
+/// Overwrites every key.
+pub fn Conn.wipe(mut c: Conn) {
+    c.stage = .Dead
+    for half in mut c.read { half.wipe() }
+    for half in mut c.next { half.wipe() }
+    for half in mut c.write { half.wipe() }
+    c.read = []
+    c.next = []
+    c.write = []
+    std.mem.volatile_zero(mut c.secret)
+    std.mem.volatile_zero(mut c.theirs)
+    std.mem.volatile_zero(mut c.ours)
+    c.forget()
+}
+
+/// Whether nothing more can be read, because the connection was broken off.
+pub fn Conn.is_over(c: Conn) -> bool { c.stage is .Dead }
+
+// ---------------------------------------------------------------------------
+// The words of Node.js
+// ---------------------------------------------------------------------------
+
+/// The error Node.js has for `fault`, as log rows spell it, without the thread and the line of OpenSSL's sources that it
+/// names. Nothing where there is no telling what OpenSSL would have stumbled over.
+pub fn Conn.says(c: Conn, fault: Fault) -> str {
+    match fault {
+        .Told(alert) => {
+            let reason = alert_text(alert)
+            if reason.is_empty() { return "" }
+            let digits: str = "0123456789ABCDEF"
+            let code = 1_000 + alert.to_u64()
+            let hex: str = ""
+            for shift in [8u64, 4, 0] { hex.push(digits[((code >> shift) & 15)..(((code >> shift) & 15) + 1)]) }
+            "Error: error:0A000$hex:SSL routines:ssl3_read_bytes:$reason::SSL alert number $alert\n (code: ERR_SSL_${std.text.ascii_upper_str(reason).replace(" ", "_")})"
+        },
+        .Foreign => "Error: error:0A00010B:SSL routines:tls_validate_record_header:wrong version number::\n (code: ERR_SSL_WRONG_VERSION_NUMBER)",
+        .Distrusted(why) => {
+            let hint = "; if the root CA is installed locally, try running Node.js with --use-system-ca"
+            match why {
+                .NameMismatch => {
+                    let host: str = if c.name is .Dns { name } { name.clone() } else { "" }
+                    "Error: Hostname/IP does not match certificate's altnames: Host: $host. is not in the cert's altnames: ${c.names} (code: ERR_TLS_CERT_ALTNAME_INVALID)"
+                },
+                .Expired => "Error: certificate has expired (code: CERT_HAS_EXPIRED)",
+                .NotYetValid => "Error: certificate is not yet valid (code: CERT_NOT_YET_VALID)",
+                .BadSignature => "Error: certificate signature failure (code: CERT_SIGNATURE_FAILURE)",
+                _ => match c.issue {
+                    .SelfSigned => "Error: self-signed certificate$hint (code: DEPTH_ZERO_SELF_SIGNED_CERT)",
+                    .Alone => "Error: unable to verify the first certificate$hint (code: UNABLE_TO_VERIFY_LEAF_SIGNATURE)",
+                    .Rooted => "Error: self-signed certificate in certificate chain (code: SELF_SIGNED_CERT_IN_CHAIN)",
+                    .Chained => "Error: unable to get local issuer certificate$hint (code: UNABLE_TO_GET_ISSUER_CERT_LOCALLY)",
+                },
+            }
+        },
+        .Broken(_) => "",
+    }
+}
+
+priv fn alert_text(alert: u8) -> str {
+    match alert {
+        10 => "ssl/tls alert unexpected message",
+        20 => "ssl/tls alert bad record mac",
+        22 => "tlsv1 alert record overflow",
+        40 => "ssl/tls alert handshake failure",
+        42 => "ssl/tls alert bad certificate",
+        43 => "ssl/tls alert unsupported certificate",
+        44 => "ssl/tls alert certificate revoked",
+        45 => "ssl/tls alert certificate expired",
+        46 => "ssl/tls alert certificate unknown",
+        47 => "ssl/tls alert illegal parameter",
+        48 => "tlsv1 alert unknown ca",
+        49 => "tlsv1 alert access denied",
+        50 => "tlsv1 alert decode error",
+        51 => "tlsv1 alert decrypt error",
+        70 => "tlsv1 alert protocol version",
+        71 => "tlsv1 alert insufficient security",
+        80 => "tlsv1 alert internal error",
+        109 => "tlsv13 alert missing extension",
+        112 => "tlsv1 unrecognized name",
+        116 => "tlsv13 alert certificate required",
+        120 => "tlsv1 alert no application protocol",
+        _ => "",
+    }
+}
+
+priv fn signs_itself(der: [u8]) -> bool {
+    let cert = tls.Cert.parse_anchor(der) catch { _ => return false }
+    std.bytes.eq(spanned(der, cert.issuer), spanned(der, cert.subject))
+}
+
+priv fn spanned(src: [u8], span: std.bytes.Span) -> [u8] from { src } { src[span.off.to_u64()..(span.off.to_u64() + span.len.to_u64())] }
+
+/// The names a certificate is for, as Node.js lists them.
+priv fn names_of(der: [u8]) -> str {
+    let out: str = ""
+    let cert = tls.Cert.parse(der) catch { _ => return "" }
+    let .Some(span) = cert.san else { return "" }
+    let all = spanned(der, span)
+    let r = Reader { at: 0, end: all.len() }
+    try {
+        if all.len() > 0 && all[0] == 0x30 {
+            let _ = r.u8(all)?
+            r = r.der_body(all)?
+        }
+        while r.left() > 0 {
+            let tag = r.u8(all)?
+            let body = r.der_body(all)?
+            let is_address = tag == 0x87 && body.left() == 4
+            if tag != 0x82 && !is_address { continue }
+            if !out.is_empty() { out.push(", ") }
+            if is_address {
+                out.push("IP Address:${all[body.at]}.${all[body.at + 1]}.${all[body.at + 2]}.${all[body.at + 3]}")
+            } else {
+                out.push("DNS:")
+                out.push(std.text.from_utf8_lossy(all[body.at..body.end]))
+            }
+        }
+    } catch { Stop { .. } => {} }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Reading messages
+// ---------------------------------------------------------------------------
+
+/// A part of a message that has not been read yet.
+@derive(Copy)
+priv struct Reader {
+    at: u64,
+    end: u64,
+}
+
+priv fn Reader.of(message: [u8]) -> Reader { Reader { at: 4, end: message.len() } }
+
+priv fn Reader.left(r: Reader) -> u64 { r.end - r.at }
+
+/// Where the next `n` bytes are.
+priv fn Reader.take(mut r: Reader, n: u64) -> u64 fails { Stop } {
+    if r.end - r.at < n { fail Stop { fault: .Broken(DECODE) } }
+    let at = r.at
+    r.at += n
+    at
+}
+
+priv fn Reader.end(r: Reader) fails { Stop } { if r.at != r.end { fail Stop { fault: .Broken(DECODE) } } }
+
+priv fn Reader.u8(mut r: Reader, src: [u8]) -> u8 fails { Stop } { src[r.take(1)?] }
+
+priv fn Reader.u16(mut r: Reader, src: [u8]) -> u16 fails { Stop } { std.bytes.load_u16_be(src, r.take(2)?) }
+
+priv fn Reader.inside(mut r: Reader, n: u64) -> Reader fails { Stop } {
+    let at = r.take(n)?
+    Reader { at, end: at + n }
+}
+
+priv fn Reader.vec8(mut r: Reader, src: [u8]) -> Reader fails { Stop } {
+    let n = r.u8(src)?.to_u64()
+    r.inside(n)?
+}
+
+priv fn Reader.vec16(mut r: Reader, src: [u8]) -> Reader fails { Stop } {
+    let n = r.u16(src)?.to_u64()
+    r.inside(n)?
+}
+
+/// What a DER element holds whose tag has been read.
+priv fn Reader.der_body(mut r: Reader, src: [u8]) -> Reader fails { Stop } {
+    let n = r.u8(src)?.to_u64()
+    if n < 128 { return r.inside(n)? }
+    if n == 129 { return r.vec8(src)? }
+    if n == 130 { return r.vec16(src)? }
+    fail Stop { fault: .Broken(DECODE) }
+}
+
+priv fn Reader.vec24(mut r: Reader, src: [u8]) -> Reader fails { Stop } {
+    let n = std.bytes.load_u24_be(src, r.take(3)?).to_u64()
+    r.inside(n)?
+}

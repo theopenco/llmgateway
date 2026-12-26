@@ -1,0 +1,400 @@
+/// Finds personal data and secrets in a text (`rules/system/detector.ts`, `pii.ts`, `secrets.ts`): a broad pattern each, and
+/// a check that throws out what only looks like one. All positions are UTF-16 units.
+namespace gateway.guard
+
+/// What more has to hold for a match.
+@derive(Copy)
+priv enum Check {
+    Nothing,
+    Card,
+    /// Keeps the longest beginning that is an account number.
+    Iban,
+    Phone,
+    Address,
+    Passport,
+    License,
+    ConnectionString,
+    AwsSecret,
+    ApiKey,
+    Password,
+}
+
+struct Detector {
+    label: str,
+    /// Which entity of the settings it belongs to. Empty for secrets.
+    entity: str,
+    replacement: str,
+    pattern: gateway.regexp.Regexp,
+    check: Check,
+}
+
+/// What looks at the text around a match, each side with a pattern of its own.
+priv struct Near {
+    before: gateway.regexp.Regexp,
+    after: gateway.regexp.Regexp,
+}
+
+pub struct Detectors {
+    personal: Vec<Detector>,
+    secrets: Vec<Detector>,
+    near_phone: Near,
+    near_passport: Near,
+    near_license: Near,
+    version_before: gateway.regexp.Regexp,
+    aws_before: gateway.regexp.Regexp,
+    url_password: gateway.regexp.Regexp,
+    url_stand_in: gateway.regexp.Regexp,
+    template: gateway.regexp.Regexp,
+    constant_name: gateway.regexp.Regexp,
+}
+
+pub struct Found {
+    label: str,
+    replacement: str,
+    from: u64,
+    to: u64,
+}
+
+/// How much text on each side of a match a check is shown.
+priv const WINDOW: u64 = 48
+
+priv const SECRET: str = "[SECRET_REDACTED]"
+
+/// `key = value` as credentials are written: bare, in quotes or as JSON. Only the value is caught.
+priv const ASSIGNED: str = r#"["']?\s*[=:]\s*(?:"([^"\n]{8,})"|'([^'\n]{8,})'|([^\s'",;]{8,}))"#
+
+priv const IGNORE_CASE: gateway.regexp.Flags = gateway.regexp.Flags { ignores_case: true }
+
+priv fn near(words: str, folds: gateway.regexp.Folds) -> Near fails { gateway.regexp.Bad } {
+    Near {
+        before: gateway.regexp.compile("(?:$words)\\W{0,24}$$", IGNORE_CASE, folds)?,
+        after: gateway.regexp.compile("^\\W{0,4}(?:(?:is|was|are|were)\\s+)?(?:(?:my|the|his|her|their|our)\\s+)?(?:$words)", IGNORE_CASE, folds)?,
+    }
+}
+
+pub fn Detectors.new(folds: gateway.regexp.Folds) -> Detectors fails { gateway.regexp.Bad } {
+    let personal: Vec<Detector> = []
+    // The first wins where two overlap.
+    for (label, entity, replacement, pattern, check) in [
+        ("SSN", "ssn", "[SSN_REDACTED]", r"\b(?!000|666|9\d\d)\d{3}-(?!00)\d{2}-(?!0000)\d{4}\b", Check.Nothing),
+        ("Credit Card", "credit_card", "[CREDIT_CARD_REDACTED]", r"\b\d{4}[ -]\d{4,6}[ -]\d{4,6}(?:[ -]\d{1,4})?\b", Check.Card),
+        ("Credit Card", "credit_card", "[CREDIT_CARD_REDACTED]", r"\b\d{13,19}\b", Check.Card),
+        ("IBAN", "iban", "[IBAN_REDACTED]", r"\b[A-Z]{2}\d{2}(?: ?[A-Z0-9]{4}){2,7}(?: ?[A-Z0-9]{1,4})?\b", Check.Iban),
+        ("Email", "email", "[EMAIL_REDACTED]", r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,24}\b", Check.Nothing),
+        ("Phone", "phone", "[PHONE_REDACTED]", r"\b(?:\+1[-.\s]?)?\(?[0-9]{3}\)?[-.\s]?[0-9]{3}[-.\s]?[0-9]{4}\b", Check.Phone),
+        ("IP Address", "ip_address", "[IP_REDACTED]", r"\b(?:(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.){3}(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\b", Check.Address),
+        ("Passport", "passport", "[PASSPORT_REDACTED]", r"\b[A-Z]{1,2}[0-9]{6,9}\b", Check.Passport),
+        ("Drivers License", "drivers_license", "[LICENSE_REDACTED]", r"\b[A-Z]{1,2}[0-9]{5,8}\b", Check.License),
+    ] {
+        let compiled = gateway.regexp.compile(pattern, gateway.regexp.Flags {}, folds)?
+        personal.push(Detector { label: label.clone(), entity: entity.clone(), replacement: replacement.clone(), pattern: compiled, check })
+    }
+    let secrets: Vec<Detector> = []
+    for (label, pattern, ignores_case, check) in [
+        ("Private Key", r"-----BEGIN\s+((?:(?:RSA|EC|DSA|OPENSSH|PGP|ENCRYPTED)\s+)?PRIVATE\s+KEY(?:\s+BLOCK)?)-----[\s\S]*?(?:-----END\s+\1-----|$)", false, Check.Nothing),
+        ("AWS Access Key", r"\b(?:AKIA|ABIA|ACCA|ASIA)[0-9A-Z]{16}\b", false, Check.Nothing),
+        ("GitHub Token", r"\b(?:gh[pousr]_[A-Za-z0-9_]{36,}|github_pat_[A-Za-z0-9_]{22,})\b", false, Check.Nothing),
+        ("Slack Token", r"\bxox[baprs]-[0-9]{10,}-[0-9]{10,}-[a-zA-Z0-9]{24,}\b", false, Check.Nothing),
+        ("Stripe Key", r"\b(?:sk|pk)_(?:test|live)_[A-Za-z0-9]{24,}\b", false, Check.Nothing),
+        ("OpenAI Key", r"\bsk-[A-Za-z0-9]{48,}\b", false, Check.Nothing),
+        ("OpenAI Key", r"\bsk-(?:proj|svcacct|admin)-[A-Za-z0-9_-]{20,}", false, Check.Nothing),
+        ("Anthropic Key", r"\bsk-ant-(?:api|admin|oat)\d{2}-[A-Za-z0-9_-]{32,}", false, Check.Nothing),
+        ("Google API Key", r"\bAIza[0-9A-Za-z_-]{35}(?![0-9A-Za-z_-])", false, Check.Nothing),
+        ("GitLab Token", r"\bglpat-[A-Za-z0-9_-]{20,}", false, Check.Nothing),
+        ("npm Token", r"\bnpm_[A-Za-z0-9]{36}\b", false, Check.Nothing),
+        ("Hugging Face Token", r"\bhf_[A-Za-z0-9]{34,}\b", false, Check.Nothing),
+        ("SendGrid Key", r"\bSG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}\b", false, Check.Nothing),
+        ("JWT", r"\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}", false, Check.Nothing),
+        ("Bearer Token", r"\bBearer\s+[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+(?![A-Za-z0-9_.-])", false, Check.Nothing),
+        ("Connection String", r"\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqp):\/\/[^\s:@/]*:[^\s:@/]+@[^\s]+", true, Check.ConnectionString),
+        ("AWS Secret Key", r"\b[A-Za-z0-9/+=]{40}\b", false, Check.AwsSecret),
+        ("API Key", "\\b(?:api[_-]?key|apikey|access[_-]?token|auth[_-]?token|client[_-]?secret)$ASSIGNED", true, Check.ApiKey),
+        ("Password", "\\b(?:password|passwd|pwd)$ASSIGNED", true, Check.Password),
+    ] {
+        let compiled = gateway.regexp.compile(pattern, gateway.regexp.Flags { ignores_case }, folds)?
+        secrets.push(Detector { label: label.clone(), entity: "", replacement: SECRET.clone(), pattern: compiled, check })
+    }
+    let none = gateway.regexp.Flags {}
+    Detectors {
+        personal,
+        secrets,
+        near_phone: near("phone|telephone|tel|mobile|cell|fax|whatsapp|sms|call me|reach me|contact", folds)?,
+        near_passport: near("passport|travel document", folds)?,
+        near_license: near(r"driver'?s?\s*licen[cs]e|driving\s*licen[cs]e|dl\s*(?:no|number|#)", folds)?,
+        version_before: gateway.regexp.compile(r"(version|release|build|schema|firmware|\bv)\W{0,8}$|[\d.]$", IGNORE_CASE, folds)?,
+        aws_before: gateway.regexp.compile(r"(aws.{0,16}secret|secret.{0,4}access.{0,4}key|secret.{0,4}key)\W{0,8}$", IGNORE_CASE, folds)?,
+        // An unescaped `@` in the password does not end it.
+        url_password: gateway.regexp.compile(r"^[^:]+:\/\/[^\s:@/]*:([^\s/?#]+)@", none, folds)?,
+        url_stand_in: gateway.regexp.compile(r"^(?:\$\{[^}]*\}|\$[A-Z_][A-Z0-9_]*|\{\{[^}]*\}\}|<[^<>]+>|%\([^)]*\)s|[*xX]+|changeme|password)$", none, folds)?,
+        template: gateway.regexp.compile(r"<[^<>]*>|\$\{|\{\{|%\(|%s|process\.env|os\.environ|import\.meta\.env|env\[|getenv", IGNORE_CASE, folds)?,
+        constant_name: gateway.regexp.compile(r"^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$", none, folds)?,
+    }
+}
+
+/// `detectPii`: `entities` names those that count, all when there is no list.
+fn Detectors.find_personal(all: Detectors, text: [u16], entities: Option<Vec<str>>, mut m: gateway.regexp.Machine) -> Vec<Found> fails { gateway.regexp.Exhausted } {
+    let found: Vec<Found> = []
+    for detector in all.personal {
+        if entities is .Some(wanted) && !wanted.contains(detector.entity) { continue }
+        all.search(detector, text, mut found, mut m)?
+    }
+    first_ones(move found)
+}
+
+/// `detectSecrets`.
+fn Detectors.find_secrets(all: Detectors, text: [u16], mut m: gateway.regexp.Machine) -> Vec<Found> fails { gateway.regexp.Exhausted } {
+    let found: Vec<Found> = []
+    for detector in all.secrets { all.search(detector, text, mut found, mut m)? }
+    first_ones(move found)
+}
+
+/// Without those that begin inside another.
+priv fn first_ones(move found: Vec<Found>) -> Vec<Found> {
+    found.sort_by { a, b => if a.from != b.from { a.from.cmp(b.from) } else { b.to.cmp(a.to) } }
+    let end: u64 = 0
+    let out: Vec<Found> = []
+    for one in move found {
+        if one.from < end { continue }
+        end = one.to
+        out.push(one)
+    }
+    out
+}
+
+/// `redactMatches`.
+fn redacted(text: [u16], found: Vec<Found>) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(text.len())
+    let at: u64 = 0
+    for one in found {
+        for unit in text[at..one.from] { out.push(unit) }
+        for b in std.bytes.of_str(one.replacement) { out.push(b.to_u16()) }
+        at = one.to
+    }
+    for unit in text[at..] { out.push(unit) }
+    out
+}
+
+/// Whose labels were found, each once.
+fn labels(found: Vec<Found>) -> Vec<str> {
+    let out: Vec<str> = []
+    for one in found { if !out.contains(one.label) { out.push(one.label.clone()) } }
+    out
+}
+
+priv fn Detectors.search(all: Detectors, detector: Detector, text: [u16], mut found: Vec<Found>, mut m: gateway.regexp.Machine) fails { gateway.regexp.Exhausted } {
+    let at: u64 = 0
+    while at <= text.len() && detector.pattern.find(text, at, mut m)? {
+        let (match_from, match_to) = m.span() ?? (at, at)
+        if match_from == match_to {
+            at = match_to + 1
+            continue
+        }
+        at = match_to
+        let from = match_from
+        let to = match_to
+        if detector.check is .ApiKey | .Password {
+            let .Some((value_from, value_to)) = first_group(m, detector.pattern) else { continue }
+            from = value_from
+            to = value_to
+        }
+        if detector.check is .Iban {
+            let len = account_len(text[from..to])
+            if len == 0 {
+                // It may begin with junk and hold a number all the same.
+                at = match_from + 1
+                continue
+            }
+            to = from + len
+            at = to
+        }
+        let before = text[(if match_from > WINDOW { match_from - WINDOW } else { 0 })..match_from]
+        let after = text[match_to..std.num.min(match_to + WINDOW, text.len())]
+        if all.holds(detector.check, text[from..to], before, after, mut m)? {
+            found.push(Found { label: detector.label.clone(), replacement: detector.replacement.clone(), from, to })
+        }
+    }
+}
+
+priv fn first_group(m: gateway.regexp.Machine, pattern: gateway.regexp.Regexp) -> Option<(u64, u64)> {
+    for group in 1..pattern.group_count() { if m.span(group) is .Some(span) { return .Some(span) } }
+    .None
+}
+
+priv fn Detectors.holds(all: Detectors, check: Check, value: [u16], before: [u16], after: [u16], mut m: gateway.regexp.Machine) -> bool fails { gateway.regexp.Exhausted } {
+    match check {
+        .Nothing | .Iban => true,
+        .Card => is_card(value),
+        // A bare run of ten digits is more often something else.
+        .Phone => value.any({ unit => unit == '-' || unit == '.' || unit == '(' || unit == ')' || unit == '+' || gateway.regexp.is_space(unit) }) || all.near_phone.holds(before, after, mut m)?,
+        .Address => !all.version_before.test(before, mut m)? && !(after.len() > 0 && (after[0] == '.' || is_digit(after[0]))),
+        .Passport => all.near_passport.holds(before, after, mut m)?,
+        .License => all.near_license.holds(before, after, mut m)?,
+        .ConnectionString => {
+            if !all.url_password.find(value, 0, mut m)? { return true }
+            let (from, to) = m.span(1) ?? (0, 0)
+            !all.url_stand_in.test(value[from..to], mut m)?
+        },
+        .AwsSecret => {
+            if all.aws_before.test(before, mut m)? { return true }
+            let is_hash = value.all { unit => is_digit(unit) || unit >= 'a' && unit <= 'f' || unit >= 'A' && unit <= 'F' }
+            let is_mixed = value.any({ unit => unit >= 'a' && unit <= 'z' }) && value.any({ unit => unit >= 'A' && unit <= 'Z' }) && value.any({ unit => is_digit(unit) })
+            !is_hash && is_mixed && entropy(value) >= 4.2
+        },
+        .ApiKey => !all.is_stand_in(value, mut m)? && entropy(value) >= 3.0,
+        .Password => !all.is_stand_in(value, mut m)?,
+    }
+}
+
+priv fn Near.holds(n: Near, before: [u16], after: [u16], mut m: gateway.regexp.Machine) -> bool fails { gateway.regexp.Exhausted } { n.before.test(before, mut m)? || n.after.test(after, mut m)? }
+
+priv fn is_digit(unit: u16) -> bool { unit >= '0' && unit <= '9' }
+
+/// Whether the length belongs to the brand of the first digits, and the checksum is right.
+priv fn is_card(value: [u16]) -> bool {
+    let digits: Vec<u8> = []
+    for unit in value {
+        if unit == ' ' || unit == '-' { continue }
+        if !is_digit(unit) { return false }
+        digits.push((unit - '0').to_u8())
+    }
+    let len = digits.len()
+    if len < 4 { return false }
+    let two = digits[0].to_u64() * 10 + digits[1].to_u64()
+    let three = two * 10 + digits[2].to_u64()
+    let four = three * 10 + digits[3].to_u64()
+    let is_known = digits[0] == 4 && (len == 13 || len == 16 || len == 19)
+        || (two >= 51 && two <= 55 || two >= 22 && two <= 27) && len == 16
+        || (two == 34 || two == 37) && len == 15
+        || (four == 6011 || two == 65 || three >= 644 && three <= 649) && (len == 16 || len == 19)
+        || (three >= 300 && three <= 305 || two == 36 || two == 38 || two == 39) && len == 14
+        || (four == 3528 || four == 3529 || three >= 353 && three <= 358) && (len == 16 || len == 19)
+    is_known && luhn(digits)
+}
+
+priv fn luhn(digits: Vec<u8>) -> bool {
+    let sum: u64 = 0
+    for i in 0..digits.len() {
+        let digit = digits[digits.len() - 1 - i].to_u64()
+        if i % 2 == 1 {
+            digit *= 2
+            if digit > 9 { digit -= 9 }
+        }
+        sum += digit
+    }
+    sum % 10 == 0
+}
+
+/// How much of the beginning of `value` is an account number: groups at the end are left out until the checksum holds,
+/// because the pattern may take a word behind it. 0 for none.
+priv fn account_len(value: [u16]) -> u64 {
+    let len = value.len()
+    loop {
+        let letters: Vec<u16> = []
+        for unit in value[..len] { if unit != ' ' { letters.push(unit) } }
+        if letters.len() < 15 { return 0 }
+        if is_iban(letters) { return len }
+        let space = len
+        while space > 0 && value[space - 1] != ' ' { space -= 1 }
+        if space <= 1 { return 0 }
+        len = space - 1
+    }
+}
+
+/// The check of ISO 13616.
+priv fn is_iban(letters: Vec<u16>) -> bool {
+    if letters.len() > 34 { return false }
+    let rest: u64 = 0
+    for i in 0..letters.len() {
+        let unit = letters[(i + 4) % letters.len()]
+        rest = if unit >= 'A' && unit <= 'Z' { (rest * 100 + (unit - 'A').to_u64() + 10) % 97 } else { (rest * 10 + (unit - '0').to_u64()) % 97 }
+    }
+    rest == 1
+}
+
+/// The characters of a text, a half that is alone as one.
+priv fn characters(units: [u16]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let at: u64 = 0
+    while at < units.len() {
+        let first = units[at].to_u32()
+        at += 1
+        if first >= 0xd800 && first < 0xdc00 && at < units.len() && units[at] >= 0xdc00 && units[at] <= 0xdfff {
+            out.push(0x10000 + (first - 0xd800) * 0x400 + (units[at].to_u32() - 0xdc00))
+            at += 1
+        } else {
+            out.push(first)
+        }
+    }
+    out
+}
+
+/// `shannonEntropy`: how many bits a character carries.
+priv fn entropy(value: [u16]) -> f64 {
+    let places: Map<u32, u64> = Map.new()
+    let counts: Vec<f64> = []
+    for character in characters(value) {
+        if places.lookup(character) is .Some(at) {
+            counts[at] += 1.0
+        } else {
+            places.insert(character, counts.len())
+            counts.push(1.0)
+        }
+    }
+    let bits: f64 = 0.0
+    for count in counts {
+        let share = count / value.len().to_f64()
+        bits -= share * std.f64.log2(share)
+    }
+    bits
+}
+
+/// Words that are no secret by themselves.
+priv const STAND_INS: [str; 35] = [
+    "a", "api", "apikey", "bar", "baz", "change", "changeme", "dummy", "example", "fake", "foo", "here", "insert", "key", "me", "my", "none", "null",
+    "password", "placeholder", "pwd", "redacted", "replace", "sample", "secret", "some", "string", "test", "testing", "the", "todo", "token",
+    "undefined", "value", "your",
+]
+
+/// `isPlaceholderSecret`: a template, a mask or a name that stands for a credential.
+priv fn Detectors.is_stand_in(all: Detectors, given: [u16], mut m: gateway.regexp.Machine) -> bool fails { gateway.regexp.Exhausted } {
+    let value = trimmed(given)
+    if value.len() > 0 && (value[0] == '\'' || value[0] == '"') { value = value[1..] }
+    if value.len() > 0 && (value[value.len() - 1] == '\'' || value[value.len() - 1] == '"') { value = value[..(value.len() - 1)] }
+    if value.len() == 0 { return true }
+    if all.template.test(value, mut m)? { return true }
+    let is_mask = value.all { unit => unit == 'x' || unit == 'X' || unit == '*' || unit == '.' || unit == '-' || unit == '_' || unit == '0' || gateway.regexp.is_space(unit) }
+    if is_mask || is_made_of_stand_ins(value) { return true }
+    let letters = characters(value)
+    if letters.all({ letter => letter == letters[0] }) { return true }
+    all.constant_name.test(value, mut m)?
+}
+
+/// Whether each of its words is one of [[STAND_INS]] or a number.
+priv fn is_made_of_stand_ins(value: [u16]) -> bool {
+    let word = std.bytes.Bytes.new()
+    let count: u64 = 0
+    for i in 0..=value.len() {
+        let is_end = i == value.len() || value[i] == '_' || value[i] == '-' || value[i] == '.' || gateway.regexp.is_space(value[i])
+        if !is_end {
+            // The sign for kelvin is the only other unit whose small letter is one of ASCII.
+            let unit = value[i]
+            word.push_byte(if unit == 0x212a { 'k' } else if unit >= 'A' && unit <= 'Z' { (unit + 32).to_u8() } else if unit < 128 { unit.to_u8() } else { 0xff })
+            continue
+        }
+        if word.len() == 0 { continue }
+        let is_number = word.view_of().all { b => b >= '0' && b <= '9' }
+        if !is_number && !STAND_INS.any({ known => std.bytes.eq(word, known) }) { return false }
+        word.clear()
+        count += 1
+    }
+    count > 0
+}
+
+/// `trim`.
+fn trimmed(text: [u16]) -> [u16] {
+    let from: u64 = 0
+    let to = text.len()
+    while from < to && gateway.regexp.is_space(text[from]) { from += 1 }
+    while to > from && gateway.regexp.is_space(text[to - 1]) { to -= 1 }
+    text[from..to]
+}

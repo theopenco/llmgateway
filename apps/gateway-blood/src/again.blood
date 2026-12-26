@@ -1,0 +1,110 @@
+/// `JSON.stringify(JSON.parse(text))` for a text that somebody sent inside of JSON, like the arguments of a tool call.
+/// Nobody has looked at it before, so it may hold half characters and nest as deep as it is long.
+namespace gateway.again
+
+/// What a text turned out to be.
+@derive(Copy, Eq)
+pub enum Found { Object, Other }
+
+/// Appends what `text` says. Halves of characters in it may be there as stand-ins already.
+pub fn push(mut out: std.bytes.Bytes, text: [u8]) -> Found fails { std.json.Bad } {
+    let from = out.len()
+    let easy = try std.json.Doc.parse_bytes_with(text, gateway.completion.STRICT)
+    if easy is .Ok(doc) {
+        gateway.completion.push_value(mut out, doc.root())
+        return found_in(doc.root())
+    }
+    let real = std.bytes.Bytes.with_capacity(text.len())
+    real.push_bytes(text)
+    if gateway.halves.has_stand_ins(text) { gateway.halves.unmark(mut real, 0) }
+    let marked = gateway.halves.mark(real)
+    let doc = std.json.Doc.parse_bytes_with(marked, std.json.ParseOptions { max_depth: marked.len(), surrogates: .Replace })?
+    push_deep(mut out, doc.root())
+    gateway.value.settle(mut out, from)
+    found_in(doc.root())
+}
+
+priv fn found_in(node: std.json.DocNode) -> Found { if node.is_object() { .Object } else { .Other } }
+
+/// A list or an object that is being written.
+priv struct Frame {
+    is_object: bool,
+    /// The keys of an object, in the order JavaScript has them.
+    keys: Vec<str> = [],
+    values: Vec<std.json.DocNode> = [],
+    at: u64 = 0,
+}
+
+/// Goes down without a call for each level, which a long text could run out of stack with.
+priv fn push_deep(mut out: std.bytes.Bytes, root: std.json.DocNode) {
+    let open: Vec<Frame> = []
+    let next = root
+    loop {
+        if next.is_object() || next.is_array() {
+            out.push_byte(if next.is_object() { '{' } else { '[' })
+            open.push(open_frame(next))
+        } else {
+            gateway.completion.push_value(mut out, next)
+        }
+        while open.len() > 0 && open[open.len() - 1].at == open[open.len() - 1].values.len() {
+            out.push_byte(if open[open.len() - 1].is_object { '}' } else { ']' })
+            open.truncate(open.len() - 1)
+        }
+        if open.len() == 0 { return }
+        let last = open.len() - 1
+        let at = open[last].at
+        open[last].at += 1
+        if open[last].is_object {
+            let first = at == 0
+            gateway.completion.push_key(mut out, open[last].keys[at], mut first)
+        } else if at > 0 {
+            out.push_byte(',')
+        }
+        next = open[last].values[at]
+    }
+}
+
+priv fn open_frame(node: std.json.DocNode) -> Frame from { node } {
+    let values: Vec<std.json.DocNode> = Vec.with_capacity(node.len())
+    if node.is_array() {
+        let items = node.elems()
+        while items.next(node) is .Some(item) { values.push(item) }
+        return Frame { is_object: false, values: move values }
+    }
+    let keys: Vec<str> = Vec.with_capacity(node.len())
+    let fields = node.fields()
+    while fields.next(node) is .Some(field) {
+        keys.push(field.key_str())
+        values.push(field.value)
+    }
+    if gateway.completion.is_ordered(node) { return Frame { is_object: true, keys: move keys, values: move values } }
+    let sorted_keys: Vec<str> = []
+    let sorted: Vec<std.json.DocNode> = []
+    for (place, last) in order_of(keys) {
+        sorted_keys.push(keys[place].clone())
+        sorted.push(values[last].clone())
+    }
+    Frame { is_object: true, keys: move sorted_keys, values: move sorted }
+}
+
+/// For every key once where it came first and where it came last. Numbers go first, from the smallest.
+priv fn order_of(keys: Vec<str>) -> Vec<(u64, u64)> {
+    let by_name: Vec<u64> = []
+    for at in 0..keys.len() { by_name.push(at) }
+    by_name.sort_by { a, b => if keys[a] == keys[b] { a.cmp(b) } else { keys[a].cmp(keys[b]) } }
+    let numbered: Vec<(u64, u64, u64)> = []
+    let named: Vec<(u64, u64)> = []
+    let at: u64 = 0
+    while at < by_name.len() {
+        let place = by_name[at]
+        while at + 1 < by_name.len() && keys[by_name[at + 1]] == keys[place] { at += 1 }
+        if gateway.value.array_index(keys[place]) is .Some(index) { numbered.push((index, place, by_name[at])) } else { named.push((place, by_name[at])) }
+        at += 1
+    }
+    numbered.sort_by { a, b => a.0.cmp(b.0) }
+    named.sort_by { a, b => a.0.cmp(b.0) }
+    let order: Vec<(u64, u64)> = []
+    for (_, place, last) in numbered { order.push((place, last)) }
+    for pair in named { order.push(pair) }
+    order
+}

@@ -1,0 +1,956 @@
+/// The desk: threads that serve requests with straight-line code that blocks, one request per thread. The reactor
+/// keeps the plain chats and hands every other client over with its socket, see [[gateway.paths]]. This file has the
+/// threads and what they share; `desk_data` has Redis and Postgres, `desk_fetch` calls to others, `desk_call` the
+/// request and its answer.
+namespace gateway.desk
+
+/// Everything outside the memory of the process that a handler may use. Handlers and helpers name only this. The
+/// environment is not part of it: settings are read once, into [[gateway.config.Config]].
+pub bundle Host = {
+    std.sys.SystemFs, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live,
+    std.sys.Random.Live, std.sys.TlsRoots.Live, std.sys.SystemStdio,
+    Sockets, gateway.threads.System,
+}
+
+@repr(C) @derive(Copy)
+priv struct Pair { mine: i32, theirs: i32 }
+
+shareable extern service Sockets {
+    fn pair(domain: i32, kind: i32, protocol: i32, mut fds: Pair) -> i32 = "socketpair"
+    fn set(fd: i32, level: i32, name: i32, mut value: Setting, size: u32) -> i32 = "setsockopt"
+}
+
+@repr(C) @derive(Copy)
+priv struct Setting { value: i32 }
+
+/// [[gateway.net.probe]] for a socket of the desk.
+priv fn probe(fd: i32) needs { Host } {
+    for (level, name, value) in gateway.net.probing() {
+        let setting = Setting { value }
+        let _ = Sockets.set(fd, level, name, mut setting, 4)
+    }
+}
+
+/// Two sockets that are connected to each other, both without blocking.
+priv fn socket_pair() -> Option<Pair> needs { Host } {
+    let fds = Pair { mine: -1, theirs: -1 }
+    // `AF_UNIX`, `SOCK_STREAM`
+    if Sockets.pair(1, 1, 0, mut fds) != 0 { return .None }
+    for fd in [fds.mine, fds.theirs] {
+        let socket = std.os.from_raw(fd)
+        let _ = try std.sys.Net.set_nonblocking(socket, true)
+        let _ = std.os.into_raw(move socket)
+    }
+    .Some(fds)
+}
+
+/// Redis or Postgres could not answer. What the client is told depends on [[Trouble]].
+pub struct Unavailable {}
+
+/// Why Postgres or Redis could not answer the last time, as far as `onError` of app.ts tells such errors apart.
+@derive(Copy, Eq)
+pub enum Trouble {
+    /// Postgres has failed so often that nobody asks it for a while, `DbCircuitOpenError`: 503.
+    Resting,
+    /// The connection to Postgres was reset, which TypeScript takes for one to a provider: 502.
+    Reset,
+    /// 500.
+    Other,
+}
+
+/// Postgres refused a statement. `code` is the SQLSTATE.
+pub struct Rejected {
+    pub code: str,
+    pub message: str,
+}
+
+/// The client is gone, or nobody wants the errand any more. A handler lets this pass up.
+pub struct Left {}
+
+/// How many threads there are for requests, for errands and for work after an answer. Each kind has its own, so that
+/// long requests never keep a chat waiting for its errand.
+@derive(Copy)
+pub struct Threads {
+    pub requests: u64,
+    pub errands: u64,
+    pub later: u64,
+    /// For what realtime sessions ask, see [[gateway.realtime_loop]], and how many loops run those. Loops have no seat.
+    pub sessions: u64 = 0,
+    pub loops: u64 = 0,
+}
+
+/// The last two seats are those of the warden, see `desk_warden`, and of the ferry, see [[pass_on]].
+pub fn Threads.all(t: Threads) -> u64 { t.requests + t.errands + t.sessions + t.later + 2 }
+
+pub fn Threads.warden(t: Threads) -> u64 { t.all() - 2 }
+
+pub fn Threads.ferry(t: Threads) -> u64 { t.all() - 1 }
+
+/// A client the reactor gives away: the socket and what was read from it.
+pub struct Visit {
+    pub reactor: u64,
+    pub fd: i32,
+    pub rx: std.bytes.Bytes,
+    /// When the reactor began to wait for its request.
+    pub since_ns: u64,
+    /// It has been told to go on with its body.
+    pub is_continued: bool = false,
+    /// The rest of the body of a chat will not come, or is none. Only the log hears of it.
+    pub is_left: bool = false,
+}
+
+/// What a thread has to give back when a trap ends its request.
+priv struct Held {
+    client: i32 = -1,
+    reactor: u64 = 0,
+    /// The client has been sent something, so nothing else can be said to it.
+    is_answered: bool = false,
+    is_counted: bool = false,
+    /// The commands that give its organization back the slots it has, see [[take_slot]].
+    slots: Vec<Vec<str>> = [],
+    /// Sockets of its own, to providers and to Redis, and the TLS sessions that own such sockets.
+    sockets: Vec<i32> = [],
+    sessions: Vec<u64> = [],
+    /// The cached read other threads wait for, see [[rows]].
+    asking: Option<str> = .None,
+    transaction: Option<Transaction> = .None,
+    errand: Option<gateway.errands.Slip> = .None,
+    /// The task of another thread it is at, and the batches it has handed out itself, see [[hand_out]].
+    helping: Option<(u64, u64)> = .None,
+    judging: Option<(gateway.safety_cases.Number, gateway.safety.Asker)> = .None,
+    scanning: Option<Scanning> = .None,
+    /// The job whose video it has screened, and how.
+    screening: Option<(str, gateway.safety_plan.Screen)> = .None,
+    batches: Vec<u64> = [],
+    /// What another thread judges for this one, see [[judge_case]], and whether it waits for the verdict.
+    case: Option<(gateway.safety_cases.Number, bool)> = .None,
+    /// Which session waits, and for which of its asks.
+    task: Option<(gateway.realtime_loop.Place, Option<u64>)> = .None,
+    /// How many answers the ferry carries. Their sockets are among those above.
+    passengers: u64 = 0,
+    /// Its client is slow, and whose client that is, see `desk_slow`.
+    slow: Option<str> = .None,
+}
+
+/// A scan nobody but log rows waits for, see [[gateway.media_safety]].
+@derive(Copy)
+priv struct Scanning {
+    case: Option<gateway.safety_cases.Number>,
+    is_drawn: bool,
+    screen: gateway.safety_plan.Screen,
+}
+
+/// An open transaction: its number, and the connection to Postgres it has for itself.
+@derive(Copy)
+pub struct Transaction {
+    id: u64,
+    lane: u64,
+}
+
+/// The place of one thread.
+pub struct Seat {
+    held: std.sync.Mutex<Held>,
+    /// The errand it is at is not wanted any more.
+    is_unwanted: std.sync.Atomic<bool>,
+    /// What it waits with. It stays here so that a trap does not lose it.
+    poll: std.sync.Mutex<Option<std.sys.Poller>>,
+}
+
+priv fn Seat.is_told_off(s: Seat) -> bool { s.is_unwanted.load(.Acquire) }
+
+pub fn Seat.tell_off(s: Seat, on: bool) { s.is_unwanted.store(on, .Release) }
+
+/// An open connection nobody uses.
+@derive(Copy)
+priv struct Spare {
+    fd: i32,
+    session: u64 = 0,
+    until_ns: u64,
+}
+
+/// What all threads change, held for moments only.
+priv struct Common {
+    /// Unused connections to Redis, to the storage Redis, and to providers by [[origin_name]], last used last.
+    cache: Vec<Spare> = [],
+    storage: Vec<Spare> = [],
+    links: Map<str, Vec<Spare>> = Map.new<str, Vec<Spare>>(),
+    addresses: Map<str, Known> = Map.new<str, Known>(),
+    strangers: Strangers = Strangers {},
+    /// The organizations of slow clients, once for each, see `desk_slow`.
+    slow: Vec<str> = [],
+    /// Cached reads in progress and the seats that wait for each, with the number of their question.
+    open: Map<str, Vec<Waiting>> = Map.new<str, Vec<Waiting>>(),
+    mirrored: gateway.reads.Copied = gateway.reads.Copied.new(),
+    /// Realtime sessions on the key of an account that is not verified, see [[World.has_noted]].
+    noted: Map<str, u64> = Map.new<str, u64>(),
+    /// How often Postgres failed in a row, and until when it is not asked.
+    failures: u64 = 0,
+    rests_until_ns: u64 = 0,
+    /// Errands a thread is at, and those that are not wanted any more but still in the queue.
+    errands: Vec<(gateway.errands.Slip, u64)> = [],
+    unwanted: Vec<gateway.errands.Slip> = [],
+    /// Tasks threads do for each other, see [[hand_out]].
+    batches: Map<u64, Batch> = Map.new<u64, Batch>(),
+    batches_made: u64 = 0,
+}
+
+@derive(Copy)
+priv struct Waiting {
+    seat: u64,
+    ask: u64,
+}
+
+priv struct Known {
+    addrs: Vec<std.sys.SocketAddr>,
+    since_ns: u64,
+    turn: u64 = 0,
+}
+
+/// The models and how they are reached, as a reactor has them. Each has its own, because it adds those carriers and
+/// organizations bring, see [[gateway.guests]].
+pub struct Stock {
+    pub catalogue: gateway.catalogue.Catalogue,
+    pub table: gateway.route.Table,
+}
+
+/// What the whole process shares. Its parts are linear, so it ends with [[World.close]].
+pub struct World {
+    pub cfg: gateway.config.Config,
+    pub catalogue: gateway.catalogue.Catalogue,
+    /// For the reactors that have not begun.
+    stocks: std.sync.Mutex<Vec<Stock>>,
+    pub threads: Threads,
+    pub visits: std.sync.Channel<Visit>,
+    /// In boxes, so that threads wait for them with a small stack, see [[World.give]].
+    pub errands: std.sync.Channel<std.Box<gateway.errands.Errand>>,
+    /// Who takes the visits, who takes the errands, and the seats that want a thread, see `desk_crew`.
+    hosts: Crew,
+    runners: Crew,
+    wanted: std.sync.Channel<u64>,
+    pub later: std.sync.Channel<gateway.later.Job>,
+    passages: std.sync.Channel<Passage>,
+    letters: std.sync.Channel<Letter>,
+    /// The streams that wait for others, by the name of their session.
+    harbour: std.sync.Mutex<Harbour>,
+    pub queries: std.sync.Channel<gateway.pg_lane.Query>,
+    pub names: std.sync.Channel<gateway.pg_lane.Lookup>,
+    /// The same for hosts callers have named, see `desk_names`.
+    strange_names: std.sync.Channel<gateway.pg_lane.Lookup>,
+    /// Those of the reactors, then those of the threads.
+    pub boxes: Vec<gateway.pg_lane.Mailbox>,
+    pub seats: Vec<Seat>,
+    pub stop: std.sync.Atomic<bool>,
+    /// See `desk_stop`: since when `stop` is set, and whether clients are not let in any more.
+    asked_ns: std.sync.Atomic<u64>,
+    closing: std.sync.Atomic<bool>,
+    /// The socket clients come to, how many reactors still listen, and how videos are served.
+    pub listener: i32,
+    pub listening: std.sync.Atomic<u64>,
+    pub video: gateway.video_source.Settings,
+    /// Inference requests running anywhere in the process.
+    pub running: std.sync.Atomic<u64>,
+    /// Requests and jobs that are not finished, and the reactors that have something to do. Who hands work on counts it
+    /// before the giver counts its own out, so 0 after the door has closed says that nothing is left anywhere.
+    pub busy: std.sync.Atomic<u64>,
+    /// Responses that run in the background, and the log rows of chats somebody waits for, see `desk_asked.blood`.
+    pub runs: std.sync.Mutex<gateway.respond_background.Board>,
+    hops: std.sync.Mutex<Map<str, Option<Hop>>>,
+    /// The connections to Postgres, the statements of transactions for each, and how many of those there were.
+    pub lanes: gateway.pg_lane.Lanes,
+    pub steps: Vec<std.sync.Channel<gateway.pg_lane.Query>>,
+    transactions: std.sync.Atomic<u64>,
+    /// The socket metrics are read from, or -1, and what has been counted.
+    metrics_door: i32,
+    pub metrics: std.sync.Mutex<gateway.metrics.Registry>,
+    /// Spans and events that wait to be sent, the way to Google, and whether the process is at its last work.
+    pub spans: std.sync.Mutex<gateway.spans.Tray>,
+    pub events: std.sync.Mutex<gateway.posthog.Tray>,
+    teller: std.sync.Mutex<Teller>,
+    is_leaving: std.sync.Atomic<bool>,
+    /// See [[World.is_ready]], and when the next attempt is due.
+    ready: std.sync.Atomic<bool>,
+    attempt_ns: std.sync.Atomic<u64>,
+    /// When the last large body came, see [[World.weigh]].
+    bulk_ns: std.sync.Atomic<u64>,
+    /// See [[World.held_back]].
+    holding: std.sync.Atomic<u64>,
+    /// How many threads have not ended: reactors, those with a seat, and all but the reactors, see `desk_threads`.
+    reacting: std.sync.Atomic<u64>,
+    seated: std.sync.Atomic<u64>,
+    alive: std.sync.Atomic<u64>,
+    /// What requests learn for each other.
+    pub state: gateway.svc_state.State,
+    /// Sessions over WebSockets.
+    pub realtime: gateway.realtime_loop.Hall,
+    authorities: Option<std.sync.Shared<tls.TrustStore>>,
+    common: std.sync.Mutex<Common>,
+    /// The rules of guardrails everybody has, compiled. The tests show that all of them can be.
+    pub guard: Option<gateway.guard.Rules>,
+    /// What tells a developer's words from their agent's, compiled as well.
+    pub session_text: Option<gateway.session_text.Patterns>,
+}
+
+/// What a reactor begins with.
+pub fn World.take_stock(w: World) -> Option<Stock> { w.stocks.with { mut all => (try all.pop()).ok() } }
+
+pub fn World.new(cfg: gateway.config.Config, video: gateway.video_source.Settings, move catalogue: gateway.catalogue.Catalogue, move table: gateway.route.Table, threads: Threads, listener: i32, metrics_door: i32 = -1, move authorities: Option<std.sync.Shared<tls.TrustStore>> = .None) -> World {
+    let boxes: Vec<gateway.pg_lane.Mailbox> = Vec.new_linear<gateway.pg_lane.Mailbox>()
+    for _i in 0..cfg.reactors + threads.all() { boxes.push_linear(gateway.pg_lane.Mailbox.new()) }
+    let seats: Vec<Seat> = Vec.new_linear<Seat>()
+    for _i in 0..threads.all() {
+        seats.push_linear(Seat {
+            held: std.sync.Mutex.new<Held>(Held {}),
+            is_unwanted: std.sync.Atomic.new<bool>(false),
+            poll: std.sync.Mutex.new<Option<std.sys.Poller>>(.None),
+        })
+    }
+    let steps: Vec<std.sync.Channel<gateway.pg_lane.Query>> = Vec.new_linear<std.sync.Channel<gateway.pg_lane.Query>>()
+    for _i in 0..cfg.database.most { steps.push_linear(std.sync.Channel.unbounded<gateway.pg_lane.Query>()) }
+    let shelves = catalogue
+    let stock = Stock { catalogue: shelves.take_reactors_part(), table }
+    let stocks: Vec<Stock> = []
+    for _i in 1..cfg.reactors { stocks.push(stock.clone()) }
+    stocks.push(stock)
+    World {
+        cfg: cfg.clone(),
+        catalogue: shelves,
+        stocks: std.sync.Mutex.new<Vec<Stock>>(stocks),
+        threads,
+        visits: std.sync.Channel.unbounded<Visit>(),
+        errands: std.sync.Channel.unbounded<std.Box<gateway.errands.Errand>>(),
+        hosts: Crew.new(0, threads.requests),
+        runners: Crew.new(threads.requests, threads.errands),
+        wanted: std.sync.Channel.unbounded<u64>(),
+        later: std.sync.Channel.unbounded<gateway.later.Job>(),
+        passages: std.sync.Channel.unbounded<Passage>(),
+        letters: std.sync.Channel.unbounded<Letter>(),
+        harbour: std.sync.Mutex.new<Harbour>(Harbour {}),
+        queries: std.sync.Channel.unbounded<gateway.pg_lane.Query>(),
+        names: std.sync.Channel.unbounded<gateway.pg_lane.Lookup>(),
+        strange_names: std.sync.Channel.unbounded<gateway.pg_lane.Lookup>(),
+        boxes,
+        seats,
+        stop: std.sync.Atomic.new<bool>(false),
+        asked_ns: std.sync.Atomic.new<u64>(0),
+        closing: std.sync.Atomic.new<bool>(false),
+        listener,
+        listening: std.sync.Atomic.new<u64>(cfg.reactors),
+        video: video.clone(),
+        running: std.sync.Atomic.new<u64>(0),
+        busy: std.sync.Atomic.new<u64>(0),
+        runs: std.sync.Mutex.new<gateway.respond_background.Board>(gateway.respond_background.Board {}),
+        hops: std.sync.Mutex.new<Map<str, Option<Hop>>>(Map.new<str, Option<Hop>>()),
+        lanes: gateway.pg_lane.Lanes { open: std.sync.Atomic.new<u64>(0), busy: std.sync.Atomic.new<u64>(0) },
+        steps,
+        transactions: std.sync.Atomic.new<u64>(0),
+        metrics_door,
+        metrics: std.sync.Mutex.new<gateway.metrics.Registry>(gateway.metrics.Registry.new()),
+        spans: std.sync.Mutex.new<gateway.spans.Tray>(gateway.spans.Tray.new()),
+        events: std.sync.Mutex.new<gateway.posthog.Tray>(gateway.posthog.Tray.new()),
+        teller: std.sync.Mutex.new<Teller>(Teller {}),
+        is_leaving: std.sync.Atomic.new<bool>(false),
+        ready: std.sync.Atomic.new<bool>(false),
+        attempt_ns: std.sync.Atomic.new<u64>(0),
+        bulk_ns: std.sync.Atomic.new<u64>(0),
+        holding: std.sync.Atomic.new<u64>(0),
+        reacting: std.sync.Atomic.new<u64>(0),
+        seated: std.sync.Atomic.new<u64>(0),
+        alive: std.sync.Atomic.new<u64>(0),
+        state: gateway.svc_state.State.new(),
+        realtime: gateway.realtime_loop.Hall.new(threads.loops),
+        authorities,
+        common: std.sync.Mutex.new<Common>(Common {}),
+        guard: (try gateway.guard.Rules.new()).ok(),
+        session_text: (try gateway.session_text.Patterns.new()).ok(),
+    }
+}
+
+/// The certificate authorities servers are judged by. The process has them before it takes any request, only a test may not.
+pub fn World.trusted(w: World) -> Option<std.sync.Shared<tls.TrustStore>> { if w.authorities is .Some(store) { .Some(store.share()) } else { .None } }
+
+/// Lets go of the world, and whoever is last closes it. A function of its own, because that takes much of the stack, and a
+/// thread keeps for good whatever its stack has once reached.
+@inline(never)
+priv fn part_from(move world: std.sync.Shared<World>) { std.sync.Shared.release_with(move world) { move w => w.close() } }
+
+pub fn World.close(move w: World) {
+    let World { stocks, visits, errands, wanted, later, passages, letters, harbour, queries, names, strange_names, boxes, seats, state, realtime, authorities, common, metrics, spans, events, teller, steps, runs, hops, .. } = move w
+    let _ = std.sync.Mutex.into_inner(move stocks)
+    visits.release()
+    errands.release()
+    wanted.release()
+    later.release()
+    passages.release()
+    letters.release()
+    let _ = std.sync.Mutex.into_inner(move harbour)
+    queries.release()
+    names.release()
+    strange_names.release()
+    Vec.drain_with<gateway.pg_lane.Mailbox>(move boxes) { move m => m.close() }
+    Vec.drain_with<std.sync.Channel<gateway.pg_lane.Query>>(move steps) { move lane => lane.release() }
+    Vec.drain_with<Seat>(move seats) { move seat =>
+        let Seat { held, poll, .. } = move seat
+        let _ = std.sync.Mutex.into_inner(move held)
+        let _ = std.sync.Mutex.into_inner(move poll)
+    }
+    if move authorities is .Some(store) { store.release() }
+    let _ = std.sync.Mutex.into_inner(move common)
+    let _ = std.sync.Mutex.into_inner(move runs)
+    let _ = std.sync.Mutex.into_inner(move hops)
+    let _ = std.sync.Mutex.into_inner(move metrics)
+    let _ = std.sync.Mutex.into_inner(move spans)
+    let _ = std.sync.Mutex.into_inner(move events)
+    let _ = std.sync.Mutex.into_inner(move teller)
+    state.close()
+    realtime.close()
+}
+
+/// Counts work the process does not end before.
+pub fn World.begin(w: World) { let _ = w.busy.fetch_add(1, .AcqRel) }
+
+pub fn World.end(w: World) { let _ = w.busy.fetch_sub(1, .AcqRel) }
+
+/// Counts an inference request in and says how many there were already.
+pub fn World.count_in(w: World) -> u64 { w.running.fetch_add(1, .AcqRel) }
+
+pub fn World.count_out(w: World) { let _ = w.running.fetch_sub(1, .AcqRel) }
+
+/// Lets every thread end once its queue is empty.
+pub fn World.finish(w: World) {
+    w.visits.close()
+    w.errands.close()
+    w.wanted.close()
+    w.later.close()
+    w.passages.close()
+    w.realtime.tasks.close()
+    w.seats[w.threads.warden()].tell_off(true)
+    for seat in [w.threads.warden(), w.threads.ferry()] { w.boxes[w.cfg.reactors + seat].ring() }
+}
+
+/// What one thread works with. It belongs to that thread and lasts from request to request.
+pub struct Desk {
+    pub world: view World,
+    pub cfg: view gateway.config.Config,
+    pub catalogue: view gateway.catalogue.Catalogue,
+    pub seat: u64,
+    pub entropy: gateway.ids.Entropy = gateway.ids.Entropy.new(),
+    pub date: gateway.ids.HttpDate = gateway.ids.HttpDate.new(),
+    /// The turns the request at hand has taken among the platform's keys.
+    pub turns: gateway.credentials.Turns = gateway.credentials.Turns {},
+    /// The batch whose tasks share what they read, see [[hand_out]]. A task that wants to know how things are now, not when
+    /// all of them began, sets it to none.
+    pub sharing: Option<Sharing> = .None,
+    /// The trace of the request at hand, or one without an id.
+    pub trace: gateway.trace.Trace = gateway.trace.Trace { id: "", is_sampled: false },
+    /// What it asks for now leaves no spans.
+    is_unseen: bool = false,
+    /// Why the last thing to fail with [[Unavailable]] did.
+    trouble: Trouble = .Other,
+    /// Numbers its questions to lanes and threads, so that a late answer is not taken for the next one.
+    asks: u64 = 0,
+    /// The question [[ask_sql]] has left open, and its answer if that came while something else was waited for.
+    open_question: u64 = 0,
+    early: Option<gateway.pg_lane.Done> = .None,
+    /// The client of the request at hand, or none.
+    client: Client = Client {},
+    /// Whether waits that go on without the client look out for it all the same: what its request holds is given back when
+    /// it leaves, however long the handler goes on.
+    hears_client: bool = false,
+    /// The handler goes on without its client: no wait ends because the client is gone.
+    pub outlives_client: bool = false,
+    transaction: Option<Transaction> = .None,
+    /// Until when what is asked has to be there, or 0, see [[hurry]].
+    due_ns: u64 = 0,
+    /// When the caller of an inner request stops waiting for it, or 0, see [[within]].
+    leaves_ns: u64 = 0,
+}
+
+/// The socket of a client.
+priv struct Client {
+    fd: i32 = -1,
+    /// This thread asks itself: the answer stays in `tx`.
+    is_inner: bool = false,
+    reactor: u64 = 0,
+    rx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    tx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    is_gone: bool = false,
+    /// See [[Visit]]. For the first request only.
+    since_ns: u64 = 0,
+    is_continued: bool = false,
+    /// Whose request it is, as soon as that is known, how long it has kept this thread waiting, and whether it has a place
+    /// for that, see `desk_slow`.
+    organization: str = "",
+    waited_ns: u64 = 0,
+    is_slow: bool = false,
+}
+
+pub fn now_ns(d: Desk) -> u64 needs { Host } { std.sys.Clock.now() }
+
+/// The time of day in milliseconds, `Date.now()`.
+pub fn now_ms(d: Desk) -> i64 needs { Host } { std.sys.Clock.wall().ns / 1_000_000 }
+
+/// `shortid(n)`.
+pub fn short_id(mut d: Desk, n: u64 = 20) -> str needs { Host } { gateway.ids.short_id(mut d.entropy, n) }
+
+/// Writes a line to the process log about the request at hand.
+pub fn tell(d: Desk, line: gateway.journal.Line) needs { Host } {
+    let out = std.bytes.Bytes.with_capacity(512)
+    line.push(mut out, d.cfg.journal, .Some(d.trace), now_ms(d))
+    if !out.is_empty() { let _ = try std.sys.Stdio.write_out(out) }
+}
+
+/// The same for a warning that is only words.
+pub fn note(d: Desk, line: str) needs { Host } { tell(d, gateway.journal.warn(line)) }
+
+/// Why a step failed that needed Redis, for the process log.
+pub const REDIS_AWAY: str = "Redis does not answer"
+
+/// What `app.onError` makes of an error nobody expected: a line in the process log that says `why`, and an answer that does not.
+pub fn unexpected(d: Desk, why: str) -> gateway.auth.Refusal needs { Host } {
+    tell(d, gateway.journal.error("Unhandled error").cause(why))
+    gateway.auth.Refusal { is_told: true, ..gateway.refuse.unexpected() }
+}
+
+// Threads
+
+/// What a thread does.
+@derive(Copy)
+pub enum Place {
+    /// It serves requests, errands or work after an answer, by the number of its seat.
+    Seat(u64),
+    /// It starts more of those, see `desk_crew`.
+    Recruiter,
+    Reactor(u64),
+    /// One connection to Postgres.
+    Lane(u64),
+    /// It asks DNS, for us or for names callers have chosen.
+    Names,
+    StrangeNames,
+    /// It runs realtime sessions.
+    Loop(u64),
+}
+
+/// The value a thread carries over the boundary at which a trap stops.
+pub struct Chair {
+    world: std.sync.Shared<World>,
+    place: Place,
+    /// This is a build in which a trap ends only a request, see [[Shelter]].
+    is_guarded: bool = false,
+}
+
+priv const CHAIR: std.hot.BoxKey<Chair> = std.hot.box_key<Chair>();
+
+/// Runs the work of a thread. `false` says that a trap ended it.
+pub shareable service Shelter {
+    fn sit(chair: u64) -> bool
+    /// What the trap was and where, right after it on the same thread.
+    fn told() -> str
+}
+
+/// For builds that are a program: there a trap ends the process.
+pub layer Shelter.Direct: Shelter needs { Host, std.os.Libc } {
+    fn sit(chair: u64) -> bool {
+        sit(chair)
+        true
+    }
+    fn told() -> str { "" }
+}
+
+/// For builds that are a library, see `build.sh`: the call goes out through C and comes back in through an exported
+/// function, and there a trap ends only that call.
+pub layer Shelter.Library: Shelter needs { Entry } {
+    // Asking where the function is keeps it in builds that are a program and never call it.
+    fn sit(chair: u64) -> bool { !Entry.place().is_null() && Entry.sit(chair) == 1 }
+    fn told() -> str {
+        let room: [u8; 1024] = [0; 1024]
+        let length = std.num.min(Entry.told(mut room).to_u64(), 1024)
+        std.text.from_utf8_lossy(room[..length])
+    }
+}
+
+shareable extern service Entry {
+    fn sit(chair: u64) -> u8 = "gateway_desk_sit";
+    @c_symbol("gateway_desk_sit") fn place() -> std.ffi.CFn<u64>;
+    fn told(mut into: [u8]) -> std.ffi.CSize = "gateway_trap_text";
+}
+
+@c_fn("gateway_desk_sit")
+pub fn sit_guarded(chair: u64) -> u8 {
+    provide { Host, std.os.Libc } { sit(chair) }
+    1
+}
+
+/// The life of a thread: it works until the process ends. After a trap one with a seat starts over. The others hold what
+/// many requests need, so the process ends, and whoever watches it starts another.
+pub fn occupy(world: std.sync.Shared<World>, place: Place) needs { Host, std.os.Libc, Shelter } {
+    loop {
+        let chair = Chair { world: world.share(), place }
+        match move std.hot.try_box_new<Chair>(move chair) {
+            .Ok(handle) => {
+                let is_done = Shelter.sit(handle)
+                if is_done {
+                    if std.hot.try_box_into_inner<Chair>(handle) is .Some(left) {
+                        let Chair { world: held, .. } = move left
+                        part_from(move held)
+                    }
+                    return
+                }
+                let what = Shelter.told()
+                if place is .Seat(seat) {
+                    std.sync.Shared.with(world) { w =>
+                        gateway.journal.write(w.cfg.journal, gateway.journal.error("Unhandled error").cause(what, "Trap"))
+                        recover(w, seat)
+                    }
+                } else {
+                    std.sync.Shared.with(world) { w => gateway.journal.write(w.cfg.journal, gateway.journal.error("Uncaught exception").cause(what, "Trap")) }
+                    std.os.exit(TRAPPED_STATUS)
+                }
+            },
+            .Err(left) => {
+                let Chair { world: held, .. } = move left
+                part_from(move held)
+                std.sys.Clock.sleep(std.time.millis(100))
+            },
+        }
+    }
+}
+
+/// The status Blood gives a program that ends at a trap.
+priv const TRAPPED_STATUS: u8 = 101
+
+priv fn sit(chair: u64) needs { Host, std.os.Libc } {
+    let _ = std.hot.try_with_box<Chair, ()>(chair) { at =>
+        std.sync.Shared.with(at.world) { w =>
+            match at.place {
+                .Seat(seat) => work(w, seat),
+                .Reactor(id) => gateway.react(id, w),
+                .Lane(n) => gateway.pg_lane.work(w, n),
+                .Names => gateway.pg_lane.look_up(w.names, w.boxes),
+                .StrangeNames => look_up_strangers(w),
+                .Loop(id) => gateway.realtime_kinds.run(w, id),
+                // Needs the world itself, see [[live]].
+                .Recruiter => {},
+            }
+        }
+    }
+}
+
+/// The desk of the thread at `seat`, which nobody else may use. None when the system has no event queue left.
+pub fn Desk.open(w: World, seat: u64) -> Option<Desk> from { w } needs { Host } {
+    let has_poll = w.seats[seat].poll.with { mut slot => slot is .Some(_) }
+    if !has_poll {
+        let opened = try std.sys.Poll.open()
+        let .Ok(poll) = opened else { return .None }
+        if (try std.sys.Poller.waker(mut poll, gateway.net.token(gateway.net.WAKE, 0, 0))) is .Ok(bell) { w.boxes[w.cfg.reactors + seat].listen(move bell) }
+        let next: Option<std.sys.Poller> = .Some(poll)
+        w.seats[seat].poll.with { mut slot => std.mem.swap(mut slot, mut next) }
+    }
+    .Some(Desk { world: w, cfg: w.cfg, catalogue: w.catalogue, seat })
+}
+
+/// What takes much of the stack is in functions of its own, see [[part_from]].
+priv fn work(w: World, seat: u64) needs { Host } {
+    let .Some(d) = Desk.open(w, seat) else {
+        gateway.journal.write(w.cfg.journal, gateway.journal.error("cannot open an event queue for a thread"))
+        return
+    }
+    if seat < w.threads.requests {
+        loop {
+            w.hosts.wait()
+            let visit: Visit = w.visits.recv() catch { std.sync.ChannelClosed {} => break }
+            serve(mut d, visit)
+            clean_up(mut d)
+        }
+    } else if seat < w.threads.requests + w.threads.errands {
+        loop {
+            w.runners.wait()
+            let boxed: std.Box<gateway.errands.Errand> = w.errands.recv() catch { std.sync.ChannelClosed {} => break }
+            go_on_errand(mut d, move boxed)
+            clean_up(mut d)
+        }
+    } else if seat < w.threads.requests + w.threads.errands + w.threads.sessions {
+        help_sessions(mut d, w)
+    } else if seat == w.threads.ferry() {
+        ferry(mut d)
+    } else if seat == w.threads.warden() {
+        watch_over(mut d)
+    } else {
+        loop {
+            let job: gateway.later.Job = w.later.recv() catch { std.sync.ChannelClosed {} => break }
+            gateway.later.run(mut d, move job)
+            clean_up(mut d)
+            w.end()
+        }
+    }
+}
+
+@inline(never)
+priv fn go_on_errand(mut d: Desk, move boxed: std.Box<gateway.errands.Errand>) needs { Host } {
+    let errand = boxed.take()
+    match errand.job {
+        .Help { batch } => help(mut d, batch),
+        .Judge(ask) => judge(mut d, ask),
+        .ScanAside { ask, case } => scan_aside(mut d, ask, case),
+        .ScreenVideo { look, is_aside } => screen_video(mut d, look, is_aside),
+        _ => run_errand(mut d, move errand),
+    }
+}
+
+@inline(never)
+priv fn help_sessions(mut d: Desk, w: World) needs { Host } {
+    loop {
+        let task: gateway.realtime_loop.Task = w.realtime.tasks.recv() catch { std.sync.ChannelClosed {} => break }
+        let (place, ask) = (task.place, task.ask)
+        hold(d) { mut h => h.task = .Some((place, ask)) }
+        let (answer, link) = gateway.realtime_tasks.run(mut d, task)
+        hold(d) { mut h => h.task = .None }
+        clean_up(mut d)
+        w.realtime.answer(place, ask, answer, link)
+    }
+}
+
+/// Gives back what a request left behind: responses nobody read to the end, a transaction nobody finished.
+priv fn clean_up(mut d: Desk) needs { Host } {
+    if d.transaction is .Some(_) { roll_back(mut d) }
+    d.client = Client {}
+    d.leaves_ns = 0
+    d.trace = gateway.trace.Trace { id: "", is_sampled: false }
+    d.turns = gateway.credentials.Turns {}
+    d.sharing = .None
+    let held = d.world.seats[d.seat].held.with { mut h => std.mem.replace(mut h, Held {}) }
+    let_go(d.world, held)
+}
+
+/// Also what others still do for it: a verdict or a task nobody waits for ends.
+priv fn let_go(w: World, held: Held) needs { Host } {
+    for batch in held.batches { put_away(w, batch) }
+    if held.case is .Some((case, waits)) { end_case(w, case, waits) }
+    if held.slow is .Some(whose) { w.end_slow(whose) }
+    for session in held.sessions { gateway.secure.close(session) }
+    for fd in held.sockets { gateway.net.close(fd) }
+}
+
+/// Ends what the thread at `seat` was doing when a trap stopped it. Its client hears of it if it has heard nothing yet.
+priv fn recover(w: World, seat: u64) needs { Host } {
+    let held = w.seats[seat].held.with { mut h => std.mem.replace(mut h, Held {}) }
+    if held.client >= 0 {
+        if !held.is_answered {
+            let answer = std.bytes.Bytes.new()
+            answer.push_str("HTTP/1.1 500 Internal Server Error\r\ncontent-type: application/json\r\nContent-Length: ${TRAPPED.len()}\r\nConnection: close\r\n\r\n$TRAPPED")
+            let _ = gateway.net.write(held.client, answer, 0)
+        }
+        gateway.net.close(held.client)
+    }
+    let_go(w, held)
+    gateway.respond_background.take_over(w, seat)
+    if held.is_counted { w.count_out() }
+    if !held.slots.is_empty() {
+        w.begin()
+        let _ = w.later.send(.Redis(held.slots.clone()))
+    }
+    if held.transaction is .Some(open) { w.take_back(open) }
+    if held.asking is .Some(key) { answer_waiting(w, key, .None) }
+    if held.helping is .Some((batch, at)) {
+        end_task(w, seat, batch, at, .Some(.Lost))
+        return
+    }
+    if held.judging is .Some((case, asker)) {
+        give_up_case(w, case, asker)
+        return
+    }
+    if held.scanning is .Some(scan) {
+        end_scan(w, scan.case, scan.is_drawn, gateway.media_safety.broken(scan.screen))
+        return
+    }
+    if held.screening is .Some((id, screen)) { settle_video(w, id, gateway.videos_screen.verdict_of(gateway.media_safety.broken(screen))) }
+    if seat == w.threads.ferry() { for _i in 0..held.passengers { w.end() } }
+    if seat == w.threads.ferry() || seat == w.threads.warden() { return }
+    if held.task is .Some((place, ask)) {
+        w.realtime.answer(place, ask, .Failed { message: "Internal Server Error" })
+    } else if held.errand is .Some(slip) {
+        end_errand(w, slip, .Failed("Internal Server Error"))
+    } else {
+        w.end()
+    }
+}
+
+priv const TRAPPED: str = "{\"error\":{\"message\":\"Internal Server Error\",\"type\":\"api_error\",\"param\":null,\"code\":null}}"
+
+/// Changes what this thread would have to give back.
+priv fn hold(d: Desk, change: (mut Held) -> () from { change }) { d.world.seats[d.seat].held.with { mut h => change(mut h) } }
+
+// Waiting
+
+/// Why a wait ended.
+@derive(Copy, Eq)
+pub enum Woken {
+    Ready,
+    Late,
+    /// The client is gone, or the errand is not wanted any more.
+    Unwanted,
+}
+
+/// What a client may send behind the request that is being answered before nobody listens to it for a while.
+priv const MOST_AHEAD: u64 = 262_144
+
+/// Waits until `fd` can be read, or written if `writes`. While it waits it hears when the client leaves. With `is_rung` it
+/// also ends when another thread rings, maybe for something else.
+priv fn wait_for(mut d: Desk, fd: i32, writes: bool, until_ns: u64, heeds_client: bool, is_rung: bool = false) -> Woken needs { Host } {
+    let taken: Option<std.sys.Poller> = d.world.seats[d.seat].poll.with { mut slot => std.mem.replace(mut slot, .None) }
+    let .Some(poll) = taken else { return .Late }
+    let woken = wait_with(mut d, mut poll, fd, writes, until_ns, heeds_client, is_rung)
+    let back: Option<std.sys.Poller> = .Some(poll)
+    d.world.seats[d.seat].poll.with { mut slot => std.mem.swap(mut slot, mut back) }
+    woken
+}
+
+priv fn wait_with(mut d: Desk, mut poll: std.sys.Poller, fd: i32, writes: bool, until_ns: u64, heeds_client: bool, is_rung: bool) -> Woken needs { Host } {
+    let own = gateway.net.token(gateway.net.LINK, 0, 0)
+    let theirs = gateway.net.token(gateway.net.CLIENT, 0, 0)
+    let heard = (heeds_client || d.hears_client) && d.client.fd >= 0 && d.client.fd != fd && !d.client.is_gone && d.client.rx.len() < MOST_AHEAD
+    if fd >= 0 && !gateway.net.watch(mut poll, fd, own, if writes { gateway.net.writes() } else { gateway.net.reads() }, false) { return .Ready }
+    if heard { let _ = gateway.net.watch(mut poll, d.client.fd, theirs, gateway.net.reads(), false) }
+    let events: Vec<std.sys.PollEvent> = []
+    let woken: Woken = loop {
+        if heeds_client && is_unwanted(d) { break .Unwanted }
+        let now = std.sys.Clock.now()
+        if now >= until_ns { break .Late }
+        events.clear()
+        let rest = std.num.min(until_ns - now, LONGEST_NS)
+        if heeds_client && d.leaves_ns > 0 { rest = std.num.min(rest, std.num.max(d.leaves_ns, now) - now) }
+        let _ = std.sys.Poll.wait(mut poll, mut events, .Some(rest)) catch { std.sys.IoError { .. } => 0 }
+        let is_ready = false
+        for ev in events {
+            let kind = gateway.net.kind_of(ev.token.raw)
+            if kind == gateway.net.LINK || is_rung && kind == gateway.net.WAKE { is_ready = true }
+            if kind == gateway.net.CLIENT { listen_to_client(mut d) }
+        }
+        // A closed socket would wake this wait without end.
+        if heard && d.client.is_gone {
+            gateway.net.unwatch(mut poll, d.client.fd)
+            heard = false
+        }
+        if is_ready { break .Ready }
+    }
+    if fd >= 0 { gateway.net.unwatch(mut poll, fd) }
+    if heard { gateway.net.unwatch(mut poll, d.client.fd) }
+    woken
+}
+
+priv const LONGEST_NS: u64 = 60_000_000_000
+
+/// Reads what the client sends while it is being answered. Node.js takes one that stops sending for one that is gone.
+priv fn listen_to_client(mut d: Desk) needs { Host } {
+    match gateway.net.read(d.client.fd, mut d.client.rx, gateway.net.READ_BYTES) {
+        .Moved(_) | .Blocked => {},
+        _ => lose_client(mut d, true),
+    }
+}
+
+/// The client is gone. TypeScript gives back what its request held at that moment, though its handler may go on. While
+/// this thread waits for something else, another one has to do that.
+priv fn lose_client(mut d: Desk, is_waiting: bool) needs { Host } {
+    if d.client.is_gone { return }
+    d.client.is_gone = true
+    give_back(mut d, !is_waiting)
+}
+
+priv fn is_unwanted(d: Desk) -> bool needs { Host } {
+    d.client.is_gone && !d.outlives_client || d.world.seats[d.seat].is_told_off() || (d.leaves_ns > 0 && std.sys.Clock.now() >= d.leaves_ns)
+}
+
+/// Whether the client is gone, or the errand is not wanted any more. Looks at the socket, so it is true at once.
+pub fn has_left(mut d: Desk) -> bool needs { Host } {
+    if d.client.fd >= 0 && !d.client.is_gone && d.client.rx.len() < MOST_AHEAD { listen_to_client(mut d) }
+    is_unwanted(d)
+}
+
+/// Fails if [[has_left]].
+pub fn go_on(mut d: Desk) needs { Host } fails { Left } { if has_left(mut d) { fail Left {} } }
+
+/// Sleeps, but not longer than the client stays.
+pub fn pause(mut d: Desk, ms: u64) needs { Host } fails { Left } {
+    if wait_for(mut d, -1, false, std.sys.Clock.now() + ms * 1_000_000, true) is .Unwanted { fail Left {} }
+}
+
+/// Takes the answer to question `ask` from this thread's mailbox. Answers to older questions came too late.
+priv fn hear(mut d: Desk, ask: u64, until_ns: u64) -> Option<gateway.pg_lane.Done> needs { Host } {
+    let mine = d.world.cfg.reactors + d.seat
+    if ask == d.open_question {
+        d.open_question = 0
+        if std.mem.take(mut d.early) is .Some(done) { return .Some(done) }
+    }
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= until_ns { return .None }
+        match move d.world.boxes[mine].done.recv_timeout(until_ns - now) {
+            .Ok(done) => if done.ask() == ask {
+                return .Some(done)
+            } else if d.open_question != 0 && done.ask() == d.open_question {
+                d.early = .Some(done)
+            },
+            .Err(_) => return .None,
+        }
+    }
+}
+
+priv fn next_ask(mut d: Desk) -> u64 {
+    d.asks += 1
+    d.asks
+}
+
+// Work for later
+
+/// Leaves `job` to another thread. It goes on after the answer, and the process does not end before it.
+pub fn later(d: Desk, move job: gateway.later.Job) {
+    d.world.begin()
+    let _ = d.world.later.send(move job)
+}
+
+// Errands
+
+priv fn run_errand(mut d: Desk, move errand: gateway.errands.Errand) needs { Host } {
+    let slip = errand.slip
+    let seat = d.seat
+    d.world.seats[seat].tell_off(false)
+    let is_wanted = d.world.common.with { mut c =>
+        let recalled = c.unwanted.find_index { old => old.is_same_flight(slip) }
+        if recalled is .Some(at) { let _ = try c.unwanted.swap_remove(at) } else { c.errands.push((slip, seat)) }
+        recalled is .None
+    }
+    if !is_wanted { return }
+    hold(d) { mut h => h.errand = .Some(slip) }
+    let outcome: gateway.errands.Outcome = gateway.errands.run(mut d, move errand.job) catch { Left {} => .Unwanted }
+    hold(d) { mut h => h.errand = .None }
+    end_errand(d.world, slip, outcome)
+}
+
+priv fn end_errand(w: World, slip: gateway.errands.Slip, move outcome: gateway.errands.Outcome) {
+    w.common.with { mut c => c.errands.retain { at => at.0 != slip } }
+    let _ = w.boxes[slip.reactor].done.send(.Errand { slip, outcome })
+    w.boxes[slip.reactor].ring()
+}
+
+/// Stops the errands of a flight that does not wait for them any more: `count` of them, at a thread or in the queue.
+pub fn World.recall(w: World, slip: gateway.errands.Slip, count: u64) {
+    let seats: Vec<u64> = w.common.with { mut c =>
+        let seats: Vec<u64> = []
+        for (known, seat) in c.errands {
+            if !known.is_same_flight(slip) { continue }
+            // While the list is held, so that this does not reach what the thread does next.
+            w.seats[seat].tell_off(true)
+            seats.push(seat)
+        }
+        for _i in seats.len()..std.num.max(count, seats.len()) { c.unwanted.push(slip) }
+        // One that was over a moment ago is waited for in vain. No queue is as long as this.
+        while c.unwanted.len() > MOST_UNWANTED { let _ = try c.unwanted.remove(0) }
+        seats
+    }
+    for seat in seats { w.boxes[w.cfg.reactors + seat].ring() }
+}
+
+priv const MOST_UNWANTED: u64 = 10_000
+
+/// The client of a flight has left, which goes on without it all the same: its errand hears of it where it listens for the
+/// client and still brings its outcome.
+pub fn World.desert(w: World, slip: gateway.errands.Slip) { w.recall(slip, 0) }

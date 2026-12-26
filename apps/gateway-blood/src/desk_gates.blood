@@ -1,0 +1,413 @@
+/// What every request at the desk passes before its handler, and what happens to its answer before that is sent: the
+/// middlewares of `app.ts` in their order. A handler repeats none of it.
+namespace gateway.desk
+
+/// Lets the request pass, or fails with why it may not.
+priv fn enter(mut d: Desk, mut c: Call) needs { Host } fails { gateway.auth.Refusal, Unavailable, Left } {
+    let is_post = c.method == "POST"
+    if d.cfg.is_eu && gateway.eu.is_unavailable(c.path) {
+        fail gateway.eu.no_endpoint()
+    }
+    let gate: Option<gateway.gates.Gate> = if gateway.gates.find(d.catalogue.gates, c.path, is_post) is .Some(found) { .Some(found.to_owned()) } else { .None }
+    if is_post && gate is .Some(known) {
+        if known.counts { admit(mut d, mut c)? }
+        c.origin = known.origin.clone()
+    }
+    limit_key_checks(mut d, mut c)?
+    if gate is .Some(known) { limit_organization(mut d, mut c, known)? }
+    if gateway.unverified.is_judged(c.method, c.path) && gateway.svc_account.parse_api_token(c) is .Some(token) {
+        let was_noted = false
+        gateway.unverified.assert_verified(mut d, token, c.path, mut was_noted)?
+    }
+    if is_post && gateway.gates.needs_json(c.path) && !(gateway.svc_account.header(c, "content-type") ?? "").contains("application/json") { fail gateway.refuse.wrong_content_type() }
+    judge_body(mut d, mut c)?
+    if c.has_nul { fail gateway.refuse.nul_character() }
+    let checked = gateway.gates.checked_as(c.method, gateway.svc_account.header(c, "content-type"))
+    if checked is .Nothing || LIMITED_ELSEWHERE.any({ path => path == c.path }) { return }
+    take_body(mut d, mut c)?
+    if c.asked is .Some(all) && gateway.gates.unstorable(all, checked) is .Some(refusal) { fail refusal.clone() }
+}
+
+/// These limit a body before they read it, and nobody else looks at it.
+priv const LIMITED_ELSEWHERE: [str; 2] = ["/v1/internal/airside/inference", "/v1/files"]
+
+// Keys that are tried
+
+/// How long Redis and the look at a key may take; after that the limits let the request pass.
+priv const LIMIT_MS: u64 = 250
+priv const LOOK_MS: i64 = 1_000
+
+/// `keyStatusRateLimitMiddleware`: a key that does not work takes a slot in the window of its address, and past the limit
+/// that address may try no other. One that works always passes, but is counted itself where it is only asked about.
+priv fn limit_key_checks(mut d: Desk, mut c: Call) needs { Host } fails { gateway.auth.Refusal } {
+    let checks = d.cfg.key_checks
+    if checks.watch is .Off || !gateway.gates.checks_key(d.catalogue.gates, c.path, c.method == "POST") { return }
+    let .Some(token) = gateway.svc_account.parse_api_token(c) else { return }
+    let now = now_ms(d)
+    if checks.failed_per_ip > 0.0 && c.client_ip is .Some(ip) && !is_active_key(mut d, token) {
+        let address = gateway.iam.address_bucket(ip)
+        check_window(mut d, mut c, "ip", "rate_limit:key_status:failed_ip:$address", checks.failed_per_ip, now)?
+    }
+    if checks.per_key > 0.0 && gateway.gates.is_limited_per_key(c.path) {
+        let print = fingerprint(d, token)
+        check_window(mut d, mut c, "key", "rate_limit:key_status:key:$print", checks.per_key, now)?
+    }
+}
+
+priv fn fingerprint(d: Desk, token: str) -> str { gateway.auth.fingerprint(token, d.cfg.hash_secrets[0]) }
+
+/// `isActiveKey`. When nobody can say, it is.
+priv fn is_active_key(mut d: Desk, token: str) -> bool needs { Host } {
+    let asked = now_ms(d)
+    let found = gateway.svc_account.find_api_key_by_token(mut d, token) catch { Unavailable {} => return true }
+    if now_ms(d) - asked > LOOK_MS { return true }
+    if found is .Some(key) { key.status == "active" } else { false }
+}
+
+priv fn check_window(mut d: Desk, mut c: Call, scope: str, key: str, limit: f64, now: i64) needs { Host } fails { gateway.auth.Refusal } {
+    let ask = gateway.limits.Admission {
+        key: key.clone(),
+        trim_before: now.to_f64() - gateway.gates.KEY_WINDOW_SECONDS * 1_000.0,
+        limit,
+        now_ms: now,
+        member: "$now:${gateway.ids.uuid(mut d.entropy)}",
+        ttl_seconds: gateway.gates.KEY_WINDOW_SECONDS * 2.0,
+    }
+    let reply: Option<Reply> = try redis_within(mut d, gateway.limits.admit_command(ask), LIMIT_MS)
+    let .Some(verdict) = admission(reply) else {
+        return tell(d, gateway.journal.error(if scope == "ip" { "Key check IP limit failed" } else { "Key check per-key limit failed" }).cause(REDIS_AWAY))
+    }
+    if verdict.0.allowed { return }
+    let line = std.bytes.Bytes.new()
+    {
+        let print = if gateway.svc_account.parse_api_token(c) is .Some(token) { fingerprint(d, token) } else { "" }
+        gateway.gates.push_exceeded(mut line, access_of(d, c, .Some(print)), scope, d.cfg.key_checks.watch, now_ms(d))
+    }
+    let _ = try std.sys.Stdio.write_out(line)
+    if !(d.cfg.key_checks.watch is .Enforce) { return }
+    let wait = gateway.limits.seconds_until_room(ask, bytes_of(verdict.1))
+    c.lines.push("retry-after: ${gateway.limits.number_text(wait)}\r\n")
+    fail gateway.gates.too_many_checks()
+}
+
+priv fn bytes_of(text: Option<Vec<u8>>) -> Option<[u8]> from { text } { if text is .Some(found) { .Some(found) } else { .None } }
+
+/// The reply to [[gateway.limits.admit_command]], and the score of the oldest member when there is no room.
+priv fn admission(reply: Option<Reply>) -> Option<(gateway.limits.Admitted, Option<Vec<u8>>)> {
+    let .Some(.List(items)) = reply else { return .None }
+    let .Some(.Int(flag)) = items.get_view(0) else { return .None }
+    let .Some(.Int(count)) = items.get_view(1) else { return .None }
+    let admitted = gateway.limits.admitted(flag, count)?
+    let oldest: Option<Vec<u8>> = if items.get_view(2) is .Some(.Text(bytes)) { .Some(bytes.clone()) } else { .None }
+    .Some((admitted, oldest))
+}
+
+priv fn access_of(d: Desk, c: Call, fingerprint: Option<str>) -> gateway.gates.Access { gateway.gates.Access { trace: d.trace.clone(), style: d.cfg.journal.clone(), method: c.method.clone(), path: c.path.clone(), fingerprint: fingerprint.clone(), client_ip: c.client_ip.clone() } }
+
+// Limits of the organization
+
+/// `resolveOrganizationIdForToken`: whose limits a request counts against. None for a key its handler will refuse, so that
+/// whoever holds one cannot use up the limits of the others.
+pub fn organization_of(mut d: Desk, token: str) -> Option<str> needs { Host } fails { Unavailable } {
+    let .Some(key) = gateway.svc_account.find_api_key_by_token(mut d, token)? else { return .None }
+    let now = now_ms(d)
+    if key.status != "active" { return .None }
+    if key.key_type == "user" && key.expires_at_ms is .Some(end) && end <= now { return .None }
+    if key.session is .Some(session) {
+        let is_over = if session.expires_at_ms is .Some(end) { end < now } else { false }
+        if is_over || session.wallet_status != "active" || session.end_customer_status != "active" || session.project_status != "active" { return .None }
+    }
+    let .Some(project) = gateway.svc_account.find_project_by_id(mut d, key.project_id)? else { return .None }
+    if project.status == "deleted" { .None } else { .Some(project.organization_id.clone()) }
+}
+
+/// What the limits have found out, for slots that are asked for later, see [[take_media_slot]].
+pub struct Standing {
+    pub organization_id: str,
+    pub key: str,
+    class: gateway.org_limits.Class,
+    is_enterprise: bool,
+    created_at_ms: i64,
+    pinned: Option<i64>,
+    /// Asked for once.
+    tier: Option<gateway.limits.Tier> = .None,
+    /// Slots it has already.
+    held: Vec<gateway.org_limits.Media> = [],
+}
+
+/// `orgRateLimitMiddleware`.
+priv fn limit_organization(mut d: Desk, mut c: Call, gate: gateway.gates.Gate) needs { Host } fails { gateway.auth.Refusal, Unavailable } {
+    if !d.cfg.limits.enabled { return }
+    let .Some(token) = gateway.svc_account.parse_api_token(c) else { return }
+    let .Some(id) = organization_of(mut d, token)? else { return }
+    d.client.organization = id.clone()
+    let .Some(o) = gateway.svc_account.find_organization_cached_by_id(mut d, id)? else { return }
+    let s = Standing {
+        organization_id: id,
+        key: gate.key.clone(),
+        class: gateway.org_limits.class_of(o),
+        is_enterprise: o.plan == "enterprise",
+        created_at_ms: o.created_at_ms,
+        pinned: o.trust_tier_override,
+    }
+    if !s.is_enterprise { limit_rate(mut d, mut c, mut s, gate)? }
+    if c.method == "POST" && gate.counts {
+        take_slot(mut d, mut s, .None)?
+        if gateway.org_limits.media_of(gate.key) is .Some(kind) {
+            let taken = try take_slot(mut d, mut s, .Some(kind))
+            if taken is .Err(refusal) {
+                // TypeScript gives the other slot back before it says so.
+                let slots = d.world.seats[d.seat].held.with { mut h => std.mem.replace(mut h.slots, []) }
+                if !slots.is_empty() { let _: Option<Vec<Reply>> = try redis_batch(mut d, slots) }
+                fail refusal
+            }
+        }
+        c.standing = .Some(s)
+    }
+}
+
+/// `getOrgSpendTier`, asked for once per limit as TypeScript does.
+priv fn tier_of(mut d: Desk, s: Standing) -> gateway.limits.Tier needs { Host } {
+    let lifetime = gateway.svc_purse.get_organization_lifetime_spend(mut d, s.organization_id)
+    gateway.limits.tier(d.cfg.limits, s.created_at_ms, s.pinned, lifetime, now_ms(d))
+}
+
+/// `checkOrgRateLimit`. A Redis that does not answer refuses nobody.
+priv fn limit_rate(mut d: Desk, mut c: Call, mut s: Standing, gate: gateway.gates.Gate) needs { Host } fails { gateway.auth.Refusal } {
+    let base = gateway.org_limits.base_rpm(d.cfg.org_limits, gate, s.class)
+    if base <= 0.0 { return }
+    let multiplier = if s.class is .Regular { tier_of(mut d, s).rpm_multiplier } else { 1.0 }
+    let limit = (base * multiplier).floor()
+    let now = now_ms(d)
+    let id = gateway.ids.uuid(mut d.entropy)
+    let ask = gateway.org_limits.window(d.cfg.limits, s.organization_id, gate.key, limit, now, id)
+    let reply: Option<Reply> = try redis(mut d, gateway.limits.admit_command(ask))
+    let .Some(verdict) = admission(reply) else { return tell(d, gateway.journal.error("Error checking org rate limit:").cause(REDIS_AWAY)) }
+    if verdict.0.allowed {
+        let lines = std.bytes.Bytes.new()
+        let headers = gateway.limits.rpm_headers(d.cfg.limits, limit, verdict.0, now_ms(d))
+        gateway.limits.push_rate_limit_headers(mut lines, headers)
+        gateway.limits.push_x_rate_limit_headers(mut lines, headers)
+        c.lines.push(lines.into_str_lossy())
+        return
+    }
+    let refusal = gateway.org_limits.window_refusal(d.cfg.limits, c.path, limit, bytes_of(verdict.1), now_ms(d))
+    tell(d, gateway.org_limits.window_line(s.organization_id, gate.key, s.class, verdict.0.count, limit, multiplier, refusal))
+    count_hit(mut d, s, "rpm")
+    fail refusal
+}
+
+priv fn count_hit(mut d: Desk, s: Standing, kind: str) needs { Host } {
+    let commands = gateway.org_limits.hit_commands(s.organization_id, kind, s.key, now_ms(d))
+    let _: Option<Vec<Reply>> = try redis_batch(mut d, commands)
+}
+
+/// `acquireOrgInflightSlot`: one place among the requests the organization may have running at once.
+priv fn take_slot(mut d: Desk, mut s: Standing, media: Option<gateway.org_limits.Media>) needs { Host } fails { gateway.auth.Refusal } {
+    if media is .Some(kind) && s.held.contains(kind) { return }
+    let base = gateway.org_limits.base_slots(d.cfg.org_limits, d.cfg.limits, s.class, s.is_enterprise, media)
+    if base <= 0.0 { return }
+    let now = now_ms(d)
+    let id = gateway.ids.uuid(mut d.entropy)
+    let ask = gateway.org_limits.slot(d.cfg.limits, s.organization_id, media, base, now, id)
+    let limit = base
+    let is_raised = false
+    let reply: Option<Reply> = try redis(mut d, gateway.limits.admit_command(ask))
+    let .Some(verdict) = admission(reply) else { return tell(d, gateway.journal.error("Error acquiring org inflight slot:").cause(REDIS_AWAY)) }
+    if !verdict.0.allowed {
+        is_raised = true
+        let most = raised(mut d, mut s, base, media)
+        if most <= 0.0 { return }
+        if most > base {
+            limit = most
+            ask.limit = most
+            let again: Option<Reply> = try redis(mut d, gateway.limits.admit_command(ask))
+            let .Some(second) = admission(again) else { return tell(d, gateway.journal.error("Error acquiring org inflight slot:").cause(REDIS_AWAY)) }
+            verdict = second
+        }
+    }
+    if !verdict.0.allowed {
+        tell(d, gateway.org_limits.slot_line(s.organization_id, s.key, media, verdict.0.count, 0.0, limit))
+        count_hit(mut d, s, "concurrency")
+        fail gateway.org_limits.slot_refusal(limit, media, now_ms(d))
+    }
+    hold(d) { mut h => h.slots.push(gateway.limits.release_command(ask)) }
+    if media is .Some(.Videos) {
+        // A video that was asked for runs on after its answer.
+        let running = running_videos(mut d, s.organization_id)
+        let total = running + verdict.0.count.to_f64() + 1.0
+        if total > limit && !is_raised {
+            let most = raised(mut d, mut s, base, media)
+            if most <= 0.0 { return s.held.push(.Videos) }
+            limit = most
+        }
+        if total > limit {
+            let _: Option<Reply> = try redis(mut d, gateway.limits.release_command(ask))
+            hold(d) { mut h => h.slots.truncate(h.slots.len() - 1) }
+            tell(d, gateway.org_limits.slot_line(s.organization_id, s.key, media, verdict.0.count, running, limit))
+            count_hit(mut d, s, "concurrency")
+            fail gateway.org_limits.slot_refusal(limit, media, now_ms(d))
+        }
+    }
+    if media is .Some(kind) { s.held.push(kind) }
+}
+
+/// The limit the trust tier raises `base` to, zero when it lifts it. Only organizations that pay as they go have one.
+priv fn raised(mut d: Desk, mut s: Standing, base: f64, media: Option<gateway.org_limits.Media>) -> f64 needs { Host } {
+    if s.is_enterprise || !(s.class is .Regular) { return base }
+    if s.tier is .None { s.tier = .Some(tier_of(mut d, s)) }
+    let .Some(tier) = s.tier else { return base }
+    let most = gateway.org_limits.tier_slots(tier, media)
+    if most <= 0.0 { 0.0 } else { std.num.max(base, most) }
+}
+
+/// `countActiveVideoJobs`, zero when nobody can say. A job that is two hours old counts no more.
+priv fn running_videos(mut d: Desk, organization_id: str) -> f64 needs { Host } {
+    let since = gateway.queries.iso_time(now_ms(d) - 7_200_000, "Z")
+    let rows = sql(
+        mut d,
+        "select count(*)::int from \"video_job\" where (\"video_job\".\"organization_id\" = $$1 and \"video_job\".\"log_id\" is null and \"video_job\".\"status\" in ($$2, $$3) and \"video_job\".\"created_at\" > $$4)",
+        [.Text(organization_id.clone()), .Text("queued"), .Text("in_progress"), .Text(since)],
+    ) catch {
+        _ => {
+            tell(d, gateway.journal.error("Error counting active video jobs:").cause("the database does not answer"))
+            return 0.0
+        },
+    }
+    let .Some(row) = rows.root().at(0) else { return 0.0 }
+    let .Some(cell) = row.at(0) else { return 0.0 }
+    cell.as_f64() ?? 0.0
+}
+
+// The body
+
+/// `requestBodyMiddleware`: how much of a body is worth reading depends on who sends it. A small one that is not compressed
+/// is read for anybody.
+priv fn judge_body(mut d: Desk, mut c: Call) needs { Host } fails { gateway.auth.Refusal, Unavailable, Left } {
+    if c.method == "GET" || c.method == "HEAD" { return }
+    if c.method == "TRACE" { fail gateway.auth.Refusal { status: 405, message: "Method Not Allowed" } }
+    let codings = gateway.bodies.codings(gateway.svc_account.header(c, "content-encoding") ?? "")
+    if gateway.bodies.unknown_codings(codings) is .Some(refusal) { fail refusal.clone() }
+    let has_length = c.header("content-length").is_some()
+    let length = c.head.content_length
+    if codings.is_empty() && has_length && !c.head.chunked && length <= gateway.refuse.MOST_WITHOUT_KEY { return }
+    let has_key = has_usable_key(mut d, c)?
+    c.most = if has_key { gateway.refuse.MOST_BODY } else { gateway.refuse.MOST_WITHOUT_KEY }
+    c.lacks_key = !has_key
+    if (!codings.is_empty() && !has_key) || (!c.head.chunked && length > c.most) { fail beyond_limit(c) }
+    if codings.is_empty() && has_length && !c.head.chunked { return }
+    let packed = receive(mut d, mut c)?
+    if codings.is_empty() {
+        c.asked = .Some(packed)
+        return
+    }
+    let text = gateway.bodies.unpacked(packed, codings)?
+    c.asked = .Some(text)
+}
+
+/// Why a body is not read any further.
+priv fn beyond_limit(c: Call) -> gateway.auth.Refusal { if c.lacks_key { gateway.refuse.body_needs_key() } else { gateway.refuse.body_too_large() } }
+
+/// `hasUsableKey`.
+priv fn has_usable_key(mut d: Desk, c: Call) -> bool needs { Host } fails { Unavailable } {
+    let .Some(token) = gateway.svc_account.parse_api_token(c) else { return false }
+    let .Some(key) = bearer_key(mut d, token)? else { return false }
+    let .Some(id) = organization_of(mut d, key)? else { return false }
+    d.client.organization = id
+    true
+}
+
+/// `resolveMcpBearerToken`: the API key a client of the MCP server was given access with, or the token itself when it is a
+/// key. None for access that is unknown, over or taken back.
+pub fn bearer_key(mut d: Desk, token: str) -> Option<str> needs { Host } fails { Unavailable } {
+    if !token.starts_with(gateway.mcp_oauth.ACCESS_PREFIX) { return .Some(token.clone()) }
+    let .Some(json) = mcp_record(mut d, .Access, token)? else { return .None }
+    let .Some(grant) = gateway.mcp_oauth.read_grant(json) else { return .None }
+    let .Some(_) = mcp_record(mut d, .Client, grant.client_id)? else { return .None }
+    gateway.mcp_oauth.unseal(grant.sealed, token, d.cfg.hash_secrets)
+}
+
+/// `readRecord`, whichever secret it was written under.
+priv fn mcp_record(mut d: Desk, kind: gateway.mcp_oauth.Kind, value: str) -> Option<Vec<u8>> needs { Host } fails { Unavailable } {
+    for key in gateway.mcp_oauth.state_keys(kind, value, d.cfg.hash_secrets) { if redis(mut d, ["get", key.clone()])? is .Text(json) { return .Some(json.clone()) } }
+    .None
+}
+
+// Behind the handler
+
+/// What the middlewares do with an answer before it is sent: a line in the process log about a key that was refused, and a
+/// row in the log for a request that was refused without one. `true`: TypeScript has read the answer for it.
+priv fn settle(mut d: Desk, mut c: Call, status: u16, answer: [u8], lines: str) -> bool needs { Host } {
+    if c.is_settled { return false }
+    c.is_settled = true
+    if d.cfg.logs_access && gateway.gates.writes_access(c.path, status) { write_access(mut d, c, status) }
+    let .Some(origin) = c.origin else { return false }
+    if c.is_logged || status < 400 || status >= 500 { return false }
+    let doc = std.json.Doc.new()
+    let is_read = (try doc.parse_bytes_into(answer)) is .Ok(_)
+    if !is_read { return true }
+    let .Some(error) = doc.root().get("error") else { return true }
+    let .Some(message) = text_of(error, "message") else { return true }
+    let is_full = status == 429 && lines.contains("ratelimit-policy: \"concurrency\"")
+    let asked = asked_value(mut c)
+    gateway.svc_log.log_gateway_client_error(mut d, mut c, gateway.svc_log.ClientError {
+        api_origin: origin.clone(),
+        message,
+        cause: text_of(error, "code") ?? "gateway_rejection",
+        status,
+        category: if is_full { .Some("concurrency_limit") } else { .None },
+        body: asked,
+        chain: if c.chain is .Some(chain) { .Some(chain.clone()) } else { .None },
+    })
+    true
+}
+
+priv fn text_of(node: std.json.DocNode, name: str) -> Option<str> {
+    let .Some(value) = node.get(name) else { return .None }
+    let .Some(bytes) = value.as_str_bytes() else { return .None }
+    (try std.bytes.to_str(bytes)).ok()
+}
+
+/// The body as far as somebody has read it, for the row of a refusal: without its lists and objects when it is nested too
+/// deeply, and only who the end user is of a form.
+priv fn asked_value(mut c: Call) -> gateway.value.Value {
+    if c.form is .Some(fields) { return .Object(fields.clone()) }
+    let .Some(all) = c.asked else { return .Undefined }
+    let is_deep = if gateway.gates.unstorable(all, .Json) is .Some(refusal) { refusal.message == gateway.refuse.nested_too_deeply().message } else { false }
+    if is_deep { return shallow(all) }
+    gateway.value.parse(all) catch { std.json.Bad { .. } => .Undefined }
+}
+
+priv fn shallow(all: [u8]) -> gateway.value.Value {
+    // Behind a byte order mark, as [[gateway.value.parse]] reads it.
+    let from: u64 = if std.bytes.starts_with(all, b"\xef\xbb\xbf") { 3 } else { 0 }
+    let doc = std.json.Doc.parse_bytes_with(all[from..], std.json.ParseOptions { max_depth: 1_000_000 }) catch { std.json.Bad { .. } => return .Undefined }
+    let fields: Vec<gateway.value.Field> = []
+    for key in ["model", "input", "user", "safety_identifier"] { if text_of(doc.root(), key) is .Some(text) { fields.push(gateway.value.named(key, .Text(text))) } }
+    .Object(fields)
+}
+
+/// `apiAccessLogMiddleware`.
+priv fn write_access(mut d: Desk, c: Call, status: u16) needs { Host } {
+    let took = now_ms(d) - c.started_ms
+    let token = gateway.svc_account.parse_api_token(c)
+    let key: Option<gateway.account.Key> = if token is .Some(text) { gateway.svc_account.find_api_key_by_token(mut d, text) catch { Unavailable {} => .None } } else { .None }
+    let print: Option<str> = if token is .Some(text) { .Some(fingerprint(d, text)) } else { .None }
+    let agent = gateway.svc_account.header(c, "user-agent")
+    let line = std.bytes.Bytes.new()
+    let owner: Option<(str, str)> = if key is .Some(known) { .Some((known.id.clone(), known.project_id.clone())) } else { .None }
+    gateway.gates.push_access(mut line, access_of(d, c, print), status, took, owner, agent, now_ms(d))
+    let _ = try std.sys.Stdio.write_out(line)
+}
+
+/// What a request gives back when its answer is out or its client is gone: its place among the running ones, and the slots
+/// of its organization. That happens by itself after the handler; one that still has work to do then does it earlier, as
+/// TypeScript waits only for the end of the answer.
+pub fn give_back(mut d: Desk, waits: bool) needs { Host } {
+    let world = d.world
+    let (was_counted, slots) = d.world.seats[d.seat].held.with { mut h => (std.mem.replace(mut h.is_counted, false), std.mem.replace(mut h.slots, [])) }
+    if was_counted { world.count_out() }
+    if slots.is_empty() { return }
+    // A place nobody gives back is taken for half an hour, so a Redis that is away for a moment is asked again.
+    if !waits || (try redis_batch_within(mut d, slots, 1_000)).is_err() { later(d, .Redis(slots)) }
+}

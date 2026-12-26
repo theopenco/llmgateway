@@ -13,6 +13,8 @@ pub struct Tier {
     pub inflight_limit: f64,
     /// Requests in flight that may answer with images.
     pub image_inflight_limit: f64,
+    /// Videos that may be made at once.
+    pub video_inflight_limit: f64 = 1.0,
     pub daily_cap_usd: f64,
     pub monthly_cap_usd: f64,
 }
@@ -37,15 +39,15 @@ pub const DEFAULT_TIERS: [TierRule; 5] = [
     },
     TierRule {
         age_days: 30.0, spend_usd: 100.0, min_age_days: 3.0,
-        grants: Tier { tier: 2, rpm_multiplier: 4.0, inflight_limit: 50.0, image_inflight_limit: 5.0, daily_cap_usd: 500.0, monthly_cap_usd: 5000.0 },
+        grants: Tier { tier: 2, rpm_multiplier: 4.0, inflight_limit: 50.0, image_inflight_limit: 5.0, video_inflight_limit: 2.0, daily_cap_usd: 500.0, monthly_cap_usd: 5000.0 },
     },
     TierRule {
         age_days: 60.0, spend_usd: 1000.0, min_age_days: 7.0,
-        grants: Tier { tier: 3, rpm_multiplier: 10.0, inflight_limit: 1000.0, image_inflight_limit: 20.0, daily_cap_usd: 5000.0, monthly_cap_usd: 50000.0 },
+        grants: Tier { tier: 3, rpm_multiplier: 10.0, inflight_limit: 1000.0, image_inflight_limit: 20.0, video_inflight_limit: 5.0, daily_cap_usd: 5000.0, monthly_cap_usd: 50000.0 },
     },
     TierRule {
         age_days: 90.0, spend_usd: 5000.0, min_age_days: 14.0,
-        grants: Tier { tier: 4, rpm_multiplier: 20.0, inflight_limit: 2000.0, image_inflight_limit: 50.0, daily_cap_usd: 15000.0, monthly_cap_usd: 200000.0 },
+        grants: Tier { tier: 4, rpm_multiplier: 20.0, inflight_limit: 2000.0, image_inflight_limit: 50.0, video_inflight_limit: 10.0, daily_cap_usd: 15000.0, monthly_cap_usd: 200000.0 },
     },
 ]
 
@@ -55,6 +57,14 @@ pub enum HoldMode {
     Off,
     Shadow,
     Enforce,
+}
+
+/// Limits that do not depend on a trust tier: requests a minute and in flight.
+@derive(Copy)
+pub struct Flat {
+    pub rpm: f64,
+    pub inflight: f64,
+    pub image_inflight: f64,
 }
 
 /// Operator settings with the TypeScript defaults. [[settings]] reads them from the environment.
@@ -68,6 +78,9 @@ pub struct Settings {
     pub enterprise_inflight_limit: f64 = 2000.0,
     /// The same for requests that may answer with images.
     pub enterprise_image_inflight_limit: f64 = 500.0,
+    /// What organizations made for a coding or a chat plan may do. No tier raises it.
+    pub coding: Flat = Flat { rpm: 120.0, inflight: 50.0, image_inflight: 1.0 },
+    pub chatting: Flat = Flat { rpm: 60.0, inflight: 10.0, image_inflight: 2.0 },
     /// TTL of the two lifetime spend queries.
     pub spend_cache_seconds: u64 = 900,
     pub tiers: [TierRule; 5] = DEFAULT_TIERS,
@@ -78,7 +91,7 @@ pub struct Settings {
 }
 
 /// `Number(raw)` for the decimal notations an operator writes, kept only when finite and not negative.
-priv fn env_number(raw: Option<str>, fallback: f64) -> f64 {
+pub fn env_number(raw: Option<str>, fallback: f64) -> f64 {
     let .Some(text) = raw else { return fallback }
     if text.is_empty() { return fallback }
     let trimmed = text.trim()
@@ -107,6 +120,16 @@ pub fn settings(get: str -> Option<str>) -> Settings {
     s.inflight_stale_seconds = env_number(get("GATEWAY_ORG_INFLIGHT_STALE_SECONDS"), s.inflight_stale_seconds)
     s.enterprise_inflight_limit = env_number(get("GATEWAY_ORG_INFLIGHT_LIMIT_ENTERPRISE"), s.enterprise_inflight_limit)
     s.enterprise_image_inflight_limit = env_number(get("GATEWAY_ORG_IMAGES_INFLIGHT_LIMIT_ENTERPRISE"), s.enterprise_image_inflight_limit)
+    s.coding = Flat {
+        rpm: env_number(get("GATEWAY_RATE_LIMIT_DEV_CHAT_COMPLETIONS_RPM"), s.coding.rpm),
+        inflight: env_number(get("GATEWAY_ORG_INFLIGHT_LIMIT_DEV"), s.coding.inflight),
+        image_inflight: env_number(get("GATEWAY_ORG_IMAGES_INFLIGHT_LIMIT_DEV"), s.coding.image_inflight),
+    }
+    s.chatting = Flat {
+        rpm: env_number(get("GATEWAY_RATE_LIMIT_CHATPLAN_CHAT_COMPLETIONS_RPM"), s.chatting.rpm),
+        inflight: env_number(get("GATEWAY_ORG_INFLIGHT_LIMIT_CHATPLAN"), s.chatting.inflight),
+        image_inflight: env_number(get("GATEWAY_ORG_IMAGES_INFLIGHT_LIMIT_CHATPLAN"), s.chatting.image_inflight),
+    }
     s.spend_cache_seconds = std.num.max(1.0f64, env_number(get("GATEWAY_RATE_LIMIT_SPEND_CACHE_SECONDS"), 900.0)).to_u64()
     s.spend_caps = if get("GATEWAY_SPEND_CAPS_ENABLED") is .Some(v) { v == "true" } else { !under_test && !unit_test }
     s.hold_mode = match get("GATEWAY_SPEND_HOLD_MODE") ?? "" {
@@ -126,6 +149,7 @@ pub fn settings(get: str -> Option<str>) -> Settings {
         rule.grants.rpm_multiplier = env_number(get("${name}_RPM_MULTIPLIER"), rule.grants.rpm_multiplier)
         rule.grants.inflight_limit = env_number(get("${name}_INFLIGHT_LIMIT"), rule.grants.inflight_limit)
         rule.grants.image_inflight_limit = env_number(get("${name}_IMAGE_INFLIGHT_LIMIT"), rule.grants.image_inflight_limit)
+        rule.grants.video_inflight_limit = env_number(get("${name}_VIDEO_INFLIGHT_LIMIT"), rule.grants.video_inflight_limit)
         rule.grants.daily_cap_usd = env_number(get("${name}_DAILY_CAP_USD"), rule.grants.daily_cap_usd)
         rule.grants.monthly_cap_usd = env_number(get("${name}_MONTHLY_CAP_USD"), rule.grants.monthly_cap_usd)
         s.tiers[i] = rule
@@ -155,7 +179,8 @@ pub fn lifetime_spend(spent: std.json.DocNode, refunded: std.json.DocNode) -> f6
     std.num.max(0.0, first_amount(spent) - first_amount(refunded))
 }
 
-priv fn first_amount(rows: std.json.DocNode) -> f64 {
+/// The sum in the only row of either query.
+pub fn first_amount(rows: std.json.DocNode) -> f64 {
     let .Some(row) = rows.at(0) else { return 0.0 }
     let .Some(cell) = row.at(0) else { return 0.0 }
     let .Some(text) = cell.as_str_bytes() else { return 0.0 }
@@ -165,15 +190,18 @@ priv fn first_amount(rows: std.json.DocNode) -> f64 {
 
 /// The organization's trust tier: an admin's pin, or the highest one its age or spend reaches.
 pub fn tier(s: Settings, created_at_ms: i64, pinned: Option<i64>, lifetime_spend_usd: f64, now_ms: i64) -> Tier {
-    if pinned is .Some(pin) { return s.tiers[std.num.clamp(pin, 0, 4).to_u64()].grants }
+    s.tiers[tier_index(s, created_at_ms, pinned, lifetime_spend_usd, now_ms)].grants
+}
+
+/// The same as a number from 0 to 4.
+pub fn tier_index(s: Settings, created_at_ms: i64, pinned: Option<i64>, lifetime_spend_usd: f64, now_ms: i64) -> u64 {
+    if pinned is .Some(pin) { return std.num.clamp(pin, 0, 4).to_u64() }
     let age_days = (now_ms - created_at_ms).to_f64() / DAY_MS.to_f64()
     for back in 0..5u64 {
         let rule = s.tiers[4 - back]
-        if age_days >= rule.age_days || (lifetime_spend_usd >= rule.spend_usd && age_days >= rule.min_age_days) {
-            return rule.grants
-        }
+        if age_days >= rule.age_days || (lifetime_spend_usd >= rule.spend_usd && age_days >= rule.min_age_days) { return 4 - back }
     }
-    s.tiers[0].grants
+    0
 }
 
 /// Trims a sorted set, counts it and adds one member when the count is under the limit.
@@ -239,6 +267,21 @@ pub fn rpm_limit(s: Settings, tier: Tier) -> Option<f64> {
     .Some((s.chat_rpm * tier.rpm_multiplier).floor())
 }
 
+/// The limits of organizations made for a plan; `None` for the others, whose tier decides.
+priv fn flat_of(s: Settings, class: gateway.plans.Kind) -> Option<Flat> {
+    match class {
+        .Default | .Other => .None,
+        .Devpass => .Some(s.coding),
+        .Chat => .Some(s.chatting),
+    }
+}
+
+/// [[rpm_limit]] of an organization no tier counts for.
+pub fn flat_rpm_limit(s: Settings, class: gateway.plans.Kind) -> Option<f64> {
+    let flat = flat_of(s, class)?
+    if !s.enabled || flat.rpm <= 0.0 { .None } else { .Some(flat.rpm.floor()) }
+}
+
 /// Asks the sliding window for one request. `id` is a fresh UUID.
 pub fn rpm_admission(s: Settings, organization_id: str, limit: f64, now_ms: i64, id: str) -> Admission {
     Admission {
@@ -264,15 +307,19 @@ pub enum Budget {
 
 priv fn granted(tier: Tier, budget: Budget) -> f64 { if budget is .Images { tier.image_inflight_limit } else { tier.inflight_limit } }
 
-/// Requests in flight allowed before the tier is looked at. `None` means they are not limited.
-pub fn inflight_base(s: Settings, budget: Budget = .Requests) -> Option<f64> {
-    let base = granted(s.tiers[0].grants, budget)
-    if !s.enabled || base <= 0.0 { .None } else { .Some(base) }
-}
+/// Whether no tier raises the limits of an organization: those of plans and of enterprises are what they are.
+pub fn is_flat(organization: gateway.rows.Organization) -> bool { organization.enterprise || !(organization.plans.class() is .Default) }
 
-/// [[inflight_base]] for an enterprise organization, whose limit no tier raises.
-pub fn enterprise_inflight(s: Settings, budget: Budget = .Requests) -> Option<f64> {
-    let limit = if budget is .Images { s.enterprise_image_inflight_limit } else { s.enterprise_inflight_limit }
+/// Requests in flight an organization is allowed, before its tier is looked at unless they are [[is_flat]]. `None`
+/// means they are not limited.
+pub fn inflight_base(s: Settings, organization: gateway.rows.Organization, budget: Budget = .Requests) -> Option<f64> {
+    let limit = if organization.enterprise {
+        if budget is .Images { s.enterprise_image_inflight_limit } else { s.enterprise_inflight_limit }
+    } else if flat_of(s, organization.plans.class()) is .Some(flat) {
+        if budget is .Images { flat.image_inflight } else { flat.inflight }
+    } else {
+        granted(s.tiers[0].grants, budget)
+    }
     if !s.enabled || limit <= 0.0 { .None } else { .Some(limit) }
 }
 
@@ -313,7 +360,13 @@ pub struct RateHeaders {
     pub window: f64,
     /// Epoch second at which the window runs out.
     pub reset_at: f64,
+    /// Unset when nobody counts requests by the minute and only [[allowance]] is told.
+    pub has_window: bool = true,
+    /// Limit and rest of what a free model allows, told in the place of the window's.
+    pub allowance: Option<(f64, f64)> = .None,
 }
+
+priv fn RateHeaders.told(h: RateHeaders) -> (f64, f64) { h.allowance ?? (h.limit, h.remaining) }
 
 /// Headers of a request the window admitted.
 pub fn rpm_headers(s: Settings, limit: f64, reply: Admitted, now_ms: i64) -> Option<RateHeaders> {
@@ -338,27 +391,34 @@ priv fn push_header(mut out: std.bytes.Bytes, name: str, value: f64) {
 /// `x-cloud-trace-context` belongs between these and [[push_x_rate_limit_headers]].
 pub fn push_rate_limit_headers(mut out: std.bytes.Bytes, headers: Option<RateHeaders>) {
     let .Some(h) = headers else { return }
+    let (limit, remaining) = h.told()
+    if !h.has_window {
+        push_header(mut out, "ratelimit-limit", limit)
+        push_header(mut out, "ratelimit-remaining", remaining)
+        return
+    }
     out.push_str("ratelimit: \"requests\";r=")
     gateway.js.push_number(mut out, h.remaining)
     out.push_str(";t=")
     gateway.js.push_number(mut out, h.window)
     out.push_str("\r\n")
-    push_header(mut out, "ratelimit-limit", h.limit)
+    push_header(mut out, "ratelimit-limit", limit)
     out.push_str("ratelimit-policy: \"requests\";q=")
     gateway.js.push_number(mut out, h.limit)
     out.push_str(";w=")
     gateway.js.push_number(mut out, h.window)
     out.push_str("\r\n")
-    push_header(mut out, "ratelimit-remaining", h.remaining)
+    push_header(mut out, "ratelimit-remaining", remaining)
     push_header(mut out, "ratelimit-reset", h.window)
 }
 
 /// Appends the `x-ratelimit*` header lines.
 pub fn push_x_rate_limit_headers(mut out: std.bytes.Bytes, headers: Option<RateHeaders>) {
     let .Some(h) = headers else { return }
-    push_header(mut out, "x-ratelimit-limit", h.limit)
-    push_header(mut out, "x-ratelimit-remaining", h.remaining)
-    push_header(mut out, "x-ratelimit-reset", h.reset_at)
+    let (limit, remaining) = h.told()
+    push_header(mut out, "x-ratelimit-limit", limit)
+    push_header(mut out, "x-ratelimit-remaining", remaining)
+    if h.has_window { push_header(mut out, "x-ratelimit-reset", h.reset_at) }
 }
 
 // Refusals
@@ -394,13 +454,13 @@ pub fn push_limited_headers(mut out: std.bytes.Bytes, headers: Option<RateHeader
     // `ratelimit` and `ratelimit-policy` always go together, with numbers of their own.
     let told = (limit ?? 0.0, remaining ?? 0.0, reset ?? 0.0)
     if headers is .Some(h) {
-        if policy is .None {
+        if policy is .None && h.has_window {
             policy = .Some(Policy.Requests { window: h.window })
             told = (h.limit, h.remaining, h.window)
         }
-        if limit is .None { limit = .Some(h.limit) }
-        if remaining is .None { remaining = .Some(h.remaining) }
-        if reset is .None { reset = .Some(h.window) }
+        if limit is .None { limit = .Some(h.told().0) }
+        if remaining is .None { remaining = .Some(h.told().1) }
+        if reset is .None && h.has_window { reset = .Some(h.window) }
     }
     if policy is .Some(known) {
         out.push_str(if known is .Concurrency { "ratelimit: \"concurrency\";r=" } else { "ratelimit: \"requests\";r=" })
@@ -433,9 +493,9 @@ pub fn push_x_limited_headers(mut out: std.bytes.Bytes, headers: Option<RateHead
     let remaining = refused.x_remaining
     let reset_at = refused.x_reset_at
     if headers is .Some(h) {
-        if limit is .None { limit = .Some(h.limit) }
-        if remaining is .None { remaining = .Some(h.remaining) }
-        if reset_at is .None { reset_at = .Some(h.reset_at) }
+        if limit is .None { limit = .Some(h.told().0) }
+        if remaining is .None { remaining = .Some(h.told().1) }
+        if reset_at is .None && h.has_window { reset_at = .Some(h.reset_at) }
     }
     push_optional(mut out, "x-ratelimit-limit", limit)
     push_optional(mut out, "x-ratelimit-remaining", remaining)
@@ -460,22 +520,28 @@ pub fn exhausted(policy: Policy, limit: f64, reset: f64, now_ms: i64) -> Limited
     }
 }
 
+/// How long until the oldest request leaves a window of `seconds`.
+priv fn seconds_until(oldest: Option<[u8]>, seconds: f64, now_ms: i64) -> f64 {
+    let .Some(text) = oldest else { return seconds }
+    let score = js_number(text)
+    if score.is_nan() || score.is_infinite() { return seconds }
+    std.num.max(1.0, ((score + seconds * 1000.0 - now_ms.to_f64()) / 1000.0).ceil())
+}
+
+/// The same for the window `a` asked for.
+pub fn seconds_until_room(a: Admission, oldest: Option<[u8]>) -> f64 { seconds_until(oldest, (a.now_ms.to_f64() - a.trim_before) / 1000.0, a.now_ms) }
+
 /// The answer when the request window is full. `oldest` is the third entry of the reply to
 /// [[admit_command]], the score of the window's oldest request.
 pub fn rpm_refusal(s: Settings, limit: f64, oldest: Option<[u8]>, now_ms: i64) -> gateway.auth.Refusal {
-    let retry_after = s.window_seconds
-    if oldest is .Some(text) {
-        let score = js_number(text)
-        if !score.is_nan() {
-            retry_after = std.num.max(1.0, ((score + s.window_seconds * 1000.0 - now_ms.to_f64()) / 1000.0).ceil())
-        }
-    }
+    let retry_after = seconds_until(oldest, s.window_seconds, now_ms)
     gateway.auth.Refusal {
         status: 429,
         message: "Rate limit exceeded for /v1/chat/completions. Please retry after ${number_text(retry_after)} seconds.",
         limited: .Some(exhausted(.Requests { window: s.window_seconds }, limit, retry_after, now_ms)),
         hit: .Some("rpm"),
         early: true,
+        is_told: true,
     }
 }
 
@@ -487,6 +553,7 @@ pub fn inflight_refusal(limit: f64, now_ms: i64) -> gateway.auth.Refusal {
         limited: .Some(exhausted(.Concurrency, limit, 1.0, now_ms)),
         hit: .Some("concurrency"),
         early: true,
+        is_told: true,
     }
 }
 

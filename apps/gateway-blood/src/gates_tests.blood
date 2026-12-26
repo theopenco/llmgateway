@@ -1,0 +1,164 @@
+/// Replays testdata/gates.json, which `golden/gates/gates.mjs` writes with the TypeScript.
+namespace gateway.gates_tests
+
+priv fn golden() -> std.json.Doc from {} needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let doc = std.json.Doc.new()
+    let text = std.sys.Fs.read_text("testdata/gates.json")?
+    doc.parse_into(text)?
+    doc
+}
+
+priv fn part(root: std.json.DocNode, name: str) -> std.json.DocNode from { root } {
+    let .Some(node) = root.get(name) else { return root }
+    node
+}
+
+priv fn at(node: std.json.DocNode, i: u64) -> str { if node.at(i) is .Some(cell) { cell.as_str() ?? "null" } else { "" } }
+
+priv fn text(node: std.json.DocNode, name: str) -> str { if node.get(name) is .Some(cell) { cell.as_str() ?? "null" } else { "" } }
+
+priv fn flag(node: std.json.DocNode, name: str) -> bool { if node.get(name) is .Some(cell) { cell.as_bool() ?? false } else { false } }
+
+priv fn number(node: std.json.DocNode, name: str) -> f64 { if node.get(name) is .Some(cell) { cell.as_f64() ?? -1.0 } else { -1.0 } }
+
+test "an address is the one TypeScript sees" {
+    provide { std.sys.Host } {
+        let doc = golden()?
+        let addresses = part(doc.root(), "addresses")
+        assert addresses.len() > 50
+        for n in 0..addresses.len() {
+            let .Some(item) = addresses.at(n) else { continue }
+            let target = at(item, 0)
+            let host = at(item, 1)
+            let seen = gateway.target.read(target, host)
+            let .Some(want) = item.at(2) else { continue }
+            let told: str = if seen is .Some(to) { "${to.path} ${to.query} ${to.has_nul}" } else { "none" }
+            let expected: str = if want.is_null() { "none" } else { "${text(want, "path")} ${text(want, "query")} ${flag(want, "nul")}" }
+            assert "$target at $host: $told" == "$target at $host: $expected"
+        }
+    }
+}
+
+test "a path has its limits, its origin and its place among those that check keys" {
+    provide { std.sys.Host } {
+        let doc = golden()?
+        let gates = gateway.gates.parse(part(doc.root(), "gates"))?
+        assert gates.len() > 20
+        let asked = part(doc.root(), "asked")
+        for n in 0..asked.len() {
+            let .Some(item) = asked.at(n) else { continue }
+            let path = at(item, 0)
+            let is_post = at(item, 1) == "POST"
+            let .Some(want) = item.at(2) else { continue }
+            let key: str = if gateway.gates.find(gates, path, is_post) is .Some(gate) { gate.key.clone() } else { "null" }
+            let origin = gateway.gates.origin(gates, path, is_post) ?? "null"
+            let told = "$key $origin ${gateway.gates.is_key_status(path)} ${gateway.gates.checks_key(gates, path, is_post)}"
+            assert "$path $told" == "$path ${text(want, "key")} ${text(want, "origin")} ${flag(want, "status")} ${flag(want, "checks")}"
+        }
+    }
+}
+
+test "a browser hears whether it may ask" {
+    provide { std.sys.Host } {
+        let doc = golden()?
+        let browsers = part(doc.root(), "browsers")
+        for n in 0..browsers.len() {
+            let .Some(item) = browsers.at(n) else { continue }
+            let allowed = gateway.gates.allowed_origins(text(item, "list"))
+            let origin = text(item, "origin")
+            assert "$origin ${gateway.gates.is_allowed(allowed, origin)}" == "$origin ${flag(item, "allowed")}"
+            let marks = gateway.gates.marks(allowed, origin, false)
+            assert "${marks.first}${marks.vary}" == lines(item, "get")
+            assert gateway.gates.preflight(allowed, origin, text(item, "requested")) == lines(item, "options")
+        }
+    }
+}
+
+priv fn lines(node: std.json.DocNode, name: str) -> str {
+    let out: str = ""
+    if node.get(name) is .Some(list) { for i in 0..list.len() { out.push("${at(list, i)}\r\n") } }
+    out
+}
+
+test "keys may be tried as often as the settings say" {
+    provide { std.sys.Host } {
+        let doc = golden()?
+        let checks = part(doc.root(), "checks")
+        for n in 0..checks.len() {
+            let .Some(item) = checks.at(n) else { continue }
+            let .Some(env) = item.get("env") else { continue }
+            let read = gateway.gates.key_checks { name => if env.get(name) is .Some(value) { value.as_str() } else { .None } }
+            let mode: str = match read.watch {
+                .Off => "off",
+                .Monitor => "monitor",
+                .Enforce => "enforce",
+            }
+            assert (mode, read.per_key, read.failed_per_ip) == (text(item, "mode"), number(item, "perKey"), number(item, "failedPerIp"))
+        }
+        let buckets = part(doc.root(), "buckets")
+        for n in 0..buckets.len() {
+            let .Some(item) = buckets.at(n) else { continue }
+            assert gateway.iam.address_bucket(at(item, 0)) == at(item, 1)
+        }
+    }
+}
+
+test "a body that cannot be stored is refused for what it is" {
+    provide { std.sys.Host } {
+        let doc = golden()?
+        let bodies = part(doc.root(), "bodies")
+        for n in 0..bodies.len() {
+            let .Some(item) = bodies.at(n) else { continue }
+            let kind: Option<str> = if item.get("type") is .Some(cell) { cell.as_str() } else { .None }
+            let refusal = gateway.gates.unstorable(text(item, "text"), gateway.gates.checked_as(text(item, "method"), kind))
+            let why: str = if refusal is .Some(found) { found.message.clone() } else { "" }
+            let want: str = if flag(item, "nul") { gateway.refuse.nul_character().message } else if flag(item, "deep") { gateway.refuse.nested_too_deeply().message } else { "" }
+            assert why == want
+        }
+    }
+}
+
+test "an organization has the limits of its plan" {
+    provide { std.sys.Host } {
+        let doc = golden()?
+        let gates = gateway.gates.parse(part(doc.root(), "gates"))?
+        let limits = part(doc.root(), "limits")
+        for n in 0..limits.len() {
+            let .Some(item) = limits.at(n) else { continue }
+            let .Some(env) = item.get("env") else { continue }
+            let .Some(org) = item.get("org") else { continue }
+            let environment = gateway.org_limits.Variables.new()
+            for name in VARIABLES { if env.get(name) is .Some(value) { environment.add(name, value.as_str() ?? "") } }
+            let class = gateway.org_limits.class_of(gateway.account.Organization { kind: text(org, "kind"), dev_plan: text(org, "devPlan"), chat_plan: text(org, "chatPlan") })
+            let .Some(rpm) = item.get("rpm") else { continue }
+            for gate in gates {
+                let most = gateway.org_limits.base_rpm(environment, gate, class)
+                assert "${text(item, "name")} ${gate.key} $most" == "${text(item, "name")} ${gate.key} ${number(rpm, gate.key)}"
+            }
+            let settings = gateway.limits.settings { name => if env.get(name) is .Some(value) { value.as_str() } else { .None } }
+            for is_enterprise in [false, true] {
+                let slots = [
+                    gateway.org_limits.base_slots(environment, settings, class, is_enterprise, .None),
+                    gateway.org_limits.base_slots(environment, settings, class, is_enterprise, .Some(.Images)),
+                    gateway.org_limits.base_slots(environment, settings, class, is_enterprise, .Some(.Videos)),
+                ]
+                let row: u64 = if is_enterprise { 1 } else { 0 }
+                for i in 0u64..3 {
+                    let want = if item.get("slots") is .Some(all) && all.at(row) is .Some(list) && list.at(i) is .Some(number) { number.as_f64() ?? -1.0 } else { -1.0 }
+                    assert slots[i] == want
+                }
+            }
+        }
+        let words = part(doc.root(), "words")
+        assert words.len() == 3
+        assert gateway.org_limits.slot_refusal(3.0, .None, 0).message == at(words, 0)
+        assert gateway.org_limits.slot_refusal(3.0, .Some(.Images), 0).message == at(words, 1)
+        assert gateway.org_limits.slot_refusal(3.0, .Some(.Videos), 0).message == at(words, 2)
+    }
+}
+
+/// Those `gates.mjs` sets.
+priv const VARIABLES: [str; 7] = [
+    "GATEWAY_RATE_LIMIT_EMBEDDINGS_RPM", "GATEWAY_RATE_LIMIT_DEV_EMBEDDINGS_RPM", "GATEWAY_RATE_LIMIT_CHATPLAN_FILES_UPLOAD_RPM", "GATEWAY_ORG_INFLIGHT_LIMIT_DEV",
+    "GATEWAY_ORG_IMAGES_INFLIGHT_LIMIT_CHATPLAN", "GATEWAY_ORG_VIDEOS_INFLIGHT_LIMIT_ENTERPRISE", "GATEWAY_SPEND_TIER_0_VIDEO_INFLIGHT_LIMIT",
+]

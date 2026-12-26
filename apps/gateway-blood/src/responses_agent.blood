@@ -1,0 +1,299 @@
+/// Perplexity's Agent API: it takes a body of its own with the Responses API's list of messages, streams the same
+/// events, and names the pages it read in items of their own.
+namespace gateway.responses
+
+// ---------------------------------------------------------------------------
+// Request
+// ---------------------------------------------------------------------------
+
+/// The effort in the body. `none` is left out unless the model is known to take it.
+pub fn agent_effort(req: gateway.types.ChatRequest, mapping: gateway.types.Mapping) -> Option<str> {
+    let asked = req.reasoning_effort?
+    let takes_none = mapping.routing is .Some(facts) && facts.reasoning_efforts is .Some(efforts) && efforts.contains("none")
+    if mapping.reasoning && (asked != "none" || takes_none) { .Some(asked.clone()) } else { .None }
+}
+
+/// Appends the request body.
+pub fn push_agent_body(mut out: std.bytes.Bytes, req: gateway.types.ChatRequest, route: gateway.types.Route, with: gateway.types.Outgoing) {
+    let mapping = route.mapping
+    let doc = std.json.Doc.parse_with(sent_messages(req), gateway.completion.STRICT) catch { std.json.Bad { .. } => return }
+    out.push_str("{\"model\":")
+    gateway.js.push_str(mut out, if with.model == "" { mapping.external_id } else { with.model })
+    out.push_str(",\"input\":")
+    push_spoken_input(mut out, doc.root())
+    // A model that searches does so for every request.
+    if mapping.search.native {
+        out.push_str(",\"tools\":[{\"type\":\"web_search\"")
+        if gateway.search.sent(req, mapping) is .Some(tool) { push_agent_search(mut out, tool) }
+        out.push_str("}],\"tool_choice\":\"required\"")
+    }
+    if agent_effort(req, mapping) is .Some(effort) {
+        out.push_str(",\"reasoning\":{\"effort\":")
+        gateway.js.push_str(mut out, effort)
+        out.push_byte('}')
+    }
+    if req.stream { out.push_str(",\"stream\":true") }
+    let sampling = gateway.chat_request.sampling(req, mapping)
+    if sampling.temperature is .Some(temperature) { push_number(mut out, "temperature", temperature) }
+    if sampling.top_p is .Some(top_p) { push_number(mut out, "top_p", top_p) }
+    if sampling.max_tokens is .Some(most) { push_number(mut out, "max_output_tokens", most) }
+    push_agent_format(mut out, req)
+    out.push_byte('}')
+}
+
+/// The list of messages without empty texts, which this API refuses, and without messages that say nothing else.
+priv fn push_spoken_input(mut out: std.bytes.Bytes, messages: std.json.DocNode) {
+    let input = std.bytes.Bytes.with_capacity(1024)
+    let _ = push_input(mut input, messages, Drawing {})
+    let doc = std.json.Doc.parse_bytes(input) catch { std.json.Bad { .. } => return }
+    out.push_byte('[')
+    let first = true
+    let items = doc.root().elems()
+    while items.next(doc.root()) is .Some(item) {
+        let content = item.get("content")
+        if content is .Some(list) && list.is_array() {
+            let parts = std.bytes.Bytes.with_capacity(256)
+            push_spoken_parts(mut parts, list)
+            if parts.len() == 0 { continue }
+            push_comma(mut out, mut first)
+            out.push_byte('{')
+            let first_field = true
+            let fields = item.fields()
+            while fields.next(item) is .Some(field) {
+                gateway.completion.push_key(mut out, field.key_str(), mut first_field)
+                if field.key_str() == "content" {
+                    out.push_byte('[')
+                    out.push_bytes(parts)
+                    out.push_byte(']')
+                } else {
+                    out.push_bytes(field.value.raw_bytes())
+                }
+            }
+            out.push_byte('}')
+        } else {
+            push_comma(mut out, mut first)
+            out.push_bytes(item.raw_bytes())
+        }
+    }
+    out.push_byte(']')
+}
+
+priv fn push_spoken_parts(mut out: std.bytes.Bytes, list: std.json.DocNode) {
+    let first = true
+    let parts = list.elems()
+    while parts.next(list) is .Some(part) {
+        if part.get("text") is .Some(node) && node.as_str_bytes() is .Some(text) && gateway.completion.is_blank(text) { continue }
+        push_comma(mut out, mut first)
+        out.push_bytes(part.raw_bytes())
+    }
+}
+
+/// What the caller wants of the search. Domains to avoid are marked by a minus.
+priv fn push_agent_search(mut out: std.bytes.Bytes, tool: gateway.search.Tool) {
+    if tool.max_uses is .Some(most) { push_number(mut out, "max_results", most) }
+    if tool.location_json is .Some(place) {
+        out.push_str(",\"user_location\":")
+        out.push_str(place)
+    }
+    if tool.context_size != "" { push_text(mut out, "search_context_size", tool.context_size) }
+    let domains: Vec<str> = tool.allowed_domains.clone()
+    for domain in tool.blocked_domains { domains.push("-$domain") }
+    if domains.is_empty() { return }
+    out.push_str(",\"filters\":{\"search_domain_filter\":[")
+    let first = true
+    for domain in domains {
+        push_comma(mut out, mut first)
+        gateway.js.push_str(mut out, domain)
+    }
+    out.push_str("]}")
+}
+
+priv fn push_agent_format(mut out: std.bytes.Bytes, req: gateway.types.ChatRequest) {
+    if req.response_format_type == "json_object" {
+        out.push_str(",\"text\":{\"format\":{\"type\":\"json_object\"}}")
+        return
+    }
+    if req.response_format_type != "json_schema" { return }
+    let .Some(json) = req.response_format_json else { return }
+    let doc = std.json.Doc.parse_with(json, gateway.completion.STRICT) catch { std.json.Bad { .. } => return }
+    let .Some(asked) = gateway.completion.present(doc.root(), "json_schema") else { return }
+    out.push_str(",\"text\":{\"format\":{\"type\":\"json_schema\"")
+    if gateway.completion.present(asked, "name") is .Some(name) { push_field(mut out, "name", name) } else { push_text(mut out, "name", b"response") }
+    if asked.get("schema") is .Some(schema) { push_field(mut out, "schema", schema) }
+    out.push_str("}}")
+}
+
+// ---------------------------------------------------------------------------
+// Answers
+// ---------------------------------------------------------------------------
+
+/// Reads the 2xx answer of a request that did not ask for a stream.
+pub fn read_agent(body: [u8], route: gateway.types.Route, now_ms: i64) -> gateway.completion.Reply fails { gateway.completion.Fault } {
+    let doc = std.json.Doc.parse_bytes_with(body, gateway.completion.STRICT) catch { std.json.Bad { .. } => fail .Malformed }
+    let root = doc.root()
+    let own = route.mapping.answers ?? route.traits
+    let .Some(output) = root.get("output") else { return gateway.completion.read(body, own, now_ms)? }
+    if !output.is_array() || gateway.completion.is_truthy(root.get("error")) { return gateway.completion.read(body, own, now_ms)? }
+    let text = std.bytes.Bytes.with_capacity(1024)
+    let calls = std.bytes.Bytes.new()
+    let pages = Pages {}
+    let has_text = false
+    let call_count: u64 = 0
+    let items = output.elems()
+    while items.next(output) is .Some(item) {
+        match text_at(item, "type") {
+            "message" => {
+                let .Some(content) = listed(item, "content")? else { continue }
+                let parts = content.elems()
+                while parts.next(content) is .Some(part) {
+                    let .Some(node) = part.get("text") else { continue }
+                    let .Some(piece) = node.as_str_bytes() else { continue }
+                    has_text = true
+                    text.push_bytes(piece)
+                }
+            },
+            "search_results" => if listed(item, "results")? is .Some(results) { pages.add(results) },
+            "function_call" => {
+                if call_count > 0 { calls.push_byte(',') }
+                push_agent_call(mut calls, item, call_count)
+                call_count += 1
+            },
+            _ => {},
+        }
+    }
+    let reason: str = "stop"
+    if call_count > 0 {
+        reason = "tool_calls"
+    } else if text_at(root, "status") == "incomplete" && root.get("incomplete_details") is .Some(details) && text_at(details, "reason") == "max_output_tokens" {
+        reason = "length"
+    }
+    let json = std.bytes.Bytes.with_capacity(body.len())
+    json.push_byte('{')
+    push_head(mut json, .Some(root), now_ms, "chat.completion", "")
+    json.push_str(",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":")
+    if has_text { gateway.js.push_bytes(mut json, text) } else { json.push_str("null") }
+    push_list(mut json, "tool_calls", calls)
+    push_list(mut json, "annotations", pages.notes)
+    json.push_str("},\"finish_reason\":\"")
+    json.push_str(reason)
+    json.push_str("\"}]")
+    push_results(mut json, pages)
+    json.push_str(",\"usage\":{},\"metadata\":null}")
+    let usage = gateway.types.Usage {}
+    let searches: u64 = 0
+    if root.get("usage") is .Some(node) && gateway.completion.is_truthy(.Some(node)) {
+        usage = agent_usage(node)?
+        searches = searches_run(node) ?? 0
+    }
+    let reply = gateway.completion.Reply.translated(
+        move json,
+        if has_text { .Some(text.into_str_lossy()) } else { .None },
+        .None,
+        if call_count > 0 { .Some("[${std.text.from_utf8_lossy(calls)}]") } else { .None },
+        .Some(reason),
+        usage,
+        gateway.js.utf16_len(body),
+    )
+    reply.web_searches = searches
+    reply
+}
+
+/// A field TypeScript goes through as a list, `None` when it has nothing in it to go through.
+priv fn listed(item: std.json.DocNode, key: str) -> Option<std.json.DocNode> from { item } fails { gateway.completion.Fault } {
+    let .Some(found) = gateway.completion.present(item, key) else { return .None }
+    if found.is_array() { return .Some(found) }
+    if found.is_str() { return .None }
+    fail .Unsupported
+}
+
+priv fn push_agent_call(mut out: std.bytes.Bytes, item: std.json.DocNode, index: u64) {
+    out.push_str("{\"id\":")
+    push_first(mut out, item, ["call_id", "id"])
+    out.push_str(",\"type\":\"function\",\"index\":")
+    out.push_u64(index)
+    out.push_str(",\"function\":{\"name\":")
+    push_first(mut out, item, ["name"])
+    out.push_str(",\"arguments\":")
+    push_first(mut out, item, ["arguments"])
+    out.push_str("}}")
+}
+
+/// The first of the fields that is there, else an empty text.
+priv fn push_first(mut out: std.bytes.Bytes, item: std.json.DocNode, keys: [str]) {
+    for key in keys {
+        if gateway.completion.present(item, key) is .Some(value) {
+            gateway.completion.push_value(mut out, value)
+            return
+        }
+    }
+    out.push_str("\"\"")
+}
+
+/// The counts of a whole answer, which has a name of its own for what was written to the cache.
+priv fn agent_usage(node: std.json.DocNode) -> gateway.types.Usage fails { gateway.completion.Fault } {
+    let usage = read_usage(node, false)?
+    let written: Option<u64> = .None
+    if gateway.completion.present(node, "input_tokens_details") is .Some(details) { written = gateway.completion.count_in(details, "cache_creation_input_tokens", false)? }
+    if written is .Some(0) { written = .None }
+    usage.cache_write_tokens = written
+    usage.cache_write_5m_tokens = written
+    usage
+}
+
+/// The searches `usage` bills for, if it says.
+priv fn searches_run(usage: std.json.DocNode) -> Option<u64> {
+    let .Some(details) = usage.get("tool_calls_details") else { return .None }
+    let .Some(search) = details.get("search_web") else { return .None }
+    let .Some(count) = search.get("invocation") else { return .None }
+    let .Some(n) = count.as_f64() else { return .None }
+    .Some(if n > 0.0 && n < 4_294_967_296.0 { n.to_u64() } else { 0 })
+}
+
+/// The pages the model read, three times over: as citations, as they came, and as bare addresses. Lists
+/// without their brackets.
+priv struct Pages {
+    notes: std.bytes.Bytes = std.bytes.Bytes.new(),
+    results: std.bytes.Bytes = std.bytes.Bytes.new(),
+    urls: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+priv fn Pages.add(mut p: Pages, list: std.json.DocNode) {
+    let items = list.elems()
+    while items.next(list) is .Some(page) {
+        let .Some(url) = page.get("url") else { continue }
+        if !url.is_str() { continue }
+        if p.urls.len() > 0 {
+            p.notes.push_byte(',')
+            p.results.push_byte(',')
+            p.urls.push_byte(',')
+        }
+        gateway.completion.push_value(mut p.urls, url)
+        p.results.push_str("{\"url\":")
+        gateway.completion.push_value(mut p.results, url)
+        for key in ["title", "snippet", "date", "last_updated", "source"] { push_filled(mut p.results, page, key) }
+        p.results.push_byte('}')
+        p.notes.push_str("{\"type\":\"url_citation\",\"url_citation\":{\"url\":")
+        gateway.completion.push_value(mut p.notes, url)
+        // A page without a title goes by its address.
+        if gateway.completion.is_truthy(page.get("title")) { push_filled(mut p.notes, page, "title") } else { push_field(mut p.notes, "title", url) }
+        for key in ["date", "last_updated"] { push_filled(mut p.notes, page, key) }
+        p.notes.push_str(",\"start_index\":0,\"end_index\":0}}")
+    }
+}
+
+/// Appends the two lists that stand beside the choices.
+priv fn push_results(mut out: std.bytes.Bytes, p: Pages) {
+    push_list(mut out, "search_results", p.results)
+    push_list(mut out, "citations", p.urls)
+}
+
+priv fn push_filled(mut out: std.bytes.Bytes, node: std.json.DocNode, key: str) {
+    if node.get(key) is .Some(value) && gateway.completion.is_truthy(.Some(value)) { push_field(mut out, key, value) }
+}
+
+/// The pages an event of a stream brings.
+priv fn pages_in(item: Option<std.json.DocNode>) -> Pages {
+    let pages = Pages {}
+    if is_item(item, "search_results") && item is .Some(node) && node.get("results") is .Some(list) && list.is_array() { pages.add(list) }
+    pages
+}

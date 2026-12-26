@@ -1,0 +1,306 @@
+/// What the realtime sessions of Gemini, ElevenLabs and OpenAI Live have in common: their timers, the messages that
+/// wait their turn, back pressure and the end.
+///
+/// TypeScript chains the messages of each socket on a promise, so that one is handled after the other although
+/// billing and account checks take time. A [[Queue]] stands for such a chain.
+namespace gateway.realtime_voice
+
+/// Something that waits in a queue.
+pub enum Item {
+    /// `socket` tells the provider's sockets of a session that opens several apart.
+    Frame { data: std.bytes.Bytes, is_binary: bool, socket: u64 = 0 },
+    /// The socket is gone.
+    Gone { code: u16, reason: str, socket: u64 = 0 },
+    /// Bill what is left, then close.
+    Settle { code: u16, reason: str },
+}
+
+pub struct Queue {
+    priv items: Vec<Option<Item>> = [],
+    priv from: u64 = 0,
+    pub bytes: u64 = 0,
+}
+
+/// What a waiting message counts at least, so that many empty ones are bounded too.
+priv const LEAST_BYTES: u64 = 1024
+
+priv fn weight(item: Item) -> u64 { if item is .Frame { data, .. } { std.num.max(data.len(), LEAST_BYTES) } else { 0 } }
+
+pub fn Queue.new() -> Queue { Queue {} }
+
+pub fn Queue.push(mut q: Queue, move item: Item) {
+    q.bytes += weight(item)
+    q.items.push(.Some(item))
+}
+
+pub fn Queue.is_empty(q: Queue) -> bool { q.items.is_empty() }
+
+pub fn Queue.take(mut q: Queue) -> Option<Item> {
+    if q.from >= q.items.len() { return .None }
+    let item = std.mem.replace(mut q.items[q.from], .None)
+    q.from += 1
+    if q.from == q.items.len() {
+        q.items.clear()
+        q.from = 0
+    }
+    if item is .Some(found) { q.bytes = q.bytes.saturating_sub(weight(found)) }
+    item
+}
+
+/// A socket that takes its data too slowly.
+@derive(Copy)
+priv struct Jam {
+    side: gateway.realtime.Side,
+    since: i64,
+    look_at: i64,
+}
+
+/// Why nothing is read from a socket.
+@derive(Copy, Eq)
+pub enum Halt { Queue, Pressure }
+
+pub struct Base {
+    priv asked: u64 = 0,
+    pub finalized: bool = false,
+    pub spend: gateway.scores.Num = gateway.scores.ZERO,
+    pub bytes_in: u64 = 0,
+    pub bytes_out: u64 = 0,
+    pub client_alive: bool = true,
+    pub provider_alive: bool = true,
+    pub ends_at: i64,
+    pub ping_at: i64,
+    pub renew_at: i64,
+    priv client_waits: u64 = 0,
+    priv provider_waits: u64 = 0,
+    /// The sockets written to since [[Base.buffered]], in order.
+    priv sent: Vec<gateway.realtime.Side> = [],
+    priv jams: Vec<Jam> = [],
+    priv client_halts: Vec<Halt> = [],
+    priv provider_halts: Vec<Halt> = [],
+}
+
+pub fn Base.start(about: gateway.realtime.About, now_ms: i64) -> Base {
+    Base {
+        ends_at: now_ms + about.limits.max_session_ms,
+        ping_at: now_ms + about.limits.ping_ms,
+        renew_at: now_ms + gateway.realtime.HEARTBEAT_MS,
+    }
+}
+
+/// Asks for a job and gives the id its answer will carry.
+pub fn Base.ask(mut b: Base, mut turn: gateway.realtime.Turn, move job: gateway.realtime.Job) -> u64 {
+    b.asked += 1
+    turn.ask(b.asked, job)
+    b.asked
+}
+
+pub fn Base.to_client(mut b: Base, mut turn: gateway.realtime.Turn, move data: std.bytes.Bytes) {
+    if turn.send(.Client, data) && !b.sent.contains(.Client) { b.sent.push(.Client) }
+}
+
+pub fn Base.to_provider(mut b: Base, mut turn: gateway.realtime.Turn, move data: std.bytes.Bytes) -> bool {
+    let sent = turn.send(.Provider, data)
+    if sent && !b.sent.contains(.Provider) { b.sent.push(.Provider) }
+    sent
+}
+
+/// The next time an interval runs out.
+pub fn after(due: i64, every: i64, now_ms: i64) -> i64 { if due + every > now_ms { due + every } else { now_ms + every } }
+
+/// The earliest of the timers all sessions have.
+pub fn Base.wakes_at(b: Base) -> i64 {
+    let first = std.num.min(b.ends_at, std.num.min(b.ping_at, b.renew_at))
+    for jam in b.jams { first = std.num.min(first, jam.look_at) }
+    first
+}
+
+/// Sends a ping each way, or says that the last one was not answered. `has_provider` is false while a session has
+/// no provider's socket.
+pub fn Base.ping(mut b: Base, about: gateway.realtime.About, mut turn: gateway.realtime.Turn, has_provider: bool) -> bool {
+    b.ping_at = after(b.ping_at, about.limits.ping_ms, turn.now_ms)
+    if !b.client_alive || (has_provider && !b.provider_alive) { return false }
+    b.client_alive = turn.client != .Open
+    turn.ping(.Client)
+    b.provider_alive = !has_provider || turn.provider != .Open
+    if has_provider { turn.ping(.Provider) }
+    true
+}
+
+pub fn Base.renew(mut b: Base, mut turn: gateway.realtime.Turn) {
+    b.renew_at = after(b.renew_at, gateway.realtime.HEARTBEAT_MS, turn.now_ms)
+    turn.start(.Renew)
+}
+
+pub fn Base.halt(mut b: Base, mut turn: gateway.realtime.Turn, side: gateway.realtime.Side, why: Halt) {
+    let halts = if side == .Client { b.client_halts.clone() } else { b.provider_halts.clone() }
+    if halts.contains(why) { return }
+    if halts.is_empty() && turn.door(side) == .Open { turn.pause(side) }
+    if side == .Client { b.client_halts.push(why) } else { b.provider_halts.push(why) }
+}
+
+pub fn Base.go_on(mut b: Base, mut turn: gateway.realtime.Turn, side: gateway.realtime.Side, why: Halt) {
+    let halts = if side == .Client { b.client_halts.clone() } else { b.provider_halts.clone() }
+    if !halts.contains(why) { return }
+    if side == .Client { b.client_halts.retain { h => h != why } } else { b.provider_halts.retain { h => h != why } }
+    if halts.len() == 1 && turn.door(side) == .Open { turn.resume(side) }
+}
+
+/// Messages TypeScript lets wait without a limit are held here in at least so many bytes.
+pub const LEAST_ROOM: u64 = 4_194_304
+
+/// Keeps what waits to be handled within bounds by reading no further.
+pub fn Base.bound(mut b: Base, mut turn: gateway.realtime.Turn, side: gateway.realtime.Side, waiting: u64, most: u64) {
+    if waiting > most {
+        b.halt(mut turn, side, .Queue)
+    } else if waiting <= most / 4 {
+        b.go_on(mut turn, side, .Queue)
+    }
+}
+
+/// Takes in how much waits to be sent. A socket that something was sent to although too much waits there stops the
+/// reading of the other one until it has caught up. With `together` one slow socket is looked after at a time.
+pub fn Base.buffered(
+    mut b: Base,
+    about: gateway.realtime.About,
+    mut turn: gateway.realtime.Turn,
+    client: u64,
+    provider: u64,
+    together: bool,
+) {
+    b.client_waits = client
+    b.provider_waits = provider
+    let written = std.mem.take(mut b.sent)
+    for side in written {
+        if (if side == .Client { client } else { provider }) > about.limits.max_buffered { b.jam(mut turn, side, together) }
+    }
+}
+
+priv fn other(side: gateway.realtime.Side) -> gateway.realtime.Side { if side == .Client { .Provider } else { .Client } }
+
+priv fn Base.jam(mut b: Base, mut turn: gateway.realtime.Turn, side: gateway.realtime.Side, together: bool) {
+    if b.finalized || b.jams.any({ jam => together || jam.side == side }) { return }
+    b.jams.push(Jam { side, since: turn.now_ms, look_at: turn.now_ms + 100 })
+    b.halt(mut turn, other(side), .Pressure)
+}
+
+/// The socket that takes its data too slowly, for a kind that looks after one at a time.
+pub fn Base.jammed(b: Base) -> Option<gateway.realtime.Side> { if b.jams.get_view(0) is .Some(jam) { .Some(jam.side) } else { .None } }
+
+/// Looks after the slow sockets that are due. True when one has been stuck for too long.
+pub fn Base.look_at_jams(mut b: Base, about: gateway.realtime.About, mut turn: gateway.realtime.Turn) -> bool {
+    let kept: Vec<Jam> = []
+    let is_stuck = false
+    let freed: Vec<gateway.realtime.Side> = []
+    for jam in b.jams {
+        if jam.look_at > turn.now_ms {
+            kept.push(jam)
+            continue
+        }
+        let waits = if jam.side == .Client { b.client_waits } else { b.provider_waits }
+        if waits <= about.limits.max_buffered / 4 {
+            freed.push(other(jam.side))
+        } else if turn.now_ms - jam.since > about.limits.stuck_ms {
+            is_stuck = true
+        } else {
+            kept.push(Jam { look_at: after(jam.look_at, 100, turn.now_ms), ..jam })
+        }
+    }
+    b.jams = move kept
+    for side in freed { b.go_on(mut turn, side, .Pressure) }
+    is_stuck
+}
+
+/// Forgets a provider's socket that is replaced, and what was held back for it.
+pub fn Base.forget_provider(mut b: Base, mut turn: gateway.realtime.Turn) {
+    let held = b.jams.any({ jam => jam.side == .Provider })
+    b.jams.retain { jam => jam.side != .Provider }
+    b.provider_halts.clear()
+    b.provider_waits = 0
+    b.sent.retain { side => side != .Provider }
+    if held { b.go_on(mut turn, .Client, .Pressure) }
+}
+
+/// `shutdown`: closes both sockets, gives the lease back and closes the session's row. Only the first call counts.
+pub fn Base.shut(mut b: Base, mut turn: gateway.realtime.Turn, code: u16, reason: str, failed: bool) {
+    if b.finalized { return }
+    b.hang_up(mut turn, code, reason)
+    b.close_record(mut turn, reason, failed)
+}
+
+/// The first half of [[Base.shut]], for a session that still has something to bill in between.
+pub fn Base.hang_up(mut b: Base, mut turn: gateway.realtime.Turn, code: u16, reason: str) {
+    b.finalized = true
+    b.jams.clear()
+    turn.close(.Client, code, reason)
+    turn.close(.Provider, 1000, "")
+    turn.start(.Release)
+}
+
+pub fn Base.close_record(b: Base, mut turn: gateway.realtime.Turn, reason: str, failed: bool) {
+    turn.start(.CloseRecord { failed, reason: reason.clone(), bytes_in: b.bytes_in, bytes_out: b.bytes_out })
+    turn.finish()
+}
+
+/// Whether the session has used up what one may cost. `None` when the limit is no number, over which TypeScript trips.
+pub fn Base.is_spent(b: Base, about: gateway.realtime.About) -> Option<bool> {
+    // Decimal knows these two as well, and nothing reaches either.
+    if about.limits.max_spend == "Infinity" || about.limits.max_spend == "NaN" { return .Some(false) }
+    let .Some(most) = gateway.scores.Num.parse(about.limits.max_spend) else { return .None }
+    .Some(b.spend.at_least(most))
+}
+
+pub fn spent_message(about: gateway.realtime.About) -> str {
+    "This session has reached its spend limit ($$${about.limits.max_spend}). Reconnect to start a new session."
+}
+
+pub const NO_CREDITS: str = "Organization has insufficient credits to continue this session."
+pub const TOO_LONG: str = "Maximum realtime session duration reached. Reconnect to continue."
+
+pub fn rate_message(retry_after: Option<u64>) -> str {
+    if retry_after is .Some(seconds) && seconds > 0 { return "Provider rate limit exceeded; retry after ${seconds}s." }
+    "Provider rate limit exceeded."
+}
+
+/// `upstream_closed_<code>` with the start of the provider's reason.
+pub fn closed_reason(code: u16, reason: str) -> str {
+    let detail = gateway.realtime.head(std.bytes.to_str(gateway.retry.trimmed(reason)) ?? "", 90)
+    if detail.is_empty() { "upstream_closed_${code.to_u64()}" } else { "upstream_closed_${code.to_u64()}: $detail" }
+}
+
+/// What JSON from a socket turned out to be.
+pub enum Read {
+    Object(gateway.value.Value),
+    /// No JSON, or not an object.
+    Broken,
+    /// JSON nested deeper than this gateway follows.
+    TooDeep,
+}
+
+/// `JSON.parse(data.toString())` for a client's message.
+pub fn read(data: [u8]) -> Read {
+    // Node.js keeps a byte order mark in the text, which JSON.parse does not take.
+    let mark: [u8; 3] = b"\xef\xbb\xbf"
+    if std.bytes.starts_with(data, mark) { return .Broken }
+    let value = gateway.value.parse(data) catch {
+        std.json.Bad { .. } => {
+            let any_depth = std.json.ParseOptions { max_depth: data.len() }
+            let _ = std.json.Doc.parse_bytes_with(data, any_depth) catch { std.json.Bad { .. } => return .Broken }
+            return .TooDeep
+        },
+    }
+    if value is .Object(_) { .Object(move value) } else { .Broken }
+}
+
+/// Whether `value[key]` is there and not null.
+pub fn has(value: gateway.value.Value, key: str) -> bool {
+    let .Some(found) = gateway.value.get(value, key) else { return false }
+    !(found is .Null)
+}
+
+/// `value[key]`, or undefined.
+pub fn at(value: gateway.value.Value, key: str) -> gateway.value.Value {
+    if gateway.value.get(value, key) is .Some(found) { found.to_owned() } else { .Undefined }
+}
+
+/// The share a discount leaves off, zero when it is not readable.
+pub fn share(text: str) -> gateway.scores.Num { gateway.scores.Num.parse(text) ?? gateway.scores.ZERO }

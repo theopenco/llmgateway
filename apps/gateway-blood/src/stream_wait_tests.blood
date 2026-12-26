@@ -1,0 +1,72 @@
+namespace gateway.stream
+
+priv const PLAIN: str = "data: {\"id\":\"c\",\"created\":1,\"choices\":[{\"index\":0,\"delta\":{\"content\":\"a\\\"}{\\\\\"},\"finish_reason\":null}]}\n\n"
+
+/// What the client gets of `all` in pieces that end at `cuts`, how it ended and what is left, when events that wait are
+/// looked at in the way that begins at `notes_from` bytes.
+priv fn told(all: [u8], cuts: [u64], notes_from: u64, rejects_empty: bool) -> str {
+    let s = Stream.new("a/b", 5)
+    s.notes_from = notes_from
+    s.rejects_empty = rejects_empty
+    let out = std.bytes.Bytes.new()
+    let steps: str = ""
+    let from: u64 = 0
+    let last = Progress.More
+    for cut in cuts {
+        last = feed(mut s, all[from..cut], mut out)
+        from = cut
+        // Not only what comes, also when it comes.
+        steps.push(" ${out.len()}")
+        if !(last is .More | .FirstToken) { break }
+    }
+    if last is .More | .FirstToken { last = end(mut s, mut out) }
+    let how = match last { .Done => "done", .Failed => "failed", _ => "open" }
+    "$how$steps ${logged_content(s)} ${std.text.from_utf8_lossy(s.pending)}\n${std.text.from_utf8_lossy(out)}"
+}
+
+test "events in pieces are read at the same moment, whether notes are taken or not" {
+    provide { std.sys.Host } {
+        let m = gateway.robust.maker(4_000)
+        let parts: [str; 38] = [
+            PLAIN, PLAIN, "data: ", "data:", "data", "event: x\n", ": ping\n", ": ping\n\n", "id: 7\n", "\n", "\n\n", "\r\n", "\r", "{", "}", "[", "]", "\"", "\\", "\\\"", "{}", "{\"a\":[1,\n2]}", "{\"choices\":[{\"delta\":{\"content\":\"b\"},", "\"index\":0}]}", " ", ",", "\u{A0}", "\u{FEFF}", "\u{E9}",
+            "data: [DONE]\n\n", "data: \n", "\ndata: ", "data: {\"id\":\"d\",\n\"created\":2,\n\"choices\":[{\"index\":0,\"delta\":{\"content\":\"c\"}}]}\n\n", "data: {\"id\":\"e\",\ndata: \"choices\":[{\"index\":0,\"delta\":{\"content\":\"d\"}}]}\n\n", "stray", "data: 5\n", "\n: x\n", "data: \"a",
+        ]
+        let read: u64 = 0
+        while m.goes_on() {
+            let all = m.sentence(14, parts)
+            if m.below(5) > 0 {
+                let opened = std.bytes.Bytes.new()
+                opened.push_str(PLAIN)
+                opened.push_bytes(all)
+                all = opened
+            }
+            let cuts: Vec<u64> = []
+            let at: u64 = 0
+            let small = m.flips()
+            while at < all.len() {
+                at = if small { std.num.min(at + 1 + m.below(4), all.len()) } else { m.piece(all, at) }
+                cuts.push(at)
+            }
+            let empty = m.flips()
+            let with = told(all, cuts, 0, empty)
+            std.test.assert_eq(std.text.from_utf8_lossy(all), with, told(all, cuts, std.u64.MAX, empty))
+            if with.starts_with("done") { read += 1 }
+        }
+        assert read > m.rounds / 100
+    }
+}
+
+test "lines without an event, and events in crumbs, are not read over and over" {
+    let s = Stream.new("a/b", 5)
+    let out = std.bytes.Bytes.new()
+    let _ = feed(mut s, b"data: {\"id\":\"c\",\"created\":1,\"choices\":[{\"index\":0,\"delta\":{\"content\":\"a\"}}]}\n\n", mut out)
+    for _ in 0..2_000 { let _ = feed(mut s, b"event: x\n", mut out) }
+    assert s.passed == 18_000 && s.pending.len() == 18_000
+    let _ = feed(mut s, b"data: {\"id\":\"c\",\"created\":1,\"x\":[", mut out)
+    for _ in 0..2_000 { let _ = feed(mut s, b"{\"a\":\"}\"}\n,", mut out) }
+    assert s.passed == 18_000 && s.waits.seen == s.pending.len()
+    out.clear()
+    let _ = feed(mut s, b"0],\"choices\":[{\"index\":0,\"delta\":{\"content\":\"b\"}}]}", mut out)
+    assert std.bytes.find(out, 0, out.len(), b"\"content\":\"b\"") < out.len()
+    assert s.pending.len() == 0 && s.passed == 0
+}

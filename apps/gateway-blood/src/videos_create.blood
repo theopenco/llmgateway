@@ -1,0 +1,970 @@
+/// `POST /v1/videos`: takes a request for a video, has a provider begin with it and stores the job. The worker looks after the
+/// job from then on. Mirrors `videos.ts` step by step, because every step can refuse and the first to do so counts.
+namespace gateway.videos_create
+
+/// The request once it is known what is to be made.
+priv struct Case {
+    about: gateway.videos_log.About,
+    ask: gateway.videos_request.Ask,
+    /// The body as the client sent it.
+    raw: gateway.value.Value,
+    payer: gateway.svc_account.Payer,
+    /// Who can make it, once chosen the best first.
+    makers: Vec<gateway.videos_choice.Maker>,
+    /// The names of the makers in the order they are asked when one fails.
+    ranks: Vec<str> = [],
+    /// Whether only the best may be asked, whatever becomes of it.
+    is_final: bool = false,
+    /// The maker in use.
+    provider: str = "",
+    external_id: str = "",
+    deployment: gateway.videos_catalogue.Deployment = gateway.videos_catalogue.Deployment {},
+    limits: gateway.videos_catalogue.Limits,
+    search: gateway.videos_keys.Search,
+    draft: Option<gateway.videos_draft.Draft>,
+    /// What the draft means to the provider.
+    stage: gateway.videos_bodies.Draft,
+    is_preview: bool,
+    size: gateway.videos_catalogue.Size,
+    /// As the provider is told, -1 when the model chooses.
+    seconds: i64,
+    /// The longest the video can become.
+    longest: u64,
+    audio: bool,
+    images: u64,
+    /// Reference videos to be billed.
+    videos: u64,
+    keeps_bodies: bool,
+    /// Whose name the job gets.
+    id: str,
+    trace: gateway.trace.Trace,
+}
+
+/// The pictures as they are sent.
+priv struct Pictures {
+    first: Option<gateway.videos_bodies.Picture> = .None,
+    last: Option<gateway.videos_bodies.Picture> = .None,
+    references: Vec<gateway.videos_bodies.Picture> = [],
+}
+
+/// What screening made of the request, for the job's row.
+priv struct Screened {
+    judged: gateway.svc_safety.Judged,
+    /// The fingerprint of the content policy a draft of the preview model was checked under.
+    policy: Option<str>,
+}
+
+/// What the request holds of its payer's money until the job's row does.
+priv struct Holds {
+    submitted_usd: f64 = 0.0,
+    in_wallet: bool = false,
+}
+
+priv enum Result {
+    Job(std.bytes.Bytes),
+    /// The answer to a failure of our account with the provider.
+    Account(gateway.svc_errors.Answer),
+}
+
+priv fn refuse(status: u16, message: str) -> gateway.auth.Refusal { gateway.auth.Refusal { status, message: message.clone() } }
+
+pub fn serve(mut d: gateway.desk.Desk, mut c: gateway.desk.Call)
+    needs { gateway.desk.Host }
+    fails { gateway.auth.Refusal, gateway.desk.Unavailable, gateway.desk.Rejected, gateway.desk.Left }
+{
+    let raw = gateway.door.json_body(mut d, mut c)?
+    let previews = gateway.videos_request.preview_names(d.catalogue)
+    let ask = match move gateway.videos_request.check(raw, d.catalogue.video_sizes, previews)? {
+        .Right(found) => found,
+        .Wrong(issues) => {
+            gateway.door.refuse_body(mut d, mut c, issues)
+            return
+        },
+    }
+    let began_ms = gateway.desk.now_ms(d)
+    // A video is made and paid for whether or not the client waits for the answer.
+    d.outlives_client = true
+    defer d.outlives_client = false
+    let result = create(mut d, mut c, move raw, move ask, previews, began_ms)?
+    match result {
+        .Job(json) => gateway.desk.send_json(mut d, mut c, 200, json),
+        .Account(answer) => {
+            let lines: str = ""
+            for (name, value) in answer.headers { lines.push("${std.text.ascii_lower_str(name)}: $value\r\n") }
+            gateway.desk.send_json(mut d, mut c, answer.status, std.bytes.of_str(answer.body), lines)
+        },
+    }
+}
+
+priv fn create(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, move raw: gateway.value.Value, move ask: gateway.videos_request.Ask, previews: Vec<str>, began_ms: i64) -> Result
+    needs { gateway.desk.Host }
+    fails { gateway.auth.Refusal, gateway.desk.Unavailable, gateway.desk.Rejected, gateway.desk.Left }
+{
+    let it = admitted(mut d, mut c, move raw, move ask, previews, began_ms)?
+    let (held, routing) = chosen(mut d, c, mut it)?
+    let pictures = pictures_of(mut d, mut it) catch {
+        gateway.auth.Refusal { status, message, .. } => {
+            log_end(mut d, mut c, it, held, routing, status.to_u64(), message, .Client)?
+            fail refuse(status, message)
+        },
+        gateway.desk.Left {} => fail gateway.desk.Left {},
+    }
+    let screened = screen(mut d, mut c, it, held, routing, pictures)?
+    submit(mut d, mut c, mut it, screened, pictures, move held, routing)?
+}
+
+// What is asked for, and by whom
+
+priv fn admitted(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, move raw: gateway.value.Value, move ask: gateway.videos_request.Ask, previews: Vec<str>, began_ms: i64) -> Case
+    needs { gateway.desk.Host }
+    fails { gateway.auth.Refusal, gateway.desk.Unavailable, gateway.desk.Rejected }
+{
+    let (key, payer) = gateway.videos_read.caller(mut d, mut c, true)?
+    let request_id = gateway.svc_log.request_id_of(mut d, mut c)
+    let organization = payer.organization.clone()
+    gateway.svc_account.assert_no_coding_plan(organization, "Video generation is")?
+    let policy = gateway.svc_account.get_active_compliance_policy(organization, key)
+    if policy.keeps_nothing() { fail refuse(400, "Video generation is unavailable while zero data retention is active because video jobs require temporary output storage.") }
+
+    let is_preview = previews.any({ name => name == ask.model })
+    let draft: Option<gateway.videos_draft.Draft> = .None
+    if ask.draft_id is .Some(id) { draft = .Some(gateway.videos_draft.require(mut d, id, key, payer, previews)?) }
+    let prompt = ask.prompt.clone() ?? ""
+    let seconds = ask.seconds ?? if is_preview { 10 } else { 0 }
+    if draft is .Some(found) {
+        prompt = found.job.prompt.clone()
+        seconds = found.seconds
+    }
+
+    let named = gateway.videos_request.find_model(d.catalogue, ask.model, gateway.desk.now_ms(d))?
+    let model = d.catalogue.models[named.model].id.clone()
+    let limits = d.catalogue.models[named.model].video.clone() ?? gateway.videos_catalogue.Limits {}
+    let makers = gateway.videos_choice.makers_of(d.catalogue.models[named.model], gateway.desk.now_ms(d))
+
+    gateway.svc_account.assert_test_wallet_model_allowed(d, payer.wallet, model)?
+    if limits.needs_image && ask.mode is .None { fail refuse(400, "Model $model requires an input image. Please provide an image using the \"image\" field.") }
+    if draft is .Some(found) {
+        let is_other = found.job.model != model || named.provider is .Some(wanted) && wanted != found.job.used_provider
+        if is_other { fail refuse(400, "Draft ${found.job.id} was rendered with ${found.job.used_provider}/${found.job.model}; send that model") }
+    }
+
+    let wanted = size_of(d, ask, is_preview)
+    let renders_draft = ask.draft || is_preview && draft is .None && resolution(wanted) == "480p"
+    if draft is .Some(_) {
+        if is_preview && resolution(wanted) != "1080p" { fail refuse(400, "Kling 4.5 Preview drafts can only be completed at 1080p") }
+        if !(resolution(wanted) is "1080p" | "4k") { fail refuse(400, "Rendering a draft again needs a 1080p or 4K size, such as 1920x1080 or 3840x2160") }
+    }
+    if ask.draft && wanted is .Some(size) && size.resolution != "480p" { fail refuse(400, "Drafts render at 480p; omit size or send a 480p size such as 854x480") }
+    if gateway.videos_rules.refused_length(model, limits, makers.any({ maker => maker.deployment.picks_length }), seconds) is .Some(message) { fail refuse(400, message) }
+    let follows_input = makers.any({ maker => maker.deployment.follows_audio }) || ask.source is .Some(source) && source.is_edit
+    let most = limits.max_seconds ?? 0
+    let longest: u64 = if seconds == gateway.videos_rules.AUTO { most } else if follows_input { std.num.max(std.num.max(seconds, 0i64).to_u64(), most) } else { std.num.max(seconds, 0i64).to_u64() }
+
+    let wish = gateway.account.Wish { model: model.clone(), requested_provider: named.provider.clone(), client_ip: c.client_ip.clone() }
+    match gateway.svc_account.validate_request_model_access(mut d, key, payer.project.organization_id, organization, wish)? {
+        .Allowed(_) => {},
+        .Denied(reason) => fail refuse(403, reason),
+    }
+    makers = gateway.videos_choice.admitted(makers, organization, model)
+    if !policy.is_open() {
+        let is_barred = named.provider is .Some(name) && !complies(d, policy, name, model)
+        let has_model = gateway.compliance.admits_model(policy, gateway.compliance.question(d.catalogue, gateway.compliance.Claims.none(), named.provider ?? "", model))
+        makers = only(makers, { maker => complies(d, policy, maker.provider, model) })
+        if is_barred || !has_model || makers.is_empty() {
+            gateway.svc_account.log_compliance_block(mut d, payer.project.organization_id, .Some(key.id.clone()), .Some(model.clone()))
+            fail refuse(403, gateway.compliance.block_message(model, .None))
+        }
+    }
+    // Each of these leaves only makers that can do it, of the provider the client named.
+    if ask.seed is .Some(_) {
+        makers = only(makers, { maker => maker.provider == "bytedance" && maker.deployment.shape is .Seedance | .SeedanceLong && (named.provider ?? maker.provider) == maker.provider })
+        if makers.is_empty() { fail refuse(400, "seed is only supported for bytedance Seedance 2.x models") }
+    }
+    if ask.effort is .Some(_) {
+        makers = only(makers, { maker => maker.provider == "fal-ai" && maker.deployment.shape is .Flux && (named.provider ?? maker.provider) == maker.provider })
+        if makers.is_empty() { fail refuse(400, "reasoning_effort is only supported for fal-ai/flux-3-max video generation") }
+    }
+    if renders_draft || draft is .Some(_) {
+        let owner: Option<str> = if draft is .Some(found) { .Some(found.job.used_provider.clone()) } else { .None }
+        makers = only(makers, { maker => maker.deployment.drafts && (named.provider ?? maker.provider) == maker.provider && (owner ?? maker.provider) == maker.provider })
+        if makers.is_empty() { fail refuse(400, "Model $model does not support draft mode") }
+    }
+
+    let ready = gateway.videos_choice.candidates(makers, named.provider)
+    let offers: Vec<Vec<str>> = []
+    for maker in ready { offers.push(maker.deployment.sizes.clone()) }
+    let usual: str = if ask.draft { "854x480" } else { gateway.videos_rules.default_size(d.catalogue.video_sizes, offers) }
+    let size: gateway.videos_catalogue.Size = if wanted is .Some(found) {
+        found.clone()
+    } else if gateway.videos_rules.find_size(d.catalogue.video_sizes, usual) is .Some(found) {
+        found.to_owned()
+    } else {
+        fail gateway.refuse.unexpected()
+    }
+    let audio = ask.audio ?? (ready.is_empty() || ready.any({ maker => maker.deployment.speaks }))
+    let stage: gateway.videos_bodies.Draft = if renders_draft { .Render } else { .None }
+    let videos = ask.videos.len()
+    if draft is .Some(found) {
+        audio = found.audio
+        stage = .Finalize { upstream_id: found.job.upstream_id.clone(), seconds: found.seconds, audio: found.audio, has_video: found.has_video }
+        videos = found.videos
+    }
+    let retains = gateway.svc_account.retains(d, organization, key)
+    let search = gateway.videos_keys.Search {
+        organization_id: organization.id.clone(),
+        mode: payer.project.mode.clone(),
+        model: model.clone(),
+        variant: gateway.svc_account.get_licensed_organization_env_variant(d, organization),
+        named: named.provider.clone(),
+    }
+    let about = gateway.videos_log.About {
+        request_id,
+        organization_id: organization.id.clone(),
+        project_id: payer.project.id.clone(),
+        mode: payer.project.mode.clone(),
+        key,
+        model,
+        named: named.provider.clone(),
+        prompt,
+        identifier: ask.identifier.clone(),
+        retains,
+        began_ms,
+    }
+    let is_debugged = d.cfg.keeps_bodies || gateway.svc_account.header(c, "x-debug") is .Some("true")
+    Case {
+        about, raw, payer, makers, limits, search, draft, stage, is_preview, size, seconds, longest, audio, videos,
+        images: ask.images(),
+        ask,
+        keeps_bodies: is_debugged && retains,
+        id: gateway.desk.short_id(mut d),
+        trace: gateway.door.trace_of(d, c),
+    }
+}
+
+priv fn complies(d: gateway.desk.Desk, policy: gateway.compliance.Active, provider: str, model: str) -> bool {
+    gateway.compliance.admits_provider(policy, gateway.compliance.question(d.catalogue, gateway.compliance.Claims.none(), provider, model))
+}
+
+priv fn only(makers: Vec<gateway.videos_choice.Maker>, fits: gateway.videos_choice.Maker -> bool) -> Vec<gateway.videos_choice.Maker> {
+    let found: Vec<gateway.videos_choice.Maker> = []
+    for maker in makers { if fits(maker) { found.push(maker.clone()) } }
+    found
+}
+
+priv fn Case.take(mut it: Case, maker: gateway.videos_choice.Maker) {
+    it.provider = maker.provider.clone()
+    it.external_id = maker.external_id.clone()
+    it.deployment = maker.deployment.clone()
+}
+
+/// The size the client asks for, or the one the preview model has without being asked.
+priv fn size_of(d: gateway.desk.Desk, ask: gateway.videos_request.Ask, is_preview: bool) -> Option<gateway.videos_catalogue.Size> {
+    let name = ask.size.clone() ?? if !is_preview { "" } else if ask.draft { "848x480" } else { "1920x1080" }
+    if gateway.videos_rules.find_size(d.catalogue.video_sizes, name) is .Some(size) { .Some(size.to_owned()) } else { .None }
+}
+
+priv fn resolution(size: Option<gateway.videos_catalogue.Size>) -> str { if size is .Some(found) { found.resolution.clone() } else { "" } }
+
+// Who makes it
+
+/// `resolveVideoExecution`: who can make the video and can be asked now, who of them is best, with which credential, and what
+/// the log is told about the choice.
+priv fn chosen(mut d: gateway.desk.Desk, c: gateway.desk.Call, mut it: Case) -> (gateway.videos_keys.Held, Vec<gateway.value.Field>)
+    needs { gateway.desk.Host }
+    fails { gateway.auth.Refusal, gateway.desk.Unavailable }
+{
+    let model = it.about.model.clone()
+    let wish = gateway.videos_rules.Wish {
+        size: it.size.clone(), seconds: it.seconds, mode: it.ask.mode, images: it.images, videos: it.ask.videos.len(), audios: it.ask.audios.len(), audio: it.audio,
+    }
+    let objections: Vec<(str, Vec<str>)> = []
+    let fitting: Vec<gateway.videos_choice.Maker> = []
+    for maker in gateway.videos_choice.candidates(it.makers, it.about.named) {
+        let reasons = gateway.videos_rules.complaints(model, maker.provider, maker.deployment, wish)
+        if reasons.is_empty() { fitting.push(maker.clone()) }
+        objections.push((maker.provider.clone(), reasons))
+    }
+    if fitting.is_empty() { fail refuse(400, gateway.videos_rules.summary(model, objections)) }
+    if it.draft is .None { fitting = available(mut d, it, fitting, wish)? }
+
+    let header = gateway.svc_account.header(c, "x-no-fallback")
+    it.is_final = header is .Some("true") | .Some("1")
+    let length = if it.seconds == gateway.videos_rules.AUTO { it.limits.max_seconds ?? 0 } else { std.num.max(it.seconds, 0i64).to_u64() }
+    let offers: Vec<gateway.videos_choice.Priced> = []
+    for maker in fitting { offers.push(gateway.videos_choice.Priced { maker: maker.clone(), price: gateway.videos_rules.routing_price(maker.deployment, it.size.resolution, length, it.audio) }) }
+    let order: Option<gateway.videos_choice.Order> = .None
+    if offers.len() > 1 { order = gateway.videos_choice.rank(mut d, it.about.organization_id, model, offers)? }
+    let routing: Vec<gateway.value.Field> = []
+    if order is .Some(found) {
+        it.makers = found.makers.clone()
+        it.ranks = gateway.videos_choice.by_score(found.picked.entries)
+        routing = gateway.videos_log.ranked(found.picked, found.makers[0].provider, it.is_final, header is .Some(_))
+    } else {
+        it.makers = fitting.clone()
+        let choice = gateway.videos_log.Choice { offers: [], is_named: it.about.named is .Some(_), no_fallback: it.is_final, no_fallback_header: header is .Some(_) }
+        for offer in offers {
+            it.ranks.push(offer.maker.provider.clone())
+            choice.offers.push(discounted(mut d, it, offer))
+        }
+        routing = gateway.videos_log.routing(choice)
+    }
+    let best = it.makers[0].clone()
+    it.take(best)
+    let held = if it.draft is .Some(draft) {
+        gateway.videos_keys.of_draft(mut d, draft.job, draft.binding, it.search)?
+    } else {
+        gateway.videos_keys.resolve(mut d, it.provider, it.search, gateway.videos_keys.Tried {})?
+    }
+    (held, routing)
+}
+
+/// Those of `fitting` whose keys can be used now. A client that named no provider hears what the others have against its wish.
+priv fn available(mut d: gateway.desk.Desk, it: Case, fitting: Vec<gateway.videos_choice.Maker>, wish: gateway.videos_rules.Wish) -> Vec<gateway.videos_choice.Maker>
+    needs { gateway.desk.Host }
+    fails { gateway.auth.Refusal, gateway.desk.Unavailable }
+{
+    let is_named = it.about.named is .Some(_)
+    let ready: Vec<str> = []
+    let waits: Vec<(str, u64)> = []
+    let asked: Vec<gateway.videos_choice.Maker> = if is_named { fitting.clone() } else { it.makers.clone() }
+    for maker in asked {
+        let found = gateway.videos_keys.availability(mut d, maker.provider, it.search)?
+        if found.is_available { ready.push(maker.provider.clone()) }
+        if fitting.any({ fit => fit.provider == maker.provider }) { waits.append_move(found.waits.clone()) }
+    }
+    let left = only(fitting, { maker => ready.contains(maker.provider) })
+    if !left.is_empty() { return left }
+    if !waits.is_empty() { fail gateway.videos_keys.all_limited(waits) }
+    let model = it.about.model.clone()
+    if !is_named && !ready.is_empty() {
+        let objections: Vec<(str, Vec<str>)> = []
+        for maker in it.makers { if ready.contains(maker.provider) { objections.push((maker.provider.clone(), gateway.videos_rules.complaints(model, maker.provider, maker.deployment, wish))) } }
+        fail refuse(400, gateway.videos_rules.summary(model, objections))
+    }
+    fail refuse(400, "No configured provider is available for model $model and size ${it.size.size}.")
+}
+
+/// `getDiscountedProviderSelectionPrice`.
+priv fn discounted(mut d: gateway.desk.Desk, it: Case, offer: gateway.videos_choice.Priced) -> gateway.videos_log.Offer needs { gateway.desk.Host } {
+    let discount = gateway.svc_purse.find_effective_discount(mut d, it.about.organization_id, offer.maker.provider, it.about.model)
+    let cut = gateway.scores.Num.parse(discount.percent) ?? gateway.scores.ZERO
+    let whole = gateway.scores.Num.from_f64(1.0)
+    if !cut.is_positive() || whole.less_than(cut) { cut = gateway.scores.ZERO }
+    gateway.videos_log.Offer { provider: offer.maker.provider.clone(), price: offer.price.times(whole.minus(cut)).to_f64(), discount: cut.to_f64() }
+}
+
+/// The provider's name for the model in this request.
+priv fn name_of(it: Case) -> str { gateway.videos_rules.upstream_name(it.external_id, it.deployment, it.size.resolution, it.ask.mode) }
+
+priv fn used(d: gateway.desk.Desk, it: Case, held: gateway.videos_keys.Held) -> gateway.videos_log.Used {
+    let own_key: Option<gateway.videos_log.OwnKey> = .None
+    if held.is_own() { own_key = .Some(gateway.videos_log.OwnKey { id: held.credential.row_id.clone() ?? "", label: held.credential.label.clone() }) }
+    let stealth = if d.catalogue.provider(held.provider) is .Some(known) { known.call.stealth } else { false }
+    gateway.videos_log.Used { provider: held.provider.clone(), name: name_of(it), stealth, own_key }
+}
+
+/// Leaves a row for a request that ends here.
+priv fn log_end(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, it: Case, held: gateway.videos_keys.Held, routing: Vec<gateway.value.Field>, status: u64, message: str, end: gateway.videos_log.End)
+    needs { gateway.desk.Host }
+    fails { gateway.desk.Unavailable, gateway.desk.Rejected }
+{
+    let row = gateway.videos_log.row(it.about, used(d, it, held), routing, status, message, end, gateway.desk.now_ms(d))
+    gateway.svc_log.store(mut d, mut c, move row)?
+}
+
+// The pictures
+
+/// As large as pictures may be here, and for the preview model, whatever the plan.
+priv const MOST_MB: f64 = 20.0
+priv const MOST_PREVIEW_MB: f64 = 30.0
+
+priv fn invalid_picture(message: str) -> gateway.auth.Refusal { refuse(400, "Invalid image input: $message") }
+
+/// Fetches or decodes all pictures. Frames for the preview model decide the shape of the video.
+priv fn pictures_of(mut d: gateway.desk.Desk, mut it: Case) -> Pictures needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.desk.Left } {
+    let most = if it.is_preview { MOST_PREVIEW_MB } else { MOST_MB }
+    let found = Pictures {}
+    if it.ask.first is .Some(url) { found.first = loaded(mut d, [url.clone()], most, it.trace)?.get_cloned(0) }
+    if it.ask.last is .Some(url) { found.last = loaded(mut d, [url.clone()], most, it.trace)?.get_cloned(0) }
+    if it.is_preview {
+        let ratio: Option<str> = .None
+        if found.first is .Some(picture) { ratio = .Some(gateway.videos_bodies.preview_ratio(picture)?) }
+        if found.last is .Some(picture) {
+            let end = gateway.videos_bodies.preview_ratio(picture)?
+            if ratio is .None { ratio = .Some(end) }
+        }
+        if it.draft is .Some(draft) && draft.ratio is .Some(drafted) { ratio = .Some(drafted.clone()) }
+        if ratio is .Some(shape) && gateway.videos_rules.size_for_ratio(d.catalogue.video_sizes, it.deployment, it.size, shape) is .Some(size) { it.size = size }
+    }
+    found.references = loaded(mut d, it.ask.references, MOST_MB, it.trace)?
+    found
+}
+
+/// `processVideoImageInput` for several pictures side by side.
+priv fn loaded(mut d: gateway.desk.Desk, urls: Vec<str>, most_mb: f64, trace: gateway.trace.Trace) -> Vec<gateway.videos_bodies.Picture> needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.desk.Left } {
+    let limits = gateway.contents.Limits { max_mb: most_mb, plan: "", is_production: d.cfg.pictures.is_production }
+    let list: Vec<Option<gateway.videos_bodies.Picture>> = []
+    let tasks: Vec<gateway.tasks.Task> = []
+    for url in urls {
+        if url.is_empty() { fail refuse(400, "image must include a non-empty image URL") }
+        let text: [u8] = url
+        if gateway.contents.is_data_url(text) {
+            let image = gateway.contents.read_image(text, limits) catch { gateway.contents.Refused { message, .. } => fail invalid_picture(message) }
+            let data: str = if image.encoded is .Some(encoded) { encoded.clone() } else { std.text.from_utf8_lossy(text[image.from..image.to]) }
+            list.push(.Some(gateway.videos_bodies.Picture { mime: image.mime.clone(), data }))
+            continue
+        }
+        gateway.contents.check_address(text, limits.is_production) catch { gateway.contents.Refused { message, .. } => fail invalid_picture(message) }
+        tasks.push(.Picture(gateway.contents_fetch.Job {
+            remote: gateway.contents.Remote { url: url.clone(), step: 0, part: list.len() },
+            limits: gateway.contents.Limits { max_mb: most_mb, plan: "", is_production: limits.is_production },
+            timeout_ms: d.cfg.pictures.fetch_timeout_ms,
+            guards: d.cfg.pictures.guards,
+            trace: .Some(trace.clone()),
+        }))
+        list.push(.None)
+    }
+    if !tasks.is_empty() {
+        for answer in gateway.desk.all_of(mut d, move tasks)? {
+            match answer {
+                .Picture(.Got(got)) => if got.part < list.len() { list[got.part] = .Some(gateway.videos_bodies.Picture { mime: got.mime.clone() ?? "", data: got.base64.clone() }) },
+                .Picture(.Refused(why)) => fail invalid_picture(why.message),
+                _ => fail refuse(400, "Invalid image input"),
+            }
+        }
+    }
+    let pictures: Vec<gateway.videos_bodies.Picture> = []
+    for picture in list { if picture is .Some(known) { pictures.push(known.clone()) } }
+    pictures
+}
+
+// What may be made
+
+/// The request as the filters read it (`buildVideoModerationMessages`).
+priv fn messages_of(prompt: str, pictures: Pictures) -> gateway.value.Value {
+    let parts: Vec<gateway.value.Value> = [.Object([gateway.value.named("type", .Text("text")), gateway.value.named("text", .Text(prompt.clone()))])]
+    if pictures.first is .Some(picture) { parts.push(shown(picture)) }
+    if pictures.last is .Some(picture) { parts.push(shown(picture)) }
+    for picture in pictures.references { parts.push(shown(picture)) }
+    .List([.Object([gateway.value.named("role", .Text("user")), gateway.value.named("content", .List(move parts))])])
+}
+
+priv fn shown(picture: gateway.videos_bodies.Picture) -> gateway.value.Value {
+    .Object([
+        gateway.value.named("type", .Text("image_url")),
+        gateway.value.named("image_url", .Object([gateway.value.named("url", .Text("data:${picture.mime};base64,${picture.data}"))])),
+    ])
+}
+
+/// Everything that looks at the content of the request before a provider does. A draft that is rendered again went through it
+/// when it was made.
+priv fn screen(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, it: Case, held: gateway.videos_keys.Held, routing: Vec<gateway.value.Field>, pictures: Pictures) -> Screened
+    needs { gateway.desk.Host }
+    fails { gateway.auth.Refusal, gateway.desk.Unavailable, gateway.desk.Rejected, gateway.desk.Left }
+{
+    let has_pictures = pictures.first is .Some(_) || pictures.last is .Some(_) || !pictures.references.is_empty()
+    let messages = messages_of(it.about.prompt, pictures)
+    let settings = gateway.svc_safety.get_content_filter_settings(mut d)?
+    let looked = gateway.videos_scan.nothing()
+    if it.draft is .None {
+        let videos: Vec<str> = []
+        if it.ask.source is .Some(source) { videos.push(source.url.clone()) }
+        for url in it.ask.videos { videos.push(url.clone()) }
+        looked = gateway.videos_scan.look(mut d, gateway.videos_scan.Subject {
+            organization: it.payer.organization.clone(), about: it.about.clone(), provider: held.provider.clone(), trace: it.trace.clone(), settings: settings.clone(),
+            messages_json: gateway.value.to_json(messages).into_str_lossy(), has_pictures, videos,
+        })?
+    }
+    if looked.stop is .Some(stop) {
+        // The answer does not depend on the row.
+        let done: Option<()> = try log_end(mut d, mut c, it, held, routing, stop.status, stop.message, if stop.is_blocked { .GatewayFilter } else { .Client })
+        if done.is_none() { gateway.desk.tell(d, unlogged("Failed to log an image-safety rejection", it)) }
+        fail refuse(stop.status.to_u16(), stop.message)
+    }
+
+    let sends_pictures = if it.draft is .Some(draft) { draft.has_images } else { has_pictures }
+    let plan: Option<gateway.safety_plan.Plan> = .None
+    if it.draft is .None || it.is_preview { plan = gateway.svc_safety.resolve_tiered_content_filter_plan(mut d, it.payer.organization, held.provider, settings, gateway.safety_plan.Images { sent: sends_pictures }) }
+    let policy: Option<str> = .None
+    if it.is_preview && !(it.stage is .None) && plan is .Some(found) {
+        let barred = gateway.svc_safety.barred(d.catalogue, d.cfg.is_eu, gateway.svc_account.get_active_compliance_policy(it.payer.organization, it.about.key))
+        policy = gateway.videos_draft.fingerprint(.Some(found), !barred.any({ classifier => classifier is .OpenAi }))
+    }
+    let clearance = looked.clearance(d)
+    // The pictures of a draft are not here any more, so only its text can be checked again.
+    let can_check = if it.draft is .Some(draft) { !draft.has_images && !it.about.prompt.is_empty() } else { true }
+    if it.draft is .Some(draft) && !can_check && policy is .Some(_) && policy != draft.verified {
+        fail refuse(403, "The original inputs cannot be checked under the current content policy. Create a new draft.")
+    }
+    let judged = gateway.svc_safety.unjudged()
+    if can_check && plan is .Some(found) {
+        let inquiry = gateway.svc_safety.Inquiry {
+            organization: it.payer.organization.clone(),
+            key: it.about.key.clone(),
+            organization_id: it.about.organization_id.clone(),
+            provider: held.provider.clone(),
+            messages,
+            images: gateway.safety_plan.Images { sent: sends_pictures },
+            request_id: it.about.request_id.clone(),
+            endpoint: "videos",
+            model: it.about.model.clone(),
+            clearance,
+        }
+        d.outlives_client = false
+        judged = gateway.svc_safety.start_tiered_content_filter(mut d, c, found, inquiry)
+        if judged.is_given_up {
+            // No video is made that nobody has judged. TypeScript leaves no row of it either.
+            c.is_logged = true
+            fail gateway.desk.Left {}
+        }
+        d.outlives_client = true
+    }
+    if judged.message is .Some(message) {
+        let row = gateway.videos_log.row(it.about, used(d, it, held), routing, 403, message, .GatewayFilter, gateway.desk.now_ms(d))
+        gateway.svc_safety.store_log(mut d, mut c, judged, move row)?
+        fail refuse(403, message)
+    }
+    if it.draft is .Some(_) && policy is .Some(_) && can_check && !gateway.svc_safety.is_cleared(judged) {
+        fail refuse(503, "The draft could not be checked under the current content policy. Please try again later.")
+    }
+    Screened { judged, policy }
+}
+
+// The job
+
+/// `getVideoCreditShortfallForMapping`: holds the estimate, and tells what the payer lacks for it.
+priv fn shortfall_of(mut d: gateway.desk.Desk, it: Case, estimate: f64, mut holds: Holds) -> Option<gateway.videos_spend.Shortfall>
+    needs { gateway.desk.Host }
+    fails { gateway.desk.Unavailable, gateway.desk.Rejected }
+{
+    release(mut d, it, mut holds)
+    let under_way = gateway.videos_spend.reserve_submission(mut d, payer_id(it), estimate)
+    holds.submitted_usd = estimate
+    let organization = it.payer.organization.clone()
+    let running: f64 = 0.0
+    if it.payer.wallet is .Some(wallet) {
+        let others = gateway.decimal.zero()
+        if has_wallet_holds(d, it) {
+            holds.in_wallet = true
+            gateway.svc_purse.hold_wallet_video(mut d, owner_of(it, wallet), gateway.svc_purse.balance_of(wallet), it.id, estimate, gateway.videos_spend.SUBMISSION_SECONDS * 1_000)
+            others = gateway.svc_purse.get_wallet_held_usd(mut d, wallet.id, false)
+        }
+        let (pending, balance) = gateway.videos_spend.wallet_and_pending(mut d, organization.id, wallet.id, wallet.project_id, others)?
+        running = pending
+        // Only the wallet pays for its videos, no plan of the organization.
+        organization.credits = balance
+        organization.chat_plan = "none"
+    } else {
+        running = gateway.videos_spend.pending_usd(mut d, organization.id)?
+    }
+    let pending = running + std.num.max(0.0, under_way - estimate)
+    let missing = gateway.videos_spend.shortfall(gateway.svc_purse.get_available_credits(organization).total, estimate, pending)
+    if missing is .Some(_) { release(mut d, it, mut holds) }
+    missing
+}
+
+priv fn payer_id(it: Case) -> str { if it.payer.wallet is .Some(wallet) { wallet.id.clone() } else { it.about.organization_id.clone() } }
+
+priv fn owner_of(it: Case, wallet: gateway.account.Wallet) -> gateway.spend.Owner { gateway.spend.Owner { wallet_id: wallet.id.clone(), organization_id: it.about.organization_id.clone() } }
+
+/// Whether other requests of the wallet see what this one holds (`walletWithHolds`).
+priv fn has_wallet_holds(d: gateway.desk.Desk, it: Case) -> bool {
+    it.payer.wallet is .Some(_) && d.cfg.limits.spend_caps && it.payer.organization.kind == "default" && it.payer.organization.plan != "enterprise"
+}
+
+priv fn release(mut d: gateway.desk.Desk, it: Case, mut holds: Holds) needs { gateway.desk.Host } {
+    if holds.submitted_usd > 0.0 {
+        gateway.videos_spend.release_submission(mut d, payer_id(it), holds.submitted_usd)
+        holds.submitted_usd = 0.0
+    }
+}
+
+/// Gives back what is still held at the end of the request.
+priv fn let_go(mut d: gateway.desk.Desk, it: Case, mut holds: Holds) needs { gateway.desk.Host } {
+    if holds.in_wallet && it.payer.wallet is .Some(wallet) { gateway.svc_purse.finish_wallet_video(mut d, owner_of(it, wallet), it.id, 0.0) }
+    holds.in_wallet = false
+    release(mut d, it, mut holds)
+}
+
+/// `estimateVideoSpendUsd` for the longest the video can become.
+priv fn estimate_of(it: Case) -> f64 {
+    let input = gateway.videos_rules.input_seconds(it.provider, it.deployment, it.limits, it.videos)
+    gateway.videos_rules.reserved(it.deployment, it.size.resolution, it.longest, it.images, input)
+}
+
+/// The videos of the platform's own Vertex credentials go to a bucket.
+priv fn output_uri(d: gateway.desk.Desk, it: Case, held: gateway.videos_keys.Held) -> Option<str> {
+    if held.provider != "google-vertex" || held.is_own() { return .None }
+    let bucket = d.cfg.videos.output_bucket.clone()?
+    .Some(gateway.gcs.output_uri(bucket, d.cfg.videos.output_prefix, it.about.organization_id, it.about.project_id, it.id))
+}
+
+priv fn submit(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, mut it: Case, screened: Screened, pictures: Pictures, move first: gateway.videos_keys.Held, routing: Vec<gateway.value.Field>) -> Result
+    needs { gateway.desk.Host }
+    fails { gateway.auth.Refusal, gateway.desk.Unavailable, gateway.desk.Rejected }
+{
+    let holds = Holds {}
+    defer let_go(mut d, it, mut holds)
+    attempts(mut d, mut c, mut it, screened, pictures, move first, routing, mut holds)?
+}
+
+/// Another reading of the organization's caps whenever the platform's credentials are to pay. A wallet has to cover the estimate
+/// itself, so that its organization pays only what a video costs beyond that.
+priv fn assert_caps(mut d: gateway.desk.Desk, it: Case, held: gateway.videos_keys.Held) needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.desk.Unavailable } {
+    if !held.is_own() && it.payer.wallet is .None { gateway.svc_purse.assert_spend_limit(mut d, it.payer.organization, false)? }
+}
+
+/// Goes on with the best provider that has not failed yet, if the client leaves that to the gateway. `None` when there is none.
+priv fn another(mut d: gateway.desk.Desk, mut it: Case, mut failed: Vec<str>) -> Option<gateway.videos_keys.Held> needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.desk.Unavailable } {
+    failed.push(it.provider.clone())
+    if it.about.named is .Some(_) || it.is_final || it.draft is .Some(_) { return .None }
+    let .Some(maker) = gateway.videos_choice.next(it.makers, it.ranks, failed) else { return .None }
+    it.take(maker)
+    let held = gateway.videos_keys.resolve(mut d, it.provider, it.search, gateway.videos_keys.Tried {})?
+    assert_caps(mut d, it, held)?
+    .Some(held)
+}
+
+/// Asks the provider, with one credential after the other until one works, then the next provider, and stores the job.
+priv fn attempts(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, mut it: Case, screened: Screened, pictures: Pictures, move first: gateway.videos_keys.Held, routing: Vec<gateway.value.Field>, mut holds: Holds) -> Result
+    needs { gateway.desk.Host }
+    fails { gateway.auth.Refusal, gateway.desk.Unavailable, gateway.desk.Rejected }
+{
+    let held = first
+    let tried = gateway.videos_keys.Tried {}
+    let list: Vec<gateway.value.Value> = []
+    let failed: Vec<str> = []
+    let retries: u64 = 0
+    assert_caps(mut d, it, held)?
+    loop {
+        let estimate = estimate_of(it)
+        if !held.is_own() && shortfall_of(mut d, it, estimate, mut holds)? is .Some(missing) {
+            // A cheaper provider may still fit.
+            list.push(gateway.videos_log.attempt(used(d, it, held), it.about.model, 402, "insufficient_credits"))
+            if another(mut d, mut it, mut failed)? is .Some(next) {
+                held = next
+                tried = gateway.videos_keys.Tried {}
+                continue
+            }
+            fail missing.refusal(it.payer.wallet is .Some(_))
+        }
+        let uri = output_uri(d, it, held)
+        if held.provider == "google-vertex" && uri is .None && !it.about.retains {
+            let is_own = held.is_own()
+            list.push(gateway.videos_log.attempt(used(d, it, held), it.about.model, 400, "client_error"))
+            if another(mut d, mut it, mut failed)? is .Some(next) {
+                held = next
+                tried = gateway.videos_keys.Tried {}
+                continue
+            }
+            fail refuse(400, if is_own {
+                "Google Vertex video generation with your own provider key returns the video inline, which requires data retention to be enabled for your organization."
+            } else {
+                "Google Vertex video generation requires either GCS output storage or data retention to be enabled."
+            })
+        }
+        let way = gateway.videos_call.Way {
+            held: held.clone(),
+            request_id: it.about.request_id.clone(),
+            trace: it.trace.clone(),
+            output_uri: uri,
+            first: it.ask.first.clone(),
+            last: it.ask.last.clone(),
+            references: it.ask.references.clone(),
+            model: it.about.model.clone(),
+            exemption: gateway.svc_keys.Exemption { named: it.about.named is .Some(_) },
+            keeps_request: it.keeps_bodies,
+        }
+        let who = used(d, it, held)
+        let made = gateway.videos_call.make(mut d, way, order_of(it, pictures), it.deployment) catch {
+            gateway.videos_call.Unmade { trouble } => {
+                let failure = failure_of(mut d, mut c, it, who, held, routing, mut list, trouble)?
+                if rotates(it, failure) && gateway.videos_keys.alternate(mut d, held, mut tried, it.search) is .Some(other) {
+                    held = other
+                    assert_caps(mut d, it, held)?
+                    continue
+                }
+                // What a preview or fal may have charged for already is not begun again elsewhere.
+                let may_go_on = !is_charged(it) && failure.verdict.retry.may_retry() && retries < d.cfg.max_retries
+                if may_go_on && another(mut d, mut it, mut failed)? is .Some(next) {
+                    held = next
+                    tried = gateway.videos_keys.Tried {}
+                    retries += 1
+                    continue
+                }
+                return .Account(over(mut d, mut c, it, held, routing, failure)?)
+            },
+        }
+        list.push(gateway.videos_log.attempt(who, it.about.model, 200, "none"))
+        return .Job(stored(mut d, it, screened, held, who, gateway.videos_log.settled(routing, held.provider, list), made, estimate, mut holds)?)
+    }
+}
+
+priv fn order_of(it: Case, pictures: Pictures) -> gateway.videos_bodies.Order {
+    gateway.videos_bodies.Order {
+        external_id: it.external_id.clone(),
+        size: it.size.clone(),
+        prompt: it.about.prompt.clone(),
+        seconds: it.seconds,
+        audio: it.audio,
+        mode: it.ask.mode,
+        first: pictures.first.clone(),
+        last: pictures.last.clone(),
+        references: pictures.references.clone(),
+        videos: it.ask.videos.clone(),
+        audios: it.ask.audios.clone(),
+        source: it.ask.source.clone(),
+        identifier: it.payer.organization.safety_identifier.clone(),
+        effort: it.ask.effort.clone(),
+        draft: it.stage.clone(),
+        seed: it.ask.seed,
+    }
+}
+
+/// An attempt that made no job.
+priv struct Failure {
+    status: u64 = 0,
+    answer: gateway.auth.Refusal,
+    verdict: gateway.videos_answers.Verdict,
+    /// The answer when our account with the provider is at fault.
+    account: Option<gateway.svc_errors.Answer> = .None,
+    row_end: gateway.videos_log.End = .Client,
+    is_upstream: bool = false,
+    is_blocked: bool = false,
+    is_key_limited: bool = false,
+}
+
+/// Judges it, and leaves a row where the client is at fault.
+priv fn failure_of(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, it: Case, who: gateway.videos_log.Used, held: gateway.videos_keys.Held, routing: Vec<gateway.value.Field>, mut list: Vec<gateway.value.Value>, trouble: gateway.videos_call.Trouble) -> Failure
+    needs { gateway.desk.Host }
+    fails { gateway.desk.Unavailable, gateway.desk.Rejected }
+{
+    let failure = Failure { answer: gateway.refuse.unexpected(), verdict: gateway.videos_answers.Verdict { retry: .UpstreamError, finish: .UpstreamError } }
+    match trouble {
+        .Unreached { answer, .. } => {
+            failure.answer = answer.clone()
+            list.push(gateway.videos_log.attempt(who, it.about.model, 0, gateway.retry.error_type(0).to_owned()))
+        },
+        .Refused(refusal) => {
+            let status = refusal.status.to_u64()
+            failure.status = status
+            failure.answer = refusal.clone()
+            failure.is_key_limited = refusal.limited is .Some(_)
+            failure.verdict = gateway.videos_answers.judge_refusal(status, refusal.message)
+            list.push(gateway.videos_log.attempt(who, it.about.model, status, gateway.retry.error_type(status).to_owned()))
+        },
+        .Fault { fault, headers } => {
+            let status = fault.status
+            let verdict = gateway.videos_answers.judge(fault, held.is_own())
+            failure.status = status
+            failure.answer = refuse(status.to_u16(), fault.message)
+            failure.is_blocked = fault.tag is .IdentifierBlocked
+            list.push(gateway.videos_log.attempt(who, it.about.model, status, gateway.retry.error_type(status).to_owned()))
+            failure.account = gateway.svc_errors.provider_account_error_response(
+                gateway.svc_errors.Refused {
+                    provider: held.provider.clone(), stealth: who.stealth, status, status_text: fault.status_text.clone(), text: fault.text.clone(), reason: verdict.finish, is_platform: !held.is_own(),
+                },
+                headers,
+                gateway.desk.now_ms(d),
+            )
+            // The log of refusals leaves out a moderation block that comes as a failure of the server.
+            failure.is_upstream = failure.account is .Some(_) || verdict.finish.may_retry() || status >= 500 && verdict.finish is .ContentFilter
+            failure.row_end = if failure.is_upstream {
+                .Upstream { reason: verdict.finish, status_text: fault.status_text.clone(), text: fault.text.clone(), attempts: list.clone() }
+            } else if fault.tag is .ContentFilter {
+                .ProviderFilter
+            } else {
+                .Client
+            }
+            failure.verdict = verdict
+        },
+    }
+    if failure.status == 400 && !failure.is_upstream { log_end(mut d, mut c, it, held, routing, 400, failure.answer.message, failure.row_end)? }
+    if failure.is_blocked {
+        gateway.svc_errors.report_blocked_safety_identifier(mut d, gateway.svc_errors.Block {
+            organization_id: it.about.organization_id.clone(),
+            project_id: it.about.project_id.clone(),
+            api_key_id: it.about.key.id.clone(),
+            request_id: it.about.request_id.clone(),
+            provider: held.provider.clone(),
+            model: who.name.clone(),
+            was_sent: held.provider == "meta" && !held.is_own() && held.credential.forwards_safety_identifier,
+        })
+    }
+    failure
+}
+
+priv fn unlogged(words: str, it: Case) -> gateway.journal.Line { gateway.journal.error(words).cause("the database does not answer").text("requestId", it.about.request_id) }
+
+/// Whether the provider may have charged for a video though it said that it failed.
+priv fn is_charged(it: Case) -> bool { it.is_preview || it.provider == "fal-ai" }
+
+/// Whether the next credential is asked. Only a draft's own credential can render it again. Elsewhere a revoked key fails alone;
+/// but what may have been charged for is not begun twice, and no other key gets around a blocked identifier.
+priv fn rotates(it: Case, failure: Failure) -> bool {
+    if it.draft is .Some(_) { return false }
+    if is_charged(it) { return !failure.is_blocked && (failure.status == 401 || failure.status == 403 || failure.is_key_limited) }
+    failure.verdict.retry.may_retry()
+}
+
+/// The client's answer once nobody is left to ask.
+priv fn over(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, it: Case, held: gateway.videos_keys.Held, routing: Vec<gateway.value.Field>, failure: Failure) -> gateway.svc_errors.Answer
+    needs { gateway.desk.Host }
+    fails { gateway.auth.Refusal }
+{
+    if failure.is_upstream {
+        let done: Option<()> = try log_end(mut d, mut c, it, held, routing, failure.status, failure.answer.message, failure.row_end)
+        if done.is_none() { gateway.desk.tell(d, unlogged("Failed to log a failed video submission", it)) }
+    }
+    if failure.account is .Some(own) { return own.clone() }
+    fail failure.answer.clone()
+}
+
+/// Stores the job the provider has taken on, counts what it holds, and gives the client's answer.
+priv fn stored(mut d: gateway.desk.Desk, it: Case, screened: Screened, held: gateway.videos_keys.Held, who: gateway.videos_log.Used, routing: gateway.value.Value, made: gateway.videos_call.Made, estimate: f64, mut holds: Holds) -> std.bytes.Bytes
+    needs { gateway.desk.Host }
+    fails { gateway.auth.Refusal, gateway.desk.Unavailable, gateway.desk.Rejected }
+{
+    // One that has failed already costs nothing.
+    let has_failed = gateway.videos_job.status_of(gateway.value.get(made.response, "status")) == "failed"
+    let reserved = if held.is_own() || has_failed { 0.0 } else { estimate }
+    // What a wallet spends is not the organization's.
+    let counted = if it.payer.wallet is .Some(_) { 0.0 } else { reserved }
+    let carrier = gateway.svc_log.get_airside_routing_snapshot(mut d, held.provider, it.about.model)
+    let known = gateway.svc_safety.evaluation(d, screened.judged)
+    if it.payer.wallet is .Some(wallet) && has_wallet_holds(d, it) {
+        // Before the row is there, because the worker may end the hold from then on.
+        gateway.svc_purse.hold_wallet_video(mut d, owner_of(it, wallet), gateway.svc_purse.balance_of(wallet), it.id, reserved, gateway.videos_spend.PENDING_MS)
+    }
+    let row = row_of(d, it, screened, held, who, routing, made, reserved, counted, known, carrier)?
+    let text = gateway.videos_row.store(mut d, move row)?
+    let rows = std.json.Doc.new()
+    rows.parse_bytes_into(text) catch { std.json.Bad { .. } => fail gateway.refuse.unexpected() }
+    let .Some(cells) = rows.root().at(0) else { fail gateway.refuse.unexpected() }
+    let .Some(job) = gateway.videos_job.parse(cells) else { fail gateway.refuse.unexpected() }
+    holds.in_wallet = false
+
+    if it.is_preview && counted > 0.0 {
+        gateway.svc_purse.mark_org_request_activity(mut d, it.about.organization_id)
+        gateway.svc_purse.record_video_job_spend(mut d, it.about.organization_id, job.id, job.created_ms, counted)
+    } else {
+        gateway.svc_log.record_spend(mut d, it.about.organization_id, counted)
+    }
+    let key_id = job.provider_key_id ?? job.managed_provider_key_id ?? ""
+    if !key_id.is_empty() && !it.is_preview { gateway.svc_log.record_provider_key_usage_by_id(mut d, key_id, 0.0, it.about.model) }
+    gateway.svc_safety.complete_video(d, screened.judged, job.id, known)
+
+    let url = gateway.videos_links.public_url(mut d, job, cells, .None)
+    let out = std.bytes.Bytes.with_capacity(1_024)
+    gateway.videos_job.push_json(mut out, job, url)
+    out
+}
+
+priv fn text_or_null(text: Option<str>) -> gateway.value.Value { if text is .Some(found) { .Text(found.clone()) } else { .Null } }
+
+priv fn number_or_null(number: Option<f64>) -> gateway.value.Value { if number is .Some(x) { .Number(x) } else { .Null } }
+
+/// The job's row by the names of its columns.
+priv fn row_of(
+    d: gateway.desk.Desk, it: Case, screened: Screened, held: gateway.videos_keys.Held, who: gateway.videos_log.Used, routing: gateway.value.Value, made: gateway.videos_call.Made, reserved: f64, counted: f64, known: Option<str>,
+    carrier: gateway.discounts.Snapshot,
+) -> Vec<gateway.value.Field>
+    needs { gateway.desk.Host }
+    fails { gateway.auth.Refusal }
+{
+    let response = made.response
+    let status = gateway.videos_job.status_of(gateway.value.get(response, "status"))
+    let about = gateway.videos_errors.About { provider: held.provider.clone(), own_key: held.is_own(), stealth: who.stealth }
+    let error = gateway.videos_errors.client_facing(about, status, response, .Provider) ?? .Null
+    let completed = gateway.videos_row.time_of(gateway.videos_job.moment_of(gateway.value.get(response, "completed_at")))
+    let expires = gateway.videos_row.time_of(gateway.videos_job.moment_of(gateway.value.get(response, "expires_at")))
+    let .Some(completed_at) = completed else { fail gateway.refuse.unexpected() }
+    if completed_at is .Null && status == "failed" { completed_at = .Text(gateway.queries.iso_time(gateway.desk.now_ms(d), "Z")) }
+    let .Some(expires_at) = expires else { fail gateway.refuse.unexpected() }
+    let storage_uri = gateway.videos_job.storage_uri_of(response)
+    let object: Option<gateway.gcs.Object> = .None
+    if storage_uri is .Some(uri) { object = gateway.gcs.parse_uri(uri) }
+    let key = it.about.key
+    let session: Option<str> = if key.session is .Some(found) { .Some(found.id.clone()) } else { .None }
+    let row_id: Option<str> = held.credential.row_id.clone()
+    let callback = it.ask.callback_url.clone()
+    [
+        gateway.value.named("id", .Text(it.id.clone())),
+        gateway.value.named("request_id", .Text(it.about.request_id.clone())),
+        gateway.value.named("organization_id", .Text(it.about.organization_id.clone())),
+        gateway.value.named("project_id", .Text(it.about.project_id.clone())),
+        gateway.value.named("api_key_id", .Text(key.id.clone())),
+        gateway.value.named("end_user_session_id", text_or_null(session)),
+        gateway.value.named("end_customer_wallet_id", text_or_null(key.end_customer_wallet_id)),
+        gateway.value.named("mode", .Text(it.about.mode.clone())),
+        gateway.value.named("used_mode", .Text(held.mode())),
+        gateway.value.named("model", .Text(it.about.model.clone())),
+        gateway.value.named("requested_provider", text_or_null(it.about.named)),
+        gateway.value.named("used_provider", .Text(held.provider.clone())),
+        gateway.value.named("used_model", .Text(who.name.clone())),
+        gateway.value.named("provider_margin_percent", number_or_null(carrier.margin_percent)),
+        gateway.value.named("provider_discount_percent", number_or_null(carrier.discount_percent)),
+        gateway.value.named("provider_config_index", if held.place is .Some(index) { .Number(index.to_f64()) } else { .Null }),
+        gateway.value.named("managed_provider_key_id", if held.credential.kind is .Managed { text_or_null(row_id) } else { .Null }),
+        gateway.value.named("provider_key_id", if held.is_own() { text_or_null(row_id) } else { .Null }),
+        gateway.value.named("upstream_id", .Text(made.upstream_id.clone())),
+        gateway.value.named("prompt", .Text(if it.about.retains { it.about.prompt.clone() } else { "" })),
+        gateway.value.named("status", .Text(status.clone())),
+        gateway.value.named("progress", .Number(gateway.videos_job.progress_of(response).to_f64())),
+        gateway.value.named("error", error),
+        gateway.value.named("content_url", text_or_null(gateway.videos_job.content_url_of(response))),
+        gateway.value.named("storage_provider", if object is .Some(_) { .Text("gcs") } else { .Null }),
+        gateway.value.named("storage_bucket", if object is .Some(place) { .Text(place.bucket.clone()) } else { .Null }),
+        gateway.value.named("storage_object_path", if object is .Some(place) { .Text(place.path.clone()) } else { .Null }),
+        gateway.value.named("storage_uri", text_or_null(storage_uri)),
+        gateway.value.named("storage_expires_at", .Null),
+        gateway.value.named("content_type", .Text(if gateway.value.text_at(response, "mime_type") is .Some(mime) { mime.to_owned() } else { "video/mp4" })),
+        gateway.value.named("completed_at", completed_at),
+        gateway.value.named("expires_at", expires_at),
+        gateway.value.named("last_polled_at", .Null),
+        gateway.value.named("next_poll_at", .Text(gateway.queries.iso_time(gateway.desk.now_ms(d), "Z"))),
+        gateway.value.named("poll_attempt_count", .Number(0.0)),
+        gateway.value.named("callback_url", text_or_null(callback)),
+        gateway.value.named("callback_secret", text_or_null(it.ask.callback_secret)),
+        gateway.value.named("callback_status", .Text(if (callback ?? "").is_empty() { "none" } else { "pending" })),
+        gateway.value.named("routing_metadata", routing.clone()),
+        gateway.value.named("upstream_create_response", notes_of(d, it, screened, held, made, reserved, counted, known)),
+        gateway.value.named("upstream_status_response", response.clone()),
+    ]
+}
+
+/// The provider's answer with what the worker has to know to bill the job and to make its log row.
+priv fn notes_of(d: gateway.desk.Desk, it: Case, screened: Screened, held: gateway.videos_keys.Held, made: gateway.videos_call.Made, reserved: f64, counted: f64, known: Option<str>) -> gateway.value.Value {
+    let fields: Vec<gateway.value.Field> = if made.response is .Object(all) { all.clone() } else { [] }
+    let evaluation: gateway.value.Value = .Undefined
+    if known is .Some(json) { evaluation = gateway.value.parse(json) ?? .Undefined }
+    let size: str = if made.output is .Some(output) { output.size.clone() } else { it.size.size.clone() }
+    gateway.value.set(mut fields, "llmgateway_video_env_sources", if held.sources is .Some(sources) { sources.clone() } else { .Undefined })
+    gateway.value.set(mut fields, "llmgateway_requested_size", .Text(size))
+    if it.is_preview || !(it.stage is .None) {
+        let pin = gateway.videos_pin.pin_of(held.provider, held.base_url, held.credential.key, held.credential.row_id, d.cfg.hash_secrets.get_cloned(0) ?? "")
+        gateway.value.set(mut fields, "llmgateway_video_credential_pin", .Text(pin))
+    }
+    gateway.value.set(mut fields, "llmgateway_requested_resolution", .Text(it.size.resolution.clone()))
+    gateway.value.set(mut fields, "llmgateway_requested_duration_seconds", .Number(it.seconds.to_f64()))
+    gateway.value.set(mut fields, "llmgateway_input_image_count", .Number(it.images.to_f64()))
+    gateway.value.set(mut fields, "llmgateway_reference_video_count", .Number(it.videos.to_f64()))
+    if it.stage is .Render {
+        gateway.value.set(mut fields, "llmgateway_video_draft", .Bool(true))
+        if it.is_preview {
+            let has_passed = (gateway.value.says(evaluation, "action", "passed") || gateway.value.says(evaluation, "action", "logged")) && !gateway.value.is_truthy(gateway.value.or_undefined(gateway.value.get(evaluation, "moderationFailed")))
+            gateway.value.set(mut fields, "llmgateway_verified_draft_policy", if has_passed { text_or_null(screened.policy) } else { .Null })
+        }
+        gateway.value.set(mut fields, "llmgateway_draft_managed_key", .Bool(held.credential.kind is .Managed))
+    }
+    if it.draft is .Some(draft) { gateway.value.set(mut fields, "llmgateway_draft_id", .Text(draft.job.id.clone())) }
+    gateway.value.set(mut fields, "llmgateway_reserved_spend_usd", .Number(reserved))
+    gateway.value.set(mut fields, "llmgateway_video_spend_tracking", .Bool(it.is_preview && counted > 0.0))
+    if it.about.identifier is .Some(name) { gateway.value.set(mut fields, "llmgateway_safety_identifier", .Text(name.clone())) }
+    if !(evaluation is .Undefined) { gateway.value.set(mut fields, "llmgateway_content_filter_evaluation", move evaluation) }
+    if it.keeps_bodies {
+        gateway.value.set(mut fields, "llmgateway_raw_request", it.raw.clone())
+        gateway.value.set(mut fields, "llmgateway_upstream_request", made.request.clone())
+    }
+    .Object(move fields)
+}

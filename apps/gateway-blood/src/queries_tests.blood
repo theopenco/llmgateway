@@ -82,6 +82,7 @@ priv fn param_json(params: [gateway.queries.Param]) -> str {
             .Text(s) => gateway.js.push_str(mut out, s),
             .Int(n) => out.push_i64(n),
             .Bool(b) => out.push_str(if b { "true" } else { "false" }),
+            .Null => out.push_str("null"),
         }
     }
     out.push_byte(']')
@@ -167,7 +168,7 @@ test "every statement, param, key and cache command equals drizzle's" {
         while each.next(cases) is .Some(case) {
             let q = build(case)?
             assert q.sql == string(case, "sql")?
-            assert param_json(q.params) == json(field(case, "params")?)
+            assert param_json(q.sent()) == json(field(case, "params")?)
             assert q.coalesce == string(case, "coalesce")?
             assert command_json(gateway.queries.read_command(q, version)) == json(field(case, "read")?)
             let rows = string(case, "rowsJson")?

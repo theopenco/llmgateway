@@ -1,0 +1,348 @@
+/// A JavaScript value that JSON can hold, for code that takes objects apart and puts them together again
+/// the way TypeScript does with spreads. Keys keep the order JavaScript gives them, and halves of
+/// surrogate pairs, which Blood text cannot hold, travel as the stand-ins of [[gateway.halves]].
+namespace gateway.value
+
+pub enum Value {
+    /// A key that is there without a value. It keeps its place in an object and is not written.
+    Undefined,
+    Null,
+    Bool(bool),
+    Number(f64),
+    Text(str),
+    List(Vec<Value>),
+    /// In the order the keys were added. Those that are array indexes go first when it is written.
+    Object(Vec<Field>),
+}
+
+pub struct Field {
+    pub key: str,
+    pub value: Value,
+}
+
+/// Levels of nesting read. TypeScript refuses deeper requests, and what the gateway stores or answers with
+/// is hardly deeper than a request.
+const MAX_LEVELS: u64 = 512
+
+/// Up to so many keys each is compared with the ones before it.
+priv const FEW_KEYS: u64 = 24
+
+// ---------------------------------------------------------------------------
+// Reading
+// ---------------------------------------------------------------------------
+
+/// `JSON.parse(text)` of bytes decoded as `Response.json()` decodes them: without a byte order mark, and with U+FFFD
+/// for what is not UTF-8.
+pub fn parse(bytes: [u8]) -> Value fails { std.json.Bad } {
+    let mark: [u8; 3] = b"\xef\xbb\xbf"
+    let from: u64 = if std.bytes.starts_with(bytes, mark) { 3 } else { 0 }
+    if !std.bytes.is_valid_utf8(bytes[from..]) {
+        let text = std.text.from_utf8_lossy(bytes[from..])
+        return parse_text(text)?
+    }
+    parse_text(bytes[from..])?
+}
+
+priv fn parse_text(json: [u8]) -> Value fails { std.json.Bad } {
+    if may_hold_halves(json) {
+        let marked = gateway.halves.mark(json)
+        return read(marked)?
+    }
+    read(json)?
+}
+
+/// `JSON.parse(text)` of a text that was read before, so that its halves are stand-ins already.
+pub fn parse_again(text: str) -> Value fails { std.json.Bad } {
+    if !gateway.halves.has_stand_ins(text) { return parse_text(text)? }
+    let escaped = std.bytes.Bytes.with_capacity(text.len())
+    escaped.push_str(text)
+    gateway.halves.unmark(mut escaped, 0)
+    parse_text(escaped)?
+}
+
+/// Reads JSON whose halves are marked already.
+priv fn read(json: [u8]) -> Value fails { std.json.Bad } {
+    let doc = std.json.Doc.parse_bytes_with(json, std.json.ParseOptions { max_depth: MAX_LEVELS, surrogates: .Replace })?
+    from_node(doc.root())
+}
+
+/// Whether there may be an escaped surrogate in the text, or a character that looks like a stand-in.
+pub fn may_hold_halves(json: [u8]) -> bool {
+    if gateway.halves.has_stand_ins(json) { return true }
+    let at = std.bytes.find(json, 0, json.len(), b"\\u")
+    while at + 3 < json.len() {
+        if json[at + 2] == 'd' || json[at + 2] == 'D' { return true }
+        at = std.bytes.find(json, at + 2, json.len(), b"\\u")
+    }
+    false
+}
+
+/// Copies a parsed value.
+pub fn from_node(node: std.json.DocNode) -> Value {
+    match node.kind() {
+        .Null => .Null,
+        .Bool => .Bool(node.as_bool() ?? false),
+        .Number => .Number(number_of(node)),
+        .Str => .Text(node.as_str() ?? ""),
+        .Array => {
+            let list: Vec<Value> = Vec.with_capacity(node.len())
+            let items = node.elems()
+            while items.next(node) is .Some(item) { list.push(from_node(item)) }
+            .List(move list)
+        },
+        .Object => .Object(fields_of(node)),
+    }
+}
+
+/// A number past the largest double is an infinity in JavaScript.
+priv fn number_of(node: std.json.DocNode) -> f64 {
+    if node.as_f64() is .Some(x) { return x }
+    let raw = node.raw_bytes()
+    if raw.len() > 0 && raw[0] == '-' { std.f64.NEG_INFINITY } else { std.f64.INFINITY }
+}
+
+/// Of a key that comes twice the first place and the last value count.
+priv fn fields_of(node: std.json.DocNode) -> Vec<Field> {
+    let fields: Vec<Field> = Vec.with_capacity(node.len())
+    let few = node.len() <= FEW_KEYS
+    let has_index = false
+    let pairs = node.fields()
+    while pairs.next(node) is .Some(pair) {
+        if array_index(pair.key()) is .Some(_) { has_index = true }
+        if few { set(mut fields, pair.key_str(), from_node(pair.value)) } else { fields.push(Field { key: pair.key_str(), value: from_node(pair.value) }) }
+    }
+    if !few { fields = without_repeats(move fields) }
+    if has_index { fields = in_order(move fields) }
+    fields
+}
+
+priv fn without_repeats(move fields: Vec<Field>) -> Vec<Field> {
+    let places: Vec<u64> = Vec.with_capacity(fields.len())
+    for at in 0..fields.len() { places.push(at) }
+    places.sort_by { a, b =>
+        let by_key = fields[a].key.cmp(fields[b].key)
+        if by_key == .Equal { a.cmp(b) } else { by_key }
+    }
+    let gone: Vec<bool> = Vec.filled(fields.len(), false)
+    let any = false
+    let at: u64 = 0
+    while at < places.len() {
+        let end = at + 1
+        while end < places.len() && fields[places[end]].key == fields[places[at]].key {
+            gone[places[end]] = true
+            any = true
+            end += 1
+        }
+        if end > at + 1 { fields[places[at]].value = std.mem.replace(mut fields[places[end - 1]].value, .Undefined) }
+        at = end
+    }
+    if !any { return fields }
+    let kept: Vec<Field> = Vec.with_capacity(fields.len())
+    let place: u64 = 0
+    for field in move fields {
+        if !gone[place] { kept.push(move field) }
+        place += 1
+    }
+    kept
+}
+
+/// Array indexes first, from the smallest, then the other keys as they are.
+priv fn in_order(move fields: Vec<Field>) -> Vec<Field> {
+    let indexes: Vec<Field> = []
+    let others: Vec<Field> = []
+    for field in move fields { if array_index(field.key) is .Some(_) { indexes.push(move field) } else { others.push(move field) } }
+    indexes.sort_by { a, b => (array_index(a.key) ?? 0).cmp(array_index(b.key) ?? 0) }
+    indexes.append_move(move others)
+    indexes
+}
+
+/// The value of a key JavaScript sorts to the front.
+pub fn array_index(key: [u8]) -> Option<u64> {
+    if key.len() == 0 || key.len() > 10 || (key[0] == '0' && key.len() > 1) { return .None }
+    let n: u64 = 0
+    for c in key {
+        if c < '0' || c > '9' { return .None }
+        n = n * 10 + (c - '0').to_u64()
+    }
+    if n < 4_294_967_295 { .Some(n) } else { .None }
+}
+
+// ---------------------------------------------------------------------------
+// Writing
+// ---------------------------------------------------------------------------
+
+/// `JSON.stringify(value)`.
+pub fn to_json(value: Value) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(256)
+    append_json(mut out, value)
+    out
+}
+
+/// Appends `JSON.stringify(value)` with real halves instead of stand-ins.
+pub fn append_json(mut out: std.bytes.Bytes, value: Value) {
+    let from = out.len()
+    push(mut out, value)
+    settle(mut out, from)
+}
+
+/// Turns the stand-ins behind `from` into what `JSON.stringify` writes for halves.
+pub fn settle(mut out: std.bytes.Bytes, from: u64) { if gateway.halves.has_stand_ins(out.view_of()[from..]) { gateway.halves.unmark(mut out, from) } }
+
+/// Appends a value as JSON, halves as stand-ins. Undefined is `null`, as in a list.
+pub fn push(mut out: std.bytes.Bytes, value: Value) {
+    match value {
+        .Undefined | .Null => out.push_str("null"),
+        .Bool(on) => out.push_str(if on { "true" } else { "false" }),
+        .Number(x) => gateway.js.push_number(mut out, x),
+        .Text(text) => gateway.js.push_str(mut out, text),
+        .List(items) => {
+            out.push_byte('[')
+            for at in 0..items.len() {
+                if at > 0 { out.push_byte(',') }
+                push(mut out, items[at])
+            }
+            out.push_byte(']')
+        },
+        .Object(fields) => push_fields(mut out, fields),
+    }
+}
+
+priv fn push_fields(mut out: std.bytes.Bytes, fields: Vec<Field>) {
+    let indexes: Vec<(u64, u64)> = []
+    for at in 0..fields.len() { if array_index(fields[at].key) is .Some(index) { indexes.push((index, at)) } }
+    if indexes.len() > 1 { indexes.sort_by { a, b => a.0.cmp(b.0) } }
+    out.push_byte('{')
+    let first = true
+    for entry in indexes { push_field(mut out, fields[entry.1], mut first) }
+    for field in fields {
+        if indexes.len() > 0 && array_index(field.key) is .Some(_) { continue }
+        push_field(mut out, field, mut first)
+    }
+    out.push_byte('}')
+}
+
+priv fn push_field(mut out: std.bytes.Bytes, field: Field, mut first: bool) {
+    if field.value is .Undefined { return }
+    push_key(mut out, field.key, mut first)
+    push(mut out, field.value)
+}
+
+/// Appends `"key":`, behind a comma unless it is the first.
+pub fn push_key(mut out: std.bytes.Bytes, key: str, mut first: bool) {
+    if !first { out.push_byte(',') }
+    first = false
+    gateway.js.push_str(mut out, key)
+    out.push_byte(':')
+}
+
+// ---------------------------------------------------------------------------
+// Objects
+// ---------------------------------------------------------------------------
+
+/// A field for a list literal of them.
+pub fn named(key: str, move value: Value) -> Field { Field { key: key.clone(), value: move value } }
+
+/// `value`, or nothing at that place.
+pub fn or_undefined(value: Option<view Value>) -> Value { if value is .Some(found) { found.to_owned() } else { .Undefined } }
+
+pub fn or_null(value: Option<view Value>) -> Value { if value is .Some(found) { found.to_owned() } else { .Null } }
+
+/// `object[key] = value`: a known key keeps its place.
+pub fn set(mut fields: Vec<Field>, move key: str, move value: Value) {
+    if find(fields, key) is .Some(at) {
+        fields[at].value = move value
+        return
+    }
+    fields.push(Field { key: move key, value: move value })
+}
+
+/// `object[key] += more` if a text is there. In place, since a thought comes in a hundred thousand pieces.
+pub fn extends_text(mut fields: Vec<Field>, key: str, more: str) -> bool {
+    let .Some(at) = find(fields, key) else { return false }
+    if !(fields[at].value is .Text(_)) { return false }
+    if move std.mem.replace(mut fields[at].value, .Undefined) is .Text(text) {
+        let whole = move text
+        whole.push(more)
+        fields[at].value = .Text(move whole)
+    }
+    true
+}
+
+/// Where a key is, with or without a value.
+pub fn find(fields: Vec<Field>, key: str) -> Option<u64> {
+    for at in 0..fields.len() { if fields[at].key == key { return .Some(at) } }
+    .None
+}
+
+/// `delete object[key]`.
+pub fn drop_key(mut fields: Vec<Field>, key: str) {
+    let .Some(at) = find(fields, key) else { return }
+    let _ = fields.remove(at) catch { std.NotFound { .. } => return }
+}
+
+/// `{ ...into, ...from }`.
+pub fn spread(mut into: Vec<Field>, from: Vec<Field>) {
+    if into.is_empty() {
+        into = from.clone()
+        return
+    }
+    if into.len() + from.len() <= FEW_KEYS * 2 {
+        for field in from { set(mut into, field.key.clone(), field.value.clone()) }
+        return
+    }
+    for field in from { into.push(field.clone()) }
+    into = without_repeats(std.mem.take(mut into))
+}
+
+/// `value[key]`, or none when that is undefined or `value` is no object.
+pub fn get(value: Value, key: str) -> Option<view Value> from { value } {
+    if value is .Object(fields) {
+        let .Some(at) = find(fields, key) else { return .None }
+        if fields[at].value is .Undefined { .None } else { .Some(fields[at].value) }
+    } else {
+        .None
+    }
+}
+
+pub fn get_in(fields: Vec<Field>, key: str) -> Option<view Value> from { fields } {
+    let .Some(at) = find(fields, key) else { return .None }
+    if fields[at].value is .Undefined { return .None }
+    .Some(fields[at].value)
+}
+
+/// The text under `key`, if it is one.
+pub fn text_in(fields: Vec<Field>, key: str) -> Option<view str> from { fields } {
+    let .Some(found) = get_in(fields, key) else { return .None }
+    if found is .Text(text) { .Some(text) } else { .None }
+}
+
+pub fn text_at(value: Value, key: str) -> Option<view str> from { value } {
+    let .Some(found) = get(value, key) else { return .None }
+    if found is .Text(text) { .Some(text) } else { .None }
+}
+
+/// Whether `value[key] === text`.
+pub fn says(value: Value, key: str, text: str) -> bool { if text_at(value, key) is .Some(found) { found == text } else { false } }
+
+/// `Boolean(value)`.
+pub fn is_truthy(value: Value) -> bool {
+    match value {
+        .Undefined | .Null => false,
+        .Bool(on) => on,
+        .Number(x) => x != 0.0 && !x.is_nan(),
+        .Text(text) => text.len() > 0,
+        .List(_) | .Object(_) => true,
+    }
+}
+
+/// `value ?? undefined` asked as a question.
+pub fn is_nullish(value: Value) -> bool { value is .Undefined | .Null }
+
+/// Whether arrays and objects nest deeper than `most`, the outermost one counting as the first level.
+pub fn nests_deeper(value: Value, most: u64) -> bool {
+    match value {
+        .List(items) => most == 0 || items.any({ item => nests_deeper(item, most - 1) }),
+        .Object(fields) => most == 0 || fields.any({ field => nests_deeper(field.value, most - 1) }),
+        _ => false,
+    }
+}

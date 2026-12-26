@@ -1,6 +1,12 @@
 // Sends the same raw requests to two gateways and compares everything they do. See README.md.
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
+import {
+	appendFileSync,
+	existsSync,
+	mkdirSync,
+	readFileSync,
+	rmSync,
+} from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
@@ -8,6 +14,7 @@ import { parseArgs } from "node:util";
 import { cases } from "./corpus.mjs";
 import { FAULTS } from "./faults.mjs";
 import { compare } from "./lib/compare.mjs";
+import { MIX_TENANTS } from "./lib/mix-seed.mjs";
 import { providerEnvironment } from "./lib/providers.mjs";
 import {
 	groupFailures,
@@ -21,8 +28,14 @@ import {
 	summariseGroups,
 	writeReport,
 } from "./lib/report.mjs";
-import { observe } from "./lib/runner.mjs";
-import { connectDatabase, invalidateTables, seed } from "./lib/seed.mjs";
+import { Often } from "./lib/often.mjs";
+import { logQueueOf, observe, stageOf } from "./lib/runner.mjs";
+import {
+	connectDatabase,
+	invalidateTables,
+	seed,
+	SPONSOR_SECRET,
+} from "./lib/seed.mjs";
 import {
 	MAX_SHARDS,
 	portsOf,
@@ -38,12 +51,14 @@ import {
 	versionsUnderTest,
 } from "./lib/stack.mjs";
 import { Stores } from "./lib/state.mjs";
+import { listen, printUntold, untold } from "./lib/told.mjs";
 import { Upstream } from "./lib/upstream.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const MIRROR_SKIP_MS = 5000;
 const ATTEMPTS = 8;
-const INVENTORY = "provider-env-inventory:v1:production";
+const inventoryOf = (environment) =>
+	`provider-env-inventory:v1:${stageOf(environment)}`;
 
 const { values: options } = parseArgs({
 	options: {
@@ -66,6 +81,8 @@ const { values: options } = parseArgs({
 		explore: { type: "boolean", default: false },
 		quiet: { type: "boolean", default: false },
 		selftest: { type: "boolean", default: false },
+		told: { type: "boolean", default: false },
+		times: { type: "string" },
 		report: { type: "string", default: path.join(SCRATCH, "report.json") },
 		accepted: { type: "string", default: path.join(HERE, "accepted.json") },
 		help: { type: "boolean", default: false },
@@ -74,6 +91,8 @@ const { values: options } = parseArgs({
 
 // The self-test breaks gateways of its own.
 options.start ||= options.selftest;
+
+const often = options.times && new Often();
 
 const environment = runEnvironment(options);
 
@@ -94,6 +113,9 @@ const HELP = `node parity.mjs --start [options]
   --slow               production timeouts, only the cases that need them
   --explore            route exploration on every request instead of never
   --selftest           prove that injected faults are caught
+  --told               list what only one side writes to its process log or counts in its metrics; no failure
+  --times <n>          run each case n times without second tries; says how often it failed and in how many ways each
+                       side sent its commands, so that chance can be told from a bug
   --quiet              print failures only          --report <file>   default ${path.relative(process.cwd(), options.report)}`;
 
 const shard = (() => {
@@ -108,14 +130,176 @@ const shard = (() => {
  * The providers a pair of gateways is started with. `openai` has a base URL on this machine; in the
  * others every provider has a key (two in `keys`) and is called under its real name.
  */
+const MIXED = {
+	...providerEnvironment(),
+	LLM_OPENAI_BASE_URL: undefined,
+	ONBOARDING_SPONSOR_SECRET: SPONSOR_SECRET,
+	EXA_AI_API_KEY: "parity-exa",
+	LLM_CONTENT_FILTER_MODE: "enabled",
+	LLM_CONTENT_FILTER_KEYWORDS: "Forbidden",
+	LLM_MODERATION_URL: `http://127.0.0.1:${portsOf(shard.index).upstream}/screening/`,
+};
 const ENVIRONMENTS = {
 	openai: {},
-	all: { ...providerEnvironment(), LLM_OPENAI_BASE_URL: undefined },
+	// It gives out secrets for the realtime sessions others serve.
+	all: {
+		...providerEnvironment(),
+		LLM_OPENAI_BASE_URL: undefined,
+		REALTIME_ENABLED: "true",
+		EXA_AI_API_KEY: "parity-exa",
+	},
 	keys: {
 		...providerEnvironment({ keys: 2 }),
 		LLM_OPENAI_BASE_URL: undefined,
 	},
+	// A request is refused when those that run may cost what is left.
+	enforced: {
+		...providerEnvironment(),
+		LLM_OPENAI_BASE_URL: undefined,
+		EXA_AI_API_KEY: "parity-exa",
+		GATEWAY_SPEND_HOLD_MODE: "enforce",
+	},
+	// As in production: hosts that customers name are checked. Nothing is redirected.
+	guarded: {
+		ALLOW_INSECURE_PROVIDER_URLS: "false",
+		MAX_STREAMING_BUFFER_MB: 1,
+	},
+	// The same for videos, with a bucket for those of the platform's own Google project.
+	filmed: {
+		...providerEnvironment({ keys: 2 }),
+		LLM_OPENAI_BASE_URL: undefined,
+		ALLOW_INSECURE_PROVIDER_URLS: "false",
+		LLM_GOOGLE_VERTEX_VIDEO_OUTPUT_BUCKET: "parity-videos",
+		LLM_GOOGLE_VERTEX_VIDEO_OUTPUT_PREFIX: "/made//here/",
+		GOOGLE_CLOUD_PROJECT: "parity-project",
+		LLM_GOOGLE_VERTEX_PROJECT: "another-project,parity-project",
+	},
+	free: {
+		...providerEnvironment(),
+		LLM_OPENAI_BASE_URL: undefined,
+		ONBOARDING_SPONSOR_SECRET: SPONSOR_SECRET,
+	},
+	// A request with all its attempts has little more time than one attempt.
+	hurried: {
+		...providerEnvironment(),
+		LLM_OPENAI_BASE_URL: undefined,
+		GATEWAY_TIMEOUT_MS: 5000,
+	},
+	// Keys of several regions, of which only the default one carries a processing tier.
+	zoned: {
+		...providerEnvironment({ keys: 2 }),
+		LLM_OPENAI_BASE_URL: undefined,
+		LLM_GOOGLE_VERTEX_REGION: "global,us-central1",
+	},
+	away: {
+		...providerEnvironment(),
+		LLM_OPENAI_BASE_URL: undefined,
+		LLM_GOOGLE_VERTEX_REGION: "us-central1",
+	},
+	// Where the features of enterprises can be had without a licence.
+	licensed: {
+		...providerEnvironment(),
+		LLM_OPENAI_BASE_URL: undefined,
+		NODE_ENV: stageOf("licensed"),
+	},
+	// Where several features meet: a sponsor, and an engine to search with.
+	mix: MIXED,
+	mix_licensed: { ...MIXED, NODE_ENV: stageOf("mix_licensed") },
+	// Inside Google's cloud, without a file that says who the gateway is.
+	machine: {
+		...providerEnvironment(),
+		LLM_OPENAI_BASE_URL: undefined,
+		GOOGLE_APPLICATION_CREDENTIALS: undefined,
+		HOME: "/nowhere",
+	},
+	// Without what links to videos are signed with.
+	unsigned: { LLM_VIDEO_CONTENT_JWT_SECRET: undefined },
+	// A service judges videos, and every video is read from the database.
+	screened: {
+		LLM_MODERATION_URL: "https://moderation.example",
+		GATEWAY_VIDEO_JOB_CACHE_SECONDS: "0",
+	},
+	// Whoever leaves pays nothing.
+	unpaid: {
+		...providerEnvironment(),
+		LLM_OPENAI_BASE_URL: undefined,
+		BILL_CANCELLED_REQUESTS: "false",
+	},
+	// The same service looks at pictures and videos on their way to any provider.
+	scanned: {
+		...providerEnvironment(),
+		LLM_OPENAI_BASE_URL: undefined,
+		LLM_MODERATION_URL: `http://127.0.0.1:${portsOf(shard.index).upstream}/screening/`,
+	},
+	// The content filter for everybody: with keywords, with a classifier for some models, and as it was set up once.
+	keywords: {
+		LLM_CONTENT_FILTER_MODE: "enabled",
+		LLM_CONTENT_FILTER_KEYWORDS: "Forbidden, bad word",
+	},
+	judged: {
+		LLM_CONTENT_FILTER_MODE: "enabled",
+		LLM_CONTENT_FILTER_METHOD: "internal",
+		LLM_CONTENT_FILTER_MODELS: " GPT-4o-mini ",
+	},
+	moderated: { LLM_CONTENT_FILTER_MODE: "openai" },
+	watched: {
+		...providerEnvironment(),
+		LLM_OPENAI_BASE_URL: undefined,
+		LLM_CONTENT_FILTER_MODE: "monitor",
+		LLM_CONTENT_FILTER_METHOD: "internal",
+	},
+	// Browsers of some sites may ask, and keys may only be tried a few times.
+	browsers: {
+		GATEWAY_CORS_ORIGINS: "https://app.example.com, https://*.chat.example",
+		GATEWAY_KEY_CHECK_LIMITS: "enforce",
+		GATEWAY_KEY_STATUS_RPM_PER_KEY: "3",
+		GATEWAY_KEY_STATUS_FAILED_PER_IP: "2",
+	},
+	// Enterprise features need no licence here, and the MCP server has a folder for pictures.
+	office: {
+		...providerEnvironment(),
+		LLM_OPENAI_BASE_URL: undefined,
+		NODE_ENV: "development",
+		LOG_PRETTY: "false",
+		UPLOAD_DIR: path.join(SCRATCH, "uploads"),
+	},
+	// The tools of the MCP server ask another gateway, whose part the scripted provider plays: it shows the headers of the hop.
+	hop: {
+		GATEWAY_BACKEND_URL: `http://127.0.0.1:${portsOf(shard.index).upstream}`,
+	},
+	// In production it refuses to start with a Redis on this machine.
+	eu: {
+		GATEWAY_REGION: "eu",
+		NODE_ENV: "development",
+		LOG_PRETTY: "false",
+		MCP_GATEWAY_URL: "https://eu.example",
+	},
+	// The same with every provider, and credentials that stay there.
+	europe: {
+		...providerEnvironment(),
+		LLM_OPENAI_BASE_URL: undefined,
+		LLM_GOOGLE_VERTEX_REGION: "europe-west4",
+		LLM_VERTEX_ANTHROPIC_REGION: "europe-west1",
+		LLM_VERTEX_OPENAI_REGION: "europe-west4",
+		GATEWAY_REGION: "eu",
+		NODE_ENV: stageOf("europe"),
+		LOG_PRETTY: "false",
+		MCP_GATEWAY_URL: "https://eu.example",
+	},
 };
+// There, too, pictures and videos may be looked at.
+ENVIRONMENTS["scanned-europe"] = {
+	...ENVIRONMENTS.europe,
+	LLM_MODERATION_URL: ENVIRONMENTS.scanned.LLM_MODERATION_URL,
+};
+const CALLED_DIRECTLY = new Set([
+	"openai",
+	"guarded",
+	"browsers",
+	"hop",
+	"unsigned",
+	"screened",
+]);
 const wantedEnvironments = options.env.length
 	? options.env
 	: // With several providers a route explored at random is a different one on each side.
@@ -234,7 +418,8 @@ class Bench {
 		const common = {
 			scripts: this.scriptsFor(redis),
 			upstreamPort: upstream,
-			redirected: this.environment !== "openai",
+			redirected: !CALLED_DIRECTLY.has(this.environment),
+			revives: this.environment === "free",
 			shard: shard.label,
 		};
 		const entries = [];
@@ -248,19 +433,11 @@ class Bench {
 			return entry;
 		};
 		if (kind === "blood") {
-			// The fallback starts first and is silent by the time Blood publishes its own inventory.
-			await launch(`${name}-fallback`, { kind: "ts", port: port + 10 });
-			await sleep(500);
-			await this.stores.main.del(INVENTORY);
-			await launch(name, {
-				kind,
-				port,
-				fallbackUrl: `http://127.0.0.1:${port + 10}`,
-			});
+			await this.stores.main.del(inventoryOf(this.environment));
+			await launch(name, { kind, port });
 		} else if (kind.startsWith("fault:")) {
 			const fault = kind.slice("fault:".length);
-			const gateways =
-				FAULTS[fault].processes === 2 ? [port + 10, port + 20] : [port + 10];
+			const gateway = port + 10;
 			entries.push(
 				await this.processes.spawn(
 					`${shard.label}-${name}-faults`,
@@ -270,7 +447,7 @@ class Bench {
 						fault,
 						...[
 							port,
-							gateways,
+							gateway,
 							redisProxy,
 							redis.main,
 							upstreamProxy,
@@ -280,17 +457,12 @@ class Bench {
 					{ port: redisProxy },
 				),
 			);
-			for (const gateway of gateways) {
-				await launch(`${name}-${gateway}`, {
-					kind: "ts",
-					port: gateway,
-					// Two gateways talk to Redis directly, so their commands stay tellable apart.
-					...(gateways.length === 1 && {
-						scripts: this.scriptsFor({ ...redis, main: redisProxy }),
-					}),
-					upstreamPort: upstreamProxy,
-				});
-			}
+			await launch(`${name}-${gateway}`, {
+				kind: "ts",
+				port: gateway,
+				scripts: this.scriptsFor({ ...redis, main: redisProxy }),
+				upstreamPort: upstreamProxy,
+			});
 		} else {
 			await launch(name, { kind, port });
 		}
@@ -303,7 +475,7 @@ class Bench {
 			port,
 			pids: entries.flatMap(({ child }) => processTree(child.pid)),
 			claims: new Map(),
-			inventory: await this.stores.main.get(INVENTORY),
+			inventory: await this.stores.main.get(inventoryOf(this.environment)),
 		};
 	}
 
@@ -319,6 +491,7 @@ class Bench {
 		await Promise.all(
 			this.started.splice(0).map((entry) => this.processes.stop(entry)),
 		);
+		this.stores?.forgetOwners();
 	}
 
 	/** The gateways keep credential health in memory, so a poisoned process has to go. */
@@ -341,7 +514,17 @@ class Bench {
 	/** `filled` is the earlier run whose cache entries this one finds. */
 	async run(side, testCase, filled) {
 		const { stores, upstream, database } = this;
-		return await observe({
+		const heard = options.told
+			? await listen({
+					logPath: path.join(
+						SCRATCH,
+						"logs",
+						`${shard.label}-${side.name}.log`,
+					),
+					metricsPort: side.port + 100,
+				})
+			: undefined;
+		const seen = await observe({
 			side,
 			testCase,
 			filled,
@@ -349,6 +532,7 @@ class Bench {
 			upstream,
 			database,
 		});
+		return { ...seen, told: await heard?.() };
 	}
 }
 
@@ -371,7 +555,7 @@ async function* pairsOf(bench, testCase) {
 			for (const table of stampOnly ?? []) {
 				await redis.set(`drizzle:tables:${table}`, Date.now().toString());
 			}
-			await redis.del("log_queue_production");
+			await redis.del(logQueueOf(testCase.env));
 			try {
 				// The change itself belongs to the time before the measured request.
 				const earlier = { ...filled, endedAt: Date.now() };
@@ -435,6 +619,7 @@ const onlyChance = ({ failures }) =>
 	failures.every(
 		({ path, a, b }) =>
 			path.endsWith("command order") ||
+			path.endsWith("place of the slot") ||
 			// Seconds until a window ends, rounded up on both sides of a tick.
 			(/(?:ratelimit-reset|retry-after)$/i.test(path) &&
 				Math.abs(Number(a) - Number(b)) === 1),
@@ -444,7 +629,32 @@ const onlyChance = ({ failures }) =>
 async function measure(bench, testCase, accepted) {
 	const results = [];
 	for await (const [state, a, b] of pairsOf(bench, testCase)) {
-		const { differences, commandOrder, excusedMirrors } = compare(a, b);
+		const { differences, commandOrder, excusedMirrors, sent } = compare(a, b);
+		// For worker.mjs. A run of its own tells whether the rows are the same.
+		if (process.env.PARITY_ROWS && a.rows.length + b.rows.length > 0) {
+			appendFileSync(
+				process.env.PARITY_ROWS,
+				`${JSON.stringify({ name: `${testCase.name} ${state}`, a: a.rows, b: b.rows })}\n`,
+			);
+		}
+		if (process.env.PARITY_SHOW) {
+			const shown = ({ exchange, upstream, rows, commands }) => ({
+				answers: exchange.responses.map(({ status: code, body }) => ({
+					status: code,
+					body: body.toString("utf8"),
+				})),
+				asked: upstream.map(({ url, body }) => ({
+					url,
+					body: body.toString("utf8"),
+				})),
+				rows: rows.map((row) => JSON.parse(row)),
+				commands: commands.map(({ args }) => args.join(" ").slice(0, 300)),
+			});
+			appendFileSync(
+				process.env.PARITY_SHOW,
+				`${JSON.stringify({ name: testCase.name, state, a: shown(a), b: shown(b) })}\n`,
+			);
+		}
 		const status = a.exchange.responses.map((one) => one.status).join(",");
 		// Two gateways that refuse a request alike prove little about the answer it was meant to get.
 		if (testCase.expect !== undefined && status !== String(testCase.expect)) {
@@ -456,16 +666,21 @@ async function measure(bench, testCase, accepted) {
 			});
 		}
 		const { failures, allowed } = judge(
-			testCase.name,
-			b.path,
+			testCase.like ?? testCase.name,
+			{
+				answered: b.answered,
+				bytes: Math.max(
+					...testCase.steps.map(({ write }) => write?.length ?? 0),
+				),
+			},
 			differences,
 			accepted,
 		);
+		often?.add({ case: testCase.name, state, failures, sent });
 		results.push({
 			case: testCase.name,
+			mutations: testCase.mutations,
 			state,
-			path: b.path ?? "-",
-			why: b.why,
 			status,
 			upstreamRequests: { a: a.upstream.length, b: b.upstream.length },
 			asked: a.upstream.map(({ url }) => url),
@@ -476,6 +691,7 @@ async function measure(bench, testCase, accepted) {
 			excusedMirrors,
 			commands: { a: a.commands.length, b: b.commands.length },
 			roundTrips: { a: a.roundTrips, b: b.roundTrips },
+			told: a.told && untold(a.told, b.told),
 			verdict: failures.length ? "FAIL" : "ok",
 		});
 	}
@@ -487,6 +703,13 @@ async function runCases(bench, list, accepted, { print = true } = {}) {
 	const results = [];
 	const record = (result) => {
 		results.push(result);
+		if (result.told?.length > 0) {
+			// A long run can be read before its end.
+			appendFileSync(
+				path.join(SCRATCH, `told-${shard.label}.jsonl`),
+				`${JSON.stringify({ name: result.case, texts: result.told })}\n`,
+			);
+		}
 		if (print && (!options.quiet || result.verdict === "FAIL")) {
 			printResult(result, width);
 		}
@@ -508,11 +731,10 @@ async function runCases(bench, list, accepted, { print = true } = {}) {
 						},
 					];
 		const name = `startup/env-inventory-${bench.environment}`;
-		const { failures, allowed } = judge(name, undefined, differences, accepted);
+		const { failures, allowed } = judge(name, {}, differences, accepted);
 		record({
 			case: name,
 			state: "start",
-			path: "-",
 			failures,
 			allowed,
 			roundTrips: { a: 0, b: 0 },
@@ -534,9 +756,15 @@ async function runCases(bench, list, accepted, { print = true } = {}) {
 		}
 		try {
 			let measured = await measure(bench, testCase, accepted);
+			for (let time = 1; often && time < Number(options.times); time++) {
+				if (testCase.poisons) {
+					await bench.restartSides();
+				}
+				measured = await measure(bench, testCase, accepted);
+			}
 			for (
 				let attempt = 2;
-				attempt <= ATTEMPTS && measured.some(onlyChance);
+				!often && attempt <= ATTEMPTS && measured.some(onlyChance);
 				attempt++
 			) {
 				const again = await measure(bench, testCase, accepted);
@@ -556,7 +784,6 @@ async function runCases(bench, list, accepted, { print = true } = {}) {
 			record({
 				case: testCase.name,
 				state: "-",
-				path: "-",
 				failures: [{ area: "harness", path: "error", a: error.stack, b: "" }],
 				allowed: [],
 				roundTrips: { a: 0, b: 0 },
@@ -571,14 +798,6 @@ async function runCases(bench, list, accepted, { print = true } = {}) {
 	return results;
 }
 
-function count(list, key) {
-	const totals = {};
-	for (const item of list) {
-		totals[key(item)] = (totals[key(item)] ?? 0) + 1;
-	}
-	return totals;
-}
-
 /** The database this run works on, seeded, and what has to be closed afterwards. */
 async function openDatabase() {
 	const own = options.start ? await privateDatabase(shard.index) : undefined;
@@ -589,7 +808,12 @@ async function openDatabase() {
 		options.start
 			? portsOf(shard.index).upstream
 			: Number(options["upstream-port"] ?? 14999),
-		{ isPrivate: options.start },
+		{
+			isPrivate: options.start,
+			more: selected.some(({ env }) => env.startsWith("mix"))
+				? MIX_TENANTS
+				: {},
+		},
 	);
 	return {
 		url,
@@ -603,6 +827,7 @@ async function openDatabase() {
 
 /** Prints and writes what a run found; true when nothing differs. */
 function conclude(results, { startedAt, unused, versions }) {
+	often?.print();
 	printFailures(results);
 	const groups = groupFailures(results);
 	printGroups(groups);
@@ -616,11 +841,6 @@ function conclude(results, { startedAt, unused, versions }) {
 		comparisons: results.length,
 		failedCases: new Set(failed.map((result) => result.case)).size,
 		failed: failed.length,
-		paths: count(results, (result) => result.path),
-		deferredFor: count(
-			results.filter((result) => result.path === "deferred"),
-			(result) => result.why,
-		),
 		acceptedDifferences: sum(({ allowed }) => allowed.length),
 		reorderedCacheTraffic: results.filter(
 			({ commandOrder }) => commandOrder === "reordered",
@@ -643,6 +863,13 @@ function conclude(results, { startedAt, unused, versions }) {
 		groups,
 		results,
 	});
+	if (options.told) {
+		printUntold(
+			results
+				.filter(({ told }) => told)
+				.map((result) => ({ name: result.case, texts: result.told })),
+		);
+	}
 	console.log(
 		`\n${JSON.stringify(summary, null, 2)}\nreport: ${options.report}`,
 	);
@@ -655,7 +882,10 @@ function conclude(results, { startedAt, unused, versions }) {
 }
 
 async function compareGateways(processes) {
-	const accepted = loadAccepted(options.accepted);
+	// What Blood answers otherwise excuses nothing when TypeScript runs against itself.
+	const accepted = loadAccepted(options.accepted).filter(
+		(rule) => rule.answered !== true || options.sides !== "ts,ts",
+	);
 	const startedAt = new Date();
 	const database = await openDatabase();
 	const bench = new Bench(processes, options.sides.split(","), database);

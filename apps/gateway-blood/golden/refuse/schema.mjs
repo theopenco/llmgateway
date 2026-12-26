@@ -35,18 +35,34 @@ function check(definition) {
 			const prefix = /^\^([a-z_]+)$/.exec(definition.pattern?.source ?? "");
 			return prefix ? { prefix: prefix[1] } : undefined;
 		}
+		case "overwrite":
+			return definition.tx(" a \ufeff") === "a" ? { trim: true } : undefined;
 		default:
 			return undefined;
 	}
 }
 
-/** What only TypeScript can decide becomes `{ foreign: true }`. */
+/** A refinement is code. `gateway.validate` has the same under these names. */
+function refinementOf(schema) {
+	const keys = Object.keys(schema._zod.def.shape ?? {});
+	if (keys.includes("file_data")) {
+		return "file";
+	}
+	if (keys.includes("frame_count")) {
+		return "animation";
+	}
+	if (keys.join() === "input,output") {
+		return "price";
+	}
+	throw new Error("a refinement that gateway.validate does not know");
+}
+
 function checksOf(schema) {
 	const own = schema._zod.def.check ? [schema._zod.def] : [];
 	const all = [
 		...own,
 		...(schema._zod.def.checks ?? []).map((item) => item._zod.def),
-	].map((definition) => check(definition) ?? { foreign: true });
+	].map((definition) => check(definition) ?? { custom: refinementOf(schema) });
 	return all.length > 0 ? { checks: all } : {};
 }
 
@@ -107,7 +123,7 @@ if (schema.includes('"#')) {
 	throw new Error("the schema cannot stand in a raw string");
 }
 writeFileSync(
-	`${WT}/apps/gateway-blood/src/request_schema.blood`,
+	new URL("../../src/request_schema.blood", import.meta.url),
 	`/// Written by golden/refuse/schema.mjs from the TypeScript gateway's zod schema. Do not edit.
 namespace gateway.request_schema
 
@@ -368,9 +384,12 @@ const cases = [];
 for (const body of bodies) {
 	const value = JSON.parse(body);
 	const first = routeSchema.safeParse(value);
-	const second = first.success
-		? completionsRequestSchema.safeParse(value)
-		: first;
+	// A managed prompt or a chain of models fills in what is missing before TypeScript looks again.
+	const isWhole = value?.model !== undefined && value.messages !== undefined;
+	const second =
+		first.success && isWhole
+			? completionsRequestSchema.safeParse(value)
+			: first;
 	cases.push({
 		body,
 		issues: second.success

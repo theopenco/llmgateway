@@ -1,0 +1,74 @@
+/// Which credential made a video: some videos can only be fetched, or rendered again, with the very same one
+/// (`packages/actions/src/video-credential.ts`).
+namespace gateway.videos_pin
+
+/// What the fingerprint is taken of. `key_id` is the stored key's, none for one from the environment.
+priv fn identity(provider: str, base_url: str, token: str, key_id: Option<str>) -> str {
+    let out = std.bytes.Bytes.with_capacity(token.len() + base_url.len() + 64)
+    out.push_str(if key_id is .Some(_) { "[\"video-key:v1\"," } else { "[\"video-env:v1\"," })
+    gateway.js.push_str(mut out, provider)
+    if key_id is .Some(id) {
+        out.push_byte(',')
+        gateway.js.push_str(mut out, id)
+    }
+    out.push_byte(',')
+    gateway.js.push_str(mut out, base_url)
+    out.push_byte(',')
+    gateway.js.push_str(mut out, token)
+    out.push_byte(']')
+    out.into_str_lossy()
+}
+
+/// `videoCredentialPin`. `hash_secret` is the newest one.
+pub fn pin_of(provider: str, base_url: str, token: str, key_id: Option<str>, hash_secret: str) -> str { gateway.auth.fingerprint(identity(provider, base_url, token, key_id), hash_secret) }
+
+/// A job that only its own credential may touch. The pin is none when the job says so without naming one, and then none fits.
+pub struct Binding {
+    pub pin: Option<str>,
+}
+
+/// `matchesVideoCredential`.
+pub fn Binding.fits(b: Binding, provider: str, base_url: str, token: str, key_id: Option<str>, hash_secrets: Vec<str>) -> bool {
+    let .Some(pin) = b.pin else { return false }
+    let known = identity(provider, base_url, token, key_id)
+    for secret in hash_secrets { if gateway.auth.fingerprint(known, secret) == pin { return true } }
+    false
+}
+
+/// `videoCredentialBinding`. `created` is the provider's answer to the request that made the job, with our notes in it.
+pub fn binding_of(created: Option<std.json.DocNode>, provider: str, model: str) -> Option<Binding> {
+    let is_preview = provider == "atlascloud" && model is "kling-v4-5-preview" | "atlascloud/kling-v4-5-preview"
+    let found: Option<Binding> = if is_preview { .Some(Binding { pin: .None }) } else { .None }
+    let .Some(notes) = created else { return found }
+    let first = notes.get("llmgateway_video_credential_pin")
+    if first is .Some(pin) && !pin.is_null() { return .Some(Binding { pin: pin.as_str() }) }
+    if notes.get("llmgateway_video_env_pin") is .Some(pin) { return .Some(Binding { pin: pin.as_str() }) }
+    if is_preview || notes.get("llmgateway_draft_managed_key") is .Some(_) { .Some(Binding { pin: .None }) } else { .None }
+}
+
+/// The overrides the key and the base URL came from, when the job says so: `storedVideoEnvSources`.
+@derive(Copy, Eq)
+pub struct Sources {
+    pub key: gateway.credentials.Variant = .Default,
+    pub base_url: gateway.credentials.Variant = .Default,
+}
+
+pub fn sources_of(created: Option<std.json.DocNode>) -> Option<Sources> {
+    let .Some(notes) = created else { return .None }
+    if notes.get("llmgateway_video_env_sources") is .Some(sources) && sources.is_object() {
+        return .Some(Sources { key: variant_of(sources.get("apiKey")), base_url: variant_of(sources.get("baseUrl")) })
+    }
+    let .Some(before) = notes.get("llmgateway_video_env_variant") else { return .None }
+    let variant = variant_of(.Some(before))
+    if variant is .Default && before.as_str() != .Some("default") { return .None }
+    .Some(Sources { key: variant, base_url: variant })
+}
+
+priv fn variant_of(node: Option<std.json.DocNode>) -> gateway.credentials.Variant {
+    let .Some(found) = node else { return .Default }
+    match found.as_str() ?? "" {
+        "enterprise" => .Enterprise,
+        "plans" => .Plans,
+        _ => .Default,
+    }
+}

@@ -1,0 +1,237 @@
+/// Judges a request that the wallet of an end user pays (`assertSpendHold` of spend-reservation.ts): what it may cost is
+/// held in the wallet, and what the wallet cannot cover counts against the caps of the developer's organization. This is
+/// an errand of a chat, because it can ask Redis many things one after the other. What Redis does not answer within
+/// [[gateway.spend.HOLD_TIMEOUT_MS]] refuses nobody.
+namespace gateway.wallet_hold
+
+/// What the price of the request is worked out from.
+pub struct Estimate {
+    /// Those of the reactor's route, which may be a model that exists for this request alone.
+    pub prices: gateway.costs.Prices,
+    /// For a model that draws and is asked over an image API.
+    pub order: Option<gateway.drawing.Order> = .None,
+    pub provider: str,
+    pub model: str,
+    pub prompt_tokens: u64,
+    pub output_tokens: f64,
+    /// Without a price there is nothing to look up.
+    pub is_priced: bool,
+    pub sent_images: u64 = 0,
+    /// By which a picture that is sent in counts for more or less.
+    pub image_size: Option<str> = .None,
+    /// The processing tier it is asked for.
+    pub service_tier: Option<str> = .None,
+}
+
+pub struct Job {
+    /// Without its money: only its tier and its caps count.
+    pub organization: gateway.account.Organization,
+    pub wallet: gateway.account.Wallet,
+    pub in_scope: bool,
+    /// Its tier, if the request had to find it out before.
+    pub tier: Option<gateway.limits.Tier> = .None,
+    /// The name of the hold.
+    pub field: str,
+    /// An earlier chat for the same request, or an earlier model of its chain, has written it.
+    pub is_written: bool = false,
+    pub estimate: Estimate,
+}
+
+pub struct Outcome {
+    pub refusal: Option<gateway.auth.Refusal> = .None,
+    /// Redis was asked for a hold, so there may be one to give back.
+    pub is_held: bool = false,
+    /// It answered, and wrote it down.
+    pub is_judged: bool = false,
+    pub is_written: bool = false,
+    /// For the metrics: what came of each judgement and of what there was too little, and how many holds were over.
+    pub counts: Vec<(str, i64)> = [],
+    pub pruned: i64 = 0,
+    /// The tier of the organization, if it had to be found out.
+    pub tier: Option<gateway.limits.Tier> = .None,
+}
+
+/// What is known while the request is judged, for a second time perhaps.
+priv struct Case {
+    tier: Option<gateway.limits.Tier>,
+    is_asked: bool = false,
+    is_written: bool = false,
+    is_judged: bool = false,
+    /// What all waits for the wallet's holds have left together, and the last ones that were read.
+    left_ms: i64 = 250,
+    holds: Vec<(str, str)> = [],
+    counts: Vec<(str, i64)> = [],
+    /// What the last judgement would have been in shadow mode, which is counted once.
+    shadow: Option<(str, i64)> = .None,
+    pruned: i64 = 0,
+}
+
+/// Why the request cannot run.
+priv struct Refused {
+    refusal: gateway.auth.Refusal,
+}
+
+pub fn run(mut d: gateway.desk.Desk, job: Job) -> Outcome needs { gateway.desk.Host } fails { gateway.desk.Left } {
+    let found = Case { tier: job.tier }
+    let refusal: Option<gateway.auth.Refusal> = .None
+    judge(mut d, job, mut found) catch {
+        Refused { refusal: why } => refusal = .Some(why),
+        gateway.desk.Left {} => {
+            // Nobody else knows of the hold any more.
+            if found.is_asked { gateway.desk.later(d, .Redis([gateway.spend.release_wallet_command(owner(job), job.field)])) }
+            fail gateway.desk.Left {}
+        },
+    }
+    if refusal is .None && found.shadow.clone() is .Some(last) { found.counts.push(last) }
+    Outcome { refusal, is_held: found.is_asked, is_judged: found.is_judged, is_written: found.is_written, counts: found.counts.clone(), pruned: found.pruned, tier: found.tier }
+}
+
+priv fn owner(job: Job) -> gateway.spend.Owner { gateway.spend.Owner { wallet_id: job.wallet.id.clone(), organization_id: job.organization.id.clone() } }
+
+/// `assertWalletHold`: judges the request, and again if the wallet has changed since it was read.
+priv fn judge(mut d: gateway.desk.Desk, job: Job, mut found: Case) needs { gateway.desk.Host } fails { Refused, gateway.desk.Left } {
+    let refusal: Option<gateway.auth.Refusal> = .None
+    let shortfall: Option<f64> = hold(mut d, job, job.wallet, mut found) catch {
+        Refused { refusal: why } => {
+            refusal = .Some(why)
+            .None
+        },
+        gateway.desk.Left {} => fail gateway.desk.Left {},
+    }
+    // A cached balance covered it, so once a cap is reached the current one counts.
+    if refusal is .None && !((shortfall ?? 0.0) > 0.0) && reached_cap(mut d, job)? is .None { return }
+    let current = current_wallet(mut d, job.wallet)?
+    if current is .Some(wallet) && wallet.updated_at_ms > job.wallet.updated_at_ms {
+        let _ = hold(mut d, job, wallet, mut found)?
+    } else if refusal is .Some(why) {
+        fail Refused { refusal: why }
+    }
+}
+
+/// `holdOrReject`: one judgement, with what the wallet cannot cover. `None` when nobody could judge it.
+priv fn hold(mut d: gateway.desk.Desk, job: Job, wallet: gateway.account.Wallet, mut found: Case) -> Option<f64> needs { gateway.desk.Host } fails { Refused, gateway.desk.Left } {
+    found.shadow = .None
+    if !job.in_scope { return judge_unheld(mut d, job, wallet, mut found)? }
+    if found.tier is .None {
+        gateway.desk.hurry(mut d, gateway.spend.HOLD_TIMEOUT_MS)
+        let spent = gateway.svc_purse.get_organization_lifetime_spend(mut d, job.organization.id)
+        if !gateway.desk.in_time(mut d) { return too_late(d, job, mut found, "tier lookup") }
+        let now_ms = gateway.desk.now_ms(d)
+        found.tier = .Some(gateway.limits.tier(d.cfg.limits, job.organization.created_at_ms, job.organization.trust_tier_override, spent, now_ms))
+    }
+    let .Some(tier) = found.tier else { return .None }
+    if tier.tier.to_f64() > d.cfg.limits.hold_max_tier { return judge_unheld(mut d, job, wallet, mut found)? }
+    gateway.desk.go_on(mut d)?
+    gateway.desk.hurry(mut d, gateway.spend.HOLD_TIMEOUT_MS)
+    let estimate = price(mut d, job)
+    if !gateway.desk.in_time(mut d) { return too_late(d, job, mut found, "estimate") }
+    let .Some(cost) = estimate else { return let_go(mut found, "skipped") }
+    let now_ms = gateway.desk.now_ms(d)
+    let ask = gateway.spend.reserve_wallet_command(d.cfg.limits, tier, owner(job), gateway.svc_purse.balance_of(wallet), job.field, cost, found.is_written || job.is_written, now_ms)
+    gateway.desk.go_on(mut d)?
+    found.is_asked = true
+    let reply: Option<gateway.desk.Reply> = try gateway.desk.redis_within(mut d, ask, gateway.spend.HOLD_TIMEOUT_MS)
+    gateway.desk.go_on(mut d)?
+    let numbers: Vec<i64> = []
+    if reply is .Some(list) { for item in list.items() { if item is .Int(n) { numbers.push(n) } } }
+    if reply is .None { return too_late(d, job, mut found, "reservation") }
+    if reply is .Some(.Error(why)) { gateway.desk.tell(d, gateway.journal.error("Error reserving in-flight spend:").cause(why, "ReplyError")) }
+    let .Some(shortfall) = gateway.spend.shortfall(numbers) else { return let_go(mut found, "fail_open") }
+    let .Some(verdict) = gateway.spend.hold(numbers) else { return let_go(mut found, "fail_open") }
+    found.is_judged = true
+    found.pruned += verdict.pruned
+    if verdict.written { found.is_written = true }
+    if !verdict.allowed {
+        found.counts.push(("rejected", verdict.short_of))
+        fail Refused { refusal: gateway.spend.end_user_refusal(.Some(gateway.spend.RETRY_SECONDS), .Some(gateway.spend.hold_hit(verdict))) }
+    }
+    if d.cfg.limits.hold_mode is .Enforce {
+        found.counts.push(("admitted", 0))
+    } else {
+        found.shadow = .Some((if verdict.short_of == 0 { "admitted" } else { "shadow_rejected" }, verdict.short_of))
+    }
+    if shortfall > 0.0 && reached_cap(mut d, job)? is .Some(cap) { refuse_capped(d, cap, mut found)? }
+    .Some(shortfall)
+}
+
+/// Nobody could judge the request, so it goes on.
+priv fn let_go(mut found: Case, result: str) -> Option<f64> {
+    found.counts.push((result.clone(), 0))
+    .None
+}
+
+/// The request goes on without a hold, because `step` took too long.
+priv fn too_late(d: gateway.desk.Desk, job: Job, mut found: Case, step: str) -> Option<f64> needs { gateway.desk.Host } {
+    gateway.desk.tell(d, gateway.spend.late_line(job.organization.id, step))
+    let_go(mut found, "fail_open")
+}
+
+/// `judgeUnheldWallet`: a request that takes no hold is judged once a cap is reached, on what the wallet has left now.
+priv fn judge_unheld(mut d: gateway.desk.Desk, job: Job, wallet: gateway.account.Wallet, mut found: Case) -> Option<f64> needs { gateway.desk.Host } fails { Refused, gateway.desk.Left } {
+    let .Some(cap) = reached_cap(mut d, job)? else { return .None }
+    gateway.desk.hurry(mut d, gateway.spend.HOLD_TIMEOUT_MS)
+    let cost = price(mut d, job)
+    if !gateway.desk.in_time(mut d) { return .None }
+    let current = current_wallet(mut d, wallet)?
+    let needed = gateway.decimal.of(cost ?? 0.0).to_places(6)
+    let left = left_of(mut d, wallet.id, current, needed, mut found)?
+    let shortfall = needed.minus(left).to_f64()
+    if shortfall > 0.0 { refuse_capped(d, cap, mut found)? }
+    .Some(std.num.max(0.0, shortfall))
+}
+
+/// `judgeShortfall`: refuses what the wallet cannot cover once a cap is reached. In shadow mode TypeScript only counts it.
+priv fn refuse_capped(d: gateway.desk.Desk, cap: gateway.auth.Refusal, mut found: Case) fails { Refused } {
+    if !(d.cfg.limits.hold_mode is .Enforce) {
+        found.shadow = .Some(("shadow_cap_reached", if cap.hit == .Some("spend_cap_daily") { 2 } else { 3 }))
+        return
+    }
+    let wait: Option<f64> = if cap.limited is .Some(limited) { limited.retry_after } else { .None }
+    fail Refused { refusal: gateway.spend.end_user_refusal(wait, cap.hit) }
+}
+
+/// `checkWalletCap`: what an organization would be told, if one of its caps is reached.
+priv fn reached_cap(mut d: gateway.desk.Desk, job: Job) -> Option<gateway.auth.Refusal> needs { gateway.desk.Host } fails { gateway.desk.Left } {
+    gateway.desk.go_on(mut d)?
+    gateway.desk.hurry(mut d, gateway.spend.HOLD_TIMEOUT_MS)
+    let cap = gateway.svc_purse.reached_cap(mut d, job.organization)
+    if gateway.desk.in_time(mut d) { cap } else { .None }
+}
+
+/// `estimateMaxRequestCostUsd`.
+priv fn price(mut d: gateway.desk.Desk, job: Job) -> Option<f64> needs { gateway.desk.Host } {
+    if !job.estimate.is_priced { return .None }
+    let discount = gateway.svc_purse.find_effective_discount(mut d, job.organization.id, job.estimate.provider, job.estimate.model)
+    let .Some(off) = gateway.costs.Multiplier.from_discount(discount) else { return .None }
+    let now_ms = gateway.desk.now_ms(d)
+    if job.estimate.order is .Some(order) { return order.most(job.estimate.prompt_tokens, job.estimate.output_tokens, off) }
+    gateway.costs.estimate_max_cost(job.estimate.prices, job.estimate.prompt_tokens, job.estimate.output_tokens, off, gateway.costs.Terms { now_ms, service_tier: gateway.options.lent(job.estimate.service_tier), sent_images: job.estimate.sent_images, image_size: gateway.options.lent(job.estimate.image_size) })
+}
+
+/// `readCurrentWallet`. In shadow mode a read that fails must not end the request.
+priv fn current_wallet(mut d: gateway.desk.Desk, wallet: gateway.account.Wallet) -> Option<gateway.account.Wallet> needs { gateway.desk.Host } fails { Refused, gateway.desk.Left } {
+    gateway.desk.go_on(mut d)?
+    let rows: Option<std.json.Doc> = try gateway.desk.rows(mut d, gateway.queries.wallet_fresh(wallet.id))
+    if rows is .Some(doc) { return gateway.account.wallet(doc.root()) }
+    if d.cfg.limits.hold_mode is .Enforce { fail Refused { refusal: gateway.refuse.unexpected() } }
+    .Some(wallet.clone())
+}
+
+/// `getWalletLeftUsd`: see [[gateway.spend.left_of]] for what it waits for.
+priv fn left_of(mut d: gateway.desk.Desk, wallet_id: str, wallet: Option<gateway.account.Wallet>, needed: gateway.decimal.Decimal, mut found: Case) -> gateway.decimal.Decimal
+    needs { gateway.desk.Host }
+    fails { gateway.desk.Left }
+{
+    let balance: Option<gateway.spend.Balance> = if wallet is .Some(w) { .Some(gateway.svc_purse.balance_of(w)) } else { .None }
+    let until = gateway.desk.now_ms(d) + found.left_ms
+    loop {
+        let wait = std.num.max(0, until - gateway.desk.now_ms(d))
+        let reply: Option<gateway.desk.Reply> = try gateway.desk.redis_within(mut d, ["hgetall", gateway.spend.wallet_hold_key(wallet_id)], wait.to_u64())
+        if reply is .Some(fields) { found.holds = gateway.svc_purse.pairs(fields) }
+        let now_ms = gateway.desk.now_ms(d)
+        found.left_ms = std.num.max(0, until - now_ms)
+        let holdings = gateway.spend.holdings(found.holds, true, now_ms)
+        if gateway.spend.left_of(balance, holdings, needed, found.left_ms, now_ms) is .Usd(left) { return left }
+        gateway.desk.pause(mut d, gateway.spend.HOLDS_POLL_MS.to_u64())?
+    }
+}

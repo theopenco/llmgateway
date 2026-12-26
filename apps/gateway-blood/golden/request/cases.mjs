@@ -449,7 +449,6 @@ export const handedOver = [
 	["a stop that is no text", ask({ stop: ["1", 2] })],
 	["half a seed", ask({ seed: 1.5 })],
 	["a huge seed", ask({ seed: 1e16 })],
-	["two answers", ask({ n: 2 })],
 	["no answer", ask({ n: 0 })],
 	["an unknown effort", ask({ reasoning_effort: "extreme" })],
 	[
@@ -461,7 +460,6 @@ export const handedOver = [
 	["no budget", ask({ reasoning: { max_tokens: 0 } })],
 	["half a budget", ask({ reasoning: { max_tokens: 1.5 } })],
 	["an unknown context", ask({ reasoning: { context: "none" } })],
-	["reasoning mode", ask({ reasoning: { mode: "pro" } })],
 	["an unknown verbosity", ask({ verbosity: "max" })],
 	["an unknown other effort", ask({ effort: "max" })],
 	["format null", ask({ response_format: null })],
@@ -482,26 +480,13 @@ export const handedOver = [
 		}),
 	],
 	["no schema", ask({ response_format: { type: "json_schema" } })],
-	["a premium tier", ask({ service_tier: "flex" })],
 	["tier null", ask({ service_tier: null })],
-	["web search", ask({ web_search: true })],
-	["web search options", ask({ web_search_options: {} })],
-	["free models", ask({ free_models_only: true })],
-	["no reasoning models", ask({ no_reasoning: true })],
-	["plugins", ask({ plugins: [{ id: "response-healing" }] })],
-	["a model chain", ask({ models: ["a", "b"] })],
-	["a managed prompt", ask({ prompt: { id: "p" } })],
-	["a highest price", ask({ max_price: { input: 1 } })],
-	["image settings", ask({ image_config: {} })],
 	["a word check", ask({ sensitive_word_check: { status: "DISABLE" } })],
-	["cache options", ask({ prompt_cache_options: { mode: "explicit" } })],
 	["an unknown retention", ask({ prompt_cache_retention: "1h" })],
 	["an unknown routing", ask({ routing: "random" })],
 	["routing null", ask({ routing: null })],
 	["no latency", ask({ preferred_max_latency: 0 })],
 	["a long identifier", ask({ safety_identifier: "x".repeat(129) })],
-	["a choice without tools", ask({ tool_choice: "auto" })],
-	["a searching tool", ask({ tools: [{ type: "web_search" }] })],
 	["an unknown choice", ask({ tools: [TOOL], tool_choice: "any" })],
 	[
 		"parallel of the wrong type",
@@ -539,11 +524,7 @@ export const handedOver = [
 			{ ...user, message_items: [{ text: "", preceding_tool_calls: -1 }] },
 		]),
 	],
-	["Anthropic blocks", ask({}, [{ ...user, anthropic_native_blocks: [] }])],
-	[
-		"a marked result",
-		ask({}, [{ ...user, tool_result_cache_control: { type: "ephemeral" } }]),
-	],
+
 	[
 		"a call without a name",
 		ask({}, [
@@ -551,14 +532,6 @@ export const handedOver = [
 			{ role: "assistant", content: "a", tool_calls: [call("1", " ")] },
 			user,
 		]),
-	],
-	[
-		"an image",
-		ask({}, part({ type: "image_url", image_url: { url: "data:," } })),
-	],
-	[
-		"a breakpoint",
-		ask({}, part({ type: "text", text: "x", prompt_cache_breakpoint: {} })),
 	],
 	[
 		"a wrong marker",

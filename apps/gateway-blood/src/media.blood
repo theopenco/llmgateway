@@ -1,0 +1,473 @@
+/// Pictures, recordings and documents on their way through a chat. Before the body for a provider is written, the
+/// pictures the caller keeps elsewhere are fetched by errands ([[gateway.contents_fetch]]), and what the provider's
+/// API cannot be sent is refused. TypeScript does this while it writes the body, which it does before the first call
+/// and again for every other key or provider. What each API makes of the parts is in [[gateway.contents]].
+///
+/// Nothing here runs for a request whose messages are texts.
+namespace gateway.media
+
+/// Why the pictures are fetched, which says how it goes on.
+@derive(Copy, Eq)
+pub enum Purpose { First, Again }
+
+pub struct State {
+    /// What the next body gets in place of the URLs, in the order of the parts, kept for as long as the same key of
+    /// the same provider is called.
+    pub fetched: Vec<gateway.contents.Fetched> = [],
+    /// Whether [[ask_rules]] was here.
+    is_judged: bool = false,
+    /// What it found, until it is acted on.
+    rules: Option<gateway.safety_plan.Settings> = .None,
+    /// How the pictures and the videos are screened, and how many of these scans the request still waits for.
+    screens: Option<(gateway.safety_plan.Screen, gateway.safety_plan.Screen)> = .None,
+    scans: u64 = 0,
+    pictures: Option<gateway.media_safety.Outcome> = .None,
+    films: Option<gateway.media_safety.Outcome> = .None,
+    /// Pictures are screened for this organization, be it now or in the chat before this one.
+    pub is_screened: bool = false,
+    /// The pictures are screened while the request goes on.
+    pub is_aside: bool = false,
+    /// A scan blocks the request.
+    pub is_blocked: bool = false,
+    /// Log rows go without pictures and videos.
+    pub hides: bool = false,
+    /// What holds for the pictures a model makes: how they are screened, and whether that is done at all.
+    drawn_rules: Option<gateway.safety_plan.Settings> = .None,
+    pub screens_drawn: bool = false,
+    /// Those of the answer, until somebody looks at them.
+    drawn: Vec<str> = [],
+    pub is_drawn_aside: bool = false,
+    /// Log rows go without them.
+    pub hides_drawn: bool = false,
+    /// Nobody gets them. Whether a filter of the provider's had ended the answer, which is billed by that.
+    pub withheld: Option<bool> = .None,
+    /// The messages of a refusal's row, without their pictures.
+    pub redacted: Option<str> = .None,
+    /// What the row shows of a refusal meant for a provider nobody is told of.
+    pub shown: Option<str> = .None,
+    survey: gateway.contents.Survey = gateway.contents.Survey {},
+    /// The first of the pictures that nobody has gone for yet, and how many are awaited.
+    next: u64 = 0,
+    waiting: u64 = 0,
+    /// Tells the errands of this search from those of one that was given up.
+    round: u16 = 0,
+    purpose: Purpose = .First,
+    route: u64 = 0,
+}
+
+// Whether somebody has to look at them
+
+/// Reads whether pictures and videos are screened, and has that done. Answers whether the request waits. False for one without
+/// any.
+pub fn ask_rules(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) -> bool {
+    if std.mem.take(mut c.media.rules) is .Some(rules) {
+        remember(mut r, c, rules)
+        if sends_pictures(c) { c.media.drawn_rules = .Some(rules.clone()) }
+        return start_scans(mut r, mut c, f, rules)
+    }
+    if c.media.is_judged { return false }
+    c.media.is_judged = true
+    if !sends_pictures(c) && !c.request.has_videos { return false }
+    gateway.chat.to(r, mut c, .MediaRules)
+    gateway.chat.read(mut r, f, gateway.queries.content_filter_setting(r.cfg.is_eu), gateway.chat.MEDIA_ROWS)
+    true
+}
+
+pub fn take_rows(r: gateway.server.Reactor, mut c: gateway.chat.Chat, rows: std.json.DocNode) {
+    let stored: Option<str> = if rows.at(0) is .Some(row) && row.at(0) is .Some(cell) { cell.as_str() } else { .None }
+    c.media.rules = .Some(if r.cfg.is_eu { gateway.safety_plan.eu_settings(stored, r.cfg.hosted) } else { gateway.safety_plan.settings(stored, r.cfg.hosted) })
+}
+
+/// The picture an edit is marked on goes to the provider too.
+pub fn sends_pictures(c: gateway.chat.Chat) -> bool { c.request.has_images || gateway.drawing.has_markup(c.request) }
+
+/// Tells the outcomes of the scans apart.
+priv const PICTURES: u16 = 1
+priv const FILMS: u16 = 2
+priv const DRAWN: u16 = 3
+
+/// Whether anybody screens pictures for the organization (`isImageSafetyActive`).
+priv fn screens_pictures(r: gateway.server.Reactor, c: gateway.chat.Chat, rules: gateway.safety_plan.Settings) -> bool {
+    let is_exempt = if c.organization is .Some(o) { o.content_filter_exempt } else { true }
+    !is_exempt && r.cfg.filter.moderation_url is .Some(_) && rules.image_safety.is_on(r.cfg.is_eu)
+}
+
+/// Has pictures and videos screened, side by side. The request waits for those scans that may block it.
+priv fn start_scans(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, rules: gateway.safety_plan.Settings) -> bool {
+    let .Some(o) = c.organization.clone() else { return false }
+    if o.content_filter_exempt || r.cfg.filter.moderation_url is .None { return false }
+    let has_pictures = sends_pictures(c) && screens_pictures(r, c, rules)
+    c.media.is_screened = has_pictures
+    if gateway.search_chat.follows(c) {
+        // What came of the first chat's scan is not known here, so its rows never have pictures.
+        c.media.hides = has_pictures
+        return false
+    }
+    let has_films = c.request.has_videos && rules.video_safety.is_on(r.cfg.is_eu)
+    c.media.screens = .Some((rules.image_safety, rules.video_safety))
+    if has_pictures {
+        let ask = ask_of(r, c, o, rules, rules.image_safety)
+        ask.messages_json = gateway.drawing.judged_messages(c.request)
+        start_scan(mut r, mut c, f, move ask)
+    }
+    if has_films {
+        let ask = ask_of(r, c, o, rules, rules.video_safety)
+        ask.is_video = true
+        ask.messages_json = c.request.messages_json.clone()
+        start_scan(mut r, mut c, f, move ask)
+    }
+    if c.media.scans == 0 { return false }
+    gateway.chat.to(r, mut c, .MediaScans)
+    true
+}
+
+/// A scan for the request, without what is to be scanned.
+priv fn ask_of(r: gateway.server.Reactor, c: gateway.chat.Chat, o: gateway.rows.Organization, rules: gateway.safety_plan.Settings, screen: gateway.safety_plan.Screen) -> gateway.media_safety.Ask {
+    gateway.media_safety.Ask {
+        screen,
+        messages_json: "",
+        request_id: c.request_id.clone(),
+        organization_id: c.organization_id.clone(),
+        who: gateway.safety_chat.who_of(o),
+        origin: gateway.safety_chat.origin_of(r, c),
+        provider: meant_for(r, c),
+        after: gateway.media_safety.after_of(rules, o.plan),
+        trace: gateway.trace.Trace { id: c.trace_id.clone(), is_sampled: c.sampled },
+        chain: if c.chain.is_on() { .Some(c.log_id.clone()) } else { .None },
+    }
+}
+
+priv fn start_scan(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, move ask: gateway.media_safety.Ask) {
+    let is_video = ask.is_video
+    if ask.screen.enforce {
+        c.media.scans += 1
+        gateway.errands.send(mut r, f, .Scan(ask), if is_video { FILMS } else { PICTURES })
+        return
+    }
+    // Rows wait for what comes of pictures, not of videos.
+    let case: Option<gateway.safety_cases.Number> = .None
+    if !is_video {
+        case = .Some(gateway.safety_chat.number_of(mut r, f))
+        c.media.is_aside = true
+        r.flights[f].parts.pictures = true
+    }
+    r.outbox.push(.Errand(gateway.errands.Errand { slip: gateway.errands.NOBODY, job: .ScanAside { ask, case } }))
+}
+
+// What a model has drawn
+
+/// Finds out whether the pictures of the answer will be screened, once a model is chosen that makes any. The client then gets
+/// them in one piece, whatever it asked for, and nothing is kept in the response cache.
+pub fn settle_drawn(r: gateway.server.Reactor, mut c: gateway.chat.Chat) {
+    if c.media.drawn_rules is .None { c.media.drawn_rules = .Some(gateway.safety_chat.settings_of(r, c)) }
+    let .Some(rules) = c.media.drawn_rules else { return }
+    c.media.screens_drawn = screens_pictures(r, c, rules)
+    if c.media.screens_drawn && c.request.stream && r.routes[c.attempt.route].mapping.streaming {
+        c.drawing.pretends = true
+        gateway.attempt.ask_for_whole(r, mut c)
+    }
+}
+
+/// The answer has these pictures. They are hashed and screened before anybody gets them, and then the answer is billed.
+pub fn look_at_drawn(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, move urls: Vec<str>) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    c.media.drawn = urls
+    if c.media.drawn.is_empty() {
+        gateway.ending.ask_discounts(mut r, mut c, f, .BillDiscounts)
+    } else if c.media.drawn_rules.clone() is .Some(rules) {
+        remember_drawn(mut r, c, rules)
+        screen_drawn(mut r, mut c, f, rules)
+    } else {
+        // Nobody expected any of this model.
+        gateway.chat.to(r, mut c, .DrawnRules)
+        gateway.chat.read(mut r, f, gateway.queries.content_filter_setting(r.cfg.is_eu), gateway.chat.MEDIA_ROWS)
+    }
+}
+
+/// The settings are there after all. Without them the answer fails, as nobody could say whether its pictures may go out.
+pub fn go_on_drawn(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if std.mem.take(mut c.media.rules) is .Some(rules) {
+        screen_drawn(mut r, mut c, f, rules)
+    } else {
+        withhold(mut c, UNSCREENED)
+        gateway.ending.ask_discounts(mut r, mut c, f, .BillDiscounts)
+    }
+}
+
+/// As the content of an answer in OpenAI's format.
+priv fn push_drawn(mut out: std.bytes.Bytes, urls: Vec<str>) {
+    out.push_str("{\"role\":\"assistant\",\"content\":[")
+    for at in 0..urls.len() {
+        out.push_str(if at == 0 { "{\"type\":\"image_url\",\"image_url\":{\"url\":" } else { ",{\"type\":\"image_url\",\"image_url\":{\"url\":" })
+        gateway.js.push_str(mut out, urls[at])
+        out.push_str("}}")
+    }
+    out.push_str("]}")
+}
+
+/// The messages of the request, if any are given, with the pictures of the answer after them.
+priv fn with_drawn(messages_json: str, urls: Vec<str>) -> str {
+    let size: u64 = messages_json.len() + 64
+    for url in urls { size += url.len() + 64 }
+    let out = std.bytes.Bytes.with_capacity(size)
+    let messages: [u8] = messages_json
+    if messages.len() > 2 && std.bytes.ends_with(messages, b"]") {
+        out.push_bytes(messages[..(messages.len() - 1)])
+        out.push_byte(',')
+    } else {
+        out.push_byte('[')
+    }
+    push_drawn(mut out, urls)
+    out.push_byte(']')
+    out.into_str_lossy()
+}
+
+priv fn remember_drawn(mut r: gateway.server.Reactor, c: gateway.chat.Chat, rules: gateway.safety_plan.Settings) {
+    let .Some(o) = c.organization.clone() else { return }
+    if !rules.store_image_hashes || !gateway.media_hashes.may_store(r.cfg.is_eu, gateway.policy_gate.keeps_nothing(c), o.plan) { return }
+    let owner = owner_of(c)
+    owner.is_output = true
+    r.outbox.push(.Later(.Pictures { owner, messages_json: with_drawn("", c.media.drawn) }))
+}
+
+priv fn screen_drawn(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, rules: gateway.safety_plan.Settings) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let urls = std.mem.take(mut c.media.drawn)
+    let waits = false
+    if screens_pictures(r, c, rules) && c.organization.clone() is .Some(o) {
+        let ask = ask_of(r, c, o, rules, rules.image_safety)
+        ask.is_output = true
+        ask.messages_json = with_drawn("", urls)
+        ask.kept_json = .Some(with_drawn(c.request.messages_json, urls))
+        ask.provider = .Some(gateway.attempt.provider_of(r, c))
+        waits = ask.screen.enforce
+        if waits {
+            c.media.drawn_rules = .Some(rules.clone())
+            gateway.chat.to(r, mut c, .DrawnScan)
+            gateway.errands.send(mut r, f, .Scan(ask), DRAWN)
+        } else {
+            let case = gateway.safety_chat.number_of(mut r, f)
+            c.media.is_drawn_aside = true
+            r.flights[f].parts.drawn = true
+            r.outbox.push(.Errand(gateway.errands.Errand { slip: gateway.errands.NOBODY, job: .ScanAside { ask, case: .Some(case) } }))
+        }
+    }
+    if !waits { gateway.ending.ask_discounts(mut r, mut c, f, .BillDiscounts) }
+}
+
+priv const UNSCREENED: str = "The generated image could not be screened and was withheld. Please retry shortly."
+
+/// The scan of the pictures in the answer is over, or its thread has failed.
+pub fn take_drawn(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, found: Option<gateway.media_safety.Outcome>) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let outcome = found ?? (if c.media.drawn_rules is .Some(rules) { gateway.media_safety.broken(rules.image_safety) } else { gateway.media_safety.Outcome { action: .FailedClosed } })
+    c.media.hides_drawn = outcome.hides()
+    match outcome.action {
+        .Blocked => withhold(mut c, gateway.safety_verdict.CHILD_SAFETY_MESSAGE),
+        .FailedClosed => withhold(mut c, UNSCREENED),
+        _ => {},
+    }
+    gateway.ending.ask_discounts(mut r, mut c, f, .BillDiscounts)
+}
+
+/// The client gets `text` in place of the pictures, which are billed all the same.
+priv fn withhold(mut c: gateway.chat.Chat, text: str) {
+    let .Some(reply) = c.attempt.reply else { return }
+    let is_filtered = if c.attempt.verdict is .Some(verdict) { verdict.unified == "content_filter" } else { false }
+    c.media.withheld = .Some(is_filtered)
+    c.attempt.reply = .Some(reply.withheld(text))
+    c.attempt.verdict = .Some(gateway.completion.Verdict { finish_reason: .Some("content_filter"), unified: "content_filter", failed: false, unbilled: false })
+}
+
+/// The provider, as far as it is known before one is chosen.
+priv fn meant_for(r: gateway.server.Reactor, c: gateway.chat.Chat) -> Option<str> {
+    if gateway.custom.serves(c) { return .Some("custom") }
+    if gateway.choice.is_placeholder(r, c) { return .Some("llmgateway") }
+    if c.choice.auto { .Some(gateway.choice.provider_at(r, c.choice, c.choice.used)) } else { c.choice.pool.provider.clone() }
+}
+
+/// A scan the request waits for is over. Answers whether all are.
+pub fn take_scan(mut c: gateway.chat.Chat, is_video: bool, outcome: gateway.media_safety.Outcome) -> bool {
+    if is_video { c.media.films = .Some(outcome) } else { c.media.pictures = .Some(outcome) }
+    c.media.scans = std.u64.saturating_sub(c.media.scans, 1)
+    if c.media.scans > 0 { return false }
+    // A block by one of them counts, whatever became of the other.
+    c.media.is_blocked = came_to(c.media.pictures, .Blocked) || came_to(c.media.films, .Blocked)
+    // Videos that are only noted stay in the rows.
+    c.media.hides = c.media.is_blocked || (if c.media.pictures is .Some(one) { one.hides() } else { false })
+    if !c.media.is_blocked && came_to(c.media.films, .FailedClosed) {
+        gateway.chat.refuse(mut c, unscreened("Video", "video_safety_unavailable"))
+    } else if !c.media.is_blocked && came_to(c.media.pictures, .FailedClosed) {
+        gateway.chat.refuse(mut c, unscreened("Image", "image_safety_unavailable"))
+    }
+    true
+}
+
+priv fn came_to(found: Option<gateway.media_safety.Outcome>, action: gateway.media_safety.Action) -> bool { if found is .Some(one) { one.action == action } else { false } }
+
+/// The thread of a scan has failed.
+pub fn fail_scan(mut c: gateway.chat.Chat, part: u16) -> bool {
+    let .Some((pictures, films)) = c.media.screens else { return false }
+    take_scan(mut c, part == FILMS, gateway.media_safety.broken(if part == FILMS { films } else { pictures }))
+}
+
+priv fn unscreened(what: str, cause: str) -> gateway.auth.Refusal {
+    let message = "$what screening is temporarily unavailable. Please retry shortly."
+    gateway.auth.Refusal {
+        status: 503,
+        message: message.clone(),
+        logged: .Some(gateway.auth.Logged { status_text: "Service Unavailable", cause: cause.clone(), response_text: .Some("{\"message\":\"$message\"}"), hides_pictures: true }),
+    }
+}
+
+/// Whether others may look at the pictures.
+pub fn clearance(r: gateway.server.Reactor, c: gateway.chat.Chat, f: u64) -> gateway.safety.Clearance {
+    if !c.media.is_screened { return .Free }
+    if c.media.is_aside { return if r.flights[f].case is .Some(case) { .OnceCleared(case) } else { .Withheld } }
+    if came_to(c.media.pictures, .Passed) { .Free } else { .Withheld }
+}
+
+/// Has the hashes of what the caller sent kept, for settings that want them.
+priv fn remember(mut r: gateway.server.Reactor, c: gateway.chat.Chat, rules: gateway.safety_plan.Settings) {
+    // The chat before a search has done that.
+    if gateway.search_chat.follows(c) { return }
+    let .Some(o) = c.organization.clone() else { return }
+    if !gateway.media_hashes.may_store(r.cfg.is_eu, gateway.policy_gate.keeps_nothing(c), o.plan) { return }
+    let owner = owner_of(c)
+    if rules.store_image_hashes && sends_pictures(c) { r.outbox.push(.Later(.Pictures { owner: owner.clone(), messages_json: gateway.drawing.judged_messages(c.request) })) }
+    if rules.store_video_hashes && c.request.has_videos { r.outbox.push(.Later(.Films { owner, messages_json: c.request.messages_json.clone() })) }
+}
+
+priv fn owner_of(c: gateway.chat.Chat) -> gateway.media_hashes.Owner {
+    gateway.media_hashes.Owner {
+        request_id: c.request_id.clone(),
+        organization_id: c.organization_id.clone(),
+        project_id: c.project_id.clone(),
+        api_key_id: c.key_id.clone(),
+    }
+}
+
+// Before a body
+
+/// Gets ready what the body for `route` needs, and refuses what TypeScript does not write.
+pub fn prepare(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, purpose: Purpose, route: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    c.media.purpose = purpose
+    c.media.route = route
+    if c.request.has_media || gateway.drawing.is_ordered(r.routes[route].mapping) { begin(mut r, mut c, f) } else { done(mut r, mut c, f, .None) }
+}
+
+/// Looks through the messages for the deployment in use, and fetches what has to be fetched. [[done]] follows, at once
+/// when there is nothing to fetch.
+priv fn begin(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let route = r.routes[c.media.route]
+    let limits = limits_of(r, c)
+    c.media.survey = if gateway.drawing.is_ordered(route.mapping) {
+        gateway.drawing.survey(c.request, route, limits)
+    } else if gateway.wire.refused_effort(c.request, route) is .Some(message) {
+        gateway.contents.Survey { refusal: .Some(gateway.contents.Refused { message }) }
+    } else {
+        gateway.contents.survey(gateway.contents.read_by(c.request, route.mapping.wire), route, limits)
+    }
+    c.media.fetched = []
+    c.media.next = 0
+    c.media.waiting = 0
+    c.media.round = if c.media.round == 0xffff { 1 } else { c.media.round + 1 }
+    gateway.chat.to(r, mut c, .Media)
+    go_on(mut r, mut c, f)
+}
+
+priv fn limits_of(r: gateway.server.Reactor, c: gateway.chat.Chat) -> gateway.contents.Limits {
+    let plan: str = if c.organization is .Some(o) { r.cfg.licence.at(r.now_ms).plan(o.id, o.plan) } else { "free" }
+    r.cfg.pictures.limits(plan)
+}
+
+/// Goes for the pictures of the next step, all at once, or ends.
+priv fn go_on(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let from = c.media.next
+    let refused_first = c.media.survey.refusal is .Some(_) && (from >= c.media.survey.remotes.len() || c.media.survey.remotes[from].step >= c.media.survey.refused_in)
+    if refused_first {
+        let refusal = std.mem.take(mut c.media.survey.refusal)
+        done(mut r, mut c, f, move refusal)
+        return
+    }
+    if from >= c.media.survey.remotes.len() {
+        done(mut r, mut c, f, .None)
+        return
+    }
+    let step = c.media.survey.remotes[from].step
+    let limits = limits_of(r, c)
+    let jobs: Vec<gateway.contents_fetch.Job> = []
+    let at = from
+    while at < c.media.survey.remotes.len() && c.media.survey.remotes[at].step == step {
+        let remote = c.media.survey.remotes[at].clone()
+        jobs.push(gateway.contents_fetch.Job { remote, limits: limits.clone(), timeout_ms: r.cfg.pictures.fetch_timeout_ms, guards: r.cfg.pictures.guards, trace: .Some(gateway.trace.Trace { id: c.trace_id.clone(), is_sampled: c.sampled }) })
+        at += 1
+    }
+    c.media.next = at
+    c.media.waiting = jobs.len()
+    for job in jobs { gateway.errands.send(mut r, f, .Picture(job.clone()), c.media.round) }
+}
+
+/// One of them is there, or cannot be had. The first that cannot ends it.
+pub fn take(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, part: u16, move outcome: gateway.contents_fetch.Outcome) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if !(c.step is .Media) || part != c.media.round || c.media.waiting == 0 { return }
+    match move outcome {
+        .Got(one) => {
+            if gateway.drawing.refuses(c.request, r.routes[c.media.route], one) is .Some(why) {
+                c.media.waiting = 0
+                done(mut r, mut c, f, .Some(why))
+                return
+            }
+            c.media.waiting -= 1
+            let at = c.media.fetched.len()
+            while at > 0 && c.media.fetched[at - 1].part > one.part { at -= 1 }
+            let _ = try c.media.fetched.insert(at, move one)
+            if c.media.waiting == 0 { go_on(mut r, mut c, f) }
+        },
+        .Refused(why) => {
+            c.media.waiting = 0
+            done(mut r, mut c, f, .Some(gateway.contents.shown(r.routes[c.media.route].mapping.wire, why)))
+        },
+    }
+}
+
+/// Everything is there for the body, or the caller has to mend something.
+priv fn done(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, move refusal: Option<gateway.contents.Refused>) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    c.media.survey = gateway.contents.Survey {}
+    let found = refusal
+    if found is .None { found = gateway.wire.refusal(c.request, r.routes[c.media.route]) }
+    if c.media.purpose is .Again {
+        gateway.attempt.prepared(mut r, mut c, f, found is .None)
+        return
+    }
+    let .Some(why) = move found else {
+        if gateway.attempt.late_refusal(r, c) is .Some(refused) {
+            gateway.chat.refuse(mut c, refused)
+            gateway.chat.advance(mut r, mut c, f)
+        } else {
+            gateway.purse.ask_hold(mut r, mut c, f)
+        }
+        return
+    }
+    if why.is_unexpected() {
+        gateway.chat.refuse(mut c, gateway.refuse.unexpected())
+        gateway.chat.advance(mut r, mut c, f)
+        return
+    }
+    gateway.chat.refuse(mut c, gateway.auth.Refusal {
+        status: 400,
+        message: why.message.clone(),
+        logged: .Some(gateway.auth.Logged { status_text: "Bad Request", cause: why.cause.clone(), names_provider: true }),
+    })
+    gateway.chat.advance(mut r, mut c, f)
+}
+
+/// An errand came to nothing because the thread failed. TypeScript says as much to a request when it did not expect
+/// what went wrong; another attempt is given up for it.
+pub fn fail_errand(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if !(c.step is .Media) { return }
+    c.media.waiting = 0
+    if c.media.purpose is .Again {
+        done(mut r, mut c, f, .Some(gateway.contents.Refused { message: "" }))
+        return
+    }
+    gateway.chat.refuse(mut c, gateway.refuse.unexpected())
+    gateway.chat.advance(mut r, mut c, f)
+}

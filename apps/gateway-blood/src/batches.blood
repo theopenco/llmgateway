@@ -1,0 +1,333 @@
+/// `/v1/batches` on the desk, and what it shares with `/v1/files`. A batch is only written down here, the worker runs it.
+/// Mirrors `batches/batches.ts`.
+namespace gateway.batches
+
+priv const WINDOW: str = "24h"
+priv const WINDOW_MS: i64 = 86_400_000
+
+/// `Number(process.env.BATCH_MAX_ACTIVE_BATCHES_PER_ORG) || 100`
+pub fn most(raw: Option<str>) -> f64 {
+    let n = if raw is .Some(text) { gateway.js.number_of(text) } else { std.f64.NAN }
+    if n.is_nan() || n == 0.0 { 100.0 } else { n }
+}
+
+/// Whether a request is one for this module. `path` is `Call.path`.
+pub fn asked(method: str, path: str) -> bool {
+    let parts = gateway.respond_route.parts_of(path, "/v1/batches")
+    let reads = method == "GET" || method == "HEAD"
+    match parts.len() {
+        0 => path == "/v1/batches" && (reads || method == "POST"),
+        1 => reads,
+        2 => method == "POST" && parts[1] == "cancel",
+        _ => false,
+    }
+}
+
+pub fn serve(mut d: gateway.desk.Desk, mut c: gateway.desk.Call)
+    needs { gateway.desk.Host }
+    fails { gateway.auth.Refusal, gateway.desk.Unavailable, gateway.desk.Rejected, gateway.desk.Left }
+{
+    let parts = gateway.respond_route.parts_of(c.path, "/v1/batches")
+    if parts.is_empty() {
+        if c.method == "POST" { create(mut d, mut c)? } else { list(mut d, mut c)? }
+        return
+    }
+    let id = gateway.hono.param(parts[0])
+    let reader = reader_of(mut d, mut c)?
+    if parts.len() == 2 { cancel(mut d, mut c, reader.project.id, id)? } else { retrieve(mut d, mut c, reader.project.id, id)? }
+}
+
+// What both endpoints share
+
+pub fn reader_of(mut d: gateway.desk.Desk, mut c: gateway.desk.Call) -> gateway.svc_account.Reader needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.desk.Unavailable } { gateway.svc_account.get_authenticated_read_access(mut d, mut c)? }
+
+/// `assertCanQueueBatchWork`: files hold what was asked and answered, and requests are billed like any other.
+pub fn assert_can_queue(reader: gateway.svc_account.Reader) fails { gateway.auth.Refusal } {
+    let o = reader.organization
+    if gateway.svc_account.get_active_compliance_policy(o, reader.key).keeps_nothing() {
+        fail gateway.auth.Refusal {
+            status: 400,
+            message: "The Batch API stores request and response files, so it is unavailable while zero data retention is active.",
+            code: .Some("zdr_storage_conflict"),
+        }
+    }
+    if reader.project.mode != "credits" || o.plan == "enterprise" || gateway.svc_purse.get_available_credits(o).total > 0.0 { return }
+    fail gateway.auth.Refusal { status: 402, message: "Batch requests are billed from your credits. Add credits before uploading batch files or creating batches." }
+}
+
+pub fn invalid(message: str) -> gateway.auth.Refusal { gateway.auth.Refusal { status: 400, message: message.clone() } }
+
+/// What zod makes of the questions of the address named `names`: a name that is there twice is a list.
+pub fn asked_for(query: str, names: [str]) -> gateway.value.Value {
+    let fields: Vec<gateway.value.Field> = []
+    for name in names {
+        let values: Vec<gateway.value.Value> = []
+        for value in gateway.hono.queries(query, name) { values.push(.Text(value.clone())) }
+        if values.len() == 1 { fields.push(gateway.value.named(name, values[0].clone())) } else if values.len() > 1 { fields.push(gateway.value.named(name, .List(move values))) }
+    }
+    .Object(move fields)
+}
+
+/// The issues of a value, none when it fits.
+pub fn judged(rules: str, value: gateway.value.Value) -> gateway.zod.Parsed fails { gateway.auth.Refusal } {
+    let schema = gateway.zod.Schema.load(rules) catch { gateway.zod.Broken { .. } => fail gateway.refuse.unexpected() }
+    gateway.zod.parse(schema, value, gateway.zod.no_hooks())
+}
+
+/// `clampLimit`
+pub fn limit_of(raw: Option<str>, usual: f64, most: f64) -> u64 fails { gateway.auth.Refusal } {
+    let n = if raw is .Some(text) { gateway.js.number_of(text) } else { usual }
+    if !(n >= 1.0 && n <= most) || n.floor() != n { fail invalid("limit must be an integer between 1 and ${most.to_u64()}") }
+    n.to_u64()
+}
+
+/// Where a list goes on: behind the row called `after` of the table. Its time is taken as text, because it is more precise
+/// than a number of milliseconds.
+pub fn cursor(mut d: gateway.desk.Desk, table: str, project_id: str, after: str) -> str needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.desk.Unavailable, gateway.desk.Rejected } {
+    let rows = gateway.desk.sql(mut d, "select \"created_at\"::text from \"$table\" where \"id\" = $$1 and \"project_id\" = $$2", [.Text(after.clone()), .Text(project_id.clone())])?
+    text_at(rows.root().at(0), 0) ?? fail invalid("No object with id $after")
+}
+
+/// Answers with a page of `shown`, which may hold one more than belongs on it.
+pub fn send_list(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, shown: Vec<Shown>, limit: u64) needs { gateway.desk.Host } {
+    let n = std.num.min(limit, shown.len())
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"object\":\"list\",\"data\":[")
+    for at in 0..n {
+        if at > 0 { out.push_byte(',') }
+        out.push_bytes(shown[at].json)
+    }
+    out.push_str("],\"first_id\":")
+    push_text(mut out, if n > 0 { .Some(shown[0].id.clone()) } else { .None })
+    out.push_str(",\"last_id\":")
+    push_text(mut out, if n > 0 { .Some(shown[n - 1].id.clone()) } else { .None })
+    out.push_str(",\"has_more\":${shown.len() > limit}}")
+    gateway.desk.send_json(mut d, mut c, 200, out)
+}
+
+/// A row as clients see it.
+pub struct Shown {
+    pub id: str,
+    pub status: str = "",
+    pub json: std.bytes.Bytes,
+}
+
+pub fn text_at(row: Option<std.json.DocNode>, at: u64) -> Option<str> {
+    let .Some(cells) = row else { return .None }
+    let .Some(cell) = cells.at(at) else { return .None }
+    cell.as_str()
+}
+
+/// A text or null.
+pub fn push_text(mut out: std.bytes.Bytes, text: Option<str>) { if text is .Some(found) { gateway.js.push_str(mut out, found) } else { out.push_str("null") } }
+
+/// The cell as it came, null when there is none.
+pub fn push_cell(mut out: std.bytes.Bytes, row: std.json.DocNode, at: u64) { if row.at(at) is .Some(cell) { gateway.js.push_node(mut out, cell) } else { out.push_str("null") } }
+
+/// A time of Postgres in whole seconds.
+pub fn seconds(column: str) -> str { "floor(extract(epoch from \"$column\"))::float8" }
+
+// Making a batch
+
+priv fn create(mut d: gateway.desk.Desk, mut c: gateway.desk.Call) needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.desk.Unavailable, gateway.desk.Rejected, gateway.desk.Left } {
+    let read = judged(gateway.batch_rules.CREATE, gateway.door.json_body(mut d, mut c)?)?
+    if !read.issues.is_empty() {
+        gateway.door.refuse_body(mut d, mut c, read.issues)
+        return
+    }
+    let reader = reader_of(mut d, mut c)?
+    assert_can_queue(reader)?
+    let token = gateway.svc_account.extract_api_token(c)?
+    let metadata = metadata_of(read.value)?
+    let project_id = reader.project.id.clone()
+    let organization_id = reader.project.organization_id.clone()
+    let input_id = gateway.value.text_at(read.value, "input_file_id") ?? ""
+    let input = gateway.batch_files.find(mut d, project_id, input_id)?
+    if input.purpose != "batch" { fail invalid("The input file must have purpose=batch") }
+    let id = "batch_${gateway.desk.short_id(mut d, 24)}"
+    let now = gateway.desk.now_ms(d)
+    let nonce: [u8; 12] = [0; 12]
+    for at in 0u64..12 { nonce[at] = d.entropy.byte() }
+    let .Some(sealed) = gateway.flagged.seal_key(token, "batch:$id", organization_id, d.cfg.hash_secrets[0], nonce) else { fail gateway.refuse.unexpected() }
+
+    gateway.desk.begin(mut d)?
+    let made = {
+        errdefer gateway.desk.roll_back(mut d)
+        // Two batches at once must not both be the last one allowed.
+        let _ = gateway.desk.sql(mut d, "select \"id\" from \"organization\" where \"id\" = $$1 for no key update", [.Text(organization_id.clone())])?
+        let running = gateway.desk.sql(
+            mut d,
+            "select count(*)::int from \"batch\" where \"organization_id\" = $$1 and \"status\" in ('validating', 'in_progress', 'finalizing', 'cancelling')",
+            [.Text(organization_id.clone())],
+        )?
+        if number_at(running.root().at(0), 0) >= d.cfg.most_batches { fail too_many(d.cfg.most_batches) }
+        let rows = gateway.desk.sql(mut d, "$INSERT returning ${columns()}", [
+            .Text(id.clone()), .Text(organization_id.clone()), .Text(project_id), .Text(reader.key.id.clone()),
+            .Text((gateway.value.text_at(read.value, "endpoint") ?? "").to_owned()), .Text(input.id.clone()), .Text(WINDOW), metadata,
+            if reader.client_ip is .Some(ip) { .Text(ip.clone()) } else { .Null },
+            .Text(gateway.queries.iso_time(now, "Z")), .Text(gateway.queries.iso_time(now + WINDOW_MS, "Z")),
+        ])?
+        let .Some(batch) = first_of(rows) else { fail gateway.refuse.unexpected() }
+        let _ = gateway.desk.execute(
+            mut d,
+            "insert into \"batch_credential\" (\"batch_id\", \"api_key_id\", \"encrypted_token\") values ($$1, $$2, $$3)",
+            [.Text(id), .Text(reader.key.id.clone()), .Text(sealed)],
+        )?
+        batch
+    }
+    gateway.desk.commit(mut d)?
+    gateway.desk.send_json(mut d, mut c, 200, made.json)
+}
+
+/// The batch in the only row of an answer.
+priv fn first_of(rows: std.json.Doc) -> Option<Shown> { if rows.root().at(0) is .Some(row) { .Some(shown_as(row)) } else { .None } }
+
+priv const INSERT: str = "insert into \"batch\" (\"id\", \"organization_id\", \"project_id\", \"api_key_id\", \"endpoint\", \"input_file_id\", \"completion_window\", \"metadata\", \"client_ip\", \"created_at\", \"expires_at\") values ($$1, $$2, $$3, $$4, $$5, $$6, $$7, $$8, $$9, $$10, $$11)"
+
+priv fn too_many(most: f64) -> gateway.auth.Refusal {
+    let n = std.bytes.Bytes.new()
+    gateway.js.push_number(mut n, most)
+    gateway.auth.Refusal { status: 429, message: "This organization already has ${n.into_str_lossy()} batches in progress. Wait for some to finish or cancel them." }
+}
+
+/// `validateMetadata`: what goes into the row.
+pub fn metadata_of(body: gateway.value.Value) -> gateway.queries.Param fails { gateway.auth.Refusal } {
+    let .Some(metadata) = gateway.value.get(body, "metadata") else { return .Null }
+    let .Object(fields) = metadata else { return .Null }
+    let fits = fields.len() <= 16
+    for field in fields {
+        let .Text(value) = field.value else { continue }
+        if gateway.halves.len(field.key) > 64 || gateway.halves.len(value) > 512 || has_nul(field.key) || has_nul(value) { fits = false }
+    }
+    if !fits { fail invalid("metadata holds at most 16 keys of up to 64 characters with values of up to 512") }
+    .Text(gateway.value.to_json(metadata).into_str_lossy())
+}
+
+priv fn has_nul(text: [u8]) -> bool { std.bytes.find_byte(text, 0, text.len(), 0) < text.len() }
+
+// Reading batches
+
+/// The columns an answer needs, in the order [[shown_as]] reads them. With `is_live` a batch that runs says how far it has
+/// come, for which the statement has to join [[LIVE]].
+priv fn columns(is_live: bool = false) -> str {
+    let list = "\"id\", \"endpoint\", \"errors\", \"input_file_id\", \"completion_window\", \"status\", \"output_file_id\", \"error_file_id\""
+    for column in TIMES { list.push(", ${seconds(column)}") }
+    let done = if is_live { "coalesce(\"live\".\"completed\", \"request_completed\"), coalesce(\"live\".\"failed\", \"request_failed\")" } else { "\"request_completed\", \"request_failed\"" }
+    list.push(", \"request_total\", $done, \"metadata\"::text")
+    list
+}
+
+/// `withLiveCounts`
+priv const LIVE: str = "left join lateral (select count(*) filter (where \"status\" = 'completed')::int as \"completed\", count(*) filter (where \"status\" = 'failed')::int as \"failed\" from \"batch_request\" where \"batch_id\" = \"batch\".\"id\" having count(*) > 0) as \"live\" on \"batch\".\"status\" in ('in_progress', 'cancelling', 'finalizing')"
+
+priv const TIMES: [str; 9] = ["created_at", "in_progress_at", "expires_at", "finalizing_at", "completed_at", "failed_at", "expired_at", "cancelling_at", "cancelled_at"]
+
+/// `toBatchObject`
+priv fn shown_as(row: std.json.DocNode) -> Shown {
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_str("{\"id\":")
+    push_cell(mut out, row, 0)
+    out.push_str(",\"object\":\"batch\",\"endpoint\":")
+    push_cell(mut out, row, 1)
+    out.push_str(",\"errors\":")
+    push_errors(mut out, row.at(2))
+    let at: u64 = 3
+    for name in ["input_file_id", "completion_window", "status", "output_file_id", "error_file_id"] {
+        out.push_str(",\"$name\":")
+        push_cell(mut out, row, at)
+        at += 1
+    }
+    for name in TIMES {
+        out.push_str(",\"$name\":")
+        push_cell(mut out, row, at)
+        at += 1
+    }
+    out.push_str(",\"request_counts\":{\"total\":")
+    push_cell(mut out, row, at)
+    out.push_str(",\"completed\":")
+    push_cell(mut out, row, at + 1)
+    out.push_str(",\"failed\":")
+    push_cell(mut out, row, at + 2)
+    out.push_str("},\"metadata\":")
+    // JavaScript puts keys that are numbers first, Postgres does not.
+    let metadata: gateway.value.Value = gateway.value.parse(text_at(.Some(row), at + 3) ?? "null") catch { std.json.Bad { .. } => .Null }
+    out.push_bytes(gateway.value.to_json(metadata))
+    out.push_byte('}')
+    Shown { id: text_at(.Some(row), 0) ?? "", status: text_at(.Some(row), 5) ?? "", json: out }
+}
+
+priv fn push_errors(mut out: std.bytes.Bytes, errors: Option<std.json.DocNode>) {
+    let .Some(list) = errors else { return out.push_str("null") }
+    if !list.is_array() || list.len() == 0 { return out.push_str("null") }
+    out.push_str("{\"object\":\"list\",\"data\":[")
+    for at in 0..list.len() {
+        let .Some(error) = list.at(at) else { continue }
+        out.push_str(if at > 0 { ",{" } else { "{" })
+        let is_first = true
+        for name in ["code", "message", "param", "line"] {
+            let found = error.get(name)
+            if found is .None && (name == "code" || name == "message") { continue }
+            if !is_first { out.push_byte(',') }
+            is_first = false
+            out.push_str("\"$name\":")
+            if found is .Some(value) { gateway.js.push_node(mut out, value) } else { out.push_str("null") }
+        }
+        out.push_byte('}')
+    }
+    out.push_str("]}")
+}
+
+priv fn number_at(row: Option<std.json.DocNode>, at: u64) -> f64 {
+    let .Some(cells) = row else { return 0.0 }
+    let .Some(cell) = cells.at(at) else { return 0.0 }
+    cell.as_f64() ?? 0.0
+}
+
+priv fn list(mut d: gateway.desk.Desk, mut c: gateway.desk.Call) needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.desk.Unavailable, gateway.desk.Rejected } {
+    let asked = judged(gateway.batch_rules.BATCHES, asked_for(c.query, ["limit", "after"]))?
+    if !asked.issues.is_empty() {
+        gateway.door.refuse_body(mut d, mut c, asked.issues)
+        return
+    }
+    let reader = reader_of(mut d, mut c)?
+    let limit = limit_of(gateway.hono.query(c.query, "limit"), 20.0, 100.0)?
+    let after = gateway.hono.query(c.query, "after") ?? ""
+    let params: Vec<gateway.queries.Param> = [.Text(reader.project.id.clone()), .Int(limit.to_i64() + 1)]
+    let behind = ""
+    if !after.is_empty() {
+        params.push(.Text(cursor(mut d, "batch", reader.project.id, after)?))
+        params.push(.Text(after))
+        behind = " and (\"created_at\", \"id\") < ($$3::timestamp, $$4)"
+    }
+    let rows = gateway.desk.sql(mut d, "select ${columns(true)} from \"batch\" $LIVE where \"project_id\" = $$1$behind order by \"batch\".\"created_at\" desc, \"id\" desc limit $$2", params)?
+    let found = rows.root()
+    let shown: Vec<Shown> = []
+    for at in 0..found.len() { if found.at(at) is .Some(row) { shown.push(shown_as(row)) } }
+    send_list(mut d, mut c, shown, limit)
+}
+
+/// `findBatch`
+priv fn find(mut d: gateway.desk.Desk, project_id: str, id: str, is_live: bool = false) -> Shown needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.desk.Unavailable, gateway.desk.Rejected } {
+    let live: str = if is_live { LIVE } else { "" }
+    let rows = gateway.desk.sql(mut d, "select ${columns(is_live)} from \"batch\" $live where \"id\" = $$1 and \"project_id\" = $$2", [.Text(id.clone()), .Text(project_id.clone())])?
+    first_of(rows) ?? fail gateway.auth.Refusal { status: 404, message: "No batch with id $id" }
+}
+
+priv fn retrieve(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, project_id: str, id: str) needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.desk.Unavailable, gateway.desk.Rejected } {
+    let batch = find(mut d, project_id, id, true)?
+    gateway.desk.send_json(mut d, mut c, 200, batch.json)
+}
+
+/// Requests that run already are finished, the worker does not start the others.
+priv fn cancel(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, project_id: str, id: str) needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.desk.Unavailable, gateway.desk.Rejected } {
+    let _ = find(mut d, project_id, id)?
+    let now = gateway.queries.iso_time(gateway.desk.now_ms(d), "Z")
+    let rows = gateway.desk.sql(
+        mut d,
+        "update \"batch\" set \"updated_at\" = $$2, \"status\" = 'cancelling', \"cancelling_at\" = $$2 where \"id\" = $$1 and \"status\" in ('validating', 'in_progress') returning ${columns()}",
+        [.Text(id.clone()), .Text(now)],
+    )?
+    let batch = first_of(rows) ?? find(mut d, project_id, id)?
+    if batch.status != "cancelling" && batch.status != "cancelled" { fail invalid("Batch $id is ${batch.status} and cannot be cancelled") }
+    gateway.desk.send_json(mut d, mut c, 200, batch.json)
+}

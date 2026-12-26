@@ -1,0 +1,127 @@
+/// Fetches the pictures of a request from where the caller keeps them (`processImageUrl` for remote URLs).
+namespace gateway.contents_fetch
+
+priv const TIMED_OUT: str = "Timed out fetching image from URL"
+priv const NOT_AN_IMAGE: str = "URL does not point to a valid image"
+
+/// One picture, as an errand of a chat.
+pub struct Job {
+    pub remote: gateway.contents.Remote,
+    pub limits: gateway.contents.Limits,
+    pub timeout_ms: u64 = 15_000,
+    /// Whether the addresses of hosts are checked, see [[gateway.desk.Guard]].
+    pub guards: bool = true,
+    /// The trace of the chat.
+    pub trace: Option<gateway.trace.Trace> = .None,
+}
+
+pub enum Outcome {
+    Got(gateway.contents.Fetched),
+    /// The host did not give a picture the caller may send.
+    Refused(gateway.contents.Refused),
+}
+
+pub fn run(mut d: gateway.desk.Desk, job: Job) -> Outcome needs { gateway.desk.Host } fails { gateway.desk.Left } {
+    if gateway.contents.read_here(job.remote) is .Some(found) { return .Got(move found) }
+    let picture = fetch(mut d, job.remote.url, job.limits, job.timeout_ms, if job.guards { .Content } else { .Provider }, job.trace.clone()) catch {
+        gateway.contents.Refused { message, cause } => return .Refused(gateway.contents.Refused { message, cause }),
+        gateway.desk.Left {} => fail gateway.desk.Left {},
+    }
+    .Got(gateway.contents.Fetched { part: job.remote.part, mime: .Some(picture.mime.clone()), base64: std.enc.base64_str(picture.bytes, .Standard) })
+}
+
+pub struct Picture {
+    /// Lower case and without parameters, as the host declares it or as its bytes show.
+    pub mime: str,
+    pub bytes: std.bytes.Bytes,
+}
+
+/// Fetches a picture. `guard` is another one where `ALLOW_INSECURE_PROVIDER_URLS` is set, and in tests, whose host has
+/// no certificate.
+pub fn fetch(mut d: gateway.desk.Desk, url: str, limits: gateway.contents.Limits, timeout_ms: u64, guard: gateway.desk.Guard = .Content, move trace: Option<gateway.trace.Trace> = .None) -> Picture
+    needs { gateway.desk.Host }
+    fails { gateway.contents.Refused, gateway.desk.Left }
+{
+    gateway.contents.check_address(url, false)?
+    let is_guarded = guard is .Content
+    let request = gateway.desk.Request { url: url.clone(), trace, guard, redirects: .Shown, total_ms: .Some(timeout_ms) }
+    let res = gateway.desk.fetch(mut d, move request) catch {
+        gateway.desk.Left {} => fail gateway.desk.Left {},
+        // Without the guard nobody looks the name up before the connection.
+        failed => fail gateway.contents.Refused { message: if failed.cause is .Unresolved && !is_guarded { NO_CONNECTION } else { told(failed) } },
+    }
+    if !res.ok() && !is_redirect(res.status) { gateway.desk.tell(d, gateway.journal.warn("Failed to fetch image from URL (${res.status})").text("host", gateway.vertex_project.host_of(url))) }
+    let picture = read(mut d, mut res, limits) catch {
+        gateway.contents.Refused { message, cause } => {
+            gateway.desk.abandon(mut d, mut res)
+            fail gateway.contents.Refused { message, cause }
+        },
+        gateway.desk.Left {} => fail gateway.desk.Left {},
+    }
+    picture
+}
+
+/// What the caller hears about a host that did not answer, or not to the end. TypeScript tells a name server that is
+/// down for the moment from a name nobody has; the desk does not yet, so both read as the latter.
+priv fn told(failed: gateway.desk.Failed) -> str {
+    if failed.refused.is_some() || failed.cause is .Unresolved { return "Image URL is invalid or points to a disallowed host" }
+    if failed.is_late() { return TIMED_OUT }
+    NO_CONNECTION
+}
+
+priv const NO_CONNECTION: str = "Failed to fetch image: could not connect to the image host (connection or TLS error)"
+
+priv fn read(mut d: gateway.desk.Desk, mut res: gateway.desk.Response, limits: gateway.contents.Limits) -> Picture
+    needs { gateway.desk.Host }
+    fails { gateway.contents.Refused, gateway.desk.Left }
+{
+    if is_redirect(res.status) { fail gateway.contents.Refused { message: "URL redirects are not allowed for security reasons. Use the final URL directly.", cause: "RedirectError" } }
+    if !res.ok() { fail gateway.contents.Refused { message: "Failed to fetch image: HTTP ${res.status}" } }
+    // The type first: whoever sends no picture need not hear that it is too large.
+    let declared = declared_type(res)
+    let is_open = declared.is_empty() || gateway.contents.is_generic_type(declared)
+    if !is_open && !declared.starts_with("image/") { fail gateway.contents.Refused { message: NOT_AN_IMAGE } }
+    let most = limits.max_mb * 1_048_576.0
+    if res.header("content-length") is .Some(length) && leading_number(length).to_f64() > most {
+        fail gateway.contents.over_size(leading_number(length).to_f64(), limits)
+    }
+    let bytes = std.bytes.Bytes.new()
+    loop {
+        let piece = gateway.desk.read_some(mut d, mut res, mut bytes) catch {
+            gateway.desk.Left {} => fail gateway.desk.Left {},
+            failed => fail gateway.contents.Refused { message: told(failed) },
+        }
+        if bytes.len().to_f64() > most { fail gateway.contents.over_size(bytes.len().to_f64(), limits) }
+        if piece is .End { break }
+    }
+    if !is_open { return Picture { mime: declared, bytes } }
+    let .Some(format) = gateway.picture.format_of_bytes(bytes.view_of()) else { fail gateway.contents.Refused { message: NOT_AN_IMAGE } }
+    Picture { mime: gateway.picture.mime_of(format), bytes }
+}
+
+/// The statuses `fetch` takes for a redirect.
+priv fn is_redirect(status: u16) -> bool { status == 301 || status == 302 || status == 303 || status == 307 || status == 308 }
+
+/// The content type without parameters. Given twice, `fetch` joins both.
+pub fn declared_type(res: gateway.desk.Response) -> str {
+    let all = std.bytes.Bytes.new()
+    let first = true
+    for header in res.headers {
+        if header.name != "content-type" { continue }
+        if !first { all.push_str(", ") }
+        first = false
+        all.push_str(header.value)
+    }
+    let text = all.view_of()
+    gateway.contents.lowered(gateway.completion.trimmed(text[..std.bytes.find_byte(text, 0, text.len(), ';')]))
+}
+
+/// `parseInt` of a length, 0 when there is no number in it.
+priv fn leading_number(text: str) -> u64 {
+    let n: u64 = 0
+    for c in gateway.completion.trimmed_start(text) {
+        if c < '0' || c > '9' || n > 1_000_000_000_000_000 { break }
+        n = n * 10 + (c - '0').to_u64()
+    }
+    n
+}

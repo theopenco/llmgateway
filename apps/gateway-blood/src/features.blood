@@ -1,0 +1,123 @@
+/// What the enterprise plan of an organization switches on for its chats. Which features it has is up to its licence
+/// ([[gateway.licence]]) and to what the organization was given.
+namespace gateway.features
+
+/// Whether the organization has a feature, see [[gateway.licence.FEATURES]].
+pub fn has(r: gateway.server.Reactor, c: gateway.chat.Chat, feature: str) -> bool {
+    let .Some(o) = c.organization else { return false }
+    o.enterprise && r.cfg.licence.at(r.now_ms).grants(o.id, "enterprise", o.features, r.cfg.hosted, feature)
+}
+
+/// Asks how the project wants its chats routed, if it may say so.
+pub fn begin(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) -> bool {
+    if !has(r, c, "advanced_routing") { return false }
+    gateway.chat.to(r, mut c, .RoutingConfig)
+    gateway.chat.read(mut r, f, gateway.queries.routing_config(c.project_id), gateway.chat.ROUTING_CONFIG)
+    true
+}
+
+/// Asks for the guardrails the request is held against. False when there can be none.
+pub fn ask_guardrails(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) -> bool {
+    if !has(r, c, "guardrails") { return false }
+    gateway.chat.to(r, mut c, .ProjectGuardrails)
+    gateway.chat.read(mut r, f, gateway.queries.project_guardrails(c.project_id), gateway.chat.PROJECT_GUARDRAILS)
+    true
+}
+
+/// Asks for the next settings of the guardrails. False when none apply.
+pub fn advance(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) -> bool {
+    match c.step {
+        // A project with settings of its own has nothing to do with those of the organization.
+        .ProjectGuardrails if !c.own_guardrails => {
+            gateway.chat.to(r, mut c, .OrganizationGuardrails)
+            gateway.chat.read(mut r, f, gateway.queries.organization_guardrails(c.organization_id), gateway.chat.ORGANIZATION_GUARDRAILS)
+            true
+        },
+        _ => begin_guard(mut r, mut c, f),
+    }
+}
+
+/// Has a thread hold the request against the guardrails, if there are any that apply.
+priv fn begin_guard(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) -> bool {
+    let .Some(settings_json) = std.mem.take(mut c.guardrails) else { return false }
+    let job = gateway.guard_errand.Job {
+        organization_id: c.organization_id.clone(),
+        project_id: c.project_id.clone(),
+        key_id: c.key_id.clone(),
+        model: gateway.safety_chat.requested_model(r, c),
+        settings_json,
+        is_own: c.own_guardrails,
+        messages_json: c.request.messages_json.clone(),
+        has_halves: c.request.has_halves,
+        retains: gateway.ending.retains(c),
+        head: head_of(r, c, f),
+        trace: gateway.chat_journal.trace_of(c),
+    }
+    gateway.chat.to(r, mut c, .Guarded)
+    gateway.errands.send(mut r, f, .Guard(job))
+    true
+}
+
+/// The head of the request as it was sent. That of a body in chunks is gone once its client is.
+priv fn head_of(r: gateway.server.Reactor, c: gateway.chat.Chat, f: u64) -> std.bytes.Bytes {
+    let conn = r.flights[f].conn
+    let sent: [u8] = if conn != gateway.server.NONE { r.conns[conn].rx } else if c.chunked { b"" } else { r.flights[f].asked }
+    let head = std.bytes.Bytes.new()
+    head.push_bytes(sent[..std.num.min(c.body_at, sent.len())])
+    head
+}
+
+/// What the guardrails say of the request. False when it is refused.
+pub fn take_guarded(mut c: gateway.chat.Chat, move outcome: gateway.guard_errand.Outcome) -> bool {
+    match move outcome {
+        .Passed(left) => {
+            if left is .Some(json) { gateway.chat_request.replace_messages(mut c.request, json) }
+            true
+        },
+        .Refused(why) => {
+            gateway.chat.refuse(mut c, why)
+            false
+        },
+    }
+}
+
+pub fn take_rows(mut c: gateway.chat.Chat, kind: u16, rows: std.json.DocNode) {
+    let .Some(row) = rows.at(0) else { return }
+    match kind {
+        gateway.chat.ROUTING_CONFIG => c.routing = gateway.routing.read(row, gateway.queries.ROUTING_CONFIG_COLUMNS),
+        gateway.chat.PROJECT_GUARDRAILS => {
+            if is_true(row, gateway.queries.GUARDRAIL_CONFIG_COLUMNS, "inherit_organization") { return }
+            c.own_guardrails = true
+            check_guardrails(mut c, row)
+        },
+        gateway.chat.ORGANIZATION_GUARDRAILS => check_guardrails(mut c, row),
+        _ => {},
+    }
+}
+
+priv fn check_guardrails(mut c: gateway.chat.Chat, row: std.json.DocNode) {
+    if !is_true(row, gateway.queries.GUARDRAIL_CONFIG_COLUMNS, "enabled") { return }
+    let json = std.bytes.Bytes.new()
+    gateway.js.push_node(mut json, row)
+    c.guardrails = .Some(json.into_str_lossy())
+}
+
+priv fn cell(row: std.json.DocNode, columns: [str], name: str) -> Option<std.json.DocNode> from { row } {
+    for at in 0..columns.len() { if columns[at] == name { return row.at(at) } }
+    .None
+}
+
+priv fn is_true(row: std.json.DocNode, columns: [str], name: str) -> bool { if cell(row, columns, name) is .Some(found) { found.as_bool() ?? false } else { false } }
+
+/// `canUseModel`: refuses a model only some organizations may have.
+pub fn check_model(r: gateway.server.Reactor, mut c: gateway.chat.Chat) {
+    let model = r.catalogue.models[c.choice.model]
+    if !model.plans.enterprise_only || has(r, c, "enterprise_models") { return }
+    gateway.chat.refuse(mut c, gateway.auth.Refusal {
+        status: 403,
+        message: gateway.licence.only_for_enterprise(model.id),
+        logged: .Some(gateway.auth.Logged { status_text: "Forbidden", cause: "enterprise_only_model" }),
+    })
+}
+
+

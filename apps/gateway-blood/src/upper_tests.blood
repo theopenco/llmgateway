@@ -1,0 +1,11 @@
+namespace gateway.upper_tests
+
+// The hash of what Node.js 26 makes of all characters outside ASCII, one after the other.
+priv const ALL: str = "f3baf62b88509cc7dcbd615081d32340edaad3ce2344417929ad01d909969a21"
+
+test "every letter becomes what JavaScript makes of it" {
+    let all: str = ""
+    for c in 128u32..0x110000 { if c < 0xd800 || c > 0xdfff { std.text.push_char(mut all, std.text.Char(c)) } }
+    assert std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(gateway.upper.upper(all)))) == ALL
+    assert gateway.upper.upper("stra\u{df}e") == "STRASSE" && gateway.upper.upper("integer") == "INTEGER"
+}

@@ -1,0 +1,185 @@
+/// The pictures of a request for a decision, which providers take in base64 only: how many there may be, how large each may still
+/// be, and where they go in the body. Whoever holds an [[Album]] loads what it [[Album.wants]], one after the other, so that what
+/// a request holds in memory has a limit.
+namespace gateway.decisions_pictures
+
+priv const MB: f64 = 1_048_576.0
+priv const MOST_PICTURES: u64 = 16
+priv const MOST_AT_PERPLEXITY: u64 = 8
+/// The most one picture may weigh for System One, and all of them in base64. The rest of what TypeSafe reads is for the JSON.
+priv const EACH_MB: f64 = 16.0
+priv const ALL_BASE64_MB: f64 = 30.0
+priv const BASE64_FOR_A_BYTE: f64 = 4.0 / 3.0
+/// The limits of Clef, which count bytes that are decoded.
+priv const CLEF_EACH_MB: f64 = 4.0
+priv const CLEF_ALL_MB: f64 = 16.0
+
+/// Where the pictures go.
+@derive(Copy, Eq)
+priv enum Way { Assets, Perplexity, Clef, Gemini }
+
+/// A picture between the blocks of an input for Gemini.
+pub struct Spot {
+    pub at: u64,
+    pub url: str,
+    pub detail: Option<str> = .None,
+}
+
+pub struct Album {
+    priv way: Way,
+    priv urls: Vec<str>,
+    /// How many of them are loaded.
+    priv done: u64 = 0,
+    /// The names of the pictures in the text of System One.
+    priv refs: Vec<str> = [],
+    priv used_base64_mb: f64 = 0.0,
+    /// The bytes there still is room for.
+    priv left: f64 = 0.0,
+    priv spots: Vec<Spot> = [],
+    /// What is there: assets, pictures of Clef, or the input for Gemini.
+    priv assets: Vec<gateway.value.Field> = [],
+    priv items: Vec<gateway.value.Value> = [],
+}
+
+/// The picture to load next.
+pub struct Wanted {
+    pub url: str,
+    pub max_mb: f64,
+}
+
+/// `assets` of System One under the names `refs`. `known` are the caller's own, which `others` and `used_base64_mb` count.
+pub fn Album.assets(urls: Vec<str>, refs: Vec<str>, used_base64_mb: f64, known: Vec<gateway.value.Field>, others: u64) -> Album fails { gateway.auth.Refusal } {
+    check(urls, MOST_PICTURES, others, .Assets)?
+    Album { way: .Assets, urls: urls.clone(), refs: refs.clone(), used_base64_mb, assets: known.clone() }
+}
+
+/// Data URLs in the `state`.
+pub fn Album.perplexity(urls: Vec<str>) -> Album fails { gateway.auth.Refusal } {
+    check(urls, MOST_AT_PERPLEXITY, 0, .Perplexity)?
+    Album { way: .Perplexity, urls: urls.clone() }
+}
+
+/// `images` of Clef.
+pub fn Album.clef(urls: Vec<str>) -> Album fails { gateway.auth.Refusal } {
+    check(urls, MOST_PICTURES, 0, .Clef)?
+    Album { way: .Clef, urls: urls.clone(), left: CLEF_ALL_MB * MB }
+}
+
+/// Blocks at their `spots` in the `input` of Gemini. `left` are the bytes the other media leave.
+pub fn Album.gemini(move input: Vec<gateway.value.Value>, move spots: Vec<Spot>, left: f64) -> Album {
+    let urls: Vec<str> = []
+    for spot in spots { urls.push(spot.url.clone()) }
+    Album { way: .Gemini, urls, spots, items: input, left }
+}
+
+/// `checkImageUrls`: what can be told without loading them.
+priv fn check(urls: Vec<str>, most: u64, others: u64, way: Way) fails { gateway.auth.Refusal } {
+    if !urls.is_empty() && urls.len() + others > most { fail gateway.decisions_request.bad("This decision model accepts at most $most images per request.") }
+    for url in urls {
+        if !gateway.contents.is_data_url(url) { continue }
+        let end = std.num.min(std.text.find_byte_in(url, 5, url.len(), ';'), std.text.find_byte_in(url, 5, url.len(), ','))
+        let kind = gateway.safety_env.lower(url[5..end])
+        // The table TypeScript looks in is an object, which has these two as well. Loading refuses them.
+        if kind == "constructor" || kind == "__proto__" { continue }
+        if !takes(way, kind) { fail other_format(way, kind) }
+    }
+}
+
+priv fn takes(way: Way, kind: str) -> bool { way is .Gemini || kind == "image/png" || kind == "image/jpeg" || kind == "image/jpg" || (kind == "image/webp" && !(way is .Assets)) }
+
+/// `unsupportedImageFormat`.
+priv fn other_format(way: Way, kind: str) -> gateway.auth.Refusal {
+    let list = if way is .Assets { "PNG and JPEG" } else { "PNG, JPEG and WebP" }
+    gateway.decisions_request.bad("This decision model accepts $list images only, not ${if kind.is_empty() { "an untyped image" } else { kind.clone() }}.")
+}
+
+/// The picture to load next and how large it may be, or none when all are there.
+pub fn Album.wants(a: Album) -> Option<Wanted> fails { gateway.auth.Refusal } {
+    let .Some(url) = a.urls.get_view(a.done) else { return .None }
+    let most = match a.way {
+        .Gemini => std.num.min(EACH_MB, a.left / MB),
+        .Clef => {
+            if a.left <= 0.0 { fail no_room(CLEF_ALL_MB) }
+            std.num.min(CLEF_EACH_MB, a.left / MB)
+        },
+        .Assets | .Perplexity => {
+            // One decimal, so that a refusal names a number people can read.
+            let room = std.f64.floor(std.num.min(EACH_MB, (ALL_BASE64_MB - a.used_base64_mb) / BASE64_FOR_A_BYTE) * 10.0) / 10.0
+            if room <= 0.0 { fail no_room(ALL_BASE64_MB / BASE64_FOR_A_BYTE) }
+            room
+        },
+    }
+    .Some(Wanted { url: url.to_owned(), max_mb: most })
+}
+
+priv fn no_room(most: f64) -> gateway.auth.Refusal { gateway.decisions_request.bad("Images in one request may total at most ${gateway.limits.number_text(most)}MB.") }
+
+/// Puts the picture that was wanted in its place.
+pub fn Album.take(mut a: Album, mime: str, move data: str) fails { gateway.auth.Refusal } {
+    let at = a.done
+    a.done += 1
+    if a.way is .Gemini {
+        a.left -= decoded_size(data)
+        let .Some(spot) = a.spots.get_view(at) else { return }
+        let block: Vec<gateway.value.Field> = [gateway.value.named("type", .Text("image")), gateway.value.named("mime_type", .Text(mime.clone())), gateway.value.named("data", .Text(data))]
+        if spot.detail is .Some(detail) && detail != "auto" { block.push(gateway.value.named("resolution", .Text(if detail == "original" { "ultra_high" } else { detail.clone() }))) }
+        let place = spot.at
+        if place < a.items.len() { a.items[place] = .Object(block) }
+        return
+    }
+    let kind = gateway.safety_env.lower(mime)
+    if a.way is .Clef { a.left -= decoded_size(data) }
+    if !takes(a.way, kind) { fail other_format(a.way, mime) }
+    a.used_base64_mb += gateway.js.utf16_len(data).to_f64() / MB
+    // `image/jpg` is no registered type.
+    let registered: str = if kind == "image/jpg" { "image/jpeg" } else { kind.clone() }
+    match a.way {
+        .Clef => a.items.push(.Object([gateway.value.named("content_type", .Text(registered)), gateway.value.named("base64", .Text(data))])),
+        .Perplexity => {
+            let url = std.bytes.Bytes.with_capacity(data.len() + 32)
+            url.push_str("data:")
+            url.push_str(registered)
+            url.push_str(";base64,")
+            url.push_str(data)
+            a.items.push(.Text(url.into_str_lossy()))
+        },
+        .Assets | .Gemini => {
+            let asset: gateway.value.Value = .Object([gateway.value.named("type", .Text("image")), gateway.value.named("format", .Text(if kind == "image/png" { "png" } else { "jpg" })), gateway.value.named("data_base64", .Text(data))])
+            gateway.value.set(mut a.assets, a.refs.get_cloned(at) ?? "", asset)
+        },
+    }
+}
+
+/// Completes the body with the pictures that were taken.
+pub fn Album.fill(move a: Album, mut body: Vec<gateway.value.Field>) {
+    match a.way {
+        .Assets => gateway.value.set(mut body, "assets", .Object(a.assets.clone())),
+        .Clef => gateway.value.set(mut body, "images", .List(a.items.clone())),
+        .Gemini => gateway.value.set(mut body, "input", .List(a.items.clone())),
+        .Perplexity => {
+            let .Some(.List(given)) = gateway.value.get_in(body, "state") else { return }
+            let state: Vec<gateway.value.Value> = Vec.with_capacity(given.len())
+            let seen: u64 = 0
+            for item in given {
+                if item is .Text(text) {
+                    state.push(.Text(text.clone()))
+                    continue
+                }
+                let url = gateway.value.named("url", if a.items.get_view(seen) is .Some(found) { found.to_owned() } else { .Text("") })
+                state.push(.Object([gateway.value.named("type", .Text("image_url")), gateway.value.named("image_url", .Object([url]))]))
+                seen += 1
+            }
+            gateway.value.set(mut body, "state", .List(state))
+        },
+    }
+}
+
+/// `Buffer.byteLength(data, "base64")`.
+pub fn decoded_size(data: str) -> f64 {
+    let n = gateway.js.utf16_len(data)
+    let size = data.len()
+    // Node.js looks at both places, whatever the other one holds.
+    if size > 0 && data.byte(size - 1) == '=' { n -= 1 }
+    if n > 1 && size > 1 && data.byte(size - 2) == '=' { n -= 1 }
+    (n * 3 / 4).to_f64()
+}

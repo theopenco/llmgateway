@@ -8,6 +8,7 @@ import {
 	dropBeforeHeaders,
 	events,
 	ordinary,
+	pausing,
 	reply,
 	silence,
 	stream,
@@ -500,7 +501,7 @@ jsonText(
 		`"details":${nested(300)}`,
 	),
 );
-// The head of a stream is sent before the provider answers. What only TypeScript reads goes on under it.
+// The head of a stream is sent before the provider answers. Whatever comes then goes on under it.
 chat(
 	"upstream/stream-gzip",
 	{ stream: true },
@@ -935,18 +936,14 @@ failure(
 
 // Client disconnects ---------------------------------------------------------------------------
 
-const slowStream = (gapMs) =>
-	stream(
-		events(chunks({ tokens: Array.from({ length: 40 }, (_, i) => ` t${i}`) })),
-		{
-			size: 1200,
-			gapMs,
-		},
-	);
+const slowStream = pausing(
+	events(chunks({ tokens: Array.from({ length: 40 }, (_, i) => ` t${i}`) })),
+	2400,
+);
 chat(
 	"disconnect/mid-stream",
 	{ stream: true },
-	{ upstream: slowStream(40), hangUpAfter: { events: 6 } },
+	{ upstream: slowStream, hangUpAfter: { events: 1, ms: 400 } },
 );
 chat(
 	"disconnect/before-first-token",
@@ -1028,7 +1025,7 @@ chat(
 		change: { stampOnly: ["organization", "api_key", "project", "discount"] },
 	},
 );
-// Handed to TypeScript -------------------------------------------------------------------------
+// Tools and other parameters --------------------------------------------------------------------
 
 const TOOL = {
 	type: "function",
@@ -1166,6 +1163,7 @@ post("defer/v1-moderations-bad-body", "/v1/moderations", { nothing: true });
 get("http/root", "/", { headers: { Authorization: null } });
 get("http/livez", "/livez", { headers: { Authorization: null } });
 get("http/health", "/health", { headers: { Authorization: null } });
+get("http/health-deep", "/health/deep", { headers: { Authorization: null } });
 get("http/unknown-path", "/nope");
 get("http/unknown-v1-path", "/v1/nope");
 get("http/get-on-chat", CHAT);

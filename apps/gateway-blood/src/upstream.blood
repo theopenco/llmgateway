@@ -1,5 +1,4 @@
-/// Keep-alive HTTP/1.1 connections to providers and to the TypeScript gateway. A link carries one
-/// exchange at a time; this file only knows bytes and framing, the owner decides what they mean.
+/// Keep-alive HTTP/1.1 connections to providers. A link carries one exchange at a time; this file only knows bytes and framing, the owner decides what they mean.
 namespace gateway.upstream
 
 /// Where a link connects.
@@ -13,6 +12,8 @@ pub struct Origin {
     pub is_literal: bool = false,
     /// Customers may have chosen the host, so it is not called while DNS names an address of an internal network.
     pub guarded: bool = false,
+    /// The address it was not called for, when DNS named one last time.
+    pub blocked: Option<str> = .None,
     pub turn: u64 = 0,
     pub dialed: Option<std.sys.SocketAddr> = .None,
     /// When `addr` was last asked for, whether that is still under way, and whether nobody answered there
@@ -20,9 +21,8 @@ pub struct Origin {
     pub resolved_ns: u64 = 0,
     pub is_asking: bool = false,
     pub is_doubtful: bool = false,
-    /// Whether a TLS handshake has worked here, and until when none is tried because the first did not.
-    pub is_shaken: bool = false,
-    pub foreign_until_ns: u64 = 0,
+    /// What was wrong with the last TLS handshake here, in the words of Node.js.
+    pub words: str = "",
     /// Requests that cannot connect before there is an address.
     pub waiting: Vec<Waiting> = [],
     /// `Host` header value: the port is left out when it is the scheme's default.
@@ -79,8 +79,8 @@ pub struct Link {
     pub framing: Framing = .Empty,
     pub left: u64 = 0,
     pub chunks: http.ChunkedDecoder = http.ChunkedDecoder.new(),
-    /// The response leaves the connection open.
-    pub stays: bool = true,
+    /// What is wrong with a head that [[scan_head]] calls bad.
+    pub flaw: gateway.failure.Cause = .Garbled,
     /// The connection may be used again, and for how long if the server says so.
     pub keep: bool = true,
     pub keep_ms: Option<u64> = .None,
@@ -107,7 +107,7 @@ pub fn Link.reset(mut l: Link) {
     l.framing = .Empty
     l.left = 0
     l.chunks = http.ChunkedDecoder.new()
-    l.stays = true
+    l.flaw = .Garbled
     l.keep = true
     l.keep_ms = .None
     l.paused = false
@@ -138,10 +138,33 @@ pub fn Link.scan_head(mut l: Link, head_only: bool, our_own: bool) -> HeadScan {
         let rx: [u8] = l.rx
         let end = std.bytes.find(rx, 0, rx.len(), b"\r\n\r\n")
         if end >= rx.len() {
-            break if rx.len() > http.MAX_REPLY_HEAD { HeadScan.Bad } else { HeadScan.More }
+            if rx.len() > http.MAX_REPLY_HEAD {
+                l.flaw = .Overlong
+                break HeadScan.Bad
+            }
+            // Something that speaks another protocol may never say more.
+            let n = std.num.min(rx.len(), 5)
+            let is_http = n == 0 || rx[0] == '\r' || rx[0] == '\n' || std.bytes.eq(rx[..n], b"HTTP/"[..n])
+            break if is_http { HeadScan.More } else { HeadScan.Bad }
+        }
+        if end >= 12 && rx[12] == '\r' && std.bytes.starts_with(rx, b"HTTP/1.") {
+            // Not even the space is there before a phrase that is missing.
+            let whole = std.bytes.Bytes.with_capacity(rx.len() + 1)
+            whole.push_bytes(rx[..12])
+            whole.push_byte(' ')
+            whole.push_bytes(rx[12..])
+            l.rx = whole
+            continue
         }
         let head: http.ReplyHeadSpan = http.parse_reply_head_span(rx, head_only) catch { http.BadReply { .. } => break HeadScan.Bad }
-        if our_own && (head.status == 100 || header_bytes(rx[head.head_start..head.head_end]) >= MOST_HEADERS) { break HeadScan.Bad }
+        if our_own && head.status == 100 {
+            l.flaw = .Unasked
+            break HeadScan.Bad
+        }
+        if our_own && header_bytes(rx[head.head_start..head.head_end]) >= MOST_HEADERS {
+            l.flaw = .Overlong
+            break HeadScan.Bad
+        }
         if head.status >= 100 && head.status < 200 && head.status != 101 {
             l.rx.consume(head.body_start)
             continue
@@ -158,9 +181,9 @@ pub fn Link.scan_head(mut l: Link, head_only: bool, our_own: bool) -> HeadScan {
         l.answered = true
         let lines = rx[head.head_start..head.head_end]
         l.keep_ms = kept_for(lines)
-        l.stays = head.minor == 1 && !(l.framing is .UntilClose) && !says_close(lines, "connection")
+        let stays = head.minor == 1 && !(l.framing is .UntilClose) && !says_close(lines, "connection")
         // After this one the connection speaks another protocol, or a server that nobody asked still owes its answer.
-        l.keep = l.stays && l.keep_ms != .Some(0) && head.status != 101
+        l.keep = stays && l.keep_ms != .Some(0) && head.status != 101
         break HeadScan.Ready(head)
     }
 }
@@ -298,20 +321,5 @@ pub fn Link.take_body(mut l: Link, mut out: std.bytes.Bytes) -> Body {
             l.rx.consume(used)
             if l.chunks.is_done() { .Done } else { .More }
         },
-    }
-}
-
-/// Moves the body bytes received so far into `out` exactly as they arrived, following the framing
-/// only to know where the response ends. `scratch` receives the decoded copy and is discarded.
-pub fn Link.take_raw(mut l: Link, mut out: std.bytes.Bytes, mut scratch: std.bytes.Bytes) -> Body {
-    match l.framing {
-        .Chunked => {
-            scratch.clear()
-            let used: u64 = l.chunks.feed(l.rx, mut scratch) catch { http.BadReply { .. } => return .Bad }
-            out.push_bytes(l.rx.view_of()[..used])
-            l.rx.consume(used)
-            if l.chunks.is_done() { .Done } else { .More }
-        },
-        _ => l.take_body(mut out),
     }
 }

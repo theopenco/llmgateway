@@ -1,0 +1,212 @@
+/// Which tool calls and results of a conversation belong together. A caller may send any number of them, so nothing here
+/// compares each with each.
+namespace gateway.tool_ids
+
+/// The calls of a turn that still wait for their result. Those that share an id wait for the same one.
+pub struct Waiting {
+    ids: Vec<str>,
+    is_here: Vec<bool>,
+    pub left: u64,
+}
+
+pub fn Waiting.of(calls: std.json.DocNode) -> Waiting {
+    let ids: Vec<str> = Vec.with_capacity(calls.len())
+    let items = calls.elems()
+    while items.next(calls) is .Some(call) { ids.push(id_of(call)) }
+    ids.sort()
+    ids.dedup()
+    let left = ids.len()
+    Waiting { ids: move ids, is_here: Vec.filled(left, false), left }
+}
+
+/// `pending.delete(id)`.
+pub fn Waiting.take(mut w: Waiting, id: str) -> bool {
+    let at = w.ids.binary_search(id) catch { std.NotFound { .. } => return false }
+    if w.is_here[at] { return false }
+    w.is_here[at] = true
+    w.left -= 1
+    true
+}
+
+/// The id of a call.
+pub fn id_of(call: std.json.DocNode) -> str { if call.get("id") is .Some(id) { id.as_str() ?? "" } else { "" } }
+
+/// Why TypeScript does not write the messages for Anthropic or Bedrock's Converse API, if it does not. `reminds` tells
+/// whether system messages between the others are wrapped as reminders.
+pub fn trouble(req: gateway.types.ChatRequest, wire: gateway.types.Wire, reminds: bool) -> Option<gateway.contents.Refused> {
+    if req.call_ends.is_empty() && !has_silent_system(std.bytes.of_str(req.messages_json)) { return .None }
+    let doc = std.json.Doc.parse_with(req.messages_json, gateway.completion.STRICT) catch { std.json.Bad { .. } => return .None }
+    let messages = doc.root()
+    let opens = true
+    let found: Option<str> = .None
+    let ids: Vec<str> = []
+    let items = messages.elems()
+    while items.next(messages) is .Some(message) {
+        let is_system = message.get("role") is .Some(role) && role.as_str() is .Some("system")
+        opens = opens && is_system
+        // There is no text to wrap.
+        if is_system && reminds && !opens && gateway.completion.present(message, "content") is .None { return .Some(gateway.contents.unexpected()) }
+        if found is .None { found = refused_in(message, wire, opens) }
+        // Anthropic gets a result for every call with its id.
+        if !(wire is .Anthropic) { continue }
+        if message.get("tool_calls") is .Some(calls) {
+            let each = calls.elems()
+            while each.next(calls) is .Some(call) { ids.push(id_of(call)) }
+        }
+    }
+    if found is .Some(text) { return .Some(gateway.contents.Refused { message: text }) }
+    if has_repeats(ids) && size_of_results(messages, ids) > MOST_TEXT { .Some(gateway.contents.unexpected()) } else { .None }
+}
+
+/// Whether there is a system message without content, in messages as this gateway writes them.
+priv fn has_silent_system(json: [u8]) -> bool {
+    let opening: [u8] = b"{\"role\":\"system\""
+    let at = std.bytes.find(json, 0, json.len(), opening)
+    while at < json.len() {
+        at += opening.len()
+        if !std.bytes.starts_with(json[at..], b",\"content\":") || std.bytes.starts_with(json[at..], b",\"content\":null") { return true }
+        at = std.bytes.find(json, at, json.len(), opening)
+    }
+    false
+}
+
+/// JavaScript has no longer texts, so `JSON.stringify` fails.
+priv const MOST_TEXT: u64 = 536_870_888
+
+/// How long all results get when each is sent for every call with its id.
+priv fn size_of_results(messages: std.json.DocNode, ids: Vec<str>) -> u64 {
+    let sorted = ids.clone()
+    sorted.sort()
+    let size: u64 = 0
+    let items = messages.elems()
+    while items.next(messages) is .Some(message) {
+        let .Some(id) = message.get("tool_call_id") else { continue }
+        let name = id.as_str() ?? ""
+        let from = partition(sorted, { known => known < name })
+        let to = partition(sorted, { known => known <= name })
+        size = std.u64.saturating_add(size, std.u64.saturating_mul(to - from, message.raw_bytes().len()))
+    }
+    size
+}
+
+/// How many of the first `sorted` are `before` the rest.
+priv fn partition(sorted: Vec<str>, before: str -> bool) -> u64 {
+    let low: u64 = 0
+    let high = sorted.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if before(sorted[middle]) { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+/// Why TypeScript refuses the calls of a turn for the APIs that want their arguments as objects
+/// (`parseToolCallArguments`), if it does. `opens` holds for the system messages before the conversation.
+pub fn refused_in(message: std.json.DocNode, wire: gateway.types.Wire, opens: bool) -> Option<str> {
+    let calls = message.get("tool_calls")?
+    let is_answer = message.get("role") is .Some(role) && role.as_str() is .Some("assistant")
+    // Bedrock's API knows only calls of answers.
+    if opens || !(wire is .Anthropic | .Converse) || (wire is .Converse && !is_answer) { return .None }
+    let items = calls.elems()
+    while items.next(calls) is .Some(call) {
+        let .Some(function) = call.get("function") else { continue }
+        let .Some(arguments) = function.get("arguments") else { continue }
+        let text = arguments.as_str_bytes() ?? b""
+        // Most of them are fine.
+        if (try std.json.Doc.parse_bytes_with(text, gateway.completion.STRICT)) is .Ok(doc) && doc.root().is_object() { continue }
+        if gateway.completion.is_blank(text) { continue }
+        let name: str = if function.get("name") is .Some(node) { node.as_str() ?? "" } else { "" }
+        // An answer's call without a name is left out.
+        if is_answer && gateway.completion.is_blank(name) { continue }
+        let whose = "for tool \"$name\" (id: ${id_of(call)})"
+        if gateway.json_error.explain(text) is .Some(why) { return .Some("Invalid JSON in tool_calls[].function.arguments $whose: $why") }
+        let start: u64 = 0
+        while start < text.len() && (text[start] == ' ' || (text[start] >= '\t' && text[start] <= '\r')) { start += 1 }
+        if text[start] != '{' { return .Some("tool_calls[].function.arguments $whose must be a JSON object") }
+    }
+    .None
+}
+
+/// The places of `ids`, equal ones side by side and otherwise in the order they came.
+pub fn grouped(ids: Vec<str>) -> Vec<u64> {
+    let by_id: Vec<u64> = Vec.with_capacity(ids.len())
+    for at in 0..ids.len() { by_id.push(at) }
+    by_id.sort_by { a, b => if ids[a] == ids[b] { a.cmp(b) } else { ids[a].cmp(ids[b]) } }
+    // The first of each group, then the place itself.
+    let ranked: Vec<(u64, u64)> = Vec.with_capacity(ids.len())
+    let first: u64 = 0
+    for at in 0..by_id.len() {
+        if at == 0 || ids[by_id[at]] != ids[by_id[at - 1]] { first = by_id[at] }
+        ranked.push((first, by_id[at]))
+    }
+    ranked.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+    ranked.map { pair => pair.1 }
+}
+
+pub fn has_repeats(ids: Vec<str>) -> bool {
+    let sorted = ids.clone()
+    sorted.sort()
+    for at in 1..sorted.len() { if sorted[at] == sorted[at - 1] { return true } }
+    false
+}
+
+/// The ids calls are sent with, which Anthropic wants to be unique.
+pub struct Names {
+    /// Whether any id comes twice. If not, all stay as they are.
+    has_repeats: bool,
+    /// Every id that was given out, with the number to try next for another call that would get it.
+    given: std.SecureMap<str, u64>,
+    /// How often a call had the id in a turn, and which turn that was.
+    in_turn: std.SecureMap<str, (u64, u64)>,
+    turn: u64 = 0,
+    /// What became of an id in the conversation so far.
+    sent: std.SecureMap<str, Vec<str>>,
+    /// How many results it has.
+    answered: std.SecureMap<str, u64>,
+}
+
+/// Names for the calls in `ids`. The hash of all of them is the key of the maps, so nobody can choose ids that collide.
+pub fn Names.over(ids: Vec<str>) -> Names {
+    let has_repeats = has_repeats(ids)
+    let hash = std.crypto.Sha256.new()
+    if has_repeats { for id in ids { hash.update(std.bytes.of_str(id)) } }
+    let digest = hash.finish()
+    let half: [u8; 16] = [0; 16]
+    for at in 0..16 { half[at] = digest[at] }
+    let key = std.crypto.SipKey.from_bytes(half)
+    Names { has_repeats, given: std.SecureMap.with_key(key), in_turn: std.SecureMap.with_key(key), sent: std.SecureMap.with_key(key), answered: std.SecureMap.with_key(key) }
+}
+
+pub fn Names.begin_turn(mut n: Names) { n.turn += 1 }
+
+/// The id the next call of the turn is sent with instead of `id`.
+pub fn Names.name(mut n: Names, id: str) -> str {
+    if !n.has_repeats { return id.clone() }
+    let earlier: u64 = if n.in_turn.get_cloned_str(id) is .Some((turn, count)) && turn == n.turn { count } else { 0 }
+    n.in_turn.insert(id.clone(), (n.turn, earlier + 1))
+    let unique = if earlier > 0 { "${id}_${earlier + 1}" } else { id.clone() }
+    if n.given.get_cloned_str(unique) is .Some(next) {
+        let counter = next
+        while n.given.contains_str("${unique}_$counter") { counter += 1 }
+        n.given.insert(unique.clone(), counter + 1)
+        unique = "${unique}_$counter"
+    }
+    n.given.insert(unique.clone(), 1)
+    if n.sent.index_of_str_opt(id) is .Some(at) {
+        n.sent.with_value_mut(at) { mut ids => ids.push(unique.clone()) }
+    } else {
+        n.sent.insert(id.clone(), [unique.clone()])
+    }
+    unique
+}
+
+/// The ids a result is sent under. The first result for an id answers every call that had it so far, a later one the
+/// call at its own position.
+pub fn Names.answer(mut n: Names, id: str) -> Vec<str> {
+    if !n.has_repeats { return [id.clone()] }
+    let seen = n.answered.get_cloned_str(id) ?? 0
+    n.answered.insert(id.clone(), seen + 1)
+    let .Some(ids) = n.sent.get_view_str(id) else { return [id.clone()] }
+    if seen == 0 { return ids.to_owned() }
+    [ids[if seen < ids.len() { seen } else { 0 }].clone()]
+}

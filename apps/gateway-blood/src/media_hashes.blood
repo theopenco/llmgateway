@@ -1,0 +1,584 @@
+/// Hashes of the pictures and videos of requests, one row each (`image-hash-store.ts`, `video-hash-store.ts`). Nothing
+/// waits for them and nothing reads them here. Pictures go one after the other through one thread, whoever sent them, so
+/// that they never keep a decoder from a request that waits.
+///
+/// To use it: `if settings.store_video_hashes && may_store(..) { gateway.desk.later(d, .Videos { owner, films }) }`, for videos in base64 and linked ones.
+namespace gateway.media_hashes
+
+/// Larger pictures and videos are only noted.
+priv const MOST_PICTURE: u64 = 20_971_520
+pub const MOST_VIDEO: u64 = 268_435_456
+/// What may wait: requests with pictures and their characters, videos and theirs, rows.
+priv const MOST_REQUESTS: u64 = 64
+priv const MOST_CHARS: u64 = 67_108_864
+priv const MOST_VIDEOS: u64 = 32
+priv const MOST_VIDEO_CHARS: u64 = 134_217_728
+priv const MOST_ROWS: u64 = 5_000
+priv const ROWS_AT_ONCE: u64 = 500
+priv const VIDEO_LANES: u64 = 2
+priv const VIDEO_MS: u64 = 60_000
+priv const VIDEO_WAIT_NS: u64 = 60_000_000_000
+/// Downloads at a time for scans in the background.
+priv const MOST_DOWNLOADS: u64 = 4
+/// Decoders at a time and who may wait for one. Each holds a whole picture.
+priv const DECODERS: u64 = 2
+priv const MOST_WAITING: u64 = 8
+/// After this long whoever had a decoder or a lane is dead: a trap ends a thread's work without a word.
+priv const DEAD_NS: u64 = 180_000_000_000
+
+/// The request they came with.
+pub struct Owner {
+    pub request_id: str,
+    pub organization_id: str,
+    pub project_id: str,
+    pub api_key_id: str,
+    /// `chat`, `videos` or `decisions`.
+    pub endpoint: str = "chat",
+    pub is_output: bool = false,
+}
+
+/// `listRequestImages`: a picture by its place among those of the messages.
+pub struct Picture {
+    pub index: u64,
+    pub source: gateway.flagged.Source,
+}
+
+pub enum Video {
+    /// A data URL or an address on the network.
+    Url(str),
+    /// One a model has made, given as the row of its job. It is opened when it is read, on behalf of the request `trace` names.
+    Generated { rows: str, trace: gateway.trace.Trace },
+}
+
+pub struct Film {
+    pub index: u64,
+    pub video: Video,
+}
+
+priv struct Album {
+    owner: Owner,
+    pictures: Vec<Picture>,
+    chars: u64,
+}
+
+priv struct Reel {
+    owner: Owner,
+    film: Film,
+    chars: u64,
+    since_ns: u64,
+}
+
+priv struct Row {
+    owner: Owner,
+    is_video: bool = false,
+    index: u64,
+    sha256: Option<str> = .None,
+    sha1: Option<str> = .None,
+    md5: Option<str> = .None,
+    pdq: Option<gateway.pdq.Hash> = .None,
+    url_sha256: Option<str> = .None,
+    mime: Option<str> = .None,
+    bytes: Option<u64> = .None,
+    /// Why something is missing.
+    skipped: Option<str> = .None,
+}
+
+/// What the whole process shares.
+pub struct Memory {
+    priv albums: Vec<Album> = [],
+    /// Past the limit: hashed without looking at the pixels.
+    priv plain: Vec<Album> = [],
+    priv chars: u64 = 0,
+    /// When whoever works through them was last seen.
+    priv drainer: Option<u64> = .None,
+    priv reels: Vec<Reel> = [],
+    priv reel_chars: u64 = 0,
+    priv lanes: Vec<u64> = [],
+    priv rows: Vec<Row> = [],
+    priv writer: Option<u64> = .None,
+    /// Since when each download runs that no request waits for.
+    priv downloads: Vec<u64> = [],
+    priv decoders: Vec<u64> = [],
+    priv waiting: u64 = 0,
+    /// How long a picture has taken lately.
+    priv usual_ns: u64 = 50_000_000,
+}
+
+pub fn Memory.new() -> Memory { Memory {} }
+
+priv fn is_alive(since: Option<u64>, now: u64) -> bool { if since is .Some(at) { now < at + DEAD_NS } else { false } }
+
+// Decoders
+
+/// How long a caller waits for a decoder.
+pub enum Patience {
+    /// Not at all, and not for the last one: requests go first.
+    Never,
+    /// The hash has to be there by then.
+    Until(u64),
+    /// It gives up then, but tries whatever the chances.
+    By(u64),
+}
+
+pub enum Seen {
+    Hash(gateway.pdq.Hash),
+    /// No decoder in time.
+    Busy,
+    Unreadable,
+}
+
+/// `computeImagePdq`.
+pub fn pdq(mut d: gateway.desk.Desk, bytes: [u8], patience: Patience) -> Seen needs { gateway.desk.Host } fails { gateway.desk.Left } {
+    let is_patient = !(patience is .Never)
+    let began = take_decoder(d, is_patient)
+    if began is .None {
+        if !is_patient { return .Busy }
+        let latest = if patience is .By(due) { due } else { std.u64.MAX }
+        if patience is .Until(due) {
+            let now = gateway.desk.now_ns(d)
+            let (usual, waiting) = d.world.state.media.with { mut m => (m.usual_ns, m.waiting) }
+            latest = if due > usual { due - usual } else { 0 }
+            if now + (waiting / DECODERS + 1) * usual > latest { return .Busy }
+        }
+        let is_full = d.world.state.media.with { mut m =>
+            if m.waiting >= MOST_WAITING { return true }
+            m.waiting += 1
+            false
+        }
+        if is_full { return .Busy }
+        defer stop_waiting(d)
+        while began is .None {
+            if gateway.desk.now_ns(d) >= latest { return .Busy }
+            gateway.desk.pause(mut d, 2)?
+            began = take_decoder(d, true)
+        }
+    }
+    let since = began ?? 0
+    let seen: Seen = try { .Hash(gateway.pixels.hash(bytes, d.catalogue.inks)?) } catch { gateway.pixels.NotReadable {} => .Unreadable }
+    let took = gateway.desk.now_ns(d) - since
+    d.world.state.media.with { mut m =>
+        if m.decoders.find_index({ at => at == since }) is .Some(place) { let _ = try m.decoders.swap_remove(place) }
+        m.usual_ns = (m.usual_ns * 4 + took) / 5
+    }
+    seen
+}
+
+priv fn stop_waiting(d: gateway.desk.Desk) { d.world.state.media.with { mut m => m.waiting = std.u64.saturating_sub(m.waiting, 1) } }
+
+/// Answers with the time that stands for it.
+priv fn take_decoder(d: gateway.desk.Desk, is_patient: bool) -> Option<u64> needs { gateway.desk.Host } {
+    let now = gateway.desk.now_ns(d)
+    d.world.state.media.with { mut m =>
+        m.decoders.retain { at => now < at + DEAD_NS }
+        let is_free = if is_patient { m.decoders.len() < DECODERS } else { m.waiting == 0 && m.decoders.len() + 1 < DECODERS }
+        if !is_free { return .None }
+        m.decoders.push(now)
+        .Some(now)
+    }
+}
+
+// Pictures
+
+/// `mayStoreMediaHashes`: what was promised to nobody.
+pub fn may_store(is_eu: bool, keeps_nothing: bool, plan: str) -> bool { !is_eu && !keeps_nothing && plan != "enterprise" }
+
+/// `recordImageHashes`, for settings that want them.
+pub fn remember_pictures(mut d: gateway.desk.Desk, owner: Owner, messages: gateway.value.Value) needs { gateway.desk.Host } {
+    let pictures: Vec<Picture> = []
+    let rows: Vec<Row> = []
+    let chars: u64 = 0
+    let index: u64 = 0
+    for source in gateway.flagged.pictures_in(messages) {
+        let size: u64 = source.inline_chars()
+        if source is .Url(url) && !gateway.flagged.is_inline(url) {
+            // Nobody goes for a picture elsewhere for this.
+            rows.push(Row { owner: owner.clone(), index, url_sha256: .Some(sha256(gateway.halves.joined(url))), skipped: .Some("remote") })
+        } else if size.to_f64() * 3.0f64 / 4.0f64 > MOST_PICTURE.to_f64() * 1.01f64 {
+            rows.push(Row { owner: owner.clone(), index, skipped: .Some("too_large") })
+        } else {
+            chars += size
+            pictures.push(Picture { index, source: source.clone() })
+        }
+        index += 1
+    }
+    add_rows(d, move rows)
+    if pictures.len() > 0 {
+        let next: Option<Album> = .Some(Album { owner: owner.clone(), pictures, chars })
+        d.world.state.media.with { mut m =>
+            if std.mem.take(mut next) is .Some(album) {
+                if m.albums.len() < MOST_REQUESTS && m.chars + chars <= MOST_CHARS {
+                    m.chars += chars
+                    m.albums.push(album)
+                } else {
+                    m.plain.push(album)
+                }
+            }
+        }
+        note_waiting(d)
+    }
+    work_through(mut d)
+    write_rows(mut d)
+}
+
+/// Tells the metrics how many requests wait.
+priv fn note_waiting(d: gateway.desk.Desk) {
+    let waiting = d.world.state.media.with { mut m => m.albums.len() + m.plain.len() }
+    d.world.metrics.with { mut m => m.set(.ImageQueue, waiting.to_f64()) }
+}
+
+priv fn work_through(mut d: gateway.desk.Desk) needs { gateway.desk.Host } {
+    let is_mine = false
+    loop {
+        let now = gateway.desk.now_ns(d)
+        let is_plain = false
+        let next: Option<Album> = d.world.state.media.with { mut m =>
+            // Somebody is at it, and takes these too.
+            if !is_mine && is_alive(m.drainer, now) { return .None }
+            is_plain = m.plain.len() > 0
+            let album: Option<Album> = if is_plain { (try m.plain.remove(0)).ok() } else if m.albums.len() > 0 { (try m.albums.remove(0)).ok() } else { .None }
+            m.drainer = if album is .Some(_) { .Some(now) } else { .None }
+            album
+        }
+        let .Some(album) = next else { return }
+        note_waiting(d)
+        is_mine = true
+        for picture in album.pictures {
+            let row = hashed(mut d, album.owner, picture, !is_plain)
+            add_rows(d, [row])
+        }
+        if !is_plain { d.world.state.media.with { mut m => m.chars = std.u64.saturating_sub(m.chars, album.chars) } }
+    }
+}
+
+pub fn sha256(bytes: [u8]) -> str { std.enc.hex_32(std.crypto.sha256(bytes)) }
+
+pub fn md5(bytes: [u8]) -> str { std.enc.hex_str(std.crypto.md5(bytes)) }
+
+priv fn hashed(mut d: gateway.desk.Desk, owner: Owner, picture: Picture, looks: bool) -> Row needs { gateway.desk.Host } {
+    let row = Row { owner: owner.clone(), index: picture.index }
+    let .Some(loaded) = picture.source.bytes() else {
+        row.skipped = .Some("decode_failed")
+        return row
+    }
+    if loaded.bytes.len() > MOST_PICTURE {
+        row.skipped = .Some("too_large")
+        return row
+    }
+    row.sha256 = .Some(sha256(loaded.bytes))
+    row.md5 = .Some(md5(loaded.bytes))
+    row.bytes = .Some(loaded.bytes.len())
+    row.mime = .Some(loaded.mime.clone())
+    if !looks {
+        row.skipped = .Some("skipped_busy")
+        return row
+    }
+    let seen: Seen = pdq(mut d, loaded.bytes, .Never) catch { gateway.desk.Left {} => .Busy }
+    match move seen {
+        .Hash(hash) => row.pdq = .Some(hash),
+        .Busy => row.skipped = .Some("pdq_busy"),
+        .Unreadable => row.skipped = .Some("decode_failed"),
+    }
+    row
+}
+
+// Videos
+
+/// `listRequestVideos`: the videos a chat brings as files.
+pub fn films_in(messages: gateway.value.Value) -> Vec<Film> {
+    let films: Vec<Film> = []
+    let .List(list) = messages else { return films }
+    for message in list {
+        let .Some(.List(parts)) = gateway.value.get(message, "content") else { continue }
+        for part in parts {
+            if !gateway.value.says(part, "type", "file") { continue }
+            let .Some(file) = gateway.value.get(part, "file") else { continue }
+            if gateway.value.text_at(file, "file_data") is .Some(url) && data_of(url) is .Some(_) { films.push(Film { index: films.len(), video: .Url(url.to_owned()) }) }
+        }
+    }
+    films
+}
+
+/// `recordVideoHashes`, for settings that want them.
+pub fn remember_videos(mut d: gateway.desk.Desk, owner: Owner, films: Vec<Film>) needs { gateway.desk.Host } {
+    let now = gateway.desk.now_ns(d)
+    let busy: Vec<Row> = []
+    for film in films {
+        let chars = if film.video is .Url(url) && data_of(url) is .Some(_) { url.len() } else { 0 }
+        let next: Option<Reel> = .Some(Reel { owner: owner.clone(), film: film.clone(), chars, since_ns: now })
+        let is_full = d.world.state.media.with { mut m =>
+            if m.reels.len() >= MOST_VIDEOS || m.reel_chars + chars > MOST_VIDEO_CHARS { return true }
+            if std.mem.take(mut next) is .Some(reel) {
+                m.reel_chars += chars
+                m.reels.push(reel)
+            }
+            false
+        }
+        if is_full { busy.push(without(owner, film, "skipped_busy")) }
+    }
+    add_rows(d, move busy)
+    watch_through(mut d)
+    write_rows(mut d)
+}
+
+priv fn watch_through(mut d: gateway.desk.Desk) needs { gateway.desk.Host } {
+    loop {
+        let now = gateway.desk.now_ns(d)
+        let next: Option<Reel> = d.world.state.media.with { mut m =>
+            m.lanes.retain { since => now < since + DEAD_NS }
+            if m.lanes.len() >= VIDEO_LANES || m.reels.len() == 0 { return .None }
+            m.lanes.push(now)
+            (try m.reels.remove(0)).ok()
+        }
+        let .Some(reel) = next else { return }
+        let row = if now > reel.since_ns + VIDEO_WAIT_NS {
+            without(reel.owner, reel.film, "skipped_busy")
+        } else {
+            try {
+                let hashes = hash_video(mut d, reel.film.video, now + VIDEO_MS * 1_000_000, MOST_VIDEO)?
+                let row = without(reel.owner, reel.film, "")
+                row.skipped = .None
+                row.sha256 = .Some(hashes.sha256.clone())
+                row.sha1 = .Some(hashes.sha1.clone())
+                row.md5 = .Some(hashes.md5.clone())
+                row.bytes = .Some(hashes.bytes)
+                row.mime = hashes.mime.clone()
+                row
+            } catch {
+                NoVideo { is_too_large } => {
+                    if !is_too_large { gateway.desk.tell(d, gateway.journal.warn("Failed to hash a video").text("requestId", reel.owner.request_id).fault("error", "it could not be fetched or read")) }
+                    without(reel.owner, reel.film, if is_too_large { "too_large" } else if reel.chars > 0 { "decode_failed" } else { "fetch_failed" })
+                },
+                gateway.desk.Left {} => without(reel.owner, reel.film, "fetch_failed"),
+            }
+        }
+        add_rows(d, [row])
+        d.world.state.media.with { mut m =>
+            m.reel_chars = std.u64.saturating_sub(m.reel_chars, reel.chars)
+            if m.lanes.find_index({ since => since == now }) is .Some(place) { let _ = try m.lanes.swap_remove(place) }
+        }
+    }
+}
+
+priv fn without(owner: Owner, film: Film, why: str) -> Row {
+    let row = Row { owner: owner.clone(), is_video: true, index: film.index, skipped: .Some(why.clone()) }
+    if film.video is .Url(url) && data_of(url) is .None { row.url_sha256 = .Some(sha256(gateway.halves.joined(url))) }
+    row
+}
+
+/// Where the base64 of a video in a data URL begins, and its type (`parseVideoDataUrl`).
+pub fn data_of(url: str) -> Option<(str, u64)> {
+    let bytes: [u8] = url
+    let head = b"data:video/"
+    if bytes.len() < head.len() || !gateway.picture.same_letters(bytes[..head.len()], head) { return .None }
+    let at = head.len()
+    while at < bytes.len() && is_type_byte(bytes[at]) { at += 1 }
+    if at == head.len() { return .None }
+    let end = at
+    // Parameters, of which the last says that this is base64.
+    let comma = std.bytes.find_byte(bytes, at, bytes.len(), ',')
+    let mark = b";base64"
+    if comma >= bytes.len() || comma < at + mark.len() || bytes[at] != ';' || !gateway.picture.same_letters(bytes[(comma - mark.len())..comma], mark) { return .None }
+    .Some((gateway.contents.lowered(bytes[5..end]), comma + 1))
+}
+
+priv fn is_type_byte(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '+' || c == '-' }
+
+/// How much the base64 from `start` on stands for (`base64Bytes`).
+pub fn base64_size(url: [u8], start: u64) -> u64 {
+    let padding: u64 = if std.bytes.ends_with(url, b"==") { 2 } else if std.bytes.ends_with(url, b"=") { 1 } else { 0 }
+    std.u64.saturating_sub(std.u64.saturating_sub(url.len(), start) * 3 / 4, padding)
+}
+
+/// There is no such video, or too much of it.
+pub struct NoVideo { pub is_too_large: bool = false }
+
+pub struct Hashes {
+    pub sha256: str,
+    pub sha1: str,
+    pub md5: str,
+    pub bytes: u64,
+    pub mime: Option<str>,
+}
+
+/// The type a host gives a video, and its answer, whose body is still to be read (`openVideo`).
+pub fn open_video(mut d: gateway.desk.Desk, video: Video, until_ns: u64, most: u64, trace: Option<gateway.trace.Trace> = .None) -> gateway.desk.Response needs { gateway.desk.Host } fails { NoVideo, gateway.desk.Left } {
+    let res = match video {
+        .Generated { rows, trace: own } => gateway.videos_read.open_whole(mut d, rows, until_ns, own)?,
+        .Url(url) => {
+            let left_ms = std.u64.saturating_sub(until_ns, gateway.desk.now_ns(d)) / 1_000_000
+            let request = gateway.desk.Request { url: url.clone(), guard: if d.cfg.pictures.guards { .Content } else { .Provider }, trace: trace.clone(), total_ms: .Some(left_ms) }
+            gateway.desk.fetch(mut d, move request) catch {
+                gateway.desk.Left {} => fail gateway.desk.Left {},
+                _ => fail NoVideo {},
+            }
+        },
+    }
+    let declared: Option<u64> = if res.header("content-length") is .Some(text) { (try std.num.parse_u64(text)).ok() } else { .None }
+    let is_too_large = (declared ?? 0) > most
+    if !res.ok() || is_too_large {
+        gateway.desk.abandon(mut d, mut res)
+        fail NoVideo { is_too_large: res.ok() && is_too_large }
+    }
+    res
+}
+
+pub fn type_of(res: gateway.desk.Response) -> Option<str> {
+    let .Some(line) = res.header("content-type") else { return .None }
+    let bytes: [u8] = line
+    let mime = line[..std.bytes.find_byte(bytes, 0, bytes.len(), ';')].trim()
+    if mime.is_empty() { .None } else { .Some(mime) }
+}
+
+/// `hashVideo`: of a whole file, as it streams in.
+pub fn hash_video(mut d: gateway.desk.Desk, video: Video, until_ns: u64, most: u64, trace: Option<gateway.trace.Trace> = .None) -> Hashes needs { gateway.desk.Host } fails { NoVideo, gateway.desk.Left } {
+    if video is .Url(url) && data_of(url) is .Some((mime, start)) {
+        if base64_size(url, start) > most { fail NoVideo { is_too_large: true } }
+        let whole: [u8] = url
+        let bytes = gateway.picture.decode_base64(whole[start..])
+        return Hashes { sha256: sha256(bytes), sha1: std.enc.hex_str(std.crypto.sha1(bytes)), md5: md5(bytes), bytes: bytes.len(), mime: .Some(mime) }
+    }
+    let res = open_video(mut d, video, until_ns, most, trace)?
+    let sha256 = std.crypto.Sha256.new()
+    let sha1 = std.crypto.Sha1.new()
+    let md5 = gateway.md5.Md5.new()
+    let total: u64 = 0
+    let piece = std.bytes.Bytes.new()
+    loop {
+        piece.clear()
+        let more = gateway.desk.read_some(mut d, mut res, mut piece) catch {
+            gateway.desk.Left {} => fail gateway.desk.Left {},
+            _ => fail NoVideo {},
+        }
+        total += piece.len()
+        if total > most {
+            gateway.desk.abandon(mut d, mut res)
+            fail NoVideo { is_too_large: true }
+        }
+        sha256.update(piece)
+        sha1.update(piece)
+        md5.update(piece)
+        if more is .End { break }
+    }
+    if total == 0 { fail NoVideo {} }
+    Hashes { sha256: std.enc.hex_32(sha256.finish()), sha1: std.enc.hex_str(sha1.finish()), md5: md5.finish(), bytes: total, mime: type_of(res) }
+}
+
+/// [[hash_video]] for a scan no request waits for (`withDownloadSlot`). A slow host keeps its place until the time is up, so
+/// only a few of these run at once.
+pub fn hash_in_turn(mut d: gateway.desk.Desk, video: Video, until_ns: u64, most: u64, trace: Option<gateway.trace.Trace> = .None) -> Hashes needs { gateway.desk.Host } fails { NoVideo, gateway.desk.Left } {
+    let since: u64 = loop {
+        let now = gateway.desk.now_ns(d)
+        if now >= until_ns { fail NoVideo {} }
+        let is_free = d.world.state.media.with { mut m =>
+            m.downloads.retain { at => now < at + DEAD_NS }
+            let is_free = m.downloads.len() < MOST_DOWNLOADS
+            if is_free { m.downloads.push(now) }
+            is_free
+        }
+        if is_free { break now }
+        gateway.desk.pause(mut d, 20)?
+    }
+    defer end_download(d, since)
+    hash_video(mut d, video, until_ns, most, trace)?
+}
+
+priv fn end_download(d: gateway.desk.Desk, since: u64) { d.world.state.media.with { mut m => if m.downloads.find_index({ at => at == since }) is .Some(place) { let _ = try m.downloads.swap_remove(place) } } }
+
+/// The whole of a video (`loadVideoBytes`), and its type.
+pub fn load_video(mut d: gateway.desk.Desk, video: Video, until_ns: u64, most: u64, trace: Option<gateway.trace.Trace> = .None) -> (std.bytes.Bytes, Option<str>) needs { gateway.desk.Host } fails { NoVideo, gateway.desk.Left } {
+    if video is .Url(url) && data_of(url) is .Some((mime, start)) {
+        if base64_size(url, start) > most { fail NoVideo { is_too_large: true } }
+        let whole: [u8] = url
+        return (std.bytes.Bytes.from_vec(gateway.picture.decode_base64(whole[start..])), .Some(mime))
+    }
+    let res = open_video(mut d, video, until_ns, most, trace)?
+    let all = std.bytes.Bytes.new()
+    loop {
+        let more = gateway.desk.read_some(mut d, mut res, mut all) catch {
+            gateway.desk.Left {} => fail gateway.desk.Left {},
+            _ => fail NoVideo {},
+        }
+        if all.len() > most {
+            gateway.desk.abandon(mut d, mut res)
+            fail NoVideo { is_too_large: true }
+        }
+        if more is .End { break }
+    }
+    (all, type_of(res))
+}
+
+// Rows
+
+priv fn add_rows(d: gateway.desk.Desk, move rows: Vec<Row>) {
+    let more = rows
+    let dropped: u64 = 0
+    d.world.state.media.with { mut m => for row in more { if m.rows.len() < MOST_ROWS { m.rows.push(row.clone()) } else { dropped += 1 } } }
+    for row in more { gateway.desk.count(d, .More { name: if row.is_video { .Videos } else { .Images }, values: row.skipped.clone() ?? "hashed", by: 1.0 }) }
+    if dropped > 0 { gateway.desk.count(d, .More { name: .ImageRows, values: "dropped", by: dropped.to_f64() }) }
+}
+
+/// Writes what there is, many at once when they come faster than Postgres takes them.
+priv fn write_rows(mut d: gateway.desk.Desk) needs { gateway.desk.Host } {
+    loop {
+        let now = gateway.desk.now_ns(d)
+        let rows: Vec<Row> = d.world.state.media.with { mut m =>
+            if is_alive(m.writer, now) { return [] }
+            let batch: Vec<Row> = std.mem.take(mut m.rows)
+            while batch.len() > ROWS_AT_ONCE { if (try batch.pop()).ok() is .Some(row) { m.rows.push(row) } }
+            if batch.len() > 0 { m.writer = .Some(now) }
+            batch
+        }
+        if rows.len() == 0 { return }
+        let is_written = insert(mut d, rows)
+        gateway.desk.count(d, .More { name: .ImageRows, values: if is_written { "written" } else { "write_failed" }, by: rows.len().to_f64() })
+        if !is_written { gateway.desk.tell(d, gateway.journal.error("Failed to write image hash records").cause("the database does not answer").count("rows", rows.len())) }
+        d.world.state.media.with { mut m => m.writer = .None }
+    }
+}
+
+priv fn text(value: Option<str>) -> gateway.queries.Param { if value is .Some(known) { .Text(known.clone()) } else { .Null } }
+
+priv fn number(value: Option<u64>) -> gateway.queries.Param { if value is .Some(known) { .Int(known.to_i64()) } else { .Null } }
+
+priv const COLUMNS: u64 = 18
+
+priv fn insert(mut d: gateway.desk.Desk, rows: Vec<Row>) -> bool needs { gateway.desk.Host } {
+    let statement = std.bytes.Bytes.new()
+    statement.push_str("insert into \"image_hash_record\" (\"id\", \"request_id\", \"organization_id\", \"project_id\", \"api_key_id\", \"endpoint\", \"direction\", \"media\", \"image_index\", \"sha256\", \"md5\", \"sha1\", \"pdq\", \"pdq_quality\", \"url_sha256\", \"mime_type\", \"bytes\", \"skipped\") values ")
+    let params: Vec<gateway.queries.Param> = []
+    for i in 0u64..rows.len() {
+        statement.push_str(if i == 0 { "(" } else { ", (" })
+        for column in 0u64..COLUMNS {
+            if column > 0 { statement.push_str(", ") }
+            statement.push_byte('$')
+            statement.push_u64(i * COLUMNS + column + 1)
+        }
+        statement.push_byte(')')
+        let row = rows[i]
+        params.push(.Text(gateway.desk.short_id(mut d)))
+        params.push(.Text(row.owner.request_id.clone()))
+        params.push(.Text(row.owner.organization_id.clone()))
+        params.push(.Text(row.owner.project_id.clone()))
+        params.push(.Text(row.owner.api_key_id.clone()))
+        params.push(.Text(row.owner.endpoint.clone()))
+        params.push(.Text(if row.owner.is_output { "output" } else { "input" }))
+        params.push(.Text(if row.is_video { "video" } else { "image" }))
+        params.push(.Int(row.index.to_i64()))
+        params.push(text(row.sha256))
+        params.push(text(row.md5))
+        params.push(text(row.sha1))
+        if row.pdq is .Some(hash) {
+            params.push(.Text(hash.hash.clone()))
+            params.push(.Int(hash.quality.to_i64()))
+        } else {
+            params.push(.Null)
+            params.push(.Null)
+        }
+        params.push(text(row.url_sha256))
+        params.push(text(row.mime))
+        params.push(number(row.bytes))
+        params.push(text(row.skipped))
+    }
+    let written: Option<u64> = (try gateway.desk.execute(mut d, statement.into_str_lossy(), params)).ok()
+    written.is_some()
+}

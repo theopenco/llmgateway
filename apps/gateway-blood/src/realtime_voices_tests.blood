@@ -1,0 +1,580 @@
+/// Plays the sessions that golden/realtime-voices/sessions.mjs and golden/realtime-openai/sessions.mjs recorded from the
+/// compiled TypeScript, and compares all a session does, step by step.
+namespace gateway.realtime_voices_tests
+
+priv const START: i64 = 1_790_000_000_000
+
+priv struct Broken { what: str }
+
+priv fn child(node: std.json.DocNode, index: u64) -> std.json.DocNode from { node } fails { Broken } {
+    let .Some(found) = node.at(index) else { fail Broken { what: "no element $index" } }
+    found
+}
+
+priv fn named(node: std.json.DocNode, key: str) -> std.json.DocNode from { node } fails { Broken } {
+    let .Some(found) = node.get(key) else { fail Broken { what: "no $key" } }
+    found
+}
+
+/// A text, or the one it stands for.
+priv fn words(node: std.json.DocNode, texts: std.json.DocNode) -> str fails { Broken } {
+    if node.as_str() is .Some(text) { return text }
+    child(texts, named(node, "t")?.as_u64() ?? 0)?.as_str() ?? ""
+}
+
+priv fn whole(node: std.json.DocNode) -> u64 { node.as_u64() ?? 0 }
+
+priv fn option(node: std.json.DocNode, key: str) -> Option<str> { if node.get(key) is .Some(found) { found.as_str() } else { .None } }
+
+priv fn setting(options: std.json.DocNode, name: str) -> Option<i64> {
+    let .Some(env) = options.get("env") else { return .None }
+    let .Some(text) = option(env, name) else { return .None }
+    .Some(std.num.parse_i64(text) catch { _ => return .None })
+}
+
+priv fn prices(kind: str) -> gateway.realtime_catalog.Prices {
+    match kind {
+        "scribe" => gateway.realtime_catalog.Prices { input: .Some("0"), output: .Some("0"), input_audio_hour: .Some("0.39") },
+        "live" => gateway.realtime_catalog.Prices {
+            input: .Some("0"),
+            cached_input: .Some("0.000000125"),
+            input_audio: .Some("0.000003"),
+            output: .Some("0"),
+            output_audio: .Some("0.000012"),
+            input_audio_hour: .Some("4.2"),
+            standby_audio_hour: .Some("0.6"),
+        },
+        _ => gateway.realtime_catalog.Prices {
+            input: .Some("0.0000005"),
+            cached_input: .Some("0.000000125"),
+            input_audio: .Some("0.000003"),
+            output: .Some("0.000002"),
+            output_audio: .Some("0.000012"),
+        },
+    }
+}
+
+priv fn about(kind: str, options: std.json.DocNode, texts: std.json.DocNode) -> gateway.realtime.About fails { Broken } {
+    let own = gateway.realtime_catalog.Entry {
+        model: "scribe-x",
+        aliases: ["scribe-alias"],
+        provider_id: match kind { "gemini" => "google-ai-studio", "scribe" => "elevenlabs", _ => "openai" },
+        external_id: "scribe_x_up",
+        transcribes: kind == "scribe",
+        prices: prices(kind),
+    }
+    let limits = gateway.realtime.Limits {}
+    if setting(options, "REALTIME_MAX_BUFFERED_BYTES") is .Some(n) { limits.max_buffered = n.to_u64() }
+    if setting(options, "REALTIME_MAX_SESSION_SECONDS") is .Some(n) { limits.max_session_ms = n * 1000 }
+    if setting(options, "REALTIME_BACKPRESSURE_TIMEOUT_MS") is .Some(n) { limits.stuck_ms = n }
+    if setting(options, "REALTIME_MAX_MESSAGE_BYTES") is .Some(n) { limits.max_message = n.to_u64() }
+    if setting(options, "REALTIME_DRAIN_TIMEOUT_MS") is .Some(n) { limits.drain_ms = n }
+    if setting(options, "REALTIME_PING_INTERVAL_MS") is .Some(n) { limits.ping_ms = n }
+    if options.get("env") is .Some(env) && option(env, "REALTIME_MAX_SESSION_SPEND_USD") is .Some(text) { limits.max_spend = text }
+    let ago: u64 = if options.get("authorizedAgo") is .Some(node) { whole(node) } else { 0 }
+    let about = gateway.realtime.About {
+        id: "record",
+        token: "token",
+        requested_model: "asked-model",
+        organization_id: "org",
+        project_id: "project",
+        project_mode: "credits",
+        api_key_id: "key",
+        uses_credits: (option(options, "usedMode") ?? "credits") == "credits",
+        transcribers: [own.clone()],
+        own,
+        provider_model: "upstream-model",
+        pinned_instructions: option(options, "pinnedInstructions"),
+        pinned_voice: option(options, "pinnedVoice"),
+        extra_query: if options.get("query") is .Some(node) { words(node, texts)? } else { "" },
+        authorized_at_ms: START - ago.to_i64(),
+        limits,
+    }
+    if options.get("transcribers") is .Some(list) { choose_models(mut about, options, list)? }
+    about
+}
+
+/// The models of a session in OpenAI's protocol, which may transcribe with several.
+priv fn choose_models(mut about: gateway.realtime.About, options: std.json.DocNode, list: std.json.DocNode) fails { Broken } {
+    let provider = option(options, "provider") ?? ""
+    about.transcribers = []
+    let nodes = list.elems()
+    while nodes.next(list) is .Some(node) { about.transcribers.push(entry(node, provider)?) }
+    about.allowed_transcribers = []
+    let names = named(options, "allowed")?
+    let each = names.elems()
+    while each.next(names) is .Some(name) { about.allowed_transcribers.push(name.as_str() ?? "") }
+    about.pinned_transcriber = if options.get("pinned") is .Some(at) { at.as_u64() } else { .None }
+    if options.get("own") is .Some(at) {
+        about.kind = .Transcription
+        about.own = about.transcribers.get_cloned(whole(at)) ?? about.own.clone()
+    } else {
+        about.own = entry(named(options, "speaker")?, provider)?
+        about.own.speaks = true
+    }
+}
+
+priv fn entry(node: std.json.DocNode, provider: str) -> gateway.realtime_catalog.Entry fails { Broken } {
+    let prices = named(node, "prices")?
+    gateway.realtime_catalog.Entry {
+        model: option(node, "model") ?? "",
+        provider_id: provider.clone(),
+        external_id: option(node, "up") ?? "",
+        location: option(node, "region"),
+        transcribes: true,
+        vision: node.get("vision").is_some(),
+        prices: gateway.realtime_catalog.Prices {
+            input: option(prices, "inputPrice"),
+            cached_input: option(prices, "cachedInputPrice"),
+            input_audio: option(prices, "inputAudioPrice"),
+            cached_input_audio: option(prices, "cachedInputAudioPrice"),
+            image_input: option(prices, "imageInputPrice"),
+            cached_image_input: option(prices, "cachedImageInputPrice"),
+            output: option(prices, "outputPrice"),
+            output_audio: option(prices, "outputAudioPrice"),
+            request: option(prices, "requestPrice"),
+            input_audio_hour: option(prices, "inputAudioHourPrice"),
+            input_text_item: option(prices, "inputTextItemPrice"),
+        },
+    }
+}
+
+/// The world around a session.
+priv struct Stage {
+    now: i64 = START,
+    client: gateway.realtime.Door = .Open,
+    provider: gateway.realtime.Door,
+    /// How many provider's sockets there have been.
+    generation: u64,
+    client_waits: u64 = 0,
+    provider_waits: u64 = 0,
+    /// What the session did in this step.
+    did: Vec<str> = [],
+    /// Whether reading has stopped, and what was written down about that.
+    client_paused: bool = false,
+    client_noted: bool = false,
+    provider_paused: bool = false,
+    provider_noted: bool = false,
+    last_at: i64 = -1,
+    /// How many errors of the gateway's there were.
+    errors: u64 = 0,
+    /// The models errands are about, the session's own first. Empty for the kinds that have one alone.
+    models: Vec<str> = [],
+    provider_id: str = "",
+    /// What the last errands for pictures and tools were given.
+    pictures: Vec<Option<str>> = [],
+    tools: gateway.value.Value = .Null,
+}
+
+priv fn push_model(mut out: std.bytes.Bytes, s: Stage, model: gateway.realtime.Which) {
+    let at: u64 = if model is .Transcriber(i) { i + 1 } else { 0 }
+    if s.models.get_view(at) is .Some(name) {
+        push_text(mut out, name)
+        push_text(mut out, s.provider_id)
+    }
+}
+
+priv fn push_text(mut out: std.bytes.Bytes, text: [u8]) {
+    out.push_byte(',')
+    let from: u64 = 0
+    // Ids of Live events are random.
+    let clean = std.bytes.Bytes.with_capacity(text.len())
+    while from < text.len() {
+        let at = std.bytes.find(text, from, text.len(), "llmgw_")
+        clean.push_bytes(text[from..at])
+        if at == text.len() { break }
+        clean.push_str("llmgw_#")
+        from = std.num.min(at + 22, text.len())
+    }
+    gateway.js.push_bytes(mut out, clean)
+}
+
+priv fn row(u: gateway.realtime.Usage) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    gateway.js.push_str(mut out, u.key)
+    push_text(mut out, u.request)
+    out.push_byte(',')
+    gateway.js.push_number(mut out, u.duration_ms)
+    out.push_byte(',')
+    out.push_u64(u.response_size)
+    push_text(mut out, u.status)
+    out.push_str(",{")
+    for at in 0..u.counts.len() {
+        if at > 0 { out.push_byte(',') }
+        gateway.js.push_str(mut out, u.counts[at].0)
+        out.push_byte(':')
+        gateway.js.push_number(mut out, u.counts[at].1)
+    }
+    out.push_str("},[")
+    let costs = [u.costs.input, u.costs.cached_input, u.costs.audio_input, u.costs.image_input, u.costs.output, u.costs.audio_output, u.costs.total]
+    for at in 0..costs.len() {
+        if at > 0 { out.push_byte(',') }
+        gateway.js.push_str(mut out, costs[at].to_text())
+    }
+    out.push_str("],{")
+    for at in 0..u.pricing.len() {
+        if at > 0 { out.push_byte(',') }
+        gateway.js.push_str(mut out, u.pricing[at].0)
+        out.push_byte(':')
+        gateway.js.push_str(mut out, u.pricing[at].1)
+    }
+    out.push_str("},")
+    gateway.js.push_number(mut out, u.discount.to_f64())
+    out.push_byte(']')
+    out.to_str() ?? ""
+}
+
+/// Writes an act down as the recording has it.
+priv fn note(mut s: Stage, act: gateway.realtime.Act) {
+    let out = std.bytes.Bytes.new()
+    out.push_str("[\"")
+    match act {
+        .Send { side, data } => {
+            if side == .Client { out.push_str("client_send\"") } else { out.push_str("up_send\",${s.generation}") }
+            push_text(mut out, data)
+        },
+        .Close { side, code, reason } => {
+            if side == .Provider {
+                out.push_str("up_close\",${s.generation}")
+            } else if reason.len() > 123 {
+                out.push_str("client_drop\"")
+            } else {
+                out.push_str("client_close\",${code.to_u64()}")
+                push_text(mut out, reason)
+            }
+        },
+        .Terminate { side } => out.push_str(if side == .Provider { "discard\",${s.generation}" } else { "client_drop\"" }),
+        .Pause { side } => {
+            if side == .Client { s.client_paused = true } else { s.provider_paused = true }
+            return
+        },
+        .Resume { side } => {
+            if side == .Client { s.client_paused = false } else { s.provider_paused = false }
+            return
+        },
+        .Ping { side } => out.push_str(if side == .Client { "client_ping\"" } else { "up_ping\",${s.generation}" }),
+        .Ask { id, job } => {
+            out.push_str("ask\",$id,")
+            match job {
+                .Authorize { model } => {
+                    out.push_str("\"authorize\"")
+                    push_model(mut out, s, model)
+                },
+                .Credits { .. } => out.push_str("\"credits\""),
+                .RateLimit { model } => {
+                    out.push_str("\"rate\"")
+                    push_model(mut out, s, model)
+                },
+                .Discount { model } => {
+                    out.push_str("\"discount\"")
+                    push_model(mut out, s, model)
+                },
+                .Images { urls } => {
+                    out.push_str("\"images\"")
+                    s.pictures = urls.clone()
+                },
+                .Tools { tools } => {
+                    out.push_str("\"tools\"")
+                    s.tools = tools.clone()
+                },
+                .Record(usage) => {
+                    out.push_str("\"record\"")
+                    push_text(mut out, row(usage))
+                    push_model(mut out, s, usage.model)
+                    if s.models.len() > 0 { push_text(mut out, usage.requested_model) }
+                },
+                .Connect { query } => {
+                    out.push_str("\"connect\"")
+                    push_text(mut out, query)
+                },
+                _ => out.push_str("\"?\""),
+            }
+        },
+        .Start(job) => match job {
+            .Renew => out.push_str("renew\""),
+            .Release => out.push_str("release\""),
+            .Mark { provider_session } => {
+                out.push_str("mark\"")
+                push_text(mut out, provider_session)
+            },
+            .CloseRecord { failed, reason, bytes_in, bytes_out } => {
+                out.push_str("finish\"")
+                push_text(mut out, if failed { "error" } else { "closed" })
+                push_text(mut out, reason)
+                out.push_str(",$bytes_in,$bytes_out")
+            },
+            .Denied { code, message } => {
+                out.push_str("deny\"")
+                push_text(mut out, code)
+                push_text(mut out, message)
+            },
+            _ => out.push_str("?\""),
+        },
+        .Finish => out.push_str("closed\""),
+        .Note(_) => return,
+    }
+    out.push_byte(']')
+    let line = out.to_str() ?? ""
+    s.did.push(line)
+}
+
+/// Gives the session one event and writes down what it does. True when it sent something.
+priv fn give<K: gateway.realtime.Kind>(mut k: K, about: gateway.realtime.About, move event: gateway.realtime.Event, mut s: Stage) -> bool {
+    let turn = gateway.realtime.Turn.new(s.now, s.client, s.provider, [7, 21, 33, 5, 48, 60, 12, 9, 7, 21, 33, 5, 48, 60, 12, 9])
+    turn.errors = s.errors
+    K.on(mut k, about, event, mut turn)
+    s.errors = turn.errors
+    s.client = turn.client
+    s.provider = turn.provider
+    let sent = false
+    for act in turn.acts {
+        if act is .Send { .. } { sent = true }
+        note(mut s, act)
+    }
+    sent
+}
+
+/// An event, and how much waits to be written after it.
+priv fn step<K: gateway.realtime.Kind>(mut k: K, about: gateway.realtime.About, move event: gateway.realtime.Event, mut s: Stage) {
+    if give(mut k, about, event, mut s) { let _ = give(mut k, about, .Buffered { client: s.client_waits, provider: s.provider_waits }, mut s) }
+}
+
+priv fn wait<K: gateway.realtime.Kind>(mut k: K, about: gateway.realtime.About, ms: i64, mut s: Stage) {
+    let until = s.now + ms
+    s.last_at = -1
+    while K.wakes_at(k) is .Some(at) {
+        if at > until { break }
+        s.now = std.num.max(at, s.now)
+        let before = s.did.len()
+        step(mut k, about, .Wake, mut s)
+        let offset = s.now - START
+        if s.did.len() > before && offset != s.last_at {
+            s.did.insert(before, "[\"at\",$offset]") catch { _ => return }
+            s.last_at = offset
+        }
+    }
+    s.now = until
+}
+
+/// What the errand for pictures makes of what the script says about each.
+priv fn pictures(s: Stage, found: std.json.DocNode) -> gateway.realtime.Answer fails { Broken } {
+    let done: Vec<str> = []
+    let allowance = gateway.realtime_images.Allowance.new()
+    for at in 0..s.pictures.len() {
+        let picture = try {
+            if !gateway.realtime_images.is_usable(s.pictures[at]) { fail gateway.realtime_images.not_usable() }
+            let mime: str = "image/png"
+            let data: str = "iVBORw0KGgo="
+            if found.at(at) is .Some(node) {
+                if node.is_str() { fail gateway.realtime_images.not_fetched() }
+                mime = child(node, 0)?.as_str() ?? ""
+                data = child(node, 1)?.as_str() ?? ""
+            }
+            allowance.take(mime, data)?
+        } catch {
+            gateway.realtime_images.Refused { message } => return .Refused { code: gateway.realtime_images.CODE, message },
+            Broken { what } => fail Broken { what },
+        }
+        done.push(picture)
+    }
+    .Images(move done)
+}
+
+/// What the errand for tools makes of what the script says about each host.
+priv fn tools(s: Stage, found: std.json.DocNode) -> gateway.realtime.Answer {
+    let seen = gateway.realtime_tools.survey(s.tools, s.provider_id)
+    let refusal = seen.refusal
+    for at in 0..seen.hosts.len() {
+        if found.at(at) is .Some(node) && !(node.as_bool() ?? true) {
+            refusal = .Some(gateway.realtime_tools.not_public())
+            break
+        }
+    }
+    if refusal is .Some(wrong) { .Refused { code: wrong.code.clone(), message: wrong.message.clone() } } else { .Checked }
+}
+
+priv fn answer(s: Stage, about: str, value: std.json.DocNode) -> gateway.realtime.Answer fails { Broken } {
+    if value.as_str() is .Some(text) && text == "throw" { return .Failed { message: "broken" } }
+    match about {
+        "authorize" => {
+            if named(value, "ok")?.as_bool() ?? false { return .Allowed { credits: option(named(value, "organization")?, "credits") ?? "0" } }
+            .Refused {
+                code: option(value, "code") ?? "",
+                message: option(value, "message") ?? "",
+                severity: match option(value, "severity") ?? "" { "transient" => .Transient, "close" => .Close, _ => .Deny },
+                key_expired: if value.get("keyExpired") is .Some(flag) { flag.as_bool() ?? false } else { false },
+            }
+        },
+        "credits" => .Left(if value.as_str() is .Some(text) { gateway.scores.Num.parse(text) } else { .None }),
+        "rate" => .Rate {
+            allowed: named(value, "allowed")?.as_bool() ?? false,
+            retry_after: if value.get("retryAfter") is .Some(node) { node.as_u64() } else { .None },
+        },
+        "discount" => .Discount(value.as_str() ?? ""),
+        "record" => .Recorded { inserted: value.as_bool() ?? false },
+        "images" => pictures(s, value)?,
+        "tools" => tools(s, value),
+        _ => if value.is_bool() { .Connected } else { .Refused { code: option(value, "code") ?? "", message: option(value, "message") ?? "" } },
+    }
+}
+
+/// Plays one recording. Says where the session did something else.
+priv fn play<K: gateway.realtime.Kind>(record: std.json.DocNode, texts: std.json.DocNode, open: fn(gateway.realtime.About, mut gateway.realtime.Turn) -> K) -> Option<str> fails { Broken } {
+    let kind = named(record, "kind")?.as_str() ?? ""
+    let given = named(record, "options")?
+    // Sessions of OpenAI have many settings, which are written down once.
+    let written: str = if given.get("t").is_some() { words(given, texts)? } else { "{}" }
+    let apart = std.json.Doc.parse(written) catch { std.json.Bad { .. } => fail Broken { what: "options" } }
+    let about = about(kind, if given.get("t").is_some() { apart.root() } else { given }, texts)?
+    let has_provider = kind != "scribe"
+    let s = Stage { provider: if has_provider { .Open } else { .Missing }, generation: if has_provider { 1 } else { 0 } }
+    if kind == "openai" {
+        s.models.push(about.own.model.clone())
+        for scribe in about.transcribers { s.models.push(scribe.model.clone()) }
+        s.provider_id = about.own.provider_id.clone()
+    }
+    let turn = gateway.realtime.Turn.new(s.now, s.client, s.provider, [7, 21, 33, 5, 48, 60, 12, 9, 7, 21, 33, 5, 48, 60, 12, 9])
+    let k = open(about, mut turn)
+    for act in turn.acts { note(mut s, act) }
+    let asks: Vec<str> = []
+    let steps = named(record, "steps")?
+    let each = steps.elems()
+    let number: u64 = 0
+    while each.next(steps) is .Some(pair) {
+        let given = child(pair, 0)?
+        let want = child(pair, 1)?
+        let what = child(given, 0)?.as_str() ?? ""
+        match what {
+            "client" | "client_binary" => {
+                step(mut k, about, .Message { side: .Client, data: bytes(words(child(given, 1)?, texts)?), is_binary: what == "client_binary" }, mut s)
+            },
+            "client_closing" => {
+                s.client = .Closing
+                step(mut k, about, .Leaving { side: .Client }, mut s)
+            },
+            "client_close" => {
+                s.client = .Closed
+                step(mut k, about, .Closed { side: .Client, code: 1005, reason: "", error: .None }, mut s)
+            },
+            "client_pong" => step(mut k, about, .Pong { side: .Client }, mut s),
+            "up" | "up_closing" | "up_close" | "up_pong" => {
+                // Of an older socket nothing is heard any more.
+                if whole(child(given, 1)?) == s.generation {
+                    if what == "up" {
+                        step(mut k, about, .Message { side: .Provider, data: bytes(words(child(given, 2)?, texts)?), is_binary: false }, mut s)
+                    } else if what == "up_closing" {
+                        s.provider = .Closing
+                        step(mut k, about, .Leaving { side: .Provider }, mut s)
+                    } else if what == "up_pong" {
+                        step(mut k, about, .Pong { side: .Provider }, mut s)
+                    } else {
+                        s.provider = .Closed
+                        step(mut k, about, .Closed { side: .Provider, code: whole(child(given, 2)?).to_u16(), reason: words(child(given, 3)?, texts)?, error: .None }, mut s)
+                    }
+                }
+            },
+            "buffered" => {
+                s.client_waits = whole(child(given, 1)?)
+                s.provider_waits = whole(child(given, 2)?)
+                step(mut k, about, .Buffered { client: s.client_waits, provider: s.provider_waits }, mut s)
+            },
+            "hang_up" => step(mut k, about, .HangUp { code: 1001, reason: "server_shutdown" }, mut s),
+            "wait" => wait(mut k, about, whole(child(given, 1)?).to_i64(), mut s),
+            "answer" => {
+                let id = whole(child(given, 1)?)
+                let asked = if id > 0 && asks.get_view(id - 1) is .Some(name) { name.to_owned() } else { fail Broken { what: "answer to nothing" } }
+                let reply = answer(s, asked, child(given, 2)?)?
+                if reply is .Connected {
+                    s.generation += 1
+                    s.provider = .Open
+                    s.provider_waits = 0
+                    s.provider_paused = false
+                    s.provider_noted = false
+                }
+                step(mut k, about, .Answered { id, answer: reply }, mut s)
+            },
+            _ => (),
+        }
+        if s.client == .Open && s.client_paused != s.client_noted {
+            s.client_noted = s.client_paused
+            s.did.push(if s.client_paused { "[\"client_pause\"]" } else { "[\"client_resume\"]" })
+        }
+        if s.provider == .Open && s.provider_paused != s.provider_noted {
+            s.provider_noted = s.provider_paused
+            s.did.push(if s.provider_paused { "[\"up_pause\"]" } else { "[\"up_resume\"]" })
+        }
+        let expected: Vec<str> = []
+        let entries = want.elems()
+        while entries.next(want) is .Some(entry) {
+            if (child(entry, 0)?.as_str() ?? "") == "ask" { asks.push(child(entry, 2)?.as_str() ?? "") }
+            expected.push(line(entry, texts)?)
+        }
+        for at in 0..std.num.max(expected.len(), s.did.len()) {
+            let a = if expected.get_view(at) is .Some(text) { text.to_owned() } else { "nothing" }
+            let b = if s.did.get_view(at) is .Some(text) { text.to_owned() } else { "nothing" }
+            if a != b { return .Some("${named(record, "name")?.as_str() ?? ""} step $number $what\n  want ${short(a)}\n  got  ${short(b)}") }
+        }
+        s.did.clear()
+        number += 1
+    }
+    .None
+}
+
+priv fn short(text: str) -> str { gateway.realtime.head(text, 700) }
+
+priv fn bytes(text: str) -> std.bytes.Bytes { std.bytes.Bytes.from_vec(std.bytes.of_str(text)) }
+
+priv fn line(entry: std.json.DocNode, texts: std.json.DocNode) -> str fails { Broken } {
+    let out = std.bytes.Bytes.new()
+    let parts = entry.elems()
+    let first = true
+    while parts.next(entry) is .Some(part) {
+        out.push_byte(if first { '[' } else { ',' })
+        first = false
+        if part.is_number() { gateway.js.push_node(mut out, part) } else { gateway.js.push_str(mut out, words(part, texts)?) }
+    }
+    out.push_byte(']')
+    out.to_str() ?? ""
+}
+
+/// Plays a file. `GOLDEN` names another folder than testdata, for longer recordings.
+priv fn play_all<K: gateway.realtime.Kind>(kind: str, least: u64, open: fn(gateway.realtime.About, mut gateway.realtime.Turn) -> K) -> str needs { std.sys.Fs, std.sys.Env } fails { Broken, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let folder = std.sys.Env.var("GOLDEN") ?? "testdata"
+    let doc = std.json.Doc.parse(std.sys.Fs.read_text("$folder/voices-$kind.json")?)?
+    let texts = named(doc.root(), "texts")?
+    let cases = named(doc.root(), "cases")?
+    let played: u64 = 0
+    let wrong: u64 = 0
+    let first = ""
+    let each = cases.elems()
+    while each.next(cases) is .Some(record) {
+        if play<K>(record, texts, open)? is .Some(difference) {
+            if wrong < 4 { first.push("$difference\n") }
+            wrong += 1
+        }
+        played += 1
+    }
+    if played < least { return "only $played" }
+    if wrong == 0 { "" } else { "$wrong of $played differ\n$first" }
+}
+
+test "sessions of Gemini Live go like in TypeScript" {
+    provide { std.sys.Host } { assert play_all<gateway.realtime_gemini.Session>("gemini", 200, { about, mut turn => gateway.realtime_gemini.open(about, turn) })? == "" }
+}
+
+test "sessions of OpenAI Live go like in TypeScript" {
+    provide { std.sys.Host } {
+        assert play_all<gateway.realtime_live.Session>("live", 150, { about, mut turn => gateway.realtime_live.open(about, turn) })? == ""
+    }
+}
+
+test "sessions of OpenAI go like in TypeScript" {
+    provide { std.sys.Host } {
+        assert play_all<gateway.realtime_openai.Session>("openai", 250, { about, mut turn => gateway.realtime_openai.open(about, turn) })? == ""
+    }
+}
+
+test "sessions of ElevenLabs go like in TypeScript" {
+    provide { std.sys.Host } { assert play_all<gateway.realtime_scribe.Session>("scribe", 200, gateway.realtime_scribe.open)? == "" }
+}

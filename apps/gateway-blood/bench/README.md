@@ -1,6 +1,6 @@
 # Gateway benchmark
 
-Compares two builds of the gateway's core path, `POST /v1/chat/completions` and the download of
+Compares two builds of the gateway, mostly in `POST /v1/chat/completions`, some other endpoints and the download of
 finished videos: the TypeScript gateway (`ts`) and the Blood port (`blood`). Both get the same environment, Postgres, Redis, mock provider,
 tenants and payloads, one process each, and must do the same work for a run to count.
 
@@ -25,7 +25,7 @@ whether the tree was dirty. It exits with 1 if any run was invalid or the two si
 | Flag                          | Default (`--quick`)       | Meaning                                                                                                       |
 | ----------------------------- | ------------------------- | ------------------------------------------------------------------------------------------------------------- |
 | `--a`, `--b`                  | `ts`, `blood`             | Starts `dev/<name>-gateway.sh`                                                                                |
-| `--only`                      | all                       | `json,stream,paced,long,cpu,memory,cold,overhead,size,redis`                                                  |
+| `--only`                      | all                       | `json,endpoints,stream,paced,long,cpu,memory,cold,overhead,size,redis`                                        |
 | `--rounds`                    | 5 (3)                     | Rounds, alternating A B and B A                                                                               |
 | `--duration`                  | 10 (2)                    | Seconds per run; keep it at 20 or less, see "Cache state"                                                     |
 | `--conns`, `--streams`        | `1,16,64,256`, `500,1000` | Connections, held streams                                                                                     |
@@ -48,6 +48,8 @@ whether the tree was dirty. It exits with 1 if any run was invalid or the two si
 
 - **json**: closed loop. Each connection sends its next request when the last one is answered, so
   latency at 16 connections and up is mostly queueing: read requests/s there, and latency at 1.
+- **endpoints**: the same closed loop at 64 connections for `/v1/messages`, `/v1/responses` and `/v1/embeddings` (a
+  vector of 1,536 numbers). In the Blood gateway a thread serves each of these, while chats share one.
 - **stream**: 100 tokens sent by the provider in one write, 32 connections. Time to first token and
   total time.
 - **paced**: 500 or 1,000 streams held open, one token every 20 ms. The provider stamps every token
@@ -69,7 +71,7 @@ whether the tree was dirty. It exits with 1 if any run was invalid or the two si
 - **memory**: fresh process, idle, then at 64 connections, then after load. Resident size counts
   shared pages and leaves out compressed ones; the physical footprint is what macOS charges the process.
 - **cold start**: from spawn to the first 200 on `GET /livez`, and to the first finished completion.
-  (Not `GET /`: the Blood port proxies that to TypeScript.) Redis is warm. One extra start per side fills the file cache and is not counted.
+  (Not `GET /`, which waits until Postgres and Redis have answered.) Redis is warm. One extra start per side fills the file cache and is not counted.
 - **overhead**: median latency at 1 connection minus the same request sent straight to the provider.
 - **size**: for TypeScript, what `infra/split.dockerfile` ships (`pnpm deploy --prod --legacy`), plus
   how much of it the process really loads, and the Node binary. For Blood, the binary and `catalogue.json`.
@@ -109,12 +111,10 @@ core count before it.
   Otherwise the slower gateway would see more misses per request. The normal lifetime is restored at the end.
   TypeScript also refreshes fallback copies (`swr:v2:*`) on a 30 s timer; low rates use only 100
   tenants to keep that share small. "Same work under load" shows what is left.
-- **Tracing.** `OTEL_SAMPLE_RATE=0` for both, because the Blood port exports no traces. The
+- **Tracing.** `OTEL_SAMPLE_RATE=0` for both, because nobody collects spans here. The
   OpenTelemetry instrumentation is still loaded in TypeScript, as in production.
 - **`GATEWAY_MAX_INFLIGHT_REQUESTS=5000`** for both, because the default of 1,000 would shed requests
   right at 1,000 held streams.
-- **No fallback.** `GATEWAY_FALLBACK_URL` points at a closed port: a request the Blood port hands to
-  TypeScript fails the run instead of being counted for Blood.
 - **Tenants** are pay-as-you-go with credits and retention `retain`, so log rows carry the messages.
 
 ## Limits
@@ -126,16 +126,13 @@ core count before it.
   burst: it varies a lot from round to round, also without a gateway.
 - Client, provider, Redis and Postgres share the CPU with the gateway. The report states how much
   faster the provider alone is; below 3x it says so.
-- Only warm-path requests that the port implements are measured.
+- Only warm-path requests are measured.
 - Latency at 64 connections is queueing and follows from requests/s: the two are one measurement, not two.
   What a gateway adds to a single request is **overhead**.
 - CPU per request is measured at a fixed 200 requests/s. At full load it is lower on both sides, and the ratio
   is another one: see `gateway.cpu_us_per_request` of the `json.c64` runs in `results.json`.
-- Memory, start and size compare a TypeScript process that loads every endpoint with a Blood process that has
-  one and needs a TypeScript gateway beside it for the rest. Running Blood adds its process to that one.
 - No heap limit is set for Node.js, so V8 picks one from the memory of the machine and its resident size
   depends on that.
-- Prometheus metrics are only written by TypeScript, so it does that much more work per request.
 - macOS moves processes between fast and slow cores. `performance_core_share` in `results.json`
   shows how much of a run was on fast ones.
 - wrk drops the requests in flight at the deadline, so rows cannot be counted exactly; oha has no

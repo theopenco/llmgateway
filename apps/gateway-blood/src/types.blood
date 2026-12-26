@@ -2,11 +2,52 @@
 /// computes with them, exactly as the TypeScript catalogue and database rows carry them.
 namespace gateway.types
 
-/// The API a mapping is spoken to with. Each but `OpenAi` has a module of its own.
+/// The API a mapping is spoken to with. Each but `OpenAi` has a module of its own. `Agent` is Perplexity's, `Image` stands
+/// for those that draw ([[gateway.drawing]]).
 @derive(Copy, Eq, Show)
-pub enum Wire { OpenAi, Responses, Anthropic, Google, Converse }
+pub enum Wire { OpenAi, Responses, Anthropic, Google, Converse, Agent, Image }
+
+/// Whether a deployment draws while its answers are read as those of an API for chats, because a carrier says so.
+@derive(Copy, Eq, Show)
+pub enum Blind {
+    No
+    Yes
+    /// Its provider is made to stream a single picture all the same, see [[gateway.drawing.forces_stream]].
+    Streams
+    /// Its provider answers in frames all the same (`readTencentImageBody`).
+    Frames
+}
+
+/// Who asks for a chat: a client, or an endpoint of the gateway that makes one of its request (`ApiOrigin`).
+@derive(Copy, Eq, Show)
+pub enum Caller { Client, Messages, Responses, Images, AiSdk }
+
+/// The caller by the name the log has for it. Another endpoint than these asks as a client does.
+pub fn Caller.named(origin: str) -> Caller {
+    match origin {
+        "messages" => .Messages,
+        "responses" => .Responses,
+        "images" => .Images,
+        "ai-sdk" => .AiSdk,
+        _ => .Client,
+    }
+}
+
+pub fn Caller.origin(c: Caller) -> view str from {} {
+    match c {
+        .Client => "chat-completions",
+        .Messages => "messages",
+        .Responses => "responses",
+        .Images => "images",
+        .AiSdk => "ai-sdk",
+    }
+}
 
 /// One provider that serves a model.
+/// Where a deployment stands for the gateway of the EU: in it or not. For the other gateway it is `Anywhere`.
+@derive(Copy, Eq, Show)
+pub enum Area { Anywhere, Inside, Outside }
+
 pub struct Mapping {
     pub provider_id: str,
     pub external_id: str,
@@ -18,11 +59,21 @@ pub struct Mapping {
     pub request_price: Option<str> = .None,
     pub context_size: Option<u64> = .None,
     pub max_output: Option<u64> = .None,
+    /// What bodies go by where nothing else may know a limit, see [[Mapping.most_output]].
+    pub catalogued_output: Option<u64> = .None,
     pub streaming: bool = true,
     pub tools: bool = false,
+    /// Whether it can be told to call one function of its caller's (`mappingSupportsToolChoice`).
+    pub forces_function: bool = false,
     pub json_output: bool = false,
     pub json_output_schema: bool = false,
     pub deactivated_at_ms: Option<i64> = .None,
+    /// The model that takes its place on the same provider. The refusal of the retired mapping names it.
+    pub replaced_by: Option<str> = .None,
+    /// How its provider keeps prompts, which prices those of canceled requests.
+    pub caching: gateway.prompt_usage.Caching = gateway.prompt_usage.Caching {},
+    /// Whether anything it does has a price.
+    pub charges: bool = true,
     /// Whether the model thinks before it answers, and may send what it thought.
     pub reasoning: bool = false,
     /// How its answers are read. For the other APIs only `heals_json` matters.
@@ -31,12 +82,20 @@ pub struct Mapping {
     pub max_temperature: Option<f64> = .None,
     /// Where this deployment runs, as logged in `inferenceLocation`: `"global"`, `"eu"`, …
     pub inference_location: Option<str> = .None,
-    /// Whether every property the catalogue sets on this mapping is one the Blood path implements.
-    /// Requests for any other mapping are deferred to the TypeScript gateway.
+    /// Set when the process starts, see [[gateway.eu.place]].
+    pub area: Area = .Anywhere,
+    /// What its provider does differently with the data of this model.
+    pub data_policy: Option<gateway.compliance.Override> = .None,
+    /// Whether the export describes everything a chat with it needs. The start of the process counts those.
     pub native: bool = false,
     /// What routing knows about it. `None` for a model that answers with sound or video, or through an image API.
     pub routing: Option<gateway.scores.Facts> = .None,
     pub wire: Wire = .OpenAi,
+    /// The API whose answers TypeScript takes the provider's for, when that is another one, see [[Mapping.heard]].
+    pub heard_as: Option<Wire> = .None,
+    /// Whether a caller named the provider with a region the model only has elsewhere, see [[gateway.strays]]. It serves that
+    /// caller, and nobody else may count on it.
+    pub is_stray: bool = false,
     /// Whether a stream arrives in Amazon's binary frames instead of server-sent events.
     pub framed: bool = false,
     /// Set for the wire that is used, and only for a native mapping.
@@ -44,19 +103,59 @@ pub struct Mapping {
     pub google: Option<gateway.google.Traits> = .None,
     pub responses: Option<gateway.responses.Traits> = .None,
     pub converse: Option<gateway.converse.Traits> = .None,
+    /// Set for a deployment that streams through `wire` but gives whole answers over the Responses API.
+    pub whole: Option<gateway.responses.Traits> = .None,
+    /// How it searches for those.
+    pub whole_search: gateway.search.Shape = gateway.search.Shape {},
+    /// Set for a model that is asked over an image API.
+    pub images: Option<gateway.image_body.Traits> = .None,
+    pub image_prices: Option<gateway.costs.ImagePrices> = .None,
+    pub blind: Blind = .No,
+    /// Whether its provider finishes the work for a client that has left, so that its answer is awaited and billed.
+    pub outlives_client: bool = false,
     /// How it is reached. `None` when the export could not explain what TypeScript does.
     pub endpoint: Option<gateway.endpoint.Plan> = .None,
     pub openai: Option<gateway.chat_request.Traits> = .None,
     /// Sampling parameters TypeScript drops before any API sees them, reported as
     /// `strippedParameters` and logged as not set.
     pub dropped_parameters: Vec<str> = [],
+    /// Whether pictures are sent as data URLs, because the provider reads URLs badly or not at all.
+    pub inlines_images: bool = false,
+    /// Whether developers speak as the system, and the system as the user. For chat completions the traits say so.
+    pub renames_developer: bool = false,
+    pub renames_system: bool = false,
     /// Whether the model accepts a conversation that ends with an answer to continue.
     pub takes_prefill: bool = true,
     /// What else it can do, for the refusals of what it cannot.
     pub extras: gateway.refuse.Extras = gateway.refuse.Extras {},
+    /// Several answers at once and the like.
+    pub offer: gateway.options.Offer = gateway.options.Offer {},
+    /// How it is asked to search the web.
+    pub search: gateway.search.Shape = gateway.search.Shape {},
+    /// Set for a mapping that answers typed questions.
+    pub decides: Option<gateway.decisions_facts.Facts> = .None,
     /// Every price of this mapping, for [[gateway.costs]].
     pub prices: Option<gateway.costs.Prices> = .None,
+    /// Set for a mapping that makes videos.
+    pub video: Option<gateway.videos_catalogue.Deployment> = .None,
+    /// Set for a mapping that speaks, sings or transcribes.
+    pub audio: Option<gateway.audio.Facts> = .None,
+    /// Set for a mapping that embeds.
+    pub embeds: Option<gateway.embeddings_request.Facts> = .None,
+    /// Set for a mapping that reranks, reads scans or searches.
+    pub single: Option<gateway.single_request.Facts> = .None,
+    /// How many of the mappings right behind this one are its regions. Those of a region have none.
+    pub regions: u64 = 0,
+    /// Whether it only stands for its regions and cannot be called itself.
+    pub is_aggregate: bool = false,
 }
+
+/// The API whose answers the provider's are read as.
+pub fn Mapping.heard(m: Mapping) -> Wire { m.heard_as ?? m.wire }
+
+/// How much the model can write as far as its bodies are concerned: TypeScript looks that up in the catalogue when it has no
+/// mapping.
+pub fn Mapping.most_output(m: Mapping) -> Option<u64> { if m.max_output is .Some(_) { m.max_output } else { m.catalogued_output } }
 
 /// One catalogue model.
 pub struct Model {
@@ -64,10 +163,40 @@ pub struct Model {
     pub name: str,
     pub family: str,
     pub free: bool = false,
+    /// It is free, and has no price per request, picture or second either (`isModelTrulyFree`).
+    pub free_of_charge: bool = false,
+    /// Not of the catalogue, but made for one request, see [[gateway.guests]].
+    pub is_guest: bool = false,
+    /// How many providers the catalogue has for it, for one that was made of a catalogue model.
+    pub catalogued: Option<u64> = .None,
+    /// Free, and with the larger of the two allowances.
+    pub has_high_allowance: bool = false,
     pub providers: Vec<Mapping> = [],
+    /// Those of `providers`, by their place, that search over another API than they answer over, as they are there.
+    pub searching: Vec<(u64, Mapping)> = [],
+    /// Those that some keys reach over another API, as they are there.
+    pub elsewhere: Vec<(u64, Mapping)> = [],
+    /// Those in regions no key is known to reach, as TypeScript asks them when the caller insists: it knows nothing of them then.
+    pub uncovered: Vec<(u64, Mapping)> = [],
     pub native: bool = false,
+    /// What a chat with it is told when it writes neither text nor pictures, `{model}` for its name.
+    pub refuses_chat: Option<str> = .None,
     /// Whether it answers with images, which takes a slot of the organization's image budget too.
     pub emits_images: bool = false,
+    /// It only works on a picture that is sent in (`imageInputRequired`).
+    pub needs_image: bool = false,
+    /// What a picture sent to it counts for where the size of the prompt matters (`resolveTokensPerImage`).
+    pub picture_tokens: u64 = 560,
+    /// Whether every picture of a conversation is billed when the provider does not say what it read.
+    pub bills_all_pictures: bool = false,
+    /// Set for a model that makes videos.
+    pub video: Option<gateway.videos_catalogue.Limits> = .None,
+    /// Which organizations may use it.
+    pub plans: gateway.plans.Access = gateway.plans.Access {},
+    /// What it answers with (`getModelOutputs`).
+    pub outputs: Vec<str> = ["text"],
+    /// What the classifier of `smart` is told of it.
+    pub description: Option<str> = .None,
 }
 
 /// One upstream provider and where its credentials come from.
@@ -75,11 +204,23 @@ pub struct Provider {
     pub id: str,
     pub name: str,
     pub forwards_safety_identifier: bool = false,
+    /// It refuses by itself what breaks its rules, so a request the gateway's filter matches goes elsewhere.
+    pub filters: bool = false,
     pub credentials: Option<gateway.endpoint.Access> = .None,
+    /// Where its videos are asked for unless a setting says otherwise.
+    pub video_base: Option<str> = .None,
+    /// What compliance policies ask about it.
+    pub compliance: Option<gateway.compliance.Facts> = .None,
+    /// Where it computes in the EU.
+    pub eu: gateway.eu.Places = gateway.eu.Places {},
+    /// What the endpoints that build their own URL need of it.
+    pub call: gateway.calls.Call = gateway.calls.Call {},
+    /// How it keeps prompts it has read.
+    pub cache: gateway.smart.Cache = gateway.smart.Cache {},
 }
 
 /// How TypeScript reads a provider's answers. The defaults are OpenAI's.
-@derive(Copy)
+@derive(Copy, Eq)
 pub struct Traits {
     /// Whether the model reasons. If not, a text sent as reasoning alone is the answer itself.
     pub reasoning: bool = false,
@@ -130,19 +271,27 @@ pub struct Traits {
     pub splits_thinking: bool = false,
     /// JSON the caller asked for is repaired.
     pub heals_json: bool = false,
+    /// `images` of a message go to the client, and nobody else hears of them.
+    pub ignores_images: bool = false,
 }
 
-/// A validated `POST /v1/chat/completions` body the Blood path can serve on its own.
+/// A validated `POST /v1/chat/completions` body: everything its schema knows, as zod hands it on. A `…_json`
+/// is `JSON.stringify` of the field after validation.
 pub struct ChatRequest {
-    /// `model` exactly as the caller sent it.
+    /// `model` exactly as the caller sent it. Empty when `models` or a managed prompt stand in for it.
     pub model: str,
     pub stream: bool = false,
+    pub caller: Caller = .Client,
+    /// The caller gave Anthropic's `thinking` a budget, which is what `reasoning.max_tokens` comes from.
+    pub thinks_by_budget: bool = false,
     /// `JSON.stringify(messages)` after validation.
     pub messages_json: str,
     /// `messages.map(messageContentToString).join("\n")`.
     pub prompt_text: str,
     /// `encodeChatMessages(messages)`.
     pub prompt_tokens_estimate: u64 = 0,
+    /// The same before guardrails hid something, which is what scores of deployments go by.
+    pub tokens_as_sent: Option<u64> = .None,
     pub temperature: Option<f64> = .None,
     pub top_p: Option<f64> = .None,
     pub max_tokens: Option<f64> = .None,
@@ -182,6 +331,7 @@ pub struct ChatRequest {
     pub has_cache_markers: bool = false,
     /// Whether a tool call or a text part carries Google's `extra_content`.
     pub has_extra_content: bool = false,
+
     /// Whether an earlier turn carries `phase`, `content_before_tool_calls` or `message_items`, which
     /// only the Responses API gets back.
     pub has_item_markers: bool = false,
@@ -202,6 +352,70 @@ pub struct ChatRequest {
     pub routing: Option<str> = .None,
     pub preferred_max_latency: Option<f64> = .None,
     pub preferred_min_throughput: Option<f64> = .None,
+    /// The web search the caller offers or demands, once [[gateway.search.fold]] has taken it out of the other fields.
+    pub search: Option<gateway.search.Tool> = .None,
+    /// `parallel_tool_calls`, with or without tools.
+    pub parallel_tool_calls: Option<bool> = .None,
+    /// Whether some part of a message is no text.
+    pub has_media: bool = false,
+    /// Parts with a picture, those of them that have a URL, and how many of these the last message of
+    /// the user has.
+    pub has_images: bool = false,
+    pub images: u64 = 0,
+    pub last_user_images: u64 = 0,
+    /// Whether a tool answered with a picture.
+    pub has_result_images: bool = false,
+    /// The formats of the recordings, each once, in the order they came.
+    pub audio_formats: Vec<str> = [],
+    pub has_documents: bool = false,
+    /// Whether one of the documents is a video (`listRequestVideos`).
+    pub has_videos: bool = false,
+    /// How many parts are pictures, with or without a URL, and how many are recordings or documents. Estimates of
+    /// the prompt count them where the size of the context matters.
+    pub picture_parts: u64 = 0,
+    pub other_parts: u64 = 0,
+    /// Whether a part carries `prompt_cache_breakpoint`.
+    pub has_cache_breakpoints: bool = false,
+    /// Whether a message carries `anthropic_native_blocks` or `tool_result_cache_control`.
+    pub has_native_blocks: bool = false,
+    pub has_result_markers: bool = false,
+    /// Whether an earlier turn has a call without a name. No provider takes one, so `other_turns` are the messages without
+    /// them, or with them once [[gateway.chat_request.name_calls]] has put the others in their place.
+    pub has_unnamed_calls: bool = false,
+    pub is_named: bool = false,
+    pub other_turns: Option<Turns> = .None,
+    /// `tool_choice` as JSON when there are no tools to choose from.
+    pub stray_choice_json: Option<str> = .None,
+    /// Whether both `reasoning_effort` and `reasoning.effort` are given, which TypeScript refuses.
+    pub names_effort_twice: bool = false,
+    /// `reasoning.mode`: `standard` or `pro`.
+    pub reasoning_mode: Option<str> = .None,
+    /// How many answers are asked for.
+    pub n: Option<f64> = .None,
+    /// `auto`, `default`, `flex` or `priority`.
+    pub service_tier: Option<str> = .None,
+    /// `models`, trimmed: what else may answer when `model` cannot.
+    pub models: Vec<str> = [],
+    /// It has `models` or names a managed prompt, so the request that is served is still to be made of it.
+    pub is_indirect: bool = false,
+    pub prompt_json: Option<str> = .None,
+    pub prompt_cache_options_json: Option<str> = .None,
+    /// `max_price`, in dollars for a token.
+    pub max_input_price: Option<f64> = .None,
+    pub max_output_price: Option<f64> = .None,
+    pub free_models_only: bool = false,
+    pub no_reasoning: bool = false,
+    pub web_search: bool = false,
+    pub web_search_options_json: Option<str> = .None,
+    pub image_config_json: Option<str> = .None,
+    pub anthropic_safeguards_json: Option<str> = .None,
+    /// Whether both halves of it are there, see [[gateway.safeguards]].
+    pub wants_safeguards: bool = false,
+    pub sensitive_word_check_json: Option<str> = .None,
+    /// The `id` of each of the `plugins`.
+    pub plugins: Vec<str> = [],
+    /// Whether there are stand-ins for halves of characters in its texts ([[gateway.halves]]).
+    pub has_halves: bool = false,
 }
 
 /// What a request body needs besides the request.
@@ -214,6 +428,8 @@ pub struct Outgoing {
     pub prompt_cache_key: Option<str> = .None,
     /// `auto`, `passthrough` or `off`: `off` for a project that keeps no data, else its setting.
     pub cache_mode: str = "auto",
+    /// Whether an organization's own provider takes the caller's `cache_control` as Anthropic does.
+    pub forwards_markers: bool = false,
     /// The model's name for this region and credential, when it is not the mapping's `external_id`.
     pub model: str = "",
     /// Signatures Redis has for replayed tool calls that came without one. Only Google asks for them.
@@ -224,6 +440,10 @@ pub struct Outgoing {
     pub rejected_thinking: Vec<str> = [],
     /// Whether all replayed Anthropic thinking stays out, as in the retry after such a refusal.
     pub without_thinking: bool = false,
+    /// The processing tier asked for, `flex` or `priority`, where [[gateway.options.Offer.tier_slot]] says.
+    pub tier: Option<str> = .None,
+    /// Whether it is for a retry with another key or provider, which goes without `reasoning.context` and `reasoning.mode`.
+    pub is_rewritten: bool = false,
 }
 
 /// The function tools of a request.
@@ -237,12 +457,18 @@ pub struct Tools {
     pub tokens_estimate: u64 = 0,
     /// `tool_choice` as JSON.
     pub choice_json: Option<str> = .None,
-    /// Its mode: `auto`, `none`, `required` or `function`.
+    /// Its mode: `auto`, `none`, `required`, `function` or `web_search`.
     pub choice_mode: str = "",
     pub parallel_tool_calls: Option<bool> = .None,
+    /// Whether there is a function among the tools.
+    pub has_functions: bool = true,
     /// Whether a tool in `json` carries one of Anthropic's extensions, such as `cache_control`, which
     /// go to its Messages API alone.
     pub has_extensions: bool = false,
+    /// Whether `json` has a tool `web_search`, and whether it has a `tool_search` or `web_fetch`, which
+    /// only Anthropic runs.
+    pub has_search_tool: bool = false,
+    pub has_server_tools: bool = false,
 }
 
 /// Token counts reported by the provider.
@@ -260,6 +486,16 @@ pub struct Usage {
     /// Prompt tokens of images, and tokens of the images answered with, if the provider tells them apart.
     pub image_input_tokens: Option<u64> = .None,
     pub image_output_tokens: Option<u64> = .None,
+    /// Prompt tokens of recordings, and those of them that came out of the cache.
+    pub audio_tokens: Option<u64> = .None,
+    pub cached_audio_tokens: Option<u64> = .None,
+}
+
+/// The messages of a request in another form.
+pub struct Turns {
+    pub messages_json: str,
+    pub history_json: Option<str> = .None,
+    pub call_ends: Vec<u64> = [],
 }
 
 /// The result of `calculateCosts` plus the data storage cost. `None` prints as `null`.
@@ -272,12 +508,17 @@ pub struct Costs {
     pub web_search: Option<f64> = .None,
     /// How many web searches that pays for.
     pub searches: u64 = 0,
+    /// The engine the gateway did them with. Empty when the provider did.
+    pub engine: str = "",
     pub content_filter: Option<f64> = .None,
     /// Parts of `input` and `output`, for a model that answers with images.
     pub image_input: Option<f64> = .None,
     pub image_output: Option<f64> = .None,
     pub image_input_tokens: Option<u64> = .None,
     pub image_output_tokens: Option<u64> = .None,
+    /// The part of `input` that recordings cost.
+    pub audio_input: Option<f64> = .None,
+    pub audio_input_tokens: Option<u64> = .None,
     pub total: Option<f64> = .None,
     pub prompt_tokens: Option<u64> = .None,
     pub completion_tokens: Option<u64> = .None,
@@ -313,4 +554,17 @@ pub struct Route {
     /// Whether nobody may learn who the provider really is (`isStealthProvider`).
     pub stealth: bool = false,
     pub traits: Traits = Traits {},
+    /// The route of the same deployment for requests that search, if it is another ([[Model.searching]]).
+    pub searching: Option<u64> = .None,
+    /// The route of the same deployment for keys whose settings ask for another API ([[Model.elsewhere]]), and from there back.
+    pub elsewhere: Option<u64> = .None,
+    /// The route of the same deployment for callers who insist on a region no key is known to reach ([[Model.uncovered]]).
+    pub uncovered: Option<u64> = .None,
+    /// For a listing of a provider that has another API for searches: the route for requests that may only search stored pages, and,
+    /// of the route for searches, the one that goes on once the gateway has searched.
+    pub stored: Option<u64> = .None,
+    pub searched: Option<u64> = .None,
+    /// The route of the same deployment for a request that comes from another provider: TypeScript names no region then, and
+    /// finds the price of a deployment without one.
+    pub unplaced: Option<u64> = .None,
 }

@@ -1,0 +1,264 @@
+/// A program for golden/services/live.mjs, which runs the same helpers in TypeScript and compares: it takes one request a
+/// line as JSON and answers what every helper says about it, in a line too. The gateway does not contain it.
+namespace gateway.services_probe
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    provide { gateway.desk.Host, std.tasks.PoolTasks } {
+        try {
+            run()?
+            0
+        } catch {
+            gateway.config.Startup { message } => complain(message),
+            gateway.catalogue.Invalid { field } => complain("the catalogue has no usable `$field`"),
+            std.json.Bad { at, .. } => complain("no JSON at byte $at"),
+            std.sys.IoError { .. } => complain("cannot read or write"),
+        }
+    }
+}
+
+priv fn complain(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("probe: $message")
+    1
+}
+
+priv fn run() needs { gateway.desk.Host, std.sys.Env, std.tasks.Tasks } fails { gateway.config.Startup, gateway.catalogue.Invalid, std.json.Bad, std.sys.IoError } {
+    let cfg = gateway.config.load()?
+    let catalogue = gateway.catalogue.parse(std.sys.Fs.read(cfg.catalogue_path)?)?
+    let table = gateway.route.Table.take(mut catalogue)
+    // No reactor runs, so nobody listens for clients.
+    let video = gateway.video_source.settings { name => std.sys.Env.var(name) }
+    let w = gateway.desk.World.new(cfg, video, move catalogue, move table, gateway.desk.Threads { requests: 1, errands: 1, later: 1 }, -1)
+    let is_lost = false
+    scope {
+        let lanes = fork {
+            std.tasks.parallel_for(3) { i =>
+                if i < 2 { gateway.pg_lane.work(w, i) } else { gateway.pg_lane.look_up(w.names, w.boxes) }
+            }
+        }
+        is_lost = (try serve(w)).is_err()
+        w.queries.close()
+        w.names.close()
+        lanes.join_ok()
+    }
+    w.close()
+    if is_lost { fail gateway.config.Startup { message: "cannot read or write" } }
+}
+
+priv fn serve(w: gateway.desk.World) needs { gateway.desk.Host } fails { std.sys.IoError } {
+    let .Some(d) = gateway.desk.Desk.open(w, 0) else { return }
+    answer_all(mut d)?
+}
+
+priv fn answer_all(mut d: gateway.desk.Desk) needs { gateway.desk.Host } fails { std.sys.IoError } {
+    let rx = std.bytes.Bytes.new()
+    loop {
+        let end = std.bytes.find_byte(rx, 0, rx.len(), '\n')
+        if end >= rx.len() {
+            if std.sys.Stdio.read_in(mut rx)? == 0 { return }
+            continue
+        }
+        let line = std.text.from_utf8_lossy(rx.view_of()[..end])
+        rx.consume(end + 1)
+        let doc = std.json.Doc.new()
+        let said: Vec<str> = []
+        if (try doc.parse_into(line)) is .Ok(_) { said = ask(mut d, doc.root()) }
+        let out = std.bytes.Bytes.new()
+        out.push_byte('[')
+        for i in 0..said.len() {
+            if i > 0 { out.push_byte(',') }
+            gateway.js.push_str(mut out, said[i])
+        }
+        out.push_str("]\n")
+        std.sys.Stdio.write_out(out)?
+    }
+}
+
+priv fn text(node: std.json.DocNode, key: str) -> Option<str> { if node.get(key) is .Some(found) { found.as_str() } else { .None } }
+
+/// How a step refused.
+priv fn told(refusal: gateway.auth.Refusal) -> str { "${refusal.status} ${refusal.message} ${refusal.code ?? "-"}" }
+
+/// The request with the headers of `node`.
+priv fn call_of(d: gateway.desk.Desk, node: std.json.DocNode) -> Option<gateway.desk.Call> {
+    let headers: Vec<gateway.desk.Header> = []
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("POST /v1/probe HTTP/1.1\r\nhost: probe\r\n")
+    if node.get("headers") is .Some(list) {
+        for (name, value) in gateway.credentials.entries(list) {
+            raw.push_str("$name: $value\r\n")
+            headers.push(gateway.desk.Header { name: name.clone(), value: value.clone() })
+        }
+    }
+    raw.push_str("\r\n")
+    let .Whole { head, .. } = gateway.heads.read(raw) else { return .None }
+    let c = gateway.desk.Call { method: "POST", path: "/v1/probe", query: "", headers, trace_id: "", started_ms: 0, lines: "", head }
+    if c.header(d.cfg.client_ip_header) is .Some(value) { c.client_ip = gateway.chat.first_hop(.Some(value.to_owned())) }
+    .Some(c)
+}
+
+/// Reports a blocked safety identifier and does what is left for after the answer.
+priv fn report_block(mut d: gateway.desk.Desk, node: std.json.DocNode) needs { gateway.desk.Host } {
+    gateway.svc_errors.report_blocked_safety_identifier(mut d, gateway.svc_errors.Block {
+        organization_id: text(node, "organizationId") ?? "",
+        project_id: text(node, "projectId") ?? "",
+        api_key_id: text(node, "apiKeyId") ?? "",
+        request_id: text(node, "requestId") ?? "",
+        provider: text(node, "usedProvider") ?? "",
+        model: text(node, "usedModel") ?? "",
+        was_sent: if node.get("sentSafetyIdentifier") is .Some(sent) { sent.as_bool() ?? false } else { false },
+    })
+    while d.world.later.try_recv() is .Ok(job) { gateway.later.run(mut d, job) }
+}
+
+priv fn ask(mut d: gateway.desk.Desk, node: std.json.DocNode) -> Vec<str> needs { gateway.desk.Host } {
+    if text(node, "helper") == .Some("block") {
+        report_block(mut d, node)
+        return ["reported"]
+    }
+    let .Some(c) = call_of(d, node) else { return ["no request"] }
+    match text(node, "helper") ?? "" {
+        "read" => [
+            try { read_access(mut d, mut c)? } catch {
+                gateway.desk.Unavailable {} => "read: unavailable",
+                refusal => "read: ${told(refusal)}",
+            },
+        ],
+        "models" => [
+            try { models_access(mut d, mut c)? } catch {
+                gateway.desk.Unavailable {} => "models: unavailable",
+                refusal => "models: ${told(refusal)}",
+            },
+        ],
+        "" => endpoint(mut d, c, node),
+        _ => gateway.purse_probe.ask(mut d, move c, node),
+    }
+}
+
+priv fn read_access(mut d: gateway.desk.Desk, mut c: gateway.desk.Call) -> str needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.desk.Unavailable } {
+    let reader = gateway.svc_account.get_authenticated_read_access(mut d, mut c)?
+    "read: ${reader.key.id} ${count(reader.rules.key)} ${count(reader.rules.member)} ${count(reader.rules.team)}"
+}
+
+priv fn count(rows: str) -> u64 {
+    let doc = std.json.Doc.new()
+    if (try doc.parse_into(rows)) is .Ok(_) { doc.root().len() } else { 0 }
+}
+
+priv fn models_access(mut d: gateway.desk.Desk, mut c: gateway.desk.Call) -> str needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.desk.Unavailable } {
+    let found = gateway.svc_account.get_models_access(mut d, mut c)?
+    let .Some(reader) = found else { return "models: nobody" }
+    let wallet = if reader.wallet is .Some(w) { w.id.clone() } else { "-" }
+    "models: ${reader.key.id} ${reader.project.id} ${reader.organization.id} $wallet"
+}
+
+/// The helpers in the order endpoints ask them. One that refuses does not keep the next ones from being asked, as long
+/// as they have what they need.
+priv fn endpoint(mut d: gateway.desk.Desk, c: gateway.desk.Call, node: std.json.DocNode) -> Vec<str> needs { gateway.desk.Host } {
+    let said: Vec<str> = []
+    let asked: Option<gateway.account.Key> = try { find_key(mut d, c)? } catch {
+        gateway.desk.Unavailable {} => return ["key: unavailable"],
+        refusal => return ["key: ${told(refusal)}"],
+    }
+    let .Some(key) = asked else { return ["key: unknown"] }
+    said.push(shown_key(key))
+
+    let project = gateway.account.Project {}
+    match move try gateway.svc_account.find_project_by_id(mut d, key.project_id) {
+        .Ok(.Some(found)) => project = found,
+        .Ok(.None) => {},
+        .Err(_) => {
+            said.push("project: unavailable")
+            return said
+        },
+    }
+    let p = project.clone()
+    said.push("project: ${p.id} ${p.organization_id} ${p.mode} ${p.status} ${p.routing_strategy} ${std.text.join(p.allowed_origins, ",")}")
+
+    let is_free = gateway.completion.is_truthy(node.get("free"))
+    said.push("member: ${verdict(try gateway.svc_account.assert_member_project_access(mut d, key, project.organization_id))}")
+    said.push("member budget: ${verdict(try gateway.svc_account.assert_member_within_budget(mut d, key.created_by, project.organization_id, is_free))}")
+    said.push("limits: ${verdict(try gateway.svc_account.assert_api_key_within_usage_limits(d, key, is_free))}")
+    said.push("project budget: ${verdict(try gateway.svc_account.assert_project_within_budget(mut d, project, key, is_free))}")
+
+    let organization = gateway.account.Organization {}
+    match move try gateway.svc_account.find_organization_by_id(mut d, project.organization_id) {
+        .Ok(.Some(found)) => organization = found,
+        .Ok(.None) => {},
+        .Err(_) => {
+            said.push("organization: unavailable")
+            return said
+        },
+    }
+    said.push(shown_organization(organization))
+    said.push("usable: ${verdict(try gateway.svc_account.assert_organization_usable(organization))}")
+
+    let wallet: Option<gateway.account.Wallet> = .None
+    let paid = try {
+        let payer = gateway.svc_account.apply_end_user_session(mut d, c, key, project, organization)?
+        project = payer.project.clone()
+        organization = payer.organization.clone()
+        wallet = payer.wallet.clone()
+        "ok"
+    } catch {
+        gateway.desk.Unavailable {} => "unavailable",
+        refusal => told(refusal),
+    }
+    let of_wallet = if wallet is .Some(w) { "${w.id} ${w.balance} ${w.mode} ${w.status}" } else { "-" }
+    said.push("session: $paid ${project.mode} ${organization.credits} ${organization.dev_plan} ${organization.chat_plan} ${organization.end_user_wallet_id ?? "-"} $of_wallet")
+
+    let id = text(node, "model") ?? ""
+    let provider = text(node, "provider") ?? ""
+    said.push("test wallet: ${verdict(try gateway.svc_account.assert_test_wallet_model_allowed(d, wallet, id))}")
+    said.push("coding plan: ${verdict(try gateway.svc_account.assert_no_coding_plan(organization, "Embeddings are"))}")
+    said.push("retention: ${if gateway.svc_account.retains(d, organization, key) { "retain" } else { "none" }}")
+
+    let wish = gateway.account.Wish {
+        model: id.clone(),
+        requested_provider: if provider.is_empty() { .None } else { .Some(provider.clone()) },
+        requested_alias: text(node, "alias"),
+        client_ip: c.client_ip.clone(),
+    }
+    let access = try { std.text.join(gateway.svc_account.assert_request_model_access(mut d, key, project.organization_id, organization, wish)?, " ") } catch {
+        gateway.desk.Unavailable {} => "unavailable",
+        refusal => told(refusal),
+    }
+    said.push("access: $access")
+
+    let choice = gateway.svc_account.Choice { provider: if provider.is_empty() { "openai" } else { provider.clone() }, model: id.clone(), requested: text(node, "requested") }
+    let compliance = try {
+        gateway.svc_account.assert_provider_compliant(mut d, organization, project.organization_id, key, choice)?
+        "ok"
+    } catch {
+        gateway.desk.Unavailable {} => "unavailable",
+        refusal => told(refusal),
+    }
+    said.push("compliance: $compliance")
+    let variant = match gateway.svc_account.get_licensed_organization_env_variant(d, organization) {
+        .Default => "-",
+        .Enterprise => "enterprise",
+        .Plans => "plans",
+    }
+    said.push("variant: $variant")
+    said
+}
+
+priv fn verdict(outcome: Result<(), gateway.auth.Refusal>) -> str { if outcome is .Err(refusal) { told(refusal) } else { "ok" } }
+
+priv fn find_key(mut d: gateway.desk.Desk, c: gateway.desk.Call) -> Option<gateway.account.Key> needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.desk.Unavailable } {
+    let token = gateway.svc_account.extract_api_token(c)?
+    gateway.svc_account.find_api_key_by_token(mut d, token)?
+}
+
+priv fn shown_key(key: gateway.account.Key) -> str {
+    let session = if key.session is .Some(s) {
+        "${s.id} ${s.wallet_id} ${s.end_customer_id} ${s.expires_at_ms ?? 0} ${s.wallet_status} ${s.end_customer_status} ${s.project_status} ${std.text.join(s.models.clone() ?? ["*"], ",")}"
+    } else {
+        "-"
+    }
+    "key: ${key.id} ${key.status} ${key.key_type} ${key.created_by} ${key.usage} ${key.usage_limit ?? "-"} ${key.period_usage} ${key.period_usage_limit ?? "-"} ${key.expires_at_ms ?? 0} ${key.end_customer_wallet_id ?? "-"} $session"
+}
+
+priv fn shown_organization(o: gateway.account.Organization) -> str {
+    let plans = "${o.dev_plan} ${o.dev_plan_credits_used}/${o.dev_plan_credits_limit} ${o.dev_plan_expires_at_ms ?? 0} ${o.dev_plan_premium_week_start_ms ?? 0} ${o.chat_plan} ${o.chat_plan_credits_used}/${o.chat_plan_credits_limit}"
+    "organization: ${o.id} ${o.name} ${o.status} ${o.kind} ${o.plan} ${o.credits} ${o.retention_level} $plans ${o.trust_tier_override ?? -1} ${o.created_at_ms} ${o.safety_identifier} ${o.content_filter_exempt}"
+}

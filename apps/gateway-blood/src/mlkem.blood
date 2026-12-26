@@ -1,0 +1,308 @@
+/// ML-KEM (FIPS 203), the receiving side: a key pair, and the secret in what somebody encapsulated to it. It is the half
+/// of the hybrid key exchanges of TLS that a quantum computer does not break. Nothing here branches on a secret, uses one
+/// as an index or divides one.
+namespace gateway.mlkem
+
+/// The parameter sets TLS uses.
+@derive(Copy, Eq)
+pub enum Size {
+    Kem768,
+    Kem1024,
+}
+
+/// The rank of the module.
+priv fn Size.k(size: Size) -> u64 { if size is .Kem768 { 3 } else { 4 } }
+
+/// How many bits of a coefficient the ciphertext keeps in its first part, and in its second.
+priv fn Size.kept(size: Size) -> (u64, u64) { if size is .Kem768 { (10, 4) } else { (11, 5) } }
+
+/// Bytes of a public key.
+pub fn Size.public_len(size: Size) -> u64 { 384 * size.k() + 32 }
+
+/// Bytes of what comes back.
+pub fn Size.cipher_len(size: Size) -> u64 {
+    let (du, dv) = size.kept()
+    32 * (du * size.k() + dv)
+}
+
+priv const Q: u32 = 3329
+
+/// `17 ^ bitrev7(i)` mod [[Q]].
+priv const ZETAS: [u32; 128] = [
+    1, 1729, 2580, 3289, 2642, 630, 1897, 848, 1062, 1919, 193, 797, 2786, 3260, 569, 1746,
+    296, 2447, 1339, 1476, 3046, 56, 2240, 1333, 1426, 2094, 535, 2882, 2393, 2879, 1974, 821,
+    289, 331, 3253, 1756, 1197, 2304, 2277, 2055, 650, 1977, 2513, 632, 2865, 33, 1320, 1915,
+    2319, 1435, 807, 452, 1438, 2868, 1534, 2402, 2647, 2617, 1481, 648, 2474, 3110, 1227, 910,
+    17, 2761, 583, 2649, 1637, 723, 2288, 1100, 1409, 2662, 3281, 233, 756, 2156, 3015, 3050,
+    1703, 1651, 2789, 1789, 1847, 952, 1461, 2687, 939, 2308, 2437, 2388, 733, 2337, 268, 641,
+    1584, 2298, 2037, 3220, 375, 2549, 2090, 1645, 1063, 319, 2773, 757, 2099, 561, 2466, 2594,
+    2804, 1092, 403, 1026, 1143, 2150, 2775, 886, 1722, 1212, 1874, 1029, 2110, 2935, 885, 2154,
+]
+
+/// 256 coefficients below [[Q]].
+priv struct Poly { c: [u32; 256] = [0; 256] }
+
+/// `x` divided by [[Q]], and the rest, for any `x` below 2^32.
+@overflow(wrap)
+@inline(always)
+priv fn split(x: u32) -> (u32, u32) {
+    let t = ((x.to_u64() * 330_282_857) >> 40).to_u32()
+    let r = x - t * Q
+    // 1 if the rest is still too large, which it is at most once.
+    let over = 1 - ((r - Q) >> 31)
+    (t + over, r - (Q & (0 - over)))
+}
+
+@inline(always)
+priv fn rest(x: u32) -> u32 {
+    let (_, r) = split(x)
+    r
+}
+
+@overflow(wrap)
+priv fn ntt(mut p: Poly) {
+    let k: u64 = 1
+    let len: u64 = 128
+    while len >= 2 {
+        let start: u64 = 0
+        while start < 256 {
+            let zeta = ZETAS[k]
+            k += 1
+            for j in start..(start + len) {
+                let t = rest(zeta * p.c[j + len])
+                p.c[j + len] = rest(p.c[j] + Q - t)
+                p.c[j] = rest(p.c[j] + t)
+            }
+            start += 2 * len
+        }
+        len >>= 1
+    }
+}
+
+@overflow(wrap)
+priv fn from_ntt(mut p: Poly) {
+    let k: u64 = 127
+    let len: u64 = 2
+    while len <= 128 {
+        let start: u64 = 0
+        while start < 256 {
+            let zeta = ZETAS[k]
+            k -= 1
+            for j in start..(start + len) {
+                let t = p.c[j]
+                p.c[j] = rest(t + p.c[j + len])
+                p.c[j + len] = rest(zeta * (p.c[j + len] + Q - t))
+            }
+            start += 2 * len
+        }
+        len <<= 1
+    }
+    for j in 0..256 { p.c[j] = rest(p.c[j] * 3303) }
+}
+
+/// Adds the product of `a` and `b`, both transformed, to `sum`.
+@overflow(wrap)
+priv fn add_product(mut sum: Poly, a: Poly, b: Poly) {
+    for i in 0..64 {
+        let zeta = ZETAS[64 + i]
+        for half in 0..2 {
+            let at = 4 * i + 2 * half
+            let gamma = if half == 0 { zeta } else { Q - zeta }
+            let high = rest(a.c[at + 1] * b.c[at + 1])
+            sum.c[at] = rest(sum.c[at] + a.c[at] * b.c[at] + high * gamma)
+            sum.c[at + 1] = rest(sum.c[at + 1] + a.c[at] * b.c[at + 1] + a.c[at + 1] * b.c[at])
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn add(mut sum: Poly, other: Poly) { for j in 0..256 { sum.c[j] = rest(sum.c[j] + other.c[j]) } }
+
+/// The entry of the public matrix that `rho` stands for in column `j` and row `i`. The matrix is public, so the number of
+/// tries may show.
+priv fn uniform(rho: [u8], j: u8, i: u8) -> Poly {
+    let out = Poly {}
+    let shake = std.crypto.Shake128.new()
+    shake.update(rho)
+    let place: [u8; 2] = [j, i]
+    shake.update(place)
+    let block: [u8; 168] = [0; 168]
+    let n: u64 = 0
+    while n < 256 {
+        shake.squeeze(mut block)
+        let at: u64 = 0
+        while at < 168 && n < 256 {
+            let three = std.bytes.load_u24_le(block, at)
+            at += 3
+            let low = three & 0xfff
+            let high = three >> 12
+            if low < Q {
+                out.c[n] = low
+                n += 1
+            }
+            if high < Q && n < 256 {
+                out.c[n] = high
+                n += 1
+            }
+        }
+    }
+    out
+}
+
+/// Small coefficients from `seed`, each the difference of two sums of two bits.
+@overflow(wrap)
+priv fn small(seed: [u8], n: u8) -> Poly {
+    let shake = std.crypto.Shake256.new()
+    shake.update(seed)
+    let which: [u8; 1] = [n]
+    shake.update(which)
+    let bytes: [u8; 128] = [0; 128]
+    shake.finish_into_wipe(mut bytes)
+    let out = Poly {}
+    for i in 0..128 {
+        let b = bytes[i].to_u32()
+        let pairs = (b & 0x55) + ((b >> 1) & 0x55)
+        out.c[2 * i] = rest(Q + (pairs & 3) - ((pairs >> 2) & 3))
+        out.c[2 * i + 1] = rest(Q + ((pairs >> 4) & 3) - ((pairs >> 6) & 3))
+    }
+    std.mem.volatile_zero(mut bytes)
+    out
+}
+
+/// Appends the coefficients with `bits` bits each. Below 12 bits they are rounded to that many first.
+@overflow(wrap)
+priv fn encode(p: Poly, bits: u64, mut out: std.bytes.Bytes) {
+    let held: u64 = 0
+    let n: u64 = 0
+    for j in 0..256 {
+        let x = p.c[j]
+        if bits < 12 {
+            let (rounded, _) = split((x << bits.to_u32()) + Q / 2)
+            x = rounded & ((1 << bits.to_u32()) - 1)
+        }
+        held |= x.to_u64() << n
+        n += bits
+        while n >= 8 {
+            out.push_byte(held.to_u8())
+            held >>= 8
+            n -= 8
+        }
+    }
+}
+
+/// Reads what [[encode]] wrote, from the front of `src`.
+@overflow(wrap)
+priv fn decode(src: [u8], bits: u64) -> Poly {
+    let out = Poly {}
+    let held: u64 = 0
+    let n: u64 = 0
+    let at: u64 = 0
+    let mask: u64 = (1 << bits) - 1
+    for j in 0..256 {
+        while n < bits {
+            held |= src[at].to_u64() << n
+            at += 1
+            n += 8
+        }
+        let x = (held & mask).to_u32()
+        held >>= bits
+        n -= bits
+        out.c[j] = if bits == 12 { rest(x) } else { (x * Q + (1 << (bits - 1).to_u32())) >> bits.to_u32() }
+    }
+    out
+}
+
+/// A key pair from 64 random bytes: the public key, and the secret one, which holds the public one too.
+pub fn pair(size: Size, seed: [u8]) -> (std.bytes.Bytes, std.bytes.Bytes) requires seed.len == 64 {
+    let k = size.k()
+    let hash = std.crypto.Sha3_512.new()
+    hash.update(seed[..32])
+    let rank: [u8; 1] = [k.to_u8()]
+    hash.update(rank)
+    let seeds: [u8; 64] = [0; 64]
+    hash.finish_into_wipe(mut seeds)
+    let secret: Vec<Poly> = []
+    for i in 0..k {
+        let s = small(seeds[32..], i.to_u8())
+        ntt(mut s)
+        secret.push(s)
+    }
+    let public = std.bytes.Bytes.with_capacity(size.public_len())
+    for i in 0..k {
+        let t = small(seeds[32..], (k + i).to_u8())
+        ntt(mut t)
+        for j in 0..k { add_product(mut t, uniform(seeds[..32], j.to_u8(), i.to_u8()), secret[j]) }
+        encode(t, 12, mut public)
+    }
+    public.push_bytes(seeds[..32])
+    let private = std.bytes.Bytes.with_capacity(768 * k + 96)
+    for s in secret { encode(s, 12, mut private) }
+    private.push_bytes(public)
+    private.push_bytes(std.crypto.sha3_256(public))
+    private.push_bytes(seed[32..])
+    std.mem.volatile_zero(mut seeds)
+    for s in mut secret { s = Poly {} }
+    (public, private)
+}
+
+/// The secret in `cipher`, or nothing if that does not have the right length. One that was not made with the public key
+/// gives a secret that nobody knows, as the standard wants it.
+pub fn open(size: Size, private: [u8], cipher: [u8]) -> Option<[u8; 32]> {
+    let k = size.k()
+    let (du, dv) = size.kept()
+    if cipher.len() != size.cipher_len() || private.len() != 768 * k + 96 { return .None }
+    let first = 32 * du
+    let noisy = Poly {}
+    for i in 0..k {
+        let u = decode(cipher[(i * first)..], du)
+        ntt(mut u)
+        add_product(mut noisy, decode(private[(384 * i)..], 12), u)
+    }
+    from_ntt(mut noisy)
+    let message = decode(cipher[(k * first)..], dv)
+    for j in 0..256 { message.c[j] = rest(message.c[j] + Q - noisy.c[j]) }
+    let plain = std.bytes.Bytes.with_capacity(64)
+    encode(message, 1, mut plain)
+    let public = private[(384 * k)..(768 * k + 32)]
+    plain.push_bytes(private[(768 * k + 32)..(768 * k + 64)])
+    let both: [u8; 64] = std.crypto.sha3_512(plain)
+    let again = std.bytes.Bytes.with_capacity(cipher.len())
+    seal(size, public, plain.view_of()[..32], both[32..], mut again)
+    let rejected = std.crypto.Shake256.new()
+    rejected.update(private[(768 * k + 64)..])
+    rejected.update(cipher)
+    let secret: [u8; 32] = [0; 32]
+    rejected.finish_into_wipe(mut secret)
+    let good: u8 = if std.crypto.ct_eq(again, cipher) { 1 } else { 0 }
+    for i in 0..32 { secret[i] = std.crypto.ct_select_u8(good, both[i], secret[i]) }
+    std.mem.volatile_zero(mut both)
+    plain.zeroize()
+    .Some(secret)
+}
+
+/// Encrypts the 32 bytes of `message` for `public` with the randomness `seed`.
+priv fn seal(size: Size, public: [u8], message: [u8], seed: [u8], mut out: std.bytes.Bytes) {
+    let k = size.k()
+    let (du, dv) = size.kept()
+    let rho = public[(384 * k)..]
+    let hidden: Vec<Poly> = []
+    for i in 0..k {
+        let y = small(seed, i.to_u8())
+        ntt(mut y)
+        hidden.push(y)
+    }
+    for i in 0..k {
+        let u = Poly {}
+        for j in 0..k { add_product(mut u, uniform(rho, i.to_u8(), j.to_u8()), hidden[j]) }
+        from_ntt(mut u)
+        add(mut u, small(seed, (k + i).to_u8()))
+        encode(u, du, mut out)
+    }
+    let v = Poly {}
+    for i in 0..k { add_product(mut v, decode(public[(384 * i)..], 12), hidden[i]) }
+    from_ntt(mut v)
+    add(mut v, small(seed, (2 * k).to_u8()))
+    add(mut v, decode(message, 1))
+    encode(v, dv, mut out)
+    for y in mut hidden { y = Poly {} }
+}

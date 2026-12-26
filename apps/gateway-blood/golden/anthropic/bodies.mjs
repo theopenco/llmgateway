@@ -10,7 +10,7 @@ import {
 	kindOf,
 	transportOf,
 } from "../../scripts/export/anthropic.mjs";
-import { randomRequest, refused, requests } from "./requests.mjs";
+import { randomRequest, requests } from "./requests.mjs";
 
 const root = new URL("../../../../", import.meta.url).href;
 const { models, expandAllProviderRegions } = await import(
@@ -252,10 +252,6 @@ function file(cases) {
 		clients: clients.texts(),
 		bodies: bodies.texts(),
 		cases: listed,
-		refused: refused.map(([name, request]) => ({
-			name,
-			client: JSON.stringify({ model: labelOf([...chosen][0]), ...request }),
-		})),
 	};
 }
 const write = (name, value) =>

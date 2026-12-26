@@ -1,0 +1,212 @@
+/// Replays `golden/search/loop.mjs`: whole conversations with models that search.
+namespace gateway.search_loop_tests
+
+priv const LOOP: str = "testdata/search-loop.json"
+
+priv struct Broken {}
+
+priv fn text(node: std.json.DocNode, key: str) -> str { if node.get(key) is .Some(found) { found.as_str() ?? "" } else { "" } }
+
+priv fn flag(node: std.json.DocNode, key: str) -> bool { if node.get(key) is .Some(found) { found.as_bool() ?? false } else { false } }
+
+priv fn number(node: std.json.DocNode, key: str) -> u64 { if node.get(key) is .Some(found) { (found.as_i64() ?? 0).to_u64() } else { 0 } }
+
+priv fn quoted(words: str) -> str {
+    let out = std.bytes.Bytes.new()
+    gateway.js.push_str(mut out, words)
+    gateway.value.settle(mut out, 0)
+    out.into_str_lossy()
+}
+
+/// What the recorded engine knows about a query.
+priv fn found_for(pages: std.json.DocNode, query: str) -> Option<gateway.web_search.Found> {
+    if query == "fail" { return .None }
+    let found = gateway.web_search.Found { queries: [query.clone()], pages: [] }
+    let .Some(list) = pages.get(query) else { return .Some(found) }
+    let items = list.elems()
+    while items.next(list) is .Some(item) {
+        let page = gateway.web_search.Page { url: text(item, "url") }
+        if item.get("title") is .Some(title) { page.title = title.as_str() }
+        if item.get("publishedDate") is .Some(date) { page.date = date.as_str() }
+        if item.get("highlights") is .Some(highlights) {
+            let words = highlights.elems()
+            while words.next(highlights) is .Some(line) { page.highlights.push(line.as_str() ?? "") }
+        }
+        found.pages.push(page)
+    }
+    .Some(found)
+}
+
+priv fn headers_of(answer: std.json.DocNode) -> Vec<gateway.desk.Header> {
+    // Every one of these answers has left its row, so that a refusal is passed on as it is.
+    let list: Vec<gateway.desk.Header> = [gateway.desk.Header { name: gateway.desk.LOGGED.clone(), value: "true" }]
+    let .Some(given) = answer.get("headers") else { return list }
+    let fields = given.fields()
+    while fields.next(given) is .Some(field) { list.push(gateway.desk.Header { name: field.key_str(), value: field.value.as_str() ?? "" }) }
+    list
+}
+
+/// All a client got and all that was asked for on the way, one thing in a line.
+priv fn replay(root: std.json.DocNode, case: std.json.DocNode, size: u64) -> str fails { Broken } {
+    let .Some(pages) = root.get("pages") else { fail Broken {} }
+    let .Some(said) = root.get("answers") else { fail Broken {} }
+    let .Some(answers) = case.get("answers") else { fail Broken {} }
+    let now_ms = if root.get("now") is .Some(now) { now.as_i64() ?? 0 } else { 0 }
+    let search = text(root, "searchFunction")
+    let tool = gateway.search.Tool { forced: flag(case, "forced") }
+    if case.get("most") is .Some(most) { tool.max_uses = most.as_f64() }
+    let place = text(case, "region")
+    let plan = gateway.search_loop.Plan {
+        provider: "first",
+        model: "m",
+        location: if place.is_empty() { .None } else { .Some(place) },
+        streamed: flag(case, "stream"),
+        tool,
+        can_force: flag(case, "canForce"),
+        engine: gateway.web_search.Engine { id: "exa", name: "Exa", price: "0.007", form: .Exa },
+        about: gateway.web_search.About { request_id: "r", organization_id: "o", trace: gateway.trace.Trace { id: "", is_sampled: false } },
+    }
+    let .Some(begun) = gateway.search_loop.State.new(text(case, "given"), plan) else { fail Broken {} }
+    let state = begun
+    let next: Option<gateway.search_loop.Next> = .Some(state.first())
+    let out = ""
+    let head: Option<gateway.surface.Head> = .None
+    let body = std.bytes.Bytes.new()
+    let asked: u64 = 0
+    while next is .Some(chat) {
+        let billed: u64 = if chat.round.bill is .Some(bill) { bill.count } else { 0 }
+        let sent = std.text.from_utf8_lossy(chat.body)
+        out.push("asked ${chat.number} ${chat.round.follows} $billed ${sent.replace(search, "<search>")}\n")
+        next = .None
+        let .Some(at) = answers.at(asked) else {
+            out.push("asked for more\n")
+            break
+        }
+        asked += 1
+        let .Some(answer) = said.at((at.as_i64() ?? 0).to_u64()) else { fail Broken {} }
+        let news: Vec<gateway.surface.News> = [.Head { status: number(answer, "status").to_u16(), headers: headers_of(answer) }]
+        let given = std.bytes.Bytes.new()
+        given.push_str(text(answer, "body"))
+        let bytes: [u8] = given
+        let from: u64 = 0
+        let is_over = false
+        let is_told = false
+        // The head, the body in pieces of `size`, and the end.
+        while !is_over && !is_told {
+            let step = gateway.surface.Out {}
+            if !news.is_empty() {
+                state.hear(news[0], mut step)
+                news = []
+            } else if from < bytes.len() {
+                let to = std.num.min(from + size, bytes.len())
+                state.hear(.Piece(bytes[from..to]), mut step)
+                from = to
+            } else {
+                is_told = true
+                state.hear(.Whole, mut step)
+            }
+            loop {
+                if step.head is .Some(begins) { head = .Some(begins.clone()) }
+                body.push_bytes(step.body)
+                if step.is_declined { out.push("declined\n") }
+                if step.is_over || step.is_declined { is_over = true }
+                if step.next is .Some(another) { next = .Some(another.clone()) }
+                let .Some(errand) = step.errand else { break }
+                let .Searches(jobs) = errand else { fail Broken {} }
+                let found: Vec<Option<gateway.web_search.Found>> = []
+                for job in jobs {
+                    out.push("searched ${quoted(job.queries[0])}\n")
+                    found.push(found_for(pages, job.queries[0]))
+                }
+                let after = gateway.surface.Out {}
+                state.hear(.Errand(.Searched { found, now_ms }), mut after)
+                step = after
+            }
+        }
+        if is_over { break }
+    }
+    if head is .Some(begins) { if !begins.is_stream { out.push("status ${begins.status} ${if begins.lines.contains("x-kind: ") { begins.lines[(begins.lines.find("x-kind: ") ?? 0)..] } else { "" }}\n") } }
+    out.push(std.text.from_utf8_lossy(body))
+    out
+}
+
+/// The same from what was recorded.
+priv fn recorded(case: std.json.DocNode) -> str fails { Broken } {
+    let out = ""
+    let .Some(asked) = case.get("asked") else { fail Broken {} }
+    let queries: Vec<str> = []
+    let all = text(case, "queries")
+    let list = std.json.Doc.parse_bytes(gateway.halves.mark(all)) catch { std.json.Bad { .. } => fail Broken {} }
+    let names = list.root().elems()
+    while names.next(list.root()) is .Some(name) { queries.push(name.as_str() ?? "") }
+    let chats = asked.elems()
+    let n: u64 = 0
+    while chats.next(asked) is .Some(chat) {
+        out.push("asked $n ${flag(chat, "follows")} ${number(chat, "billed")} ${text(chat, "body")}\n")
+        n += 1
+        // The recording does not say between which chats a query went out, the bodies do.
+        out.push("|")
+    }
+    for query in queries { out.push("searched ${quoted(query)}\n") }
+    if flag(case, "declined") { out.push("declined\n") }
+    if case.get("written") is .Some(written) {
+        let events = written.elems()
+        let id: u64 = 0
+        while events.next(written) is .Some(event) {
+            let line = event.as_str() ?? ""
+            let data = std.json.Doc.parse_bytes(gateway.halves.mark(line)) catch { std.json.Bad { .. } => fail Broken {} }
+            out.push("data: ")
+            for b in (data.root().as_str() ?? "").split("\n") { out.push(if out.ends_with("data: ") { "$b" } else { "\ndata: $b" }) }
+            out.push("\nid: $id\n\n")
+            id += 1
+        }
+    } else if case.get("status") is .Some(_) {
+        let kind = text(case, "kind")
+        out.push("status ${number(case, "status")} ${if kind.is_empty() { "" } else { "x-kind: $kind\r\n" }}\n${text(case, "answer")}")
+    }
+    out
+}
+
+/// Puts the searches behind the chats, as they are recorded.
+priv fn sorted(replayed: str) -> str {
+    let chats = ""
+    let searches = ""
+    let rest = ""
+    for line in replayed.split("\n") {
+        if line.starts_with("asked ") { chats.push("$line\n|") } else if line.starts_with("searched ") { searches.push("$line\n") } else { rest.push("$line\n") }
+    }
+    if !rest.is_empty() { rest = rest[..(rest.len() - 1)].clone() }
+    "$chats$searches$rest"
+}
+
+test "loops of searches go as in TypeScript" {
+    provide { std.sys.Host } {
+        let recording = gateway.halves.mark(std.sys.Fs.read(LOOP)?)
+        let doc = std.json.Doc.parse_bytes(recording)?
+        let root = doc.root()
+        let .Some(cases) = root.get("cases") else { fail Broken {} }
+        let wrong = ""
+        let checked: u64 = 0
+        let failed: u64 = 0
+        let items = cases.elems()
+        while items.next(cases) is .Some(case) {
+            let want = recorded(case)?
+            for size in [1_000_000u64, 7] {
+                checked += 1
+                let got = sorted(replay(root, case, size)?)
+                if got == want { continue }
+                failed += 1
+                if wrong.is_empty() {
+                    let at: u64 = 0
+                    while at < got.len() && at < want.len() && got.byte(at) == want.byte(at) { at += 1 }
+                    let from = if at > 40 { at - 40 } else { 0 }
+                    let shown = std.text.from_utf8_lossy(std.bytes.of_str(got)[from..std.num.min(at + 200, got.len())])
+                    let wanted = std.text.from_utf8_lossy(std.bytes.of_str(want)[from..std.num.min(at + 200, want.len())])
+                    wrong = "${text(case, "name")} in pieces of $size\n got: $shown\nwant: $wanted"
+                }
+            }
+        }
+        assert "$failed wrong of $checked: $wrong" == "0 wrong of $checked: "
+        assert checked > 150
+    }
+}

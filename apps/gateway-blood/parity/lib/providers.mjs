@@ -5,8 +5,19 @@ import { pathToFileURL } from "node:url";
 
 import { WORKTREE } from "./stack.mjs";
 
-const { models, providers, getModelAliases } = await import(
+export const {
+	models,
+	providers,
+	expandAllProviderRegions,
+	getModelAliases,
+	getSupportedServiceTiers,
+} = await import(
 	pathToFileURL(`${WORKTREE}/packages/models/dist/index.js`).href
+);
+
+/** What TypeScript says about models and plans. */
+export const shared = await import(
+	pathToFileURL(`${WORKTREE}/packages/shared/dist/index.js`).href
 );
 
 /** One key pair per run: both gateways sign with it and the harness checks what they signed. */
@@ -15,7 +26,7 @@ export const SERVICE_ACCOUNT_KEYS = generateKeyPairSync("rsa", {
 	publicKeyEncoding: { type: "spki", format: "pem" },
 	privateKeyEncoding: { type: "pkcs8", format: "pem" },
 });
-const SERVICE_ACCOUNT = JSON.stringify({
+export const SERVICE_ACCOUNT = JSON.stringify({
 	type: "service_account",
 	project_id: "parity-project",
 	private_key_id: "parity",
@@ -78,6 +89,27 @@ export const textRoutes = textModels.flatMap((model) =>
 		mapping,
 	})),
 );
+
+/** Every active text route with a processing tier: { provider, model, region, tiers }. */
+export const tierRoutes = textModels.flatMap((model) =>
+	expandAllProviderRegions(model.providers).flatMap(
+		({ providerId: provider, region }) => {
+			const tiers = getSupportedServiceTiers(model.id, provider, region).map(
+				({ id }) => id,
+			);
+			return tiers.length ? [{ provider, model, region, tiers }] : [];
+		},
+	),
+);
+
+/** Every active text route a provider serves in several regions: { provider, model, regions }. */
+export const regionalRoutes = textRoutes
+	.filter(({ mapping }) => mapping.regions?.length > 1)
+	.map(({ provider, model, mapping }) => ({
+		provider,
+		model,
+		regions: expandAllProviderRegions([mapping]).filter(({ region }) => region),
+	}));
 
 /** The model with the most providers. */
 export const MANY = textModels.reduce((most, model) =>

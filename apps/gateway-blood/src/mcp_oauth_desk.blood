@@ -1,0 +1,231 @@
+/// The OAuth endpoints of the MCP server on the desk: [[gateway.mcp_oauth]] with its records in Redis (`mcp/oauth.ts`).
+namespace gateway.mcp_oauth_desk
+
+@derive(Copy, Eq, Show)
+pub enum Endpoint { ServerMetadata, ResourceMetadata, Authorize, Token, Revoke, Register, Unregister }
+
+pub fn serve(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, endpoint: Endpoint)
+    needs { gateway.desk.Host }
+    fails { gateway.auth.Refusal, gateway.desk.Unavailable, gateway.desk.Left }
+{
+    match endpoint {
+        .ServerMetadata => gateway.desk.send_json(mut d, mut c, 200, gateway.mcp_oauth.server_metadata(base_url(c))),
+        .ResourceMetadata => gateway.desk.send_json(mut d, mut c, 200, gateway.mcp_oauth.resource_metadata(base_url(c))),
+        .Authorize => authorize(mut d, mut c)?,
+        .Token => {
+            let answer = token(mut d, mut c)?
+            say(mut d, mut c, answer)
+        },
+        .Revoke => {
+            if revoke(mut d, mut c)? is .Some(answer) { say(mut d, mut c, answer) } else { nothing(mut d, mut c, 200, "") }
+        },
+        .Register => {
+            let answer = register(mut d, mut c)?
+            say(mut d, mut c, answer)
+        },
+        .Unregister => {
+            if unregister(mut d, c)? { gateway.desk.send(mut d, mut c, 204, "", b"") } else { say(mut d, mut c, gateway.mcp_oauth.unknown_client()) }
+        },
+    }
+}
+
+/// `resolveRequestBaseUrl`.
+pub fn base_url(c: gateway.desk.Call) -> str { gateway.mcp_oauth.base_url(c.host, gateway.svc_account.header(c, "x-forwarded-proto") ?? "") }
+
+priv fn say(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, answer: gateway.mcp_oauth.Answer) needs { gateway.desk.Host } {
+    gateway.desk.send_json(mut d, mut c, answer.status.to_u16(), answer.body, "cache-control: no-store\r\n")
+}
+
+/// An answer without a body: `@hono/node-server` sends it in no pieces instead of saying how long it is.
+priv fn nothing(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, status: u16, lines: str) needs { gateway.desk.Host } {
+    gateway.desk.start(mut d, mut c, status, lines)
+    gateway.desk.finish(mut d, mut c)
+}
+
+/// `readRecord`: the record of a credential, whichever secret it was written under. `takes` makes sure that nobody else
+/// gets it.
+priv fn record(mut d: gateway.desk.Desk, kind: gateway.mcp_oauth.Kind, value: str, takes: bool = false) -> Option<Vec<u8>> needs { gateway.desk.Host } fails { gateway.desk.Unavailable } {
+    let command: str = if takes { "getdel" } else { "get" }
+    for key in gateway.mcp_oauth.state_keys(kind, value, d.cfg.hash_secrets) {
+        if gateway.desk.redis(mut d, [command.clone(), key.clone()])? is .Text(json) { return .Some(json.clone()) }
+    }
+    .None
+}
+
+/// Stores a record under the current secret.
+priv fn keep(mut d: gateway.desk.Desk, kind: gateway.mcp_oauth.Kind, value: str, json: [u8], seconds: u64) needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.desk.Unavailable } {
+    let keys = gateway.mcp_oauth.state_keys(kind, value, d.cfg.hash_secrets)
+    if keys.is_empty() { fail gateway.refuse.unexpected() }
+    let _ = gateway.desk.redis(mut d, ["set", keys[0].clone(), std.text.from_utf8_lossy(json), "EX", "$seconds"])?
+}
+
+/// Deletes a record, whichever secret it was written under.
+priv fn forget(mut d: gateway.desk.Desk, kind: gateway.mcp_oauth.Kind, value: str) needs { gateway.desk.Host } fails { gateway.desk.Unavailable } {
+    let command: Vec<str> = ["del"]
+    command.append_move(gateway.mcp_oauth.state_keys(kind, value, d.cfg.hash_secrets))
+    let _ = gateway.desk.redis(mut d, command)?
+}
+
+priv fn client_of(mut d: gateway.desk.Desk, id: str) -> Option<gateway.mcp_oauth.Client> needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.desk.Unavailable } {
+    let .Some(json) = record(mut d, .Client, id)? else { return .None }
+    .Some(intact(gateway.mcp_oauth.read_client(json))?)
+}
+
+/// A record that is not what was stored fails the request, as it fails its schema.
+priv fn intact<T>(move found: Option<T>) -> T fails { gateway.auth.Refusal } {
+    match move found {
+        .Some(it) => it,
+        .None => fail gateway.refuse.unexpected(),
+    }
+}
+
+/// `authenticateClient`: the id of the client and its API key, if it has shown its secret.
+priv fn authenticate(mut d: gateway.desk.Desk, c: gateway.desk.Call, params: Vec<(str, str)>) -> Option<(str, str)>
+    needs { gateway.desk.Host }
+    fails { gateway.auth.Refusal, gateway.desk.Unavailable }
+{
+    let .Some((id, secret)) = gateway.mcp_oauth.read_credentials(gateway.svc_account.header(c, "authorization") ?? "", params) else { return .None }
+    let .Some(client) = client_of(mut d, id)? else { return .None }
+    let .Some(api_key) = gateway.mcp_oauth.unseal(client.sealed, secret, d.cfg.hash_secrets) else { return .None }
+    if api_key.is_empty() { .None } else { .Some((id.clone(), api_key.clone())) }
+}
+
+/// `isUsableApiKeyRecord`: whether a key opens anything at all.
+pub fn is_usable(d: gateway.desk.Desk, key: gateway.account.Key) -> bool needs { gateway.desk.Host } {
+    key.status == "active" && !(key.key_type == "user" && key.expires_at_ms is .Some(at) && at <= gateway.desk.now_ms(d))
+}
+
+priv fn is_usable_key(mut d: gateway.desk.Desk, api_key: str) -> bool needs { gateway.desk.Host } fails { gateway.desk.Unavailable } {
+    let .Some(key) = gateway.svc_account.find_api_key_by_token(mut d, api_key)? else { return false }
+    is_usable(d, key)
+}
+
+/// `isMcpBearerTokenActive`: whether a credential still stands for this key, and the key can be used.
+pub fn is_active(mut d: gateway.desk.Desk, token: str, api_key: str) -> bool needs { gateway.desk.Host } fails { gateway.desk.Unavailable } {
+    let found = gateway.desk.bearer_key(mut d, token)? ?? ""
+    found == api_key && is_usable_key(mut d, api_key)?
+}
+
+priv fn authorize(mut d: gateway.desk.Desk, mut c: gateway.desk.Call) needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.desk.Unavailable } {
+    let id = gateway.url.query_param(c.query, "client_id") ?? ""
+    let uri = gateway.url.query_param(c.query, "redirect_uri") ?? ""
+    if id.is_empty() || uri.is_empty() {
+        say(mut d, mut c, gateway.mcp_oauth.missing_redirect())
+        return
+    }
+    // Nothing is sent to an address before it has been checked.
+    let .Some(client) = client_of(mut d, id)? else {
+        say(mut d, mut c, gateway.mcp_oauth.unregistered())
+        return
+    }
+    if !gateway.mcp_oauth.is_registered(uri, client) {
+        say(mut d, mut c, gateway.mcp_oauth.wrong_redirect())
+        return
+    }
+    let challenge = gateway.url.query_param(c.query, "code_challenge")
+    let code: Option<str> = .None
+    if gateway.mcp_oauth.is_proven(challenge, gateway.url.query_param(c.query, "code_challenge_method")) {
+        let made = gateway.mcp_oauth.new_credential("", mut d.entropy)
+        let kept = gateway.mcp_oauth.Code { client_id: id.clone(), challenge: challenge ?? "", redirect_uri: uri.clone() }
+        keep(mut d, .Code, made, kept.json(), gateway.mcp_oauth.CODE_SECONDS)?
+        code = .Some(made)
+    }
+    let place = gateway.mcp_oauth.redirect(uri, gateway.url.query_param(c.query, "state"), code)
+    nothing(mut d, mut c, 302, "location: $place\r\n")
+}
+
+/// `readParams`.
+priv fn params_of(mut d: gateway.desk.Desk, mut c: gateway.desk.Call) -> Vec<(str, str)> needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.desk.Left } {
+    let kind = gateway.svc_account.header(c, "content-type") ?? ""
+    if !kind.contains("application/x-www-form-urlencoded") && !kind.contains("application/json") { return [] }
+    gateway.mcp_oauth.read_params(kind, gateway.desk.body(mut d, mut c)?)
+}
+
+priv fn token(mut d: gateway.desk.Desk, mut c: gateway.desk.Call) -> gateway.mcp_oauth.Answer needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.desk.Unavailable, gateway.desk.Left } {
+    let params = params_of(mut d, mut c)?
+    let grant_type = match gateway.mcp_oauth.read_grant_type(params) {
+        .Wrong(answer) => return answer.clone(),
+        .Fine(found) => found,
+    }
+    let .Some((id, client_key)) = authenticate(mut d, c, params)? else { return gateway.mcp_oauth.unknown_client() }
+    let api_key = client_key.clone()
+    match grant_type {
+        .Client => {},
+        .Code => {
+            // It is used up, whether or not the exchange succeeds.
+            let .Some(json) = record(mut d, .Code, gateway.mcp_oauth.param(params, "code") ?? "", true)? else { return gateway.mcp_oauth.invalid_code() }
+            let code = intact(gateway.mcp_oauth.read_code(json))?
+            if !gateway.mcp_oauth.may_exchange(code, id, params) { return gateway.mcp_oauth.invalid_code() }
+        },
+        .Refresh => {
+            let given = gateway.mcp_oauth.param(params, "refresh_token") ?? ""
+            let .Some(json) = record(mut d, .Refresh, given, true)? else { return gateway.mcp_oauth.invalid_refresh() }
+            let kept = intact(gateway.mcp_oauth.read_grant(json))?
+            if kept.client_id != id { return gateway.mcp_oauth.invalid_refresh() }
+            api_key = gateway.mcp_oauth.unseal(kept.sealed, given, d.cfg.hash_secrets) ?? ""
+            if api_key.is_empty() { return gateway.mcp_oauth.invalid_refresh() }
+        },
+    }
+    if !is_usable_key(mut d, api_key)? { return gateway.mcp_oauth.inactive_grant() }
+    let access = grant(mut d, .Access, id, api_key)?
+    let refresh: Option<str> = .None
+    if !(grant_type is .Client) { refresh = .Some(grant(mut d, .Refresh, id, api_key)?) }
+    gateway.mcp_oauth.tokens(access, refresh)
+}
+
+/// A new token for the key of a client, stored.
+priv fn grant(mut d: gateway.desk.Desk, kind: gateway.mcp_oauth.Kind, id: str, api_key: str) -> str needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.desk.Unavailable } {
+    let is_access = kind is .Access
+    let made = gateway.mcp_oauth.new_credential(if is_access { gateway.mcp_oauth.ACCESS_PREFIX } else { gateway.mcp_oauth.REFRESH_PREFIX }, mut d.entropy)
+    let kept = gateway.mcp_oauth.Grant { client_id: id.clone(), sealed: sealed_key(mut d, api_key, made)? }
+    keep(mut d, kind, made, kept.json(), if is_access { gateway.mcp_oauth.ACCESS_SECONDS } else { gateway.mcp_oauth.REFRESH_SECONDS })?
+    made
+}
+
+priv fn sealed_key(mut d: gateway.desk.Desk, api_key: str, credential: str) -> str needs { gateway.desk.Host } fails { gateway.auth.Refusal } {
+    let nonce = gateway.mcp_oauth.new_nonce(mut d.entropy)
+    if d.cfg.hash_secrets.is_empty() { fail gateway.refuse.unexpected() }
+    intact(gateway.mcp_oauth.seal(api_key, credential, d.cfg.hash_secrets[0], nonce))?
+}
+
+/// What there is to refuse. A token that is gone already, or belongs to another client, is no error (RFC 7009).
+priv fn revoke(mut d: gateway.desk.Desk, mut c: gateway.desk.Call) -> Option<gateway.mcp_oauth.Answer> needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.desk.Unavailable, gateway.desk.Left } {
+    let params = params_of(mut d, mut c)?
+    let .Some((id, _)) = authenticate(mut d, c, params)? else { return .Some(gateway.mcp_oauth.unknown_client()) }
+    let .Some(given) = gateway.mcp_oauth.filled(params, "token") else { return .Some(gateway.mcp_oauth.missing_token()) }
+    let kinds: [gateway.mcp_oauth.Kind; 2] = [.Access, .Refresh]
+    for kind in kinds {
+        let .Some(json) = record(mut d, kind, given)? else { continue }
+        let kept = intact(gateway.mcp_oauth.read_grant(json))?
+        if kept.client_id == id { forget(mut d, kind, given)? }
+    }
+    .None
+}
+
+priv fn register(mut d: gateway.desk.Desk, mut c: gateway.desk.Call) -> gateway.mcp_oauth.Answer needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.desk.Unavailable, gateway.desk.Left } {
+    let .Some(asked) = gateway.mcp_oauth.read_registration(gateway.desk.body(mut d, mut c)?) else { return gateway.mcp_oauth.invalid_registration() }
+    let api_key = if asked.api_key is .Some(given) { given.clone() } else { bearer(c) ?? "" }
+    if api_key.is_empty() { return gateway.mcp_oauth.missing_key() }
+    let was_noted = false
+    gateway.unverified.assert_verified(mut d, api_key, c.path, mut was_noted)?
+    if !is_usable_key(mut d, api_key)? { return gateway.mcp_oauth.inactive_key() }
+    let id = gateway.mcp_oauth.new_credential(gateway.mcp_oauth.CLIENT_PREFIX, mut d.entropy)
+    let secret = gateway.mcp_oauth.new_credential(gateway.mcp_oauth.SECRET_PREFIX, mut d.entropy)
+    let client = gateway.mcp_oauth.Client { name: asked.name.clone(), redirect_uris: asked.redirect_uris.clone(), sealed: sealed_key(mut d, api_key, secret)? }
+    keep(mut d, .Client, id, client.json(), gateway.mcp_oauth.CLIENT_SECONDS)?
+    gateway.mcp_oauth.registered(id, secret, client, gateway.desk.now_ms(d))
+}
+
+priv fn bearer(c: gateway.desk.Call) -> Option<str> {
+    let .Some(header) = gateway.svc_account.header(c, "authorization") else { return .None }
+    gateway.auth.token_from(.Some(std.bytes.of_str(header)), .None)
+}
+
+/// Whether the client that has shown its credentials is the one in the path, and is gone now. Its tokens end with it,
+/// because each use looks it up.
+priv fn unregister(mut d: gateway.desk.Desk, c: gateway.desk.Call) -> bool needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.desk.Unavailable } {
+    let .Some((id, _)) = gateway.mcp_oauth.read_credentials(gateway.svc_account.header(c, "authorization") ?? "", []) else { return false }
+    if c.path != "/oauth/register/$id" || authenticate(mut d, c, [])? is .None { return false }
+    forget(mut d, .Client, id)?
+    true
+}

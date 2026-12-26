@@ -7,6 +7,9 @@
  */
 import { isDeepStrictEqual } from "node:util";
 
+import { renamesDeveloper } from "./roles.mjs";
+import { resolved } from "./uncovered.mjs";
+
 const importPackage = async (path) =>
 	await import(new URL(`../../../../packages/${path}`, import.meta.url).href);
 const importTool = async (name) =>
@@ -23,8 +26,9 @@ const {
 	...(await importPackage("actions/dist/provider-api-format.js")),
 	...(await importPackage("actions/dist/prepare-request-body.js")),
 };
-const { REASONING_EFFORTS, models, usesEncryptedReasoning } =
-	await importPackage("models/dist/index.js");
+const { REASONING_EFFORTS, usesEncryptedReasoning } = await importPackage(
+	"models/dist/index.js",
+);
 const { extractToolCalls } = await importTool("extract-tool-calls");
 const { parseProviderResponse } = await importTool("parse-provider-response");
 const { transformStreamingToOpenai } = await importTool(
@@ -64,7 +68,10 @@ const KNOWN_PROPERTIES = new Set([
 	"parallelToolCalls",
 	"jsonOutput",
 	"jsonOutputSchema",
-	"webSearch",
+	...["webSearch", "webSearchFormat", "webSearchForcedOnly"],
+	...["encryptedReasoning", "decisions"],
+	// Found by roles.mjs.
+	"supportsDeveloperRole",
 	"webSearchPrice",
 	"reasoning",
 	"reasoningEfforts",
@@ -83,7 +90,25 @@ const KNOWN_PROPERTIES = new Set([
 	"deactivatedAt",
 	"test",
 	"quantization",
+	// Read by the exporter itself.
+	"supportsAssistantPrefill",
+	// Judged by prices.mjs.
+	...["cacheReadInputPrice", "imageInputPrice", "contentFilterPrice"],
+	// Judged by options.mjs.
+	...["supportsN", "supportsNStreaming", "maxN", "serviceTierRegions"],
+	// Of models that draw. `drawingTraits` finds what they change here.
+	...["svgOutput", "svgOnly", "imageGenerations", "perImagePrice"],
+	...["supportsCustomImageSize", "supportedImageSizes", "supportsImageEdit"],
+	...["supportedImageQualities", "supportsTransparentBackground"],
+	"maxImagesPerRequest",
 ]);
+
+/** The provider TypeScript shapes requests for. */
+const transportOf = (mapping) =>
+	getProviderApiTransport(
+		mapping.providerId,
+		getRequestApiFormat(mapping, false),
+	);
 
 const CACHE_MODES = ["auto", "passthrough", "off"];
 const CACHE_RETENTIONS = ["in_memory", "24h"];
@@ -160,7 +185,8 @@ const CONVERSATIONS = [
 	],
 ];
 
-async function send(model, mapping, request = {}) {
+/** The body TypeScript builds for a request, which can hold any field of a chat. */
+export async function send(model, mapping, request = {}) {
 	return await prepareRequestBody(
 		getProviderApiTransport(
 			mapping.providerId,
@@ -185,9 +211,9 @@ async function send(model, mapping, request = {}) {
 		undefined, // maxImageSizeMB
 		undefined, // userPlan
 		undefined, // sensitive_word_check
-		undefined, // image_config
+		request.image_config,
 		undefined, // effort
-		false, // imageGenerations
+		mapping.imageGenerations === true,
 		undefined, // webSearchTool
 		undefined, // reasoning_max_tokens
 		true, // useResponsesApi
@@ -195,13 +221,13 @@ async function send(model, mapping, request = {}) {
 		request.prompt_cache_retention,
 		request.cacheMode ?? "auto",
 		undefined, // n
-		undefined, // service_tier
+		request.service_tier,
 		request.verbosity,
 		undefined, // prompt_cache_options
 		undefined, // session_id
 		request.reasoning_context,
 		request.safety_identifier,
-		mapping,
+		resolved(mapping),
 		undefined, // reasoning_mode
 		"5m", // providerCacheAutoTtl
 		request.parallel_tool_calls,
@@ -227,10 +253,7 @@ const CALL_ADDED = {
 
 /** How the answers of a mapping's provider are read. */
 function answerTraits(mapping) {
-	const transport = getProviderApiTransport(
-		mapping.providerId,
-		getRequestApiFormat(mapping, false),
-	);
+	const transport = transportOf(mapping);
 	const transform = (event) =>
 		transformStreamingToOpenai(transport, "probe", structuredClone(event), []);
 	const answer = parseProviderResponse(transport, "probe", {
@@ -240,6 +263,11 @@ function answerTraits(mapping) {
 			{ type: "message", content: [{ type: "output_text", text: "a" }] },
 		],
 		usage: { input_tokens: 3, output_tokens: 2, total_tokens: 5 },
+	});
+	const pooled = parseProviderResponse(transport, "probe", {
+		status: "completed",
+		output: [],
+		usage: { input_tokens_details: { orchestration_input_tokens: 4 } },
 	});
 	const isRead =
 		answer.content === "a" &&
@@ -262,6 +290,7 @@ function answerTraits(mapping) {
 		// chat.ts reads the tier an answer names for these two alone, and only shows OpenAI's.
 		readsServiceTier: ["openai", "azure"].includes(mapping.providerId),
 		showsServiceTier: mapping.providerId === "openai",
+		addsOrchestration: pooled.promptTokens === 4 || undefined,
 	};
 }
 
@@ -320,6 +349,7 @@ async function requestTraits(model, mapping) {
 		}
 	}
 	return {
+		...(await drawingTraits(model, mapping)),
 		modelPrefix: plain.model.slice(0, -mapping.externalId.length),
 		defaultEffort: plain.reasoning.effort,
 		efforts,
@@ -339,6 +369,7 @@ async function requestTraits(model, mapping) {
 		fixedTemperature: plain.temperature,
 		minOutputTokens: full.max_output_tokens,
 		sendsVerbosity: full.text?.verbosity !== undefined,
+		replaysText: await replaysText(model, mapping),
 	};
 }
 
@@ -346,8 +377,21 @@ async function requestTraits(model, mapping) {
 function bodyOf(traits, mapping, request, input, derivedKey) {
 	const mode = request.cacheMode ?? "auto";
 	const requested = traits.efforts[request.reasoning_effort];
-	const effort =
-		(requested === undefined ? traits.defaultEffort : requested) || undefined;
+	const { image_size: size, image_quality: quality } =
+		request.image_config ?? {};
+	const effort = (requested ?? traits.defaultEffort) || undefined;
+	const drawnWith =
+		!requested && traits.qualities?.includes(quality)
+			? { effort: quality }
+			: undefined;
+	const functions = request.tools?.map(({ function: tool }) => ({
+		type: "function",
+		name: tool.name,
+		description: tool.description,
+		parameters: tool.parameters ?? { type: "object", properties: {} },
+		strict: tool.strict ?? traits.strictByDefault,
+	}));
+	const drawing = traits.drawnSizes && { type: "image_generation", size };
 	const format = request.response_format;
 	const textFormat =
 		format?.type === "json_schema"
@@ -367,9 +411,10 @@ function bodyOf(traits, mapping, request, input, derivedKey) {
 		model: `${traits.modelPrefix}${mapping.externalId}`,
 		input,
 		reasoning: {
-			effort,
+			...(!drawnWith && { effort }),
 			summary: traits.summary,
 			context: traits.sendsContext ? request.reasoning_context : undefined,
+			...drawnWith,
 		},
 		store: traits.storesNothing ? false : undefined,
 		include: traits.asksForEncryptedReasoning
@@ -394,13 +439,7 @@ function bodyOf(traits, mapping, request, input, derivedKey) {
 			? request.safety_identifier
 			: undefined,
 		stream: request.stream ? true : undefined,
-		tools: request.tools?.map(({ function: tool }) => ({
-			type: "function",
-			name: tool.name,
-			description: tool.description,
-			parameters: tool.parameters ?? { type: "object", properties: {} },
-			strict: tool.strict ?? traits.strictByDefault,
-		})),
+		tools: drawing ? [...(functions ?? []), drawing] : functions,
 		tool_choice:
 			choice === undefined
 				? undefined
@@ -457,6 +496,7 @@ const REQUESTS = [
 	})),
 	{ tools: TOOLS, parallel_tool_calls: true, temperature: 0, max_tokens: 3 },
 	{ response_format: { type: "text" }, verbosity: "high" },
+	{ image_config: { image_size: "1024x1024", image_quality: "high" } },
 	{ response_format: { type: "json_object" } },
 	{ response_format: SCHEMA_FORMAT, verbosity: "medium" },
 	{
@@ -471,13 +511,23 @@ const REQUESTS = [
 const knownInputs = new Map();
 
 async function writesTheSame(model, mapping, traits) {
-	for (const request of REQUESTS) {
+	const renames = await renamesDeveloper(mapping, (one, messages) =>
+		send(model, one, { messages }),
+	);
+	for (const request of [...REQUESTS, ...drawingRequests(traits)]) {
 		if (request.reasoning_effort in traits.refusedEfforts) {
 			continue;
 		}
 		const real = await send(model, mapping, request);
 		const input = JSON.stringify(real.input);
-		const messages = JSON.stringify(request.messages);
+		const messages = JSON.stringify([
+			request.messages,
+			traits.drawsInText && request.image_config,
+			traits.drawsInText,
+			traits.replaysText,
+			renames,
+			model.supportsSystemRole,
+		]);
 		if (!knownInputs.has(messages)) {
 			knownInputs.set(messages, input);
 		}
@@ -501,8 +551,9 @@ async function writesTheSame(model, mapping, traits) {
 
 export async function describe(model, mapping) {
 	if (
-		mapping.reasoning !== true ||
-		mapping.streaming !== true ||
+		// Over the API of another provider TypeScript does not even look at the rest.
+		(mapping.providerId === "vertex-openai" ||
+			transportOf(mapping) === mapping.providerId) &&
 		Object.entries(mapping).some(
 			([key, value]) => value !== undefined && !KNOWN_PROPERTIES.has(key),
 		)
@@ -518,12 +569,118 @@ export async function describe(model, mapping) {
 		...traits,
 		...answers,
 		// Whether answers bind a conversation to the credential that gave them.
-		bindsReasoning: (
-			models.find(({ id }) => id === model.id)?.providers ?? [mapping]
-		).some(
+		bindsReasoning: model.providers.some(
 			(other) =>
 				other.providerId === mapping.providerId &&
 				usesEncryptedReasoning(other),
 		),
+	};
+}
+/** What a model that draws changes about its bodies, and what it refuses. */
+async function drawingTraits(model, mapping) {
+	// Every model there reads and writes drawings in its text, whatever is said of it.
+	const drawsInText = transportOf(mapping) === "quiver" || undefined;
+	if (!drawsInText && !model.output?.includes("image")) {
+		return {};
+	}
+	const plain = await send(model, mapping);
+	const qualities = [];
+	for (const image_quality of REASONING_EFFORTS) {
+		const body = await send(model, mapping, {
+			image_config: { image_quality },
+		});
+		if (body.reasoning.effort !== plain.reasoning.effort) {
+			qualities.push(image_quality);
+		}
+	}
+	if (!plain.tools?.some(({ type }) => type === "image_generation")) {
+		return { drawsInText, qualities };
+	}
+	const drawnSizes = [];
+	for (const image_size of mapping.supportedImageSizes ?? []) {
+		const body = await send(model, mapping, { image_config: { image_size } });
+		if (body.tools.at(-1).size === image_size) {
+			drawnSizes.push(image_size);
+		}
+	}
+	const unknown = "0x0";
+	const sizeRefusal = await send(model, mapping, {
+		image_config: { image_size: unknown },
+	}).then(
+		() => undefined,
+		({ message }) => message.split(unknown),
+	);
+	return { qualities, drawnSizes, sizeRefusal };
+}
+
+const DRAWN = [
+	{
+		role: "user",
+		content: [
+			{ type: "text", text: "a" },
+			{
+				type: "image_url",
+				image_url: { url: "data:image/svg+xml;base64,PHN2Zy8+" },
+			},
+		],
+	},
+];
+/** What only a model that draws is asked for. */
+const drawingRequests = ({ drawsInText, drawnSizes = [] }) => [
+	...drawnSizes.map((image_size) => ({ image_config: { image_size } })),
+	...(drawsInText
+		? REASONING_EFFORTS.flatMap((image_quality) => [
+				{
+					messages: DRAWN,
+					image_config: { image_quality, aspect_ratio: "16:9" },
+				},
+				{ reasoning_effort: "none", image_config: { image_quality } },
+				{ reasoning_effort: "low", image_config: { image_quality } },
+			])
+		: []),
+];
+
+const REPLAYED = [
+	USER[0],
+	{
+		role: "assistant",
+		content: null,
+		reasoning: "r",
+		tool_calls: [probeCall("1")],
+	},
+	{ role: "tool", content: "r", tool_call_id: "1" },
+];
+/** Whether what a turn with calls thought goes back as plain text when no sealed reasoning does. */
+async function replaysText(model, mapping) {
+	const { input } = await send(model, mapping, { messages: REPLAYED });
+	return (
+		input.some(({ content }) => content?.[0]?.type === "reasoning_text") ||
+		undefined
+	);
+}
+
+/** What a body goes by in the name of the model alone, for `scripts/export/stems.mjs`. */
+export async function nuancesOf(model, mapping) {
+	const plain = await send(model, mapping);
+	const cacheRetentions = [];
+	for (const prompt_cache_retention of CACHE_RETENTIONS) {
+		const body = await send(model, mapping, { prompt_cache_retention });
+		if (body.prompt_cache_retention !== undefined) {
+			cacheRetentions.push(prompt_cache_retention);
+		}
+	}
+	const explicitCacheModes = [];
+	for (const cacheMode of CACHE_MODES) {
+		const body = await send(model, mapping, { cacheMode });
+		if (body.prompt_cache_options !== undefined) {
+			explicitCacheModes.push(cacheMode);
+		}
+	}
+	return {
+		fixedTemperature: plain.temperature,
+		defaultEffort: plain.reasoning.effort,
+		cacheRetentions,
+		explicitCacheModes,
+		replaysText: await replaysText(model, mapping),
 	};
 }

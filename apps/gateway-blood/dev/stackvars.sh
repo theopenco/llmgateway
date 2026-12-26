@@ -1,6 +1,7 @@
 # Where the isolated stack lives. Nothing here touches the default ports.
-export WT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
-export BENCH_ROOT="$WT/.context/blood"
+# In a checkout with this package only, PARITY_WORKTREE names the one with the built TypeScript.
+export WT="${PARITY_WORKTREE:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)}"
+export BENCH_ROOT="${PARITY_SCRATCH:-$WT/.context/blood}"
 export PGPORT_BENCH=6332
 export REDIS_HOST=127.0.0.1
 export REDIS_PORT=15379

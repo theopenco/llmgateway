@@ -5,22 +5,33 @@ namespace gateway.anthropic
 // A whole answer
 // ---------------------------------------------------------------------------
 
-/// Reads the 2xx answer of a request that did not ask for a stream.
-pub fn read(body: [u8], route: gateway.types.Route, now_ms: i64) -> gateway.completion.Reply fails { gateway.completion.Fault } {
+/// Reads the 2xx answer of a request that did not ask for a stream. `/v1/messages` gets the blocks and citations as
+/// Anthropic sent them, because it answers in the same format.
+pub fn read(body: [u8], route: gateway.types.Route, now_ms: i64, caller: gateway.types.Caller = .Client) -> gateway.completion.Reply fails { gateway.completion.Fault } {
     let .Some(traits) = route.mapping.anthropic else { fail .Unsupported }
     let doc = std.json.Doc.parse_bytes_with(body, gateway.completion.STRICT) catch { std.json.Bad { .. } => fail .Malformed }
     let root = doc.root()
     if !root.is_object() { fail .Malformed }
     if gateway.completion.is_truthy(root.get("error")) { return gateway.completion.read_blocked(body, root, route.mapping.answers ?? route.traits, now_ms)? }
     if root.get("choices") is .Some(_) || root.get("usageMetadata") is .Some(_) { fail .Unsupported }
-    if root.get("safeguard_results") is .Some(results) && results.is_array() && results.len() > 0 { fail .Unsupported }
+    let shows_all = caller is .Messages
     let answer = Answer {
         content: std.bytes.Bytes.with_capacity(body.len())
         thinking: std.bytes.Bytes.new()
         calls: std.bytes.Bytes.new()
         details: std.bytes.Bytes.new()
+        sources: std.bytes.Bytes.new()
+        citations: std.bytes.Bytes.new()
+        native: std.bytes.Bytes.new()
+        whole: std.bytes.Bytes.new()
     }
-    if gateway.completion.present(root, "content") is .Some(blocks) { read_blocks(mut answer, blocks, traits.signer)? }
+    if gateway.completion.present(root, "content") is .Some(blocks) {
+        read_blocks(mut answer, blocks, traits.signer)?
+        if answer.has_server_tools { read_native(mut answer, blocks, shows_all) }
+        if shows_all && (answer.native.len() > 0 || answer.has_citations) { copy_blocks(mut answer.whole, blocks, traits.signer) }
+    }
+    // Some hosts say what they billed, which can be less than what they show.
+    if gateway.search.billed_uses(root.get("usage"), route.mapping.search.reports_all) is .Some(billed) { answer.searches = billed }
     let reason: Option<str> = .None
     if gateway.completion.present(root, "stop_reason") is .Some(node) {
         reason = node.as_str()
@@ -45,17 +56,30 @@ pub fn read(body: [u8], route: gateway.types.Route, now_ms: i64) -> gateway.comp
         json.push_str(",\"tool_calls\":")
         json.push_bytes(answer.calls)
     }
+    if answer.sources.len() + answer.citations.len() > 0 {
+        json.push_str(",\"annotations\":[")
+        json.push_bytes(answer.sources)
+        if answer.sources.len() > 0 && answer.citations.len() > 0 { json.push_byte(',') }
+        json.push_bytes(answer.citations)
+        json.push_byte(']')
+    }
     if answer.details.len() > 0 {
         json.push_str(",\"reasoning_details\":")
         json.push_bytes(answer.details)
         json.push_byte(']')
     }
+    push_blocks(mut json, answer.native)
+    if answer.whole.len() > 0 {
+        json.push_str(",\"anthropic_content\":")
+        json.push_bytes(answer.whole)
+    }
+    push_verdicts(mut json, root.get("safeguard_results"))
     json.push_str("},\"finish_reason\":\"")
     json.push_str(client_reason(reason, answer.calls.len() > 0))
     // `gateway.completion.push` fills both in.
     json.push_str("\"}],\"usage\":null,\"metadata\":null}")
     let calls: Option<str> = if answer.calls.len() > 0 { .Some(answer.calls.into_str_lossy()) } else { .None }
-    gateway.completion.Reply.translated(
+    let reply = gateway.completion.Reply.translated(
         move json,
         if answer.content.len() > 0 { .Some(answer.content.into_str_lossy()) } else { .None },
         .Some(answer.thinking.into_str_lossy()),
@@ -64,6 +88,8 @@ pub fn read(body: [u8], route: gateway.types.Route, now_ms: i64) -> gateway.comp
         move usage,
         gateway.js.utf16_len(body),
     )
+    reply.web_searches = answer.searches
+    reply
 }
 
 /// The client's name for a stop reason (`mapFinishReasonToOpenai`).
@@ -84,6 +110,18 @@ priv struct Answer {
     thinking: std.bytes.Bytes,
     calls: std.bytes.Bytes,
     details: std.bytes.Bytes,
+    /// What searches found and what the text cites, as lists without brackets.
+    sources: std.bytes.Bytes,
+    citations: std.bytes.Bytes,
+    /// Searches that brought pages. Those that failed are not billed.
+    searches: u64 = 0,
+    has_server_tools: bool = false,
+    /// Whether a text says what it cites, if only that it cites nothing.
+    has_citations: bool = false,
+    /// The blocks of tools that ran at the provider, which a client sends back on the next turn.
+    native: std.bytes.Bytes,
+    /// All blocks as they came, as a whole list.
+    whole: std.bytes.Bytes,
 }
 
 priv fn read_blocks(mut answer: Answer, blocks: std.json.DocNode, signer: str) fails { gateway.completion.Fault } {
@@ -94,7 +132,13 @@ priv fn read_blocks(mut answer: Answer, blocks: std.json.DocNode, signer: str) f
         if !block.is_object() { fail .Unsupported }
         let kind = if block.get("type") is .Some(node) { node.as_str_bytes() ?? b"" } else { b"" }
         if std.bytes.eq(kind, b"text") {
-            if gateway.completion.present(block, "citations") is .Some(list) && list.is_array() && list.len() > 0 { fail .Unsupported }
+            if block.get("citations") is .Some(list) && list.is_array() {
+                answer.has_citations = true
+                let quotes = list.elems()
+                while quotes.next(list) is .Some(quote) {
+                    if quote.is_null() { fail .Unsupported }
+                    gateway.search.push_source(mut answer.citations, quote.get("url"), quote.get("title"), quote.get("start_char_index"), quote.get("end_char_index")) }
+            }
             append_text(mut answer.content, block, "text")?
         } else if std.bytes.eq(kind, b"thinking") {
             append_text(mut answer.thinking, block, "thinking")?
@@ -111,15 +155,99 @@ priv fn read_blocks(mut answer: Answer, blocks: std.json.DocNode, signer: str) f
             answer.calls.push_byte(if answer.calls.len() == 0 { '[' } else { ',' })
             push_call(mut answer.calls, block)
         } else if is_server_tool(kind) {
-            fail .Unsupported
+            answer.has_server_tools = true
+            if has_null(block.get("content")) { fail .Unsupported }
+            if push_sources(mut answer.sources, block) { answer.searches += 1 }
         }
         index += 1
     }
 }
 
-/// Blocks of tools that run at Anthropic, which only requests TypeScript serves can bring about.
+/// Whether a list has nothing where an object belongs.
+pub fn has_null(list: Option<std.json.DocNode>) -> bool {
+    let .Some(node) = list else { return false }
+    if !node.is_array() { return false }
+    let items = node.elems()
+    while items.next(node) is .Some(item) { if item.is_null() { return true } }
+    false
+}
+
+/// Blocks of tools that run at the provider.
 priv fn is_server_tool(kind: [u8]) -> bool {
-    std.bytes.eq(kind, b"server_tool_use") || std.bytes.ends_with(kind, b"_tool_result")
+    std.bytes.eq(kind, b"server_tool_use") || (std.bytes.ends_with(kind, b"_tool_result") && !std.bytes.eq(kind, b"tool_result"))
+}
+
+/// Appends the pages in the result of a web search, and answers whether it is one that brought any list of them.
+priv fn push_sources(mut out: std.bytes.Bytes, block: std.json.DocNode) -> bool {
+    if text_at(block, "type") != "web_search_tool_result" { return false }
+    let .Some(pages) = block.get("content") else { return false }
+    if !pages.is_array() { return false }
+    let items = pages.elems()
+    while items.next(pages) is .Some(page) { if text_at(page, "type") == "web_search_result" { gateway.search.push_source(mut out, page.get("url"), page.get("title")) } }
+    true
+}
+
+priv const FINDER: str = "tool_search_tool"
+
+/// Whether the gateway sends calls of a tool back to the provider (`isForwardedServerToolName`).
+priv fn is_forwarded(name: str) -> bool { name == "web_search" || name == "web_fetch" || name.starts_with(FINDER) }
+
+/// Whether a block belongs to the tool search, which clients of chat completions get as it is. What a web search found
+/// reaches them as citations.
+priv fn is_finder(block: std.json.DocNode) -> bool {
+    let kind = text_at(block, "type")
+    kind == "tool_search_tool_result" || (kind == "server_tool_use" && text_at(block, "name").starts_with(FINDER))
+}
+
+/// Copies the calls and results of tools that ran at the provider, a result only with its call: those of the tool search,
+/// or all of them (`pairedServerToolBlocks`).
+priv fn read_native(mut answer: Answer, blocks: std.json.DocNode, all: bool) {
+    let calls: Vec<str> = []
+    let each = blocks.elems()
+    while each.next(blocks) is .Some(block) { if text_at(block, "type") == "server_tool_use" && is_forwarded(text_at(block, "name")) { calls.push(text_at(block, "id")) } }
+    let items = blocks.elems()
+    while items.next(blocks) is .Some(block) {
+        if !(if all { is_server_tool(std.bytes.of_str(text_at(block, "type"))) } else { is_finder(block) }) { continue }
+        let id = text_at(block, if text_at(block, "type") == "server_tool_use" { "id" } else { "tool_use_id" })
+        if !calls.contains(id) { continue }
+        if answer.native.len() > 0 { answer.native.push_byte(',') }
+        gateway.completion.push_value(mut answer.native, block)
+    }
+}
+
+/// Copies all blocks as they are, but for the signatures of thinking: those are sealed for whoever made them.
+priv fn copy_blocks(mut out: std.bytes.Bytes, blocks: std.json.DocNode, signer: str) {
+    let items = blocks.elems()
+    out.push_byte('[')
+    let is_first_block = true
+    while items.next(blocks) is .Some(block) {
+        if !is_first_block { out.push_byte(',') }
+        is_first_block = false
+        let kind = text_at(block, "type")
+        let sealed: str = if kind == "thinking" { "signature" } else if kind == "redacted_thinking" { "data" } else { "" }
+        let is_sealed = if !sealed.is_empty() && block.get(sealed) is .Some(node) { node.is_str() } else { false }
+        if !is_sealed {
+            gateway.completion.push_value(mut out, block)
+            continue
+        }
+        out.push_byte('{')
+        let first = true
+        let fields = block.fields()
+        while fields.next(block) is .Some(field) {
+            gateway.completion.push_key(mut out, field.key(), mut first)
+            if field.key_eq(sealed) { push_sealed(mut out, signer, field.value.as_str_bytes() ?? b"") } else { gateway.completion.push_value(mut out, field.value) }
+        }
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+}
+
+/// Appends what Anthropic's own safeguards found, unless that is nothing.
+pub fn push_verdicts(mut json: std.bytes.Bytes, results: Option<std.json.DocNode>) {
+    let .Some(list) = results else { return }
+    if !list.is_array() || list.len() == 0 { return }
+    json.push_str(",\"anthropic_safeguard_results\":")
+    gateway.completion.push_value(mut json, list)
 }
 
 priv fn append_text(mut to: std.bytes.Bytes, block: std.json.DocNode, key: str) fails { gateway.completion.Fault } {
@@ -216,8 +344,24 @@ pub struct State {
     /// Thinking whose signature has not come yet.
     pub thoughts: Vec<OpenThought> = [],
     pub calls: Vec<OpenCall> = [],
+    /// Content blocks that call a tool of the provider's own, and those calls that can be sent back later.
+    pub uses: Vec<u64> = [],
+    pub server_calls: Vec<ServerCall> = [],
     /// Whether the client got a finish reason.
     pub sent_reason: bool = false,
+    /// Whether the stream is for `/v1/messages`, which answers in the same format and so gets every block, where each text
+    /// begins and what it cites.
+    pub shows_all: bool = false,
+}
+
+/// A call of a tool that runs at the provider. Its input comes in pieces.
+pub struct ServerCall {
+    index: u64,
+    id: str,
+    json: str,
+    is_finder: bool,
+    input: std.bytes.Bytes,
+    sent: bool = false,
 }
 
 pub struct OpenThought {
@@ -253,16 +397,22 @@ pub fn on_event(mut s: gateway.stream.Stream, event: std.json.DocNode, mut out: 
     let shown: Option<str> = .None
     match kind {
         "message_start" => open_chunk(mut json, s, event, true),
-        "content_block_start" => if !start_block(mut s, event, mut json)? { return },
-        "content_block_stop" => return,
-        "content_block_delta" => add_piece(mut s, event, mut json)?,
+        "content_block_start" => if !start_block(mut s, event, counts, mut json)? { return },
+        "content_block_stop" => if !stop_block(mut s, event, mut json) { return },
+        "content_block_delta" => add_piece(mut s, event, counts, mut json)?,
         "ping" => if stop_reason is .None && !has_text(event) { return } else { fail .Unsupported },
         _ => {
-            if kind == "message_delta" && has_safeguards(event) { fail .Unsupported }
-            shown = if kind == "message_delta" && delta_reason is .Some(_) { delta_reason.clone() } else { stop_reason.clone() }
+            let has_verdicts = kind == "message_delta" && has_safeguards(event)
+            shown = if kind == "message_delta" && (has_verdicts || delta_reason is .Some(_)) { delta_reason.clone() } else { stop_reason.clone() }
             open_chunk(mut json, s, event, false)
-            // Text outside a block is still text.
-            if shown is .None && kind != "message_stop" { add_text(mut s, event, mut json)? }
+            if has_verdicts {
+                json.push_str("\"role\":\"assistant\"")
+                if event.get("delta") is .Some(delta) { push_verdicts(mut json, delta.get("safeguard_results")) }
+                end_chunk(mut json, shown, counts)
+            } else if shown is .None && kind != "message_stop" {
+                // Text outside a block is still text.
+                add_text(mut s, event, mut json)?
+            }
         },
     }
     // A signature comes in a chunk without `usage`, which is closed already.
@@ -281,6 +431,15 @@ pub fn on_event(mut s: gateway.stream.Stream, event: std.json.DocNode, mut out: 
         s.unsent_finish_reason = .Some(client_reason(s.finish_reason, s.anthropic.calls.len() > 0).to_owned())
     }
     count(mut s, counts, kind == "message_start")
+    count_searches(mut s, event, kind)
+}
+
+priv fn count_searches(mut s: gateway.stream.Stream, event: std.json.DocNode, kind: str) {
+    if gateway.search.billed_uses(event.get("usage"), s.reports_searches && kind == "message_delta") is .Some(billed) {
+        s.web_searches = billed
+    } else if kind == "content_block_start" && event.get("content_block") is .Some(block) && push_sources(mut std.bytes.Bytes.new(), block) {
+        s.web_searches += 1
+    }
 }
 
 /// The `stop_reason` of an event or its delta, unless it is null or empty.
@@ -295,7 +454,7 @@ priv fn has_text(event: std.json.DocNode) -> bool {
     if event.get("delta") is .Some(delta) { gateway.completion.is_truthy(delta.get("text")) } else { false }
 }
 
-/// Results of Anthropic's own safeguards, which only requests TypeScript serves ask for.
+/// Whether an event tells what Anthropic's own safeguards found, which only requests with safeguards ask for.
 priv fn has_safeguards(event: std.json.DocNode) -> bool {
     if event.get("delta") is .Some(delta) && delta.get("safeguard_results") is .Some(results) { results.is_array() && results.len() > 0 } else { false }
 }
@@ -335,7 +494,13 @@ priv fn push_choice_start(mut json: std.bytes.Bytes, s: gateway.stream.Stream) {
 
 /// Ends a chunk after the members of its delta that come before the role.
 priv fn close_chunk(mut json: std.bytes.Bytes, reason: Option<str>, counts: Option<Counts>) {
-    json.push_str("\"role\":\"assistant\"},\"finish_reason\":")
+    json.push_str("\"role\":\"assistant\"")
+    end_chunk(mut json, reason, counts)
+}
+
+/// Ends a chunk whose delta is complete.
+priv fn end_chunk(mut json: std.bytes.Bytes, reason: Option<str>, counts: Option<Counts>) {
+    json.push_str("},\"finish_reason\":")
     if reason is .Some(_) { gateway.js.push_str(mut json, client_reason(reason, false)) } else { json.push_str("null") }
     json.push_str("}],\"usage\":")
     push_counts(mut json, counts)
@@ -356,10 +521,35 @@ priv fn add_text(mut s: gateway.stream.Stream, event: std.json.DocNode, mut json
 }
 
 /// The start of a content block. False when the client gets nothing for it.
-priv fn start_block(mut s: gateway.stream.Stream, event: std.json.DocNode, mut json: std.bytes.Bytes) -> bool fails { gateway.completion.Fault } {
+priv fn start_block(mut s: gateway.stream.Stream, event: std.json.DocNode, counts: Option<Counts>, mut json: std.bytes.Bytes) -> bool fails { gateway.completion.Fault } {
     let .Some(block) = event.get("content_block") else { return false }
     let kind = text_at(block, "type")
-    if is_server_tool(kind) { fail .Unsupported }
+    if kind == "server_tool_use" {
+        let index = block_index(event)?
+        if !s.anthropic.uses.contains(index) { s.anthropic.uses.push(index) }
+        let name = text_at(block, "name")
+        if is_forwarded(name) {
+            let own = std.bytes.Bytes.new()
+            gateway.completion.push_value(mut own, block)
+            s.anthropic.server_calls.retain({ call => call.index != index })
+            s.anthropic.server_calls.push(ServerCall { index, id: text_at(block, "id"), json: own.into_str_lossy(), is_finder: name.starts_with(FINDER), input: std.bytes.Bytes.new() })
+        }
+        open_chunk(mut json, s, event, false)
+        return true
+    }
+    if is_server_tool(kind) {
+        push_found(mut s, event, block, counts, mut json)
+        return true
+    }
+    // After such a call the answer comes in several texts, and TypeScript marks where each begins.
+    if kind == "text" && !s.anthropic.uses.is_empty() {
+        open_chunk(mut json, s, event, false)
+        if s.anthropic.shows_all {
+            json.push_str("\"role\":\"assistant\",\"anthropic_text_block_start\":true")
+            end_chunk(mut json, .None, counts)
+        }
+        return true
+    }
     if kind == "redacted_thinking" && block.get("data") is .Some(node) && node.as_str_bytes() is .Some(data) {
         open_signed_chunk(mut json, s)
         push_redacted(mut json, provider_of(s), data, block_index(event)?)
@@ -370,20 +560,120 @@ priv fn start_block(mut s: gateway.stream.Stream, event: std.json.DocNode, mut j
     let index = block_index(event)?
     let id = text_at(block, "id")
     let name = text_at(block, "name")
-    if id == "" || name == "" { fail .Unsupported }
+    if !is_text_or_none(block.get("id")) || !is_text_or_none(block.get("name")) { fail .Unsupported }
     open_chunk(mut json, s, event, false)
     json.push_str("\"tool_calls\":[{\"index\":")
     json.push_u64(index)
-    json.push_str(",\"id\":")
-    gateway.js.push_str(mut json, id)
-    json.push_str(",\"type\":\"function\",\"function\":{\"name\":")
-    gateway.js.push_str(mut json, name)
-    json.push_str(",\"arguments\":\"\"}}],")
+    if block.get("id") is .Some(node) {
+        json.push_str(",\"id\":")
+        gateway.completion.push_value(mut json, node)
+    }
+    json.push_str(",\"type\":\"function\",\"function\":{")
+    if block.get("name") is .Some(node) {
+        json.push_str("\"name\":")
+        gateway.completion.push_value(mut json, node)
+        json.push_byte(',')
+    }
+    json.push_str("\"arguments\":\"\"}}],")
+    if id == "" {
+        // Nobody can tell what follows belongs to it.
+        if name != "" { gateway.stream.add_unnamed_call(mut s, name)? }
+        return true
+    }
     gateway.stream.place_call(mut s, index, id, name)?
     s.anthropic.calls.retain({ call => call.index != index })
     s.anthropic.calls.push(OpenCall { index, id: move id, name: move name })
     true
 }
+
+/// The result of a tool that ran at the provider: the pages of a web search as citations, and what the client may send back
+/// as it is, behind its call.
+priv fn push_found(mut s: gateway.stream.Stream, event: std.json.DocNode, block: std.json.DocNode, counts: Option<Counts>, mut json: std.bytes.Bytes) {
+    open_chunk(mut json, s, event, false)
+    json.push_str("\"role\":\"assistant\"")
+    let sources = std.bytes.Bytes.new()
+    let _ = push_sources(mut sources, block)
+    if sources.len() > 0 {
+        json.push_str(",\"annotations\":[")
+        json.push_bytes(sources)
+        json.push_byte(']')
+    }
+    let found = std.bytes.Bytes.new()
+    let id = text_at(block, "tool_use_id")
+    let shows_all = s.anthropic.shows_all
+    for call in mut s.anthropic.server_calls {
+        if call.id != id { continue }
+        if !call.sent {
+            call.sent = true
+            if shows_all || call.is_finder { push_server_call(mut found, call) }
+        }
+        if shows_all || is_finder(block) {
+            if found.len() > 0 { found.push_byte(',') }
+            gateway.completion.push_value(mut found, block)
+        }
+        break
+    }
+    push_blocks(mut json, found)
+    end_chunk(mut json, .None, counts)
+}
+
+/// The end of a content block. That of a server tool's call brings its whole input. False when the client gets nothing
+/// for it.
+priv fn stop_block(mut s: gateway.stream.Stream, event: std.json.DocNode, mut json: std.bytes.Bytes) -> bool {
+    let .Some(node) = event.get("index") else { return false }
+    let .Some(index) = node.as_u64() else { return false }
+    let found = std.bytes.Bytes.new()
+    let ends_call = false
+    let shows_all = s.anthropic.shows_all
+    for call in mut s.anthropic.server_calls {
+        if call.index != index || call.sent { continue }
+        call.sent = true
+        ends_call = true
+        if shows_all || call.is_finder { push_server_call(mut found, call) }
+    }
+    if !ends_call { return false }
+    open_chunk(mut json, s, event, false)
+    json.push_str("\"role\":\"assistant\"")
+    push_blocks(mut json, found)
+    json.push_str("},\"finish_reason\":null}]}")
+    true
+}
+
+priv fn push_blocks(mut json: std.bytes.Bytes, blocks: [u8]) {
+    if blocks.len() == 0 { return }
+    json.push_str(",\"anthropic_native_blocks\":[")
+    json.push_bytes(blocks)
+    json.push_byte(']')
+}
+
+/// The call with the input that came in pieces, unless they are no JSON.
+priv fn push_server_call(mut out: std.bytes.Bytes, call: ServerCall) {
+    let doc = std.json.Doc.parse(call.json) catch { std.json.Bad { .. } => return }
+    let own = std.bytes.Bytes.new()
+    let block = doc.root()
+    if block.get("input") is .Some(given) && !given.is_null() { gateway.completion.push_value(mut own, given) } else { own.push_str("{}") }
+    if call.input.len() > 0 {
+        try {
+            let whole = std.json.Doc.parse_bytes_with(call.input, gateway.completion.STRICT)?
+            own.clear()
+            gateway.completion.push_value(mut own, whole.root())
+        } catch { std.json.Bad { .. } => {} }
+    }
+    out.push_byte('{')
+    let first = true
+    let fields = block.fields()
+    while fields.next(block) is .Some(field) {
+        gateway.completion.push_key(mut out, field.key(), mut first)
+        if field.key_eq("input") { out.push_bytes(own) } else { gateway.completion.push_value(mut out, field.value) }
+    }
+    if block.get("input") is .None {
+        gateway.completion.push_key(mut out, "input", mut first)
+        out.push_bytes(own)
+    }
+    out.push_byte('}')
+}
+
+priv fn is_text_or_none(node: Option<std.json.DocNode>) -> bool { if node is .Some(found) { found.is_str() || found.is_null() } else { true } }
 
 /// The index of an event's content block.
 priv fn block_index(event: std.json.DocNode) -> u64 fails { gateway.completion.Fault } {
@@ -411,7 +701,7 @@ priv fn open_signed_chunk(mut json: std.bytes.Bytes, s: gateway.stream.Stream) {
 }
 
 /// A piece of a content block: text, thinking, its signature or arguments of a call.
-priv fn add_piece(mut s: gateway.stream.Stream, event: std.json.DocNode, mut json: std.bytes.Bytes) fails { gateway.completion.Fault } {
+priv fn add_piece(mut s: gateway.stream.Stream, event: std.json.DocNode, counts: Option<Counts>, mut json: std.bytes.Bytes) fails { gateway.completion.Fault } {
     let .Some(delta) = event.get("delta") else {
         open_chunk(mut json, s, event, false)
         return
@@ -426,6 +716,14 @@ priv fn add_piece(mut s: gateway.stream.Stream, event: std.json.DocNode, mut jso
         return
     }
     open_chunk(mut json, s, event, false)
+    if kind == "citations_delta" && delta.get("citation") is .Some(citation) && gateway.completion.is_truthy(.Some(citation)) {
+        if s.anthropic.shows_all {
+            json.push_str("\"role\":\"assistant\",\"anthropic_citation\":")
+            gateway.completion.push_value(mut json, citation)
+            end_chunk(mut json, .None, counts)
+        }
+        return
+    }
     if add_text(mut s, event, mut json)? { return }
     if kind == "thinking_delta" {
         if !gateway.completion.is_truthy(delta.get("thinking")) { return }
@@ -437,7 +735,15 @@ priv fn add_piece(mut s: gateway.stream.Stream, event: std.json.DocNode, mut jso
         extend_thought(mut s.anthropic, block_index(event)?, thought)
         gateway.stream.add_reasoning(mut s, thought)
     } else if kind == "input_json_delta" || delta.get("partial_json") is .Some(_) {
-        add_arguments(mut s, block_index(event)?, gateway.completion.present(delta, "partial_json"), mut json)?
+        let index = block_index(event)?
+        let piece = gateway.completion.present(delta, "partial_json")
+        if s.anthropic.uses.contains(index) {
+            let .Some(node) = piece else { return }
+            if !(node.as_str_bytes() ?? b"").is_empty() { gateway.stream.note_calls(mut s) }
+            for call in mut s.anthropic.server_calls { if call.index == index { call.input.push_bytes(node.as_str_bytes() ?? b"") } }
+            return
+        }
+        add_arguments(mut s, index, piece, mut json)?
     }
 }
 
@@ -567,7 +873,7 @@ priv fn push_counts(mut json: std.bytes.Bytes, counts: Option<Counts>) {
 /// Takes over what an event counted. Once there is a finish reason, missing counts are estimated.
 priv fn count(mut s: gateway.stream.Stream, counts: Option<Counts>, opens: bool) {
     if counts is .Some(found) {
-        if found.usage.prompt_tokens is .Some(_) { s.usage.prompt_tokens = found.usage.prompt_tokens }
+        gateway.stream.take_prompt(mut s, found.usage.prompt_tokens)
         if found.usage.completion_tokens is .Some(_) { s.usage.completion_tokens = found.usage.completion_tokens }
         if found.usage.reasoning_tokens is .Some(_) { s.usage.reasoning_tokens = found.usage.reasoning_tokens }
         if found.usage.cached_tokens is .Some(_) { s.usage.cached_tokens = found.usage.cached_tokens }

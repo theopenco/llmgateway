@@ -1,0 +1,414 @@
+/// `/mcp` on the desk: who may ask, both transports, and what the tools need from Redis, Postgres and others (`mcp/mcp.ts`,
+/// `mcp/usage-tools.ts`, `mcp/shared-session-tools.ts`). What is said and refused stands in [[gateway.mcp]].
+namespace gateway.mcp_desk
+
+/// Whoever asks, with a key that has been checked.
+priv struct Caller {
+    /// The API key itself, for calls in its name.
+    api_key: str,
+    key: gateway.account.Key,
+    /// What the client sent as its credential.
+    bearer: str,
+    /// What calls to this gateway and the platform's API say about the client.
+    headers: Vec<gateway.desk.Header>,
+    /// Its calls belong to the trace of the request.
+    trace: gateway.trace.Trace,
+    keeps_nothing: bool,
+    /// The header lines from before the handler set any.
+    lines: str,
+}
+
+/// Takes back the header lines the handler has set: an answer that is no work of Hono's does not get them. Where browsers of other sites may
+/// ask, a middleware has begun the answer already, and then they go into any.
+priv fn strip(d: gateway.desk.Desk, mut c: gateway.desk.Call, caller: Caller) { if d.cfg.origins.is_empty() { c.lines = caller.lines.clone() } }
+
+pub fn serve(mut d: gateway.desk.Desk, mut c: gateway.desk.Call)
+    needs { gateway.desk.Host }
+    fails { gateway.auth.Refusal, gateway.desk.Unavailable, gateway.desk.Left }
+{
+    let accept = gateway.svc_account.header(c, "accept") ?? ""
+    if gateway.svc_account.header(c, "origin") is .Some(origin) && !origin.is_empty() && !gateway.gates.is_allowed(d.cfg.mcp.origins, origin) {
+        gateway.desk.send_json(mut d, mut c, 403, gateway.mcp.error_body(-32_000, "Origin not allowed", true))
+        return
+    }
+    let before = c.lines.clone()
+    c.lines.push("cache-control: no-store\r\nvary: Accept, Origin\r\n")
+    let version = gateway.svc_account.header(c, "mcp-protocol-version") ?? ""
+    if !version.is_empty() && !gateway.mcp.speaks(version) {
+        gateway.desk.send_json(mut d, mut c, 400, gateway.mcp.error_body(-32_600, "Unsupported MCP protocol version", true))
+        return
+    }
+    let reads = c.method is "GET" | "HEAD"
+    if reads && version.is_empty() && !accept.contains("text/event-stream") {
+        let .Some(endpoint) = d.cfg.mcp.endpoint else { fail gateway.refuse.unexpected() }
+        gateway.desk.send_json(mut d, mut c, 200, gateway.mcp.discovery(endpoint))
+        return
+    }
+    let .Some(caller) = identify(mut d, mut c, before)? else { return }
+    if !version.is_empty() || (accept.contains("application/json") && accept.contains("text/event-stream")) {
+        converse(mut d, mut c, caller, accept)?
+        return
+    }
+    let session = gateway.svc_account.header(c, "mcp-session-id") ?? gateway.ids.uuid(mut d.entropy)
+    match c.method {
+        "GET" => open_stream(mut d, mut c, caller, session),
+        "POST" => bridge(mut d, mut c, caller, session)?,
+        "DELETE" => close_session(mut d, mut c, caller, session),
+        _ => gateway.desk.send_json(mut d, mut c, 405, gateway.mcp.error_body(-32_000, "Method not allowed", false)),
+    }
+}
+
+/// Finds out who asks. None when that has been refused already.
+priv fn identify(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, lines: str) -> Option<Caller> needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.desk.Unavailable } {
+    let .Some(bearer) = gateway.svc_account.parse_api_token(c) else {
+        turn_away(mut d, mut c, "", "Authentication required. Provide API key via Authorization header or x-api-key.")?
+        return .None
+    }
+    let api_key = gateway.desk.bearer_key(mut d, bearer)? ?? ""
+    let found: Option<gateway.account.Key> = if api_key.is_empty() { .None } else { gateway.svc_account.find_api_key_by_token(mut d, api_key)? }
+    let usable: Option<gateway.account.Key> = if found is .Some(key) && gateway.mcp_oauth_desk.is_usable(d, key) { .Some(key.clone()) } else { .None }
+    let .Some(key) = usable else {
+        turn_away(mut d, mut c, "error=\"invalid_token\", ", "Invalid or inactive LLMGateway API key. Generate a new token on the 'API Keys' page.")?
+        return .None
+    }
+    let keeps_nothing = check(mut d, mut c, api_key, key) catch {
+        gateway.desk.Unavailable {} => {
+            if d.trouble is .Resting { c.lines.push(gateway.desk.retry_line(d)) }
+            gateway.desk.send_json(mut d, mut c, 503, gateway.mcp.error_body(-32_603, "Unable to verify this API key. Please retry shortly.", false))
+            return .None
+        },
+        refusal => {
+            gateway.desk.send_json(mut d, mut c, refusal.status, gateway.mcp.error_body(if refusal.status < 500 { -32_001 } else { -32_603 }, refusal.message, false))
+            return .None
+        },
+    }
+    let headers = gateway.svc_account.internal_principal_headers(d, c)
+    for name in ["x-source", "user-agent", "http-referer", "x-title", "x-openrouter-title"] {
+        if gateway.svc_account.header(c, name) is .Some(value) && !value.is_empty() { headers.push(gateway.desk.Header { name: name.clone(), value: value.clone() }) }
+    }
+    let trace = gateway.trace.Trace { id: c.trace_id.clone(), is_sampled: gateway.ids.is_sampled(d.cfg.sampled_below, c.trace_id) }
+    .Some(Caller { api_key, key, bearer, headers, trace, keeps_nothing, lines: lines.clone() })
+}
+
+/// Refuses a client that has shown no good key, and says where to get access. `flaw` is what is wrong with the one it has shown.
+priv fn turn_away(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, flaw: str, message: str) needs { gateway.desk.Host } fails { gateway.auth.Refusal } {
+    let .Some(resource) = d.cfg.mcp.resource else { fail gateway.refuse.unexpected() }
+    let line = "www-authenticate: Bearer ${flaw}resource_metadata=\"$resource\"\r\n"
+    gateway.desk.send_json(mut d, mut c, 401, gateway.mcp.error_body(-32_001, message, false), line)
+}
+
+/// Whether the key may be used here. Gives back whether its organization keeps nothing.
+priv fn check(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, api_key: str, key: gateway.account.Key) -> bool needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.desk.Unavailable } {
+    if key.key_type == "user" && key.session is .None {
+        let _ = gateway.svc_account.get_authenticated_read_access(mut d, mut c, .Some(api_key.clone()))?
+    }
+    let .Some(project) = gateway.svc_account.find_project_by_id(mut d, key.project_id)? else { return false }
+    let organization = gateway.svc_account.find_organization_by_id(mut d, project.organization_id)?
+    let keeps_nothing = organization is .Some(o) && gateway.svc_account.get_active_compliance_policy(o, key).keeps_nothing()
+    gateway.svc_account.assert_member_project_access(mut d, key, project.organization_id)?
+    keeps_nothing
+}
+
+priv fn kit(d: gateway.desk.Desk, caller: Caller) -> gateway.mcp.Kit { gateway.mcp.Kit { saves: d.cfg.mcp.uploads is .Some(_), keeps_nothing: caller.keeps_nothing } }
+
+// The streamable transport
+
+priv fn converse(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, caller: Caller, accept: str) needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.desk.Left } {
+    if c.method != "POST" {
+        gateway.desk.send_json(mut d, mut c, 405, gateway.mcp.error_body(-32_000, "This stateless MCP endpoint accepts POST messages.", true), "allow: POST\r\n")
+        return
+    }
+    let body = gateway.desk.body(mut d, mut c)?
+    let step = gateway.mcp.read_message(d.catalogue.mcp, kit(d, caller), accept, gateway.svc_account.header(c, "content-type") ?? "", body)
+    if step is .Wanted(ask) {
+        let result = use_tool(mut d, caller, ask, .None) ?? gateway.mcp.usage_unavailable()
+        step = gateway.mcp.settle(d.catalogue.mcp, .Streamable, ask.id, result)
+    }
+    match step {
+        .Said(json) => {
+            strip(d, mut c, caller)
+            gateway.desk.send_json(mut d, mut c, 200, json)
+        },
+        .Ended(answer) => {
+            if answer.is_foreign { strip(d, mut c, caller) }
+            say(mut d, mut c, answer, "")
+        },
+        .Wanted(_) => fail gateway.refuse.unexpected(),
+    }
+}
+
+priv fn say(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, answer: gateway.mcp.Answer, lines: str) needs { gateway.desk.Host } {
+    if answer.body.len() > 0 {
+        gateway.desk.send_json(mut d, mut c, answer.status, answer.body, lines)
+    } else {
+        gateway.desk.start(mut d, mut c, answer.status, lines)
+        gateway.desk.finish(mut d, mut c)
+    }
+}
+
+// The transport of older clients
+
+/// Whether a stream with the session's name belongs to somebody else.
+priv fn is_foreign(d: gateway.desk.Desk, caller: Caller, session: str) -> bool { gateway.desk.parked(d, session) is .Some(stream) && stream.api_key != caller.api_key }
+
+/// `GET`: a stream on which the client hears where to send its messages, and the answers to them.
+priv fn open_stream(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, caller: Caller, session: str) needs { gateway.desk.Host } {
+    if is_foreign(d, caller, session) {
+        gateway.desk.send_json(mut d, mut c, 403, gateway.mcp.error_body(-32_001, "Session belongs to a different API key. Use a new session.", false))
+        return
+    }
+    let lines = "content-type: text/event-stream\r\n${if d.cfg.origins.is_empty() { "cache-control: no-cache\r\n" } else { "" }}connection: keep-alive\r\nmcp-session-id: $session\r\n"
+    strip(d, mut c, caller)
+    let place = std.bytes.Bytes.new()
+    gateway.js.push_str(mut place, "${gateway.mcp_oauth_desk.base_url(c)}/mcp")
+    gateway.desk.park(mut d, mut c, session, caller.api_key, caller.bearer, lines, ["event: endpoint\n", "data: ${place.into_str_lossy()}\n\n"])
+}
+
+priv fn close_session(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, caller: Caller, session: str) needs { gateway.desk.Host } {
+    if is_foreign(d, caller, session) {
+        gateway.desk.send_json(mut d, mut c, 403, gateway.mcp.error_body(-32_001, "Session belongs to a different API key", false))
+        return
+    }
+    gateway.desk.forget_parked(d, session)
+    strip(d, mut c, caller)
+    gateway.desk.send(mut d, mut c, 204, "", b"")
+}
+
+/// `POST`: one message or a list of them. The answers go into the body, and on the stream of the session if one is open.
+priv fn bridge(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, caller: Caller, session: str) needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.desk.Unavailable, gateway.desk.Left } {
+    let body = gateway.desk.body(mut d, mut c)?
+    let line = "mcp-session-id: $session\r\n"
+    let payload = gateway.mcp.read_payload(d.catalogue.mcp, body)
+    if payload is .Garbled(answer) {
+        gateway.desk.tell(d, if answer.status == 400 { gateway.journal.warn("MCP JSON parse error").text("error", "the body is no JSON") } else { gateway.journal.error("MCP request error").cause("the body has an unexpected form") })
+        say(mut d, mut c, answer, "")
+        return
+    }
+    if payload is .Refused(answer) {
+        say(mut d, mut c, answer, line)
+        return
+    }
+    if is_foreign(d, caller, session) {
+        gateway.desk.tell(d, gateway.journal.warn("Session ownership mismatch").text("sessionId", session))
+        gateway.desk.send_json(mut d, mut c, 403, gateway.mcp.error_body(-32_001, "Session belongs to a different API key. Use a new session.", false))
+        return
+    }
+    let stream = gateway.desk.parked(d, session)
+    let messages: Vec<gateway.value.Value> = match payload {
+        .Many(all) => all.clone(),
+        .One(message) => [message.clone()],
+        _ => [],
+    }
+    let is_list = payload is .Many(_)
+    let out = std.bytes.Bytes.new()
+    if is_list { out.push_byte('[') }
+    for at in 0..messages.len() {
+        let step = gateway.mcp.bridge(d.catalogue.mcp, kit(d, caller), messages[at])
+        if step is .Wanted(ask) {
+            let until_ns = gateway.desk.now_ns(d) + gateway.mcp.PATIENCE_MS * 1_000_000
+            step = if use_tool(mut d, caller, ask, .Some(until_ns)) is .Some(result) { gateway.mcp.settle(d.catalogue.mcp, .Legacy, ask.id, result) } else { .Said(gateway.mcp.timed_out(ask.id)) }
+        }
+        if step is .Ended(answer) {
+            say(mut d, mut c, answer, "")
+            return
+        }
+        if step is .Said(json) {
+            if stream is .Some(open) { tell(mut d, open, session, json) catch { gateway.desk.Unavailable {} => {
+                say(mut d, mut c, gateway.mcp.internal("Database temporarily unavailable (circuit open)"), "")
+                return
+            } } }
+            if at > 0 { out.push_byte(',') }
+            out.push_bytes(json)
+        }
+    }
+    if is_list { out.push_byte(']') }
+    gateway.desk.send_json(mut d, mut c, 200, out, line)
+}
+
+/// `deliverSseMessage`: sends an answer on the stream, or ends the stream when the credential it was opened with is not good any more.
+priv fn tell(mut d: gateway.desk.Desk, stream: gateway.desk.Parked, session: str, json: [u8]) needs { gateway.desk.Host } fails { gateway.desk.Unavailable } {
+    if !gateway.mcp_oauth_desk.is_active(mut d, stream.bearer, stream.api_key)? {
+        gateway.desk.forget_parked(d, session)
+        gateway.desk.send_parked(d, stream, [], true)
+        return
+    }
+    gateway.desk.send_parked(d, stream, ["event: message\n", "data: ${std.text.from_utf8_lossy(json)}\n\n"])
+}
+
+// Tools
+
+/// Uses a tool. None when it takes longer than until `until_ns`; what it has begun is finished without anybody.
+priv fn use_tool(mut d: gateway.desk.Desk, caller: Caller, ask: gateway.mcp.Ask, until_ns: Option<u64>) -> Option<gateway.value.Value> needs { gateway.desk.Host } {
+    match ask.tool {
+        .ListModels => .Some(gateway.mcp.list_models(d.catalogue.mcp, ask.input, gateway.desk.now_ms(d))),
+        .ListImageModels => .Some(gateway.mcp.list_image_models(d.catalogue.mcp)),
+        .Account | .Usage | .Breakdown => .Some(ask_usage(mut d, caller, ask)),
+        .ListSessions | .GetSession => {
+            let told: Option<gateway.value.Value> = try read_sessions(mut d, caller, ask)
+            .Some(told ?? gateway.mcp.mistake("Shared sessions are temporarily unavailable. Please try again."))
+        },
+        .Chat | .Image | .Banana => ask_chat(mut d, caller, ask, until_ns),
+    }
+}
+
+/// `assertGenerationAllowed`: none, or why not.
+priv fn obstacle(mut d: gateway.desk.Desk, caller: Caller) -> Option<str> needs { gateway.desk.Host } {
+    try {
+        let project = gateway.svc_account.find_project_by_id(mut d, caller.key.project_id)?
+        if project is .Some(p) { gateway.svc_account.assert_member_within_budget(mut d, caller.key.created_by, p.organization_id)? }
+        gateway.svc_account.assert_api_key_within_usage_limits(d, caller.key)?
+        if project is .Some(p) { gateway.svc_account.assert_project_within_budget(mut d, p, caller.key)? }
+        .None
+    } catch {
+        gateway.desk.Unavailable {} => .Some("Database temporarily unavailable (circuit open)"),
+        gateway.auth.Refusal { message, .. } => .Some(message.clone()),
+    }
+}
+
+/// Has the chat of a tool answered by the gateway, as any client would. That counts against every limit the key has.
+priv fn ask_chat(mut d: gateway.desk.Desk, caller: Caller, ask: gateway.mcp.Ask, until_ns: Option<u64>) -> Option<gateway.value.Value> needs { gateway.desk.Host } {
+    if obstacle(mut d, caller) is .Some(why) { return .Some(broken_off(d, ask.tool, why)) }
+    let place: str = match d.cfg.mcp.chats {
+        .At(url) => url.clone(),
+        .Nobody(why) => return .Some(broken_off(d, ask.tool, why)),
+    }
+    let headers = caller.headers.clone()
+    headers.push(gateway.desk.Header { name: "Content-Type", value: "application/json" })
+    headers.push(gateway.desk.Header { name: "Authorization", value: "Bearer ${caller.api_key}" })
+    let now = gateway.desk.now_ns(d)
+    let patience: Option<u64> = if until_ns is .Some(end) { .Some(if end > now { (end - now) / 1_000_000 } else { 0 }) } else { .None }
+    let request = gateway.desk.Request {
+        method: "POST",
+        url: "$place/v1/chat/completions",
+        headers,
+        body: .Bytes(gateway.mcp.chat_body(d.catalogue.mcp, ask)),
+        is_direct: true,
+        trace: .Some(caller.trace.clone()),
+        redirects: .Shown,
+        head_ms: patience,
+        // The chat goes on without its client, as it does in TypeScript, and is paid for.
+        heeds_client: false,
+        goes_on: until_ns is .Some(_),
+    }
+    let res = gateway.desk.fetch(mut d, move request) catch {
+        gateway.desk.Left {} => return .Some(gateway.mcp.thrown("fetch failed")),
+        failed => {
+            if until_ns is .Some(end) && failed.is_late() && gateway.desk.now_ns(d) >= end { return .None }
+            return .Some(broken_off(d, ask.tool, "fetch failed"))
+        },
+    }
+    if res.status is 301 | 302 | 303 | 307 | 308 {
+        gateway.desk.abandon(mut d, mut res)
+        return .Some(broken_off(d, ask.tool, "fetch failed"))
+    }
+    let status = res.status
+    let body = gateway.desk.text(mut d, mut res) catch { _ => return .Some(broken_off(d, ask.tool, "terminated")) }
+    if status < 200 || status > 299 { return .Some(gateway.mcp.chat_refused(status, body)) }
+    let folder: Option<gateway.mcp.Folder> = .None
+    if ask.tool is .Banana && !caller.keeps_nothing && d.cfg.mcp.uploads is .Some(named) { folder = .Some(gateway.mcp.Folder { path: absolute(named), now_ms: gateway.desk.now_ms(d) }) }
+    let drawing = gateway.mcp.chat_answered(ask, body, folder)
+    if folder is .Some(place) && drawing.needs_folder {
+        if save(place.path, drawing.files) is .Some(why) { return .Some(broken_off(d, ask.tool, why)) }
+    }
+    .Some(drawing.result.clone())
+}
+
+/// What a tool answers that has failed with an error.
+priv fn broken_off(d: gateway.desk.Desk, tool: gateway.mcp.Tool, what: str) -> gateway.value.Value needs { gateway.desk.Host } {
+    let name = match tool {
+        .Chat => "chat",
+        .Banana => "generate-nano-banana",
+        _ => "generate-image",
+    }
+    gateway.desk.tell(d, gateway.journal.error("MCP $name tool error").cause(what))
+    gateway.mcp.thrown(what)
+}
+
+/// `path.resolve`.
+priv fn absolute(folder: str) -> str needs { gateway.desk.Host } {
+    if folder.starts_with("/") { return std.path.normalize(folder) }
+    let here: str = std.sys.Fs.resolve(".") catch { std.sys.IoError { .. } => "/" }
+    std.path.normalize("$here/$folder")
+}
+
+/// Writes the pictures. Gives back what Node.js would say if that fails.
+priv fn save(folder: str, files: Vec<gateway.mcp.File>) -> Option<str> needs { gateway.desk.Host } {
+    std.sys.Fs.make_dir_all(folder) catch { std.sys.IoError { kind, .. } => return .Some(trouble(kind, "mkdir", folder)) }
+    for file in files { std.sys.Fs.write(file.path, file.bytes.clone()) catch { std.sys.IoError { kind, .. } => return .Some(trouble(kind, "open", file.path)) } }
+    .None
+}
+
+priv fn trouble(kind: std.sys.IoKind, call: str, path: str) -> str {
+    let what: str = match kind {
+        .NotFound => "ENOENT: no such file or directory",
+        .Denied => "EACCES: permission denied",
+        .Exists => "EEXIST: file already exists",
+        .NotDir => "ENOTDIR: not a directory",
+        .IsDir => "EISDIR: illegal operation on a directory",
+        .Other { code } if code == 28 => "ENOSPC: no space left on device",
+        .Other { code } if code == 30 => "EROFS: read-only file system",
+        other => other.message(),
+    }
+    "$what, $call '$path'"
+}
+
+/// Asks the platform's API about usage (`requestUsage`).
+priv fn ask_usage(mut d: gateway.desk.Desk, caller: Caller, ask: gateway.mcp.Ask) -> gateway.value.Value needs { gateway.desk.Host } {
+    let base: Option<gateway.url.Url> = if d.cfg.mcp.usage is .At(place) { gateway.url.parse(place) } else { .None }
+    let .Some(api) = base else { return silent(d, "it has no address that may be asked") }
+    let (path, question) = gateway.mcp.usage_question(ask)
+    let headers: Vec<gateway.desk.Header> = []
+    for header in caller.headers { if header.name == "Origin" || header.name == d.cfg.client_ip_header { headers.push(header.clone()) } }
+    headers.push(gateway.desk.Header { name: "Authorization", value: "Bearer ${caller.api_key}" })
+    headers.push(gateway.desk.Header { name: "Content-Type", value: "application/json" })
+    let method: str = if question is .Some(_) { "POST" } else { "GET" }
+    let body: gateway.desk.Body = if move question is .Some(json) { .Bytes(json) } else { .Empty }
+    let request = gateway.desk.Request { method, url: "${api.origin()}/mcp/$path", headers, body, is_direct: true, trace: .Some(caller.trace.clone()), redirects: .Shown, total_ms: .Some(30_000), heeds_client: false }
+    let res = gateway.desk.fetch(mut d, move request) catch { _ => return silent(d, "it did not answer") }
+    if res.status is 301 | 302 | 303 | 307 | 308 {
+        gateway.desk.abandon(mut d, mut res)
+        return silent(d, "it pointed elsewhere")
+    }
+    if !res.ok() {
+        let status = res.status
+        gateway.desk.abandon(mut d, mut res)
+        gateway.desk.tell(d, gateway.journal.warn("MCP analytics request failed").text("path", path).count("status", status.to_u64()))
+        return gateway.mcp.usage_refused(status)
+    }
+    let text = gateway.desk.text(mut d, mut res) catch { _ => return silent(d, "it broke off") }
+    gateway.mcp.usage_answered(d.catalogue.mcp, ask, text)
+}
+
+priv fn silent(d: gateway.desk.Desk, why: str) -> gateway.value.Value needs { gateway.desk.Host } {
+    gateway.desk.tell(d, gateway.journal.error("MCP analytics tool error").cause(why))
+    gateway.mcp.usage_unavailable()
+}
+
+/// The sessions a key may see. None when one of them cannot be told.
+priv fn read_sessions(mut d: gateway.desk.Desk, caller: Caller, ask: gateway.mcp.Ask) -> gateway.value.Value needs { gateway.desk.Host } fails { gateway.desk.Unavailable, std.NotFound } {
+    let key = caller.key
+    let project = gateway.svc_account.find_project_by_id(mut d, key.project_id)?
+    let .Some(p) = project else { return gateway.mcp.mistake(NOT_SHARED) }
+    let .Some(organization) = gateway.svc_account.find_organization_by_id(mut d, p.organization_id)? else { return gateway.mcp.mistake(NOT_SHARED) }
+    let .Some(scope) = gateway.shared_sessions.scope_for(d, organization, p, key) else { return gateway.mcp.mistake(NOT_SHARED) }
+    if !gateway.shared_sessions.is_confirmed(mut d, key.project_id, key.created_by, organization.id) {
+        return gateway.mcp.mistake("Could not confirm that this API key's creator has access to the key's project. Please try again.")
+    }
+    if ask.tool is .ListSessions {
+        let limit: u64 = if gateway.value.get(ask.input, "limit") is .Some(.Number(n)) { n.to_u64() } else { 10 }
+        let sessions = gateway.shared_sessions.recent(mut d, key.project_id, if scope is .Member { key.created_by } else { "" }, limit, PREVIEW_TURNS)?
+        let .Some(told) = gateway.mcp.sessions_listed(d.catalogue.mcp, scope, sessions, key.created_by) else { fail std.NotFound {} }
+        return told
+    }
+    let id = (gateway.value.text_at(ask.input, "id") ?? "").to_owned()
+    let found = gateway.shared_sessions.find(mut d, key.project_id, id)?
+    let .Some(session) = found else { return gateway.mcp.mistake("Shared session not found.") }
+    if scope is .Member && session.owner_id != key.created_by { return gateway.mcp.mistake("Shared session not found.") }
+    let .Some(told) = gateway.mcp.session_told(d.catalogue.mcp, session, key.created_by) else { fail std.NotFound {} }
+    told
+}
+
+priv const NOT_SHARED: str = "Shared sessions are not enabled for this API key's project."
+
+/// How many of the latest turns the list looks at.
+priv const PREVIEW_TURNS: u64 = 8

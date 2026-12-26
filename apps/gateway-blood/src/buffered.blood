@@ -1,0 +1,95 @@
+/// What every endpoint does with an answer it reads in one piece: tell an error in a 200 from an answer
+/// (`lib/parse-buffered-response.ts`), decode media strictly (`lib/decode-base64.ts`), and report the
+/// cost (`lib/usage-cost.ts`).
+namespace gateway.buffered
+
+/// What TypeScript goes on with instead of the provider's answer.
+pub struct Verdict {
+    pub status: u64,
+    /// `None` keeps the provider's.
+    pub status_text: Option<str> = .None,
+    /// What the endpoint reads: `JSON.parse` of the body, the text itself of an error that is no JSON, or null.
+    pub json: gateway.value.Value = .Null,
+}
+
+/// `response.ok`.
+pub fn is_ok(status: u64) -> bool { status >= 200 && status < 300 }
+
+/// `parseBufferedResponse`. `valid` says whether the object holds what was asked for, `complaint` is the
+/// status text of an answer that does not.
+pub fn judge(text: [u8], status: u64, complaint: str, valid: gateway.value.Value -> bool) -> Verdict {
+    let parsed = try gateway.value.parse(text)
+    if !is_ok(status) {
+        if text.is_empty() { return Verdict { status } }
+        return Verdict { status, json: parsed.ok() ?? .Text(std.text.from_utf8_lossy(text)) }
+    }
+    let json = parsed.ok() ?? .Null
+    let is_object = json is .Object(_)
+    let failed: Option<u64> = if is_object { error_status(json) } else { .Some(502) }
+    let .Some(code) = failed else {
+        if valid(json) { return Verdict { status, json } }
+        return Verdict { status: 502, status_text: .Some(complaint.clone()) }
+    }
+    if code >= 500 { return Verdict { status: code, status_text: .Some(complaint.clone()) } }
+    let body = std.bytes.Bytes.with_capacity(160)
+    gateway.refuse.push_body(mut body, gateway.auth.Refusal { status: code.to_u16(), message: "Invalid request" })
+    Verdict { status: code, status_text: .Some("Invalid request"), json: gateway.value.parse(body) ?? .Null }
+}
+
+/// `bufferedErrorStatus`: the status of an error that came with a 200.
+pub fn error_status(body: gateway.value.Value) -> Option<u64> {
+    let inner = gateway.value.get(body, "error")
+    let error: view gateway.value.Value = if inner is .Some(found) && found is .Object(_) { found } else { body }
+    for name in ["status", "status_code", "statusCode"] { if status_in(gateway.value.get(error, name)) is .Some(status) { return .Some(status) } }
+    for name in ["status", "status_code", "statusCode"] { if status_in(gateway.value.get(body, name)) is .Some(status) { return .Some(status) } }
+    if status_in(gateway.value.get(error, "code")) is .Some(status) { return .Some(status) }
+    for name in ["type", "code", "status"] { if blames_request(gateway.value.text_at(error, name)) { return .Some(400) } }
+    if blames_request(gateway.value.text_at(body, "type")) { return .Some(400) }
+    let is_error = if inner is .Some(found) { gateway.value.is_truthy(found) } else { false }
+    if is_error || gateway.value.says(body, "type", "error") { .Some(502) } else { .None }
+}
+
+priv fn blames_request(name: Option<view str>) -> bool {
+    if name is .Some(found) {
+        for word in ["invalid_request_error", "invalid_request", "invalid_argument"] { if std.text.eq_ignore_ascii_case(found, word) { return true } }
+    }
+    false
+}
+
+/// A number, or three digits in quotes, from 400 to 599.
+priv fn status_in(value: Option<view gateway.value.Value>) -> Option<u64> {
+    let .Some(found) = value else { return .None }
+    let status: f64 = match found {
+        .Number(x) => x,
+        .Text(text) => if text.len() == 3 { (std.text.parse_u64(text) ?? 0).to_f64() } else { 0.0 },
+        _ => 0.0,
+    }
+    if !(status >= 400.0 && status <= 599.0) || status.to_u64().to_f64() != status { return .None }
+    .Some(status.to_u64())
+}
+
+/// `decodeBase64`: the bytes of a text that is base64 as an encoder writes it, with or without padding.
+pub fn decode_base64(text: [u8]) -> Option<std.bytes.Bytes> {
+    if text.is_empty() { return .None }
+    let padded = text[text.len() - 1] == '='
+    if !padded && text.len() % 4 == 1 { return .None }
+    let alphabet = if padded { std.enc.Base64.Standard } else { std.enc.Base64.StandardNoPad }
+    let bytes = std.enc.base64_decode_vec_with(text, alphabet, .Strict) catch { std.Malformed { .. } => return .None }
+    if bytes.is_empty() { .None } else { .Some(std.bytes.Bytes.from_vec(move bytes)) }
+}
+
+/// Appends the fields of `usageCost`: `"cost":…,"cost_details":{…,"total_cost":…}`, without the braces around them.
+pub fn push_cost(mut out: std.bytes.Bytes, cost: f64, details: [(str, f64)]) {
+    out.push_str("\"cost\":")
+    gateway.js.push_number(mut out, cost)
+    out.push_str(",\"cost_details\":{")
+    for (name, amount) in details {
+        gateway.js.push_str(mut out, name)
+        out.push_byte(':')
+        gateway.js.push_number(mut out, amount)
+        out.push_byte(',')
+    }
+    out.push_str("\"total_cost\":")
+    gateway.js.push_number(mut out, cost)
+    out.push_byte('}')
+}

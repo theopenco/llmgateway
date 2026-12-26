@@ -1,0 +1,139 @@
+/// What all requests of the process share in memory, whoever serves them: a reactor or a thread of the desk. Each part has
+/// a lock of its own, which is held for moments only and never while something is awaited.
+namespace gateway.svc_state
+
+/// Turns of `/v1/moderations` among the keys in the environment, and keys that asked to be left alone for a while.
+pub struct Spread {
+    /// Until when, by the id of the key.
+    priv limited_until: Map<str, i64> = Map.new(),
+    /// The next turn, by the name of the variable.
+    priv turns: Map<str, u64> = Map.new(),
+}
+
+/// The longest a `retry-after` keeps a key out of its turn.
+priv const LONGEST_REST_MS: i64 = 86_400_000
+
+/// `getRateLimitedModerationKeyIds`.
+pub fn Spread.limited(mut s: Spread, now_ms: i64) -> Vec<str> {
+    let over: Vec<str> = []
+    let found: Vec<str> = []
+    s.limited_until.for_each { id, until => if until <= now_ms { over.push(id.clone()) } else { found.push(id.clone()) } }
+    for id in over { let _ = s.limited_until.remove(id) }
+    found
+}
+
+/// `markModerationKeyRateLimited`. Without a wait there is nothing to note.
+pub fn Spread.rest(mut s: Spread, id: str, wait_ms: Option<i64>, now_ms: i64) {
+    let _ = s.limited(now_ms)
+    let wait = wait_ms ?? 0
+    if wait <= 0 { return }
+    let until = now_ms + std.num.min(wait, LONGEST_REST_MS)
+    // Calls that ran at the same time can report a shorter wait after a longer one.
+    if s.limited_until.lookup_str(id) is .Some(known) && known >= until { return }
+    s.limited_until.insert(id.clone(), until)
+}
+
+/// Whose turn it is for the keys in `variable`, counted from zero.
+pub fn Spread.take_turn(mut s: Spread, variable: str) -> u64 {
+    let turn = s.turns.lookup_str(variable) ?? 0
+    s.turns.insert(variable.clone(), turn + 1)
+    turn
+}
+
+/// One thing all of them share.
+pub struct Part<T: std.Portable> { priv held: std.sync.Shared<std.sync.Mutex<T>> }
+
+priv fn part<T: std.Portable>(move value: T) -> Part<T> { Part { held: std.sync.Shared.new_mutex<T>(move value) } }
+
+/// Runs `body` on it while nobody else can.
+pub fn Part.with<T: std.Portable, R: ?Discard>(p: Part<T>, body: (mut T) -> R from { body }) -> R { std.sync.Shared.with_mutex(p.held, body) }
+
+/// A handle to what is shared. Each reactor has one and the desk has one. A handle is linear, so it ends with
+/// [[State.close]].
+pub struct State {
+    /// Which provider credentials work.
+    pub health: Part<gateway.health.Health>,
+    /// Google's access tokens by [[gateway.gcp.cache_key]].
+    pub tokens: Part<Map<str, gateway.gcp.Token>>,
+    pub spread: Part<Spread>,
+    /// When a blocked safety identifier was last reported, by organization.
+    pub blocked: Part<Map<str, i64>>,
+    /// The keys of the gateway's own calls.
+    pub filter_keys: Part<gateway.safety_keys.Memory>,
+    /// Requests the content filter is at.
+    pub cases: Part<gateway.safety_cases.Cases>,
+    pub projects: Part<gateway.vertex_project.Memory>,
+    /// Pictures and videos to be hashed, and who decodes one.
+    pub media: Part<gateway.media_hashes.Memory>,
+    /// Videos models have made that are being screened.
+    pub videos: Part<gateway.videos_screen.Memory>,
+}
+
+pub fn State.new() -> State {
+    State {
+        health: part<gateway.health.Health>(gateway.health.Health.new()),
+        tokens: part<Map<str, gateway.gcp.Token>>(Map.new<str, gateway.gcp.Token>()),
+        spread: part<Spread>(Spread {}),
+        blocked: part<Map<str, i64>>(Map.new<str, i64>()),
+        filter_keys: part<gateway.safety_keys.Memory>(gateway.safety_keys.Memory.new()),
+        cases: part<gateway.safety_cases.Cases>(gateway.safety_cases.Cases.new()),
+        projects: part<gateway.vertex_project.Memory>(gateway.vertex_project.Memory.new()),
+        media: part<gateway.media_hashes.Memory>(gateway.media_hashes.Memory.new()),
+        videos: part<gateway.videos_screen.Memory>(gateway.videos_screen.Memory.new()),
+    }
+}
+
+/// Another handle to the same.
+pub fn State.share(s: State) -> State {
+    State {
+        health: Part { held: s.health.held.share() },
+        tokens: Part { held: s.tokens.held.share() },
+        spread: Part { held: s.spread.held.share() },
+        blocked: Part { held: s.blocked.held.share() },
+        filter_keys: Part { held: s.filter_keys.held.share() },
+        cases: Part { held: s.cases.held.share() },
+        projects: Part { held: s.projects.held.share() },
+        media: Part { held: s.media.held.share() },
+        videos: Part { held: s.videos.held.share() },
+    }
+}
+
+pub fn State.close(move s: State) {
+    let State { health, tokens, spread, blocked, filter_keys, cases, projects, media, videos } = move s
+    release<gateway.health.Health>(move health)
+    release<Map<str, gateway.gcp.Token>>(move tokens)
+    release<Spread>(move spread)
+    release<Map<str, i64>>(move blocked)
+    release<gateway.safety_keys.Memory>(move filter_keys)
+    release<gateway.safety_cases.Cases>(move cases)
+    release<gateway.vertex_project.Memory>(move projects)
+    release<gateway.media_hashes.Memory>(move media)
+    release<gateway.videos_screen.Memory>(move videos)
+}
+
+priv fn release<T: std.Portable>(move p: Part<T>) {
+    let Part { held } = move p
+    held.release_mutex()
+}
+
+/// How long nobody looks again whether a block was reported in the last hour.
+priv const BLOCKED_MS: i64 = 300_000
+
+/// Whether a block of the organization's identifier is to be reported now. Notes that it is.
+pub fn State.claims_block(s: State, organization: str, now_ms: i64) -> bool {
+    s.blocked.with { mut known =>
+        if known.lookup_str(organization) is .Some(at) && now_ms - at < BLOCKED_MS {
+            false
+        } else {
+            known.insert(organization.clone(), now_ms)
+            true
+        }
+    }
+}
+
+/// Lets the next block be reported at once, unless a newer report has begun.
+pub fn State.forgets_block(s: State, organization: str, claimed_ms: i64) {
+    s.blocked.with { mut known =>
+        if known.lookup_str(organization) is .Some(at) && at == claimed_ms { let _ = known.remove(organization) }
+    }
+}

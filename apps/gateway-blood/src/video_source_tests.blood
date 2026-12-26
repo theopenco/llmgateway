@@ -1,0 +1,116 @@
+/// Checks where videos may be fetched from against testdata/video.json, which the compiled TypeScript produced.
+namespace gateway.video_source_tests
+
+priv struct Broken { what: str }
+
+priv fn golden() -> std.json.Doc needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let doc = std.json.Doc.new()
+    doc.parse_into(std.sys.Fs.read_text("testdata/video.json")?)?
+    doc
+}
+
+priv fn part(node: std.json.DocNode, name: str) -> std.json.DocNode from { node } fails { Broken } {
+    let .Some(found) = node.get(name) else { fail Broken { what: name.clone() } }
+    found
+}
+
+priv fn text(node: std.json.DocNode, name: str) -> str { if node.get(name) is .Some(found) { found.as_str() ?? "" } else { "" } }
+
+priv fn is_true(node: std.json.DocNode, name: str) -> bool { if node.get(name) is .Some(found) { found.as_bool() ?? false } else { false } }
+
+test "addresses inside a network are told apart like in TypeScript" {
+    provide { std.sys.Host } {
+        let doc = golden()?
+        let list = part(doc.root(), "addresses")?
+        assert list.len() >= 800
+        let items = list.elems()
+        while items.next(list) is .Some(pair) {
+            let name = if pair.at(0) is .Some(ip) { ip.as_str() ?? "" } else { "" }
+            let want = if pair.at(1) is .Some(verdict) { verdict.as_bool() ?? false } else { false }
+            std.test.assert_eq(name, gateway.video_source.is_private(std.sys.IpAddr.parse(name)?), want)
+        }
+    }
+}
+
+test "the same URLs may be opened as in TypeScript" {
+    provide { std.sys.Host } {
+        let doc = golden()?
+        let list = part(doc.root(), "urls")?
+        let taken: u64 = 0
+        let items = list.elems()
+        while items.next(list) is .Some(case) {
+            let url = text(case, "url")
+            let .Some(place) = gateway.url.parse(url) else {
+                std.test.assert_eq("$url: no URL", case.get("host").is_none(), true)
+                continue
+            }
+            taken += 1
+            std.test.assert_eq("$url: secure", place.scheme == "https", is_true(case, "secure"))
+            std.test.assert_eq("$url: safe", gateway.video_source.may_open(place), is_true(case, "safe"))
+        }
+        assert taken >= 50
+    }
+}
+
+test "the statements are drizzle's" {
+    provide { std.sys.Host } {
+        let doc = golden()?
+        let statements = part(doc.root(), "statements")?
+        let job = gateway.queries.video_job("p", "v", 2)
+        std.test.assert_eq("job", job.sql, text(part(statements, "job")?, "sql"))
+        assert job.params == [gateway.queries.Param.Text("v"), .Text("p"), .Int(1)]
+        assert job.key == "video-job:p:v" && job.coalesce == "videoJob:p:v" && !job.checks_tables
+        let key = gateway.queries.managed_provider_key("k")
+        std.test.assert_eq("key", key.sql, text(part(statements, "key")?, "sql"))
+        assert key.params == [gateway.queries.Param.Text("k"), .Bool(true), .Int(1)]
+        let count = part(statements, "count")?
+        std.test.assert_eq("count", gateway.queries.COUNT_DOWNLOAD_SQL.clone(), text(count, "sql"))
+        let wanted = part(count, "params")?
+        let params = gateway.queries.download_params("l", part(doc.root(), "now")?.as_i64() ?? 0)
+        assert params.len() == wanted.len()
+        for i in 0..params.len() {
+            if wanted.at(i) is .Some(param) { assert params[i] == .Text(param.as_str() ?? "") }
+        }
+    }
+}
+
+test "what a job remembers of its credential is read like in TypeScript" {
+    provide { std.sys.Host } {
+        let doc = golden()?
+        let list = part(doc.root(), "created")?
+        let items = list.elems()
+        while items.next(list) is .Some(case) {
+            let response = part(case, "response")?
+            let what = std.bytes.to_str(response.raw_bytes()) ?? ""
+            let sources = part(case, "sources")?
+            let want = if sources.at(0) is .Some(key) && sources.at(1) is .Some(base) { "${key.as_str() ?? ""} ${base.as_str() ?? ""}" } else { "none" }
+            let got = if gateway.videos_pin.sources_of(.Some(response)) is .Some(found) { "${name_of(found.key)} ${name_of(found.base_url)}" } else { "none" }
+            std.test.assert_eq("$what: sources", got, want)
+            std.test.assert_eq("$what: bound", gateway.videos_pin.binding_of(.Some(response), "openai", "sora-2") is .Some(_), is_true(case, "draft"))
+        }
+    }
+}
+
+priv fn name_of(v: gateway.credentials.Variant) -> str {
+    match v {
+        .Default => "default",
+        .Enterprise => "enterprise",
+        .Plans => "plans",
+    }
+}
+
+test "the settings follow TypeScript's" {
+    let usual = gateway.video_source.settings({ _ => .None })
+    assert usual.cache_seconds == 2 && usual.guards && usual.idle_ms == 1_500_000
+    let changed = gateway.video_source.settings({ name => match name {
+        "GATEWAY_VIDEO_JOB_CACHE_SECONDS" => .Some("5"),
+        "ALLOW_INSECURE_PROVIDER_URLS" => .Some("true"),
+        "AI_TIMEOUT_MS" => .Some("1800000"),
+        "GATEWAY_TIMEOUT_MS" => .Some("1000"),
+        _ => .None,
+    } })
+    assert changed.cache_seconds == 5 && !changed.guards && changed.idle_ms == 1_800_000
+    for odd in [("GATEWAY_VIDEO_JOB_CACHE_SECONDS", "0"), ("GATEWAY_VIDEO_JOB_CACHE_SECONDS", "often"), ("E2E_TEST", "true"), ("NODE_ENV", "test")] {
+        assert gateway.video_source.settings({ name => if name == odd.0 { .Some(odd.1.clone()) } else { .None } }).cache_seconds == 0
+    }
+}

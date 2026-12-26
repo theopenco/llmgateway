@@ -1,0 +1,376 @@
+/// `new Date(text)` as V8 reads it, in UTC as the gateway runs: the ISO form first, then the old one that takes nearly
+/// everything people write.
+namespace gateway.js_date
+
+/// The last millisecond a `Date` can stand for.
+priv const LAST_MS: i64 = 8_640_000_000_000_000
+
+@derive(Copy, Eq)
+priv enum Token {
+    End,
+    Space,
+    Other,
+    Number { n: i64, len: u64 },
+    Symbol(u8),
+    Month(i64),
+    /// Hours to add to those of a clock with twelve.
+    Half(i64),
+    Zone { hours: i64, len: u64 },
+    TimeMark,
+    /// A word that means nothing here.
+    Word,
+}
+
+priv struct Reader { text: std.bytes.Bytes, at: u64, next: Token }
+
+/// Milliseconds since the epoch, `None` for what is no date.
+pub fn parse(text: str) -> Option<i64> {
+    let copy = std.bytes.Bytes.with_capacity(text.len())
+    copy.push_str(text)
+    let r = Reader { text: move copy, at: 0, next: .End }
+    let _ = step(mut r)
+    let c = Composer {}
+    let .Some(token) = read_iso(mut r, mut c) else { return .None }
+    let has_number = c.days > 0
+    loop {
+        match token {
+            .End => break,
+            .Number { n, .. } => {
+                has_number = true
+                if !take_number(mut r, mut c, n) { return .None }
+            },
+            .Half(hours) if c.times > 0 => c.half = .Some(hours),
+            .Month(month) => {
+                c.month = .Some(month)
+                skip(mut r, '-')
+            },
+            .Zone { hours, .. } if has_number => c.set_zone(hours),
+            .Half(_) | .Zone { .. } | .TimeMark | .Word => if has_number || r.next is .Number { .. } { return .None },
+            .Symbol(sign) if (sign == '+' || sign == '-') && (c.is_utc() || c.times > 0) => {
+                if !take_offset(mut r, mut c, sign) { return .None }
+                has_number = true
+            },
+            .Symbol(mark) if (mark == '+' || mark == '-' || mark == ')') && has_number => return .None,
+            .Symbol(_) | .Space | .Other => {},
+        }
+        token = step(mut r)
+    }
+    c.finish()
+}
+
+priv fn take_number(mut r: Reader, mut c: Composer, n: i64) -> bool {
+    if r.next == Token.Symbol(':') {
+        let _ = step(mut r)
+        if r.next == Token.Symbol(':') {
+            if c.times > 0 { return false }
+            return c.add_time(n) && c.add_time(0)
+        }
+        if !c.add_time(n) { return false }
+        skip(mut r, '.')
+        return true
+    }
+    if r.next == Token.Symbol('.') && c.expects_time(n) {
+        let _ = step(mut r)
+        c.add_time(n)
+        let .Number { n: fraction, len } = step(mut r) else { return false }
+        c.end_time(milliseconds(fraction, len))
+        return true
+    }
+    if c.expects_zone_minute(n) {
+        c.zone_minute = .Some(n)
+        return true
+    }
+    if c.expects_time(n) {
+        c.end_time(n)
+        return match r.next {
+            .End | .Space | .Symbol('+') | .Symbol('-') => true,
+            .Zone { len, .. } => len == 1,
+            _ => false,
+        }
+    }
+    if !c.add_day(n) { return false }
+    skip(mut r, '.')
+    skip(mut r, '-')
+    true
+}
+
+priv fn take_offset(mut r: Reader, mut c: Composer, sign: u8) -> bool {
+    c.zone_sign = if sign == '-' { -1 } else { 1 }
+    let n: i64 = 0
+    let len: u64 = 0
+    if r.next is .Number { n: found, len: digits } {
+        n = found
+        len = digits
+        let _ = step(mut r)
+    }
+    if r.next == Token.Symbol(':') {
+        c.zone_hour = .Some(n)
+        c.zone_minute = .None
+    } else if len == 1 || len == 2 {
+        c.zone_hour = .Some(n)
+        c.zone_minute = .Some(0)
+    } else if len == 3 || len == 4 {
+        c.zone_hour = .Some(n / 100)
+        c.zone_minute = .Some(n % 100)
+    } else {
+        return false
+    }
+    true
+}
+
+/// Reads `YYYY-MM-DDTHH:mm:ss.sssZ` as far as it goes. Gives the token the old form goes on with, `End` when all is
+/// read, and `None` when the text can be no date.
+priv fn read_iso(mut r: Reader, mut c: Composer) -> Option<Token> {
+    if r.next == Token.Symbol('+') || r.next == Token.Symbol('-') {
+        let sign = step(mut r)
+        let .Number { n: year, len: 6 } = r.next else { return .Some(sign) }
+        let _ = step(mut r)
+        if sign == Token.Symbol('-') && year == 0 { return .Some(sign) }
+        c.add_day(if sign == Token.Symbol('-') { -year } else { year })
+    } else if r.next is .Number { n: year, len: 4 } {
+        let _ = step(mut r)
+        c.add_day(year)
+    } else {
+        return .Some(step(mut r))
+    }
+    if skip(mut r, '-') {
+        let .Some(month) = two_digits(mut r, 1, 12) else { return .Some(step(mut r)) }
+        c.add_day(month)
+        if skip(mut r, '-') {
+            let .Some(day) = two_digits(mut r, 1, 31) else { return .Some(step(mut r)) }
+            c.add_day(day)
+        }
+    }
+    if r.next == Token.TimeMark {
+        let _ = step(mut r)
+        if !read_iso_time(mut r, mut c)? { return .None }
+    } else if r.next != Token.End {
+        return .Some(step(mut r))
+    }
+    if c.zone_hour is .None && c.times == 0 { c.set_zone(0) }
+    c.is_iso = true
+    .Some(.End)
+}
+
+priv fn read_iso_time(mut r: Reader, mut c: Composer) -> Option<bool> {
+    let hour = two_digits(mut r, 0, 24)?
+    let most: i64 = if hour == 24 { 0 } else { 59 }
+    c.add_time(hour)
+    if !skip(mut r, ':') { return .None }
+    c.add_time(two_digits(mut r, 0, most)?)
+    if skip(mut r, ':') {
+        c.add_time(two_digits(mut r, 0, most)?)
+        if skip(mut r, '.') {
+            let .Number { n, len } = step(mut r) else { return .None }
+            if hour == 24 && n > 0 { return .None }
+            c.add_time(milliseconds(n, len))
+        }
+    }
+    if r.next is .Zone { len: 1, .. } {
+        let _ = step(mut r)
+        c.set_zone(0)
+    } else if r.next == Token.Symbol('+') || r.next == Token.Symbol('-') {
+        c.zone_sign = if step(mut r) == Token.Symbol('-') { -1 } else { 1 }
+        if r.next is .Number { n, len: 4 } {
+            let _ = step(mut r)
+            if n / 100 > 23 || n % 100 > 59 { return .None }
+            c.zone_hour = .Some(n / 100)
+            c.zone_minute = .Some(n % 100)
+        } else {
+            c.zone_hour = .Some(two_digits(mut r, 0, 23)?)
+            if !skip(mut r, ':') { return .None }
+            c.zone_minute = .Some(two_digits(mut r, 0, 59)?)
+        }
+    }
+    .Some(r.next == Token.End)
+}
+
+/// Takes a number of two digits between the two, and nothing else.
+priv fn two_digits(mut r: Reader, least: i64, most: i64) -> Option<i64> {
+    let .Number { n, len: 2 } = r.next else { return .None }
+    if n < least || n > most { return .None }
+    let _ = step(mut r)
+    .Some(n)
+}
+
+// What was read
+
+priv struct Composer {
+    day: [i64; 3] = [1, 1, 1],
+    days: u64 = 0,
+    month: Option<i64> = .None,
+    is_iso: bool = false,
+    time: [i64; 4] = [0, 0, 0, 0],
+    times: u64 = 0,
+    half: Option<i64> = .None,
+    /// 0 when there is no zone.
+    zone_sign: i64 = 0,
+    zone_hour: Option<i64> = .None,
+    zone_minute: Option<i64> = .None,
+}
+
+priv fn Composer.add_day(mut c: Composer, n: i64) -> bool {
+    if c.days >= 3 { return false }
+    c.day[c.days] = n
+    c.days += 1
+    true
+}
+
+priv fn Composer.add_time(mut c: Composer, n: i64) -> bool {
+    if c.times >= 4 { return false }
+    c.time[c.times] = n
+    c.times += 1
+    true
+}
+
+priv fn Composer.end_time(mut c: Composer, n: i64) {
+    c.add_time(n)
+    c.times = 4
+}
+
+priv fn Composer.expects_time(c: Composer, n: i64) -> bool { ((c.times == 1 || c.times == 2) && n < 60) || (c.times == 3 && n < 1000) }
+
+priv fn Composer.expects_zone_minute(c: Composer, n: i64) -> bool { c.zone_hour is .Some(_) && c.zone_minute is .None && n < 60 }
+
+priv fn Composer.set_zone(mut c: Composer, hours: i64) {
+    c.zone_sign = if hours < 0 { -1 } else { 1 }
+    c.zone_hour = .Some(hours.abs())
+    c.zone_minute = .Some(0)
+}
+
+priv fn Composer.is_utc(c: Composer) -> bool { (c.zone_hour ?? 1) == 0 && (c.zone_minute ?? 1) == 0 }
+
+priv fn is_day(n: i64) -> bool { n >= 1 && n <= 31 }
+
+priv fn Composer.finish(c: Composer) -> Option<i64> {
+    if c.days == 0 { return .None }
+    let year = c.day[2]
+    let month = c.day[0]
+    let day = c.day[1]
+    if c.month is .Some(named) {
+        month = named
+        if is_day(c.day[0]) {
+            day = c.day[0]
+            year = c.day[1]
+        } else {
+            year = c.day[0]
+        }
+    } else if c.is_iso || !is_day(c.day[0]) {
+        year = c.day[0]
+        month = c.day[1]
+        day = c.day[2]
+    }
+    if !c.is_iso {
+        if year >= 0 && year <= 49 { year += 2000 } else if year >= 50 && year <= 99 { year += 1900 }
+    }
+    if month < 1 || month > 12 || !is_day(day) { return .None }
+    let hour = c.time[0]
+    if c.half is .Some(more) {
+        if hour > 12 { return .None }
+        hour = hour % 12 + more
+    }
+    let is_midnight = hour == 24 && c.time[1] == 0 && c.time[2] == 0 && c.time[3] == 0
+    if !is_midnight && (hour > 23 || c.time[1] > 59 || c.time[2] > 59 || c.time[3] > 999) { return .None }
+    let offset = c.zone_sign * ((c.zone_hour ?? 0) * 3600 + (c.zone_minute ?? 0) * 60)
+    // A year has nine digits at most, so nothing here can overflow.
+    let ms = ((days_before(year, month) + day - 1) * 86_400 + hour * 3600 + c.time[1] * 60 + c.time[2] - offset) * 1000 + c.time[3]
+    if ms < -LAST_MS || ms > LAST_MS { .None } else { .Some(ms) }
+}
+
+/// Days from the epoch to the first of a month.
+priv fn days_before(year: i64, month: i64) -> i64 {
+    // Counted in years that begin in March, so that the leap day is the last.
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = (if y >= 0 { y } else { y - 399 }) / 400
+    let of_era = y - era * 400
+    let of_year = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5
+    era * 146_097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719_468
+}
+
+/// The first three digits behind the point. `n` has the first nine.
+priv fn milliseconds(n: i64, len: u64) -> i64 {
+    if len == 1 { return n * 100 }
+    if len == 2 { return n * 10 }
+    let found = n
+    for _ in 3u64..std.num.min(len, 9) { found /= 10 }
+    found
+}
+
+// Tokens
+
+/// Gives the token ahead and reads the one behind it.
+priv fn step(mut r: Reader) -> Token {
+    let found = r.next
+    let at = r.at
+    r.next = scan(r.text, mut at)
+    r.at = at
+    found
+}
+
+priv fn skip(mut r: Reader, mark: u8) -> bool {
+    if r.next != Token.Symbol(mark) { return false }
+    let _ = step(mut r)
+    true
+}
+
+priv fn scan(text: [u8], mut at: u64) -> Token {
+    if at >= text.len() { return .End }
+    let from = at
+    let c = text[at]
+    if c >= '0' && c <= '9' { return scan_number(text, mut at) }
+    if c == ':' || c == '-' || c == '+' || c == '.' || c == ')' {
+        at += 1
+        return .Symbol(c)
+    }
+    let space = gateway.completion.space_at(text[at..])
+    if space > 0 {
+        at += space
+        return .Space
+    }
+    if c >= 'A' {
+        while at < text.len() && text[at] >= 'A' && gateway.completion.space_at(text[at..]) == 0 { at += 1 }
+        return word(text[from..at])
+    }
+    at += 1
+    if c != '(' { return .Other }
+    let depth: u64 = 1
+    while at < text.len() && depth > 0 {
+        if text[at] == '(' { depth += 1 } else if text[at] == ')' { depth -= 1 }
+        at += 1
+    }
+    .Other
+}
+
+priv fn scan_number(text: [u8], mut at: u64) -> Token {
+    let from = at
+    while at < text.len() && text[at] == '0' { at += 1 }
+    let n: i64 = 0
+    let digits: u64 = 0
+    while at < text.len() && text[at] >= '0' && text[at] <= '9' {
+        if digits < 9 { n = n * 10 + (text[at] - '0').to_i64() }
+        digits += 1
+        at += 1
+    }
+    .Number { n, len: at - from }
+}
+
+priv const MONTHS: [str; 12] = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
+
+priv fn word(text: [u8]) -> Token {
+    let low = gateway.contents.lowered(text[..std.num.min(text.len(), 3)])
+    // Months may be written out, everything else has to be the word itself.
+    for i in 0..12u64 { if low == MONTHS[i] { return .Month(i.to_i64() + 1) } }
+    if text.len() > 3 { return .Word }
+    match low {
+        "am" => .Half(0),
+        "pm" => .Half(12),
+        "ut" | "utc" | "gmt" | "z" => .Zone { hours: 0, len: text.len() },
+        "cdt" | "est" => .Zone { hours: -5, len: 3 },
+        "cst" | "mdt" => .Zone { hours: -6, len: 3 },
+        "edt" => .Zone { hours: -4, len: 3 },
+        "mst" | "pdt" => .Zone { hours: -7, len: 3 },
+        "pst" => .Zone { hours: -8, len: 3 },
+        "t" => .TimeMark,
+        _ => .Word,
+    }
+}

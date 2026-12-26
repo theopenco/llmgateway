@@ -1,0 +1,29 @@
+/// `connectUpstream` of `realtime/connect-upstream.ts`: opens the provider's socket of a session.
+namespace gateway.realtime_connect
+
+/// `query` holds the parameters of a provider that is set up by its URL. A refusal is what a client is told when its session
+/// cannot begin; the reason of any other failure goes to the process log alone.
+pub fn open(mut d: gateway.desk.Desk, about: gateway.realtime.About, access: gateway.realtime_target.Access, query: str = "") -> gateway.realtime_socket.Link needs { gateway.desk.Host } fails { gateway.auth.Refusal } {
+    let catalogue = d.catalogue
+    let target = gateway.realtime_target.resolve(about, access, catalogue.provider(about.own.provider_id), d.cfg.environment, query) catch {
+        gateway.calls.Misconfigured { message } => fail unconnected(d, about, message),
+        _ => ?,
+    }
+    let is_guarded = target.is_guarded && d.cfg.realtime.guards_addresses
+    if is_guarded && !gateway.realtime_target.is_safe(target) { fail gateway.realtime_target.unsafe_url() }
+    let headers = [gateway.desk.Header { name: header.0.clone(), value: header.1.clone() } for header in target.headers]
+    gateway.desk.open_socket_to(mut d, target.url, headers, is_guarded, d.cfg.realtime.handshake_ms.to_u64()) catch {
+        gateway.desk.Unopened.Late => fail refused(504, "upstream_connect_timeout", "Realtime provider connection timed out."),
+        gateway.desk.Unopened.Private => fail gateway.realtime_target.unsafe_address(),
+        gateway.desk.Unopened.Declined(status) => fail refused(502, "upstream_connect_failed", "Upstream provider rejected the realtime connection (status $status)."),
+        gateway.desk.Unopened.Broken(message) => fail unconnected(d, about, message),
+    }
+}
+
+priv fn refused(status: u16, code: str, message: str) -> gateway.auth.Refusal { gateway.auth.Refusal { status, code: .Some(code.clone()), message: message.clone() } }
+
+priv fn unconnected(d: gateway.desk.Desk, about: gateway.realtime.About, message: str) -> gateway.auth.Refusal needs { gateway.desk.Host } {
+    let line = if about.own.provider_id == "elevenlabs" { gateway.journal.warn("ElevenLabs realtime upstream connect failed").text("error", message) } else { gateway.journal.error("Realtime upstream connect failed").cause(message) }
+    gateway.desk.tell(d, line.text("sessionId", about.id))
+    refused(502, "upstream_connect_failed", "Failed to connect to the upstream realtime provider.")
+}

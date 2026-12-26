@@ -1,0 +1,45 @@
+/// Clients that send their bodies slowly, or do not take their answers. Each keeps a thread that waits, where TypeScript needs
+/// none, so there is a limit. Requests that count among the running ones have that of `GATEWAY_MAX_INFLIGHT_REQUESTS` and
+/// those of their organization, as in TypeScript. Of all others an organization keeps no more than a twentieth of the
+/// threads, and all organizations together half of them.
+namespace gateway.desk
+
+/// How long a request may keep its thread waiting before that counts.
+priv const UNCOUNTED_NS: u64 = 1_000_000_000
+
+/// Waits until the client has sent something, or takes more if `writes`. False when it did not in time, or when too many
+/// others are as slow.
+priv fn wait_for_client(mut d: Desk, writes: bool, until_ns: u64) -> bool needs { Host } {
+    let began = std.sys.Clock.now()
+    let is_bounded = !d.client.is_slow && !d.world.seats[d.seat].held.with { mut h => h.is_counted }
+    if is_bounded {
+        let soon = began + UNCOUNTED_NS.saturating_sub(d.client.waited_ns)
+        if soon < until_ns {
+            let woken = wait_for(mut d, d.client.fd, writes, soon, false)
+            d.client.waited_ns = d.client.waited_ns.saturating_add(std.sys.Clock.now() - began)
+            if woken is .Ready { return true }
+            if !be_slow(mut d) { return false }
+        }
+    }
+    wait_for(mut d, d.client.fd, writes, until_ns, false) is .Ready
+}
+
+/// Takes one of the places for slow requests, which is given back with the request.
+priv fn be_slow(mut d: Desk) -> bool {
+    let whose = d.client.organization.clone()
+    let threads = d.world.threads.requests
+    let has_place = d.world.common.with { mut c => {
+        let mine: u64 = 0
+        for other in c.slow { if other == whose { mine += 1 } }
+        let is_free = mine < std.num.max(threads / 20, 1u64) && c.slow.len() < std.num.max(threads / 2, 1u64)
+        if is_free { c.slow.push(whose.clone()) }
+        is_free
+    } }
+    if has_place { hold(d) { mut h => h.slow = .Some(whose.clone()) } }
+    d.client.is_slow = has_place
+    has_place
+}
+
+pub fn World.end_slow(w: World, whose: str) {
+    w.common.with { mut c => if c.slow.find_index({ other => other == whose }) is .Some(at) { let _ = try c.slow.remove(at) } }
+}

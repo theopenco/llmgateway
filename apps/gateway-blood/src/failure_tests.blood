@@ -70,6 +70,8 @@ fn who_of(item: std.json.DocNode) -> gateway.failure.Who {
         model: text(item, "usedModel"),
         stealth: flag(item, "stealth"),
         moved: flag(item, "moved"),
+        // Every key the recording gateway has is the platform's.
+        platform: true,
     }
 }
 
@@ -151,7 +153,7 @@ test "streams that break after their first event" {
             let _ = gateway.stream.feed(mut s, text(item, "body"), mut out)
             let cause = cause_of(text(item, "cause"))
             let stealth = flag(item, "stealth")
-            gateway.failure.push_event(cause, mut s, mut out, stealth)
+            gateway.failure.push_event(cause, mut s, mut out, who_of(item))
             gateway.completion_tests.check_same(name, out, text(item, "client"))
             let .Some(row) = item.get("row") else { fail std.NotFound {} }
             let d = gateway.failure.details(cause, s, text(item, "provider"), text(item, "usedModel"), count(item, "timedOutAt").to_i64())

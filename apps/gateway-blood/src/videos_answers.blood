@@ -1,0 +1,316 @@
+/// What a provider answers to the request for a video: the job's id and what its row keeps, or why there is none
+/// (`fetchUpstreamJson`, `classifyVideoError` and the ends of the `create…VideoJob` functions of `videos.ts`).
+namespace gateway.videos_answers
+
+/// What a failed answer is about, beyond its status.
+@derive(Copy, Eq, Show)
+pub enum Tag {
+    None,
+    /// The provider serves nothing for this organization any more.
+    IdentifierBlocked,
+    ContentFilter,
+    /// A refusal of the request itself inside a 200, which has no status to tell.
+    AboutRequest,
+}
+
+/// An error a provider answered with, by its status or inside a 200.
+pub struct Fault {
+    pub status: u64,
+    pub status_text: str,
+    /// What the client is told, unless it is about our account.
+    pub message: str,
+    pub tag: Tag = .None,
+    /// The answer as it came.
+    pub text: str,
+}
+
+/// Reads an answer. `status_text` is the reason phrase it came with. `has_codes` says that the provider has a way of its own
+/// to report an error inside a 200, as Alibaba and the older models of MiniMax do.
+pub fn read(provider: str, stealth: bool, status: u64, status_text: str, bytes: [u8], has_codes: bool = true) -> gateway.value.Value fails { Fault } {
+    let mark: [u8; 3] = b"\xef\xbb\xbf"
+    let text = std.text.from_utf8_lossy(bytes[(if std.bytes.starts_with(bytes, mark) { 3 } else { 0 })..])
+    let body = body_of(text)
+    if status < 200 || status > 299 {
+        let json = gateway.value.to_json(body)
+        let told: str = "Upstream provider error ($status)"
+        if gateway.value.get(body, "error") is .Some(error) && gateway.value.text_at(error, "message") is .Some(message) { told = message.to_owned() }
+        let t = gateway.retry.Text.of(json)
+        if gateway.retry.is_identifier_blocked(t) { fail blocked(status, status_text, text) }
+        fail Fault {
+            status,
+            status_text: status_text.clone(),
+            message: if stealth { gateway.failure.redacted(status) } else { told },
+            tag: if gateway.retry.is_content_filtered(t) { .ContentFilter } else { .None },
+            text,
+        }
+    }
+    let .Some(reported) = reported_error(provider, body, has_codes) else { return body }
+    let canonical = gateway.failure.status_text(reported.status).to_owned()
+    if reported.is_about_request { fail Fault { status: reported.status, status_text: canonical, message: reported.message.clone(), tag: .AboutRequest, text } }
+    if gateway.retry.is_identifier_blocked(gateway.retry.Text.of(reported.message)) { fail blocked(reported.status, canonical, text) }
+    fail Fault {
+        status: reported.status,
+        status_text: canonical,
+        message: if stealth { gateway.failure.redacted(reported.status) } else { reported.message.clone() },
+        text,
+    }
+}
+
+priv fn blocked(status: u64, status_text: str, text: str) -> Fault {
+    Fault { status, status_text: status_text.clone(), message: gateway.retry.BLOCKED_MESSAGE, tag: .IdentifierBlocked, text: text.clone() }
+}
+
+/// The answer as an object. What is none is the message of an error.
+priv fn body_of(text: str) -> gateway.value.Value {
+    if text.is_empty() { return .Object([]) }
+    let parsed: Option<gateway.value.Value> = try gateway.value.parse(text)
+    if move parsed is .Some(value) && (value is .Object(_) | .List(_)) { return value }
+    .Object([gateway.value.named("error", .Object([gateway.value.named("message", .Text(text.clone()))]))])
+}
+
+priv struct Reported {
+    status: u64,
+    message: str,
+    is_about_request: bool = false,
+}
+
+/// An error inside a 200.
+priv fn reported_error(provider: str, body: gateway.value.Value, has_codes: bool) -> Option<Reported> {
+    if gateway.value.text_at(body, "msg") is .Some(message) && !message.is_empty() && gateway.value.get(body, "code") is .Some(code) && code is .Number(n) && n != 200.0 {
+        return .Some(Reported { status: if n >= 400.0 && n <= 599.0 { n.floor().to_u64() } else { 502 }, message: message.to_owned() })
+    }
+    if !has_codes { return .None }
+    match provider {
+        "minimax" => minimax_error(body),
+        "alibaba" => alibaba_error(body),
+        _ => .None,
+    }
+}
+
+/// `readMinimaxVideoError`. The newer models report no such thing, and with them nothing is found.
+priv fn minimax_error(body: gateway.value.Value) -> Option<Reported> {
+    let base = gateway.value.get(body, "base_resp")?
+    if !gateway.value.is_truthy(base) { return .None }
+    let code = gateway.value.get(base, "status_code")
+    let number: f64 = -1.0
+    if code is .Some(found) && found is .Number(n) { number = n }
+    if number == 0.0 { return .None }
+    let (status, is_about_request) = gateway.videos_errors.minimax_status(number)
+    let why = gateway.value.get(base, "status_msg")
+    let reason: str = if why is .Some(found) && !gateway.value.is_nullish(found) { shown(found) } else { "unknown error" }
+    let named: str = if code is .Some(found) { shown(found) } else { "undefined" }
+    .Some(Reported { status, message: "MiniMax video API error: $reason (code $named)", is_about_request })
+}
+
+/// `getAlibabaVideoTaskId`.
+priv fn alibaba_task(body: gateway.value.Value) -> Option<str> {
+    let output = gateway.value.get(body, "output")?
+    if gateway.value.text_at(output, "task_id") is .Some(id) { .Some(id.to_owned()) } else { .None }
+}
+
+/// `readAlibabaVideoError`.
+priv fn alibaba_error(body: gateway.value.Value) -> Option<Reported> {
+    if !(alibaba_task(body) ?? "").is_empty() { return .None }
+    let message: str = if gateway.value.text_at(body, "message") is .Some(found) { found.to_owned() } else { NO_TASK }
+    let code: str = if gateway.value.text_at(body, "code") is .Some(found) { found.to_owned() } else { "" }
+    let status: u64 = if code == "InvalidApiKey" { 401 } else if code == "Arrearage" { 402 } else if code.starts_with("Throttling") { 429 } else { 502 }
+    if code.is_empty() { return .Some(Reported { status, message }) }
+    .Some(Reported {
+        status, message: "Alibaba video API error: $message (code $code)", is_about_request: code.starts_with("InvalidParameter") || code.starts_with("DataInspection"),
+    })
+}
+
+/// `String(value)`.
+priv fn shown(value: gateway.value.Value) -> str {
+    match value {
+        .Undefined => "undefined",
+        .Null => "null",
+        .Bool(on) => if on { "true" } else { "false" },
+        .Number(x) => {
+            if x == std.f64.INFINITY { return "Infinity" }
+            if x == std.f64.NEG_INFINITY { return "-Infinity" }
+            let out = std.bytes.Bytes.with_capacity(24)
+            gateway.js.push_number(mut out, x)
+            out.into_str_lossy()
+        },
+        .Text(text) => text.clone(),
+        .List(items) => {
+            let out: str = ""
+            for at in 0..items.len() {
+                if at > 0 { out.push(",") }
+                if !gateway.value.is_nullish(items[at]) { out.push(shown(items[at])) }
+            }
+            out
+        },
+        .Object(_) => "[object Object]",
+    }
+}
+
+// What becomes of a failure
+
+/// `classifyVideoError`: what decides about the next key, and what the client and the log are told.
+@derive(Copy, Eq, Show)
+pub struct Verdict {
+    pub retry: gateway.retry.Reason,
+    pub finish: gateway.retry.Reason,
+}
+
+/// For an error of the gateway's own, such as an answer without an id.
+pub fn judge_refusal(status: u64, message: str) -> Verdict {
+    let reason = gateway.retry.reason_of(status, message)
+    Verdict { retry: reason, finish: reason }
+}
+
+/// `own_key` when the organization's own key was used.
+pub fn judge(fault: Fault, own_key: bool) -> Verdict {
+    if fault.tag == .IdentifierBlocked { return Verdict { retry: .ClientError, finish: .ClientError } }
+    let by_message = gateway.retry.reason_of(fault.status, fault.message)
+    if fault.tag == .AboutRequest {
+        // The code settles it, unless the text blames our account.
+        let as_request = gateway.retry.reason_of(400, fault.text)
+        return Verdict { retry: by_message, finish: if !own_key && as_request.may_retry() { as_request } else { .ClientError } }
+    }
+    let by_body = gateway.retry.reason_of(fault.status, fault.text)
+    let retry = if by_message.may_retry() { by_message } else { by_body }
+    // A moderation block keeps its own answer, also when it came as a failure of the server.
+    let is_filtered = by_body is .ContentFilter || (fault.status >= 500 && gateway.retry.is_content_filtered(gateway.retry.Text.of(fault.text)))
+    Verdict { retry, finish: if is_filtered { .ContentFilter } else { retry } }
+}
+
+// What becomes of a job
+
+pub struct Accepted {
+    pub upstream_id: str,
+    /// `upstreamResponse`: the answer with what was asked for.
+    pub response: gateway.value.Value,
+}
+
+priv const NO_TASK: str = "Alibaba video response did not include a task id"
+
+/// The job the provider has taken on.
+pub fn accept(
+    order: gateway.videos_bodies.Order, access: gateway.videos_bodies.Access, sent: gateway.videos_bodies.Sent, move raw: gateway.value.Value,
+) -> Accepted fails { gateway.auth.Refusal } {
+    let seconds: gateway.value.Value = .Number(order.seconds.to_f64())
+    let named_id: Option<str> = match access.provider {
+        "alibaba" => alibaba_task(raw),
+        "google-ai-studio" => if gateway.value.text_at(raw, "id") is .Some(id) { .Some(id.to_owned()) } else { .None },
+        "google-vertex" => if gateway.value.text_at(raw, "name") is .Some(id) && !id.is_empty() { .Some(id.to_owned()) } else { id_of(raw) },
+        _ => id_of(raw),
+    }
+    let id = named_id ?? ""
+    if id.is_empty() { fail gateway.auth.Refusal { status: 502, message: no_id(access.provider) } }
+    let is_done = gateway.value.get(raw, "done") is .Some(done) && done is .Bool(true)
+    let has_failed = access.provider == "xai" && gateway.videos_errors.finished_error(raw) is .Some(_)
+    let fields: Vec<gateway.value.Field> = if move raw is .Object(found) { found } else { [] }
+    let output: view gateway.videos_catalogue.Size = if sent.output is .Some(size) { size } else { order.size }
+    match access.provider {
+        "openai" | "meta" => {
+            put(mut fields, "model", .Text(sent.name.clone()))
+            if gateway.value.text_in(fields, "seconds") is .None { put(mut fields, "seconds", .Text("${order.seconds}")) }
+        },
+        "google-vertex" => {
+            put(mut fields, "name", .Text(id.clone()))
+            put(mut fields, "status", .Text(if is_done { "completed" } else { "queued" }))
+            put(mut fields, "duration", seconds)
+            if access.vertex is .Some(place) {
+                put(mut fields, "google_vertex_project_id", .Text(place.project.clone()))
+                put(mut fields, "google_vertex_region", .Text(place.location.clone()))
+                put(mut fields, "google_vertex_model_name", .Text(sent.name.clone()))
+                put(mut fields, "google_vertex_generate_audio", .Bool(order.audio))
+                if place.output_uri is .Some(uri) { put(mut fields, "google_vertex_output_storage_uri", .Text(uri.clone())) }
+            }
+        },
+        "atlascloud" => {
+            put(mut fields, "model", .Text(sent.name.clone()))
+            put(mut fields, "status", .Text("queued"))
+            put(mut fields, "duration", seconds)
+            put(mut fields, "aspect_ratio", if sent.ratio is .Some(ratio) { .Text(ratio.clone()) } else { .Undefined })
+            put(mut fields, "sound", .Bool(order.audio))
+            put(mut fields, "audio", .Bool(order.audio))
+        },
+        "bytedance" => {
+            if !(gateway.value.get_in(fields, "status") is .Some(found) && !gateway.value.is_nullish(found)) { put(mut fields, "status", .Text("queued")) }
+            let audio = order.audio
+            let has_video = !order.videos.is_empty()
+            if order.draft is .Finalize { seconds: drafted, audio: sounded, has_video: used, .. } {
+                put(mut fields, "duration", .Number(drafted.to_f64()))
+                audio = sounded
+                has_video = used
+            } else {
+                put(mut fields, "duration", seconds)
+                put(mut fields, "aspect_ratio", if sent.ratio is .Some(ratio) { .Text(ratio.clone()) } else { .Undefined })
+            }
+            put(mut fields, "llmgateway_video_token_pricing", .Object([
+                gateway.value.named("resolution", .Text(order.size.resolution.clone())),
+                gateway.value.named("includeAudio", .Bool(audio)),
+                gateway.value.named("hasVideoInput", .Bool(has_video)),
+            ]))
+        },
+        "fal-ai" => {
+            // That the queue has taken it is no video yet: the worker fetches the result.
+            put(mut fields, "status", .Text("queued"))
+            put(mut fields, "seconds", seconds)
+        },
+        "google-ai-studio" => {
+            put(mut fields, "id", .Text(id.clone()))
+            put(mut fields, "model", .Text(sent.name.clone()))
+            // An edit is as long as its source, which Google caps.
+            let is_edit = order.source is .Some(source) && source.is_edit
+            put(mut fields, "duration", if is_edit { .Number(LONGEST_SOURCE) } else { seconds })
+        },
+        kind => {
+            if kind == "alibaba" { put(mut fields, "task_id", .Text(id.clone())) }
+            put(mut fields, "model", .Text(sent.name.clone()))
+            // The result is asked for later, unless xAI has failed already.
+            put(mut fields, "status", .Text(if has_failed { "failed" } else { "queued" }))
+            put(mut fields, "duration", seconds)
+        },
+    }
+    describe(mut fields, output)
+    Accepted { upstream_id: id, response: .Object(move fields) }
+}
+
+/// `GEMINI_OMNI_MAX_SOURCE_VIDEO_SECONDS`.
+priv const LONGEST_SOURCE: f64 = 10.0
+
+priv fn put(mut fields: Vec<gateway.value.Field>, key: str, move value: gateway.value.Value) { gateway.value.set(mut fields, key.clone(), move value) }
+
+/// `addRequestedVideoMetadata`: what the provider does not say of size and shape.
+priv fn describe(mut fields: Vec<gateway.value.Field>, size: gateway.videos_catalogue.Size) {
+    if !has_text(fields, "size") { put(mut fields, "size", .Text(size.size.clone())) }
+    if !has_text(fields, "resolution") { put(mut fields, "resolution", .Text(size.resolution.clone())) }
+    if !has_number(fields, "width") { put(mut fields, "width", .Number(size.width.to_f64())) }
+    if !has_number(fields, "height") { put(mut fields, "height", .Number(size.height.to_f64())) }
+}
+
+priv fn has_text(fields: Vec<gateway.value.Field>, key: str) -> bool { if gateway.value.text_in(fields, key) is .Some(text) { !text.is_empty() } else { false } }
+
+priv fn has_number(fields: Vec<gateway.value.Field>, key: str) -> bool {
+    if gateway.value.get_in(fields, key) is .Some(value) && value is .Number(x) { x != std.f64.INFINITY && x != std.f64.NEG_INFINITY } else { false }
+}
+
+/// `extractUpstreamVideoId`.
+priv fn id_of(body: gateway.value.Value) -> Option<str> {
+    for key in ["name", "id", "request_id", "video_id", "task_id", "job_id", "taskId"] {
+        if gateway.value.text_at(body, key) is .Some(id) && !id.is_empty() { return .Some(id.to_owned()) }
+    }
+    let data = gateway.value.get(body, "data")?
+    for key in ["taskId", "task_id", "id"] { if gateway.value.text_at(data, key) is .Some(id) && !id.is_empty() { return .Some(id.to_owned()) } }
+    .None
+}
+
+priv fn no_id(provider: str) -> str {
+    match provider {
+        "openai" => "OpenAI video response did not include an id",
+        "google-vertex" => "Google Vertex video response did not include an operation name",
+        "atlascloud" => "AtlasCloud video response did not include a prediction id",
+        "bytedance" => "ByteDance video response did not include a task id",
+        "minimax" => "MiniMax video response did not include a task id",
+        "xai" => "xAI video response did not include a request id",
+        "meta" => "Meta video response did not include an id",
+        "fal-ai" => "fal video response did not include a request_id",
+        "google-ai-studio" => "Google AI Studio video response did not include an interaction id",
+        _ => NO_TASK,
+    }
+}

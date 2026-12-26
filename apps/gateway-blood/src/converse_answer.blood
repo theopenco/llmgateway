@@ -12,7 +12,11 @@ pub fn read(body: [u8], route: gateway.types.Route, now_ms: i64) -> gateway.comp
     let root = doc.root()
     if !root.is_object() { fail .Malformed }
     if gateway.completion.is_truthy(root.get("error")) { return gateway.completion.read_blocked(body, root, route.mapping.answers ?? route.traits, now_ms)? }
-    if root.get("choices") is .Some(_) || has_safeguards(root) || !gateway.completion.is_ordered(root) { fail .Unsupported }
+    if root.get("choices") is .Some(choices) {
+        if !choices.is_array() { fail .Unsupported }
+        return gateway.completion.read_choices(body, route, now_ms)?
+    }
+    if !gateway.completion.is_ordered(root) { fail .Unsupported }
     let answer = Answer {
         content: std.bytes.Bytes.with_capacity(body.len())
         thinking: std.bytes.Bytes.new()
@@ -46,6 +50,7 @@ pub fn read(body: [u8], route: gateway.types.Route, now_ms: i64) -> gateway.comp
         json.push_bytes(answer.details)
         json.push_byte(']')
     }
+    push_verdicts(mut json, root)
     json.push_str("},\"finish_reason\":")
     gateway.js.push_str(mut json, gateway.completion.openai_finish_reason(reason, "aws-bedrock", calls is .Some(_)))
     // `gateway.completion.push` fills in the usage.
@@ -180,13 +185,14 @@ priv fn answer_reason(root: std.json.DocNode) -> Option<str> {
     }
 }
 
-/// Results of Anthropic's own safeguards, which only requests TypeScript serves ask for.
-priv fn has_safeguards(node: std.json.DocNode) -> bool {
-    let .Some(fields) = gateway.completion.present(node, "additionalModelResponseFields") else { return false }
-    let results = gateway.completion.present(fields, "safeguard_results")
-    if results is .Some(list) { return list.is_array() && list.len() > 0 }
-    let .Some(delta) = gateway.completion.present(fields, "delta") else { return false }
-    if delta.get("safeguard_results") is .Some(list) { list.is_array() && list.len() > 0 } else { false }
+/// Appends what Anthropic's own safeguards found, in an answer or in the event that ends a stream.
+priv fn push_verdicts(mut json: std.bytes.Bytes, node: std.json.DocNode) {
+    let .Some(fields) = gateway.completion.present(node, "additionalModelResponseFields") else { return }
+    if gateway.completion.present(fields, "safeguard_results") is .Some(list) {
+        gateway.anthropic.push_verdicts(mut json, .Some(list))
+    } else if gateway.completion.present(fields, "delta") is .Some(delta) {
+        gateway.anthropic.push_verdicts(mut json, delta.get("safeguard_results"))
+    }
 }
 
 /// The counts of a `usage` object. Bedrock counts cached tokens beside the input, OpenAI within it.
@@ -235,6 +241,8 @@ priv fn push_head(mut json: std.bytes.Bytes, object: str, label: str, now_ms: i6
 pub struct State {
     /// The start of a frame whose end is yet to come.
     pub pending: Vec<u8> = [],
+    /// How many bytes there have to be before more can be said.
+    wanted: u64 = PRELUDE,
     pub is_broken: bool = false,
     /// The thinking of blocks that wait for their signature.
     pub thoughts: Vec<OpenThought> = [],
@@ -265,17 +273,18 @@ pub fn unframe(mut state: State, chunk: [u8], mut events: std.bytes.Bytes) -> bo
     if state.is_broken { return false }
     if state.pending.len() == 0 {
         let used = read_frames(mut state, chunk, mut events)
-        keep(mut state.pending, chunk[used..])
-        return !state.is_broken
+        state.pending.push_bytes(chunk[used..])
+    } else {
+        state.pending.push_bytes(chunk)
+        if state.pending.len() < state.wanted { return true }
+        let data = std.mem.replace(mut state.pending, [])
+        let used = read_frames(mut state, data, mut events)
+        data.consume(used)
+        state.pending = move data
     }
-    let data = std.mem.replace(mut state.pending, [])
-    keep(mut data, chunk)
-    let used = read_frames(mut state, data, mut events)
-    keep(mut state.pending, data[used..])
+    state.wanted = if state.pending.len() < PRELUDE { PRELUDE } else { u32_at(state.pending, 0) }
     !state.is_broken
 }
-
-priv fn keep(mut to: Vec<u8>, bytes: [u8]) { for b in bytes { to.push(b) } }
 
 /// Bytes of an unfinished frame. Any left when the stream ends make it malformed.
 pub fn pending_bytes(state: State) -> u64 { state.pending.len() }
@@ -417,19 +426,26 @@ priv fn block_index(event: std.json.DocNode) -> u64 fails { gateway.completion.F
 priv fn start_block(mut s: gateway.stream.Stream, event: std.json.DocNode, mut out: std.bytes.Bytes) fails { gateway.completion.Fault } {
     let .Some(start) = gateway.completion.present(event, "start") else { return }
     let .Some(call) = gateway.completion.present(start, "toolUse") else { return }
+    if !gateway.completion.is_truthy(.Some(call)) { return }
     let id = text_under(call, "toolUseId")
-    let .Some(name) = call.get("name") else { fail .Unsupported }
-    if id == "" || !name.is_str() { fail .Unsupported }
+    for key in ["toolUseId", "name"] { if call.get(key) is .Some(node) && !node.is_str() && !node.is_null() { fail .Unsupported } }
     let index = block_index(event)?
     let delta = std.bytes.Bytes.with_capacity(128)
     delta.push_str("\"tool_calls\":[{\"index\":")
     delta.push_u64(index)
     let logged = std.bytes.Bytes.with_capacity(128)
-    logged.push_str("\"id\":")
-    gateway.js.push_str(mut logged, id)
-    logged.push_str(",\"type\":\"function\",\"function\":{\"name\":")
-    gateway.js.push_str(mut logged, text_in(.Some(name)))
-    logged.push_str(",\"arguments\":\"\"}}]")
+    if call.get("toolUseId") is .Some(node) {
+        logged.push_str("\"id\":")
+        gateway.completion.push_value(mut logged, node)
+        logged.push_byte(',')
+    }
+    logged.push_str("\"type\":\"function\",\"function\":{")
+    if call.get("name") is .Some(node) {
+        logged.push_str("\"name\":")
+        gateway.completion.push_value(mut logged, node)
+        logged.push_byte(',')
+    }
+    logged.push_str("\"arguments\":\"\"}}]")
     delta.push_byte(',')
     delta.push_bytes(logged)
     delta.push_str(",\"role\":\"assistant\"")
@@ -477,6 +493,8 @@ priv fn add_piece(mut s: gateway.stream.Stream, event: std.json.DocNode, mut out
         return
     }
     if gateway.completion.is_truthy(delta.get("toolUse")) && delta.get("toolUse") is .Some(call) {
+        // Even arguments of a call that never began leave a list in the log.
+        gateway.stream.note_calls(mut s)
         add_arguments(mut s, index, event.get("contentBlockIndex") is .Some(_), call.get("input"), mut out)?
         return
     }
@@ -559,14 +577,17 @@ priv fn stop(mut s: gateway.stream.Stream, event: std.json.DocNode, mut out: std
         s.converse.is_over = true
         return
     }
-    if has_safeguards(event) { fail .Unsupported }
     let shown: str = match reason {
         "max_tokens" | "model_context_window_exceeded" => "length",
         "tool_use" => "tool_calls",
         "content_filtered" | "refusal" => "content_filter",
         _ => "stop",
     }
-    push_delta(mut s, b"", .Some(shown.clone()), .None, mut out)
+    let verdicts = std.bytes.Bytes.new()
+    push_verdicts(mut verdicts, event)
+    // That begins with the comma it has behind other members.
+    let delta: [u8] = if verdicts.len() > 0 { verdicts.view_of()[1..] } else { b"" }
+    push_delta(mut s, delta, .Some(shown.clone()), .None, mut out)
     s.finish_reason = .Some(if reason == "refusal" { "refusal" } else { move shown })
 }
 
@@ -582,6 +603,7 @@ priv fn count(mut s: gateway.stream.Stream, found: gateway.types.Usage, mut out:
     let minutes: Option<u64> = if found.cache_write_5m_tokens is .Some(_) { found.cache_write_5m_tokens } else { s.usage.cache_write_5m_tokens }
     let hour: Option<u64> = if found.cache_write_1h_tokens is .Some(_) { found.cache_write_1h_tokens } else { s.usage.cache_write_1h_tokens }
     s.usage = found.clone()
+    gateway.stream.take_prompt(mut s, found.prompt_tokens)
     s.usage.reasoning_tokens = reasoning
     s.usage.completion_tokens = completion
     s.usage.total_tokens = total

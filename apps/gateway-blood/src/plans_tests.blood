@@ -1,0 +1,121 @@
+/// Checks gateway.plans against testdata/plans.json, which the compiled TypeScript produced.
+namespace gateway.plans_tests
+
+priv fn text(node: std.json.DocNode, key: str) -> Option<str> { if node.get(key) is .Some(value) { value.as_str() } else { .None } }
+
+priv fn amount(node: std.json.DocNode, key: str) -> f64 { std.num.parse_f64(text(node, key) ?? "0") ?? 0.0 }
+
+/// `YYYY-MM-DDTHH:MM:SS.mmmZ` in milliseconds.
+priv fn moment(node: std.json.DocNode, key: str) -> Option<i64> {
+    let iso = text(node, key)?
+    gateway.rows.timestamp_ms("${iso[..10]} ${iso[11..23]}")
+}
+
+priv fn plans_in(node: std.json.DocNode) -> gateway.plans.Plans {
+    gateway.plans.Plans {
+        kind: gateway.plans.Kind.of(text(node, "kind") ?? "default"),
+        dev: text(node, "devPlan") ?? "none",
+        dev_limit: text(node, "devPlanCreditsLimit") ?? "0",
+        dev_used: amount(node, "devPlanCreditsUsed"),
+        dev_ends_ms: moment(node, "devPlanExpiresAt"),
+        overflows: gateway.completion.is_truthy(node.get("devPlanPaygEnabled")),
+        week: gateway.plans.Window { used: amount(node, "devPlanPremiumCreditsUsed"), since_ms: moment(node, "devPlanPremiumWeekStart") },
+        day: gateway.plans.Window { used: amount(node, "devPlanDailyCreditsUsed"), since_ms: moment(node, "devPlanDayStart") },
+        chat: text(node, "chatPlan") ?? "none",
+        chat_limit: amount(node, "chatPlanCreditsLimit"),
+        chat_used: amount(node, "chatPlanCreditsUsed"),
+        chat_ends_ms: moment(node, "chatPlanExpiresAt"),
+    }
+}
+
+priv fn said(refusal: Option<gateway.auth.Refusal>) -> str {
+    let .Some(found) = refusal else { return "null" }
+    // An error TypeScript did not mean to throw has no words for the caller.
+    if found.status == 500 { return "[500,null]" }
+    let out = std.bytes.Bytes.new()
+    out.push_str("[${found.status},")
+    gateway.js.push_str(mut out, found.message)
+    out.push_byte(']')
+    out.into_str_lossy()
+}
+
+priv fn wanted(case: std.json.DocNode, key: str) -> str { if case.get(key) is .Some(found) { std.text.from_utf8_lossy(found.raw_bytes()) } else { "" } }
+
+test "plans allow and refuse what they do in TypeScript" {
+    provide { std.sys.Host } {
+        let doc = std.json.Doc.parse(std.sys.Fs.read_text("testdata/plans.json")?)?
+        let .Some(rule_node) = doc.root().get("rules") else { fail std.NotFound {} }
+        let .Some(cases) = doc.root().get("cases") else { fail std.NotFound {} }
+        let rules = gateway.plans.parse_rules(rule_node)?
+        assert cases.len() >= 300
+        let items = cases.elems()
+        while items.next(cases) is .Some(case) {
+            let what = std.text.from_utf8_lossy(case.raw_bytes())
+            let .Some(node) = case.get("organization") else { fail std.NotFound {} }
+            let .Some(left) = case.get("left") else { fail std.NotFound {} }
+            let .Some(exhausted) = case.get("exhausted") else { fail std.NotFound {} }
+            let now = if case.get("now") is .Some(at) { at.as_i64() ?? 0 } else { 0 }
+            let multiplier: f64 = if text(case, "multiplier") is .Some(_) { amount(case, "multiplier") } else { 2.0 }
+            let plans = plans_in(node)
+            let balance = amount(node, "credits")
+            let credits = plans.credits(balance)
+            let amounts: [f64; 4] = [credits.regular, credits.dev, credits.chat, credits.total]
+            for i in 0..4u64 { std.test.assert_eq("$what: credits $i", amounts[i], if left.at(i) is .Some(x) { x.as_f64() ?? -1.0 } else { -1.0 }) }
+            let class: str = match plans.class() {
+                .Default | .Other => "regular",
+                .Devpass => "dev",
+                .Chat => "chat",
+            }
+            std.test.assert_eq("$what: class", class, text(case, "class") ?? "")
+            std.test.assert_eq("$what: keys", plans.has_plan(), gateway.completion.is_truthy(case.get("plans")))
+            for i in 0..2u64 {
+                let prefix: str = if i == 0 { "" } else { "No API key set for provider. " }
+                std.test.assert_eq("$what: exhausted", said(plans.exhausted_refusal(balance, prefix)), if exhausted.at(i) is .Some(x) { std.text.from_utf8_lossy(x.raw_bytes()) } else { "" })
+            }
+            std.test.assert_eq("$what: weekly", said(plans.weekly_refusal(balance, rules, multiplier, now)), wanted(case, "weekly"))
+            std.test.assert_eq("$what: daily", said(plans.daily_refusal(balance, rules, multiplier, now)), wanted(case, "daily"))
+        }
+    }
+}
+
+test "organizations made for a plan have limits no tier changes" {
+    provide { std.sys.Host } {
+        let doc = std.json.Doc.parse(std.sys.Fs.read_text("testdata/plans.json")?)?
+        let .Some(cases) = doc.root().get("limits") else { fail std.NotFound {} }
+        assert cases.len() == 4
+        let items = cases.elems()
+        while items.next(cases) is .Some(case) {
+            let .Some(env) = case.get("env") else { fail std.NotFound {} }
+            let s = gateway.limits.settings { name => text(env, name) }
+            let o = gateway.rows.Organization { id: "o", created_at_ms: 0, credits: 0.0, safety_identifier: "s", retention_level: "none", plans: plans_in(case) }
+            let what = std.text.from_utf8_lossy(case.raw_bytes())
+            assert gateway.limits.is_flat(o)
+            std.test.assert_eq(what, gateway.limits.flat_rpm_limit(s, o.plans.class()) ?? 0.0, limit_in(case, "rpm"))
+            std.test.assert_eq(what, gateway.limits.inflight_base(s, o) ?? 0.0, limit_in(case, "inflight"))
+            std.test.assert_eq(what, gateway.limits.inflight_base(s, o, .Images) ?? 0.0, limit_in(case, "images"))
+        }
+    }
+}
+
+priv fn limit_in(case: std.json.DocNode, key: str) -> f64 { if case.get(key) is .Some(found) { found.as_f64() ?? -1.0 } else { -1.0 } }
+
+test "a discount lifts a model out of premium like in TypeScript" {
+    provide { std.sys.Host } {
+        let doc = std.json.Doc.parse(std.sys.Fs.read_text("testdata/plans.json")?)?
+        let .Some(rule_node) = doc.root().get("rules") else { fail std.NotFound {} }
+        let .Some(models) = doc.root().get("models") else { fail std.NotFound {} }
+        let .Some(cases) = doc.root().get("premiums") else { fail std.NotFound {} }
+        let rules = gateway.plans.parse_rules(rule_node)?
+        assert cases.len() >= 300
+        let items = cases.elems()
+        while items.next(cases) is .Some(case) {
+            let .Some(node) = models.get(text(case, "id") ?? "") else { fail std.NotFound {} }
+            let discount = text(case, "discount") ?? "0"
+            let spared = text(case, "spared")
+            let premium = gateway.plans.parse_access(node)?.dear.any { d =>
+                d.stays(rules, if spared is .Some(id) && id == d.provider { "0" } else { discount })
+            }
+            std.test.assert_eq(std.text.from_utf8_lossy(case.raw_bytes()), premium, gateway.completion.is_truthy(case.get("premium")))
+        }
+    }
+}

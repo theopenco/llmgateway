@@ -1,0 +1,203 @@
+/// The same for the events of a stream.
+namespace gateway.odd
+
+/// An event put straight. `shows_all` is for `/v1/messages`, which wants what Anthropic says word for word, `is_typed`
+/// for the providers of chat completions whose events TypeScript asks for a type first.
+pub fn event(root: std.json.DocNode, wire: gateway.types.Wire, shows_all: bool, is_typed: bool) -> std.bytes.Bytes from {} fails { Thrown } {
+    if root.is_null() {
+        fail of_null(match wire {
+            .OpenAi => if is_typed { "type" } else { "usage" },
+            .Anthropic => "message",
+            .Google => "candidates",
+            .Converse => "__aws_event_type",
+            _ => "type",
+        })
+    }
+    let fields = fields_of(gateway.value.from_node(root))
+    match wire {
+        .Converse => converse_event(mut fields),
+        .Anthropic => anthropic_event(mut fields)?,
+        .Google => google_event(mut fields)?,
+        .Responses | .Agent | .OpenAi | .Image => chat_event(mut fields, shows_all)?,
+    }
+    printed(move fields)
+}
+
+/// The number under `key` as a place, or nothing there.
+priv fn put_place(mut fields: Vec<gateway.value.Field>, key: str, most: f64) {
+    let value = take(mut fields, key)
+    if value is .Number(x) && x >= 0.0 { put(mut fields, key, .Number(std.num.min(x.floor(), most))) }
+}
+
+/// Replaces the object under `key`, if there is one.
+priv fn put_object(mut fields: Vec<gateway.value.Field>, key: str, move own: Vec<gateway.value.Field>) { if gateway.value.find(fields, key) is .Some(_) { put(mut fields, key, .Object(move own)) } }
+
+// ---------------------------------------------------------------------------
+// Chat completions
+// ---------------------------------------------------------------------------
+
+priv fn chat_event(mut root: Vec<gateway.value.Field>, shows_all: bool) fails { Thrown } {
+    if take(mut root, "choices") is .List(found) {
+        let choices: Vec<gateway.value.Value> = []
+        for choice in found {
+            if choice is .Null { fail of_null("delta") }
+            let fields = spread(choice)
+            chat_choice(mut fields, shows_all, choices.is_empty())?
+            choices.push(.Object(move fields))
+        }
+        put(mut root, "choices", .List(move choices))
+    }
+    // An event without choices can be one itself.
+    chat_choice(mut root, shows_all, true)?
+    put(mut root, "tool_calls", chat_calls(take(mut root, "tool_calls"))?)
+}
+
+priv fn chat_choice(mut fields: Vec<gateway.value.Field>, shows_all: bool, is_first: bool) fails { Thrown } {
+    if gateway.value.get_in(fields, "delta") is .Some(delta) && gateway.value.is_truthy(delta) {
+        let own = spread(delta)
+        chat_delta(mut own, shows_all, is_first)?
+        put(mut fields, "delta", .Object(move own))
+    }
+}
+
+/// `{ ...value }`: a text gives its characters, a list its entries.
+priv fn spread(value: gateway.value.Value) -> Vec<gateway.value.Field> {
+    match value {
+        .Object(fields) => fields.clone(),
+        .Text(text) => {
+            let found: Vec<gateway.value.Field> = []
+            for unit in gateway.halves.units(text) { found.push(gateway.value.Field { key: "${found.len()}", value: .Text(unit.clone()) }) }
+            found
+        },
+        .List(items) => {
+            let found: Vec<gateway.value.Field> = []
+            for item in items { found.push(gateway.value.Field { key: "${found.len()}", value: item.clone() }) }
+            found
+        },
+        _ => [],
+    }
+}
+
+priv fn chat_delta(mut delta: Vec<gateway.value.Field>, shows_all: bool, is_first: bool) fails { Thrown } {
+    put(mut delta, "tool_calls", chat_calls(take(mut delta, "tool_calls"))?)
+    let notes = take(mut delta, "annotations")
+    match notes {
+        .List(items) => {
+            for item in items {
+                if item is .Null { fail of_null("type") }
+                if gateway.value.says(item, "type", "url_citation") && !(gateway.value.get(item, "url_citation") is .Some(.Object(_))) {
+                    fail Thrown { message: "Cannot read properties of undefined (reading 'title')" }
+                }
+            }
+            put(mut delta, "annotations", move notes)
+        },
+        .Text(text) => if !text.is_empty() { fail Thrown { message: "annotations.map is not a function" } },
+        _ => {},
+    }
+    for key in ["reasoning", "reasoning_content"] {
+        let thought = take(mut delta, key)
+        if thought is .Null | .Text(_) { put(mut delta, key, move thought) }
+    }
+    if shows_all || !is_first { return }
+    // Where Anthropic's texts begin and what they cite is for `/v1/messages` alone, and so are most blocks of its tools.
+    for key in ["anthropic_text_block_start", "anthropic_citation"] { put(mut delta, key, .Undefined) }
+    if gateway.value.get_in(delta, "anthropic_native_blocks") is .Some(found) && found is .List(blocks) {
+        let kept: Vec<gateway.value.Value> = []
+        for block in blocks { if is_finder(block) { kept.push(block.clone()) } }
+        put(mut delta, "anthropic_native_blocks", if kept.is_empty() { .Undefined } else { .List(move kept) })
+    }
+}
+
+/// `isToolSearchBlock`.
+priv fn is_finder(block: gateway.value.Value) -> bool {
+    gateway.value.says(block, "type", "tool_search_tool_result")
+        || (gateway.value.says(block, "type", "server_tool_use") && (gateway.value.text_at(block, "name") ?? "").starts_with("tool_search_tool"))
+}
+
+priv fn chat_calls(move value: gateway.value.Value) -> gateway.value.Value fails { Thrown } {
+    let items: Vec<gateway.value.Value> = match value {
+        .Null => return .Null,
+        .List(found) => found.clone(),
+        _ => return .Undefined,
+    }
+    let calls: Vec<gateway.value.Value> = []
+    for item in move items {
+        if item is .Null { fail of_null("type") }
+        let call = spread(item)
+        put(mut call, "id", joined(take(mut call, "id")))
+        if gateway.value.get_in(call, "function") is .Some(found) && !(found is .Null) {
+            let function = fields_of(take(mut call, "function"))
+            put(mut function, "name", joined(take(mut function, "name")))
+            put(mut call, "function", .Object(move function))
+        }
+        calls.push(.Object(move call))
+    }
+    .List(move calls)
+}
+
+// ---------------------------------------------------------------------------
+// The other APIs
+// ---------------------------------------------------------------------------
+
+/// Content blocks beyond this are counted as this one.
+priv const LAST_BLOCK: f64 = 4095.0
+
+priv fn anthropic_event(mut root: Vec<gateway.value.Field>) fails { Thrown } {
+    put(mut root, "choices", .Undefined)
+    put(mut root, "stop_reason", shown(take(mut root, "stop_reason")))
+    put_place(mut root, "index", LAST_BLOCK)
+    if gateway.value.find(root, "index") is .None || gateway.value.get_in(root, "index") is .None { put(mut root, "index", .Number(0.0)) }
+    let delta = fields_of(take(mut root, "delta"))
+    for key in ["stop_reason", "text", "thinking"] { put(mut delta, key, shown(take(mut delta, key))) }
+    put(mut delta, "partial_json", joined(take(mut delta, "partial_json")))
+    // Whatever tells something is no `ping`.
+    if (gateway.value.text_in(root, "type") ?? "") == "ping" { put(mut root, "type", .Text("unknown")) }
+    put_object(mut root, "delta", move delta)
+    let block = fields_of(take(mut root, "content_block"))
+    if gateway.value.get_in(block, "content") is .Some(pages) { check_entries(pages, "type")? }
+    if (gateway.value.text_in(block, "type") ?? "") == "tool_use" { for key in ["id", "name"] { put(mut block, key, joined(take(mut block, key))) } }
+    put_object(mut root, "content_block", move block)
+}
+
+priv fn converse_event(mut root: Vec<gateway.value.Field>) {
+    put(mut root, "choices", .Undefined)
+    put_place(mut root, "contentBlockIndex", LAST_BLOCK)
+    let delta = fields_of(take(mut root, "delta"))
+    put(mut delta, "text", shown(take(mut delta, "text")))
+    let thought = fields_of(take(mut delta, "reasoningContent"))
+    put(mut thought, "text", shown(take(mut thought, "text")))
+    put_object(mut delta, "reasoningContent", move thought)
+    put_object(mut root, "delta", move delta)
+    let start = fields_of(take(mut root, "start"))
+    let call = fields_of(take(mut start, "toolUse"))
+    for key in ["toolUseId", "name"] { put(mut call, key, joined(take(mut call, key))) }
+    put_object(mut start, "toolUse", move call)
+    put_object(mut root, "start", move start)
+}
+
+priv fn google_event(mut root: Vec<gateway.value.Field>) fails { Thrown } {
+    let candidates: Vec<gateway.value.Value> = []
+    if take(mut root, "candidates") is .List(found) {
+        for candidate in found {
+            let fields = entry(candidate.clone(), "index")?
+            // Only a text counts as one here.
+            let content = fields_of(take(mut fields, "content"))
+            let parts: Vec<gateway.value.Value> = []
+            let all = list_of(take(mut content, "parts"), "parts")?
+            for part in move all {
+                let own = entry(move part, "text")?
+                if gateway.value.text_in(own, "text") is .None { put(mut own, "text", .Undefined) }
+                parts.push(.Object(move own))
+            }
+            put(mut content, "parts", .List(move parts))
+            put(mut fields, "content", .Object(move content))
+            google_candidate(mut fields)?
+            candidates.push(.Object(move fields))
+        }
+    }
+    put(mut root, "candidates", .List(move candidates))
+    let feedback = fields_of(take(mut root, "promptFeedback"))
+    put(mut feedback, "blockReason", shown(take(mut feedback, "blockReason")))
+    put(mut root, "promptFeedback", .Object(move feedback))
+    put(mut root, "usageMetadata", counts(take(mut root, "usageMetadata")))
+}

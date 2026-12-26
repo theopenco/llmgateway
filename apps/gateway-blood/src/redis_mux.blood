@@ -52,6 +52,9 @@ pub struct Mux {
     pub decoder: redis.Decoder = redis.Decoder.new(),
     pub tape: redis.RespTape = redis.RespTape.new(),
     priv waiting: std.VecDeque<Waiter> = std.VecDeque.new(),
+    /// Redis has been away for so long that nobody waits for it any more, and who asked since.
+    pub is_lost: bool = false,
+    priv turned_away: Vec<Waiter> = [],
 }
 
 pub fn Mux.new() -> Mux { Mux {} }
@@ -68,10 +71,28 @@ pub fn Mux.is_settled(m: Mux) -> bool { m.waiting.is_empty() }
 /// Whether there is something to send now.
 pub fn Mux.has_unsent(m: Mux) -> bool { m.hello_sent < m.hello.len() || (m.up && m.sent < m.tx.len()) }
 
-/// Queues one command. Nothing is written until [[Mux.flush]].
+/// Queues one command. Nothing is written until [[Mux.flush]]. A lost Redis is only told what has to last.
 pub fn Mux.push(mut m: Mux, args: [str], waiter: Waiter) {
+    if m.is_lost && !waiter.lasts {
+        if waiter.kind != gateway.reads.IGNORE { m.turned_away.push(waiter) }
+        return
+    }
     m.await_reply(waiter)
     redis.encode_cmd_strs(mut m.tx, args)
+}
+
+/// Whether somebody is to be told that Redis is lost.
+pub fn Mux.turns_away(m: Mux) -> bool { !m.turned_away.is_empty() }
+
+/// Who asked while Redis was lost.
+pub fn Mux.take_turned_away(mut m: Mux) -> Vec<Waiter> { std.mem.take(mut m.turned_away) }
+
+/// Whether flight `f` waits for a reply.
+pub fn Mux.owes(m: Mux, f: u64, gen: u32) -> bool {
+    for i in 0..m.waiting.len() {
+        if m.waiting.get(i) is .Some(w) && w.kind == gateway.reads.FLIGHT && w.owner == f && w.gen == gen { return true }
+    }
+    false
 }
 
 /// Starts a command of `argc` arguments that the caller appends with [[Mux.arg]] and
@@ -114,6 +135,17 @@ pub fn Mux.next_waiter(mut m: Mux) -> Option<Waiter> {
         m.done = done
     }
     owner
+}
+
+/// The words of the oldest command without a reply, to tell which one Redis refused. Empty when there is none.
+pub fn Mux.oldest(m: Mux) -> Vec<Option<str>> {
+    let tape = redis.RespTape.new()
+    let decoder = redis.Decoder.new()
+    let at: u64 = 0
+    match try decoder.decode_tape(m.tx.view_of()[m.start_of_front()..], mut at, mut tape) {
+        .Ok(.Complete(root)) => gateway.chat.texts(tape, root),
+        _ => [],
+    }
 }
 
 /// Where the oldest command without a reply begins in `tx`.
@@ -173,6 +205,7 @@ pub fn Mux.greet(mut m: Mux, objection: Option<str>) fails { gateway.config.Star
     m.greeting -= 1
     if m.greeting == 0 {
         m.up = true
+        m.is_lost = false
         m.tries = 0
     }
 }
@@ -203,6 +236,7 @@ pub fn Mux.hang_up(mut m: Mux, now_ns: u64) {
 /// Takes back every command somebody waits for and answers who that is. Only those that last stay queued.
 pub fn Mux.give_up(mut m: Mux, now_ns: u64) -> Vec<Waiter> {
     m.waited_ns = now_ns
+    m.is_lost = !m.up
     let lost: Vec<Waiter> = []
     let kept = std.bytes.Bytes.new()
     let owners = std.mem.replace(mut m.waiting, std.VecDeque.new())
@@ -230,6 +264,8 @@ test "commands without a reply are sent again, in order" {
     m.push(["three"], who)
     m.sent = m.tx.len()
     assert m.next_waiter() is .Some(_)
+    let words = m.oldest()
+    assert words.len() == 1 && words[0] == .Some("two")
     m.hang_up(5)
     assert m.tx.view_of()[m.sent..].len() == 28 && std.bytes.starts_with(m.tx.view_of()[m.sent..], b"*1\r\n$3\r\ntwo")
     assert m.give_up(9).len() == 2

@@ -1,0 +1,225 @@
+/// What `/v1/images/generations` and `/v1/images/edits` make of the answer of the chat they asked. Pure. Mirrors `images.ts`.
+namespace gateway.images_answer
+
+/// A picture in the answer of a chat.
+pub enum Found {
+    /// Its base64.
+    Here(str),
+    /// Where it can be fetched.
+    There(str),
+}
+
+/// The pictures in `message.images`, in their order.
+pub fn pictures(chat: gateway.value.Value) -> Vec<Found> {
+    let found: Vec<Found> = []
+    let .Some(message) = message_of(chat) else { return found }
+    let .Some(.List(images)) = gateway.value.get(message, "images") else { return found }
+    for image in images {
+        let .Some(link) = gateway.value.get(image, "image_url") else { continue }
+        let .Some(url) = gateway.value.text_at(link, "url") else { continue }
+        if gateway.picture.parse_data_url(url) is .Some(parts) && parts.is_base64 && !parts.data.is_empty() {
+            found.push(.Here(parts.data.to_owned()))
+        } else if url.starts_with("https://") || url.starts_with("http://") {
+            found.push(.There(url.to_owned()))
+        }
+    }
+    found
+}
+
+/// The base64 of the pictures somewhere in the text of the answer, where chats of some models have them.
+pub fn pictures_in_text(chat: gateway.value.Value) -> Vec<str> {
+    let found: Vec<str> = []
+    let .Some(message) = message_of(chat) else { return found }
+    let .Some(content) = gateway.value.text_at(message, "content") else { return found }
+    let text: [u8] = content
+    let scheme = b"data:image/"
+    let mark = b";base64,"
+    let at = std.bytes.find(text, 0, text.len(), scheme)
+    while at < text.len() {
+        let from = at + scheme.len()
+        let next = std.bytes.find(text, from, text.len(), scheme)
+        let start = std.bytes.find(text, from, next, mark)
+        at = next
+        if start >= next { continue }
+        let begin = start + mark.len()
+        let end = begin
+        while end < next && (std.text.is_ascii_alnum(text[end]) || text[end] == '+' || text[end] == '/' || text[end] == '=') { end += 1 }
+        if end > begin { found.push(std.text.from_utf8_lossy(text[begin..end])) }
+    }
+    found
+}
+
+priv fn choice_of(chat: gateway.value.Value) -> Option<view gateway.value.Value> from { chat } {
+    let .Some(found) = gateway.value.get(chat, "choices") else { return .None }
+    let .List(choices) = found else { return .None }
+    choices.get_view(0)
+}
+
+priv fn message_of(chat: gateway.value.Value) -> Option<view gateway.value.Value> from { chat } {
+    let .Some(choice) = choice_of(chat) else { return .None }
+    gateway.value.get(choice, "message")
+}
+
+/// Whether an answer without a picture is one all the same: a content filter took it. One that was blocked for the safety of
+/// children fails, so that the client sees where there is help.
+pub fn nothing_drawn(chat: gateway.value.Value, images: gateway.images_catalogue.Images) fails { gateway.auth.Refusal } {
+    if !is_filtered(chat) { fail gateway.auth.Refusal { status: 500, message: images.nothing_drawn.clone() } }
+    if message_of(chat) is .Some(message) && gateway.value.says(message, "content", gateway.safety_verdict.CHILD_SAFETY_MESSAGE) {
+        fail gateway.auth.Refusal { status: 403, message: gateway.safety_verdict.CHILD_SAFETY_MESSAGE.clone() }
+    }
+}
+
+/// Whether a provider's filter is why there is no picture.
+pub fn is_filtered(chat: gateway.value.Value) -> bool { if choice_of(chat) is .Some(choice) { gateway.value.says(choice, "finish_reason", "content_filter") } else { false } }
+
+/// The answer of the endpoint.
+pub fn answer(ask: gateway.images_request.Ask, chat: gateway.value.Value, move drawn: Vec<str>, now_s: i64) -> std.bytes.Bytes {
+    let is_edit = ask.kind is .Edit
+    let format = ask.format()
+    let list = if format is .Some("svg") { svg_first(drawn) } else { drawn }
+    let most = ask.count().to_u64()
+    if list.len() > most { list.truncate(most) }
+
+    let size: u64 = 1_024
+    for picture in list { size += picture.len() + ask.prompt().len() + 64 }
+    let out = std.bytes.Bytes.with_capacity(size)
+    out.push_str("{\"created\":$now_s,\"data\":[")
+    for at in 0..list.len() {
+        if at > 0 { out.push_byte(',') }
+        out.push_str("{\"b64_json\":")
+        gateway.js.push_str(mut out, list[at])
+        out.push_str(",\"revised_prompt\":")
+        gateway.value.append_json(mut out, .Text(ask.prompt()))
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    if usage(chat) is .Some(counts) { put(mut out, "usage", counts) }
+    let is_native = if gateway.value.get(chat, "metadata") is .Some(metadata) && gateway.value.text_at(metadata, "used_provider") is .Some(provider) { gateway.images_request.is_native(provider) } else { false }
+    let background = gateway.value.text_at(ask.fields, "background") ?? ""
+    if is_edit && is_native && !background.is_empty() && background != "auto" { put(mut out, "background", .Text(background.to_owned())) }
+    if format is .Some(wanted) {
+        let delivered: Option<str> = if is_native { .Some(wanted.clone()) } else { format_of(list) }
+        if delivered is .Some(name) && (is_native || !is_edit || name != "svg" || wanted == "svg") { put(mut out, "output_format", .Text(name.clone())) }
+    }
+    if is_edit {
+        let quality = gateway.value.text_at(ask.fields, "quality") ?? ""
+        if !quality.is_empty() && quality != "auto" { put(mut out, "quality", .Text(quality.to_owned())) }
+        if ask.size() is .Some(wanted) { put(mut out, "size", .Text(wanted)) }
+    }
+    out.push_byte('}')
+    out
+}
+
+priv fn put(mut out: std.bytes.Bytes, key: str, value: gateway.value.Value) {
+    out.push_str(",\"$key\":")
+    gateway.value.append_json(mut out, value)
+}
+
+priv fn is_svg(picture: str) -> bool { gateway.picture.format_of_base64(picture) is .Some(.Svg) }
+
+/// `svgDocumentsFirst`: a layered SVG comes with a preview, but the document is what was asked for.
+priv fn svg_first(drawn: Vec<str>) -> Vec<str> {
+    let list: Vec<str> = []
+    for picture in drawn { if is_svg(picture) { list.push(picture.clone()) } }
+    for picture in drawn { if !is_svg(picture) { list.push(picture.clone()) } }
+    list
+}
+
+/// `deliveredImageFormat`: the format of all pictures, if they have one in common.
+priv fn format_of(list: Vec<str>) -> Option<str> {
+    let common: Option<gateway.picture.Format> = .None
+    for at in 0..list.len() {
+        let format = gateway.picture.format_of_base64(list[at])
+        if at > 0 && format != common { return .None }
+        common = format
+    }
+    match common {
+        .Some(.Png) => .Some("png"),
+        .Some(.Jpeg) => .Some("jpeg"),
+        .Some(.Webp) => .Some("webp"),
+        .Some(.Svg) => .Some("svg"),
+        .Some(.Gif) => .Some("gif"),
+        .None => .None,
+    }
+}
+
+/// `buildImagesUsage`.
+priv fn usage(chat: gateway.value.Value) -> Option<gateway.value.Value> {
+    let .Some(counts) = gateway.value.get(chat, "usage") else { return .None }
+    if !(counts is .Object(_) | .List(_)) { return .None }
+    let input = number(counts, "prompt_tokens") ?? 0.0
+    let output = number(counts, "completion_tokens") ?? 0.0
+    let input_images = lesser(input, detail(counts, "prompt_tokens_details"))
+    let output_images = lesser(output, detail(counts, "completion_tokens_details"))
+    let fields: Vec<gateway.value.Field> = [
+        gateway.value.named("input_tokens", .Number(input)),
+        gateway.value.named("input_tokens_details", details(input, input_images)),
+        gateway.value.named("output_tokens", .Number(output)),
+        gateway.value.named("output_tokens_details", details(output, output_images)),
+        gateway.value.named("total_tokens", .Number(number(counts, "total_tokens") ?? (input + output))),
+    ]
+    for key in ["cost", "cost_details"] { if gateway.value.get(counts, key) is .Some(found) { fields.push(gateway.value.named(key, found.to_owned())) } }
+    .Some(.Object(fields))
+}
+
+priv fn detail(counts: gateway.value.Value, key: str) -> f64 { if gateway.value.get(counts, key) is .Some(found) { number(found, "image_tokens") ?? 0.0 } else { 0.0 } }
+
+priv fn details(all: f64, images: f64) -> gateway.value.Value { .Object([gateway.value.named("image_tokens", .Number(images)), gateway.value.named("text_tokens", .Number(all - images))]) }
+
+/// `Number(value[key])`, none for what is not there or null.
+priv fn number(value: gateway.value.Value, key: str) -> Option<f64> {
+    match gateway.value.get(value, key) {
+        .Some(.Number(x)) => .Some(x),
+        .Some(.Text(text)) => .Some(gateway.js.number_of(text)),
+        .Some(.Bool(on)) => .Some(if on { 1.0 } else { 0.0 }),
+        .Some(.List(_)) | .Some(.Object(_)) => .Some(std.f64.NAN),
+        _ => .None,
+    }
+}
+
+/// `Math.min`.
+priv fn lesser(a: f64, b: f64) -> f64 { if a.is_nan() || b.is_nan() { std.f64.NAN } else if b < a { b } else { a } }
+
+/// What the client hears when the chat failed. `status` and `body` are its answer.
+pub fn failed(status: u16, body: str) -> (gateway.auth.Refusal, str) {
+    let message: str = "Image generation failed with status $status"
+    let kind: str = ""
+    let read: Option<gateway.value.Value> = try gateway.value.parse(std.bytes.of_str(body))
+    if read is .Some(said) {
+        let error: gateway.value.Value = gateway.value.or_undefined(gateway.value.get(said, "error"))
+        if words(error) is .Some(text) { message = text } else if words(said) is .Some(text) { message = text }
+        kind = if gateway.value.text_at(error, "type") is .Some(text) { text.to_owned() } else if gateway.value.text_at(error, "code") is .Some(text) { text.to_owned() } else { "" }
+    }
+    // A provider that failed is no error of ours, although the chat reports it as one.
+    let is_provider = kind == "upstream_error" || kind == "gateway_error" || kind == "error" || message.starts_with("Error from provider")
+    (gateway.auth.Refusal { status: if status == 500 && is_provider { 502 } else { status }, message }, kind)
+}
+
+/// The line of the process log about it. `message` only for organizations that keep what their requests say.
+pub fn failed_line(refusal: gateway.auth.Refusal, kind: str, status: u16, retains: bool) -> gateway.journal.Line {
+    let named: Option<str> = if kind.is_empty() { .None } else { .Some(kind.clone()) }
+    if refusal.status is 502 | 503 | 504 {
+        let line = gateway.journal.warn("Images API - upstream provider error").count("status", refusal.status.to_u64()).count("originalStatus", status.to_u64()).maybe("errorType", named)
+        return if retains { line.text("message", refusal.message) } else { line }
+    }
+    // An answer that never saw the network has no words for its status.
+    gateway.journal.warn("Images API - chat completions request failed").count("status", refusal.status.to_u64()).text("statusText", "").maybe("errorType", named)
+}
+
+/// The same for an answer without a picture.
+pub fn nothing_line(chat: gateway.value.Value, model: str, retains: bool) -> gateway.journal.Line {
+    let message: gateway.value.Value = gateway.value.Value.Undefined
+    if message_of(chat) is .Some(found) { message = found.to_owned() }
+    let content = gateway.value.or_undefined(gateway.value.get(message, "content"))
+    let line = gateway.journal.warn("Images API - no images found in chat completions response").text("model", model).flag("hasContent", gateway.value.is_truthy(content))
+    line = line.flag("hasImages", gateway.value.is_truthy(gateway.value.or_undefined(gateway.value.get(message, "images"))))
+    if retains && content is .Text(said) { line.text("contentPreview", gateway.halves.first_units(said, 200)) } else { line }
+}
+
+priv fn words(value: gateway.value.Value) -> Option<str> {
+    match gateway.value.get(value, "message") {
+        .None | .Some(.Null) => .None,
+        .Some(.Text(text)) => .Some(text.clone()),
+        .Some(other) => .Some(gateway.value.to_json(other).into_str_lossy()),
+    }
+}

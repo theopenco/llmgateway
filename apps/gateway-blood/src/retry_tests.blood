@@ -105,7 +105,7 @@ test "errors at the start of a stream are found like TypeScript finds them" {
             for i in 0..chunks.len() {
                 let chunk = std.bytes.Bytes.new()
                 push_padded(mut chunk, item_text(chunks, i))
-                if gateway.stream.feed(mut s, chunk, mut sent) is .Defer { break }
+                if gateway.stream.feed(mut s, chunk, mut sent) is .Rejected { break }
             }
             let found = s.rejection.clone()
             let name = "start $n: ${item_text(chunks, chunks.len().saturating_sub(1))}"
@@ -160,11 +160,13 @@ test "exceptions in Amazon's event stream" {
 
 fn step_name(next: gateway.retry.Next) -> str {
     match next {
+        .DropTier => "DropTier",
         .OtherKey => "OtherKey",
         .DropEncrypted => "DropEncrypted",
         .DropThinking => "DropThinking",
         .OtherProvider => "OtherProvider",
         .SameKey { after_ms } => "SameKey $after_ms",
+        .NextModel => "NextModel",
         .GiveUp => "GiveUp",
     }
 }

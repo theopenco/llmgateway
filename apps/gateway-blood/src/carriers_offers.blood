@@ -1,0 +1,116 @@
+/// Listings of carriers when `auto`, `smart` or a dynamic route chooses the model: each model it may go to is looked at with
+/// its listings in it, like one the caller named.
+namespace gateway.carriers
+
+/// What carriers have taken over of one model of the catalogue.
+pub struct Offer {
+    model: u64,
+    listings: Vec<Listing> = [],
+    unlisted: Vec<(str, str)> = [],
+}
+
+/// Keeps the rows of `queries.airside_pairs` that have to do with one of the models in `wanted`.
+pub fn take_offers(r: gateway.server.Reactor, mut c: gateway.chat.Chat, rows: std.json.DocNode, wanted: [u64]) {
+    c.carriers.offers = []
+    if rows.len() == 0 { return }
+    let found = owned(r.catalogue, rows, { id => if r.catalogue.position(id) is .Some(at) { wanted.any({ one => one == at }) } else { false } })
+    let listings = listings_in(r.catalogue.listing, found, r.now_ms)
+    for i in 0..listings.len() {
+        let .Some(model) = r.catalogue.position(found.rows[found.listings[i]].text("model_id")) else { continue }
+        let at = place_of(mut c.carriers.offers, model)
+        c.carriers.offers[at].listings.push(listings[i].clone())
+    }
+    for pair in found.unlisted {
+        let .Some(model) = r.catalogue.position(pair.0) else { continue }
+        let at = place_of(mut c.carriers.offers, model)
+        c.carriers.offers[at].unlisted.push(pair.clone())
+    }
+}
+
+priv fn place_of(mut offers: Vec<Offer>, model: u64) -> u64 {
+    for i in 0..offers.len() { if offers[i].model == model { return i } }
+    offers.push(Offer { model })
+    offers.len() - 1
+}
+
+priv fn offer_of(c: gateway.chat.Chat, model: u64) -> Option<view Offer> from { c } {
+    for offer in c.carriers.offers { if offer.model == model { return .Some(offer) } }
+    .None
+}
+
+/// Whether anybody still serves the catalogue's model at `model`.
+pub fn is_living(r: gateway.server.Reactor, c: gateway.chat.Chat, model: u64) -> bool {
+    let known = r.catalogue.models[model]
+    if offer_of(c, model) is .Some(offer) { return is_served(known, offer.listings, offer.unlisted, r.now_ms) }
+    is_served(known, [], [], r.now_ms)
+}
+
+/// Whether all who once served it have given it up. A model carriers have withdrawn altogether never was served.
+pub fn is_given_up(r: gateway.server.Reactor, c: gateway.chat.Chat, model: u64) -> bool {
+    if is_living(r, c, model) { return false }
+    let known = r.catalogue.models[model]
+    if offer_of(c, model) is .Some(offer) { return !offer.listings.is_empty() || known.providers.any { mapping => !is_taken(offer.listings, offer.unlisted, mapping.provider_id) } }
+    !known.providers.is_empty()
+}
+
+/// Has `auto` look at the model in `Choice.model` with its listings.
+pub fn join(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) {
+    let base = c.choice.model
+    let made: u64 = if offer_of(c, base) is .Some(offer) { merged(mut r, f, base, offer.listings, offer.unlisted) } else { base }
+    c.choice.model = made
+}
+
+/// `auto` found nobody and takes the model for that, which TypeScript goes on with as the catalogue has it: carriers' names for
+/// it and what they can do decide nothing, but whoever lists it is asked and billed by the listing. Gives the model to use.
+pub fn price(mut r: gateway.server.Reactor, c: gateway.chat.Chat, f: u64, model: u64) -> u64 {
+    let .Some(offer) = offer_of(c, model) else { return model }
+    if offer.listings.is_empty() { return model }
+    let id: str = r.catalogue.models[model].id.clone()
+    let guest = gateway.guests.extend(mut r, f, model, [])
+    let first = r.offsets[guest]
+    for i in 0..r.catalogue.models[guest].providers.len() {
+        let provider: str = r.catalogue.models[guest].providers[i].provider_id.clone()
+        for listing in offer.listings {
+            if listing.provider != provider { continue }
+            let usual: Option<gateway.costs.Prices> = .None
+            for j in 0..r.catalogue.models[guest].providers.len() {
+                let other = r.routes[first + j].mapping
+                if usual is .None && other.provider_id == provider && other.location is .None { usual = other.prices.clone() }
+            }
+            let before = said_before(r.catalogue.listing, id, provider)
+            let searching: Vec<u64> = []
+            if r.routes[first + i].searching is .Some(way) {
+                searching.push(way)
+                if r.routes[way].unplaced is .Some(other) { searching.push(other) }
+            }
+            for at in gateway.guests.ways(r, first + i) { reprice(mut r, model, at, usual, before, listing, searching.contains(at)) }
+        }
+    }
+    guest
+}
+
+/// Bills one way to a deployment of the catalogue's `model` as `listing` says: at the price of the same region, or else at its
+/// usual one.
+priv fn reprice(mut r: gateway.server.Reactor, model: u64, at: u64, usual: Option<gateway.costs.Prices>, before: gateway.value.Value, listing: Listing, searches: bool) {
+    let known = r.routes[at].mapping.clone()
+    let said: gateway.value.Value = .Undefined
+    let there: gateway.value.Value = .Undefined
+    if known.location.clone() is .Some(place) {
+        for one in regions_of(listing.said) { if gateway.value.says(one, "region", place) { said = one.clone() } }
+        if gateway.value.get(before, "regions") is .Some(.List(list)) { for one in list { if gateway.value.says(one, "region", place) { there = one.clone() } } }
+    }
+    let own = with_region(deployment(listing.said), said)
+    // The name it is called by was taken from the catalogue before.
+    if own is .Object(fields) {
+        let named = fields.clone()
+        gateway.value.set(mut named, "externalId", .Text(known.external_id.clone()))
+        own = .Object(named)
+    }
+    let side: Side = if searches { .Searching } else { .Usual }
+    let .Some(mapping) = remade(r.catalogue.wording, Maker.of(r.catalogue, listing.provider), kin_of(r.catalogue.models[model], listing.said), .Some(known.clone()), usual, with_region(before, there), own, listing.dates, side) else { return }
+    mapping.regions = known.regions
+    mapping.is_aggregate = known.is_aggregate
+    if mapping.prices.clone() is .Some(prices) { r.prices[at] = prices }
+    r.unbilled[at] = false
+    r.routes[at].mapping = mapping
+}

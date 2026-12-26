@@ -3,6 +3,9 @@
  * makes for it. `golden/anthropic/generate.mjs` records the bodies of one mapping per set of traits;
  * here every other mapping with the same traits has to get the same bodies, or it is left out.
  */
+import { renamesDeveloper } from "./roles.mjs";
+import { resolved } from "./uncovered.mjs";
+
 const importPackage = async (path) =>
 	await import(new URL(`../../../../packages/${path}`, import.meta.url).href);
 const importTool = async (name) =>
@@ -22,12 +25,30 @@ const { validateModelCapabilities } = await importTool(
 	"validate-model-capabilities",
 );
 
+/** Set on a mapping as requests that search see it, where they take another API (`webSearchApiFormat`). */
+export const FOR_SEARCHES = Symbol("for searches");
+
 /** The provider `chat.ts` shapes requests for: Claude on Bedrock is shaped as `anthropic`. */
 export const transportOf = (mapping) =>
 	getProviderApiTransport(
 		mapping.providerId,
-		getRequestApiFormat(mapping, false),
+		getRequestApiFormat(mapping, mapping[FOR_SEARCHES] === true),
 	);
+const searchOf = (mapping) =>
+	mapping[FOR_SEARCHES] ? { type: "web_search" } : undefined;
+
+/** Whose signatures it takes back. */
+const signerOf = (mapping) =>
+	mapping.providerId === "aws-bedrock"
+		? mapping.providerId
+		: transportOf(mapping);
+
+function withoutSearch(body) {
+	const tools = body.tools.filter(
+		({ type }) => !type?.startsWith("web_search"),
+	);
+	return { ...body, tools: tools.length > 0 ? tools : undefined };
+}
 
 /**
  * The body TypeScript sends for a validated chat request, called like `chat.ts` does. `project` is
@@ -35,7 +56,8 @@ export const transportOf = (mapping) =>
  */
 export async function bodyOf(model, mapping, request, project = {}) {
 	const copy = structuredClone(request);
-	return await prepareRequestBody(
+	const search = searchOf(mapping);
+	const body = await prepareRequestBody(
 		transportOf(mapping),
 		model.id,
 		mapping.region ?? null,
@@ -59,7 +81,7 @@ export async function bodyOf(model, mapping, request, project = {}) {
 		undefined, // image_config
 		copy.effort,
 		false, // imageGenerations
-		undefined, // webSearchTool
+		search,
 		copy.reasoning?.max_tokens,
 		false, // useResponsesApi
 		undefined, // prompt_cache_key
@@ -72,7 +94,7 @@ export async function bodyOf(model, mapping, request, project = {}) {
 		undefined, // session_id
 		undefined, // reasoning_context
 		SAFETY_IDENTIFIER,
-		mapping,
+		resolved(mapping),
 		undefined, // reasoning_mode
 		project.cacheTtl ?? "5m",
 		copy.parallel_tool_calls,
@@ -82,6 +104,7 @@ export async function bodyOf(model, mapping, request, project = {}) {
 		copy.stop,
 		copy.seed,
 	);
+	return search ? withoutSearch(body) : body;
 }
 
 /** Stands for the organization's identifier in every probe. */
@@ -96,7 +119,8 @@ const tool = (name, over = {}) => ({
 	},
 	...over,
 });
-const thoughtBy = (provider) => ({
+/** An answer that opens with thinking `provider` has signed. */
+export const thoughtBy = (provider) => ({
 	role: "assistant",
 	content: "Yes.",
 	reasoning_details: [
@@ -155,7 +179,10 @@ async function traitsOf(model, mapping) {
 	const plain = await body({ stop: ["x"] });
 	const thinking = await body({
 		reasoning_effort: "high",
-		messages: [user("Hi"), thoughtBy(mapping.providerId), user("Go")],
+		messages: [user("Hi"), thoughtBy(signerOf(mapping)), user("Go")],
+	});
+	const thoughtless = await body({
+		messages: [user("Hi"), { role: "assistant", content: "Yes." }, user("Go")],
 	});
 	const cacheableLength = await smallest(200_000, async (length) => {
 		const { system } = await body({
@@ -174,6 +201,22 @@ async function traitsOf(model, mapping) {
 	const callers = await body({
 		tools: [tool("a", { allowed_callers: ["direct"] })],
 	});
+	const fetcher = await body({
+		tools: [{ type: "web_fetch", web_fetch_type: "web_fetch_20250910" }],
+	});
+	const fetched = await body({
+		messages: [
+			user("Hi"),
+			{
+				role: "assistant",
+				content: "Read.",
+				anthropic_native_blocks: [
+					{ type: "server_tool_use", id: "a", name: "web_fetch", input: {} },
+				],
+			},
+			user("Go on."),
+		],
+	});
 	const toolChoices = [];
 	for (const [mode, choice, type] of TOOL_CHOICES) {
 		const sent = await body({ tools: [tool("a")], tool_choice: choice });
@@ -181,11 +224,23 @@ async function traitsOf(model, mapping) {
 			toolChoices.push(mode);
 		}
 	}
-	if (thinking.messages[1].content[0].signature !== "sig") {
+	const thinks = mapping.reasoning === true;
+	const least = await leastOutput(model, mapping);
+	const { max_tokens: limited } = await bodyOf(
+		model,
+		{ ...mapping, maxOutput: 5000 },
+		{ messages: [user("Hi")] },
+	);
+	const [replayed] = thinking.messages[1].content;
+	// Only the thinking of a model that is a Claude or thinks goes back.
+	// An empty one takes its place where every answer has to open with some.
+	const dropsThinking =
+		replayed.type !== "thinking" || (!thinks && replayed.signature === "");
+	if (dropsThinking ? thinks : replayed.signature !== "sig") {
 		return undefined;
 	}
 	const transport = transportOf(mapping);
-	const bindsThinking = thinking.thinking.block_binding !== undefined;
+	const bindsThinking = thinking.thinking?.block_binding !== undefined;
 	if (
 		anthropicThinkingBetas(transport, thinking).length !==
 		(bindsThinking ? 1 : 0)
@@ -193,16 +248,24 @@ async function traitsOf(model, mapping) {
 		return undefined;
 	}
 	return {
-		signer: mapping.providerId,
+		signer: signerOf(mapping),
+		// Every earlier answer opens with thinking, even an unsigned or an empty one.
+		fillsThinking:
+			thoughtless.messages[1].content[0].type === "thinking" || undefined,
+		dropsThinking: dropsThinking || undefined,
+		ignoresLimit:
+			(mapping.maxOutput !== undefined && limited !== 5000) || undefined,
 		cacheableLength,
 		marksLongTexts:
 			(await body({ messages: [user(long)] })).messages[0].content[0]
 				.cache_control !== undefined,
 		cachesForAnHour: hour.system[0].cache_control?.ttl === "1h",
-		adaptive: thinking.thinking.type === "adaptive",
+		adaptive: thinking.thinking?.type === "adaptive",
 		canStopThinking:
 			(await body({ reasoning_effort: "none" })).thinking?.type === "disabled",
-		takesTemperature: thinking.temperature === 1,
+		takesTemperature: thinks && thinking.temperature === 1,
+		fixedTemperature: plain.temperature,
+		leastOutput: least,
 		takesBudget: takesBudget(model, mapping),
 		// chat.ts answers 400 when the list lacks it.
 		takesEffort: mapping.supportedParameters?.includes("effort") === true,
@@ -211,6 +274,8 @@ async function traitsOf(model, mapping) {
 		toolChoices,
 		sendsUser: plain.metadata?.user_id === SAFETY_IDENTIFIER,
 		sendsCallers: callers.tools[0].allowed_callers !== undefined,
+		sendsWebFetch: fetcher.tools?.length === 1,
+		forgetsWebFetch: fetched.messages[1].content.length === 1,
 		bindsThinking,
 		namesBetas: anthropicRequestNeedsEffortBeta(transport, {
 			thinking: { type: "adaptive" },
@@ -288,6 +353,15 @@ async function bodiesOf(model, mapping) {
 	return JSON.stringify(bodies);
 }
 
+/** What some models are let write at least, whatever the caller asks for. */
+async function leastOutput(model, mapping) {
+	const { max_tokens: least } = await bodyOf(model, mapping, {
+		messages: [user("Hi")],
+		max_tokens: 1,
+	});
+	return least > 1 ? least : undefined;
+}
+
 /** Bodies by the traits, and what else of a mapping shapes them. */
 const known = new Map();
 
@@ -302,11 +376,24 @@ export const kindOf = (mapping, traits) =>
 	]);
 
 export async function describe(model, mapping) {
+	if (model.supportsSystemRole === false) {
+		// The probes tell the system something. Nothing here goes by the name of a model that is no Claude.
+		const traits = await describe(
+			{ ...model, id: "", supportsSystemRole: true },
+			mapping,
+		);
+		return (
+			traits && { ...traits, leastOutput: await leastOutput(model, mapping) }
+		);
+	}
 	const traits = await traitsOf(model, mapping);
 	if (traits === undefined) {
 		return undefined;
 	}
-	const kind = kindOf(mapping, traits);
+	const renames = await renamesDeveloper(mapping, (one, messages) =>
+		bodyOf(model, one, { messages }),
+	);
+	const kind = `${kindOf(mapping, traits)} ${renames}`;
 	const bodies = await bodiesOf(model, mapping);
 	if (!known.has(kind)) {
 		known.set(kind, bodies);

@@ -1,0 +1,175 @@
+/// Holds back keys of accounts whose email address nobody has verified, as far as the admin's sign-in protection says so
+/// (`lib/unverified-account.ts`). Off unless an admin switches it on, and then a request must not notice that it exists:
+/// the process looks at the setting by itself, see [[look]], and requests only go by what it has found.
+namespace gateway.unverified
+
+/// What accounts may do in the dashboard and the Lounge.
+@derive(Copy, Eq, Show)
+pub enum Actions { Off, Monitor, New, All }
+
+/// Requests on keys such an account has created.
+@derive(Copy, Eq, Show)
+pub enum Keys { Off, Monitor, Enforce }
+
+/// Whether the setting is on. Before the first look nobody knows, and every request asks for itself.
+@derive(Copy, Eq, Show)
+pub enum State { Unknown, Off, On }
+
+@derive(Copy)
+pub struct Settings {
+    pub actions: Actions = .Off,
+    /// `New` is about accounts created since then.
+    pub since_ms: Option<i64> = .None,
+    pub keys: Keys = .Off,
+}
+
+pub fn Settings.is_off(s: Settings) -> bool { s.actions == .Off && s.keys == .Off }
+
+/// How often the process looks. TypeScript picks up a changed setting within a minute.
+pub const EVERY_NS: u64 = 20_000_000_000
+
+pub const CODE: str = "email_not_verified"
+priv const ACTION_REFUSED: str = "Please verify your email address to continue. Open the link we sent you, or request a new one from your dashboard."
+priv const KEY_REFUSED: str = "The email address of the account behind this API key is not verified yet. Sign in to your dashboard, verify the email address, then try again."
+
+/// `pickMode`
+priv fn mode_in(setting: gateway.value.Value, key: str) -> str {
+    if gateway.value.text_at(setting, key) is .Some(text) { std.text.ascii_lower_str(text.trim()) } else { "" }
+}
+
+/// `parseUnverifiedAccountSettings`, of the setting as it is stored. What cannot be read counts as not set.
+pub fn read_settings(stored: str) -> Settings {
+    let setting: gateway.value.Value = gateway.value.parse(stored) catch { std.json.Bad { .. } => return Settings {} }
+    let since = gateway.value.text_at(setting, "unverifiedActionsSince")
+    Settings {
+        actions: match mode_in(setting, "unverifiedActions") {
+            "monitor" => .Monitor,
+            "new" => .New,
+            "all" => .All,
+            _ => .Off,
+        },
+        since_ms: if since is .Some(text) && !text.trim().is_empty() { gateway.js_date.parse(text.trim()) } else { .None },
+        keys: match mode_in(setting, "unverifiedKeys") {
+            "monitor" => .Monitor,
+            "enforce" => .Enforce,
+            _ => .Off,
+        },
+    }
+}
+
+/// Why a request of an account that is not verified is stopped, or that it is only noted.
+@derive(Copy, Eq, Show)
+pub enum Verdict { Allowed, Noted { as_action: bool }, Refused { as_action: bool } }
+
+/// `playground`: the key is the one behind the Lounge. `has_owner`: an owner of its organization is verified, who answers for
+/// its keys but not for what its members do in the Lounge.
+pub fn judge(s: Settings, created_ms: i64, playground: bool, has_owner: bool) -> Verdict {
+    let actions: Actions = if playground { s.actions } else { .Off }
+    let keys: Keys = if has_owner { .Off } else { s.keys }
+    let is_covered = match actions {
+        .All => true,
+        // Without a start it is about every account.
+        .New => if s.since_ms is .Some(start) { created_ms >= start } else { true },
+        _ => false,
+    }
+    if is_covered { return .Refused { as_action: true } }
+    if keys == .Enforce { return .Refused { as_action: false } }
+    if keys == .Monitor || actions == .Monitor { .Noted { as_action: false } } else { .Allowed }
+}
+
+/// `unverifiedAccountMiddleware`: which requests start work on a key in their headers.
+pub fn is_judged(method: str, path: str) -> bool { method == "POST" && path != "/mcp" && path != "/oauth/register" && !path.ends_with("/cancel") }
+
+// ---------------------------------------------------------------------------
+// On a thread
+// ---------------------------------------------------------------------------
+
+/// Looks at the setting for the whole process.
+pub fn look(mut d: gateway.desk.Desk) needs { gateway.desk.Host } {
+    let rows = gateway.desk.sql(mut d, "select \"value\" from \"system_setting\" where \"system_setting\".\"id\" = $$1 limit $$2", [.Text("sign_in_protection"), .Int(1)]) catch { _ => return }
+    let settings = settings_in(rows.root())
+    d.world.hold_back(if settings.is_off() { .Off } else { .On })
+}
+
+priv fn settings_in(rows: std.json.DocNode) -> Settings { read_settings(text(rows, 0)) }
+
+/// A cell of the first row, empty without one.
+priv fn text(rows: std.json.DocNode, at: u64) -> str {
+    if rows.at(0) is .Some(row) && row.at(at) is .Some(cell) { cell.as_str() ?? "" } else { "" }
+}
+
+/// Whether there is such an account and nobody has verified its address.
+priv fn is_unverified(rows: std.json.DocNode) -> bool { if rows.at(0) is .Some(row) && row.at(0) is .Some(cell) { !(cell.as_bool() ?? false) } else { false } }
+
+/// `assertKeyCreatorVerified`. A session that is checked again and again passes on whether it was noted before, so that only
+/// its first use is. When nobody can say, the key works.
+pub fn assert_verified(mut d: gateway.desk.Desk, token: str, path: str, mut was_noted: bool) needs { gateway.desk.Host } fails { gateway.auth.Refusal } {
+    if !d.cfg.hosted || d.world.held_back() == .Off { return }
+    let judged = try find(mut d, token)
+    match judged {
+        .Err(_) => gateway.desk.tell(d, gateway.journal.error("Unverified account check failed").cause("the database does not answer")),
+        .Ok(.None) => {},
+        .Ok(.Some(found)) => {
+            let is_refused = found.verdict is .Refused { .. }
+            if is_refused || !was_noted {
+                let line = gateway.journal.warn("API key of an unverified account used").text("apiKeyId", found.key.id).text("organizationId", found.organization_id)
+                gateway.desk.tell(d, line.flag("refused", is_refused).text("path", path))
+                was_noted = true
+            }
+            if found.verdict is .Refused { as_action } {
+                // Verifying does not bring a key back that has expired.
+                gateway.svc_account.assert_api_key_not_expired(d, found.key)?
+                fail gateway.auth.Refusal { status: 403, message: if as_action { ACTION_REFUSED } else { KEY_REFUSED }, code: .Some(CODE) }
+            }
+        },
+    }
+}
+
+priv struct Found {
+    key: gateway.account.Key,
+    organization_id: str,
+    verdict: Verdict,
+}
+
+priv fn has_rows(mut d: gateway.desk.Desk, query: gateway.queries.Query) -> bool needs { gateway.desk.Host } fails { gateway.desk.Unavailable } {
+    let found = gateway.desk.rows(mut d, query)?
+    let count = found.root().len()
+    count > 0
+}
+
+/// `loadRestriction`
+priv fn find(mut d: gateway.desk.Desk, token: str) -> Option<Found> needs { gateway.desk.Host } fails { gateway.desk.Unavailable } {
+    let stored = gateway.desk.rows(mut d, gateway.queries.sign_in_protection())?
+    let settings = settings_in(stored.root())
+    if settings.is_off() { return .None }
+    let asked = gateway.svc_account.find_api_key_by_token(mut d, token)?
+    let key = asked ?? gateway.account.Key {}
+    if key.status != "active" { return .None }
+    let playground = key.kind == "playground"
+    if settings.keys == .Off && !playground { return .None }
+    let known = gateway.desk.rows(mut d, gateway.queries.key_creator(key.created_by))?
+    if !is_unverified(known.root()) { return .None }
+    let fresh = gateway.desk.rows(mut d, gateway.queries.key_creator_fresh(key.created_by))?
+    if !is_unverified(fresh.root()) { return .None }
+    let created = gateway.rows.timestamp_ms(text(fresh.root(), 1)) ?? 0
+    if has_rows(mut d, gateway.queries.company_account(key.created_by))? { return .None }
+    let project = gateway.svc_account.find_project_by_id(mut d, key.project_id)?
+    let organization_id: str = if project is .Some(p) { p.organization_id.clone() } else { "" }
+    let has_owner = false
+    if settings.keys != .Off && !organization_id.is_empty() { has_owner = has_rows(mut d, gateway.queries.verified_owner(organization_id))? }
+    let verdict = judge(settings, created, playground, has_owner)
+    if verdict == .Allowed { return .None }
+    .Some(Found { key, organization_id, verdict })
+}
+
+/// The same for a chat in a reactor: why it is refused, if it is.
+pub fn run(mut d: gateway.desk.Desk, job: Job) -> Option<gateway.auth.Refusal> needs { gateway.desk.Host } {
+    let was_noted = false
+    let judged = try assert_verified(mut d, job.token, job.path, mut was_noted)
+    if judged is .Err(refusal) { .Some(refusal.clone()) } else { .None }
+}
+
+pub struct Job {
+    pub token: str,
+    pub path: str,
+}

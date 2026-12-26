@@ -7,12 +7,16 @@ pub enum Param {
     Text(str),
     Int(i64),
     Bool(bool),
+    Null,
 }
 
 /// One statement plus how its result is cached.
 pub struct Query {
     pub sql: str,
+    /// Its parameters, see [[Query.sent]].
     pub params: Vec<Param>,
+    /// So often the statement takes the first two parameters, one pair after the other.
+    pub pairs: u64 = 1,
     /// What follows `drizzle:cache:<schema version>:`: the tag, or a hash of statement and params.
     pub key: str,
     pub tables: Vec<str>,
@@ -22,8 +26,19 @@ pub struct Query {
     pub ttl_seconds: u64,
     /// A write to one of these drops the copy kept for outages.
     pub copy_tables: Vec<str>,
+    /// Whether there is such a copy at all.
+    pub has_copy: bool = true,
     /// Concurrent requests with an equal value share one lookup (the `swrWrap` key in TypeScript).
     pub coalesce: str,
+}
+
+/// The parameters as Postgres gets them. Most lookups end in Redis and never need them.
+pub fn Query.sent(q: Query) -> Vec<Param> {
+    if q.pairs == 1 { return q.params.clone() }
+    let all: Vec<Param> = Vec.with_capacity(q.pairs * 2 + q.params.len())
+    for _i in 1..q.pairs { for at in 0..2 { all.push(q.params[at].clone()) } }
+    for param in q.params { all.push(param.clone()) }
+    all
 }
 
 const DEFAULT_TTL_SECONDS: u64 = 60
@@ -167,8 +182,12 @@ const MANAGED_KEY_SCOPES_SQL: Statement = prepared(select(KEY_SCOPE_COLUMNS, r#"
 const ACTIVE_PROVIDER_KEYS_SQL: Statement = prepared(provider_keys_sql(r#"("provider_key"."organization_id" = $2)"#))
 const PROVIDER_KEYS_SQL: Statement = prepared(provider_keys_sql(r#"("provider_key"."organization_id" = $2) and ("provider_key"."provider" = $3)"#))
 const MANAGED_PROVIDER_KEYS_SQL: Statement = prepared(provider_keys_sql(r#"("provider_key"."managed" = $2) and ("provider_key"."provider" = $3)"#))
+const PINNABLE_KEY_SQL: Statement = prepared(select(PROVIDER_KEY_COLUMNS, r#"from "provider_key" where (("provider_key"."id" = $1) and ("provider_key"."status" in ($2, $3))) limit $4"#))
 const MANAGED_KEY_SQL: Statement = prepared(select(PROVIDER_KEY_COLUMNS, r#"from "provider_key" where (("provider_key"."id" = $1) and ("provider_key"."managed" = $2)) limit $3"#))
 const VIDEO_JOB_SQL: str = select(VIDEO_JOB_COLUMNS, r#"from "video_job" where (("video_job"."id" = $1) and ("video_job"."project_id" = $2)) limit $3"#)
+const VIDEO_JOB_BY_LOG_SQL: str = select(VIDEO_JOB_COLUMNS, r#"from "video_job" where "video_job"."log_id" = $1 limit $2"#)
+/// Reads one job whoever it belongs to.
+pub const VIDEO_JOB_BY_ID_SQL: str = select(VIDEO_JOB_COLUMNS, r#"from "video_job" where "video_job"."id" = $1 limit $2"#)
 /// Counts a download in the log row of the video, with [[download_params]].
 pub const COUNT_DOWNLOAD_SQL: str = r#"update "log" set "updated_at" = $1, "video_download_count" = "log"."video_download_count" + 1, "last_video_downloaded_at" = $2 where "log"."id" = $3"#
 const PROVIDER_KEY_CAPS_SQL: Statement = prepared(select(KEY_CAP_COLUMNS, r#"from "provider_key" where "provider_key"."id" = $1 limit $2"#))
@@ -178,12 +197,13 @@ const TEAM_IAM_RULES_SQL: Statement = prepared(iam_rules_sql("organization_team_
 const RATE_LIMITS_SQL: Statement = prepared(r#"select "id", "organization_id", "provider", "model", "max_rpm", "max_rpd", "max_tpm", "max_tpd", "enforcement", "mode" from "rate_limit" where ((((("rate_limit"."organization_id" is null)) or ("rate_limit"."organization_id" = $1))) and ((("rate_limit"."provider" = $2) or (("rate_limit"."provider" is null)))) and ((("rate_limit"."model" = $3) or (("rate_limit"."model" is null)))))"#)
 const PROVIDER_DRAFT_SQL: Statement = prepared(r#"select "max_rpm", "max_rpd", "rate_limit_scope", "rate_limit_mode" from "provider_draft_model" where (("provider_draft_model"."status" = $1) and ("provider_draft_model"."provider_id" = $2) and ("provider_draft_model"."model_name" = $3)) limit $4"#)
 const DISCOUNTS_SQL: Statement = prepared(r#"select "id", "organization_id", "provider", "model", "discount_percent", "excluded_cost_types", "expires_at" from "discount" where ((((("discount"."organization_id" is null)) or ("discount"."organization_id" = $1))) and ((("discount"."provider" = $2) or (("discount"."provider" is null)))) and ((("discount"."model" = $3) or (("discount"."model" is null))))) order by "discount"."created_at" desc"#)
+const PUBLIC_DISCOUNTS_SQL: Statement = prepared(r#"select "id", "organization_id", "provider", "model", "discount_percent", "excluded_cost_types", "expires_at" from "discount" where ((((("discount"."organization_id" is null)) or (("discount"."organization_id" is null)))) and ((("discount"."provider" = $1) or (("discount"."provider" is null)))) and ((("discount"."model" = $2) or (("discount"."model" is null))))) order by "discount"."created_at" desc"#)
 const CARRIER_DISCOUNTS_SQL: Statement = prepared(r#"select "id", "provider_id", "model_id", "discount_percent" from "provider_routing_settings" where (("provider_routing_settings"."provider_id" = $1) and ((("provider_routing_settings"."model_id" = $2) or (("provider_routing_settings"."model_id" is null)))))"#)
 const CARRIER_MARGINS_SQL: Statement = prepared(r#"select "model_id", "discount_percent", "margin_percent" from "provider_routing_settings" where (("provider_routing_settings"."provider_id" = $1) and ((("provider_routing_settings"."model_id" = $2) or (("provider_routing_settings"."model_id" is null)))))"#)
 const SCORE_MULTIPLIERS_SQL: Statement = prepared(r#"select "id", "provider", "model", "score_multiplier", "expires_at" from "routing_score_multiplier" where (((("routing_score_multiplier"."provider" = $1) or (("routing_score_multiplier"."provider" is null)))) and ((("routing_score_multiplier"."model" = $2) or (("routing_score_multiplier"."model" is null)))))"#)
 const CONTENT_FILTER_SETTING_SQL: str = r#"select "value" from "system_setting" where "system_setting"."id" = $1 limit $2"#
 const CACHING_SETTINGS_SQL: Statement = prepared(r#"select "caching_enabled", "cache_duration_seconds", "provider_cache_control_mode", "provider_cache_auto_ttl" from "project" where "project"."id" = $1 limit $2"#)
-const PROVIDER_METRICS_SQL: str = provider_metrics_sql()
+const PROVIDER_METRICS_SQL: str = provider_metrics_sql("10", "3", "1")
 
 /// Service tier slices of the routing history, as SQL column prefix and alias.
 const METRIC_SLICES: [(str, str); 3] = [("", "total"), ("flex_", "flex"), ("priority_", "priority")]
@@ -264,15 +284,15 @@ priv fn member_budget_sql() -> str {
     out
 }
 
-/// Request counters of the last hour, weighted 10 for the last minute, 3 for the last five and 1
-/// before that.
-priv fn provider_metrics_sql() -> str {
+/// Request counters, weighted by how long ago they are: usually those of the last hour, 10 for the last minute, 3 for the
+/// last five and 1 before that.
+priv fn provider_metrics_sql(first: str, second: str, third: str) -> str {
     let out = "select \"model_id\", \"provider_id\", null as \"region\""
     let n: u64 = 1
     for slice in METRIC_SLICES {
         out.push(", coalesce(sum(\"${slice.0}logs_count\"), 0)::bigint as \"n_${slice.1}\"")
         for counter in METRIC_COUNTERS {
-            out.push(", coalesce(sum(\"${slice.0}${counter.0}\" * case when \"model_provider_mapping_history\".\"minute_timestamp\" >= $$$n then 10 when \"model_provider_mapping_history\".\"minute_timestamp\" >= $$${n + 1} then 3 else 1 end), 0)::bigint as \"w_${slice.1}_${counter.1}\"")
+            out.push(", coalesce(sum(\"${slice.0}${counter.0}\" * case when \"model_provider_mapping_history\".\"minute_timestamp\" >= $$$n then $first when \"model_provider_mapping_history\".\"minute_timestamp\" >= $$${n + 1} then $second else $third end), 0)::bigint as \"w_${slice.1}_${counter.1}\"")
             n += 2
         }
     }
@@ -299,9 +319,12 @@ priv fn hash_query(statement: Statement, params: [Param]) -> str {
                 tail.push_i64(n)
             },
             .Bool(b) => tail.push_byte(if b { 't' } else { 'f' }),
+            .Null => tail.push_byte('n'),
         }
     }
     tail.push_byte(']')
+    // The name of a model can hold half a character, which JavaScript escapes.
+    if gateway.halves.has_stand_ins(tail) { gateway.halves.unmark(mut tail, 0) }
     let digest = statement.digest
     digest.update(tail)
     std.enc.hex_32(digest.finish())
@@ -459,6 +482,11 @@ pub fn managed_provider_keys(provider: str) -> Query {
     )
 }
 
+/// The stored key a conversation is bound to, also when it is about to be deleted.
+pub fn pinnable_provider_key(id: str) -> Query {
+    hashed(PINNABLE_KEY_SQL, [t(id), t("active"), t("pending_deletion"), .Int(1)], ["provider_key"], "providerKey:pinnable:$id")
+}
+
 /// The platform's stored key that created a video, also when it was switched off since.
 pub fn managed_provider_key(id: str) -> Query {
     hashed(MANAGED_KEY_SQL, [t(id), .Bool(true), .Int(1)], ["provider_key"], "providerKey:managedById:$id")
@@ -467,6 +495,12 @@ pub fn managed_provider_key(id: str) -> Query {
 /// A video of the project. The worker changes the row without telling the cache, so it is kept for a moment only.
 pub fn video_job(project_id: str, id: str, ttl_seconds: u64) -> Query {
     let q = tagged(VIDEO_JOB_SQL, [t(id), t(project_id), .Int(1)], "video-job:$project_id:$id", ttl_seconds, "videoJob:$project_id:$id")
+    q.copy_tables = ["video_job"]
+    q
+}
+
+pub fn video_job_by_log(log_id: str, ttl_seconds: u64) -> Query {
+    let q = tagged(VIDEO_JOB_BY_LOG_SQL, [t(log_id), .Int(1)], "video-job:by-log:$log_id", ttl_seconds, "videoJob:byLog:$log_id")
     q.copy_tables = ["video_job"]
     q
 }
@@ -541,6 +575,14 @@ pub fn carrier_discounts(organization_id: str, provider: str, model: str) -> Que
     )
 }
 
+/// [[discounts]] for everybody: those of the public catalogue.
+pub fn public_discounts(provider: str, model: str) -> Query {
+    hashed(PUBLIC_DISCOUNTS_SQL, [t(provider), t(model)], ["discount"], "discount:global:$provider:$model")
+}
+
+/// Carrier discounts, read right after [[public_discounts]].
+pub fn public_carrier_discounts(provider: str, model: str) -> Query { carrier_discounts("global", provider, model) }
+
 /// Carrier discount and margin, for the routing score and the log row.
 pub fn carrier_margins(provider: str, model: str) -> Query {
     let coalesce = std.bytes.Bytes.with_capacity(64)
@@ -561,13 +603,15 @@ pub fn score_multipliers(provider: str, model: str) -> Query {
     )
 }
 
-pub fn content_filter_setting() -> Query {
+/// The gateway of the EU has a row of its own.
+pub fn content_filter_setting(is_eu: bool = false) -> Query {
+    let id: str = if is_eu { "content_filter_eu" } else { "content_filter" }
     let q = tagged(
         CONTENT_FILTER_SETTING_SQL,
-        [t("content_filter"), .Int(1)],
-        "system-setting:content_filter",
+        [t(id), .Int(1)],
+        "system-setting:$id",
         DEFAULT_TTL_SECONDS,
-        "systemSetting:content_filter",
+        "systemSetting:$id",
     )
     q.copy_tables = ["system_setting"]
     q
@@ -577,22 +621,32 @@ pub fn caching_settings(project_id: str) -> Query {
     hashed(CACHING_SETTINGS_SQL, [t(project_id), .Int(1)], ["project"], "project:cachingEnabled:$project_id")
 }
 
-/// Routing metrics of `model` over the hour before `now_ms`, with the default history windows.
+priv fn minutes(n: f64) -> i64 { if n < 1_000_000_000.0 { n.to_i64() * 60_000 } else { 60_000_000_000_000 } }
+
+priv fn digits(n: f64) -> str {
+    let out = std.bytes.Bytes.new()
+    gateway.js.push_number(mut out, n)
+    out.into_str_lossy()
+}
+
+/// Routing metrics of `model` over the time before `now_ms` a project looks back.
 /// The key leaves the time out, so every request within the TTL shares one result.
-pub fn provider_metrics(model: str, now_ms: i64) -> Query {
-    let last_minute = iso_time(now_ms - 60_000, "+00:00")
-    let last_five = iso_time(now_ms - 300_000, "+00:00")
-    let params: Vec<Param> = Vec.with_capacity(64)
-    for _i in 0..(METRIC_SLICES.len() * METRIC_COUNTERS.len()) {
-        params.push(t(last_minute))
-        params.push(t(last_five))
-    }
-    params.push(.Text(iso_time(now_ms - 3_600_000, "Z")))
-    params.push(t("credits"))
-    params.push(t(model))
-    params.push(t("mapping-history-exact-layout-cutover"))
-    let tag = "providerMetrics:history:v6:60:1:5:10:3:1:$model"
-    let q = tagged(PROVIDER_METRICS_SQL, params, tag, METRICS_TTL_SECONDS, tag.clone())
+pub fn provider_metrics(model: str, now_ms: i64, history: gateway.routing.History = gateway.routing.History {}) -> Query {
+    let last_minute = iso_time(now_ms - minutes(history.first_minutes), "+00:00")
+    let last_five = iso_time(now_ms - minutes(history.second_minutes), "+00:00")
+    let params: Vec<Param> = [
+        .Text(last_minute),
+        .Text(last_five),
+        .Text(iso_time(now_ms - minutes(history.window_minutes), "Z")),
+        t("credits"),
+        t(model),
+        t("mapping-history-exact-layout-cutover"),
+    ]
+    let is_usual = history.first_weight == 10.0 && history.second_weight == 3.0 && history.third_weight == 1.0
+    let sql: str = if is_usual { PROVIDER_METRICS_SQL.clone() } else { provider_metrics_sql(digits(history.first_weight), digits(history.second_weight), digits(history.third_weight)) }
+    let tag = "providerMetrics:history:v6:${history.key()}:$model"
+    let q = tagged(sql, params, tag, METRICS_TTL_SECONDS, tag.clone())
+    q.pairs = METRIC_SLICES.len() * METRIC_COUNTERS.len()
     q.copy_tables = ["model_provider_mapping_history"]
     q
 }

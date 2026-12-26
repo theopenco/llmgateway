@@ -1,0 +1,605 @@
+/// Who a request is for: rows of the database as TypeScript's helpers hand them round, whole and whatever they hold.
+/// Pure; [[gateway.svc_account]] reads them. The chats of plain organizations use the smaller ones of [[gateway.rows]].
+///
+/// Money stays the text Postgres sent, times are milliseconds and columns of JSON are JSON text. A cell that holds
+/// something its column never should reads as empty.
+namespace gateway.account
+
+pub struct Key {
+    pub id: str = "",
+    pub project_id: str = "",
+    /// The member who made it, whose budget and projects bind it.
+    pub created_by: str = "",
+    /// `active`, `inactive` or `deleted`.
+    pub status: str = "",
+    /// `user`, or `end_user_customer` for the session of an end user.
+    pub key_type: str = "",
+    pub kind: str = "",
+    pub description: str = "",
+    pub masked: str = "",
+    pub created_at_ms: i64 = 0,
+    pub expires_at_ms: Option<i64> = .None,
+    pub usage: str = "0",
+    pub usage_limit: Option<str> = .None,
+    pub period_usage: str = "0",
+    pub period_usage_limit: Option<str> = .None,
+    pub period_value: Option<i64> = .None,
+    pub period_unit: Option<str> = .None,
+    pub period_started_ms: Option<i64> = .None,
+    /// The compliance policy, when it is switched on.
+    pub policy: Option<gateway.compliance.Policy> = .None,
+    pub end_customer_wallet_id: Option<str> = .None,
+    /// Set for the token of an end user's session. Its limits stand in those of the key.
+    pub session: Option<Session> = .None,
+}
+
+/// The session of an end user, who pays from a wallet of their own.
+pub struct Session {
+    pub id: str = "",
+    pub wallet_id: str = "",
+    pub end_customer_id: str = "",
+    pub expires_at_ms: Option<i64> = .None,
+    /// The models it may use, `None` for all.
+    pub models: Option<Vec<str>> = .None,
+    pub wallet_status: str = "",
+    pub end_customer_status: str = "",
+    pub project_status: str = "",
+}
+
+pub struct Project {
+    pub id: str = "",
+    pub organization_id: str = "",
+    pub name: str = "",
+    pub status: str = "",
+    /// `credits`, `hybrid` or `api-keys`.
+    pub mode: str = "",
+    pub usage_limit: Option<str> = .None,
+    pub period_usage_limit: Option<str> = .None,
+    pub period_value: Option<i64> = .None,
+    pub period_unit: Option<str> = .None,
+    pub caching_enabled: bool = false,
+    pub cache_duration_seconds: Option<i64> = .None,
+    pub provider_cache_auto_ttl: Option<str> = .None,
+    pub provider_cache_control_mode: Option<str> = .None,
+    pub routing_strategy: str = "",
+    pub smart_routing_json: Option<str> = .None,
+    pub shared_sessions_json: Option<str> = .None,
+    pub allowed_origins: Vec<str> = [],
+    pub end_user_enabled: bool = false,
+    pub end_user_markup_percent: Option<str> = .None,
+}
+
+pub struct Organization {
+    pub id: str = "",
+    pub name: str = "",
+    pub created_at_ms: i64 = 0,
+    /// `active`, `inactive` or `deleted`.
+    pub status: str = "",
+    pub block_reason: Option<str> = .None,
+    pub risk_flagged: bool = false,
+    /// `default`, `devpass` or `chat`.
+    pub kind: str = "",
+    /// `free`, `pro` or `enterprise`. What it is worth without a licence says [[gateway.licence]].
+    pub plan: str = "",
+    /// `None` when nobody chose.
+    pub enterprise_features: Option<Vec<str>> = .None,
+    pub credits: str = "0",
+    pub safety_identifier: str = "",
+    /// `retain` or `none`. Ask `svc_account.get_effective_retention_level` what counts.
+    pub retention_level: str = "none",
+    /// The compliance policy, when it is switched on.
+    pub policy: Option<gateway.compliance.Policy> = .None,
+    pub access_restriction_json: Option<str> = .None,
+    pub smart_routing_json: Option<str> = .None,
+    pub web_search_engine: Option<str> = .None,
+    pub trust_tier_override: Option<i64> = .None,
+    pub content_filter_tier_override: Option<i64> = .None,
+    pub content_filter_log_only: bool = false,
+    pub content_filter_exempt: bool = false,
+    /// Budget of developers who have none of their own.
+    pub developer_budget: gateway.budget.Budget = gateway.budget.Budget {},
+    pub dev_plan: str = "none",
+    pub dev_plan_credits_used: str = "0",
+    pub dev_plan_credits_limit: str = "0",
+    pub dev_plan_payg_enabled: bool = false,
+    pub dev_plan_premium_credits_used: str = "0",
+    pub dev_plan_premium_week_start_ms: Option<i64> = .None,
+    pub dev_plan_daily_credits_used: str = "0",
+    pub dev_plan_day_start_ms: Option<i64> = .None,
+    pub dev_plan_billing_cycle_start_ms: Option<i64> = .None,
+    pub dev_plan_expires_at_ms: Option<i64> = .None,
+    pub dev_plan_cycle: Option<str> = .None,
+    pub dev_plan_service_tier: Option<str> = .None,
+    pub chat_plan: str = "none",
+    pub chat_plan_credits_used: str = "0",
+    pub chat_plan_credits_limit: str = "0",
+    pub chat_plan_billing_cycle_start_ms: Option<i64> = .None,
+    pub chat_plan_expires_at_ms: Option<i64> = .None,
+    pub chat_plan_cycle: Option<str> = .None,
+    /// Set by [[with_wallet_credits]]: the credits above are those of this wallet.
+    pub end_user_wallet_id: Option<str> = .None,
+}
+
+/// What an end user has paid for.
+pub struct Wallet {
+    pub id: str = "",
+    pub end_customer_id: str = "",
+    pub project_id: str = "",
+    pub organization_id: str = "",
+    /// `test` is filled with money that does not exist.
+    pub mode: str = "",
+    pub balance: str = "0",
+    pub markup_percent_override: Option<str> = .None,
+    pub bonus_percent_override: Option<str> = .None,
+    pub spend_cap_per_session: Option<str> = .None,
+    /// `active` or `frozen`.
+    pub status: str = "",
+    /// Which of two balances is newer.
+    pub updated_at_ms: i64 = 0,
+}
+
+// Rows
+
+/// Calls `take` with every cell of the row that is not null and the name of its column.
+priv fn each_cell(row: std.json.DocNode, columns: [str], take: (str, std.json.DocNode) -> () from { take }) {
+    let at: u64 = 0
+    let cells = row.elems()
+    while cells.next(row) is .Some(cell) {
+        if at < columns.len() && !cell.is_null() { take(columns[at], cell) }
+        at += 1
+    }
+}
+
+priv fn json(node: std.json.DocNode) -> str {
+    let out = std.bytes.Bytes.new()
+    gateway.js.push_node(mut out, node)
+    out.into_str_lossy()
+}
+
+priv fn texts(node: std.json.DocNode) -> Vec<str> {
+    let found: Vec<str> = []
+    let items = node.elems()
+    while items.next(node) is .Some(item) { if item.as_str() is .Some(text) { found.push(text) } }
+    found
+}
+
+priv fn time(cell: std.json.DocNode) -> Option<i64> { gateway.rows.timestamp_ms(cell.as_str() ?? "") }
+
+/// The key in the first row of `queries.api_key`.
+pub fn key(rows: std.json.DocNode) -> Option<Key> {
+    let .Some(row) = rows.at(0) else { return .None }
+    .Some(read_key(row))
+}
+
+priv fn read_key(row: std.json.DocNode) -> Key {
+    let k = Key {}
+    each_cell(row, gateway.queries.API_KEY_COLUMNS) { column, cell => take_key_cell(mut k, column, cell) }
+    k
+}
+
+priv fn take_key_cell(mut k: Key, column: str, cell: std.json.DocNode) {
+    let text = cell.as_str() ?? ""
+    match column {
+        "id" => k.id = text,
+        "project_id" => k.project_id = text,
+        "created_by" => k.created_by = text,
+        "status" => k.status = text,
+        "key_type" => k.key_type = text,
+        "kind" => k.kind = text,
+        "description" => k.description = text,
+        "token_masked" => k.masked = text,
+        "created_at" => k.created_at_ms = time(cell) ?? 0,
+        "expires_at" => k.expires_at_ms = time(cell),
+        "usage" => k.usage = text,
+        "usage_limit" => k.usage_limit = .Some(text),
+        "period_usage_limit" => k.period_usage_limit = .Some(text),
+        "period_usage_duration_value" => k.period_value = cell.as_i64(),
+        "period_usage_duration_unit" => k.period_unit = .Some(text),
+        "current_period_usage" => k.period_usage = text,
+        "current_period_started_at" => k.period_started_ms = time(cell),
+        "provider_compliance_policy" => k.policy = gateway.compliance.parse_policy(cell),
+        "end_customer_wallet_id" => k.end_customer_wallet_id = .Some(text),
+        _ => {},
+    }
+}
+
+/// The session in the first row of `queries.end_user_session`, as the key it stands for. `None` when it has ended or
+/// the project lets no end users in any more.
+pub fn session_key(rows: std.json.DocNode) -> Option<Key> {
+    let .Some(row) = rows.at(0) else { return .None }
+    let s = Session {}
+    let k = Key {}
+    let limits = Key {}
+    let is_active = false
+    let is_open = false
+    each_cell(row, gateway.queries.END_USER_SESSION_COLUMNS) { path, cell =>
+        let text = cell.as_str() ?? ""
+        if path.starts_with("api_key.") {
+            take_key_cell(mut k, path[8..], cell)
+        } else {
+            match path {
+                "session.id" => s.id = text,
+                "session.status" => is_active = text == "active",
+                "session.expires_at" => s.expires_at_ms = time(cell),
+                "session.end_customer_id" => s.end_customer_id = text,
+                "session.wallet_id" => s.wallet_id = text,
+                "session.scope" => if cell.get("models") is .Some(models) && models.is_array() { s.models = .Some(texts(models)) },
+                "session.usage" | "session.usage_limit" | "session.period_usage_limit" | "session.period_usage_duration_value"
+                | "session.period_usage_duration_unit" | "session.current_period_usage" | "session.current_period_started_at" =>
+                    take_key_cell(mut limits, path[8..], cell),
+                "wallet.status" => s.wallet_status = text,
+                "end_customer.status" => s.end_customer_status = text,
+                "project.status" => s.project_status = text,
+                "project.end_user_enabled" => is_open = cell.as_bool() ?? false,
+                _ => {},
+            }
+        }
+    }
+    if !is_active || !is_open { return .None }
+    k.end_customer_wallet_id = .Some(s.wallet_id.clone())
+    k.expires_at_ms = s.expires_at_ms
+    k.usage = limits.usage.clone()
+    k.usage_limit = limits.usage_limit.clone()
+    k.period_usage = limits.period_usage.clone()
+    k.period_usage_limit = limits.period_usage_limit.clone()
+    k.period_value = limits.period_value
+    k.period_unit = limits.period_unit.clone()
+    k.period_started_ms = limits.period_started_ms
+    k.session = .Some(s)
+    .Some(k)
+}
+
+/// The project in the first row of `queries.project`.
+pub fn project(rows: std.json.DocNode) -> Option<Project> {
+    let .Some(row) = rows.at(0) else { return .None }
+    let p = Project {}
+    each_cell(row, gateway.queries.PROJECT_COLUMNS) { column, cell =>
+        let text = cell.as_str() ?? ""
+        match column {
+            "id" => p.id = text,
+            "organization_id" => p.organization_id = text,
+            "name" => p.name = text,
+            "status" => p.status = text,
+            "mode" => p.mode = text,
+            "usage_limit" => p.usage_limit = .Some(text),
+            "period_usage_limit" => p.period_usage_limit = .Some(text),
+            "period_usage_duration_value" => p.period_value = cell.as_i64(),
+            "period_usage_duration_unit" => p.period_unit = .Some(text),
+            "caching_enabled" => p.caching_enabled = cell.as_bool() ?? false,
+            "cache_duration_seconds" => p.cache_duration_seconds = cell.as_i64(),
+            "provider_cache_auto_ttl" => p.provider_cache_auto_ttl = .Some(text),
+            "provider_cache_control_mode" => p.provider_cache_control_mode = .Some(text),
+            "default_routing_strategy" => p.routing_strategy = text,
+            "smart_routing_config" => p.smart_routing_json = .Some(json(cell)),
+            "shared_sessions" => p.shared_sessions_json = .Some(json(cell)),
+            "allowed_origins" => p.allowed_origins = texts(cell),
+            "end_user_enabled" => p.end_user_enabled = cell.as_bool() ?? false,
+            "end_user_markup_percent" => p.end_user_markup_percent = .Some(text),
+            _ => {},
+        }
+    }
+    .Some(p)
+}
+
+/// The organization in the first row of `queries.organization`.
+pub fn organization(rows: std.json.DocNode) -> Option<Organization> {
+    let .Some(row) = rows.at(0) else { return .None }
+    let o = Organization {}
+    let total: Option<str> = .None
+    let recurring: Option<str> = .None
+    let count: Option<i64> = .None
+    let unit: Option<str> = .None
+    each_cell(row, gateway.queries.ORGANIZATION_COLUMNS) { column, cell =>
+        let text = cell.as_str() ?? ""
+        match column {
+            "id" => o.id = text,
+            "name" => o.name = text,
+            "created_at" => o.created_at_ms = time(cell) ?? 0,
+            "status" => o.status = text,
+            "block_reason" => o.block_reason = .Some(text),
+            "risk_flagged" => o.risk_flagged = cell.as_bool() ?? false,
+            "kind" => o.kind = text,
+            "plan" => o.plan = text,
+            "enterprise_features" => o.enterprise_features = .Some(texts(cell)),
+            "credits" => o.credits = text,
+            "safety_identifier" => o.safety_identifier = text,
+            "retention_level" => o.retention_level = text,
+            "provider_compliance_policy" => o.policy = gateway.compliance.parse_policy(cell),
+            "provider_access_restriction" => o.access_restriction_json = .Some(json(cell)),
+            "smart_routing_config" => o.smart_routing_json = .Some(json(cell)),
+            "web_search_engine" => o.web_search_engine = .Some(text),
+            "trust_tier_override" => o.trust_tier_override = cell.as_i64(),
+            "content_filter_tier_override" => o.content_filter_tier_override = cell.as_i64(),
+            "content_filter_log_only" => o.content_filter_log_only = cell.as_bool() ?? false,
+            "content_filter_exempt" => o.content_filter_exempt = cell.as_bool() ?? false,
+            "default_developer_usage_limit" => total = .Some(text),
+            "default_developer_period_usage_limit" => recurring = .Some(text),
+            "default_developer_period_usage_duration_value" => count = cell.as_i64(),
+            "default_developer_period_usage_duration_unit" => unit = .Some(text),
+            "dev_plan" => o.dev_plan = text,
+            "dev_plan_credits_used" => o.dev_plan_credits_used = text,
+            "dev_plan_credits_limit" => o.dev_plan_credits_limit = text,
+            "dev_plan_payg_enabled" => o.dev_plan_payg_enabled = cell.as_bool() ?? false,
+            "dev_plan_premium_credits_used" => o.dev_plan_premium_credits_used = text,
+            "dev_plan_premium_week_start" => o.dev_plan_premium_week_start_ms = time(cell),
+            "dev_plan_daily_credits_used" => o.dev_plan_daily_credits_used = text,
+            "dev_plan_day_start" => o.dev_plan_day_start_ms = time(cell),
+            "dev_plan_billing_cycle_start" => o.dev_plan_billing_cycle_start_ms = time(cell),
+            "dev_plan_expires_at" => o.dev_plan_expires_at_ms = time(cell),
+            "dev_plan_cycle" => o.dev_plan_cycle = .Some(text),
+            "dev_plan_service_tier" => o.dev_plan_service_tier = .Some(text),
+            "chat_plan" => o.chat_plan = text,
+            "chat_plan_credits_used" => o.chat_plan_credits_used = text,
+            "chat_plan_credits_limit" => o.chat_plan_credits_limit = text,
+            "chat_plan_billing_cycle_start" => o.chat_plan_billing_cycle_start_ms = time(cell),
+            "chat_plan_expires_at" => o.chat_plan_expires_at_ms = time(cell),
+            "chat_plan_cycle" => o.chat_plan_cycle = .Some(text),
+            _ => {},
+        }
+    }
+    o.developer_budget = budget_of(total, recurring, count, unit)
+    .Some(o)
+}
+
+/// The wallet in the first row of `queries.wallet`.
+pub fn wallet(rows: std.json.DocNode) -> Option<Wallet> {
+    let .Some(row) = rows.at(0) else { return .None }
+    let w = Wallet {}
+    each_cell(row, gateway.queries.WALLET_COLUMNS) { column, cell =>
+        let text = cell.as_str() ?? ""
+        match column {
+            "id" => w.id = text,
+            "end_customer_id" => w.end_customer_id = text,
+            "project_id" => w.project_id = text,
+            "organization_id" => w.organization_id = text,
+            "mode" => w.mode = text,
+            "balance" => w.balance = text,
+            "markup_percent_override" => w.markup_percent_override = .Some(text),
+            "bonus_percent_override" => w.bonus_percent_override = .Some(text),
+            "spend_cap_per_session" => w.spend_cap_per_session = .Some(text),
+            "updated_at" => w.updated_at_ms = time(cell) ?? 0,
+            "status" => w.status = text,
+            _ => {},
+        }
+    }
+    .Some(w)
+}
+
+// What follows from a row alone
+
+/// `Number(text)` of a decimal column.
+pub fn amount(text: str) -> f64 {
+    if text.is_empty() { return 0.0 }
+    std.num.parse_f64(text) catch { std.Malformed { .. } => std.f64.NAN }
+}
+
+priv fn limit_of(text: Option<str>) -> Option<f64> {
+    let .Some(found) = text else { return .None }
+    if found.is_empty() { return .None }
+    // A limit that is no number refuses nobody.
+    let limit = amount(found)
+    if limit.is_nan() { .None } else { .Some(limit) }
+}
+
+priv fn budget_of(total: Option<str>, recurring: Option<str>, count: Option<i64>, unit: Option<str>) -> gateway.budget.Budget {
+    let found = gateway.budget.Budget { total: limit_of(total), recurring: limit_of(recurring) }
+    if found.recurring.is_some() && (count ?? 0) != 0 { found.span = gateway.budget.span_of(count ?? 0, unit ?? "") }
+    found
+}
+
+pub fn Key.budget(k: Key) -> gateway.budget.Budget { budget_of(k.usage_limit, k.period_usage_limit, k.period_value, k.period_unit) }
+
+pub fn Key.used(k: Key) -> gateway.budget.Used {
+    gateway.budget.Used { total: amount(k.usage), period: amount(k.period_usage), period_started_ms: k.period_started_ms }
+}
+
+pub fn Project.budget(p: Project) -> gateway.budget.Budget { budget_of(p.usage_limit, p.period_usage_limit, p.period_value, p.period_unit) }
+
+/// `getActiveCompliancePolicy`.
+pub fn policies(o: Organization, k: Key) -> gateway.compliance.Active { gateway.compliance.active(o.policy, k.policy) }
+
+/// Whether nothing is left on a row that may be old, so that it is read again (`findOrganizationById`).
+pub fn Organization.looks_empty(o: Organization) -> bool {
+    let left = amount(o.credits)
+    if o.dev_plan != "none" { left += amount(o.dev_plan_credits_limit) - amount(o.dev_plan_credits_used) }
+    if o.chat_plan != "none" { left += amount(o.chat_plan_credits_limit) - amount(o.chat_plan_credits_used) }
+    left <= 0.0
+}
+
+/// Whether it pays with a coding plan.
+pub fn Organization.has_dev_plan(o: Organization) -> bool { o.kind == "devpass" && o.dev_plan != "none" }
+
+/// `withWalletCredits`: the wallet stands where the organization's money was, and no plan of its developer adds to it.
+pub fn with_wallet_credits(o: Organization, w: Wallet) -> Organization {
+    let seen = o.clone()
+    seen.end_user_wallet_id = .Some(w.id.clone())
+    seen.credits = w.balance.clone()
+    seen.dev_plan = "none"
+    seen.dev_plan_credits_limit = "0"
+    seen.dev_plan_credits_used = "0"
+    seen.chat_plan = "none"
+    seen
+}
+
+/// `withCreditsMode`: an end user never spends on the developer's own keys.
+pub fn with_credits_mode(p: Project) -> Project {
+    let seen = p.clone()
+    seen.mode = "credits"
+    seen
+}
+
+// Refusals
+
+priv fn refuse(status: u16, message: str) -> gateway.auth.Refusal { gateway.auth.Refusal { status, message: message.clone() } }
+
+/// `assertApiKeyNotExpired`.
+pub fn expired(k: Key, now_ms: i64) -> Option<gateway.auth.Refusal> {
+    if k.key_type != "user" { return .None }
+    let .Some(at) = k.expires_at_ms else { return .None }
+    if at > now_ms { return .None }
+    .Some(refuse(401, "Unauthorized: LLMGateway API key has expired. Set a new expiration date to reactivate it."))
+}
+
+/// `assertApiKeyWithinUsageLimits`. A request that costs nothing counts against no limit.
+pub fn beyond_limits(k: Key, is_free: bool, now_ms: i64) -> Option<gateway.auth.Refusal> {
+    if expired(k, now_ms) is .Some(refusal) { return .Some(refusal) }
+    if is_free { .None } else { gateway.budget.key_refusal(k.budget(), k.used(), now_ms) }
+}
+
+/// `getOrganizationBlockReason`.
+pub fn blocked(o: Organization) -> Option<gateway.auth.Refusal> { gateway.rows.block_of(o.status, o.block_reason ?? "", o.risk_flagged) }
+
+/// What `loadEndUserWallet` refuses before it reads the wallet.
+pub fn session_refusal(s: Session, now_ms: i64) -> Option<gateway.auth.Refusal> {
+    if s.expires_at_ms is .Some(at) && at < now_ms { return .Some(refuse(401, "Ephemeral session expired. Mint a fresh session token from your backend.")) }
+    if s.end_customer_status != "active" { return .Some(refuse(401, "End customer is inactive")) }
+    if s.project_status != "active" { return .Some(refuse(401, "Project is inactive")) }
+    if s.wallet_status != "active" { return .Some(no_wallet()) }
+    if s.wallet_id.is_empty() { return .Some(refuse(401, "Session token is not bound to a wallet")) }
+    .None
+}
+
+pub fn no_wallet() -> gateway.auth.Refusal { refuse(402, "End-user wallet not found or frozen") }
+
+/// `assertOriginAllowed`.
+pub fn wrong_origin(origin: Option<str>, p: Project) -> Option<gateway.auth.Refusal> {
+    let from = origin ?? ""
+    if from.is_empty() || p.allowed_origins.is_empty() || p.allowed_origins.contains(from) { return .None }
+    .Some(refuse(403, "Origin not allowed for this project"))
+}
+
+/// `assertTestWalletModelAllowed`: money that does not exist pays for nothing that costs. `is_free` says whether the
+/// model has no price at all, see `types.Model.free_of_charge`.
+pub fn test_wallet_refusal(wallet: Option<Wallet>, is_free: bool) -> Option<gateway.auth.Refusal> {
+    let .Some(w) = wallet else { return .None }
+    if w.mode != "test" || is_free { return .None }
+    .Some(refuse(403, "Test-mode wallets can only use free models. Use the \"auto\" route or a free model id to test sandbox payments."))
+}
+
+/// What coding plans do not include. `what` starts the sentence with its verb: `Embeddings are`.
+pub fn no_coding_plan(o: Organization, what: str) -> Option<gateway.auth.Refusal> {
+    if !o.has_dev_plan() { return .None }
+    .Some(refuse(403, "$what not available for coding plans. Coding plans only include text-based inference."))
+}
+
+/// `getLicensedOrganizationEnvVariant`: which overrides of a provider's variables it is served with.
+pub fn variant(o: Organization, licence: gateway.licence.Status) -> gateway.credentials.Variant {
+    if licence.covers(o.id, o.plan) { return .Enterprise }
+    if o.has_dev_plan() || (o.kind == "chat" && !o.chat_plan.is_empty() && o.chat_plan != "none") { return .Plans }
+    .Default
+}
+
+/// The budgets that bind a member, from the row of `queries.member_budget`: role, how many keys, their own budget, the
+/// team, how many keys there and the team's budget. `defaults` are the organization's for its developers.
+pub fn member_policies(row: std.json.DocNode, defaults: gateway.budget.Budget) -> Vec<gateway.budget.Policy> {
+    let team: Option<gateway.budget.Budget> = .None
+    if !(cell_text(row, 6) ?? "").is_empty() { team = .Some(budget_at(row, 8)) }
+    gateway.budget.policies(cell_text(row, 0) == .Some("developer"), budget_at(row, 2), team, defaults)
+}
+
+priv fn budget_at(row: std.json.DocNode, at: u64) -> gateway.budget.Budget {
+    budget_of(cell_text(row, at), cell_text(row, at + 1), if row.at(at + 2) is .Some(cell) { cell.as_i64() } else { .None }, cell_text(row, at + 3))
+}
+
+priv fn cell_text(row: std.json.DocNode, at: u64) -> Option<str> { if row.at(at) is .Some(cell) { cell.as_str() } else { .None } }
+
+// Models
+
+/// The deployments of a model as the catalogue lists them, without one for each region.
+pub fn listed(model: gateway.types.Model) -> Vec<u64> {
+    let found: Vec<u64> = []
+    let i: u64 = 0
+    while i < model.providers.len() {
+        found.push(i)
+        i += 1 + model.providers[i].regions
+    }
+    found
+}
+
+/// What access to a model is asked for.
+pub struct Wish {
+    /// Its id in the catalogue.
+    pub model: str = "",
+    /// Set for a model the catalogue does not have, with its providers (`activeModelInfo` of a custom one).
+    pub stranger: Option<gateway.types.Model> = .None,
+    /// The deployments that count, as positions in the model's `providers`. `None` for all as they stand in the
+    /// catalogue, see [[listed]].
+    pub mappings: Option<Vec<u64>> = .None,
+    pub requested_provider: Option<str> = .None,
+    /// `getRequestedModelAlias`: the alias the caller used.
+    pub requested_alias: Option<str> = .None,
+    /// The routing prefix of the organization's own provider, when `requested_provider` is `custom`.
+    pub custom_name: Option<str> = .None,
+    pub client_ip: Option<str> = .None,
+    /// Whether the gateway chose the model itself.
+    pub smart_routing: bool = false,
+    /// The kinds of rules that count (`applicableRuleTypes`), or all.
+    pub kinds: Vec<str> = [],
+}
+
+/// The rules of a key, its member and their team: the rows of the three queries as JSON, or nothing.
+pub struct Rules {
+    pub team: str = "[]",
+    pub member: str = "[]",
+    pub key: str = "[]",
+}
+
+/// `isIpAllowedByIamRules` for all three.
+pub fn Rules.admit_address(r: Rules, client_ip: Option<str>) -> bool {
+    for text in [r.team.clone(), r.member.clone(), r.key.clone()] {
+        let doc = std.json.Doc.new()
+        if (try doc.parse_into(text)) is .Ok(_) && !gateway.iam.admits_address(doc.root(), client_ip) { return false }
+    }
+    true
+}
+
+/// The text, if there is any: to TypeScript an empty one is as good as none.
+priv fn borrowed(text: Option<str>) -> Option<view str> from { text } { if text is .Some(found) && !found.is_empty() { .Some(found) } else { .None } }
+
+/// `validateRequestModelAccess` with the rules at hand.
+pub fn access(catalogue: gateway.catalogue.Catalogue, o: Organization, rules: Rules, wish: Wish) -> gateway.iam.Access {
+    let found: Option<view gateway.types.Model> = if wish.stranger is .Some(own) { .Some(own) } else { catalogue.model(wish.model) }
+    let .Some(model) = found else { return .Denied("Model ${wish.model} not found") }
+    let mappings = wish.mappings.clone() ?? listed(model)
+    let subject = gateway.iam.Subject {
+        model,
+        mappings,
+        requested_provider: borrowed(wish.requested_provider),
+        aliases: catalogue.aliases_of(model.id),
+        requested_alias: borrowed(wish.requested_alias),
+        client_ip: borrowed(wish.client_ip),
+        custom_name: borrowed(wish.custom_name),
+        kinds: wish.kinds.clone(),
+    }
+    let doc = std.json.Doc.new()
+    let team = std.json.Doc.new()
+    let member = std.json.Doc.new()
+    let key = std.json.Doc.new()
+    let is_read = (try team.parse_into(rules.team)).is_ok() && (try member.parse_into(rules.member)).is_ok() && (try key.parse_into(rules.key)).is_ok()
+    // They were read once already; if they cannot be, nobody gets in.
+    if !is_read { return .Denied("Request denied by IAM rules.") }
+    if o.access_restriction_json is .Some(text) && (try doc.parse_into(text)).is_ok() {
+        return gateway.iam.evaluate(subject, .Some(doc.root()), team.root(), member.root(), key.root())
+    }
+    gateway.iam.evaluate(subject, .None, team.root(), member.root(), key.root())
+}
+
+/// The part of it that needs no rules: what staff has restricted, and the session of an end user, which has a list of
+/// models instead. `None` when the rules decide.
+pub fn access_without_rules(catalogue: gateway.catalogue.Catalogue, k: Key, o: Organization, wish: Wish) -> Option<gateway.iam.Access> {
+    let providers: Vec<str> = match access(catalogue, o, Rules {}, wish) {
+        .Denied(reason) => return .Some(.Denied(reason.clone())),
+        .Allowed(found) => found.clone(),
+    }
+    let .Some(session) = k.session else { return .None }
+    let .Some(models) = session.models else { return .None }
+    let id = if wish.stranger is .Some(model) { model.id.clone() } else { wish.model.clone() }
+    let by_alias = if wish.requested_alias is .Some(alias) { models.contains(alias) && catalogue.is_alias_of(alias, id) } else { false }
+    if !models.contains(id) && !by_alias && !(wish.smart_routing && models.contains("auto")) {
+        return .Some(.Denied("Model $id is not in the allowed models list"))
+    }
+    if wish.requested_provider is .Some(provider) && !provider.is_empty() && !providers.contains(provider) {
+        return .Some(.Denied("Provider $provider is not allowed for this end-user session"))
+    }
+    .Some(.Allowed(providers))
+}

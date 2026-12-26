@@ -1,14 +1,11 @@
-// What the compiled TypeScript makes of the addresses, URLs and job rows a video is downloaded with, and the
-// statements it runs. Needs no server: the statements are written down, not sent.
+// What the compiled TypeScript makes of the addresses and URLs a video is downloaded from and of what its job notes about
+// its credential, and the statements it runs. Needs no server: the statements are written down, not sent.
 import { writeFileSync } from "node:fs";
 
 const load = async (path) =>
 	await import(new URL(`../../../../packages/${path}`, import.meta.url).href);
 const { assertSafeUserUrl, isPrivateOrReservedIp } = await load(
 	"shared/dist/index.js",
-);
-const { getGoogleAiStudioVideoFileName } = await load(
-	"shared/dist/video-generation-config.js",
 );
 const { storedVideoEnvSources, videoCredentialBinding } = await load(
 	"actions/dist/video-credential.js",
@@ -223,22 +220,6 @@ const created = CREATED.map((upstreamCreateResponse) => {
 	};
 });
 
-const files = [
-	null,
-	{},
-	[],
-	{ google_ai_studio_file_name: "files/abc-DEF_1" },
-	{ google_ai_studio_file_name: "files/" },
-	{ google_ai_studio_file_name: "files/a/b" },
-	{ google_ai_studio_file_name: "files/a:download" },
-	{ google_ai_studio_file_name: "file/abc" },
-	{ google_ai_studio_file_name: "x/files/abc" },
-	{ google_ai_studio_file_name: 7 },
-].map((response) => ({
-	response,
-	file: getGoogleAiStudioVideoFileName([response]),
-}));
-
 const { log, providerKey, videoJob } = tables;
 const now = new Date(1_766_500_000_123);
 const statements = {
@@ -283,13 +264,12 @@ writeFileSync(
 			addresses,
 			urls,
 			created,
-			files,
 		},
 		null,
 		"\t",
 	)}\n`,
 );
 console.log(
-	`video: ${addresses.length} addresses, ${urls.length} URLs, ${created.length + files.length} answers`,
+	`video: ${addresses.length} addresses, ${urls.length} URLs, ${created.length} answers`,
 );
 process.exit();

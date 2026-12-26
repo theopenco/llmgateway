@@ -37,6 +37,7 @@ function lacking(name, matches, body, options) {
 	);
 }
 const refused = { expect: 400 };
+chat("refusal/half-a-character", { model: "nobody-\ud83d" }, refused);
 lacking("tools", ({ tools }) => !tools, { tools: [WEATHER] }, refused);
 lacking(
 	"tool-choice",
@@ -150,6 +151,19 @@ for (const [tenant, expect] of Object.entries({
 	for (const model of [FOUR.id, priced, "auto"]) {
 		chat(`refusal/${tenant}/${model}`, { model }, { tenant, expect });
 	}
+}
+
+// Members who only reach some projects ----------------------------------------------------------
+
+for (const [tenant, expect] of Object.entries({
+	developer: 200,
+	developerout: 403,
+	projectadmin: 200,
+	teamin: 200,
+	teamout: 403,
+	outsider: 403,
+})) {
+	chat(`refusal/${tenant}`, {}, { tenant, expect });
 }
 
 // Mistakes in the body -------------------------------------------------------------------------

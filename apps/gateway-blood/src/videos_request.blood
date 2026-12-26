@@ -1,0 +1,232 @@
+/// The body of `POST /v1/videos`: what is wrong with it in TypeScript's words, and what it asks for.
+namespace gateway.videos_request
+
+pub struct Ask {
+    /// As the client wrote it.
+    pub model: str,
+    pub prompt: Option<str> = .None,
+    pub size: Option<str> = .None,
+    pub seconds: Option<i64> = .None,
+    pub audio: Option<bool> = .None,
+    pub draft: bool = false,
+    pub draft_id: Option<str> = .None,
+    pub effort: Option<str> = .None,
+    pub seed: Option<i64> = .None,
+    pub mode: gateway.videos_catalogue.Mode = .None,
+    /// Links to pictures, or data URLs.
+    pub first: Option<str> = .None,
+    pub last: Option<str> = .None,
+    /// How many of the two count. An empty text does not, and is refused later.
+    pub frames: u64 = 0,
+    pub references: Vec<str> = [],
+    /// Links.
+    pub videos: Vec<str> = [],
+    pub audios: Vec<str> = [],
+    pub source: Option<gateway.videos_bodies.Source> = .None,
+    pub callback_url: Option<str> = .None,
+    pub callback_secret: Option<str> = .None,
+    /// `getClientSafetyIdentifierParams`: whom the client says it is for.
+    pub identifier: Option<str> = .None,
+}
+
+/// `getVideoInputImageCount`.
+pub fn Ask.images(ask: Ask) -> u64 {
+    match ask.mode {
+        .Reference => ask.references.len(),
+        .Frames => ask.frames,
+        _ => 0,
+    }
+}
+
+/// The names of the models for which `isKling45Preview` holds: they take a draft first and have rules of their own.
+pub fn preview_names(catalogue: gateway.catalogue.Catalogue) -> Vec<str> {
+    let names: Vec<str> = []
+    for model in catalogue.models {
+        for mapping in model.providers {
+            if mapping.video is .Some(video) && video.shape is .KlingPreview {
+                names.push(model.id.clone())
+                names.push("${mapping.provider_id}/${model.id}")
+            }
+        }
+    }
+    names
+}
+
+pub enum Reading {
+    Right(Ask),
+    Wrong(Vec<gateway.zod.Issue>),
+}
+
+/// Reads the body. `sizes` are all a request may name, `previews` is from [[preview_names]].
+pub fn check(body: gateway.value.Value, sizes: Vec<gateway.videos_catalogue.Size>, previews: Vec<str>) -> Reading fails { gateway.auth.Refusal } {
+    let schema = gateway.zod.Schema.load(gateway.videos_schema.BODY) catch { gateway.zod.Broken {} => fail gateway.auth.Refusal { status: 500, message: "Internal Server Error" } }
+    let hooks = gateway.zod.no_hooks()
+    hooks.refine = { name, value => fits(name, value) }
+    let parsed = gateway.zod.parse(schema, body, hooks)
+    let issues = std.mem.take(mut parsed.issues)
+    // The rules about several fields are not asked once a field is wrong beyond doubt.
+    if !issues.any({ issue => !(issue.goes_on is .Some(true)) }) { judge_together(mut issues, parsed.value, sizes, previews) }
+    if issues.is_empty() { .Right(ask_of(parsed.value)) } else { .Wrong(issues) }
+}
+
+priv fn fits(name: str, value: gateway.value.Value) -> bool {
+    match value {
+        .Text(text) => name != "https" || gateway.videos_bodies.is_https(text),
+        .Number(x) => name != "no zero" || x != 0.0,
+        _ => true,
+    }
+}
+
+/// The `superRefine` of the schema.
+priv fn judge_together(mut issues: Vec<gateway.zod.Issue>, body: gateway.value.Value, sizes: Vec<gateway.videos_catalogue.Size>, previews: Vec<str>) {
+    let has_url = has(body, "callback_url")
+    if has_url != has(body, "callback_secret") {
+        complain(mut issues, if has_url { "callback_secret" } else { "callback_url" }, "callback_url and callback_secret must either both be provided or both be omitted")
+    }
+    if gateway.value.get(body, "n") is .Some(n) && n is .Number(x) && x != 1.0 { complain(mut issues, "n", "Only n=1 is supported for Veo 3.1 preview models") }
+    if gateway.value.text_at(body, "size") is .Some(size) && gateway.videos_rules.find_size(sizes, size) is .None { complain(mut issues, "size", unknown_size(sizes)) }
+    let has_frame = has(body, "image") || has(body, "last_frame")
+    let has_reference = has(body, "reference_images") || has(body, "input_reference") || has(body, "reference_videos") || has(body, "reference_audios")
+    let is_preview = if gateway.value.text_at(body, "model") is .Some(model) { previews.any({ name => name == model }) } else { false }
+    if !has(body, "draft_id") {
+        if !has(body, "prompt") && !(is_preview && has_frame) { complain(mut issues, "prompt", "prompt is required") }
+        if !has(body, "seconds") && !is_preview { complain(mut issues, "seconds", "seconds is required") }
+    } else {
+        if is_preview && (has(body, "prompt") || has(body, "seconds")) {
+            complain(mut issues, "draft_id", "Kling 4.5 Preview reuses the draft's prompt and duration; omit prompt and seconds")
+        }
+        if gateway.value.get(body, "draft") is .Some(draft) && draft is .Bool(true) { complain(mut issues, "draft", "draft cannot be combined with draft_id") }
+        if has_frame || has_reference || has(body, "video") || has(body, "audio") || has(body, "seed") {
+            complain(mut issues, "draft_id", "draft_id reuses the draft's inputs, seed and audio; omit image, last_frame, references, video, seed and audio")
+        }
+    }
+    if !is_preview && has(body, "last_frame") && !has(body, "image") { complain(mut issues, "last_frame", "last_frame requires image to also be provided") }
+    if has(body, "reference_images") && has(body, "input_reference") {
+        complain(mut issues, "reference_images", "Only one of reference_images or input_reference can be provided for a video request")
+    }
+    if has(body, "video_task") && !has(body, "video") { complain(mut issues, "video_task", "video_task requires video to also be provided") }
+    if has(body, "video") && (has_frame || has_reference) { complain(mut issues, "video", "A source video cannot be combined with frame or reference inputs") }
+    if has_frame && has_reference { complain(mut issues, "image", "Frame inputs (image/last_frame) cannot be combined with reference image inputs") }
+}
+
+pub fn unknown_size(sizes: Vec<gateway.videos_catalogue.Size>) -> str {
+    let names: Vec<str> = []
+    for size in sizes { names.push(size.size.clone()) }
+    "size must be one of ${std.text.join(names, ", ")}"
+}
+
+priv fn has(body: gateway.value.Value, key: str) -> bool { gateway.value.get(body, key) is .Some(_) }
+
+priv fn complain(mut issues: Vec<gateway.zod.Issue>, field: str, message: str) { issues.push(gateway.zod.custom_told([.Key(field.clone())], message.clone())) }
+
+priv fn ask_of(body: gateway.value.Value) -> Ask {
+    let ask = Ask {
+        model: text(body, "model") ?? "",
+        prompt: text(body, "prompt"),
+        size: text(body, "size"),
+        seconds: whole(body, "seconds"),
+        audio: flag(body, "audio"),
+        draft: flag(body, "draft") ?? false,
+        draft_id: text(body, "draft_id"),
+        effort: text(body, "reasoning_effort"),
+        seed: whole(body, "seed"),
+        mode: mode_of(body),
+        first: link(gateway.value.get(body, "image"), "image_url"),
+        last: link(gateway.value.get(body, "last_frame"), "image_url"),
+        references: if has(body, "reference_images") { links(body, "reference_images", "image_url") } else { links(body, "input_reference", "image_url") },
+        videos: links(body, "reference_videos", "video_url"),
+        audios: links(body, "reference_audios", "audio_url"),
+        callback_url: text(body, "callback_url"),
+        callback_secret: text(body, "callback_secret"),
+        identifier: identifier_of(body),
+    }
+    for key in ["image", "last_frame"] { if gateway.value.get(body, key) is .Some(frame) && gateway.value.is_truthy(frame) { ask.frames += 1 } }
+    if link(gateway.value.get(body, "video"), "video_url") is .Some(url) {
+        ask.source = .Some(gateway.videos_bodies.Source { url, is_edit: !gateway.value.says(body, "video_task", "extend") })
+    }
+    ask
+}
+
+/// `getVideoInputMode`.
+priv fn mode_of(body: gateway.value.Value) -> gateway.videos_catalogue.Mode {
+    if has(body, "draft_id") { return .Draft }
+    if has(body, "video") { return .Source }
+    if has(body, "image") || has(body, "last_frame") { return .Frames }
+    for key in ["reference_images", "input_reference", "reference_videos", "reference_audios"] { if has(body, key) { return .Reference } }
+    .None
+}
+
+priv fn text(body: gateway.value.Value, key: str) -> Option<str> { if gateway.value.text_at(body, key) is .Some(found) { .Some(found.to_owned()) } else { .None } }
+
+/// A number the schema has taken for a whole one that `f64` holds exactly.
+priv fn whole(body: gateway.value.Value, key: str) -> Option<i64> { if gateway.value.get(body, key) is .Some(found) && found is .Number(x) { .Some(x.to_i64()) } else { .None } }
+
+priv fn flag(body: gateway.value.Value, key: str) -> Option<bool> { if gateway.value.get(body, key) is .Some(found) && found is .Bool(on) { .Some(on) } else { .None } }
+
+/// A link by itself or in an object.
+priv fn link(value: Option<view gateway.value.Value>, key: str) -> Option<str> {
+    let .Some(found) = value else { return .None }
+    if found is .Text(url) { .Some(url.clone()) } else { text(found, key) }
+}
+
+priv fn links(body: gateway.value.Value, field: str, key: str) -> Vec<str> {
+    let found: Vec<str> = []
+    let .Some(value) = gateway.value.get(body, field) else { return found }
+    if value is .List(items) {
+        for item in items { if link(.Some(item), key) is .Some(url) { found.push(url) } }
+    } else if link(.Some(value), key) is .Some(url) {
+        found.push(url)
+    }
+    found
+}
+
+/// The most characters of [[Ask.identifier]].
+priv const MOST_IDENTIFIER: u64 = 128
+
+/// `getClientSafetyIdentifierParams`.
+pub fn identifier_of(body: gateway.value.Value) -> Option<str> {
+    let given = gateway.value.get(body, "safety_identifier")
+    if given is .None || (given is .Some(value) && value is .Null) { given = gateway.value.get(body, "user") }
+    let .Some(value) = given else { return .None }
+    let .Text(name) = value else { return .None }
+    let characters: u64 = 0
+    for c in std.bytes.of_str(name) { if c < 128 || c >= 192 { characters += 1 } }
+    if characters == 0 || characters > MOST_IDENTIFIER { .None } else { .Some(name.clone()) }
+}
+
+// The model
+
+pub struct Named {
+    /// Where the model stands in the catalogue.
+    pub model: u64,
+    /// The provider, when the client named one.
+    pub provider: Option<str> = .None,
+}
+
+/// `getVideoModel`: `model` or `provider/model`.
+pub fn find_model(catalogue: gateway.catalogue.Catalogue, name: str, now_ms: i64) -> Named fails { gateway.auth.Refusal } {
+    let retired = false
+    for at in 0..catalogue.models.len() {
+        let model = catalogue.models[at]
+        if model.id != name || !model.providers.any({ mapping => mapping.video is .Some(_) }) { continue }
+        if model.providers.any({ mapping => is_offered(mapping, now_ms) }) { return Named { model: at } }
+        retired = true
+    }
+    if !retired && std.text.find_byte_in(name, 0, name.len(), '/') < name.len() {
+        for at in 0..catalogue.models.len() {
+            let model = catalogue.models[at]
+            for mapping in model.providers {
+                if mapping.video is .None || name != "${mapping.provider_id}/${model.id}" { continue }
+                if is_offered(mapping, now_ms) { return Named { model: at, provider: .Some(mapping.provider_id.clone()) } }
+                retired = true
+            }
+        }
+    }
+    if retired { fail gateway.auth.Refusal { status: 410, message: "Model $name has been deactivated and is no longer available" } }
+    fail gateway.auth.Refusal {
+        status: 400,
+        message: "Unsupported video model. Use a video-capable model from /v1/models, optionally prefixed with a configured provider like openai/ or google-vertex/.",
+    }
+}
+
+priv fn is_offered(mapping: gateway.types.Mapping, now_ms: i64) -> bool { mapping.video is .Some(_) && !(mapping.deactivated_at_ms is .Some(end) && now_ms > end) }

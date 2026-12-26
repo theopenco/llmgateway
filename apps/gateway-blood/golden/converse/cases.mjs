@@ -388,27 +388,6 @@ export const modes = [
 	["passthrough", "5m"],
 	["off", "5m"],
 ];
-
-/** Requests only TypeScript can write. */
-export const refused = [
-	[
-		"arguments that are no object",
-		{
-			messages: [user("a"), calls("", call("1", "f", "[1]")), result("1", "r")],
-		},
-	],
-	[
-		"half a character in the arguments",
-		{
-			messages: [
-				user("a"),
-				calls("", call("1", "f", '{"a":"\\ud800"}')),
-				result("1", "r"),
-			],
-		},
-	],
-];
-
 const usage = { inputTokens: 12, outputTokens: 5, totalTokens: 17 };
 const answer = (content, over = {}) => ({
 	metrics: { latencyMs: 551 },

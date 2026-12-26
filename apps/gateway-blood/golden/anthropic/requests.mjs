@@ -566,35 +566,6 @@ export const requests = (signer) => [
 	["schema and effort", { ...schema({ type: "object" }), effort: "low" }],
 ];
 
-/** Requests this port hands over: TypeScript refuses them, or JavaScript's own oddities show. */
-export const refused = [
-	[
-		"broken arguments",
-		{
-			messages: [
-				user("x"),
-				said("", { tool_calls: [call("1", "a", "{")] }),
-				result("1"),
-			],
-		},
-	],
-	[
-		"array arguments",
-		{
-			messages: [
-				user("x"),
-				said("", { tool_calls: [call("1", "a", "[]")] }),
-				result("1"),
-			],
-		},
-	],
-	[
-		"half a pair",
-		{ messages: [user("x"), calls("1"), result("1", '"\\ud800"')] },
-	],
-	["too much effort", { verbosity: "low" }],
-];
-
 /** A small generator of its own, so that every run makes the same conversations. */
 function dice(seed) {
 	let state = seed;

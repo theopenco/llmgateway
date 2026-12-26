@@ -1,0 +1,752 @@
+/// JPEG as `sharp` reads it, bit for bit: mozjpeg under libvips, which takes each warning of the library for a failure.
+/// A picture is asked for by what is hashed: all of a small one, a square of samples of a large one, with the ink of all
+/// four plates where it has them. Arithmetic coding and lossless files are not read.
+namespace gateway.jpeg
+
+pub struct Damaged {}
+
+@derive(Copy, Eq)
+pub enum Space { Grey, Rgb, Cmyk }
+
+/// Four bytes a pixel. Grey is there three times, CMYK is ink.
+pub struct Picture {
+    pub w: u64,
+    pub h: u64,
+    pub space: Space,
+    pub pixels: Vec<u8>,
+}
+
+/// Where the coefficients are that a file lists in zigzag. A run may lead past the end.
+priv const ORDER: [u8; 80] = [
+    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5,
+    12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28,
+    35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51,
+    58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+    63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63,
+]
+priv const MOST_SIDE: u64 = 65_500
+priv const MOST_BLOCKS: u64 = 10
+/// libvips gives up here, wherever it is in the picture.
+priv const MOST_WARNINGS: u64 = 100
+/// A block never takes more bytes.
+priv const BLOCK_BYTES: u64 = 512
+
+/// The bits after a marker, and what was wrong with them.
+priv struct Bits {
+    at: u64 = 0,
+    hold: u64 = 0,
+    left: u64 = 0,
+    /// The marker reading stopped at, 0 without one.
+    marker: u8 = 0,
+    /// The data ended too soon. What is missing counts as zeros.
+    is_dry: bool = false,
+    skipped: u64 = 0,
+    warnings: u64 = 0,
+    next_restart: u8 = 0,
+}
+
+/// A Huffman table as the file has it.
+priv struct Table {
+    counts: Vec<u64>,
+    symbols: Vec<u8>,
+}
+
+/// The same, ready to read with.
+priv struct Code {
+    /// Length and symbol for each eight bits, 9 for a longer code.
+    look: Vec<u16>,
+    most: Vec<i64>,
+    offset: Vec<i64>,
+    symbols: Vec<u8>,
+}
+
+/// One plane of the picture.
+pub struct Part {
+    priv id: u8,
+    pub h: u64,
+    pub v: u64,
+    priv quant_at: u64,
+    priv dc: u64 = 0,
+    priv ac: u64 = 0,
+    /// Blocks with something of the picture in them.
+    priv across: u64 = 0,
+    priv down: u64 = 0,
+    /// Blocks in a row, with those that only fill it up.
+    pub stride: u64 = 0,
+    priv rows: u64 = 0,
+    /// Samples.
+    pub wide: u64 = 0,
+    pub high: u64 = 0,
+    priv quant: Option<Vec<i32>> = .None,
+    /// How many low bits of each coefficient are still to come, -1 before the first.
+    priv missing: Vec<i64> = [],
+    priv coefficients: Vec<i16> = [],
+    pub plane: Vec<u8> = [],
+}
+
+priv struct Scan {
+    parts: Vec<u64> = [],
+    first: u64 = 0,
+    last: u64 = 0,
+    high: u64 = 0,
+    low: u64 = 0,
+}
+
+priv struct File {
+    w: u64 = 0,
+    h: u64 = 0,
+    most_h: u64 = 1,
+    most_v: u64 = 1,
+    parts: Vec<Part> = [],
+    is_progressive: bool = false,
+    is_jfif: bool = false,
+    adobe: Option<u8> = .None,
+    quants: Vec<Option<Vec<i32>>>,
+    dc: Vec<Option<Table>>,
+    ac: Vec<Option<Table>>,
+    restart: u64 = 0,
+    scan: Scan = Scan {},
+}
+
+/// Reads the picture, or fails where `sharp` does. With a side longer than `side` it is sampled down to that square.
+pub fn decode(bytes: [u8], most_pixels: u64, side: u64) -> Picture fails { Damaged } {
+    if !std.bytes.starts_with(bytes, b"\xff\xd8") { fail Damaged {} }
+    let f = File {
+        quants: [.None, .None, .None, .None],
+        dc: [.None, .None, .None, .None],
+        ac: [.None, .None, .None, .None],
+    }
+    let b = Bits { at: 2 }
+    if !next_scan(mut f, mut b, bytes)? || b.warnings > 0 { fail Damaged {} }
+    if f.w * f.h > most_pixels { fail Damaged {} }
+    let (space, is_ycc) = space_of(f)?
+    measure(mut f)?
+    if !f.is_progressive && f.scan.parts.len() == f.parts.len() {
+        read_scan(mut f, mut b, bytes, true)?
+    } else {
+        for part in mut f.parts { part.coefficients = Vec.filled<i16>(part.stride * part.rows * 64, 0) }
+        loop {
+            read_scan(mut f, mut b, bytes, false)?
+            if !next_scan(mut f, mut b, bytes)? { break }
+        }
+        if b.warnings > 0 { fail Damaged {} }
+        for part in mut f.parts { draw(mut part) }
+    }
+    gateway.jpeg_pixels.of(f.parts, f.w, f.h, f.most_h, f.most_v, space, is_ycc, side)?
+}
+
+/// What the colours are, and whether brightness is apart from them.
+priv fn space_of(f: File) -> (Space, bool) fails { Damaged } {
+    match f.parts.len() {
+        1 => (.Grey, false),
+        3 => {
+            if f.is_jfif { return (.Rgb, true) }
+            match f.adobe {
+                .Some(way) => {
+                    if way > 1 { fail Damaged {} }
+                    (.Rgb, way == 1)
+                },
+                .None => (.Rgb, !(f.parts[0].id == 'R' && f.parts[1].id == 'G' && f.parts[2].id == 'B')),
+            }
+        },
+        4 => match f.adobe {
+            .Some(way) => {
+                if way != 0 && way != 2 { fail Damaged {} }
+                (.Cmyk, way == 2)
+            },
+            .None => (.Cmyk, false),
+        },
+        _ => fail Damaged {},
+    }
+}
+
+priv fn over(a: u64, b: u64) -> u64 { (a + b - 1) / b }
+
+priv fn measure(mut f: File) fails { Damaged } {
+    for part in f.parts {
+        if part.h == 0 || part.h > 4 || part.v == 0 || part.v > 4 { fail Damaged {} }
+        f.most_h = std.num.max(f.most_h, part.h)
+        f.most_v = std.num.max(f.most_v, part.v)
+    }
+    let across = over(f.w, f.most_h * 8)
+    let down = over(f.h, f.most_v * 8)
+    let (w, h, most_h, most_v) = (f.w, f.h, f.most_h, f.most_v)
+    for part in mut f.parts {
+        if most_h % part.h != 0 || most_v % part.v != 0 { fail Damaged {} }
+        part.across = over(w * part.h, most_h * 8)
+        part.down = over(h * part.v, most_v * 8)
+        part.stride = across * part.h
+        part.rows = down * part.v
+        part.wide = over(w * part.h, most_h)
+        part.high = over(h * part.v, most_v)
+        part.missing = Vec.filled<i64>(64, -1)
+        part.plane = Vec.filled<u8>(part.stride * part.rows * 64, 128)
+    }
+}
+
+// Markers
+
+priv fn byte(mut b: Bits, bytes: [u8]) -> u8 fails { Damaged } {
+    if b.at >= bytes.len() { fail Damaged {} }
+    let c = bytes[b.at]
+    b.at += 1
+    c
+}
+
+priv fn word(mut b: Bits, bytes: [u8]) -> u64 fails { Damaged } {
+    let high = byte(mut b, bytes)?
+    high.to_u64() * 256 + byte(mut b, bytes)?.to_u64()
+}
+
+/// Goes to the next marker. Whatever is before it does not belong there.
+priv fn next_marker(mut b: Bits, bytes: [u8]) fails { Damaged } {
+    let c: u8 = 0
+    loop {
+        c = byte(mut b, bytes)?
+        while c != 0xff {
+            b.skipped += 1
+            c = byte(mut b, bytes)?
+        }
+        while c == 0xff { c = byte(mut b, bytes)? }
+        if c != 0 { break }
+        b.skipped += 2
+    }
+    if b.skipped > 0 {
+        b.warnings += 1
+        b.skipped = 0
+    }
+    b.marker = c
+}
+
+/// Reads up to the data of the next scan. False at the end of the file.
+priv fn next_scan(mut f: File, mut b: Bits, bytes: [u8]) -> bool fails { Damaged } {
+    loop {
+        if b.marker == 0 { next_marker(mut b, bytes)? }
+        let marker = b.marker
+        b.marker = 0
+        match marker {
+            0xc0 | 0xc1 | 0xc2 => read_frame(mut f, mut b, bytes, marker == 0xc2)?,
+            0xc4 => read_codes(mut f, mut b, bytes)?,
+            0xda => {
+                read_scan_head(mut f, mut b, bytes)?
+                return true
+            },
+            0xd9 => return false,
+            0xdb => read_quants(mut f, mut b, bytes)?,
+            0xdd => {
+                if word(mut b, bytes)? != 4 { fail Damaged {} }
+                f.restart = word(mut b, bytes)?
+            },
+            0xe0 | 0xee => {
+                let at = b.at
+                skip(mut b, bytes)?
+                note_maker(mut f, mut b, bytes[std.num.min(at + 2, b.at)..b.at], marker)
+            },
+            0xcc | 0xdc | 0xfe => skip(mut b, bytes)?,
+            0xd0 | 0xd1 | 0xd2 | 0xd3 | 0xd4 | 0xd5 | 0xd6 | 0xd7 | 0x01 => {},
+            _ => {
+                if marker < 0xe0 || marker > 0xef { fail Damaged {} }
+                skip(mut b, bytes)?
+            },
+        }
+    }
+}
+
+priv fn skip(mut b: Bits, bytes: [u8]) fails { Damaged } {
+    let size = word(mut b, bytes)?
+    if size > 2 { b.at += size - 2 }
+    if b.at > bytes.len() { fail Damaged {} }
+}
+
+/// JFIF and Adobe say how colours are written.
+priv fn note_maker(mut f: File, mut b: Bits, data: [u8], marker: u8) {
+    if marker == 0xe0 && data.len() >= 14 && std.bytes.starts_with(data, b"JFIF\0") {
+        f.is_jfif = true
+        if data[5] != 1 { b.warnings += 1 }
+    }
+    if marker == 0xee && data.len() >= 12 && std.bytes.starts_with(data, b"Adobe") { f.adobe = .Some(data[11]) }
+}
+
+priv fn read_frame(mut f: File, mut b: Bits, bytes: [u8], is_progressive: bool) fails { Damaged } {
+    if !f.parts.is_empty() { fail Damaged {} }
+    f.is_progressive = is_progressive
+    let size = word(mut b, bytes)?
+    let depth = byte(mut b, bytes)?
+    f.h = word(mut b, bytes)?
+    f.w = word(mut b, bytes)?
+    let count = byte(mut b, bytes)?.to_u64()
+    if depth != 8 || f.w == 0 || f.h == 0 || f.w > MOST_SIDE || f.h > MOST_SIDE || count == 0 || size != 8 + count * 3 { fail Damaged {} }
+    for _ in 0u64..count {
+        let id = byte(mut b, bytes)?
+        let factors = byte(mut b, bytes)?.to_u64()
+        let quant_at = byte(mut b, bytes)?.to_u64()
+        f.parts.push(Part { id, h: factors >> 4, v: factors & 15, quant_at })
+    }
+}
+
+priv fn read_quants(mut f: File, mut b: Bits, bytes: [u8]) fails { Damaged } {
+    let size = word(mut b, bytes)?
+    let end = b.at + std.u64.saturating_sub(size, 2)
+    while b.at < end {
+        let kind = byte(mut b, bytes)?.to_u64()
+        if kind & 15 > 3 { fail Damaged {} }
+        let table = Vec.filled<i32>(64, 0)
+        for i in 0u64..64 {
+            let step = if kind >> 4 > 0 { word(mut b, bytes)? } else { byte(mut b, bytes)?.to_u64() }
+            table[ORDER[i].to_u64()] = step.to_i32()
+        }
+        f.quants[kind & 15] = .Some(table)
+    }
+    if b.at != end || size < 2 { fail Damaged {} }
+}
+
+priv fn read_codes(mut f: File, mut b: Bits, bytes: [u8]) fails { Damaged } {
+    let size = word(mut b, bytes)?
+    let end = b.at + std.u64.saturating_sub(size, 2)
+    while b.at + 16 < end {
+        let kind = byte(mut b, bytes)?.to_u64()
+        let counts = Vec.filled<u64>(17, 0)
+        let sum: u64 = 0
+        for i in 1u64..17 {
+            counts[i] = byte(mut b, bytes)?.to_u64()
+            sum += counts[i]
+        }
+        if sum > 256 || b.at + sum > end { fail Damaged {} }
+        let symbols = Vec.filled<u8>(256, 0)
+        for i in 0u64..sum { symbols[i] = byte(mut b, bytes)? }
+        let place = if kind & 16 > 0 { kind - 16 } else { kind }
+        if place > 3 { fail Damaged {} }
+        let table = Table { counts, symbols }
+        if kind & 16 > 0 { f.ac[place] = .Some(table) } else { f.dc[place] = .Some(table) }
+    }
+    if b.at != end || size < 2 { fail Damaged {} }
+}
+
+priv fn read_scan_head(mut f: File, mut b: Bits, bytes: [u8]) fails { Damaged } {
+    let size = word(mut b, bytes)?
+    let count = byte(mut b, bytes)?.to_u64()
+    if f.parts.is_empty() || count == 0 || count > 4 || size != 6 + count * 2 { fail Damaged {} }
+    let parts: Vec<u64> = []
+    for i in 0u64..count {
+        let id = byte(mut b, bytes)?
+        let tables = byte(mut b, bytes)?.to_u64()
+        // Only from its own place on, as the library looks for it.
+        let found: Option<u64> = .None
+        for place in i..std.num.max(i, std.num.min(f.parts.len(), 4)) {
+            if found is .None && f.parts[place].id == id { found = .Some(place) }
+        }
+        let .Some(place) = found else { fail Damaged {} }
+        if parts.contains(place) { fail Damaged {} }
+        f.parts[place].dc = tables >> 4
+        f.parts[place].ac = tables & 15
+        parts.push(place)
+    }
+    let first = byte(mut b, bytes)?.to_u64()
+    let last = byte(mut b, bytes)?.to_u64()
+    let bits = byte(mut b, bytes)?.to_u64()
+    f.scan = Scan { parts, first, last, high: bits >> 4, low: bits & 15 }
+    b.next_restart = 0
+}
+
+// Codes
+
+priv fn code_of(tables: [Option<Table>], place: u64, is_dc: bool) -> Code fails { Damaged } {
+    if place >= tables.len() { fail Damaged {} }
+    let .Some(table) = tables[place] else { fail Damaged {} }
+    let code = Code { look: Vec.filled<u16>(256, 0x900), most: Vec.filled<i64>(18, -1), offset: Vec.filled<i64>(18, 0), symbols: table.symbols.clone() }
+    let next: u64 = 0
+    let p: u64 = 0
+    for size in 1u64..17 {
+        let count = table.counts[size]
+        if count > 0 {
+            code.offset[size] = p.to_i64() - next.to_i64()
+            // No code may be all ones.
+            if next + count >= 1u64 << size { fail Damaged {} }
+            if size <= 8 {
+                for i in 0u64..count {
+                    let from = (next + i) << (8 - size)
+                    for at in from..from + (1u64 << (8 - size)) { code.look[at] = (size * 256).to_u16() | table.symbols[p + i].to_u16() }
+                }
+            }
+            p += count
+            next += count
+            code.most[size] = next.to_i64() - 1
+        }
+        next = next << 1
+    }
+    // Ends the search for a code that is none.
+    code.most[17] = 0xfffff
+    if is_dc {
+        for i in 0u64..p { if table.symbols[i] > 15 { fail Damaged {} } }
+    }
+    code
+}
+
+/// Has at least `need` bits ready, zeros where a marker ends the data. The end of the file is no such marker.
+priv fn fill(mut b: Bits, bytes: [u8], need: u64) fails { Damaged } {
+    while b.marker == 0 && b.left < 57 {
+        let c = byte(mut b, bytes)?
+        if c == 0xff {
+            while c == 0xff { c = byte(mut b, bytes)? }
+            if c != 0 {
+                b.marker = c
+                break
+            }
+            c = 0xff
+        }
+        b.hold = (b.hold << 8) | c.to_u64()
+        b.left += 8
+    }
+    if need > b.left {
+        if !b.is_dry {
+            b.warnings += 1
+            b.is_dry = true
+        }
+        b.hold = b.hold << (57 - b.left)
+        b.left = 57
+    }
+}
+
+/// The library reads far from the end without looking for markers. Where it meets one it starts the unit again with [[fill]].
+priv fn rush(mut b: Bits, bytes: [u8]) {
+    if b.left > 16 { return }
+    for _ in 0u64..6 {
+        if b.at + 1 >= bytes.len() {
+            b.marker = 0xd9
+            b.hold = b.hold << 8
+        } else {
+            let c = bytes[b.at]
+            if c != 0xff {
+                b.at += 1
+                b.hold = (b.hold << 8) | c.to_u64()
+            } else if bytes[b.at + 1] == 0 {
+                b.at += 2
+                b.hold = (b.hold << 8) | 0xff
+            } else {
+                b.marker = bytes[b.at + 1]
+                b.hold = b.hold << 8
+            }
+        }
+        b.left += 8
+    }
+}
+
+priv fn take(mut b: Bits, count: u64) -> u64 {
+    b.left -= count
+    (b.hold >> b.left) & ((1u64 << count) - 1)
+}
+
+priv fn bits(mut b: Bits, bytes: [u8], count: u64) -> u64 fails { Damaged } {
+    if b.left < count { fill(mut b, bytes, count)? }
+    take(mut b, count)
+}
+
+priv fn symbol(mut b: Bits, bytes: [u8], code: Code, is_rushed: bool) -> u64 fails { Damaged } {
+    if is_rushed { rush(mut b, bytes) } else if b.left < 8 { fill(mut b, bytes, 0)? }
+    let size: u64 = 1
+    if b.left >= 8 {
+        let found = code.look[(b.hold >> (b.left - 8)) & 255].to_u64()
+        size = found >> 8
+        if size <= 8 {
+            b.left -= size
+            return found & 255
+        }
+    }
+    let value = bits(mut b, bytes, size)?.to_i64()
+    while value > code.most[size] {
+        value = value * 2 + bits(mut b, bytes, 1)?.to_i64()
+        size += 1
+    }
+    if size > 16 {
+        // In a hurry nobody is told.
+        if !is_rushed { b.warnings += 1 }
+        return 0
+    }
+    code.symbols[(value + code.offset[size]).to_u64() & 255].to_u64()
+}
+
+/// The number of `size` bits that follows a symbol.
+priv fn number(mut b: Bits, bytes: [u8], size: u64, is_rushed: bool) -> i64 fails { Damaged } {
+    if is_rushed { rush(mut b, bytes) }
+    let value = bits(mut b, bytes, size)?.to_i64()
+    if value < 1i64 << (size - 1).to_i64() { value + 1 - (1i64 << size.to_i64()) } else { value }
+}
+
+// Scans
+
+/// Where the blocks of a unit are: part, place in the scan, column and row in the unit.
+@derive(Copy)
+priv struct Place { part: u64, slot: u64, x: u64, y: u64 }
+
+priv fn read_scan(mut f: File, mut b: Bits, bytes: [u8], is_only: bool) fails { Damaged } {
+    let scan = f.scan.clone()
+    let is_apart = scan.parts.len() == 1
+    let places: Vec<Place> = []
+    for slot in 0u64..scan.parts.len() {
+        let part = scan.parts[slot]
+        let (h, v) = if is_apart { (1u64, 1u64) } else { (f.parts[part].h, f.parts[part].v) }
+        for y in 0u64..v { for x in 0u64..h { places.push(Place { part, slot, x, y }) } }
+        // The first scan of a part fixes its steps.
+        if f.parts[part].quant is .None {
+            let at = f.parts[part].quant_at
+            if at > 3 || f.quants[at] is .None { fail Damaged {} }
+            f.parts[part].quant = f.quants[at].clone()
+        }
+    }
+    if places.len() > MOST_BLOCKS { fail Damaged {} }
+    let is_dc = scan.first == 0
+    if f.is_progressive { check_order(mut f, scan)? } else if scan.first != 0 || scan.last != 63 || scan.high != 0 || scan.low != 0 { fail Damaged {} }
+    let dc: Vec<Code> = []
+    let ac: Vec<Code> = []
+    for part in scan.parts {
+        if !f.is_progressive || is_dc && scan.high == 0 { dc.push(code_of(f.dc, f.parts[part].dc, true)?) }
+        if !f.is_progressive || !is_dc { ac.push(code_of(f.ac, f.parts[part].ac, false)?) }
+    }
+    b.left = 0
+    b.hold = 0
+    b.is_dry = false
+    let (across, down) = if is_apart { (f.parts[scan.parts[0]].across, f.parts[scan.parts[0]].down) } else { (over(f.w, f.most_h * 8), over(f.h, f.most_v * 8)) }
+    let rows_at_once = if is_apart { f.parts[scan.parts[0]].v } else { 1 }
+    let fatal_rows = if is_only { fatal_rows_of(f) } else { down }
+    let last: Vec<i64> = Vec.filled<i64>(4, 0)
+    let run: u64 = 0
+    let to_go = f.restart
+    let room: Vec<i16> = Vec.filled<i16>(places.len() * 64, 0)
+    for row in 0u64..down {
+        let next: u64 = 0
+        while next < across {
+            let column = next
+            next += 1
+            if f.restart > 0 {
+                if to_go == 0 {
+                    pass_restart(mut b, bytes)?
+                    for value in mut last { value = 0 }
+                    run = 0
+                    to_go = f.restart
+                }
+                to_go -= 1
+            }
+            if run > 0 && !is_dc && scan.high == 0 && !b.is_dry {
+                // Blocks a scan has nothing for take no time, or a small file with many such scans would keep a thread for hours.
+                let more = std.num.min(run - 1, across - next)
+                if f.restart > 0 {
+                    more = std.num.min(more, to_go)
+                    to_go -= more
+                }
+                run -= more + 1
+                next += more
+                continue
+            }
+            if !f.is_progressive {
+                for value in mut room { value = 0 }
+                if !b.is_dry { read_unit(mut b, bytes, places, dc, ac, mut last, mut room, f.restart == 0)? }
+                for i in 0u64..places.len() {
+                    let place = places[i]
+                    let (x, y) = if is_apart { (column, row) } else { (column * f.parts[place.part].h + place.x, row * f.parts[place.part].v + place.y) }
+                    keep(mut f.parts[place.part], x, y, room.view_of()[i * 64..i * 64 + 64], is_only)
+                }
+                continue
+            }
+            for place in places {
+                let (x, y) = if is_apart { (column, row) } else { (column * f.parts[place.part].h + place.x, row * f.parts[place.part].v + place.y) }
+                let at = (y * f.parts[place.part].stride + x) * 64
+                if is_dc {
+                    if scan.high > 0 {
+                        if bits(mut b, bytes, 1)? > 0 { f.parts[place.part].coefficients[at] |= (1i64 << scan.low.to_i64()).to_i16() }
+                    } else if !b.is_dry {
+                        let size = symbol(mut b, bytes, dc[place.slot], false)?
+                        if size > 0 { last[place.slot] += number(mut b, bytes, size, false)? }
+                        if last[place.slot] != last[place.slot].to_i32().to_i64() { fail Damaged {} }
+                        f.parts[place.part].coefficients[at] = (last[place.slot] << scan.low.to_i64()).to_i16()
+                    }
+                } else if !b.is_dry {
+                    if scan.high == 0 {
+                        run = begin_band(mut b, bytes, ac[0], scan, mut f.parts[place.part].coefficients, at)?
+                    } else {
+                        run = refine_band(mut b, bytes, ac[0], scan, run, mut f.parts[place.part].coefficients, at)?
+                    }
+                }
+            }
+        }
+        if b.warnings >= MOST_WARNINGS || b.warnings > 0 && row / rows_at_once < fatal_rows { fail Damaged {} }
+    }
+}
+
+/// libvips looks for warnings before it takes the next eight lines, so nobody hears of those in the last. How many rows
+/// of units are read before that.
+priv fn fatal_rows_of(f: File) -> u64 {
+    let rows = over(f.h, f.most_v * 8)
+    let last_lines = (over(f.h, 8) - 1) * 8
+    // Between two rows of units colours are mixed, for which the next one has to be there early.
+    let mixes = false
+    for part in f.parts {
+        let is_half = part.v * 2 == f.most_v
+        if is_half && (part.h == f.most_h || part.h * 2 == f.most_h && part.wide > 2) { mixes = true }
+    }
+    if last_lines > (rows - 1) * f.most_v * 8 || mixes && rows > 1 { rows } else { rows - 1 }
+}
+
+priv fn check_order(mut f: File, scan: Scan) fails { Damaged } {
+    if scan.first == 0 {
+        if scan.last != 0 { fail Damaged {} }
+    } else if scan.first > scan.last || scan.last > 63 || scan.parts.len() != 1 {
+        fail Damaged {}
+    }
+    if scan.high != 0 && scan.low + 1 != scan.high || scan.low > 13 { fail Damaged {} }
+    for part in scan.parts {
+        if scan.first > 0 && f.parts[part].missing[0] < 0 { fail Damaged {} }
+        for i in scan.first..scan.last + 1 {
+            if scan.high.to_i64() != std.num.max(f.parts[part].missing[i], 0) { fail Damaged {} }
+            f.parts[part].missing[i] = scan.low.to_i64()
+        }
+    }
+}
+
+priv fn pass_restart(mut b: Bits, bytes: [u8]) fails { Damaged } {
+    b.skipped += b.left / 8
+    b.left = 0
+    if b.marker == 0 { next_marker(mut b, bytes)? }
+    let wanted = b.next_restart
+    if b.marker == 0xd0 + wanted {
+        b.marker = 0
+    } else {
+        b.warnings += 1
+        // The library's guess which one it has found.
+        loop {
+            let ahead = (b.marker.to_u64() + 8 - wanted.to_u64()) & 7
+            if b.marker >= 0xc0 && (b.marker < 0xd0 || b.marker > 0xd7 || ahead == 1 || ahead == 2) { break }
+            if b.marker >= 0xc0 && ahead != 6 && ahead != 7 {
+                b.marker = 0
+                break
+            }
+            next_marker(mut b, bytes)?
+        }
+    }
+    b.next_restart = (wanted + 1) & 7
+    if b.marker == 0 { b.is_dry = false }
+}
+
+priv fn read_unit(mut b: Bits, bytes: [u8], places: [Place], dc: [Code], ac: [Code], mut last: Vec<i64>, mut room: Vec<i16>, may_rush: bool) fails { Damaged } {
+    if may_rush && b.marker == 0 && bytes.len() - b.at >= places.len() * BLOCK_BYTES {
+        let before = (b.at, b.hold, b.left)
+        let kept = last.clone()
+        for i in 0u64..places.len() { read_block(mut b, bytes, dc[places[i].slot], ac[places[i].slot], mut last[places[i].slot], mut room, i * 64, true)? }
+        if b.marker == 0 { return }
+        b.marker = 0
+        b.at = before.0
+        b.hold = before.1
+        b.left = before.2
+        last = kept
+        for value in mut room { value = 0 }
+    }
+    for i in 0u64..places.len() { read_block(mut b, bytes, dc[places[i].slot], ac[places[i].slot], mut last[places[i].slot], mut room, i * 64, false)? }
+}
+
+priv fn read_block(mut b: Bits, bytes: [u8], dc: Code, ac: Code, mut last: i64, mut room: Vec<i16>, at: u64, is_rushed: bool) fails { Damaged } {
+    let size = symbol(mut b, bytes, dc, is_rushed)?
+    if size > 0 { last += number(mut b, bytes, size, is_rushed)? }
+    room[at] = last.to_i16()
+    let k: u64 = 1
+    while k < 64 {
+        let found = symbol(mut b, bytes, ac, is_rushed)?
+        let bits = found & 15
+        if bits > 0 {
+            k += found >> 4
+            room[at + ORDER[k].to_u64()] = number(mut b, bytes, bits, is_rushed)?.to_i16()
+        } else {
+            if found != 0xf0 { break }
+            k += 15
+        }
+        k += 1
+    }
+}
+
+/// How many blocks the end of a band stands for.
+priv fn length_of_run(mut b: Bits, bytes: [u8], power: u64) -> u64 fails { Damaged } {
+    if power == 0 { return 1 }
+    (1u64 << power) + bits(mut b, bytes, power)?
+}
+
+/// The first bits of a band. Answers how many blocks after this one have nothing in it.
+priv fn begin_band(mut b: Bits, bytes: [u8], code: Code, scan: Scan, mut coefficients: Vec<i16>, at: u64) -> u64 fails { Damaged } {
+    let k = scan.first
+    while k <= scan.last {
+        let found = symbol(mut b, bytes, code, false)?
+        let size = found & 15
+        if size > 0 {
+            k += found >> 4
+            coefficients[at + ORDER[k].to_u64()] = (number(mut b, bytes, size, false)? << scan.low.to_i64()).to_i16()
+        } else {
+            if found != 0xf0 { return length_of_run(mut b, bytes, found >> 4)? - 1 }
+            k += 15
+        }
+        k += 1
+    }
+    0
+}
+
+/// One more bit of a band. What is there already gets it, what was zero may begin with it.
+priv fn refine_band(mut b: Bits, bytes: [u8], code: Code, scan: Scan, run: u64, mut coefficients: Vec<i16>, at: u64) -> u64 fails { Damaged } {
+    let bit = (1i64 << scan.low.to_i64()).to_i16()
+    let k = scan.first
+    let left = run
+    if left == 0 {
+        while k <= scan.last {
+            let found = symbol(mut b, bytes, code, false)?
+            let zeros = found >> 4
+            let value: i16 = 0
+            if found & 15 > 0 {
+                if found & 15 != 1 { b.warnings += 1 }
+                value = if bits(mut b, bytes, 1)? > 0 { bit } else { -bit }
+            } else if zeros != 15 {
+                left = length_of_run(mut b, bytes, zeros)?
+                break
+            }
+            while k <= scan.last {
+                let place = at + ORDER[k].to_u64()
+                if coefficients[place] != 0 {
+                    refine(mut b, bytes, mut coefficients[place], bit)?
+                } else {
+                    if zeros == 0 { break }
+                    zeros -= 1
+                }
+                k += 1
+            }
+            if value != 0 { coefficients[at + ORDER[k].to_u64()] = value }
+            k += 1
+        }
+    }
+    if left == 0 { return 0 }
+    while k <= scan.last {
+        let place = at + ORDER[k].to_u64()
+        if coefficients[place] != 0 { refine(mut b, bytes, mut coefficients[place], bit)? }
+        k += 1
+    }
+    left - 1
+}
+
+@overflow(wrap)
+priv fn refine(mut b: Bits, bytes: [u8], mut value: i16, bit: i16) fails { Damaged } {
+    if bits(mut b, bytes, 1)? > 0 && value & bit == 0 { value = if value >= 0 { value + bit } else { value - bit } }
+}
+
+/// A block of a file with one scan is drawn at once, any other waits for the scans to come.
+priv fn keep(mut part: Part, x: u64, y: u64, room: [i16], is_only: bool) {
+    if is_only {
+        if part.quant is .Some(steps) { gateway.jpeg_pixels.draw_block(room, steps, mut part.plane, (y * part.stride * 8 + x) * 8, part.stride * 8) }
+        return
+    }
+    let at = (y * part.stride + x) * 64
+    for i in 0u64..64 { part.coefficients[at + i] = room[i] }
+}
+
+/// Draws all of a part. Without a scan of its own it stays grey.
+priv fn draw(mut part: Part) {
+    let .Some(steps) = part.quant.clone() else { return }
+    for y in 0u64..part.rows {
+        for x in 0u64..part.stride {
+            let at = (y * part.stride + x) * 64
+            gateway.jpeg_pixels.draw_block(part.coefficients.view_of()[at..at + 64], steps, mut part.plane, (y * part.stride * 8 + x) * 8, part.stride * 8)
+        }
+    }
+}

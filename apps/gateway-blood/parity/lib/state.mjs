@@ -15,7 +15,9 @@ const PER_REQUEST = [
 
 /** Written on a timer by every gateway process, not by a request. */
 export const isBackgroundKey = (key) =>
-	key.startsWith("provider-env-inventory:");
+	key.startsWith("provider-env-inventory:") ||
+	// Whether anybody is held back at all: Blood looks once in a while, and only TypeScript with every request.
+	key.endsWith("system-setting:sign_in_protection");
 
 const READERS = {
 	string: (redis, key) => redis.get(key),
@@ -113,6 +115,11 @@ export class Stores {
 		return this.list[0].redis;
 	}
 
+	/** The same for the storage Redis. */
+	get storage() {
+		return this.list[1].redis;
+	}
+
 	each(action) {
 		return Promise.all(this.list.map(action));
 	}
@@ -160,6 +167,11 @@ export class Stores {
 			(sum, reads, index) => sum + reads - this.readsBefore[index] - 1,
 			0,
 		);
+	}
+
+	/** For when the gateways are started again. */
+	forgetOwners() {
+		this.list.forEach(({ monitor }) => monitor.forgetOwners());
 	}
 
 	/** Commands since `begin`, each with its store's name and the process that sent it. */

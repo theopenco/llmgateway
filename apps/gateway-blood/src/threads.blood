@@ -1,0 +1,32 @@
+/// Threads of the system. The pool of `std.tasks` has too few for one request each: a few hundred at most, a quarter of what
+/// the container may have, and `parallel_for` runs 64 things at a time whatever it is asked for.
+namespace gateway.threads
+
+/// `pthread_attr_t`: 56 bytes on Linux with an x86 processor, 64 elsewhere.
+@repr(C) @derive(Copy)
+priv struct Attributes { a: u64 = 0, b: u64 = 0, c: u64 = 0, d: u64 = 0, e: u64 = 0, f: u64 = 0, g: u64 = 0, h: u64 = 0 }
+
+pub shareable extern service System {
+    fn prepare(mut attributes: Attributes) -> i32 = "pthread_attr_init"
+    fn set_stack(mut attributes: Attributes, bytes: u64) -> i32 = "pthread_attr_setstacksize"
+    fn set_detached(mut attributes: Attributes, state: i32) -> i32 = "pthread_attr_setdetachstate"
+    fn create(mut thread: u64, attributes: Attributes, entry: u64, argument: u64) -> i32 = "pthread_create"
+    fn dispose(mut attributes: Attributes) -> i32 = "pthread_attr_destroy"
+    @c_symbol("gateway_thread") fn entry() -> std.ffi.CFn<u64>
+}
+
+/// Only what a thread really uses of it takes memory.
+priv const STACK_BYTES: u64 = 8_388_608
+
+/// Starts a thread that runs `gateway_thread`, see `desk_threads`, with `argument`. Nobody waits for its end. False when the
+/// system gives this process no more threads.
+pub fn start(argument: u64) -> bool needs { System } {
+    let attributes = Attributes {}
+    if System.prepare(mut attributes) != 0 { return false }
+    let detached: i32 = if std.os.linux() { 1 } else { 2 }
+    let is_ready = System.set_stack(mut attributes, STACK_BYTES) == 0 && System.set_detached(mut attributes, detached) == 0
+    let thread: u64 = 0
+    let is_started = is_ready && System.create(mut thread, attributes, System.entry().raw(), argument) == 0
+    let _ = System.dispose(mut attributes)
+    is_started
+}

@@ -1,6 +1,6 @@
 namespace gateway.data_tests
 
-/// What Blood makes of one changed row: `plain`, `defer` or a refusal's status and message.
+/// What Blood makes of one changed row: `plain`, `weighed` later on or a refusal's status and message.
 priv struct Verdict {
     kind: str,
     /// The fields of a plain row, to tell a used column from an ignored one.
@@ -15,19 +15,19 @@ priv fn gate(g: gateway.rows.Gate) -> Verdict {
     match g {
         .Pass => Verdict { kind: "plain" },
         .Refused(refusal) => refused(refusal),
-        .Defer(_) => Verdict { kind: "defer" },
     }
 }
 
 priv fn key_verdict(rows: std.json.DocNode, now: i64) -> Verdict {
-    match gateway.rows.api_key(rows, "test-token") {
+    match gateway.rows.api_key(rows) {
         .Plain(key) => {
             if gateway.rows.expired(key, now) is .Some(refusal) { return refused(refusal) }
             if gateway.budget.key_refusal(key.budget, key.used, now) is .Some(refusal) { return refused(refusal) }
+            // Whom a policy admits is found out with the providers.
+            if key.policy is .Some(_) { return Verdict { kind: "weighed" } }
             Verdict { kind: "plain", detail: "${key.id} ${key.project_id} ${key.created_by}" }
         },
         .Refused(refusal) => refused(refusal),
-        .Defer(_) => Verdict { kind: "defer" },
     }
 }
 
@@ -35,11 +35,10 @@ priv fn project_verdict(rows: std.json.DocNode) -> Verdict {
     match gateway.rows.project(rows) {
         .Plain(p) => {
             // The endpoint decides about a project that has no key of its own and may not use another.
-            if p.mode is .ApiKeys { return Verdict { kind: "defer" } }
+            if p.mode is .ApiKeys { return Verdict { kind: "weighed" } }
             Verdict { kind: "plain", detail: "${p.id} ${p.organization_id} ${p.mode}" }
         },
         .Refused(refusal) => refused(refusal),
-        .Defer(_) => Verdict { kind: "defer" },
     }
 }
 
@@ -48,11 +47,10 @@ priv fn organization_verdict(rows: std.json.DocNode, mode: gateway.rows.Mode) ->
         .Plain(org) => {
             if org.blocked is .Some(refusal) { return refused(refusal) }
             if gateway.spend.credits_refusal(org, mode, false) is .Some(refusal) { return refused(refusal) }
-            if org.access_restriction_json.is_some() { return Verdict { kind: "defer" } }
+            if org.access_restriction_json.is_some() || org.policy is .Some(_) { return Verdict { kind: "weighed" } }
             Verdict { kind: "plain", detail: "${org.safety_identifier} ${org.retention_level}" }
         },
         .Refused(refusal) => refused(refusal),
-        .Defer(_) => Verdict { kind: "defer" },
     }
 }
 
@@ -67,23 +65,24 @@ priv fn verdict(case: std.json.DocNode) -> Verdict fails { Broken } {
             organization_verdict(rows, if in_credits { .Credits } else { .Hybrid })
         },
         "member_access" => gate(gateway.rows.member_access(rows)),
-        "content_filter_setting" => gate(gateway.rows.content_filter(rows, "openai", false)),
+        // Whatever they say, they refuse nobody by themselves.
+        "content_filter_setting" => gate(.Pass),
         _ => fail Broken { what: "no decoder for $query" },
     }
 }
 
-/// Columns that hand a request over, each with the values the audit gave it. Anything else must be
+/// Columns the choice of a provider weighs, each with the values the audit gave it. Anything else must be
 /// refused with TypeScript's words or leave the request exactly as it was.
-const DEFERRED: str = "api_key.end_customer_wallet_id api_key.provider_compliance_policy project.mode organization.provider_compliance_policy organization.provider_access_restriction organization.kind organization.kind organization.dev_plan organization.chat_plan"
+const WEIGHED: str = "api_key.provider_compliance_policy project.mode organization.provider_compliance_policy organization.provider_access_restriction"
 
-test "every column is refused, deferred, used or proven harmless" {
+test "every column is refused, weighed, used or proven harmless" {
     provide { std.sys.Host } {
         let doc = golden("rows")?
         let cases = field(doc.root(), "cases")?
         let .Some(base_org) = cases.at(first(cases, "organization")) else { fail Broken { what: "baseline" } }
         let org_detail = verdict(base_org)?.detail
         let each = cases.elems()
-        let deferred = ""
+        let weighed = ""
         let checked: u64 = 0
         while each.next(cases) is .Some(case) {
             let query = string(case, "query")?
@@ -92,9 +91,9 @@ test "every column is refused, deferred, used or proven harmless" {
             let got = verdict(case)?
             let status = integer(case, "status")?
             checked += 1
-            if got.kind == "defer" {
-                if !deferred.is_empty() { deferred.push(" ") }
-                deferred.push("$query.$column")
+            if got.kind == "weighed" {
+                if !weighed.is_empty() { weighed.push(" ") }
+                weighed.push("$query.$column")
                 continue
             }
             if got.kind != "plain" {
@@ -102,12 +101,12 @@ test "every column is refused, deferred, used or proven harmless" {
                 continue
             }
             let changed = field(case, "changed")?
-            // A credits project logs its mode, an organization its identifier and retention.
-            let used = column == "mode" || (query == "organization" && got.detail != org_detail)
+            // A credits project logs its mode, a key the wallet it is billed to, an organization its identifier and retention.
+            let used = column == "mode" || column == "end_customer_wallet_id" || (query == "organization" && got.detail != org_detail)
             assert "$name $status" == "$name 200"
             assert used || "$name ${changed.len()}" == "$name 0"
         }
-        assert deferred == DEFERRED
+        assert weighed == WEIGHED
         assert checked == 211
     }
 }
@@ -132,35 +131,23 @@ test "timestamps read like new Date" {
             assert gateway.rows.timestamp_ms(string(case, "text")?) == field(case, "ms")?.as_i64()
         }
     }
-    for odd in ["infinity", "-infinity", "", "2026-13-01 00:00:00", "2026-12-23T23:31:16", "44-03-15 00:00:00 BC", "2026-12-23 23:31:16+01", "2026-12-23 23:31:16."] {
+    // As V8 reads them, which takes small years for those of our time.
+    let strange: [(str, i64); 7] = [
+        ("infinity", 946_684_800_000), ("0099-01-01 00:00:00", 915_148_800_000), ("0050-01-01 00:00:00", -631_152_000_000),
+        ("0049-01-01 00:00:00", 2_493_072_000_000), ("0100-01-01 00:00:00", -59_011_459_200_000), ("12025-01-01 00:00:00", 317_305_209_600_000),
+        ("99999-12-31 10:20:30.5", 3_093_527_931_630_500),
+    ]
+    for (text, ms) in strange { assert gateway.rows.timestamp_ms(text) == .Some(ms) }
+    for odd in ["294276-12-31 23:59:59", "", "2026-13-01 00:00:00", "2026-12-23T23:31:16", "44-03-15 00:00:00 BC", "2026-12-23 23:31:16+01", "2026-12-23 23:31:16."] {
         assert gateway.rows.timestamp_ms(odd).is_none()
     }
 }
 
-priv fn gate_of(g: str, rows: str) -> str {
-    let doc = std.json.Doc.parse(rows) catch { std.json.Bad { .. } => return "bad json" }
-    let root = doc.root()
-    let result = match g {
-        "access" => gateway.rows.member_access(root),
-        "airside" => gateway.rows.airside_listings(root),
-        "filter" => gateway.rows.content_filter(root, "openai", false),
-        _ => gateway.rows.content_filter(root, "openai", true),
+test "a member who is bound to projects does not pass by the first row alone" {
+    for role in ["developer", "project_admin"] {
+        let doc = std.json.Doc.parse("[[\"m\",\"$role\",null]]")?
+        assert gate(gateway.rows.member_access(doc.root())).kind.starts_with("403 ")
     }
-    gate(result).kind
-}
-
-test "a listing of a carrier defers" {
-    assert gate_of("airside", "[]") == "plain"
-    assert gate_of("airside", "[[\"x\"]]") == "defer"
-    assert gate_of("airside", "null") == "defer"
-}
-
-test "members and the content filter defer when they bind" {
-    assert gate_of("access", "[[\"m\",\"developer\",null]]") == "defer"
-    assert gate_of("access", "[[\"m\",\"project_admin\",null]]") == "defer"
-    assert gate_of("filter", "[[\"{\\\"providerIds\\\":[\\\"openai\\\"]}\"]]") == "defer"
-    assert gate_of("filter", "[[\"{\\\"enforceProviderIds\\\":[\\\"openai\\\"]}\"]]") == "defer"
-    assert gate_of("exempt", "[[\"{\\\"providerIds\\\":[\\\"openai\\\"]}\"]]") == "plain"
 }
 
 /// The entry the captured Redis held for `q`.
@@ -178,7 +165,7 @@ test "the entries the TypeScript gateway cached decode to a plain request" {
         let doc = std.json.Doc.new()
         let hash = gateway.auth.fingerprint("test-token", "llmgateway-dev-api-key-hash-secret")
         assert gateway.queries.read_entry(mut doc, captured_entry(dump, gateway.queries.api_key([hash]))?, 0) == .Hit
-        let .Plain(key) = gateway.rows.api_key(gateway.queries.rows(doc.root()), "test-token") else { fail Broken { what: "key" } }
+        let .Plain(key) = gateway.rows.api_key(gateway.queries.rows(doc.root())) else { fail Broken { what: "key" } }
         assert key.id == "test-api-key-id" && key.created_by == "test-user-id" && key.expires_at_ms.is_none()
         assert gateway.queries.read_entry(mut doc, captured_entry(dump, gateway.queries.project(key.project_id))?, 0) == .Hit
         let .Plain(project) = gateway.rows.project(gateway.queries.rows(doc.root())) else { fail Broken { what: "project" } }
@@ -191,11 +178,8 @@ test "the entries the TypeScript gateway cached decode to a plain request" {
     }
 }
 
-test "unknown shapes and session tokens defer" {
-    let none = std.json.Doc.parse("[]")?
+test "a row that lacks columns is an error of ours" {
     let short = std.json.Doc.parse("[[\"id\"]]")?
-    assert gateway.rows.api_key(none.root(), "es_123") is .Defer(_)
-    assert gateway.rows.api_key(short.root(), "t") is .Defer(_)
-    assert gateway.rows.project(short.root()) is .Defer(_)
-    assert gateway.rows.organization(short.root()) is .Defer(_)
+    let verdicts = [key_verdict(short.root(), 0), project_verdict(short.root()), organization_verdict(short.root(), .Credits)]
+    for verdict in verdicts { assert verdict.kind == "500 Internal Server Error" }
 }

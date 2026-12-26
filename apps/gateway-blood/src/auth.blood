@@ -16,6 +16,8 @@ pub struct Refusal {
     pub param: Option<str> = .None,
     /// Whether the answer has a `param` at all.
     pub has_param: bool = true,
+    /// `error.violations` as JSON: the guardrails the request broke.
+    pub violations: Option<str> = .None,
     /// The rate limit headers it sets.
     pub limited: Option<gateway.limits.Limited> = .None,
     /// The limit it is counted under in the organization's statistics, see
@@ -23,8 +25,14 @@ pub struct Refusal {
     pub hit: Option<str> = .None,
     /// Whether it came before chat.ts saw the request. Its answer has no `x-request-id` unless it left a row.
     pub early: bool = false,
+    /// `errorDetails.cause` of its row, when that is not the code.
+    pub cause: Option<str> = .None,
     /// Set when chat.ts logs the refusal itself. The others are logged by a middleware, in another form.
     pub logged: Option<Logged> = .None,
+    /// Whether an attempt before it has left a row, so that it leaves none.
+    pub has_row: bool = false,
+    /// Whether the handler has written its own line to the process log, because TypeScript throws nothing there.
+    pub is_told: bool = false,
 }
 
 /// What `logGatewayRejection` is given.
@@ -35,16 +43,25 @@ pub struct Logged {
     /// `errorDetails.responseText`, when it is not the message.
     pub response_text: Option<str> = .None,
     pub finish_reason: str = "client_error",
+    /// The row names the provider the request was meant for, because it was refused only as it was written for it.
+    pub names_provider: bool = false,
+    /// The row does not have the pictures, which nobody has screened yet.
+    pub hides_pictures: bool = false,
 }
 
 /// JavaScript's `\s` within Latin-1, the charset Node decodes headers with.
 priv fn is_space(b: u8) -> bool { b == ' ' || (b >= 9 && b <= 13) || b == 0xA0 }
 
 /// Header bytes as the string Node hands to TypeScript: one character per byte.
-priv fn latin1(bytes: [u8]) -> str {
+pub fn latin1(bytes: [u8]) -> str {
     let out = std.bytes.Bytes.with_capacity(bytes.len())
     for b in bytes { out.push_scalar(b.to_u32()) }
     out.into_str_lossy()
+}
+
+/// Writes the value of a header as Node.js does, one byte for each character.
+pub fn push_latin1(mut out: std.bytes.Bytes, value: str) {
+    for c in value.chars() { if c < 256 { out.push_byte(c.to_u8()) } else { let _ = out.push_scalar(c.to_u64().to_u32()) } }
 }
 
 /// The token of a `Bearer <token>` header. The scheme is case-insensitive; anything after the token

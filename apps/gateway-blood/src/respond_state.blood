@@ -1,0 +1,655 @@
+/// Responses that are kept so that a client can read them again or go on from them. A record holds references to its items,
+/// and every item is stored once, so a long conversation does not grow with the square of its turns. Mirrors
+/// `responses/tools/response-state.ts`.
+namespace gateway.respond_state
+
+/// Responses and their items are kept for 30 days, as OpenAI does it, whatever the organization retains otherwise.
+pub const TTL_SECONDS: u64 = 2_592_000
+
+/// A deleted response from the log must not come back through [[legacy]], which looks a day further back.
+priv const TOMBSTONE_TTL_SECONDS: u64 = 2_764_800
+
+priv const DAY_MS: i64 = 86_400_000
+
+/// A stored response. What TypeScript may leave out is `Undefined`.
+pub struct Stored {
+    pub id: str,
+    pub input: Vec<gateway.value.Value> = [],
+    pub output: Vec<gateway.value.Value> = [],
+    pub instructions: gateway.value.Value = .Undefined,
+    pub model: str,
+    pub status: str,
+    pub error: gateway.value.Value = .Undefined,
+    pub incomplete_details: gateway.value.Value = .Null,
+    pub reasoning: gateway.value.Value = .Null,
+    pub usage: gateway.value.Value = .Undefined,
+    pub created_at: gateway.value.Value = .Undefined,
+    /// The object the client got, whose `output` and `usage` are above.
+    pub response: gateway.value.Value = .Undefined,
+    /// The ids the items of `input` are listed under, when it was read.
+    pub item_ids: Vec<str> = [],
+}
+
+/// Whether a response ended in a way that can be continued.
+pub fn is_finished(status: str) -> bool { status == "completed" || status == "incomplete" }
+
+pub fn Stored.is_background(s: Stored) -> bool { is_background(s.response) }
+
+priv fn is_background(response: gateway.value.Value) -> bool { if gateway.value.get(response, "background") is .Some(.Bool(on)) { on } else { false } }
+
+// ---------------------------------------------------------------------------
+// Keys
+// ---------------------------------------------------------------------------
+
+/// What references to items start with that the gateway made.
+priv const GENERATED: str = "gen:"
+
+/// Items the gateway made have keys no client can name.
+pub fn item_key(project_id: str, reference: str) -> str {
+    if reference.starts_with(GENERATED) { "responses:gen-item:$project_id:${reference[GENERATED.len()..]}" } else { older_item_key(project_id, reference) }
+}
+
+/// The key of an item in a record from before there were two kinds.
+priv fn older_item_key(project_id: str, reference: str) -> str { "responses:item:$project_id:$reference" }
+
+priv fn record_key(project_id: str, response_id: str) -> str { "responses:resp:$project_id:$response_id" }
+
+priv fn tools_key(project_id: str, reference: str) -> str { "responses:tools:$project_id:$reference" }
+
+/// What is known of a response that runs in the background stands beside its record, so that a late write never undoes a
+/// cancellation or a deletion: `started`, `outcome`, `deleted`, `usage` and `recovery`.
+priv fn background_key(field: str, project_id: str, response_id: str) -> str { "responses:bg:$field:$project_id:$response_id" }
+
+priv fn json(value: gateway.value.Value) -> str { gateway.value.to_json(value).into_str_lossy() }
+
+/// The first half of a SHA-256.
+priv fn content_hash(text: str) -> str {
+    let digest = std.crypto.Sha256.new()
+    digest.update(text)
+    let bytes = digest.finish()
+    let out: str = ""
+    for at in 0u64..16 {
+        for half in [bytes[at] >> 4, bytes[at] & 15] { out.push_byte(HEX[half.to_u64()] & 127) }
+    }
+    out
+}
+
+priv const HEX: [u8; 16] = b"0123456789abcdef"
+
+// ---------------------------------------------------------------------------
+// Items
+// ---------------------------------------------------------------------------
+
+/// The id an item has itself. A reference to another item has none.
+pub fn own_id(item: gateway.value.Value) -> Option<str> {
+    let .Some(id) = gateway.value.text_at(item, "id") else { return .None }
+    if id.is_empty() || gateway.value.says(item, "type", "item_reference") { return .None }
+    .Some(id.to_owned())
+}
+
+/// An item ready to be stored. What a client sent is stored under a hash of it, never under its id: all clients of a project share the
+/// store, and an id would let one of them write over the item of another.
+pub struct Item {
+    json: str,
+    /// The id under which the gateway made it.
+    made_as: Option<str>,
+}
+
+pub fn Item.sent(item: gateway.value.Value) -> Item { Item { json: json(item), made_as: .None } }
+
+pub fn Item.made(item: gateway.value.Value) -> Item { Item { json: json(item), made_as: own_id(item) } }
+
+/// Stores items and answers their references in the same order. An item the gateway made goes under its hash as well when
+/// something else has its id already.
+pub fn store_items(mut d: gateway.desk.Desk, project_id: str, move items: Vec<Item>, move extra: Vec<gateway.respond_storage.Entry> = []) -> Vec<str>
+    needs { gateway.desk.Host }
+    fails { gateway.respond_storage.Lost }
+{
+    let references: Vec<str> = Vec.with_capacity(items.len())
+    let made: Vec<gateway.respond_storage.Entry> = []
+    let places: Vec<u64> = []
+    for at in 0..items.len() {
+        let reference: str = ""
+        if items[at].made_as is .Some(id) {
+            reference = "$GENERATED$id"
+            made.push(gateway.respond_storage.Entry { key: item_key(project_id, reference), value: items[at].json.clone() })
+            places.push(at)
+        }
+        references.push(reference)
+    }
+    let held = gateway.respond_storage.put_unless_different(mut d, move made, TTL_SECONDS)?
+    for at in 0..places.len() {
+        if held.get_view(at) is .Some(true) { continue }
+        gateway.desk.tell(d, gateway.journal.warn("Generated item id already holds another item").text("projectId", project_id).text("ref", references[places[at]]))
+        references[places[at]] = ""
+    }
+    let entries = move extra
+    let known = gateway.places.Places {}
+    for entry in entries { let _ = known.adds(entry.key.clone()) }
+    let place: u64 = 0
+    for item in move items {
+        if references[place].is_empty() {
+            let reference = "h_${content_hash(item.json)}"
+            let key = item_key(project_id, reference)
+            if known.adds(key.clone()) { entries.push(gateway.respond_storage.Entry { key, value: item.json }) }
+            references[place] = move reference
+        }
+        place += 1
+    }
+    gateway.respond_storage.put_many(mut d, move entries, TTL_SECONDS)?
+    references
+}
+
+/// The stored item an `item_reference` means. Only items the gateway made can be referred to, so that nobody plants one
+/// under an id another client uses. `looks_back` reads those of old responses from the log as well.
+priv fn referred(mut d: gateway.desk.Desk, project_id: str, item_id: str, looks_back: bool) -> Option<gateway.value.Value> needs { gateway.desk.Host } {
+    try {
+        if gateway.respond_storage.read(mut d, item_key(project_id, "$GENERATED$item_id"))? is .Some(text) && !text.is_empty() {
+            let found = gateway.value.parse(text)?
+            return if gateway.value.is_truthy(found) { .Some(move found) } else { .None }
+        }
+    } catch {
+        gateway.respond_storage.Lost { what } => gateway.desk.tell(d, gateway.journal.warn("Failed to read item from responses storage").text("itemId", item_id).fault("error", what)),
+        std.json.Bad { .. } => gateway.desk.tell(d, gateway.journal.warn("Failed to read item from responses storage").text("itemId", item_id).fault("error", "it is no JSON")),
+    }
+    if !looks_back { return .None }
+    let data = legacy(mut d, gateway.queries.legacy_item(project_id, item_id, oldest_ms(d)))
+    let .Some(.List(output)) = gateway.value.get(data, "output") else { return .None }
+    for item in output {
+        if gateway.value.says(item, "id", item_id) && !gateway.value.says(item, "type", "item_reference") { return .Some(item.clone()) }
+    }
+    .None
+}
+
+/// Puts the stored items in the place of references to them. What cannot be found is left out.
+pub fn resolve(mut d: gateway.desk.Desk, project_id: str, move items: Vec<gateway.value.Value>, looks_back: bool = true) -> Vec<gateway.value.Value> needs { gateway.desk.Host } {
+    if !items.any({ item => is_reference(item) }) { return items }
+    let out: Vec<gateway.value.Value> = Vec.with_capacity(items.len())
+    for item in move items {
+        if !is_reference(item) {
+            out.push(item)
+            continue
+        }
+        let id: str = if gateway.value.text_at(item, "id") is .Some(text) { text.to_owned() } else { continue }
+        if move referred(mut d, project_id, id, looks_back) is .Some(found) { out.push(found) } else { gateway.desk.tell(d, gateway.journal.warn("Dropping unresolvable item_reference").text("id", id).text("projectId", project_id)) }
+    }
+    out
+}
+
+pub fn is_reference(item: gateway.value.Value) -> bool { gateway.value.says(item, "type", "item_reference") }
+
+// ---------------------------------------------------------------------------
+// The log
+// ---------------------------------------------------------------------------
+
+/// The start of a day, so that everybody asks the same question all day.
+priv fn oldest_ms(d: gateway.desk.Desk) -> i64 needs { gateway.desk.Host } { gateway.desk.now_ms(d) / DAY_MS * DAY_MS - TTL_SECONDS.to_i64() * 1_000 }
+
+/// What the log has of a response from before the storage, else undefined.
+priv fn legacy(mut d: gateway.desk.Desk, query: gateway.queries.Query) -> gateway.value.Value needs { gateway.desk.Host } {
+    try {
+        let doc = gateway.desk.rows(mut d, query)?
+        let .Some(row) = doc.root().at(0) else { return .Undefined }
+        let .Some(cell) = row.at(0) else { return .Undefined }
+        gateway.value.parse(cell.raw_bytes())?
+    } catch { _ => .Undefined }
+}
+
+// ---------------------------------------------------------------------------
+// Records
+// ---------------------------------------------------------------------------
+
+/// The stored form of a response a client gets. Its `metadata` there also says how the request was routed, here it holds only
+/// what the client sent.
+pub fn of_response(response: gateway.value.Value, input: Vec<gateway.value.Value>, output: Vec<gateway.value.Value>, req: gateway.value.Value) -> Stored {
+    let reason: str = if gateway.value.get(response, "incomplete_details") is .Some(details) { text_or(details, "reason", "") } else { "" }
+    let kept: gateway.value.Value = .Undefined
+    if response is .Object(fields) {
+        let all = fields.clone()
+        let metadata: gateway.value.Value = if gateway.value.get(req, "metadata") is .Some(.Object(own)) { .Object(own.clone()) } else { .Object([]) }
+        gateway.value.set(mut all, "metadata", move metadata)
+        kept = .Object(move all)
+    }
+    let usage = gateway.value.or_undefined(gateway.value.get(response, "usage"))
+    Stored {
+        id: text_or(response, "id", ""),
+        input: gateway.respond_items.stored(input, reason),
+        output: output.clone(),
+        instructions: gateway.value.or_undefined(gateway.value.get(req, "instructions")),
+        model: text_or(response, "model", ""),
+        status: text_or(response, "status", "completed"),
+        incomplete_details: gateway.value.or_null(gateway.value.get(response, "incomplete_details")),
+        reasoning: gateway.value.or_null(gateway.value.get(response, "reasoning")),
+        usage: if usage is .Null { .Undefined } else { usage },
+        created_at: gateway.value.or_undefined(gateway.value.get(response, "created_at")),
+        response: move kept,
+    }
+}
+
+/// For [[store]]: all of the output is the gateway's.
+pub fn all_made(_item: gateway.value.Value) -> bool { true }
+
+/// Stores a response, its items first, so that a record that can be read always has them. `is_made` says which items of the
+/// output are the gateway's. Answers whether it worked.
+pub fn store(mut d: gateway.desk.Desk, project_id: str, stored: Stored, is_made: fn(gateway.value.Value) -> bool) -> bool needs { gateway.desk.Host } {
+    let extra: Vec<gateway.respond_storage.Entry> = []
+    let tools_reference: gateway.value.Value = .Undefined
+    let response: gateway.value.Value = .Undefined
+    if stored.response is .Object(fields) {
+        let rest: Vec<gateway.value.Field> = []
+        for field in fields {
+            match field.key {
+                // Kept once, in the record itself.
+                "output" | "usage" | "instructions" => {},
+                // Every turn of a conversation has the same tools, so they are stored like items.
+                "tools" => {
+                    if field.value is .List(tools) && tools.len() > 0 {
+                        let text = json(field.value)
+                        let reference = content_hash(text)
+                        extra.push(gateway.respond_storage.Entry { key: tools_key(project_id, reference), value: text })
+                        tools_reference = .Text(reference)
+                    }
+                },
+                _ => rest.push(field.clone()),
+            }
+        }
+        response = .Object(move rest)
+    }
+    let items: Vec<Item> = Vec.with_capacity(stored.input.len() + stored.output.len())
+    for item in stored.input { items.push(Item.sent(item)) }
+    for item in stored.output { items.push(if is_made(item) { Item.made(item) } else { Item.sent(item) }) }
+    try {
+        let references = store_items(mut d, project_id, move items, move extra)?
+        let record: Vec<gateway.value.Field> = [
+            gateway.value.named("model", .Text(stored.model.clone())),
+            gateway.value.named("instructions", stored.instructions.clone()),
+            gateway.value.named("status", .Text(stored.status.clone())),
+        ]
+        if gateway.value.is_truthy(stored.error) { record.push(gateway.value.named("error", stored.error.clone())) }
+        record.push(gateway.value.named("incomplete_details", or_null(stored.incomplete_details)))
+        record.push(gateway.value.named("reasoning", or_null(stored.reasoning)))
+        record.push(gateway.value.named("usage", stored.usage.clone()))
+        record.push(gateway.value.named("created_at", stored.created_at.clone()))
+        record.push(gateway.value.named("inputRefs", texts(references.view_of()[..stored.input.len()])))
+        record.push(gateway.value.named("outputRefs", texts(references.view_of()[stored.input.len()..])))
+        record.push(gateway.value.named("refVersion", .Number(2.0)))
+        record.push(gateway.value.named("response", move response))
+        record.push(gateway.value.named("toolsRef", move tools_reference))
+        gateway.respond_storage.put(mut d, record_key(project_id, stored.id), json(.Object(move record)), TTL_SECONDS)?
+        true
+    } catch {
+        gateway.respond_storage.Lost { what } => {
+            gateway.desk.tell(d, about("Failed to store response", project_id, stored.id).fault("error", what))
+            false
+        },
+    }
+}
+
+priv fn or_null(value: gateway.value.Value) -> gateway.value.Value { if gateway.value.is_nullish(value) { .Null } else { value.clone() } }
+
+priv fn texts(list: [str]) -> gateway.value.Value {
+    let out: Vec<gateway.value.Value> = Vec.with_capacity(list.len())
+    for text in list { out.push(.Text(text.clone())) }
+    .List(move out)
+}
+
+/// A line for the process log about a stored response.
+priv fn about(words: str, project_id: str, response_id: str) -> gateway.journal.Line { gateway.journal.warn(words).text("responseId", response_id).text("projectId", project_id) }
+
+/// What a record is not made of when it was not written by a gateway.
+priv struct Strange {}
+
+/// A stored response of the project: from the storage, else from the log.
+pub fn get(mut d: gateway.desk.Desk, project_id: str, response_id: str) -> Option<Stored> needs { gateway.desk.Host } {
+    try {
+        match move read_record(mut d, project_id, response_id)? {
+            .Found(stored) => return .Some(stored),
+            .Deleted => return .None,
+            .Unknown => {},
+        }
+    } catch {
+        gateway.respond_storage.Lost { what } => gateway.desk.tell(d, about("Failed to read response from responses storage", project_id, response_id).fault("error", what)),
+        _ => gateway.desk.tell(d, about("Failed to read response from responses storage", project_id, response_id).fault("error", "its record is broken")),
+    }
+    let data = legacy(mut d, gateway.queries.legacy_response(project_id, response_id, oldest_ms(d)))
+    let .Some(.List(input)) = gateway.value.get(data, "input") else { return .None }
+    let ids: Vec<str> = Vec.with_capacity(input.len())
+    for item in input { ids.push(own_id(item) ?? "h_${content_hash(json(item))}") }
+    .Some(Stored {
+        id: response_id.clone(),
+        input: input.clone(),
+        output: list_at(data, "output"),
+        instructions: gateway.value.or_undefined(gateway.value.get(data, "instructions")),
+        model: text_or(data, "model", ""),
+        status: text_or(data, "status", "completed"),
+        incomplete_details: gateway.value.or_null(gateway.value.get(data, "incomplete_details")),
+        reasoning: gateway.value.or_null(gateway.value.get(data, "reasoning")),
+        usage: gateway.value.or_undefined(gateway.value.get(data, "usage")),
+        created_at: gateway.value.or_undefined(gateway.value.get(data, "created_at")),
+        item_ids: move ids,
+    })
+}
+
+/// The list under a key, empty when there is none.
+pub fn list_at(value: gateway.value.Value, key: str) -> Vec<gateway.value.Value> { if gateway.value.get(value, key) is .Some(.List(items)) { items.clone() } else { [] } }
+
+priv fn text_or(value: gateway.value.Value, key: str, other: str) -> str { if gateway.value.text_at(value, key) is .Some(text) { text.to_owned() } else { other.clone() } }
+
+priv enum Read {
+    Found(Stored),
+    Deleted,
+    Unknown,
+}
+
+priv fn read_record(mut d: gateway.desk.Desk, project_id: str, response_id: str) -> Read needs { gateway.desk.Host } fails { gateway.respond_storage.Lost, std.json.Bad, Strange } {
+    let raw = gateway.respond_storage.read(mut d, record_key(project_id, response_id))? ?? ""
+    if raw.is_empty() { return .Unknown }
+    let record = gateway.value.parse(raw)?
+    if !(record is .Object(_)) { fail Strange {} }
+    if gateway.value.get(record, "deleted").is_some() { return .Deleted }
+    let inputs = references_at(record, "inputRefs")?
+    let outputs = references_at(record, "outputRefs")?
+    let is_current = if gateway.value.get(record, "refVersion") is .Some(.Number(version)) { version == 2.0 } else { false }
+    let places = gateway.places.Places {}
+    let keys: Vec<str> = []
+    for list in [inputs.view_of(), outputs.view_of()] {
+        for reference in list {
+            if places.find(reference) is .Some(_) { continue }
+            places.put(reference.clone(), keys.len())
+            keys.push(if is_current { item_key(project_id, reference) } else { older_item_key(project_id, reference) })
+        }
+    }
+    let item_count = keys.len()
+    let has_tools = if gateway.value.text_at(record, "toolsRef") is .Some(reference) && !reference.is_empty() {
+        keys.push(tools_key(project_id, reference.to_owned()))
+        true
+    } else {
+        false
+    }
+    let response = gateway.value.or_undefined(gateway.value.get(record, "response"))
+    let in_background = is_background(response)
+    // A run that ends after a DELETE can still write its record over the tombstone.
+    if in_background { keys.push(background_key("deleted", project_id, response_id)) }
+    let values = gateway.respond_storage.read_many(mut d, keys)?
+    if in_background && is_there(values, values.len() - 1) { return .Deleted }
+    let items: Vec<gateway.value.Value> = []
+    for at in 0..item_count { items.push(if values[at] is .Some(text) { gateway.value.parse(text)? } else { .Undefined }) }
+
+    let status = text_or(record, "status", "completed")
+    let error = gateway.value.or_null(gateway.value.get(record, "error"))
+    let created_at = gateway.value.or_undefined(gateway.value.get(record, "created_at"))
+    if status == "queued" || status == "in_progress" {
+        let live = live_status(mut d, project_id, response_id, if created_at is .Number(seconds) { seconds } else { 0.0 })?
+        status = live.status()
+        error = live.error()
+    }
+    let usage = gateway.value.or_undefined(gateway.value.get(record, "usage"))
+    if in_background && usage is .Undefined && (status == "cancelled" || status == "failed") {
+        usage = background_usage(mut d, project_id, response_id) catch {
+            gateway.respond_storage.Lost { what } => {
+                gateway.desk.tell(d, about("Failed to read background response usage", project_id, response_id).fault("error", what))
+                .Undefined
+            },
+            std.json.Bad { .. } => {
+                gateway.desk.tell(d, about("Failed to read background response usage", project_id, response_id).fault("error", "it is no JSON"))
+                .Undefined
+            },
+        }
+    }
+    let input: Vec<gateway.value.Value> = []
+    let ids: Vec<str> = []
+    for reference in inputs {
+        let item = items[places.find(reference) ?? 0].clone()
+        // Redis may have dropped it for want of memory. The rest is worth more than an error.
+        if item is .Undefined {
+            gateway.desk.tell(d, about("Stored response item missing from storage", project_id, response_id).text("ref", reference))
+            continue
+        }
+        ids.push(own_id(item) ?? reference.clone())
+        input.push(item)
+    }
+    let output: Vec<gateway.value.Value> = []
+    for reference in outputs {
+        let item = items[places.find(reference) ?? 0].clone()
+        if item is .Undefined {
+            gateway.desk.tell(d, about("Stored response item missing from storage", project_id, response_id).text("ref", reference))
+            continue
+        }
+        output.push(item)
+    }
+    if move response is .Object(fields) {
+        gateway.value.set(mut fields, "instructions", gateway.value.or_null(gateway.value.get(record, "instructions")))
+        let tools: gateway.value.Value = .List([])
+        if has_tools && is_there(values, item_count) && values[item_count] is .Some(text) { tools = gateway.value.parse(text)? }
+        gateway.value.set(mut fields, "tools", move tools)
+        response = .Object(move fields)
+    } else {
+        response = .Undefined
+    }
+    .Found(Stored {
+        id: response_id.clone(),
+        input: move input,
+        output: move output,
+        instructions: gateway.value.or_undefined(gateway.value.get(record, "instructions")),
+        model: text_or(record, "model", ""),
+        status: move status,
+        error: move error,
+        incomplete_details: gateway.value.or_null(gateway.value.get(record, "incomplete_details")),
+        reasoning: gateway.value.or_null(gateway.value.get(record, "reasoning")),
+        usage: move usage,
+        created_at: move created_at,
+        response: move response,
+        item_ids: move ids,
+    })
+}
+
+priv fn is_there(values: Vec<Option<str>>, at: u64) -> bool { if values.get_view(at) is .Some(.Some(text)) { !text.is_empty() } else { false } }
+
+priv fn references_at(record: gateway.value.Value, key: str) -> Vec<str> fails { Strange } {
+    let .Some(.List(list)) = gateway.value.get(record, key) else { fail Strange {} }
+    let out: Vec<str> = Vec.with_capacity(list.len())
+    for one in list { if one is .Text(text) { out.push(text.clone()) } else { fail Strange {} } }
+    out
+}
+
+/// Deletes a response and says whether there was one. Its items stay, because later turns of the conversation refer to them.
+pub fn delete(mut d: gateway.desk.Desk, project_id: str, response_id: str) -> bool needs { gateway.desk.Host } fails { gateway.respond_storage.Lost } {
+    let .Some(stored) = get(mut d, project_id, response_id) else { return false }
+    if stored.is_background() {
+        // First, so that a DELETE that fails on the way can be sent again: the mark hides the response.
+        let _ = gateway.respond_background.cancel(mut d, project_id, response_id)?
+        gateway.respond_storage.put(mut d, background_key("deleted", project_id, response_id), "1", TTL_SECONDS)?
+    }
+    bury(mut d, project_id, response_id)?
+    true
+}
+
+/// Writes that there is nothing in the place of a record, or the response would come back from the log.
+priv fn bury(mut d: gateway.desk.Desk, project_id: str, response_id: str) needs { gateway.desk.Host } fails { gateway.respond_storage.Lost } {
+    gateway.respond_storage.put(mut d, record_key(project_id, response_id), "{\"deleted\":true}", TOMBSTONE_TTL_SECONDS)?
+}
+
+// ---------------------------------------------------------------------------
+// Responses in the background
+// ---------------------------------------------------------------------------
+
+/// What a run may take longer than its time for its last writes.
+priv const STALE_SLACK_MS: i64 = 60_000
+
+/// A run that wrote no sign of life for so long is dead, and its response has failed.
+priv const SILENT_MS: i64 = 120_000
+
+/// How often a run writes one.
+pub const HEARTBEAT_MS: u64 = 30_000
+
+/// A dead run's usage is looked for once in this time.
+priv const RECOVERY_SECONDS: u64 = 60
+
+@derive(Copy, Eq)
+pub enum Failure {
+    /// Its process stopped.
+    Interrupted,
+    TimedOut,
+    Failed,
+}
+
+priv fn Failure.word(f: Failure) -> str { if f == .TimedOut { "timed_out" } else { "interrupted" } }
+
+pub fn Failure.error(f: Failure) -> gateway.value.Value {
+    let message = match f {
+        .Interrupted => "The background response was interrupted before it finished. Retry the request.",
+        .TimedOut => "The background response did not finish in time.",
+        .Failed => "The response failed.",
+    }
+    error_of("server_error", message)
+}
+
+pub fn error_of(code: str, message: str) -> gateway.value.Value { .Object([gateway.value.named("code", .Text(code.clone())), gateway.value.named("message", .Text(message.clone()))]) }
+
+/// What a response in the background is at.
+@derive(Copy, Eq)
+pub enum Live {
+    Queued,
+    Running,
+    Cancelled,
+    Failed(Failure),
+}
+
+priv fn Live.status(l: Live) -> str {
+    match l {
+        .Queued => "queued",
+        .Running => "in_progress",
+        .Cancelled => "cancelled",
+        .Failed(_) => "failed",
+    }
+}
+
+priv fn Live.error(l: Live) -> gateway.value.Value { if l is .Failed(failure) { failure.error() } else { .Null } }
+
+/// What a record and the marks beside it say of a run.
+pub enum Judged {
+    Is(Live),
+    /// The run seems to be dead. Whoever reads this claims its end, so that it stays dead.
+    Dead(Failure),
+}
+
+pub fn judge(started: str, outcome: Option<str>, created_s: f64, now_ms: i64, most_ms: u64) -> Judged {
+    let claimed = outcome ?? ""
+    if claimed == "cancelled" { return .Is(.Cancelled) }
+    if claimed == "interrupted" { return .Is(.Failed(.Interrupted)) }
+    if claimed == "timed_out" { return .Is(.Failed(.TimedOut)) }
+    let now = now_ms.to_f64()
+    let created = created_s * 1000.0
+    let beat = created
+    if !started.is_empty() {
+        let said = gateway.js.number_of(started)
+        if said.is_finite() { beat = said }
+    }
+    let live: Live = if started.is_empty() { .Queued } else { .Running }
+    let failure: Failure = if now - created > most_ms.to_f64() + STALE_SLACK_MS.to_f64() {
+        .TimedOut
+    } else if now - beat > SILENT_MS.to_f64() {
+        .Interrupted
+    } else {
+        return .Is(live)
+    }
+    // Its run has claimed the end but never stored it.
+    if !claimed.is_empty() { return .Is(.Failed(failure)) }
+    .Dead(failure)
+}
+
+priv fn mark_at(marks: Vec<Option<str>>, at: u64) -> str { if marks.get_view(at) is .Some(.Some(text)) { text.clone() } else { "" } }
+
+priv fn live_status(mut d: gateway.desk.Desk, project_id: str, response_id: str, created_s: f64) -> Live needs { gateway.desk.Host } fails { gateway.respond_storage.Lost } {
+    loop {
+        let marks = gateway.respond_storage.read_many(mut d, [background_key("started", project_id, response_id), background_key("outcome", project_id, response_id)])?
+        let started = mark_at(marks, 0)
+        match judge(started, marks[1], created_s, gateway.desk.now_ms(d), d.cfg.whole_timeout_ms) {
+            .Is(live) => return live,
+            .Dead(failure) => {
+                let claimed = gateway.respond_storage.put_if_absent(mut d, background_key("outcome", project_id, response_id), failure.word(), TTL_SECONDS) catch {
+                    gateway.respond_storage.Lost { what } => {
+                        // It has only failed once the claim holds. The next read tries again.
+                        gateway.desk.tell(d, about("Failed to claim stale background response", project_id, response_id).fault("error", what))
+                        return if started.is_empty() { .Queued } else { .Running }
+                    },
+                }
+                if claimed { return .Failed(failure) }
+            },
+        }
+    }
+}
+
+/// What a cancelled or failed response was billed, undefined as long as nobody knows.
+priv fn background_usage(mut d: gateway.desk.Desk, project_id: str, response_id: str) -> gateway.value.Value needs { gateway.desk.Host } fails { gateway.respond_storage.Lost, std.json.Bad } {
+    let marks = gateway.respond_storage.read_many(mut d, [background_key("usage", project_id, response_id), background_key("started", project_id, response_id)])?
+    if marks[0] is .Some(usage) && !usage.is_empty() { return gateway.value.parse(usage)? }
+    let started = mark_at(marks, 1)
+    // A run writes its start before it sends anything.
+    if started.is_empty() { return gateway.respond_usage.zero() }
+    let beat = gateway.js.number_of(started)
+    if beat.is_finite() && gateway.desk.now_ms(d).to_f64() - beat <= SILENT_MS.to_f64() { return .Undefined }
+    gateway.desk.later(d, .ResponseUsage { project_id: project_id.clone(), response_id: response_id.clone() })
+    .Undefined
+}
+
+/// Looks in the log for what a dead run was billed, and keeps it for the next read.
+pub fn recover_usage(mut d: gateway.desk.Desk, project_id: str, response_id: str) needs { gateway.desk.Host } {
+    try {
+        let now = gateway.desk.now_ms(d)
+        if !gateway.respond_storage.put_if_absent(mut d, background_key("recovery", project_id, response_id), "$now", RECOVERY_SECONDS)? { return }
+        let doc = gateway.desk.sql(mut d, gateway.queries.BILLED_SQL, [.Text(response_id.clone()), .Text(project_id.clone()), .Int(1)])?
+        let .Some(row) = doc.root().at(0) else {
+            let why = "its run stopped without recording it and no log row was found"
+            gateway.desk.tell(d, about("Background response billed usage is unknown", project_id, response_id).text("reason", why))
+            return
+        }
+        let fields: Vec<gateway.value.Field> = []
+        for at in 0..gateway.queries.BILLED_COLUMNS.len() {
+            if row.at(at) is .Some(cell) { fields.push(gateway.value.named(gateway.queries.BILLED_COLUMNS[at].1, gateway.value.from_node(cell))) }
+        }
+        let usage = json(gateway.respond_usage.from_log_row(.Object(move fields)))
+        let _ = gateway.respond_storage.put_if_absent(mut d, background_key("usage", project_id, response_id), usage, TTL_SECONDS)?
+    } catch {
+        gateway.respond_storage.Lost { what } => gateway.desk.tell(d, about("Failed to recover background response usage", project_id, response_id).fault("error", what)),
+        _ => gateway.desk.tell(d, about("Failed to recover background response usage", project_id, response_id).fault("error", "the database does not answer")),
+    }
+}
+
+/// Claims the end of a response for a cancel. Only the first claim counts.
+pub fn claim_cancelled(mut d: gateway.desk.Desk, project_id: str, response_id: str) -> bool needs { gateway.desk.Host } fails { gateway.respond_storage.Lost } {
+    gateway.respond_storage.put_if_absent(mut d, background_key("outcome", project_id, response_id), "cancelled", TTL_SECONDS)?
+}
+
+/// Claims the end for a run. One that it has claimed already counts as well, in case the reply got lost.
+pub fn claim_run(mut d: gateway.desk.Desk, project_id: str, response_id: str, claim: str) -> bool needs { gateway.desk.Host } fails { gateway.respond_storage.Lost } {
+    if gateway.respond_storage.put_if_absent(mut d, background_key("outcome", project_id, response_id), claim, TTL_SECONDS)? { return true }
+    if outcome(mut d, project_id, response_id)? is .Some(held) { held == claim } else { false }
+}
+
+/// Who claimed the end of a response.
+pub fn outcome(mut d: gateway.desk.Desk, project_id: str, response_id: str) -> Option<str> needs { gateway.desk.Host } fails { gateway.respond_storage.Lost } {
+    gateway.respond_storage.read(mut d, background_key("outcome", project_id, response_id))?
+}
+
+/// The commands of [[outcome]] and [[beat]], for many runs in one pipeline.
+pub fn outcome_command(project_id: str, response_id: str) -> Vec<str> { ["get", background_key("outcome", project_id, response_id)] }
+
+pub fn beat_command(project_id: str, response_id: str, now_ms: i64) -> Vec<str> { ["set", background_key("started", project_id, response_id), "$now_ms", "EX", "$TTL_SECONDS"] }
+
+/// The sign of life of a run.
+pub fn beat(mut d: gateway.desk.Desk, project_id: str, response_id: str) needs { gateway.desk.Host } fails { gateway.respond_storage.Lost } {
+    let now = gateway.desk.now_ms(d)
+    gateway.respond_storage.put(mut d, background_key("started", project_id, response_id), "$now", TTL_SECONDS)?
+}
+
+/// Deletes a response again whose run ended while it was deleted.
+pub fn delete_again(mut d: gateway.desk.Desk, project_id: str, response_id: str) needs { gateway.desk.Host } fails { gateway.respond_storage.Lost } {
+    let mark = gateway.respond_storage.read(mut d, background_key("deleted", project_id, response_id))? ?? ""
+    if !mark.is_empty() { bury(mut d, project_id, response_id)? }
+}
+
+/// Keeps what a run was billed, whatever became of it.
+pub fn store_usage(mut d: gateway.desk.Desk, project_id: str, response_id: str, usage: gateway.value.Value) needs { gateway.desk.Host } fails { gateway.respond_storage.Lost } {
+    gateway.respond_storage.put(mut d, background_key("usage", project_id, response_id), json(usage), TTL_SECONDS)?
+}

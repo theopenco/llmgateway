@@ -1,0 +1,86 @@
+/// DNS. The system keeps the thread that asks for a name, for many seconds when the name server says nothing, and callers can
+/// name hosts whose servers do just that. So the names they choose have threads of their own, and one domain never has more
+/// than a few of those.
+namespace gateway.desk
+
+/// Threads for names that callers have chosen, and how many of them ask for names of one domain at the same time.
+priv const STRANGE_LANES: u64 = 64
+priv const MOST_PER_SITE: u64 = 8
+
+/// The names callers have chosen: the domain of each that is being asked for, and those that wait for others of their domain.
+priv struct Strangers {
+    asked: Vec<str> = [],
+    waiting: Vec<(str, gateway.pg_lane.Lookup)> = [],
+}
+
+/// Has the address of a host looked up. The answer comes to the mailbox `lookup` names.
+pub fn World.ask_address(w: World, move lookup: gateway.pg_lane.Lookup) {
+    let _ = if lookup.is_strange { w.strange_names.send(move lookup) } else { w.names.send(move lookup) }
+}
+
+/// Looks up what callers have named until the queue closes.
+priv fn look_up_strangers(w: World) needs { std.sys.Dns } {
+    loop {
+        let lookup: gateway.pg_lane.Lookup = w.strange_names.recv() catch { std.sync.ChannelClosed {} => return }
+        let site = site_of(lookup.host)
+        let turn = w.common.with { mut c => c.strangers.begin(site, lookup) }
+        while turn is .Some(mine) {
+            gateway.pg_lane.answer_address(mine, w.boxes)
+            turn = w.common.with { mut c => c.strangers.next(site) }
+        }
+    }
+}
+
+/// The lookup, if it may start now. Otherwise [[Strangers.next]] hands it out later.
+priv fn Strangers.begin(mut s: Strangers, site: str, lookup: gateway.pg_lane.Lookup) -> Option<gateway.pg_lane.Lookup> {
+    let running: u64 = 0
+    for other in s.asked { if other == site { running += 1 } }
+    if running >= MOST_PER_SITE {
+        s.waiting.push((site.clone(), lookup.clone()))
+        return .None
+    }
+    s.asked.push(site.clone())
+    .Some(lookup.clone())
+}
+
+/// One lookup of a domain is done: the next one of the same domain takes its place.
+priv fn Strangers.next(mut s: Strangers, site: str) -> Option<gateway.pg_lane.Lookup> {
+    if s.waiting.find_index({ other => other.0 == site }) is .Some(at) {
+        let next = s.waiting[at].1.clone()
+        let _ = try s.waiting.remove(at)
+        return .Some(next)
+    }
+    if s.asked.find_index({ other => other == site }) is .Some(at) { let _ = try s.asked.remove(at) }
+    .None
+}
+
+/// The domain somebody has registered, as far as a name tells: its last two labels, or three below one like `co.uk`.
+priv fn site_of(host: str) -> str {
+    let labels: Vec<str> = []
+    for label in std.text.ascii_lower_str(host).split(".") { if !label.is_empty() { labels.push(label.clone()) } }
+    let n = labels.len()
+    if n <= 2 { return std.text.join(labels, ".") }
+    let is_shared = labels[n - 1].len() == 2 && ["ac", "co", "com", "edu", "gov", "net", "org"].any({ known => known == labels[n - 2] })
+    let site = "${labels[n - 2]}.${labels[n - 1]}"
+    if is_shared { "${labels[n - 3]}.$site" } else { site }
+}
+
+priv fn strange(host: str) -> gateway.pg_lane.Lookup { gateway.pg_lane.Lookup { reactor: 0, origin: 0, host: host.clone(), port: 443, is_strange: true } }
+
+test "names of one domain wait for each other and for nobody else" {
+    let s = Strangers {}
+    for i in 0..MOST_PER_SITE { assert s.begin("silent.example", strange("a$i.silent.example")).is_some() }
+    assert s.begin("silent.example", strange("last.silent.example")).is_none()
+    assert s.begin("other.example", strange("other.example")).is_some()
+    let next = s.next("silent.example")
+    assert if next is .Some(lookup) { lookup.host == "last.silent.example" } else { false }
+    for _i in 0..MOST_PER_SITE { assert s.next("silent.example").is_none() }
+    assert s.next("other.example").is_none()
+    assert s.asked.is_empty() && s.waiting.is_empty()
+}
+
+test "a domain is what its owner has registered" {
+    for (host, site) in [("a.b.example.com", "example.com"), ("Example.COM.", "example.com"), ("a.b.example.co.uk", "example.co.uk"), ("co.uk", "co.uk"), ("host", "host"), ("a.b.io", "b.io")] {
+        std.test.assert_eq(host, site_of(host), site)
+    }
+}

@@ -21,7 +21,7 @@ const { values } = parseArgs({
 	},
 });
 const { WT, BLOOD_BIN, BENCH_ROOT } = process.env;
-const [REDIS, UPSTREAM, FALLBACK, GATEWAY] = [14290, 14291, 14292, 14293];
+const [REDIS, UPSTREAM, METRICS, GATEWAY] = [14290, 14291, 14292, 14293];
 const dir = `${BENCH_ROOT}/chaos/run`;
 rmSync(dir, { recursive: true, force: true });
 mkdirSync(dir, { recursive: true });
@@ -60,8 +60,9 @@ const videoOf = (tenant) => `bench-video-${String(tenant).padStart(5, "0")}`;
 function compare(questions, answers) {
 	let last = 0;
 	for (const name of answers.match(NAME) ?? []) {
-		const at = questions.indexOf(name);
-		if (at < last) {
+		// A video may have been asked for twice.
+		const at = questions.indexOf(name, last);
+		if (at < 0) {
 			mixedUp.push(`${name} in an answer to ${questions.join(", ")}`);
 			return;
 		}
@@ -370,14 +371,14 @@ net
 					bytes = Buffer.concat([headText("connection: close\r\n"), text]);
 					then = "close";
 				}
+				// Both gateways would wait for the rest of a video for 25 minutes, here and below.
 				if (isBroken && isVideo) {
-					// Both gateways would wait for the rest of a video for 25 minutes.
 					then = "close";
 				}
 			}
 			if (chance(0.06)) {
 				bytes = bytes.subarray(0, int(bytes.length + 1));
-				then = pick(["close", "reset", "hang"]);
+				then = pick(isVideo ? ["close", "reset"] : ["close", "reset", "hang"]);
 			}
 			await dribble(socket, bytes);
 			if (chance(0.02) && then === "keep") {
@@ -407,42 +408,6 @@ net
 	})
 	.listen(UPSTREAM, "127.0.0.1");
 
-// Stands in for the TypeScript gateway
-http
-	.createServer((req, res) => {
-		let question = "";
-		req.on("data", (data) => (question += data));
-		req.on("end", async () => {
-			count("fallback served");
-			if (chance(0.1)) {
-				await sleep(int(40));
-			}
-			if (chance(0.03)) {
-				return req.socket.destroy();
-			}
-			res.writeHead(pick([200, 200, 400, 429]), {
-				"content-type": "application/json",
-				"x-fallback": "1",
-				...(chance(0.4) && { connection: "close" }),
-			});
-			const tenant = /\/bench-video-(\d+)\//.exec(req.url)?.[1];
-			res.write(
-				` ${tenant ? `<q${VIDEO_NAMES + Number(tenant)}>` : nameIn(question)}`,
-			);
-			for (let i = int(4); i > 0; i--) {
-				res.write("x".repeat(int(60_000)));
-				if (chance(0.3)) {
-					await sleep(int(10));
-				}
-			}
-			if (chance(0.03)) {
-				return res.socket?.destroy();
-			}
-			res.end("{}");
-		});
-	})
-	.listen(FALLBACK, "127.0.0.1");
-
 await sleep(400);
 const gateway = start(
 	BLOOD_BIN,
@@ -450,12 +415,13 @@ const gateway = start(
 	{
 		GATEWAY_PORT: String(GATEWAY),
 		REDIS_PORT: String(REDIS),
-		GATEWAY_FALLBACK_URL: `http://127.0.0.1:${FALLBACK}`,
+		METRICS_PORT: String(METRICS),
 		LLM_OPENAI_BASE_URL: `http://127.0.0.1:${UPSTREAM}`,
 		LLM_GOOGLE_AI_STUDIO_API_KEY: "bench-google",
 		LLM_GOOGLE_AI_STUDIO_BASE_URL: `http://127.0.0.1:${UPSTREAM}`,
-		GATEWAY_CATALOGUE: `${WT}/apps/gateway-blood/catalogue.json`,
-		GATEWAY_DEBUG_PATH: "1",
+		GATEWAY_CATALOGUE:
+			process.env.GATEWAY_CATALOGUE ??
+			`${WT}/apps/gateway-blood/catalogue.json`,
 		GATEWAY_REACTORS: values.reactors,
 		AI_STREAMING_TIMEOUT_MS: "4000",
 		AI_TIMEOUT_MS: "4000",
@@ -554,11 +520,9 @@ async function client() {
 		const closed = new Promise((done) => socket.once("close", done));
 		socket.on("data", (data) => {
 			answers += data.toString("latin1");
-			if (data.includes("x-gateway-path: blood")) {
-				count("served natively");
-			}
-			if (data.includes("x-gateway-path: deferred")) {
-				count("deferred");
+			const status = /^HTTP\/1\.1 (\d+)/.exec(data.toString("latin1"))?.[1];
+			if (status) {
+				count(`answered ${status}`);
 			}
 		});
 		const requests = chance(0.15) ? 1 + int(4) : 1;

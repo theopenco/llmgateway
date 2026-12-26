@@ -1,0 +1,285 @@
+/// What the process counts for Prometheus: the metrics of `packages/instrumentation/src/metrics.ts` that the gateway fills,
+/// printed as `prom-client` prints them. Reactors and threads tell the [[Registry]] of the process what happened; only
+/// whoever looks at the numbers pays for their text.
+namespace gateway.metrics
+
+/// Something to count. A reactor collects these during a turn and hands them over at its end.
+pub enum Event {
+    /// A request has its row in the log.
+    Chat(Chat),
+    /// `by` more of a counter. Of a metric with several labels the values are put together by [[all_of]].
+    More { name: Name, values: str, by: f64 },
+}
+
+priv const BETWEEN: str = "\u{1f}"
+
+/// The values of several labels, in their order.
+pub fn all_of(values: [view str]) -> str {
+    let out: str = ""
+    for i in 0..values.len() {
+        if i > 0 { out.push(BETWEEN) }
+        out.push(values[i])
+    }
+    out
+}
+
+/// What `recordChatCompletionMetrics` is given.
+pub struct Chat {
+    pub model: str,
+    pub provider: str,
+    pub finish_reason: Option<str>,
+    /// What that means, see [[gateway.log_entry.unified_finish_reason]].
+    pub unified: str,
+    pub streamed: bool,
+    pub duration_ms: f64,
+    pub first_token_ms: Option<f64> = .None,
+    pub input: f64 = 0.0,
+    pub output: f64 = 0.0,
+    pub reasoning: f64 = 0.0,
+    pub cached: f64 = 0.0,
+}
+
+/// The metrics in the order TypeScript registers them.
+@derive(Copy, Eq)
+pub enum Name {
+    Chats, Duration, FirstToken, Errors, FinishReasons, Tokens, Inflight, KeySelections, DegradedSelections, ModerationCache, SkippedChecks,
+    Shed, Holds, HoldReleases, HoldsExpired, HoldsActive, NoClientIp, Images, Videos, ImageRows, ImageQueue, Connections, WaitingQueries, MostConnections,
+    ConnectionShare,
+}
+
+priv const ALL: [Name; 25] = [
+    Name.Chats, Name.Duration, Name.FirstToken, Name.Errors, Name.FinishReasons, Name.Tokens, Name.Inflight, Name.KeySelections, Name.DegradedSelections, Name.ModerationCache,
+    Name.SkippedChecks, Name.Shed, Name.Holds, Name.HoldReleases, Name.HoldsExpired, Name.HoldsActive, Name.NoClientIp, Name.Images, Name.Videos, Name.ImageRows, Name.ImageQueue,
+    Name.Connections, Name.WaitingQueries, Name.MostConnections, Name.ConnectionShare,
+]
+
+@derive(Copy, Eq)
+priv enum Kind { Counter, Gauge, Histogram }
+
+priv struct Family {
+    name: str,
+    help: str,
+    kind: Kind,
+    labels: Vec<str>,
+    /// The upper ends of the buckets of a histogram.
+    bounds: Vec<f64>,
+    series: Vec<Series> = [],
+    places: Map<str, u64> = Map.new<str, u64>(),
+}
+
+/// The numbers for one combination of values, see [[all_of]], with its labels as they are printed.
+priv struct Series {
+    labels: str,
+    /// Of a histogram the sum.
+    value: f64 = 0.0,
+    counts: Vec<u64> = [],
+    all: u64 = 0,
+}
+
+pub struct Registry { priv families: Vec<Family> }
+
+priv const SECONDS: [f64; 11] = [0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0]
+priv const FIRST_MS: [f64; 8] = [50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10000.0]
+priv const TOKENS: [f64; 9] = [10.0, 50.0, 100.0, 500.0, 1000.0, 5000.0, 10000.0, 50000.0, 100000.0]
+
+priv fn family(name: Name) -> Family {
+    match name {
+        .Chats => counter("chat_completions_total", "Total number of chat completion requests", ["model", "provider", "finish_reason", "streaming"]),
+        .Duration => histogram("chat_completion_duration_seconds", "Duration of chat completion requests in seconds", ["model", "provider", "streaming"], SECONDS),
+        .FirstToken => histogram("chat_completion_ttft_ms", "Time to first token for streaming chat completion requests in milliseconds", ["model", "provider"], FIRST_MS),
+        .Errors => counter("chat_completion_errors_total", "Total number of chat completion errors", ["model", "provider", "error_type"]),
+        .FinishReasons => counter("chat_completion_finish_reason_total", "Total number of chat completions by finish reason", ["model", "provider", "finish_reason"]),
+        .Tokens => histogram("chat_completion_tokens", "Token usage for chat completion requests", ["model", "provider", "token_type"], TOKENS),
+        .Inflight => gauge("gateway_inflight_requests", "Number of inference requests currently in flight on this gateway pod"),
+        .KeySelections => counter("managed_key_selections_total", "Managed credential selections by strategy and initial or retry attempt", ["strategy", "attempt"]),
+        .DegradedSelections => counter("managed_key_selection_degraded_total", "Round-robin selections degraded to ordered keys after cursor errors", []),
+        .ModerationCache => counter("content_filter_moderation_cache_total", "Moderation text chunks by cache result (hit, miss, error)", ["result"]),
+        .SkippedChecks => counter("content_filter_checks_skipped_total", "Content checks skipped for lack of a credential, by organization kind", ["classifier", "check", "organization_kind"]),
+        .Shed => counter("gateway_requests_shed_total", "Total number of requests shed due to an in-flight concurrency cap", ["scope"]),
+        .Holds => counter("gateway_spend_holds_total", "In-flight spend hold reservations by result and limiting headroom", ["result", "reason"]),
+        .HoldReleases => counter("gateway_spend_hold_releases_total", "In-flight spend hold releases by result", ["result"]),
+        .HoldsExpired => counter("gateway_spend_holds_expired_total", "In-flight spend holds pruned after their lease expired", []),
+        .HoldsActive => gauge("gateway_spend_holds_active", "In-flight spend holds this pod currently keeps alive"),
+        .NoClientIp => counter("client_ip_missing_total", "Total number of requests with no resolvable client IP", ["service"]),
+        .Images => counter("image_hash_images_total", "Images recorded for the image hash store, by outcome", ["outcome"]),
+        .Videos => counter("video_hash_videos_total", "Videos recorded for the video hash store, by outcome", ["outcome"]),
+        .ImageRows => counter("image_hash_rows_total", "Image hash store rows by write result", ["result"]),
+        .ImageQueue => gauge("image_hash_queue_depth", "Requests waiting to be hashed for the image hash store"),
+        .Connections => Family { name: "db_pool_connections", help: "Connections in the database pool by state (total, idle, active)", kind: .Gauge, labels: ["state"], bounds: [] },
+        .WaitingQueries => gauge("db_pool_waiting_clients", "Queries waiting for a free database pool connection"),
+        .MostConnections => gauge("db_pool_max_connections", "Configured database pool size"),
+        .ConnectionShare => gauge("db_pool_utilization_ratio", "Active database pool connections divided by the pool size"),
+    }
+}
+
+priv fn counter(name: str, help: str, labels: Vec<str>) -> Family { plain(Family { name: name.clone(), help: help.clone(), kind: .Counter, labels: labels.clone(), bounds: [] }) }
+
+priv fn gauge(name: str, help: str) -> Family { plain(Family { name: name.clone(), help: help.clone(), kind: .Gauge, labels: [], bounds: [] }) }
+
+priv fn histogram(name: str, help: str, labels: Vec<str>, bounds: [f64]) -> Family { Family { name: name.clone(), help: help.clone(), kind: .Histogram, labels: labels.clone(), bounds: bounds.to_vec() } }
+
+/// One without labels is there from the start.
+priv fn plain(move f: Family) -> Family {
+    let f = f
+    if f.labels.is_empty() { let _ = place(mut f, "") }
+    f
+}
+
+/// Where the numbers for these values are.
+priv fn place(mut f: Family, values: str) -> u64 {
+    if f.places.lookup_str(values) is .Some(at) { return at }
+    let out = std.bytes.Bytes.with_capacity(96)
+    let i: u64 = 0
+    for value in values.split(BETWEEN) {
+        if i >= f.labels.len() { break }
+        if i > 0 { out.push_byte(',') }
+        push_label(mut out, f.labels[i], value)
+        i += 1
+    }
+    let at = f.series.len()
+    let counts: Vec<u64> = []
+    for _bound in f.bounds { counts.push(0) }
+    f.series.push(Series { labels: out.into_str_lossy(), counts })
+    f.places.insert(values.clone(), at)
+    at
+}
+
+priv fn push_label(mut out: std.bytes.Bytes, name: str, value: str) {
+    out.push_str(name)
+    out.push_str("=\"")
+    for b in std.bytes.of_str(value) {
+        match b {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '"' => out.push_str("\\\""),
+            _ => out.push_byte(b),
+        }
+    }
+    out.push_byte('"')
+}
+
+pub fn Registry.new() -> Registry {
+    let families: Vec<Family> = []
+    for name in ALL { families.push(family(name)) }
+    Registry { families }
+}
+
+priv fn index(name: Name) -> u64 {
+    for i in 0..ALL.len() { if ALL[i] == name { return i } }
+    0
+}
+
+pub fn Registry.take(mut m: Registry, event: Event) {
+    match event {
+        .Chat(chat) => m.chat(chat),
+        .More { name, values, by } => m.add(name, values, by),
+    }
+}
+
+/// Counts `by` more.
+pub fn Registry.add(mut m: Registry, name: Name, values: str = "", by: f64 = 1.0) {
+    let i = index(name)
+    let at = place(mut m.families[i], values)
+    m.families[i].series[at].value += by
+}
+
+/// Notes how much there is of something now.
+pub fn Registry.set(mut m: Registry, name: Name, value: f64, values: str = "") {
+    let i = index(name)
+    let at = place(mut m.families[i], values)
+    m.families[i].series[at].value = value
+}
+
+/// Adds a value to a histogram.
+pub fn Registry.observe(mut m: Registry, name: Name, values: str, value: f64) {
+    let i = index(name)
+    let at = place(mut m.families[i], values)
+    m.families[i].series[at].value += value
+    m.families[i].series[at].all += 1
+    for b in 0..m.families[i].bounds.len() {
+        if value <= m.families[i].bounds[b] {
+            m.families[i].series[at].counts[b] += 1
+            break
+        }
+    }
+}
+
+/// `recordChatCompletionMetrics`, called as `insertLog` calls it.
+pub fn Registry.chat(mut m: Registry, c: Chat) {
+    let model: view str = if c.model.is_empty() { "unknown" } else { c.model }
+    let provider: view str = if c.provider.is_empty() { "unknown" } else { c.provider }
+    let streaming: view str = if c.streamed { "true" } else { "false" }
+    let who = "$model$BETWEEN$provider"
+    m.add(.Chats, "$who$BETWEEN${c.finish_reason ?? "unknown"}$BETWEEN$streaming")
+    // One that a content filter blocked never reached the provider.
+    if (c.finish_reason ?? "") != "llmgateway_content_filter" { m.observe(.Duration, "$who$BETWEEN$streaming", c.duration_ms / 1000.0) }
+    if c.streamed && c.first_token_ms is .Some(ms) && ms > 0.0 { m.observe(.FirstToken, who, ms) }
+    if c.finish_reason is .Some(reason) && !reason.is_empty() { m.add(.FinishReasons, "$who$BETWEEN$reason") }
+    if c.unified is "client_error" | "gateway_error" | "upstream_error" | "content_filter" | "canceled" { m.add(.Errors, "$who$BETWEEN${c.unified}") }
+    for (kind, n) in [("input", c.input), ("output", c.output), ("reasoning", c.reasoning), ("cached", c.cached)] {
+        if n > 0.0 { m.observe(.Tokens, "$who$BETWEEN$kind", n) }
+    }
+}
+
+/// The connections to Postgres: how many there are, how many of them run a query, and how many queries wait for one.
+@derive(Copy)
+pub struct Pool {
+    pub open: u64,
+    pub busy: u64,
+    pub waiting: u64,
+    pub most: u64,
+}
+
+pub fn note_pool(mut m: Registry, pool: Pool) {
+    let busy = std.num.min(pool.busy, pool.open)
+    m.set(.Connections, pool.open.to_f64(), "total")
+    m.set(.Connections, (pool.open - busy).to_f64(), "idle")
+    m.set(.Connections, busy.to_f64(), "active")
+    m.set(.WaitingQueries, pool.waiting.to_f64())
+    m.set(.MostConnections, pool.most.to_f64())
+    m.set(.ConnectionShare, if pool.most > 0 { busy.to_f64() / pool.most.to_f64() } else { 0.0 })
+}
+
+pub const CONTENT_TYPE: str = "text/plain; version=0.0.4; charset=utf-8"
+
+/// The label every number has unless it has one of that name itself.
+priv const SERVICE: str = "service=\"llmgateway-gateway\""
+
+/// Everything as Prometheus reads it.
+pub fn Registry.text(m: Registry) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(65_536)
+    for i in 0..m.families.len() {
+        let f = m.families[i]
+        if i > 0 { out.push_str("\n\n") }
+        out.push_str("# HELP ${f.name} ${f.help}\n# TYPE ${f.name} ${if f.kind is .Counter { "counter" } else if f.kind is .Gauge { "gauge" } else { "histogram" }}")
+        for s in f.series { if f.kind is .Histogram { push_histogram(mut out, f, s) } else { push_line(mut out, f.name, own_labels(f, s), s.value) } }
+    }
+    out.push_byte('\n')
+    out
+}
+
+priv fn own_labels(f: Family, s: Series) -> str {
+    if s.labels.is_empty() { return SERVICE.clone() }
+    if f.labels.contains("service") { s.labels.clone() } else { "${s.labels},$SERVICE" }
+}
+
+priv fn push_histogram(mut out: std.bytes.Bytes, f: Family, s: Series) {
+    let shared: str = if s.labels.is_empty() { "" } else { ",${s.labels}" }
+    let total: u64 = 0
+    for b in 0..f.bounds.len() {
+        total += s.counts[b]
+        let bound = std.bytes.Bytes.new()
+        gateway.js.push_number(mut bound, f.bounds[b])
+        push_line(mut out, "${f.name}_bucket", "le=\"${bound.into_str_lossy()}\",$SERVICE$shared", total.to_f64())
+    }
+    push_line(mut out, "${f.name}_bucket", "le=\"+Inf\",$SERVICE$shared", s.all.to_f64())
+    push_line(mut out, "${f.name}_sum", "$SERVICE$shared", s.value)
+    push_line(mut out, "${f.name}_count", "$SERVICE$shared", s.all.to_f64())
+}
+
+priv fn push_line(mut out: std.bytes.Bytes, name: str, labels: str, value: f64) {
+    out.push_str("\n$name{")
+    out.push_str(labels)
+    out.push_str("} ")
+    gateway.js.push_number(mut out, value)
+}

@@ -301,10 +301,6 @@ write("bodies", {
 	modes: cases.modes,
 	requests,
 	cached,
-	refused: cases.refused.map(([name, body]) => ({
-		name,
-		body: JSON.stringify({ model: "m", ...body }),
-	})),
 	definitions,
 	schemas,
 });

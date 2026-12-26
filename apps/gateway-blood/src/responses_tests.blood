@@ -83,15 +83,14 @@ test "bodies are TypeScript's byte for byte" {
                 continue
             }
             let .Some(upstream) = gateway.completion_tests.optional_text(case, "upstream") else {
-                // Nothing was sent: the request is refused, here or by TypeScript.
-                std.test.assert_eq("$name: taken", gateway.responses.takes(req, route), false)
+                // Nothing was sent: the request is refused.
                 if gateway.responses.refusal(req, route) is .Some(message) {
                     refusals += 1
                     gateway.completion_tests.check_same("$name: refusal", message, gateway.completion_tests.text(case, "error"))
                 }
                 continue
             }
-            std.test.assert_eq("$name: taken", gateway.responses.takes(req, route), true)
+            std.test.assert_eq("$name: refused", gateway.responses.refusal(req, route), Option<str>.None)
             let sent = std.json.Doc.parse(upstream)?
             let out = std.bytes.Bytes.new()
             gateway.responses.push_body(mut out, req, route, outgoing(req, sent.root(), "auto"))
@@ -306,10 +305,10 @@ priv fn replay(case: std.json.DocNode, route: gateway.types.Route, estimate: u64
     if !(progress is .Done) {
         let reported: Option<gateway.retry.Failed> = std.mem.take(mut s.rejection)
         if reported is .Some(failed) {
-            let who = gateway.failure.Who { provider: route.provider_id.clone(), requested_model: route.label.clone(), model: route.model.id.clone() }
+            let who = gateway.failure.Who { platform: true, provider: route.provider_id.clone(), requested_model: route.label.clone(), model: route.model.id.clone() }
             gateway.failure.push_reported(mut s, mut out, failed, who)
         } else {
-            gateway.stream.push_failure(mut s, mut out)
+            gateway.stream.push_failure(mut s, mut out, false, true)
         }
         gateway.completion_tests.check_same(name, out, client)
         return

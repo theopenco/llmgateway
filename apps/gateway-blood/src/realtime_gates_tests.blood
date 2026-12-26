@@ -1,0 +1,205 @@
+/// Checks what surrounds a realtime session against testdata/realtime-gates.json, which `golden/realtime/gates.mjs` records.
+namespace gateway.realtime_gates_tests
+
+priv struct Missing { what: str }
+
+priv fn field(node: std.json.DocNode, key: str) -> std.json.DocNode from { node } fails { Missing } {
+    let .Some(found) = node.get(key) else { fail Missing { what: key.clone() } }
+    found
+}
+
+priv fn maybe(node: std.json.DocNode, key: str) -> Option<str> { if node.get(key) is .Some(value) { value.as_str() } else { .None } }
+
+priv fn golden() -> std.json.Doc needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    let doc = std.json.Doc.new()
+    doc.parse_bytes_into(std.sys.Fs.read("testdata/realtime-gates.json")?)?
+    doc
+}
+
+/// Counts the cases and keeps the first that differs.
+priv struct Tally {
+    seen: u64 = 0
+    wrong: u64 = 0
+    first: str = ""
+}
+
+priv fn Tally.check(mut t: Tally, got: str, want: str, what: str) {
+    t.seen += 1
+    if got == want { return }
+    if t.wrong == 0 { t.first = "$what\n got: $got\nwant: $want" }
+    t.wrong += 1
+}
+
+priv fn credential(about: std.json.DocNode) -> gateway.credentials.Credential {
+    let variant: gateway.credentials.Variant = if (maybe(about, "variant") ?? "") == "enterprise" { .Enterprise } else { .Default }
+    let index = if about.get("position") is .Some(at) { at.as_u64() ?? 0 } else { 0 }
+    let found = gateway.credentials.Credential { key: "key-1", index, variant }
+    for (name, kind) in [("own", gateway.credentials.Kind.Own), ("managed", gateway.credentials.Kind.Managed)] {
+        let .Some(row) = about.get(name) else { continue }
+        found.kind = kind
+        found.base_url = maybe(row, "baseUrl")
+        if row.get("options") is .Some(options) { found.options = gateway.credentials.entries(options) }
+        if row.get("config") is .Some(config) { found.config = gateway.credentials.entries(config) }
+    }
+    found
+}
+
+priv fn shown(url: str, headers: Vec<(str, str)>) -> str {
+    let out = url.clone()
+    for (name, value) in headers { out.push("\n$name: $value") }
+    out
+}
+
+/// What the session gets to see: where it goes, or why not. A URL no parser takes is a failure without a code.
+priv fn opened(about: gateway.realtime.About, access: gateway.realtime_target.Access, provider: gateway.types.Provider, e: gateway.credentials.Environment, query: str) -> str {
+    let target = gateway.realtime_target.resolve(about, access, .Some(provider), e, query) catch {
+        gateway.auth.Refusal { status, code, message, .. } => return "$status ${code ?? ""} $message",
+        gateway.calls.Misconfigured { .. } => return "broken",
+    }
+    if target.is_guarded && !gateway.realtime_target.is_safe(target) {
+        let refusal = gateway.realtime_target.unsafe_url()
+        return "${refusal.status} ${refusal.code ?? ""} ${refusal.message}"
+    }
+    if !gateway.url.can_parse(target.url) { return "broken" }
+    shown(target.url, target.headers)
+}
+
+test "a session goes where TypeScript sends it" {
+    provide { std.sys.Host } {
+        let doc = golden()?
+        let entries = gateway.realtime_catalog.parse(field(doc.root(), "realtime")?)?
+        let providers: Map<str, gateway.types.Provider> = Map.new()
+        let list = field(doc.root(), "providers")?
+        let nodes = list.elems()
+        while nodes.next(list) is .Some(node) {
+            let id = maybe(node, "id") ?? ""
+            providers.insert(id.clone(), gateway.types.Provider {
+                id, name: "", credentials: .Some(gateway.endpoint.parse_access(field(node, "credentials")?)?), call: gateway.calls.parse(field(node, "call")?)?,
+            })
+        }
+        let tally = Tally {}
+        let cases = field(doc.root(), "targets")?
+        let items = cases.elems()
+        while items.next(cases) is .Some(case) {
+            let node = field(case, "about")?
+            let own = entries.get(field(node, "index")?.as_u64() ?? 0)?
+            let key = credential(node)
+            let kind = maybe(node, "kind") ?? ""
+            let about = gateway.realtime.About {
+                id: "", token: "", requested_model: "", organization_id: "", project_id: "", project_mode: "", api_key_id: "",
+                kind: if kind == "live" { .Live } else if kind == "transcription" { .Transcription } else { .Realtime },
+                uses_credits: !(key.kind is .Own),
+                provider_model: gateway.realtime_target.provider_model(own, key),
+                provider_request_id: maybe(node, "requestId"),
+                own: own.clone(),
+            }
+            let e = gateway.credentials.Environment.new()
+            for (name, value) in gateway.credentials.entries(field(node, "environment")?) { e.add(name, value) }
+            let access = gateway.realtime_target.Access { credential: key, safety_identifier: maybe(node, "safetyIdentifier") }
+            let .Some(provider) = providers.get_view(own.provider_id) else { fail Missing { what: own.provider_id.clone() } }
+            let got = opened(about, access, provider, e, maybe(node, "query") ?? "")
+            let want = "broken"
+            if case.get("opened") is .Some(target) {
+                let headers: Vec<(str, str)> = []
+                let rows = field(target, "headers")?
+                let each = rows.elems()
+                while each.next(rows) is .Some(line) { if line.at(0) is .Some(name) && line.at(1) is .Some(value) { headers.push((name.as_str() ?? "", value.as_str() ?? "")) } }
+                want = shown(maybe(target, "url") ?? "", headers)
+            } else if case.get("refused") is .Some(refused) && maybe(refused, "code") is .Some(code) && refused.get("status") is .Some(status) {
+                want = "${status.as_u64() ?? 0} $code ${maybe(refused, "message") ?? ""}"
+            }
+            tally.check(got, want, std.text.from_utf8_lossy(node.raw_bytes()))
+        }
+        std.test.assert_eq("targets", tally.first, "")
+        assert tally.seen > 600
+    }
+}
+
+test "records of client secrets are read and written as TypeScript does" {
+    provide { std.sys.Host } {
+        let doc = golden()?
+        let tally = Tally {}
+        let cases = field(doc.root(), "records")?
+        let items = cases.elems()
+        while items.next(cases) is .Some(case) {
+            let raw = maybe(case, "raw") ?? ""
+            let got: str = "null"
+            if gateway.realtime_secrets.parse(raw) is .Some(record) { got = record.to_json().into_str_lossy() }
+            let want = gateway.value.to_json(gateway.value.from_node(field(case, "parsed")?)).into_str_lossy()
+            tally.check(got, want, raw)
+        }
+        let lifetimes = field(doc.root(), "lifetimes")?
+        let spans = lifetimes.elems()
+        while spans.next(lifetimes) is .Some(span) {
+            let asked: Option<f64> = if span.at(0) is .Some(node) { node.as_f64() } else { .None }
+            let want = if span.at(1) is .Some(node) { node.as_u64() ?? 0 } else { 0 }
+            tally.check("${gateway.realtime_secrets.lifetime(asked)}", "$want", "a lifetime")
+        }
+        let keys = field(doc.root(), "keys")?
+        let pairs = keys.elems()
+        while pairs.next(keys) is .Some(pair) {
+            if pair.at(0) is .Some(secret) && pair.at(1) is .Some(key) { tally.check(gateway.realtime_secrets.redis_key(secret.as_str() ?? ""), key.as_str() ?? "", "a key") }
+        }
+        std.test.assert_eq("records", tally.first, "")
+        assert tally.seen > 120
+    }
+}
+
+test "bodies for client secrets are refused in TypeScript's words" {
+    provide { std.sys.Host } {
+        let doc = golden()?
+        let tally = Tally {}
+        let cases = field(doc.root(), "bodies")?
+        let items = cases.elems()
+        while items.next(cases) is .Some(case) {
+            let raw = if case.at(0) is .Some(node) { node.as_str() ?? "" } else { "" }
+            let want = if case.at(1) is .Some(node) { node.as_str() ?? "fine" } else { "" }
+            let parsed = gateway.realtime_mint.read(gateway.value.parse(raw)?)
+            let got = match parsed {
+                .Ok(_) => "fine",
+                .Err(message) => message.clone(),
+            }
+            tally.check(got, want, raw)
+        }
+        std.test.assert_eq("bodies", tally.first, "")
+        assert tally.seen > 180
+    }
+}
+
+test "the address of an upgrade is read like a URL" {
+    for (target, want) in [
+        ("/v1/realtime?model=a#b", "http://localhost/v1/realtime?model=a#b"), ("//host/v1/realtime", "http://host/v1/realtime"),
+        ("/\\host/v1/../x", "http://host/x"), ("http://other/v1/realtime?a", "http://other/v1/realtime?a"), ("*", "http://localhost/*"), ("", "http://localhost/"),
+    ] {
+        let url = gateway.realtime_door.url_of(target)
+        assert if url is .Some(found) { found.href() == want } else { false }
+    }
+    assert gateway.realtime_door.url_of("//").is_none()
+}
+
+test "a client secret is the first subprotocol that carries one" {
+    assert gateway.realtime_door.secret_in("realtime, openai-insecure-api-key.ek_1,llmgateway-insecure-api-key.ek_2") == .Some("ek_1")
+    assert gateway.realtime_door.secret_in(" llmgateway-insecure-api-key. , openai-insecure-api-key.ek_1") == .Some("")
+    assert gateway.realtime_door.secret_in("realtime,openai-beta").is_none()
+}
+
+test "settings are read as JavaScript reads numbers" {
+    let none = gateway.realtime_settings.settings { _name => .None }
+    assert none.most_per_organization == 20.0 && none.limits.max_session_ms == 3_600_000 && none.limits.max_spend == "10" && none.guards_addresses
+    assert !none.refuses() && !none.mints()
+    let odd = gateway.realtime_settings.settings { name =>
+        match name {
+            "REALTIME_MAX_SESSIONS_PER_ORG" => .Some("1e1"),
+            "REALTIME_MAX_SESSIONS_PER_KEY" => .Some("no"),
+            "REALTIME_MAX_SESSION_SECONDS" => .Some(" 0.5 "),
+            "REALTIME_PING_INTERVAL_MS" => .Some("0"),
+            "REALTIME_MAX_BUFFERED_BYTES" => .Some("-5"),
+            "REALTIME_ENABLED" => .Some(""),
+            "ALLOW_INSECURE_PROVIDER_URLS" => .Some("true"),
+            _ => .None,
+        }
+    }
+    assert odd.most_per_organization == 10.0 && odd.most_per_key == 10.0 && odd.limits.max_session_ms == 500
+    assert odd.limits.ping_ms == 15_000 && odd.limits.max_buffered == 0 && !odd.guards_addresses
+    assert !odd.refuses() && odd.mints()
+}

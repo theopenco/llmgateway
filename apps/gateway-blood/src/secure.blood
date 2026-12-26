@@ -1,11 +1,11 @@
-/// TLS for links to providers. A session is linear and links live in a growable table, so each
-/// session sits in a typed `std.hot` box and its link keeps the handle. A session owns its socket.
+/// TLS for links to providers. Links live in a growable table, so each session sits in a typed `std.hot` box and its link
+/// keeps the handle. A session owns its socket. What is said on it is [[gateway.tls_client]]'s.
 namespace gateway.secure
 
 priv enum Session {
-    Shaking { hs: tls.io.Handshake },
+    Shaking { fd: i32, conn: gateway.tls_client.Conn, roots: std.sync.Shared<tls.TrustStore> },
     /// `cut`: the peer closed its connection without saying goodbye first.
-    Open { stream: tls.io.Stream, cut: bool },
+    Open { fd: i32, conn: gateway.tls_client.Conn, cut: bool },
 }
 
 priv const KEY: std.hot.BoxKey<Session> = std.hot.box_key<Session>();
@@ -14,16 +14,14 @@ priv const KEY: std.hot.BoxKey<Session> = std.hot.box_key<Session>();
 pub const PLAIN: u64 = 0
 
 /// Where a handshake stands.
-@derive(Copy, Eq)
+@derive(Eq)
 pub enum Progress {
     Waiting,
     /// Waiting for the socket to take what is left of our side.
     Sending,
     Open,
-    /// The session is gone and its socket is closed.
-    Failed,
-    /// The same, because the server's certificate is not to be trusted.
-    Untrusted,
+    /// The session is gone and its socket is closed. `words` is what Node.js would say of it, if that is more than the cause.
+    Failed { cause: gateway.failure.Cause, words: str },
 }
 
 priv const TRUST: std.hot.BoxKey<std.sync.Shared<tls.TrustStore>> = std.hot.box_key<std.sync.Shared<tls.TrustStore>>();
@@ -48,44 +46,68 @@ priv const BEGIN: str = "-----BEGIN CERTIFICATE-----"
 priv const END: str = "-----END CERTIFICATE-----"
 
 /// Keeps [[trusted]] for [[start]] and answers its handle. Every reactor has its own: a handle belongs to
-/// the thread that made it.
-pub fn keep(move store: tls.TrustStore) -> u64 fails { gateway.config.Startup } {
-    match move std.hot.try_box_new<std.sync.Shared<tls.TrustStore>>(std.sync.Shared.new<tls.TrustStore>(move store)) {
-        .Ok(handle) => handle,
+/// the thread that made it. `None` when there is no room for one.
+pub fn keep(move store: std.sync.Shared<tls.TrustStore>) -> Option<u64> {
+    match move std.hot.try_box_new<std.sync.Shared<tls.TrustStore>>(move store) {
+        .Ok(handle) => .Some(handle),
         .Err(unused) => {
             unused.release()
-            fail gateway.config.Startup { message: "no room for the system's certificate authorities" }
+            .None
         },
     }
 }
 
+/// What a new session starts with.
+@derive(Copy)
+pub struct Start {
+    /// Random, and used once.
+    pub seed: [u8; 32],
+    pub now: std.time.Timestamp,
+    /// `UPSTREAM_TLS_POST_QUANTUM_ONLY`
+    pub only_hybrids: bool = false,
+}
+
 /// Prepares a handshake with `host` over the connected socket `fd` and takes the socket over: `None`
 /// means it is closed.
-pub fn start(trust: u64, host: str, fd: i32, seed: [u8; 32], now: std.time.Timestamp) -> Option<u64> needs { std.sys.Net } {
-    let name: tls.ServerName = tls.ServerName.parse(host) catch {
-        tls.BadServerName {} => {
-            gateway.net.close(fd)
-            return .None
-        },
-    }
-    let roots: std.sync.Shared<tls.TrustStore> = match std.hot.try_box_lease<std.sync.Shared<tls.TrustStore>>(trust, TRUST) {
+pub fn start(trust: u64, host: str, fd: i32, with: Start) -> Option<u64> needs { std.sys.Net } {
+    match std.hot.try_box_lease<std.sync.Shared<tls.TrustStore>>(trust, TRUST) {
         .Claimed((lease, held)) => {
-            let shared = std.sync.Shared.share<tls.TrustStore>(held)
+            let roots = std.sync.Shared.share<tls.TrustStore>(held)
             std.hot.box_restore<std.sync.Shared<tls.TrustStore>>(move lease, move held)
-            shared
+            begin(move roots, host, fd, with, false)
         },
         .Busy | .Invalid => {
             gateway.net.close(fd)
-            return .None
+            .None
         },
     }
-    let client = tls.Client.from_shared(move name, move roots, ["http/1.1"], [])
-    let hs = tls.io.Handshake.from_client_manual(client, std.os.from_raw(fd), seed, now)
-    client.close()
-    match move std.hot.try_box_new<Session>(move Session.Shaking { hs }) {
+}
+
+/// The same with the authorities at hand, for a session that may go from thread to thread. `None` closes the socket.
+pub fn start_shared(move roots: Option<std.sync.Shared<tls.TrustStore>>, host: str, fd: i32, with: Start) -> Option<u64> needs { std.sys.Net } {
+    match move roots {
+        .Some(store) => begin(move store, host, fd, with, true),
+        .None => {
+            gateway.net.close(fd)
+            .None
+        },
+    }
+}
+
+priv fn begin(move roots: std.sync.Shared<tls.TrustStore>, host: str, fd: i32, with: Start, is_shared: bool) -> Option<u64> needs { std.sys.Net } {
+    let parsed: Option<tls.ServerName> = (try tls.ServerName.parse(host)).ok()
+    let .Some(name) = parsed else {
+        roots.release()
+        gateway.net.close(fd)
+        return .None
+    }
+    let conn = gateway.tls_client.Conn.new(name, with.seed, with.now, with.only_hybrids)
+    let session = Session.Shaking { fd, conn, roots }
+    let kept = if is_shared { std.hot.try_box_new_shared_with_key<Session>(move session, KEY) } else { std.hot.try_box_new<Session>(move session) }
+    match move kept {
         .Ok(handle) => .Some(handle),
-        .Err(session) => {
-            finish(move session)
+        .Err(refused) => {
+            finish(move refused)
             .None
         },
     }
@@ -93,40 +115,80 @@ pub fn start(trust: u64, host: str, fd: i32, seed: [u8; 32], now: std.time.Times
 
 priv fn finish(move session: Session) needs { std.sys.Net } {
     match move session {
-        .Shaking { hs } => hs.close(),
-        .Open { stream, .. } => {
-            let wire = stream.close_notify()
-            let _ = wire.flush()
-            wire.close()
+        .Shaking { fd, conn, roots } => {
+            let c = conn
+            c.wipe()
+            roots.release()
+            gateway.net.close(fd)
+        },
+        .Open { fd, conn, .. } => {
+            let c = conn
+            c.goodbye()
+            let _ = gateway.net.drain(fd, mut c.tx, mut c.sent)
+            gateway.net.close(fd)
         },
     }
 }
+
+/// Why a handshake failed, as Node.js would see it.
+priv fn cause_of(fault: gateway.tls_client.Fault) -> gateway.failure.Cause { if fault is .Distrusted(_) { .Untrusted } else { .Unsecured } }
 
 /// Moves the handshake on as far as the socket allows.
 pub fn advance(handle: u64) -> Progress needs { std.sys.Net } {
     match std.hot.try_box_lease<Session>(handle, KEY) {
         .Claimed((lease, session)) => match move session {
-            .Shaking { hs } => match move (try hs.advance()) {
-                .Ok(.Waiting { hs: more }) => {
-                    let sending = more.wants_write()
-                    std.hot.box_restore<Session>(move lease, move Session.Shaking { hs: more })
-                    if sending { .Sending } else { .Waiting }
-                },
-                .Ok(.Open { stream }) => {
-                    std.hot.box_restore<Session>(move lease, move Session.Open { stream, cut: false })
-                    .Open
-                },
-                .Err(e) => {
-                    std.hot.box_retire<Session>(move lease)
-                    if e is tls.Error.Cert { .. } { .Untrusted } else { .Failed }
-                },
+            .Shaking { fd, conn, roots } => {
+                let c = conn
+                let state = shake(fd, mut c, roots)
+                if state is .Failed { .. } {
+                    std.hot.box_retire_wipe<Session>(move lease)
+                    finish(move Session.Shaking { fd, conn: c, roots })
+                } else if state is .Open {
+                    roots.release()
+                    std.hot.box_restore<Session>(move lease, move Session.Open { fd, conn: c, cut: false })
+                } else {
+                    std.hot.box_restore<Session>(move lease, move Session.Shaking { fd, conn: c, roots })
+                }
+                state
             },
-            .Open { stream, cut } => {
-                std.hot.box_restore<Session>(move lease, move Session.Open { stream, cut })
+            .Open { fd, conn, cut } => {
+                std.hot.box_restore<Session>(move lease, move Session.Open { fd, conn, cut })
                 .Open
             },
         },
-        .Busy | .Invalid => .Failed,
+        .Busy | .Invalid => .Failed { cause: .Unsecured, words: "" },
+    }
+}
+
+priv fn shake(fd: i32, mut c: gateway.tls_client.Conn, roots: std.sync.Shared<tls.TrustStore>) -> Progress needs { std.sys.Net } {
+    loop {
+        if c.tx.len() > 0 {
+            match gateway.net.drain(fd, mut c.tx, mut c.sent) {
+                .Moved(_) => {},
+                .Blocked => return .Sending,
+                // What the server has said before it closed explains more than the broken pipe.
+                _ => {},
+            }
+        }
+        let got = gateway.net.read(fd, mut c.rx, gateway.net.READ_BYTES)
+        let step = if got is .Moved(_) { roots.with { store => c.step(store) } } else { gateway.tls_client.Step.More }
+        match step {
+            .Open => {
+                let _ = gateway.net.drain(fd, mut c.tx, mut c.sent)
+                return .Open
+            },
+            .Stopped(fault) => {
+                let _ = gateway.net.drain(fd, mut c.tx, mut c.sent)
+                return .Failed { cause: cause_of(fault), words: c.says(fault) }
+            },
+            .More => {},
+        }
+        match got {
+            .Moved(_) => {},
+            .Blocked => return .Waiting,
+            .Ended => return .Failed { cause: .Unsecured, words: "" },
+            .Failed => return .Failed { cause: .Reset, words: "" },
+        }
     }
 }
 
@@ -136,39 +198,43 @@ pub fn advance(handle: u64) -> Progress needs { std.sys.Net } {
 /// Many servers skip the TLS goodbye, so a bare close counts as an end here as it does in Node.js. A
 /// body with a length or chunks is still known to be incomplete.
 pub fn read(handle: u64, mut into: std.bytes.Bytes) -> gateway.net.Io needs { std.sys.Net } {
-    let mark = into.len()
     match std.hot.try_box_lease<Session>(handle, KEY) {
         .Claimed((lease, session)) => match move session {
-            .Open { stream, cut } => {
-                if cut {
-                    std.hot.box_restore<Session>(move lease, move Session.Open { stream, cut })
-                    return .Ended
-                }
-                let (last, end): (tls.io.Stream, gateway.net.Io) = loop (s: tls.io.Stream = stream) {
-                    let (next, flow) = s.read(mut into)
-                    match flow {
-                        .Moved { .. } => {
-                            if next.needs_recv() { break (next, .Blocked) }
-                            continue(next)
-                        },
-                        .Blocked => break (next, .Blocked),
-                        .Ended => break (next, .Ended),
-                        .Failed { error } => {
-                            cut = error is tls.Error.Truncated { .. }
-                            break (next, if cut { .Ended } else { .Failed })
-                        },
-                    }
-                }
-                std.hot.box_restore<Session>(move lease, move Session.Open { stream: last, cut })
-                let n = into.len() - mark
-                if n > 0 { .Moved(n) } else { end }
+            .Open { fd, conn, cut } => {
+                let c = conn
+                let is_cut = cut
+                let got = take(fd, mut c, mut is_cut, mut into)
+                std.hot.box_restore<Session>(move lease, move Session.Open { fd, conn: c, cut: is_cut })
+                got
             },
-            .Shaking { hs } => {
-                std.hot.box_restore<Session>(move lease, move Session.Shaking { hs })
+            .Shaking { fd, conn, roots } => {
+                std.hot.box_restore<Session>(move lease, move Session.Shaking { fd, conn, roots })
                 .Blocked
             },
         },
         .Busy | .Invalid => .Failed,
+    }
+}
+
+priv fn take(fd: i32, mut c: gateway.tls_client.Conn, mut cut: bool, mut into: std.bytes.Bytes) -> gateway.net.Io needs { std.sys.Net } {
+    if cut { return .Ended }
+    if c.is_over() { return .Failed }
+    let mark = into.len()
+    // The handshake may have left data of the server's behind.
+    let got: gateway.net.Io = if c.rx.len() > 0 { .Moved(0) } else { gateway.net.read(fd, mut c.rx, gateway.net.READ_BYTES) }
+    loop {
+        if !(got is .Moved(_)) {
+            if got is .Ended { cut = true }
+            return got
+        }
+        let arrival = c.open(mut into)
+        if c.tx.len() > 0 { let _ = gateway.net.drain(fd, mut c.tx, mut c.sent) }
+        if arrival is .Ended { cut = true }
+        let n = into.len() - mark
+        if n > 0 { return .Moved(n) }
+        if arrival is .Ended { return .Ended }
+        if arrival is .Stopped(_) { return .Failed }
+        got = gateway.net.read(fd, mut c.rx, gateway.net.READ_BYTES)
     }
 }
 
@@ -177,27 +243,24 @@ pub fn read(handle: u64, mut into: std.bytes.Bytes) -> gateway.net.Io needs { st
 pub fn drain(handle: u64, mut tx: std.bytes.Bytes) -> gateway.net.Io needs { std.sys.Net } {
     match std.hot.try_box_lease<Session>(handle, KEY) {
         .Claimed((lease, session)) => match move session {
-            .Open { stream, cut } => {
+            .Open { fd, conn, cut } => {
+                let c = conn
                 let n = tx.len()
-                let (next, flow) = if n > 0 {
-                    stream.write(tx)
+                let done: gateway.net.Io = if c.seal(tx) {
+                    gateway.net.reuse(mut tx)
+                    match gateway.net.drain(fd, mut c.tx, mut c.sent) {
+                        .Moved(_) => .Moved(n),
+                        .Blocked => .Blocked,
+                        _ => .Failed,
+                    }
                 } else {
-                    let flushed = stream.flush()
-                    (stream, if flushed is .Failed { error } { tls.io.Flow.Failed { error } } else { tls.io.Flow.Moved { n: 0 } })
+                    .Failed
                 }
-                let done: gateway.net.Io = match flow {
-                    .Moved { .. } => {
-                        gateway.net.reuse(mut tx)
-                        if next.wants_write() { .Blocked } else { .Moved(n) }
-                    },
-                    .Blocked => .Blocked,
-                    _ => .Failed,
-                }
-                std.hot.box_restore<Session>(move lease, move Session.Open { stream: next, cut })
+                std.hot.box_restore<Session>(move lease, move Session.Open { fd, conn: c, cut })
                 done
             },
-            .Shaking { hs } => {
-                std.hot.box_restore<Session>(move lease, move Session.Shaking { hs })
+            .Shaking { fd, conn, roots } => {
+                std.hot.box_restore<Session>(move lease, move Session.Shaking { fd, conn, roots })
                 .Blocked
             },
         },

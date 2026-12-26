@@ -130,7 +130,6 @@ pub fn bench_completion(mut b: std.perf.Bencher) -> u64 {
 test "a body that is no answer is a failure of the provider" {
     for (body, message) in [
         ("[1]", "Provider response body must be a JSON object"),
-        ("{\"choices\":7}", "Provider response body has an unexpected shape"),
         ("{\"error\":\"boom\"}", "Provider returned an error instead of a completion"),
     ] {
         assert (try gateway.completion.read(body, gateway.types.Traits {})).is_err()

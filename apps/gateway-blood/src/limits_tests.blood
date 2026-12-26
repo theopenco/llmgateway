@@ -145,7 +145,7 @@ priv fn drive(case: std.json.DocNode) -> Outcome fails { Broken } {
         headers = gateway.limits.rpm_headers(s, limit, reply, now)
     }
 
-    if gateway.limits.inflight_base(s) is .Some(base) {
+    if gateway.limits.inflight_base(s, payer(0.0)) is .Some(base) {
         let seen = step(commands, next)?
         let ask = gateway.limits.inflight_admission(s, org, base, now, seen.id)
         assert command_json(gateway.limits.admit_command(ask)) == seen.args

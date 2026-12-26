@@ -1,15 +1,11 @@
-/// Where a finished video is downloaded from: the row of its job, the provider's URL, and the addresses no
-/// download may connect to. Nothing here waits for anything.
+/// How videos are read from the database and fetched, and the addresses nobody may be sent to who names one himself.
+/// Nothing here waits for anything.
 namespace gateway.video_source
 
 /// What the environment says about videos.
 pub struct Settings {
-    /// Whether every setting is one this gateway can follow.
-    pub is_ported: bool = true,
-    /// How long the row of a job is cached.
+    /// How long the row of a job is cached. With 0 it is read anew every time.
     pub cache_seconds: u64,
-    /// The limits of the organization, with the request rate of `/v1/videos`.
-    pub limits: gateway.limits.Settings,
     /// Whether URLs and hosts that customers may have chosen are kept away from internal addresses.
     pub guards: bool,
     /// How long the provider may send nothing: the longest any request may take, as for undici.
@@ -23,254 +19,35 @@ priv const STREAM_MS: u64 = 1_200_000
 /// Reads the settings by their environment names through `get`.
 pub fn settings(get: str -> Option<str>) -> Settings {
     let is_test = (get("NODE_ENV") ?? "") == "test" || (get("E2E_TEST") ?? "") == "true"
-    let cache_seconds = whole(get("GATEWAY_VIDEO_JOB_CACHE_SECONDS"), if is_test { 0 } else { 2 })
-    let rpm = if (get("GATEWAY_RATE_LIMIT_VIDEOS_RPM") ?? "").is_empty() { Option<u64>.Some(120) } else { whole(get("GATEWAY_RATE_LIMIT_VIDEOS_RPM"), 120) }
-    let request_ms = whole(get("GATEWAY_TIMEOUT_MS"), REQUEST_MS) ?? 0
+    let request_ms = whole(get("GATEWAY_TIMEOUT_MS"), REQUEST_MS)
     if request_ms == 0 { request_ms = REQUEST_MS }
-    let plain_ms = whole(get("AI_TIMEOUT_MS"), 0) ?? 0
-    let stream_ms = whole(get("AI_STREAMING_TIMEOUT_MS"), 0) ?? 0
-    let limits = gateway.limits.settings(get)
-    limits.chat_rpm = (rpm ?? 0).to_f64()
+    let plain_ms = whole(get("AI_TIMEOUT_MS"), 0)
+    let stream_ms = whole(get("AI_STREAMING_TIMEOUT_MS"), 0)
     Settings {
-        // Without a cache TypeScript asks Postgres in another way.
-        is_ported: (cache_seconds ?? 0) > 0 && rpm is .Some(_),
-        cache_seconds: cache_seconds ?? 0,
-        limits,
+        cache_seconds: whole(get("GATEWAY_VIDEO_JOB_CACHE_SECONDS"), if is_test { 0 } else { 2 }),
         guards: (get("ALLOW_INSECURE_PROVIDER_URLS") ?? "") != "true",
         idle_ms: std.num.max(std.num.max(request_ms, STREAM_MS), std.num.max(plain_ms, stream_ms)),
     }
 }
 
-/// A whole number, `fallback` when nothing is set and `None` for any other text.
-priv fn whole(raw: Option<str>, fallback: u64) -> Option<u64> {
-    let .Some(text) = raw else { return .Some(fallback) }
-    if text.is_empty() || !std.bytes.of_str(text).all({ b => b >= '0' && b <= '9' }) || text.len() > 9 { return .None }
-    (try std.num.parse_u64(text)).ok()
-}
-
-// The job
-
-/// Whose key the provider is asked with.
-pub enum Source {
-    /// Nobody's: the provider gave the video an address of its own.
-    Url(str),
-    /// The platform's, at a position in the provider's variable. `variants` are the overrides of the key and of
-    /// the base URL that created the job, when it says so.
-    Environment { index: u64, variants: Option<(gateway.credentials.Variant, gateway.credentials.Variant)> },
-    /// The platform's, by the id of the stored key.
-    Managed(str),
-    /// The organization's own: the one that created the job, or else the first.
-    Own(Option<str>),
-}
-
-pub struct Job {
-    pub organization_id: str,
-    /// The request that created the video, which the provider hears of again.
-    pub request_id: str,
-    /// The log row that counts downloads.
-    pub log_id: Option<str>,
-    pub provider: str,
-    /// For a provider that does not say.
-    pub content_type: str,
-    /// Below the provider's base URL. Empty for a [[Source.Url]].
-    pub path: str,
-    pub source: Source,
-}
-
-const COLUMNS: [str; 51] = gateway.queries.VIDEO_JOB_COLUMNS
-const REQUEST_ID: u64 = position("request_id")
-const LOG_ID: u64 = position("log_id")
-const ORGANIZATION_ID: u64 = position("organization_id")
-const USED_MODE: u64 = position("used_mode")
-const USED_PROVIDER: u64 = position("used_provider")
-const CONFIG_INDEX: u64 = position("provider_config_index")
-const MANAGED_KEY_ID: u64 = position("managed_provider_key_id")
-const OWN_KEY_ID: u64 = position("provider_key_id")
-const UPSTREAM_ID: u64 = position("upstream_id")
-const STATUS: u64 = position("status")
-const CONTENT_URL: u64 = position("content_url")
-const STORAGE_URI: u64 = position("storage_uri")
-const CONTENT_TYPE: u64 = position("content_type")
-const CREATE_RESPONSE: u64 = position("upstream_create_response")
-const STATUS_RESPONSE: u64 = position("upstream_status_response")
-
-priv fn position(name: str) -> u64 {
-    let at: u64 = 0
-    while COLUMNS[at] != name { at += 1 }
-    at
-}
-
-priv const DEFAULT_TYPE: str = "video/mp4"
-
-/// `videoCredentialBinding`: whether only the very credential that created the video may fetch it, as for a draft.
-priv fn is_bound(created: std.json.DocNode) -> bool {
-    let pin = created.get("llmgateway_video_credential_pin")
-    (pin is .Some(value) && !value.is_null()) || created.get("llmgateway_video_env_pin") is .Some(_) || created.get("llmgateway_draft_managed_key") is .Some(_)
-}
-
-priv fn text(row: std.json.DocNode, at: u64) -> Option<str> { if row.at(at) is .Some(cell) { cell.as_str() } else { .None } }
-
-/// The text at `at`, `None` when it is empty as well.
-priv fn filled(row: std.json.DocNode, at: u64) -> Option<str> {
-    let found = text(row, at)?
-    if found.is_empty() { .None } else { .Some(found) }
-}
-
-/// Decodes `queries.video_job`. Everything but a completed video that can be fetched directly is TypeScript's.
-pub fn job(rows: std.json.DocNode) -> gateway.rows.Read<Job> {
-    let .Some(row) = rows.at(0) else { return .Defer("unknown video") }
-    if row.len() != COLUMNS.len() { return .Defer("video row shape") }
-    if (text(row, STATUS) ?? "") != "completed" { return .Defer("unfinished video") }
-    let provider = text(row, USED_PROVIDER) ?? ""
-    let content_type = text(row, CONTENT_TYPE) ?? DEFAULT_TYPE
-    let request_id = text(row, REQUEST_ID) ?? ""
-    let organization_id = text(row, ORGANIZATION_ID) ?? ""
-    if !is_token(request_id) || !is_plain(content_type) || organization_id.is_empty() { return .Defer("video row") }
-    let found = Job { organization_id, request_id, log_id: filled(row, LOG_ID), provider, content_type, path: "", source: .Own(.None) }
-    if filled(row, CONTENT_URL) is .Some(url) {
-        found.source = .Url(url)
-        return .Plain(found)
-    }
-    if filled(row, STORAGE_URI) is .Some(_) { return .Defer("video in a bucket") }
-    let .Some(path) = path_of(row, found.provider) else { return .Defer("provider's way to a video") }
-    found.path = path
-    let .Some(created) = row.at(CREATE_RESPONSE) else { return .Defer("video row shape") }
-    if is_bound(created) { return .Defer("draft of a video") }
-    found.source = match text(row, USED_MODE) ?? "" {
-        "api-keys" => .Own(filled(row, OWN_KEY_ID)),
-        "credits" => if filled(row, MANAGED_KEY_ID) is .Some(id) {
-            .Managed(id)
-        } else if row.at(CONFIG_INDEX) is .Some(cell) && cell.as_u64() is .Some(index) {
-            .Environment { index, variants: variants_of(created) }
-        } else {
-            // TypeScript takes the next key in turn.
-            return .Defer("video without its key")
-        },
-        _ => return .Defer("video row"),
-    }
-    .Plain(found)
-}
-
-/// Where the providers keep the videos that need the key which created them.
-priv fn path_of(row: std.json.DocNode, provider: str) -> Option<str> {
-    if provider == "google-ai-studio" {
-        let file = row.at(STATUS_RESPONSE)?.get("google_ai_studio_file_name")?.as_str()?
-        if !file.starts_with("files/") || !is_name(file[6..], "_-") { return .None }
-        return .Some("/v1beta/$file:download?alt=media")
-    }
-    if provider != "openai" && provider != "xai" && provider != "meta" { return .None }
-    let id = text(row, UPSTREAM_ID)?
-    // Two dots would be a step up in a URL.
-    if !is_name(id, "_-.~") || id.starts_with(".") { return .None }
-    .Some("/v1/videos/$id/content")
-}
-
-/// `storedVideoEnvSources`: the overrides of the key and of the base URL.
-priv fn variants_of(created: std.json.DocNode) -> Option<(gateway.credentials.Variant, gateway.credentials.Variant)> {
-    if created.get("llmgateway_video_env_sources") is .Some(sources) && sources.is_object() {
-        return .Some((variant_of(sources.get("apiKey")), variant_of(sources.get("baseUrl"))))
-    }
-    let before = created.get("llmgateway_video_env_variant")?
-    let variant = variant_of(.Some(before))
-    if variant is .Default && (before.as_str() ?? "") != "default" { return .None }
-    .Some((variant, variant))
-}
-
-priv fn variant_of(node: Option<std.json.DocNode>) -> gateway.credentials.Variant {
-    let .Some(found) = node else { return .Default }
-    match found.as_str() ?? "" {
-        "enterprise" => .Enterprise,
-        "plans" => .Plans,
-        _ => .Default,
-    }
-}
-
-/// Letters, digits and the bytes in `more`, at least one of them.
-priv fn is_name(value: [u8], more: [u8]) -> bool {
-    value.len() > 0 && value.all({ b => (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || more.any({ other => other == b }) })
-}
-
-/// Whether a video has an id this gateway looks up.
-pub fn is_id(value: [u8]) -> bool { is_name(value, "_-") }
-
-/// Visible ASCII, which a header carries as it is.
-priv fn is_token(value: str) -> bool { !value.is_empty() && std.bytes.of_str(value).all({ b => b > ' ' && b < 127 }) }
-
-priv fn is_plain(value: str) -> bool { !value.is_empty() && std.bytes.of_str(value).all({ b => b >= ' ' && b < 127 }) }
-
-/// Whether the settings ask for a look at the video before or while it is served: `recordGeneratedVideoHashes`
-/// and `screenGeneratedVideo`. Settings TypeScript cannot parse count as the defaults, which do neither.
-pub fn is_screened(rows: std.json.DocNode) -> bool {
-    let .Some(row) = rows.at(0) else { return false }
-    let .Some(value) = text(row, 0) else { return false }
-    let doc = std.json.Doc.parse(value) catch { std.json.Bad { .. } => return false }
-    let hashes = if doc.root().get("storeVideoHashes") is .Some(flag) { flag.as_bool() ?? true } else { false }
-    let safety = if doc.root().get("videoSafety") is .Some(rules) && rules.get("enabled") is .Some(flag) { flag.as_bool() ?? true } else { false }
-    hashes || safety
-}
-
-/// Whether a set of access rules looks at the caller's address. The other rules are about models.
-pub fn has_address_rule(rows: std.json.DocNode) -> bool {
-    let items = rows.elems()
-    while items.next(rows) is .Some(row) {
-        if row.at(RULE_TYPE) is .Some(kind) && (kind.as_str() ?? "").ends_with("_ip_cidrs") { return true }
-    }
-    false
-}
-
-/// Position in the rows of the three `queries.*_iam_rules`.
-priv const RULE_TYPE: u64 = 4
-
-// The URL
-
-/// `getDefaultVideoProviderBaseUrl` for the providers of [[path_of]].
-pub fn default_base(provider: str) -> str {
-    match provider {
-        "openai" => "https://api.openai.com",
-        "xai" => "https://api.x.ai",
-        "meta" => "https://api.meta.ai",
-        _ => "https://generativelanguage.googleapis.com",
-    }
-}
-
-/// `joinUrl`, for a base URL that ends with its path.
-pub fn joined(base: str, path: str) -> Option<str> {
-    if base.contains("?") || base.contains("#") { return .None }
-    let end = if base.ends_with("/") { base.len() - 1 } else { base.len() }
-    .Some("${base[..end]}$path")
-}
-
-/// The header lines with a provider's key. Google's follows the lines about the range.
-pub struct KeyLines {
-    pub before: str = "",
-    pub after: str = "",
-}
-
-pub fn key_lines(provider: str, key: str) -> Option<KeyLines> {
-    if !is_token(key) { return .None }
-    .Some(if provider == "google-ai-studio" { KeyLines { after: "\r\nx-goog-api-key: $key" } } else { KeyLines { before: "\r\nAuthorization: Bearer $key" } })
-}
-
-/// Takes a URL apart, `None` when a URL parser would rewrite it.
-pub fn reach(url: str) -> Option<gateway.endpoint.Endpoint> {
-    // Braces are placeholders to the endpoint module, and rewritten in a URL.
-    if url.contains("{") || url.contains("}") { return .None }
-    let plan = gateway.endpoint.Plan {
-        hosts: [gateway.endpoint.Case { text: .Some("") }],
-        urls: [gateway.endpoint.Case { text: .Some(url.clone()) }],
-        headers: [gateway.endpoint.Case { text: .Some("") }],
-    }
-    let nobody = gateway.endpoint.Access { api_key: "", required: [], variables: [], settings: [], service_account: false }
-    let mapping = gateway.types.Mapping { provider_id: "", external_id: "", endpoint: .Some(plan) }
-    gateway.endpoint.resolve(mapping, nobody, gateway.credentials.Credential { key: "" }, gateway.credentials.Environment.new(), false)
+/// A whole number, `fallback` when nothing is set and 0 for any other text.
+priv fn whole(raw: Option<str>, fallback: u64) -> u64 {
+    let .Some(text) = raw else { return fallback }
+    if text.is_empty() || !std.bytes.of_str(text).all({ b => b >= '0' && b <= '9' }) || text.len() > 9 { return 0 }
+    std.num.parse_u64(text) ?? 0
 }
 
 // Addresses
 
 /// `assertSafeUserUrl`, but for the addresses its host has: those are [[is_private]]'s.
-pub fn may_visit(target: gateway.endpoint.Endpoint) -> bool {
-    let host: view str = target.host
-    if !target.secure || host == "localhost" || host == "metadata" { return false }
+pub fn may_open(url: gateway.url.Url) -> bool {
+    let host = url.hostname()
+    if host.starts_with("[") && host.ends_with("]") { host = host[1..(host.len() - 1)].clone() }
+    url.scheme == "https" && is_public_host(host)
+}
+
+priv fn is_public_host(host: str) -> bool {
+    if host == "localhost" || host == "metadata" { return false }
     if host.ends_with(".local") || host.ends_with(".internal") || host.ends_with(".localhost") { return false }
     if (try std.sys.IpAddr.parse(host)) is .Ok(ip) { !is_private(ip) } else { true }
 }

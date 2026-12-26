@@ -1,12 +1,9 @@
 // managed/*: the platform's keys in the database. One for a provider replaces its variables, and each
 // says whom it serves.
-import { pathToFileURL } from "node:url";
-
 import { casesWith, fill, nextTenant } from "../lib/cases.mjs";
 import { fail, speak } from "../lib/formats.mjs";
 import { FOUR, FOUR_PROVIDERS, textRoutes } from "../lib/providers.mjs";
-import { orgId, upsert } from "../lib/seed.mjs";
-import { WORKTREE } from "../lib/stack.mjs";
+import { ciphertextOf, orgId, upsert } from "../lib/seed.mjs";
 
 const { chat } = casesWith({ env: "all", model: FOUR.id, upstream: speak() });
 /** Those of the models `auto` chooses from. */
@@ -19,50 +16,43 @@ const AUTO_PROVIDERS = [
 const firstOf = (provider) =>
 	`${provider}/${textRoutes.find((route) => route.provider === provider).model.id}`;
 
-const keyId = (index) => `parity-managed-key-${index + 1}`;
-const ciphertexts = new Map();
-
-/** Every encryption is another text, and both gateways have to find the same row. */
-async function ciphertextOf(id) {
-	if (!ciphertexts.has(id)) {
-		const { encryptProviderKey } = await import(
-			pathToFileURL(`${WORKTREE}/packages/shared/dist/provider-key-crypto.js`)
-				.href
-		);
-		ciphertexts.set(
-			id,
-			encryptProviderKey(`sk-${id}`, id, "llmgateway:managed"),
-		);
-	}
-	return ciphertexts.get(id);
-}
-
+export const keyId = (index) => `parity-managed-key-${index + 1}`;
 const remove = async (database) =>
 	await database.query(
 		"delete from provider_key where id like 'parity-managed-key-%'",
 	);
 
 /** One chat while the platform has these keys, in this order. */
-function managed(
+export function managed(
 	name,
 	keys,
 	body = {},
-	{ tenant = nextTenant(), before, ...options } = {},
+	{ tenant = nextTenant(), before, isFresh, ...options } = {},
 ) {
 	chat(`managed/${name}`, body, {
 		tenant,
-		before: async (redis, database) => {
+		before: async (redis, database, port) => {
 			await remove(database);
-			for (const [index, { config, ...key }] of keys.entries()) {
-				const id = keyId(index);
+			for (const [index, given] of keys.entries()) {
+				const { config, options, token, base_url, ...key } = given;
+				// What the gateways remember of keys nobody else has is no reason to restart them.
+				const id = isFresh
+					? `parity-managed-key-${name.replaceAll("/", "-")}-${index}`
+					: keyId(index);
 				await database.query(
 					upsert("provider_key", {
 						id,
 						managed: true,
 						token_masked: "sk-parity-•••••",
 						token_hash: `hash-${id}`,
-						token_ciphertext: await ciphertextOf(id),
+						token_ciphertext: await ciphertextOf(
+							id,
+							token,
+							key.managed === false ? key.organization_id : undefined,
+						),
 						config: config ? JSON.stringify(config) : null,
+						base_url: base_url?.replace("{port}", port) ?? null,
+						options: options ? JSON.stringify(options) : null,
 						sort_order: index,
 						created_at: "2026-01-02 03:00:00",
 						updated_at: "2026-01-02 03:00:00",

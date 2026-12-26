@@ -10,9 +10,30 @@ pub struct Query {
     pub gen: u32,
     pub sql: str,
     pub params: Vec<gateway.queries.Param>,
-    /// It counts the download of a video. Then `fetch` is the flight, which hears of it with [[Done.Counted]].
-    pub is_count: bool = false,
+    pub kind: Kind = .Read,
+    /// When a thread of the desk asked. It hears with [[Done.Begun]] that the statement runs. One that has waited longer
+    /// than `DATABASE_CONNECTION_TIMEOUT_MS` never does, as in the pool of node-postgres. 0 for everybody else.
+    pub asked_ns: u64 = 0,
+    /// The transaction it opens or belongs to, by a number no other has.
+    pub transaction: u64 = 0,
+    /// The trace it belongs to, for its span.
+    pub trace: Option<gateway.trace.Trace> = .None,
 }
+
+/// What a [[Query]] is for.
+@derive(Copy)
+pub enum Kind {
+    /// It only reads, so it can be asked again. The answer is [[Done.Rows]].
+    Read,
+    /// A statement of a handler, see [[gateway.desk.sql]]: [[Done.Ran]] or [[Done.Refused]].
+    Statement,
+    /// It opens a transaction. The lane that takes it runs nothing but its statements until it ends, and hears them in its
+    /// own channel, see [[follow]].
+    Begin,
+}
+
+/// Takes a transaction back for a thread that waits for nothing more.
+pub fn Query.ending(transaction: u64) -> Query { Query { reactor: std.u64.MAX, fetch: 0, gen: 0, sql: "rollback", params: [], kind: .Statement, transaction } }
 
 /// An address to look up again: a provider's, or that of Redis, which has no origin.
 pub struct Lookup {
@@ -20,23 +41,60 @@ pub struct Lookup {
     pub origin: u64,
     pub host: str,
     pub port: u16,
+    /// A caller has named the host, see `desk_names`.
+    pub is_strange: bool = false,
 }
 
 pub enum Job {
     Query(Query),
     Lookup(Lookup),
+    Errand(gateway.errands.Errand),
+    /// The flight behind this slip waits no more for that many errands.
+    Recall { slip: gateway.errands.Slip, count: u64 },
+    /// Its client has left, but it goes on, see [[gateway.desk.World.desert]].
+    Desert(gateway.errands.Slip),
+    /// Something new about a request the content filter judges.
+    Case { case: gateway.safety_cases.Number, news: gateway.safety_cases.News },
+    /// A client whose request is for the desk.
+    Visit(gateway.desk.Visit),
+    /// What a chat that logs under an id of its caller has left.
+    Hop { log_id: str, hop: gateway.desk.Hop },
+    /// What goes on by itself, whatever becomes of the flight.
+    Later(gateway.later.Job),
 }
 
 pub enum Done {
     /// The rows of a [[Query]] as the JSON the cache stores, or `None` when there are none. `reached` is
-    /// whether Postgres is there and has capacity.
-    Rows { fetch: u64, gen: u32, rows: Option<str>, reached: bool },
-    Counted { flight: u64, gen: u32, done: bool },
-    /// Where the host of a [[Lookup]] is now. Empty when DNS does not know.
-    Address { origin: u64, addrs: Vec<std.sys.SocketAddr> },
+    /// whether Postgres is there and has capacity, and `trouble` what became of the connection if not.
+    Rows { fetch: u64, gen: u32, rows: Option<str>, reached: bool, trouble: gateway.desk.Trouble = .Other },
+    /// The statement a thread has asked for runs now.
+    Begun { ask: u64 },
+    /// What came of a statement: its rows, how many it changed, and the lane that ran it, or why Postgres refused it.
+    Ran { ask: u64, rows: str, changed: u64, lane: u64 },
+    Refused { ask: u64, code: str, message: str },
+    /// The outcome of an errand of flight `flight`.
+    Errand { slip: gateway.errands.Slip, outcome: gateway.errands.Outcome },
+    /// A client a thread gives back, with what it has sent since.
+    Client { fd: i32, rx: std.bytes.Bytes },
+    /// A thread asks for a chat over this socket, see [[gateway.desk.chat]].
+    Inner { fd: i32, inner: gateway.desk.Inner },
+    /// A thread leaves a client and the chat it asks for, see [[gateway.desk.ride]].
+    Ride(gateway.ride.Ride),
+    /// Where the host of a [[Lookup]] is now. Empty when DNS does not know, with the code of Node.js for why.
+    Address { origin: u64, addrs: Vec<std.sys.SocketAddr>, fault: Option<str> },
 }
 
-/// Where a reactor receives finished jobs. `wake` interrupts its poll. Its parts are linear, so it
+/// The number of the question it answers, for a thread of the desk.
+pub fn Done.ask(d: Done) -> u64 {
+    match d {
+        .Rows { fetch, .. } => fetch,
+        .Ran { ask, .. } | .Refused { ask, .. } | .Begun { ask } => ask,
+        .Address { origin, .. } => origin,
+        _ => 0,
+    }
+}
+
+/// Where a reactor or a thread of the desk receives finished jobs. `wake` interrupts its poll. Its parts are linear, so it
 /// must be closed; marking it `linear` as well would keep it from being shared between threads.
 pub struct Mailbox {
     pub done: std.sync.Channel<Done>,
@@ -65,12 +123,22 @@ pub fn Mailbox.ring(m: Mailbox) {
     m.wake.with { mut slot => if slot is .Some(w) { w.wake() } }
 }
 
+/// How many connections there are, and how many of them are at work.
+pub struct Lanes {
+    pub open: std.sync.Atomic<u64>,
+    pub busy: std.sync.Atomic<u64>,
+}
+
 /// A connection unused for longer may have been forgotten by a firewall on the way.
 priv const MOST_IDLE_NS: u64 = 300_000_000_000
 
 /// Runs queries until the queue closes, connecting on first use and again after a failure. Like the pool of
 /// node-postgres, all lanes but the first few let go of a connection nobody uses.
-pub fn work(cfg: gateway.config.Config, lane: u64, jobs: std.sync.Channel<Query>, boxes: [Mailbox])
+pub fn work(w: gateway.desk.World, lane: u64) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } {
+    run(w, lane, w.cfg, w.queries, w.boxes, w.steps, w.lanes)
+}
+
+priv fn run(w: gateway.desk.World, lane: u64, cfg: gateway.config.Config, jobs: std.sync.Channel<Query>, boxes: [Mailbox], steps: [std.sync.Channel<Query>], lanes: Lanes)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio }
 {
     let idle_ns = if lane < cfg.database.least { MOST_IDLE_NS } else { std.num.min(cfg.database.idle_ms * 1_000_000, MOST_IDLE_NS) }
@@ -80,26 +148,41 @@ pub fn work(cfg: gateway.config.Config, lane: u64, jobs: std.sync.Channel<Query>
             // Connect only when there is something to run, so a gateway with a warm cache does not
             // need Postgres to start.
             let first: Query = if move std.mem.take(mut held) is .Some(query) { query } else { jobs.recv() catch { std.sync.ChannelClosed {} => return } }
+            if !is_awaited(cfg, first, boxes) { continue }
             let opened = try open(cfg)
             match move opened {
                 .Ok(live) => {
                     let ready = live
-                    answer(mut ready, first, boxes, false)
+                    let _ = lanes.open.fetch_add(1, .AcqRel)
+                    let _ = lanes.busy.fetch_add(1, .AcqRel)
+                    if begin(cfg, first, boxes) {
+                        answer(mut ready, first, boxes, false, lane, w)
+                        follow(mut ready, first, boxes, steps, lane, w)
+                    }
+                    let _ = lanes.busy.fetch_sub(1, .AcqRel)
                     break ready
                 },
                 .Err(e) => {
-                    std.sys.Stdio.eprintln("gateway: cannot reach Postgres: ${e.message}")
-                    deliver(first.reactor, outcome(first, .None, false), boxes)
+                    gateway.journal.write(cfg.journal, gateway.journal.error("Postgres cannot be reached").cause(e.message))
+                    deliver(first.reactor, outcome(first, .None, false, trouble_of(e.message)), boxes)
                     continue
                 },
             }
         }
         while !conn.is_closed() {
             match move jobs.recv_timeout(idle_ns) {
-                .Ok(query) => if (query.is_count && !is_alive(mut conn)) || !answer(mut conn, query, boxes, !query.is_count) {
-                    // Postgres hung up while nobody was asking. The question goes to a new connection.
-                    held = .Some(query.clone())
-                    break
+                .Ok(query) => {
+                    if !begin(cfg, query, boxes) { continue }
+                    let may_repeat = query.kind is .Read
+                    let _ = lanes.busy.fetch_add(1, .AcqRel)
+                    let is_lost = (!may_repeat && !is_alive(mut conn)) || !answer(mut conn, query, boxes, may_repeat, lane, w)
+                    if !is_lost { follow(mut conn, query, boxes, steps, lane, w) }
+                    let _ = lanes.busy.fetch_sub(1, .AcqRel)
+                    if is_lost {
+                        // Postgres hung up while nobody was asking. The question goes to a new connection.
+                        held = .Some(query.clone())
+                        break
+                    }
                 },
                 .Err(.Timeout) => break,
                 .Err(.Closed) => {
@@ -109,6 +192,38 @@ pub fn work(cfg: gateway.config.Config, lane: u64, jobs: std.sync.Channel<Query>
             }
         }
         conn.close()
+        let _ = lanes.open.fetch_sub(1, .AcqRel)
+    }
+}
+
+/// Whether whoever has asked still waits for `query` to run. If not, the answer says that it never did.
+priv fn is_awaited(cfg: gateway.config.Config, query: Query, boxes: [Mailbox]) -> bool needs { std.sys.Clock } {
+    if query.asked_ns == 0 || std.sys.Clock.now().saturating_sub(query.asked_ns) < cfg.database.connect_timeout_ms * 1_000_000 { return true }
+    deliver(query.reactor, outcome(query, .None, false), boxes)
+    false
+}
+
+/// The same, and says so when the statement runs now.
+priv fn begin(cfg: gateway.config.Config, query: Query, boxes: [Mailbox]) -> bool needs { std.sys.Clock } {
+    if !is_awaited(cfg, query, boxes) { return false }
+    if query.asked_ns > 0 { deliver(query.reactor, .Begun { ask: query.fetch }, boxes) }
+    true
+}
+
+priv fn trouble_of(message: str) -> gateway.desk.Trouble { if message.contains("reset by peer") { .Reset } else { .Other } }
+
+/// A handler that thinks longer than this in a transaction loses it, so that it cannot keep the lane.
+priv const THINKS_NS: u64 = 60_000_000_000
+
+/// Runs the statements of the transaction `first` has opened, until one ends it. A thread that gave up waiting, or lost the
+/// connection, still sends the end of its transaction, so there can be words left of one that is over.
+priv fn follow(mut conn: pg.Conn, first: Query, boxes: [Mailbox], steps: [std.sync.Channel<Query>], lane: u64, w: gateway.desk.World) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if !(first.kind is .Begin) || lane >= steps.len() { return }
+    while !conn.is_closed() && !(conn.tx_status() is .Idle) {
+        match move steps[lane].recv_timeout(THINKS_NS) {
+            .Ok(query) => if query.transaction == first.transaction { let _ = answer(mut conn, query, boxes, false, lane, w) },
+            .Err(_) => { let _ = try conn.simple_query("rollback") },
+        }
     }
 }
 
@@ -119,9 +234,13 @@ priv fn is_alive(mut conn: pg.Conn) -> bool needs { std.sys.Net, std.sys.Poll } 
 pub fn look_up(names: std.sync.Channel<Lookup>, boxes: [Mailbox]) needs { std.sys.Dns } {
     loop {
         let lookup: Lookup = names.recv() catch { std.sync.ChannelClosed {} => return }
-        let addrs = gateway.config.resolve(lookup.host, lookup.port)
-        deliver(lookup.reactor, .Address { origin: lookup.origin, addrs }, boxes)
+        answer_address(lookup, boxes)
     }
+}
+
+pub fn answer_address(lookup: Lookup, boxes: [Mailbox]) needs { std.sys.Dns } {
+    let (addrs, fault) = gateway.config.resolve(lookup.host, lookup.port)
+    deliver(lookup.reactor, .Address { origin: lookup.origin, addrs, fault }, boxes)
 }
 
 priv fn open(cfg: gateway.config.Config) -> pg.Conn
@@ -133,7 +252,14 @@ priv fn open(cfg: gateway.config.Config) -> pg.Conn
         config.application_name = cfg.database_name.clone()
         config.connect_timeout_ms = rules.connect_timeout_ms
         let skipped: u64 = 0
-        let live = if config.sslmode is .Disable { pg.connect(config)? } else { pg.connect_with_roots(config, gateway.secure.trusted(cfg.extra_authorities, mut skipped)?)? }
+        let live = if config.sslmode is .Disable {
+            pg.connect(config)?
+        } else if cfg.database_authorities is .Some(pem) {
+            let roots = tls.TrustStore.from_pem(pem) catch { _ => fail gateway.config.Startup { message: "sslrootcert of DATABASE_URL holds no certificate" } }
+            pg.connect_with_roots(config, move roots)?
+        } else {
+            pg.connect_with_roots(config, gateway.secure.trusted(cfg.extra_authorities, mut skipped)?)?
+        }
         // A lock held by a migration must not hold a lane. What is not set stays as the role has it.
         let limits = ""
         if rules.lock_timeout_ms > 0 { limits.push("SET lock_timeout = ${rules.lock_timeout_ms};") }
@@ -155,45 +281,71 @@ priv fn open(cfg: gateway.config.Config) -> pg.Conn
 
 /// Runs one statement and delivers what comes of it. False, with nothing delivered, when the connection was lost
 /// and `may_repeat`.
-priv fn answer(mut conn: pg.Conn, job: Query, boxes: [Mailbox], may_repeat: bool) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+priv fn answer(mut conn: pg.Conn, job: Query, boxes: [Mailbox], may_repeat: bool, lane: u64, w: gateway.desk.World) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let style = w.cfg.journal
+    // The time it has waited for this connection counts, as it does for whoever asks the pool of node-postgres.
+    let waited = if job.asked_ns > 0 { std.sys.Clock.now().saturating_sub(job.asked_ns) } else { 0 }
+    let began_ns = std.sys.Clock.wall().ns - waited.to_i64()
     let params: Vec<pg.Param> = []
     for p in job.params {
         params.push(match p {
             .Text(s) => pg.Param.text(s),
             .Int(n) => pg.Param.text("$n"),
             .Bool(b) => pg.Param.text(if b { "true" } else { "false" }),
+            .Null => pg.Param.null(),
         })
     }
     let reached = true
+    let changed: u64 = 0
+    let code: str = ""
+    let message: str = ""
+    let trouble: gateway.desk.Trouble = .Other
     let rows: Option<str> = try {
         let result = conn.query("${job.sql} /*application='gateway'*/", params, 0, .None)?
         let oids: Vec<u32> = Vec.with_capacity(result.fields.len())
         for field in result.fields { oids.push(field.type_oid) }
+        changed = std.num.max(result.rows_affected, 0i64).to_u64()
         .Some(gateway.queries.rows_json(oids, result.rows)?)
     } catch {
         gateway.queries.Unsupported { type_oid } => {
-            std.sys.Stdio.eprintln("gateway: query returned a column of unknown type $type_oid: ${job.sql}")
+            gateway.journal.write(style, gateway.journal.error("query returned a column of unknown type").count("type", type_oid.to_u64()).text("sql", job.sql))
             .None
         },
         pg.Error.Server(e) => {
-            std.sys.Stdio.eprintln("gateway: query failed: ${e.message}")
+            // Said before it hung up, of the session and not of this statement.
+            if may_repeat && e.severity == "FATAL" { return false }
+            gateway.journal.write(style, gateway.journal.warn("Postgres refused a statement").text("code", e.code).cause(e.message))
             reached = !is_unavailable(e.code)
+            code = e.code.clone()
+            message = e.message.clone()
             .None
         },
-        _ => {
+        lost => {
             if may_repeat { return false }
-            std.sys.Stdio.eprintln("gateway: lost the Postgres connection")
+            gateway.journal.write(style, gateway.journal.error("Unexpected database pool error").cause("Connection terminated unexpectedly"))
             reached = false
+            trouble = trouble_of("$lost")
             .None
         },
     }
-    deliver(job.reactor, outcome(job, rows, reached), boxes)
+    // TypeScript has no spans for transactions, whose statements do not go through its pool.
+    if job.trace is .Some(trace) && job.transaction == 0 && w.cfg.tracing.records(trace.id) {
+        let entropy = gateway.ids.Entropy.new()
+        let own = gateway.ids.hex_id(mut entropy, 8)
+        w.keep_spans([gateway.spans.of_statement(job.sql, trace, own, began_ns, std.sys.Clock.wall().ns, rows is .Some(_))])
+    }
+    if job.kind is .Statement | .Begin && rows is .Some(found) {
+        deliver(job.reactor, .Ran { ask: job.fetch, rows: found.clone(), changed, lane }, boxes)
+    } else if job.kind is .Statement | .Begin && reached {
+        deliver(job.reactor, .Refused { ask: job.fetch, code, message }, boxes)
+    } else {
+        deliver(job.reactor, outcome(job, rows, reached, trouble), boxes)
+    }
     true
 }
 
-priv fn outcome(job: Query, move rows: Option<str>, reached: bool) -> Done {
-    if job.is_count { return .Counted { flight: job.fetch, gen: job.gen, done: rows is .Some(_) } }
-    .Rows { fetch: job.fetch, gen: job.gen, rows, reached }
+priv fn outcome(job: Query, move rows: Option<str>, reached: bool, trouble: gateway.desk.Trouble = .Other) -> Done {
+    .Rows { fetch: job.fetch, gen: job.gen, rows, reached, trouble }
 }
 
 /// Whether an SQLSTATE says that the database, not the query, is the problem (`db-circuit-breaker.ts`).

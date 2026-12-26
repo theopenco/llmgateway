@@ -49,7 +49,7 @@ pub fn pin_value(credential: Credential) -> str {
 pub fn conversation_ids(messages_json: str) -> Vec<str> {
     let bound: Vec<str> = []
     let calls: Vec<str> = []
-    let doc = std.json.Doc.parse(messages_json) catch { std.json.Bad { .. } => return bound }
+    let doc = std.json.Doc.parse_with(messages_json, gateway.completion.STRICT) catch { std.json.Bad { .. } => return bound }
     let messages = elements(doc.root())
     let at = messages.len()
     while at > 0 && (bound.len() < MAX_IDS || calls.len() < MAX_IDS) {
@@ -107,8 +107,13 @@ priv fn push_signature(mut ids: Vec<str>, signature: str) {
 
 /// Whether the messages carry reasoning that only the provider it came from can read and that cannot be
 /// left out, such as Google's signatures (`hasProviderBoundReasoning` without the payloads of this API).
-pub fn is_bound(messages_json: str) -> bool {
-    let doc = std.json.Doc.parse(messages_json) catch { std.json.Bad { .. } => return false }
+pub fn is_bound(messages_json: str) -> bool { binds(messages_json, false) }
+
+/// The same with those payloads (`hasProviderBoundReasoning`).
+pub fn holds_bound(messages_json: str) -> bool { binds(messages_json, true) }
+
+priv fn binds(messages_json: str, counts_sealed: bool) -> bool {
+    let doc = std.json.Doc.parse_with(messages_json, gateway.completion.STRICT) catch { std.json.Bad { .. } => return false }
     let messages = doc.root()
     let items = messages.elems()
     while items.next(messages) is .Some(message) {
@@ -117,24 +122,39 @@ pub fn is_bound(messages_json: str) -> bool {
         let .Some(details) = details_of(message) else { continue }
         let list = details.elems()
         while list.next(details) is .Some(detail) {
-            if text_at(detail, "type") == "reasoning.encrypted" && text_at(detail, "data") != "" && !is_sealed(detail) { return true }
+            if text_at(detail, "type") == "reasoning.encrypted" && text_at(detail, "data") != "" && (counts_sealed || !is_sealed(detail)) { return true }
         }
     }
     false
 }
 
-/// Whether a pin found for one of [[conversation_ids]] names a credential the conversation has to stay
-/// with, rather than a payload that was refused.
-pub fn is_binding(pin: str) -> bool {
-    let doc = std.json.Doc.parse(pin) catch { std.json.Bad { .. } => return true }
-    if doc.root().get("rejected") is .Some(rejected) { !(rejected.as_bool() ?? false) } else { true }
+/// The credential the pins of [[conversation_ids]] name, in the same order. Those of payloads that were refused name
+/// none.
+pub fn conversation_pin(pins: Vec<Option<str>>) -> Option<Credential> {
+    for value in pins {
+        let .Some(json) = value else { continue }
+        let doc = std.json.Doc.parse(json) catch { std.json.Bad { .. } => continue }
+        let root = doc.root()
+        if !root.is_object() { return .None }
+        if root.get("rejected") is .Some(rejected) && (rejected.as_bool() ?? false) { continue }
+        let id = text_at(root, "providerKeyId")
+        let variable = text_at(root, "envVarName")
+        return .Some(Credential {
+            provider: text_at(root, "provider"),
+            api_key_hash: text_at(root, "apiKeyHash"),
+            source: text_at(root, "source"),
+            provider_key_id: if id == "" { .None } else { .Some(id) },
+            env_var_name: if variable == "" { .None } else { .Some(variable) },
+        })
+    }
+    .None
 }
 
 /// The ids of the payloads of this API a request sends back, newest first and each once: the ones to
 /// look up before it is sent (`accountBoundIds`).
 pub fn replayed_ids(messages_json: str) -> Vec<str> {
     let found: Vec<str> = []
-    let doc = std.json.Doc.parse(messages_json) catch { std.json.Bad { .. } => return found }
+    let doc = std.json.Doc.parse_with(messages_json, gateway.completion.STRICT) catch { std.json.Bad { .. } => return found }
     let messages = elements(doc.root())
     let at = messages.len()
     while at > 0 && found.len() < MAX_IDS {
@@ -228,7 +248,7 @@ priv fn named_ids(messages_json: str, error_text: str) -> Vec<str> {
     let found: Vec<str> = []
     let item = named_item(error_text)
     if item == "" { return found }
-    let doc = std.json.Doc.parse(messages_json) catch { std.json.Bad { .. } => return found }
+    let doc = std.json.Doc.parse_with(messages_json, gateway.completion.STRICT) catch { std.json.Bad { .. } => return found }
     let messages = doc.root()
     let items = messages.elems()
     while items.next(messages) is .Some(message) {
@@ -264,7 +284,7 @@ priv fn is_word(c: u8) -> bool { (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z'
 /// `dropped` is `None`: every retry on another credential goes without. `None` when that changes nothing.
 /// A turn that held nothing else goes as well.
 pub fn without_payloads(messages_json: str, dropped: Option<Vec<str>>) -> Option<str> {
-    let doc = std.json.Doc.parse(messages_json) catch { std.json.Bad { .. } => return .None }
+    let doc = std.json.Doc.parse_with(messages_json, gateway.completion.STRICT) catch { std.json.Bad { .. } => return .None }
     let messages = doc.root()
     let out = std.bytes.Bytes.with_capacity(messages_json.len())
     out.push_byte('[')

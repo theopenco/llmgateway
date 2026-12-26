@@ -1,0 +1,168 @@
+/// Models that draw over the Responses API, checked against testdata/image-responses.json, which
+/// `golden/image/responses.mjs` records from the compiled TypeScript.
+namespace gateway.responses_drawing_tests
+
+const NOW_MS: i64 = 1_700_000_000_000
+
+@derive(Copy)
+priv struct Broken {}
+
+priv fn part(node: std.json.DocNode, key: str) -> std.json.DocNode from { node } fails { Broken } {
+    let .Some(found) = node.get(key) else { fail Broken {} }
+    found
+}
+
+priv fn load() -> std.json.Doc needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let golden = std.sys.Fs.read_text("testdata/image-responses.json")?
+    let doc = std.json.Doc.new()
+    doc.parse_bytes_into_with(golden, std.json.ParseOptions {})?
+    doc
+}
+
+priv fn routes_of(root: std.json.DocNode) -> Vec<gateway.types.Route> fails { Broken, gateway.catalogue.Invalid } {
+    let routes: Vec<gateway.types.Route> = []
+    let described = part(root, "routes")?
+    let items = described.elems()
+    while items.next(described) is .Some(node) {
+        let provider = gateway.completion_tests.text(node, "provider")
+        let model = gateway.completion_tests.text(node, "model")
+        let traits = gateway.responses.parse_traits(part(node, "traits")?)?
+        let with_tool = provider == "meta"
+        let mapping = gateway.types.Mapping {
+            provider_id: provider.clone()
+            external_id: gateway.completion_tests.text(node, "externalId")
+            tools: true
+            json_output: true
+            json_output_schema: true
+            takes_prefill: true
+            reasoning: true
+            native: true
+            wire: if with_tool { .Image } else { .Responses }
+            images: if with_tool { .Some(gateway.image_body.Traits { api: .Responses }) } else { .None }
+            responses: .Some(traits)
+        }
+        routes.push(gateway.types.Route {
+            model: gateway.types.Model { id: model.clone(), name: model.clone(), family: "" }
+            mapping: move mapping
+            provider_id: provider.clone()
+            label: "$provider/$model"
+        })
+    }
+    routes
+}
+
+priv fn route_of(routes: Vec<gateway.types.Route>, case: std.json.DocNode) -> view gateway.types.Route from { routes } fails { Broken } {
+    let .Some(route) = routes.get_view(part(case, "route")?.as_u64() ?? 1000) else { fail Broken {} }
+    route
+}
+
+test "bodies for models that draw are TypeScript's byte for byte" {
+    provide { std.sys.Host } {
+        let doc = load()?
+        let routes = routes_of(doc.root())?
+        let cases = part(doc.root(), "bodies")?
+        assert cases.len() > 100
+        let refusals: u64 = 0
+        let items = cases.elems()
+        while items.next(cases) is .Some(case) {
+            let route = route_of(routes, case)?
+            let body = gateway.completion_tests.text(case, "body")
+            let .Native(req) = gateway.chat_request.parse(body) else {
+                std.test.fail_msg("not native: $body")
+                continue
+            }
+            let message = gateway.responses.refusal(req, route)
+            if route.mapping.wire is .Image {
+                let found = gateway.drawing.survey(req, route, gateway.contents.Limits {})
+                message = if found.refusal is .Some(refused) { .Some(refused.message.clone()) } else { .None }
+            }
+            std.test.assert_eq("refusal of $body", message, gateway.completion_tests.optional_text(case, "refused"))
+            if message is .Some(_) {
+                refusals += 1
+                continue
+            }
+            let wanted = gateway.completion_tests.text(case, "sent")
+            let sent = std.json.Doc.parse(wanted)?
+            // The generator gives the key as it is.
+            let key = gateway.completion_tests.optional_text(sent.root(), "prompt_cache_key")
+            let with = gateway.types.Outgoing {
+                safety_identifier: gateway.completion_tests.optional_text(sent.root(), "safety_identifier")
+                prompt_cache_key: if req.prompt_cache_key is .Some(_) { key } else { .None }
+                cache_mode: "auto"
+            }
+            let out = std.bytes.Bytes.new()
+            if route.mapping.wire is .Image { let _ = gateway.drawing.push(mut out, req, route, with, [], 0) } else { gateway.responses.push_body(mut out, req, route, with) }
+            gateway.completion_tests.check_same("${route.label} $body", out, wanted)
+        }
+        assert refusals >= 6
+    }
+}
+
+test "answers of models that draw have their pictures" {
+    provide { std.sys.Host } {
+        let doc = load()?
+        let routes = routes_of(doc.root())?
+        let cases = part(doc.root(), "answers")?
+        assert cases.len() > 50
+        let items = cases.elems()
+        while items.next(cases) is .Some(case) {
+            let route = route_of(routes, case)?
+            let upstream = gateway.completion_tests.text(case, "upstream")
+            let is_edit = gateway.completion.is_truthy(case.get("isEdit"))
+            let reply = gateway.wire.read(upstream, route, NOW_MS, 7, false, .Client, is_edit)?
+            let name = "${route.label} $is_edit $upstream"
+            let lines: str = ""
+            let pictures = part(case, "pictures")?
+            let urls = pictures.elems()
+            while urls.next(pictures) is .Some(url) {
+                if !lines.is_empty() { lines.push("\n") }
+                lines.push(url.as_str() ?? "")
+            }
+            std.test.assert_eq("$name: count", reply.images, pictures.len())
+            let got_lines: str = ""
+            for url in reply.pictures {
+                if !got_lines.is_empty() { got_lines.push("\n") }
+                got_lines.push(url)
+            }
+            gateway.completion_tests.check_same("$name: pictures", got_lines, lines)
+            std.test.assert_eq("$name: finish", reply.reason, gateway.completion_tests.optional_text(case, "finish"))
+            let out = std.bytes.Bytes.new()
+            gateway.completion.push(mut out, reply, gateway.completion_tests.meta_of(case, "id"), gateway.completion_tests.costs_of(case))
+            // The case has no costs.
+            out.truncate(std.bytes.find(out, 0, out.len(), b",\"usage\":"))
+            out.push_byte('}')
+            let written = std.json.Doc.parse_bytes(out)?
+            let .Some(choice) = part(written.root(), "choices")?.at(0) else { fail Broken {} }
+            let got = part(choice, "message")?
+            let want = part(case, "message")?
+            for key in ["content", "images", "tool_calls", "reasoning"] {
+                let raw: [u8] = if got.get(key) is .Some(node) { node.raw_bytes() } else { b"" }
+                let wanted: [u8] = if want.get(key) is .Some(node) { node.raw_bytes() } else { b"" }
+                gateway.completion_tests.check_same("$name: $key", raw, wanted)
+            }
+        }
+    }
+}
+
+test "a stream hands out a drawing when its message is done" {
+    provide { std.sys.Host } {
+        let doc = load()?
+        let routes = routes_of(doc.root())?
+        let cases = part(doc.root(), "events")?
+        assert cases.len() > 30
+        let items = cases.elems()
+        while items.next(cases) is .Some(case) {
+            let event = gateway.completion_tests.text(case, "event")
+            let s = gateway.stream.Stream.new("m", 0)
+            s.wire = .Responses
+            s.now_ms = NOW_MS
+            s.responses = gateway.responses.start(routes[0])
+            let out = std.bytes.Bytes.new()
+            let parsed = std.json.Doc.parse(event)?
+            gateway.responses.on_event(mut s, parsed.root(), mut out)?
+            let text = std.text.from_utf8_lossy(out)
+            let wanted = gateway.completion_tests.text(case, "choices")
+            if !text.contains(",\"choices\":$wanted,") { std.test.fail_msg("$event\n got: $text\nwant: $wanted") }
+        }
+    }
+}

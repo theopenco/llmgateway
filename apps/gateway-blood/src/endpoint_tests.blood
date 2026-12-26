@@ -59,8 +59,11 @@ priv fn environment_of(node: std.json.DocNode) -> gateway.credentials.Environmen
     found
 }
 
-priv fn printed(found: Option<gateway.endpoint.Endpoint>, external_id: str) -> str {
-    let .Some(e) = found else { return "nothing" }
+priv fn printed(found: Result<gateway.endpoint.Endpoint, gateway.endpoint.Astray>, external_id: str) -> str {
+    let e = match found {
+        .Ok(endpoint) => endpoint.clone(),
+        .Err(why) => return if why.is_elsewhere { "another API" } else { "${why.message} ${why.blames_setting}" },
+    }
     let scheme = if e.secure { "https" } else { "http" }
     let model = if e.model == external_id { "" } else { e.model.clone() }
     let port = if e.authority.contains(":") { "" } else { if (e.port == 443) == e.secure { "" } else { "bad port" } }
@@ -93,12 +96,16 @@ test "asks where TypeScript asks, with every kind of credential" {
                 }
                 let .Some(given) = case.get("credential") else { fail gateway.catalogue.Invalid { field: "credential" } }
                 let credential = credential_of(given)?
-                let found = gateway.endpoint.resolve(
+                let found = try gateway.endpoint.resolve(
                     mapping, providers.accesses[at], credential, environment_of(given), gateway.catalogue.flag(case, "stream")?,
                 )
-                // An answer over another API than the mapping's is left to TypeScript.
-                let want: str = "nothing"
-                if case.get("wanted") is .Some(wanted) && !wanted.is_null() && gateway.catalogue.text(wanted, "wire")? == wire {
+                let want: str = ""
+                let .Some(wanted) = case.get("wanted") else { fail gateway.catalogue.Invalid { field: "wanted" } }
+                if gateway.catalogue.optional_text(wanted, "error")? is .Some(message) {
+                    want = "$message ${gateway.catalogue.flag(wanted, "isSetting")?}"
+                } else if gateway.catalogue.text(wanted, "wire")? != wire {
+                    want = "another API"
+                } else {
                     let headers = gateway.catalogue.optional_text(wanted, "headers")? ?? ""
                     let model = gateway.catalogue.optional_text(wanted, "model")? ?? ""
                     want = "${gateway.catalogue.text(wanted, "url")?}$headers $model"
@@ -149,8 +156,8 @@ test "reaches every active mapping behind a base URL of one's own" {
             }
             for streaming in [false, true] {
                 let want = cell(row, if streaming { 3 } else { 2 })
-                let found = gateway.endpoint.resolve(mapping, providers.accesses[at], credential, nothing, streaming)
-                let got = if found is .Some(e) {
+                let found = try gateway.endpoint.resolve(mapping, providers.accesses[at], credential, nothing, streaming)
+                let got = if found is .Ok(e) {
                     assert e.host == "own.example.com" && e.port == 443 && e.secure && e.guarded
                     e.path.clone()
                 } else {
@@ -168,14 +175,14 @@ priv fn cell(row: std.json.DocNode, at: u64) -> Option<str> {
     if row.at(at) is .Some(value) { value.as_str() } else { .None }
 }
 
-priv fn plain(base_url: str) -> Option<gateway.endpoint.Endpoint> {
+priv fn plain(base_url: str, key: str = "sk") -> gateway.endpoint.Endpoint fails { gateway.endpoint.Astray } {
     let mapping = gateway.types.Mapping {
         provider_id: "p",
         external_id: "m",
         endpoint: .Some(gateway.endpoint.Plan {
             hosts: [gateway.endpoint.Case { text: .Some("{base}") }],
             urls: [gateway.endpoint.Case { text: .Some("{host}/chat") }],
-            headers: [gateway.endpoint.Case { text: .Some("\r\nAuthorization: Bearer {access}") }],
+            headers: [gateway.endpoint.Case { text: .Some("\r\nAuthorization: Bearer {access}\r\nx-key: {access}") }],
         }),
     }
     let access = gateway.endpoint.Access {
@@ -185,25 +192,39 @@ priv fn plain(base_url: str) -> Option<gateway.endpoint.Endpoint> {
         settings: [gateway.endpoint.Setting { name: "base", from: [gateway.endpoint.Source { place: .Own, key: "" }] }],
         service_account: false,
     }
-    let credential = gateway.credentials.Credential { kind: .Own, key: "sk", base_url: .Some(base_url.clone()) }
-    gateway.endpoint.resolve(mapping, access, credential, gateway.credentials.Environment.new(), false)
+    let credential = gateway.credentials.Credential { kind: .Own, key: key.clone(), base_url: .Some(base_url.clone()) }
+    gateway.endpoint.resolve(mapping, access, credential, gateway.credentials.Environment.new(), false)?
 }
 
-test "takes only base URLs that a URL parser leaves alone" {
-    let good = [
-        ("https://API.Example.com/v1//", "api.example.com 443 /v1/chat"),
-        ("https://a.b:443", "a.b 443 /chat"),
-        ("http://a.b:443", "a.b:443 443 /chat"),
-        ("http://127.0.0.1:8080/x", "127.0.0.1:8080 8080 /x/chat"),
-    ]
-    for case in good {
-        let got: str = if plain(case.0) is .Some(e) { "${e.authority} ${e.port} ${e.path}" } else { "refused" }
-        assert got == case.1
+test "makes of odd base URLs and keys what fetch does" {
+    provide { std.sys.Host } {
+        let doc = std.json.Doc.parse_bytes(std.sys.Fs.read("testdata/endpoint-odd.json")?)?
+        let tally = Tally {}
+        let list = doc.root()
+        let items = list.elems()
+        while items.next(list) is .Some(item) {
+            let base = gateway.catalogue.text(item, "base")?
+            let key = gateway.catalogue.text(item, "key")?
+            let e = plain(base, key)?
+            let got: str = if e.fault is .Some(fault) {
+                "${fault.text} | ${fault.why ?? ""}"
+            } else {
+                "${e.authority} ${e.path}${e.headers.replace("\r\n", " ").replace(": ", " ")}"
+            }
+            let want = gateway.catalogue.optional_text(item, "sent")?
+            if want is .None { want = .Some("${gateway.catalogue.text(item, "error")?} | ${gateway.catalogue.optional_text(item, "why")? ?? ""}") }
+            tally.check(got, want ?? "", "$base with $key")
+        }
+        assert tally.first == ""
+        assert tally.seen >= 50
     }
-    let odd = [
-        "", "/", "ftp://a.b", "https://", "https://user@a.b", "https://a.b:0", "https://a.b:70000", "https://a.b:x", "https://[::1]",
-        "https://1.2.3", "https://0x7f.1", "https://127.0.0.01", "https://127.0.0.256", "https://a.b/../c", "https://a.b/./c", "https://a.b/%2E%2e/c",
-        "https://a.b/ c", "https://a.b/#c", "https://a.b\\c", "https://bücher.example", "https://a.b/\r\nx: y",
-    ]
-    for url in odd { assert (if plain(url) is .None { "refused" } else { url.clone() }) == "refused" }
+}
+
+priv fn project(message: str) -> Option<str> { gateway.vertex_project.project_in(message) }
+
+test "finds the project Google names" {
+    assert project("Publisher Model `projects/123/locations/global/publishers/google/models/x` was not found") == .Some("123")
+    assert project("projects//locations/ Projects/My-1/Locations/") == .Some("My-1")
+    assert project("projects/a_b/locations/") == .None
+    assert project("") == .None
 }

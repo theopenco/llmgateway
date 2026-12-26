@@ -1,0 +1,278 @@
+/// `POST /v1/messages` against the TypeScript gateway, recorded by `golden/messages/`.
+namespace gateway.messages_tests
+
+priv const REQUESTS: str = "testdata/messages-requests.json"
+priv const ANSWERS: str = "testdata/messages-answers.json"
+priv const STREAMS: str = "testdata/messages-streams.json"
+
+@derive(Copy)
+priv struct Broken {}
+
+/// A text stored as pieces, some of them only by their number.
+priv fn joined(root: std.json.DocNode, parts: std.json.DocNode) -> str fails { Broken } {
+    let .Some(pieces) = root.get("pieces") else { fail Broken {} }
+    let out = std.bytes.Bytes.new()
+    let items = parts.elems()
+    while items.next(parts) is .Some(part) {
+        if part.is_str() {
+            out.push_bytes(part.as_str_bytes() ?? [])
+        } else {
+            let .Some(piece) = pieces.at(part.as_u64() ?? std.u64.MAX) else { fail Broken {} }
+            out.push_bytes(piece.as_str_bytes() ?? [])
+        }
+    }
+    // Halves of characters stand as escapes in the recorded texts, as they do in JSON.
+    out.into_str_lossy()
+}
+
+priv fn field(root: std.json.DocNode, case: std.json.DocNode, key: str) -> str fails { Broken } {
+    let .Some(parts) = case.get(key) else { fail Broken {} }
+    joined(root, parts)?
+}
+
+priv fn is_hex(c: u8) -> bool { (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') }
+
+/// Whether 32 hex digits stand at `at`, with the hyphens of a UUID if `hyphens`.
+priv fn is_random(text: [u8], at: u64, hyphens: bool) -> bool {
+    let len: u64 = if hyphens { 36 } else { 32 }
+    if at + len > text.len() { return false }
+    for i in 0..len {
+        let is_hyphen = hyphens && (i == 8 || i == 13 || i == 18 || i == 23)
+        if is_hyphen && text[at + i] != '-' { return false }
+        if !is_hyphen && !is_hex(text[at + i]) { return false }
+    }
+    true
+}
+
+/// Random ids numbered in the order they appear, as `golden/messages/route.mjs` does it.
+priv fn numbered(text: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let seen: Vec<str> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let is_search = std.bytes.starts_with(text[at..], "srvtoolu_") && is_random(text, at + 9, false)
+        if !is_search && !is_random(text, at, true) {
+            out.push_byte(text[at])
+            at += 1
+            continue
+        }
+        let len: u64 = if is_search { 41 } else { 36 }
+        let id = std.text.from_utf8_lossy(text[at..(at + len)])
+        let place = seen.len()
+        for i in 0..seen.len() { if seen[i] == id { place = i } }
+        if place == seen.len() { seen.push(move id) }
+        if is_search { out.push_str("srvtoolu_") }
+        out.push_str("<id ${place + 1}>")
+        at += len
+    }
+    out.into_str_lossy()
+}
+
+/// The answer to a stream that arrives in pieces cut at `cuts`.
+priv fn streamed(given: [u8], cuts: [u64]) -> str needs { std.sys.Random } {
+    let entropy = gateway.ids.Entropy.new()
+    let s = gateway.messages_stream.Stream.new("asked")
+    let out = std.bytes.Bytes.new()
+    let is_over = false
+    let from: u64 = 0
+    for cut in cuts {
+        if !is_over { is_over = gateway.messages_stream.feed(mut s, given[from..cut], mut entropy, mut out) }
+        from = cut
+    }
+    if !is_over { is_over = gateway.messages_stream.feed(mut s, given[from..], mut entropy, mut out) }
+    if !is_over { gateway.messages_stream.end(mut s, mut out) }
+    numbered(out)
+}
+
+test "streams become Anthropic's events" {
+    provide { std.sys.Host } {
+        let doc = std.json.Doc.parse(std.sys.Fs.read_text(STREAMS)?)?
+        let root = doc.root()
+        let .Some(cases) = root.get("cases") else { fail Broken {} }
+        let items = cases.elems()
+        let refused: u64 = 0
+        while items.next(cases) is .Some(case) {
+            let name = gateway.completion_tests.text(case, "name")
+            let given = field(root, case, "given")?
+            let want = field(root, case, "answer")?
+            let status = gateway.completion_tests.tokens(case, "status") ?? 0
+            if gateway.completion_tests.tokens(case, "givenStatus") is .Some(before) {
+                let error = gateway.messages_answer.refusal(before, given)
+                if before < 500 {
+                    gateway.completion_tests.check_same("$name: body", error, want)
+                } else {
+                    let out = std.bytes.Bytes.new()
+                    gateway.messages_stream.push_failed(mut out, error)
+                    gateway.completion_tests.check_same("$name: events", out, want)
+                }
+                continue
+            }
+            match gateway.messages_stream.first_event(given) {
+                .Refused { status: told, body } => {
+                    refused += 1
+                    std.test.assert_eq("$name: status", told, status)
+                    gateway.completion_tests.check_same("$name: refusal", body, want)
+                    continue
+                },
+                _ => std.test.assert_eq("$name: status", status, 200u64),
+            }
+            gateway.completion_tests.check_same(name, streamed(given, []), want)
+            // Wherever the pieces are cut, the same comes out.
+            let cuts: Vec<u64> = []
+            for cut in 1..given.len() { cuts.push(cut) }
+            gateway.completion_tests.check_same("$name: byte by byte", streamed(given, cuts), want)
+        }
+        assert cases.len() >= 400 && refused >= 10
+    }
+}
+
+test "answers become Anthropic's messages" {
+    provide { std.sys.Host } {
+        let doc = std.json.Doc.parse(std.sys.Fs.read_text(ANSWERS)?)?
+        let root = doc.root()
+        let .Some(cases) = root.get("cases") else { fail Broken {} }
+        let items = cases.elems()
+        let entropy = gateway.ids.Entropy.new()
+        while items.next(cases) is .Some(case) {
+            let name = gateway.completion_tests.text(case, "name")
+            let given = field(root, case, "given")?
+            let want = field(root, case, "answer")?
+            let status = gateway.completion_tests.tokens(case, "status") ?? 0
+            let before = gateway.completion_tests.tokens(case, "givenStatus") ?? 0
+            if before != 200 {
+                std.test.assert_eq("$name: status", status, before)
+                gateway.completion_tests.check_same(name, gateway.messages_answer.refusal(before, given), want)
+                continue
+            }
+            let got = gateway.messages_answer.read(given, mut entropy) catch {
+                gateway.messages.Fault { status: failed, message, is_known } => {
+                    std.test.assert_eq("$name: status", failed, status)
+                    if is_known { gateway.completion_tests.check_same(name, gateway.messages.error_body(failed, message), want) }
+                    continue
+                },
+            }
+            std.test.assert_eq("$name: status", status, 200u64)
+            gateway.completion_tests.check_same(name, numbered(got), want)
+        }
+        assert cases.len() >= 200
+    }
+}
+
+test "an event waits for its end before it is judged" {
+    let whole: str = ": ping\n\nevent: error\ndata: {\"error\":{\"message\":\"m\"},\"llmgateway_http_status\":429}\n"
+    let bytes = std.bytes.of_str(whole)
+    for cut in 0..bytes.len() { assert gateway.messages_stream.first_event(bytes[..cut]) is .Pending }
+    assert gateway.messages_stream.first_event(bytes) is .Refused { status: 429, .. }
+}
+
+test "only limits pass from the inner answer" {
+    for name in ["Retry-After", "ratelimit", "RateLimit-Policy", "x-ratelimit-reset", "X-RateLimit"] { assert gateway.messages.is_limit_header(name) }
+    for name in ["ratelimit-", "ratelimits", "x-ratelimit-reset-tokens", "x-retry-after", "ratelimit-1", "date"] { assert !gateway.messages.is_limit_header(name) }
+}
+
+/// The first value of a header in a recorded request, else nothing.
+priv fn header(case: std.json.DocNode, name: str) -> str { if case.get("headers") is .Some(headers) { gateway.completion_tests.optional_text(headers, name) ?? "" } else { "" } }
+
+test "requests become the chats TypeScript makes" {
+    provide { std.sys.Host } {
+        let doc = std.json.Doc.parse(std.sys.Fs.read_text(REQUESTS)?)?
+        let root = doc.root()
+        let .Some(cases) = root.get("cases") else { fail Broken {} }
+        let items = cases.elems()
+        let entropy = gateway.ids.Entropy.new()
+        let taken: u64 = 0
+        while items.next(cases) is .Some(case) {
+            let name = gateway.completion_tests.text(case, "name")
+            let given = field(root, case, "body")?
+            let is_marked = gateway.value.may_hold_halves(given)
+            let copy = if is_marked { gateway.halves.mark(given) } else { std.bytes.Bytes.new() }
+            let text: [u8] = if is_marked { copy } else { given }
+            let parsed: Result<std.json.Doc, std.json.Bad> = try std.json.Doc.parse_bytes_with(text, gateway.messages.JSON)
+            let .Ok(body) = parsed else {
+                std.test.assert_eq("$name: broken", true, case.get("sent") is .None)
+                continue
+            }
+            // Documents are refused only while the chat is made.
+            let is_refused = case.get("answer") is .Some(_)
+            if !gateway.messages_schema.accepts(body.root()) {
+                std.test.assert_eq("$name: refused", true, is_refused)
+                let .Some(refusal) = gateway.messages_refusal.explain(gateway.value.parse(given)?)? else {
+                    std.test.fail_msg("$name: nothing to explain")
+                    continue
+                }
+                gateway.completion_tests.check_same(name, gateway.messages.error_body(400, refusal.message), field(root, case, "answer")?)
+                continue
+            }
+            let chat = gateway.messages_request.lower(body.root(), header(case, "anthropic-beta"), is_marked, mut entropy) catch {
+                gateway.messages.Fault { status, message, is_known } => {
+                    std.test.assert_eq("$name: fault", true, is_refused)
+                    if is_known { gateway.completion_tests.check_same(name, gateway.messages.error_body(status, message), field(root, case, "answer")?) }
+                    continue
+                },
+            }
+            if is_refused {
+                std.test.fail_msg("$name: taken")
+                continue
+            }
+            taken += 1
+            gateway.completion_tests.check_same(name, numbered(chat.body), field(root, case, "sent")?)
+            check_told(name, case, chat)
+        }
+        assert taken >= 250
+    }
+}
+
+/// What the headers of the inner request say about the body.
+priv fn check_told(name: str, case: std.json.DocNode, chat: gateway.messages_request.Lowered) needs { std.test.Asserts } {
+    let sent: Vec<(str, str)> = []
+    if case.get("sentHeaders") is .Some(headers) {
+        let pairs = headers.elems()
+        while pairs.next(headers) is .Some(pair) { if pair.at(0) is .Some(key) && pair.at(1) is .Some(value) { sent.push((key.as_str() ?? "", value.as_str() ?? "")) } }
+    }
+    std.test.assert_eq("$name: markers", chat.has_markers, sent.any({ pair => pair.0 == "x-internal-client-cache-markers" }))
+    std.test.assert_eq("$name: thinking", chat.thinks_by_budget, sent.any({ pair => pair.0 == "x-llmgateway-thinking-type" }))
+    if ["x-session-id", "x-session-affinity", "session_id", "session-id"].any({ key => header(case, key).len() > 0 }) { return }
+    let told = ""
+    for pair in sent { if pair.0 == "x-session-id" { told = pair.1.clone() } }
+    std.test.assert_eq("$name: session", chat.session ?? "", told)
+}
+
+test "content types are told apart as by @hono/zod-openapi" {
+    for type in ["application/json", "application/json; charset=utf-8", "APPLICATION/JSON;charset=UTF-8", "application/json;a=b;c=d", "application/vnd.api+json; x=application/json", "application/json;  boundary=x y", "application/json;a=b=c"] { assert gateway.messages_route.is_json(type) }
+    for type in [
+        "application/json;",
+        "application/json ;charset=utf-8",
+        "application/json; charset",
+        "application/json; charset=",
+        "application/json; =x",
+        "application/json;a=b;",
+        "application/json; a b=c",
+        "application/+json; x=application/json",
+        "application/a1+json; x=application/json",
+        "text/plain; x=application/json",
+        "application/jsonx",
+        "application/json; a_b=c",
+        "xapplication/json",
+        "application/json, application/json",
+        "application/a+b+json;x=1",
+    ] { assert !gateway.messages_route.is_json(type) }
+}
+
+/// A stream of 200 pieces of text, which is what this code spends its day on.
+pub fn bench_stream(mut b: std.perf.Bencher) -> u64 {
+    let given = std.bytes.Bytes.new()
+    for _i in 0u64..200 {
+        given.push_str("data: {\"id\":\"chatcmpl-abc\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"provider/model\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" some words\"},\"finish_reason\":null}]}\n\n")
+    }
+    let total: u64 = 0
+    while b.step() {
+        let s = gateway.messages_stream.Stream.new("asked")
+        let out = std.bytes.Bytes.with_capacity(40_000)
+        provide { std.sys.Random.Fixed } {
+            let entropy = gateway.ids.Entropy.new()
+            let _ = gateway.messages_stream.feed(mut s, given, mut entropy, mut out)
+        }
+        total = total.wrapping_add(out.len())
+    }
+    total
+}

@@ -1,0 +1,62 @@
+/// The reads behind free models, custom providers, carriers and dynamic routes.
+namespace gateway.queries
+
+const MEMBERSHIP_COLUMNS: [str; 16] = [
+    "id", "created_at", "updated_at", "user_id", "organization_id", "team_id", "team_assignment_source", "role",
+    "role_assignment_source", "manual_role", "max_api_keys", "usage_limit", "period_usage_limit",
+    "period_usage_duration_value", "period_usage_duration_unit", "scim_external_id",
+]
+
+const USER_COLUMNS: [str; 25] = [
+    "id", "created_at", "updated_at", "name", "email", "email_verified", "image", "onboarding_completed",
+    "newsletter_subscribed", "status", "block_reason", "risk_status", "risk_flagged_at", "risk_flag_source",
+    "risk_flag_ip", "risk_flag_details", "risk_reviewed_at", "risk_reviewed_by", "risk_archived_at", "username",
+    "profile_public", "profile_hide_picture", "bio", "github_username", "x_username",
+]
+
+/// Where the user's `email_verified` stands in a row of [[organization_user]].
+pub const EMAIL_VERIFIED: u64 = 21
+
+const ORGANIZATION_USER_SQL: Statement = prepared(organization_user_sql())
+const CUSTOM_KEYS_SQL: Statement = prepared(custom_keys_sql())
+const CUSTOM_MODEL_SQL: Statement = prepared(select(CUSTOM_MODEL_COLUMNS, r#"from "custom_model" where (("custom_model"."status" = $1) and ("custom_model"."provider_key_id" = $2) and ("custom_model"."model_name" = $3)) limit $4"#))
+const CARRIER_CLAIM_SQL: Statement = prepared(r#"select "provider_id", "custom_name", "custom_base_url" from "provider_claim" where (("provider_claim"."provider_id" = $1) and ("provider_claim"."status" = $2)) limit $3"#)
+const PUBLISHED_ROUTE_SQL: Statement = prepared(r#"select "dynamic_route"."id", "dynamic_route"."name", "dynamic_route_version"."version", "dynamic_route_version"."graph" from "dynamic_route" inner join "dynamic_route_version" on "dynamic_route"."published_version_id" = "dynamic_route_version"."id" where (("dynamic_route"."project_id" = $1) and ("dynamic_route"."name" = $2) and ("dynamic_route"."enabled" = $3)) limit $4"#)
+
+priv fn organization_user_sql() -> str {
+    let out = "select "
+    push_columns(mut out, "user_organization", MEMBERSHIP_COLUMNS)
+    out.push(", ")
+    push_columns(mut out, "user", USER_COLUMNS)
+    out.push(r#" from "user_organization" inner join "user" on "user_organization"."user_id" = "user"."id" where "user_organization"."organization_id" = $1 limit $2"#)
+    out
+}
+
+priv fn custom_keys_sql() -> str {
+    provider_keys_sql(r#"("provider_key"."organization_id" = $2) and ("provider_key"."provider" = $3) and ("provider_key"."name" = $4)"#)
+}
+
+/// One member of the organization, whichever Postgres finds first. Free models go by their address.
+pub fn organization_user(organization_id: str) -> Query {
+    hashed(ORGANIZATION_USER_SQL, [t(organization_id), .Int(1)], ["user_organization", "user"], "userFromOrg:$organization_id")
+}
+
+/// The keys of an organization's custom provider, by the name it gave it.
+pub fn custom_provider_keys(organization_id: str, name: str) -> Query {
+    hashed(CUSTOM_KEYS_SQL, [t("active"), t(organization_id), t("custom"), t(name)], ["provider_key"], "providerKey:custom:$organization_id:$name")
+}
+
+/// What the organization says about a model of a custom provider.
+pub fn custom_model(key_id: str, model: str) -> Query {
+    hashed(CUSTOM_MODEL_SQL, [t("active"), t(key_id), t(model), .Int(1)], ["custom_model"], "customModel:$key_id:$model")
+}
+
+/// Where a carrier outside of the catalogue is reached.
+pub fn carrier_claim(provider: str) -> Query {
+    hashed(CARRIER_CLAIM_SQL, [t(provider), t("active"), .Int(1)], ["provider_claim"], "airsideProvider:v2:$provider")
+}
+
+/// The version of a project's dynamic route that is live.
+pub fn published_route(project_id: str, name: str) -> Query {
+    hashed(PUBLISHED_ROUTE_SQL, [t(project_id), t(name), .Bool(true), .Int(1)], ["dynamic_route", "dynamic_route_version"], "dynamicRoute:$project_id:$name")
+}

@@ -1,0 +1,25 @@
+namespace gateway.desk
+
+test "a body nested a million times deep needs no deep stack" {
+    provide { Host, std.tasks.PoolTasks } {
+        let text = std.bytes.Bytes.new()
+        text.push_str("{\"model\":\"m\",\"input\":")
+        for _i in 0..900_000u64 { text.push_byte('[') }
+        for _i in 0..900_000u64 { text.push_byte(']') }
+        text.push_byte('}')
+        let model = scope {
+            let read = fork { gateway.value.text_at(shallow(text), "model") is .Some("m") }
+            read.join_ok()
+        }
+        assert model
+    }
+}
+
+test "the head of an answer says every header once, sorted, and the last value wins" {
+    let out = std.bytes.Bytes.new()
+    push_head_of_answer(mut out, 429, "x-trace-id: 1\r\nRetry-After: 5\r\nvary: Origin\r\nretry-after: 1\r\nVary: Accept\r\ncontent-type: a/b\r\n", .Counted(3), "now", .None)
+    assert out.into_str_lossy() == "HTTP/1.1 429 Too Many Requests\r\ncontent-type: a/b\r\nretry-after: 1\r\nvary: Accept, Origin\r\nx-trace-id: 1\r\nContent-Length: 3\r\nDate: now\r\nConnection: close\r\n\r\n"
+    let stream = std.bytes.Bytes.new()
+    push_head_of_answer(mut stream, 200, "connection: keep-alive\r\ntransfer-encoding: chunked\r\n", .Chunks, "now", .Some(5))
+    assert stream.into_str_lossy() == "HTTP/1.1 200 OK\r\nconnection: keep-alive\r\ntransfer-encoding: chunked\r\nDate: now\r\n\r\n"
+}

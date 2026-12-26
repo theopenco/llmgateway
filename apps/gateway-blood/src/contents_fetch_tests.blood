@@ -1,0 +1,38 @@
+/// Hosts of pictures that answer in every way `processImageUrl` has words for. The texts are its own.
+namespace gateway.contents_fetch_tests
+
+priv const HEAD: str = "HTTP/1.1 200 OK\r\n"
+
+/// What comes of a host that gives `answer`, with a limit of a thousandth of a megabyte (1048 bytes).
+priv fn told(answer: str, timeout_ms: u64 = 2_000) -> str needs { gateway.desk.Host, std.tasks.Tasks } {
+    let (_, said) = gateway.desk.exchange_with(answer) { mut d, url =>
+        let limits = gateway.contents.Limits { max_mb: 0.001, plan: "pro" }
+        try {
+            let picture = gateway.contents_fetch.fetch(mut d, url, limits, timeout_ms, .Provider)?
+            "${picture.mime} ${picture.bytes.len()}"
+        } catch {
+            gateway.contents.Refused { message, .. } => message,
+            gateway.desk.Left {} => "left",
+        }
+    }
+    said
+}
+
+test "a host of pictures is read as TypeScript reads it" {
+    provide { gateway.desk.Host, std.tasks.PoolTasks } {
+        let gif = "Content-Length: 6\r\n\r\nGIF89a"
+        std.test.assert_eq_str("declared", told("${HEAD}Content-Type: Image/PNG; x=y\r\n$gif"), "image/png 6")
+        std.test.assert_eq_str("declared twice", told("${HEAD}Content-Type: image/png\r\nContent-Type: image/png\r\n$gif"), "image/png, image/png 6")
+        std.test.assert_eq_str("not declared", told("$HEAD$gif"), "image/gif 6")
+        std.test.assert_eq_str("a download", told("${HEAD}Content-Type: application/octet-stream\r\n$gif"), "image/gif 6")
+        std.test.assert_eq_str("a download of something else", told("${HEAD}Content-Type: binary/octet-stream\r\nContent-Length: 6\r\n\r\nabcdef"), "URL does not point to a valid image")
+        std.test.assert_eq_str("a page", told("${HEAD}Content-Type: text/html\r\nContent-Length: 9999\r\n\r\nabc"), "URL does not point to a valid image")
+        std.test.assert_eq_str("not there", told("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"), "Failed to fetch image: HTTP 404")
+        std.test.assert_eq_str("elsewhere", told("HTTP/1.1 302 Found\r\nLocation: /b\r\nContent-Length: 0\r\n\r\n"), "URL redirects are not allowed for security reasons. Use the final URL directly.")
+        std.test.assert_eq_str("announced too large", told("${HEAD}Content-Type: image/png\r\nContent-Length: 2000000\r\n\r\nabc"), "Image size (2.0MB) exceeds your current limit of 0.001MB.")
+        let long = std.bytes.Bytes.new()
+        for _i in 0..1_200 { long.push_byte('x') }
+        std.test.assert_eq_str("too large", told("${HEAD}Content-Type: image/png\r\nTransfer-Encoding: chunked\r\n\r\n4b0\r\n${long.to_str() ?? ""}\r\n0\r\n\r\n"), "Image size (0.1MB) exceeds your current limit of 0.001MB.")
+        std.test.assert_eq_str("cut off", told("${HEAD}Content-Type: image/png\r\nContent-Length: 100\r\n\r\nabc"), "Failed to fetch image: could not connect to the image host (connection or TLS error)")
+    }
+}

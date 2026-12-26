@@ -1,0 +1,1482 @@
+/// A session in OpenAI's realtime protocol, which xAI and Azure speak too: the port of apps/gateway/src/realtime/session.ts. The
+/// gateway looks at every event of the client, starts each answer itself so that the account is checked before it, and
+/// writes the row of an answer or a transcript before the client hears of it.
+namespace gateway.realtime_openai
+
+/// The gateway's own `session.update`, which keeps the provider from answering by itself. An error names it.
+priv const CONTROL_ID: str = "event_lmg_disable_auto_response"
+/// The one that pins the model of a session that only transcribes. Without it nothing could be billed.
+priv const PIN_ID: str = "event_lmg_pin_transcription_model"
+
+/// The model that writes down what the client says, by the name the client gave it.
+priv struct Scribe {
+    model: gateway.realtime.Which,
+    requested: str,
+}
+
+/// Something that has to be found out before an event of the client's may go on.
+@derive(Copy)
+priv enum Step { Account(gateway.realtime.Which), Tools, Images, Gate }
+
+/// What happens with an event once it may go on.
+priv enum Then {
+    CreateItem,
+    /// Speech. Where time is billed, its base64 comes with it.
+    Append(std.bytes.Bytes, Option<str>),
+    Commit(std.bytes.Bytes),
+    PassOn(std.bytes.Bytes),
+    Update(Update),
+    Answer,
+}
+
+/// A `session.update` that passed the checks which need nobody else.
+priv struct Update {
+    names_model: bool,
+    /// The transcription model it asks for.
+    scribe: Option<Scribe> = .None,
+    /// Whether it switches transcription on or off, if either.
+    transcribes: Option<bool> = .None,
+    is_nested: bool = false,
+}
+
+/// The event of the client's that is worked on. The ones behind it wait.
+priv struct Work {
+    message: gateway.value.Value = .Null,
+    then: Then,
+    steps: Vec<Step>,
+    at: u64 = 0,
+    ask: Option<u64> = .None,
+}
+
+/// The look at the account before an answer. There is one at a time.
+@derive(Copy)
+priv struct Gate {
+    ask: u64,
+    /// Started by the gateway at the end of speech, and by no event of the client's.
+    is_own: bool,
+}
+
+/// What a charge is for.
+priv enum Charge {
+    Answer {
+        id: str,
+        status: str,
+        counts: gateway.realtime_pricing.Counts,
+        costs: gateway.realtime.Costs,
+        /// The provider's running total, where time is billed.
+        seconds: Option<f64>,
+        texts: u64,
+    },
+    Transcript { item: str, index: str, usage: gateway.realtime_transcription.Usage, costs: gateway.realtime_transcription.Costs },
+}
+
+/// A charge on its way, and the event that is delivered after it.
+priv struct Bill {
+    ask: u64,
+    charge: Charge,
+    data: std.bytes.Bytes,
+    /// Set once the row is being written.
+    total: Option<gateway.scores.Num> = .None,
+}
+
+/// The look at the account after a transcript.
+priv struct Audit {
+    ask: u64,
+    credits: str = "0",
+    model: gateway.realtime.Which,
+}
+
+/// Time and texts no answer reported, charged at the end.
+priv struct Rest {
+    ask: u64,
+    seconds: f64,
+    costs: gateway.realtime.Costs,
+}
+
+pub struct Session {
+    priv base: gateway.realtime_voice.Base,
+    /// Whether the client wants an answer at the end of speech. The provider is always told not to give one by itself.
+    priv wants_answers: bool,
+    priv hears_turns: bool,
+    /// How many `session.updated` belong to updates of the gateway's own.
+    priv hidden_updates: u64 = 0,
+    /// The answer in progress, `pending` until it has an id.
+    priv in_flight: Option<str> = .None,
+    priv started_at: Option<i64> = .None,
+    /// Speech ended during an answer: the next one starts after it.
+    priv owes_answer: bool = false,
+    /// Kept when transcription is switched off again, because what was said before is still to be billed.
+    priv scribe: Option<Scribe> = .None,
+    priv transcribes: bool,
+    /// The session has no other purpose than transcription.
+    priv only_transcribes: bool,
+    /// Texts of the user's since the last answer that was billed.
+    priv texts: u64 = 0,
+    priv meter: Option<gateway.realtime_meter.Meter>,
+    /// Pieces of speech whose transcript is still to be billed.
+    priv untranscribed: std.BTreeSet<str>,
+    /// Speech that is transcribed although nobody has committed it.
+    priv live_item: Option<str> = .None,
+    priv tool_calls: std.BTreeSet<str>,
+    priv finished_calls: std.BTreeSet<str>,
+    priv draining: bool = false,
+    priv drain_until: Option<i64> = .None,
+    priv drain_code: u16 = 1000,
+    priv drain_reason: str = "",
+    priv audio_allowed: bool = false,
+    priv audio_denied: bool = false,
+    priv commit_blocked: bool = false,
+    priv open_commits: u64 = 0,
+    priv open_clears: u64 = 0,
+    /// Set once the provider has the gateway's own settings. Until then nothing of the client's goes on.
+    priv configured: bool = false,
+    priv client_queue: gateway.realtime_voice.Queue,
+    priv work: Option<Work> = .None,
+    priv gate: Option<Gate> = .None,
+    priv provider_queue: gateway.realtime_voice.Queue,
+    priv bill: Option<Bill> = .None,
+    priv audit: Option<Audit> = .None,
+    priv rest: Option<Rest> = .None,
+}
+
+pub fn open(about: gateway.realtime.About, turn: gateway.realtime.Turn) -> Session {
+    let only_transcribes = about.kind == .Transcription
+    Session {
+        base: gateway.realtime_voice.Base.start(about, turn.now_ms),
+        wants_answers: !only_transcribes,
+        hears_turns: !only_transcribes,
+        scribe: if only_transcribes { .Some(Scribe { model: .Own, requested: about.requested_model.clone() }) } else { .None },
+        transcribes: only_transcribes,
+        only_transcribes,
+        meter: if about.own.prices.are_by_the_hour() { .Some(gateway.realtime_meter.Meter.new()) } else { .None },
+        untranscribed: std.BTreeSet.new<str>(),
+        tool_calls: std.BTreeSet.new<str>(),
+        finished_calls: std.BTreeSet.new<str>(),
+        client_queue: gateway.realtime_voice.Queue.new(),
+        provider_queue: gateway.realtime_voice.Queue.new(),
+    }
+}
+
+impl gateway.realtime.Kind for Session {
+    fn on(mut s: Session, about: gateway.realtime.About, move event: gateway.realtime.Event, mut turn: gateway.realtime.Turn) {
+        take(mut s, about, event, mut turn)
+    }
+
+    fn wakes_at(s: Session) -> Option<i64> {
+        if s.base.finalized { return .None }
+        let first = s.base.wakes_at()
+        .Some(if s.drain_until is .Some(at) { std.num.min(first, at) } else { first })
+    }
+}
+
+priv fn take(mut s: Session, about: gateway.realtime.About, move event: gateway.realtime.Event, mut turn: gateway.realtime.Turn) {
+    match move event {
+        .Message { side: .Client, data, is_binary } => {
+            if !s.base.finalized { s.client_queue.push(.Frame { data, is_binary }) }
+            run_client(mut s, about, mut turn)
+        },
+        .Message { side: .Provider, data, is_binary } => {
+            s.provider_queue.push(.Frame { data, is_binary })
+            run_provider(mut s, about, mut turn)
+        },
+        .Leaving { .. } => (),
+        .Closed { side: .Client, .. } => drain_or_shut(mut s, about, mut turn, 1000, "client_disconnected"),
+        .Closed { side: .Provider, code, .. } => {
+            if code == 1000 {
+                shut(mut s, about, mut turn, 1000, "upstream_closed")
+            } else {
+                shut(mut s, about, mut turn, 1011, "upstream_closed_${code.to_u64()}")
+            }
+        },
+        .Pong { side } => { if side == .Client { s.base.client_alive = true } else { s.base.provider_alive = true } },
+        .Wake => wake(mut s, about, mut turn),
+        .Answered { id, answer } => answered(mut s, about, id, answer, mut turn),
+        .HangUp { code, reason } => drain_or_shut(mut s, about, mut turn, code, reason),
+        .Buffered { client, provider } => s.base.buffered(about, mut turn, client, provider, true),
+    }
+    if s.base.finalized { return }
+    let room = std.num.max(about.limits.max_buffered, gateway.realtime_voice.LEAST_ROOM)
+    s.base.bound(mut turn, .Client, s.client_queue.bytes, room)
+    s.base.bound(mut turn, .Provider, s.provider_queue.bytes, room)
+}
+
+priv fn wake(mut s: Session, about: gateway.realtime.About, mut turn: gateway.realtime.Turn) {
+    let now = turn.now_ms
+    if !s.base.finalized && s.base.ends_at <= now {
+        s.base.ends_at = std.i64.MAX
+        tell(mut s, mut turn, "session_duration_limit", gateway.realtime_voice.TOO_LONG)
+        drain_or_shut(mut s, about, mut turn, 1000, "session_duration_limit")
+    }
+    if !s.base.finalized && s.base.ping_at <= now { ping(mut s, about, mut turn) }
+    if !s.base.finalized && s.base.renew_at <= now { s.base.renew(mut turn) }
+    if !s.base.finalized {
+        let slow = s.base.jammed()
+        if s.base.look_at_jams(about, mut turn) {
+            if slow is .Some(side) && side == .Client {
+                // The provider may go on, so that the last work is billed.
+                s.base.go_on(mut turn, .Provider, .Pressure)
+                drain_or_shut(mut s, about, mut turn, 1011, "backpressure_timeout")
+            } else {
+                shut(mut s, about, mut turn, 1011, "backpressure_timeout")
+            }
+        }
+    }
+    if !s.base.finalized && s.drain_until is .Some(until) && until <= now {
+        s.drain_until = .None
+        let reason = "${s.drain_reason}_drain_timeout"
+        shut(mut s, about, mut turn, s.drain_code, reason)
+    }
+}
+
+/// Sends a ping each way. A client that did not answer the last one is given up like one that left, a provider at once.
+priv fn ping(mut s: Session, about: gateway.realtime.About, mut turn: gateway.realtime.Turn) {
+    s.base.ping_at = gateway.realtime_voice.after(s.base.ping_at, about.limits.ping_ms, turn.now_ms)
+    if !s.base.provider_alive {
+        shut(mut s, about, mut turn, 1011, "ping_timeout")
+        return
+    }
+    if !s.base.client_alive && !s.draining {
+        drain_or_shut(mut s, about, mut turn, 1011, "ping_timeout")
+        return
+    }
+    s.base.client_alive = turn.client != .Open
+    s.base.provider_alive = turn.provider != .Open
+    turn.ping(.Client)
+    turn.ping(.Provider)
+}
+
+// ---------------------------------------------------------------------------
+// Sending
+// ---------------------------------------------------------------------------
+
+/// Tells the client of an error of the gateway's.
+priv fn tell(mut s: Session, mut turn: gateway.realtime.Turn, code: str, message: str) {
+    turn.errors += 1
+    let out = std.bytes.Bytes.with_capacity(message.len() + 160)
+    out.push_str("{\"type\":\"error\",\"event_id\":\"event_lmg_${turn.now_ms}_${turn.errors}\",\"error\":{\"type\":\"invalid_request_error\",\"code\":")
+    gateway.js.push_str(mut out, code)
+    out.push_str(",\"message\":")
+    gateway.js.push_str(mut out, message)
+    out.push_str(",\"param\":null}}")
+    gateway.value.settle(mut out, 0)
+    s.base.to_client(mut turn, out)
+}
+
+/// Refuses a piece of work that would be billed, and logs it like a refused HTTP request.
+priv fn refuse(mut s: Session, mut turn: gateway.realtime.Turn, code: str, message: str) {
+    tell(mut s, mut turn, code, message)
+    turn.start(.Denied { code: code.clone(), message: message.clone() })
+}
+
+priv fn forward(mut s: Session, mut turn: gateway.realtime.Turn, move data: std.bytes.Bytes) {
+    if !s.base.to_provider(mut turn, data) { tell(mut s, mut turn, "upstream_unavailable", "The upstream realtime connection is no longer available.") }
+}
+
+priv fn forward_text(mut s: Session, mut turn: gateway.realtime.Turn, text: str) { forward(mut s, mut turn, std.bytes.Bytes.from_vec(std.bytes.of_str(text))) }
+
+priv const COMMIT: str = "{\"type\":\"input_audio_buffer.commit\"}"
+
+// ---------------------------------------------------------------------------
+// From the client
+// ---------------------------------------------------------------------------
+
+/// Whether the client has gone: what is left to bill is waited for, or nothing is. Nothing new may start.
+priv fn is_over(s: Session) -> bool { s.draining || s.base.finalized }
+
+priv fn run_client(mut s: Session, about: gateway.realtime.About, mut turn: gateway.realtime.Turn) { while next_of_client(mut s, about, mut turn) {} }
+
+/// Handles one event of the client's. False when there is none, or it is not its turn.
+priv fn next_of_client(mut s: Session, about: gateway.realtime.About, mut turn: gateway.realtime.Turn) -> bool {
+    if !s.configured || s.work.is_some() { return false }
+    let .Some(item) = s.client_queue.take() else { return false }
+    if move item is .Frame { data, is_binary, .. } {
+        client_message(mut s, about, data, is_binary, mut turn)
+        go_on(mut s, about, mut turn)
+    }
+    true
+}
+
+/// A complaint about an event of the client's.
+priv struct Wrong {
+    code: str,
+    message: str,
+}
+
+priv fn wrong(code: str, message: str) -> Wrong { Wrong { code: code.clone(), message: message.clone() } }
+
+/// `JSON.parse(data.toString())`, however deep. A byte order mark stays in Node's text and is no JSON.
+priv fn read(data: [u8]) -> Option<std.json.Doc> {
+    let mark: [u8; 3] = b"\xef\xbb\xbf"
+    if std.bytes.starts_with(data, mark) { return .None }
+    let any_depth = std.json.ParseOptions { max_depth: data.len() }
+    let doc = std.json.Doc.parse_bytes_with(data, any_depth) catch { std.json.Bad { .. } => return .None }
+    .Some(move doc)
+}
+
+priv fn text_of(node: std.json.DocNode, key: str) -> Option<str> { if node.get(key) is .Some(found) { found.as_str() } else { .None } }
+
+priv fn client_message(mut s: Session, about: gateway.realtime.About, move data: std.bytes.Bytes, is_binary: bool, mut turn: gateway.realtime.Turn) {
+    if is_over(s) { return }
+    s.base.bytes_in += data.len()
+    if is_binary {
+        tell(mut s, mut turn, "invalid_frame", "Binary frames are not supported; send JSON text events.")
+        return
+    }
+    let kind: str = ""
+    let audio: Option<str> = .None
+    {
+        let parsed = read(data)
+        let is_object = if parsed is .Some(doc) { doc.root().is_object() } else { false }
+        if !is_object {
+            tell(mut s, mut turn, "invalid_json", "Client event is not a JSON object.")
+            return
+        }
+        if parsed is .Some(doc) {
+            kind = text_of(doc.root(), "type") ?? ""
+            if s.meter.is_some() && kind == "input_audio_buffer.append" { audio = text_of(doc.root(), "audio") }
+        }
+    }
+    match kind {
+        "session.update" | "response.create" | "conversation.item.create" => {
+            let message = gateway.value.parse(data) catch {
+                // Nested deeper than this gateway follows.
+                std.json.Bad { .. } => {
+                    shut(mut s, about, mut turn, 1011, "internal_error")
+                    return
+                },
+            }
+            let checked = match kind {
+                "session.update" => try check_update(s, about, message, turn.now_ms),
+                "response.create" => try check_answer(s, about, message),
+                _ => try check_item(s, about, message),
+            }
+            match move checked {
+                .Ok(work) => s.work = .Some(Work { message, ..work }),
+                .Err(Wrong { code, message }) => tell(mut s, mut turn, code, message),
+            }
+        },
+        "input_audio_buffer.append" => {
+            if s.audio_denied { return }
+            let steps: Vec<Step> = if s.audio_allowed { [] } else { accounts(about, scribe_in_use(s)) }
+            s.work = .Some(Work { then: .Append(data, audio), steps })
+        },
+        "input_audio_buffer.commit" => {
+            if s.commit_blocked || s.audio_denied {
+                reset_audio(mut s)
+                return
+            }
+            s.work = .Some(Work { then: .Commit(data), steps: if s.audio_allowed { [] } else { accounts(about, scribe_in_use(s)) } })
+        },
+        "input_audio_buffer.clear" => {
+            // The transcript of live speech carries what it costs, and comes only once the speech is committed.
+            if s.live_item.is_some() {
+                forward_text(mut s, mut turn, COMMIT)
+                s.open_commits += 1
+            }
+            forward(mut s, mut turn, data)
+            s.open_clears += 1
+            reset_audio(mut s)
+        },
+        "conversation.item.retrieve" => s.work = .Some(Work { then: .PassOn(data), steps: accounts(about, scribe_in_use(s)) }),
+        "response.cancel" | "output_audio_buffer.clear" | "conversation.item.delete" | "conversation.item.truncate" => forward(mut s, mut turn, data),
+        "transcription_session.update" => {
+            tell(mut s, mut turn, "unsupported_client_event", "transcription_session.update is not supported; configure transcription with session.update.")
+        },
+        _ => {
+            // Halves of characters are sent back as they came.
+            let name = if gateway.value.may_hold_halves(data) && (try gateway.value.parse(data)) is .Ok(message) && gateway.value.text_at(message, "type") is .Some(text) {
+                text.to_owned()
+            } else {
+                kind
+            }
+            tell(mut s, mut turn, "unsupported_client_event", "Unsupported client event type: $name")
+        },
+    }
+}
+
+priv fn hear(mut s: Session, sound: str, now_ms: i64) {
+    let .Some(meter) = std.mem.replace(mut s.meter, .None) else { return }
+    meter.add_input_audio(sound, now_ms)
+    s.meter = .Some(meter)
+}
+
+priv fn reset_audio(mut s: Session) {
+    s.audio_allowed = false
+    s.audio_denied = false
+    s.commit_blocked = false
+}
+
+/// The transcription model whose work new speech makes.
+priv fn scribe_in_use(s: Session) -> Option<gateway.realtime.Which> { if s.transcribes && s.scribe is .Some(scribe) { .Some(scribe.model) } else { .None } }
+
+/// The accounts to look at before content of the user's goes on: the transcription model's too, if it is another one.
+priv fn accounts(about: gateway.realtime.About, scribe: Option<gateway.realtime.Which>) -> Vec<Step> {
+    if scribe is .Some(which) {
+        let other = about.entry(which)
+        if other.model != about.own.model || other.provider_id != about.own.provider_id { return [.Account(which), .Account(.Own)] }
+    }
+    [.Account(.Own)]
+}
+
+/// An object under a key.
+priv fn object_at(value: gateway.value.Value, key: str) -> Option<view gateway.value.Value> from { value } {
+    let .Some(found) = gateway.value.get(value, key) else { return .None }
+    if found is .Object(_) { .Some(found) } else { .None }
+}
+
+priv fn holds(value: Option<view gateway.value.Value>, key: str) -> bool { if value is .Some(found) { gateway.value.get(found, key).is_some() } else { false } }
+
+/// Neither missing nor null.
+priv fn says_something(value: gateway.value.Value, key: str) -> bool {
+    if gateway.value.get(value, key) is .Some(found) { !(found is .Null) } else { false }
+}
+
+priv fn no_prompts() -> Wrong {
+    wrong(
+        "prompt_not_supported",
+        "Stored prompt references are not supported for realtime sessions on LLMGateway. Inline the instructions and tools instead.",
+    )
+}
+
+priv fn check_item(s: Session, about: gateway.realtime.About, message: gateway.value.Value) -> Work fails { Wrong } {
+    if gateway.value.get(message, "item") is .Some(item) && gateway.value.says(item, "type", "force_message") {
+        // It is spoken outside of any answer, so no report would ever say what it costs.
+        fail wrong("item_type_not_supported", "force_message items are not supported for realtime sessions on LLMGateway.")
+    }
+    let steps = accounts(about, scribe_in_use(s))
+    steps.push(.Images)
+    Work { then: .CreateItem, steps }
+}
+
+priv fn check_answer(s: Session, about: gateway.realtime.About, message: gateway.value.Value) -> Work fails { Wrong } {
+    if s.only_transcribes {
+        fail wrong(
+            "response_not_supported",
+            "Transcription sessions only transcribe input audio and cannot generate responses. Open a realtime session to use response.create.",
+        )
+    }
+    let steps: Vec<Step> = []
+    if object_at(message, "response") is .Some(response) {
+        if says_something(response, "prompt") { fail no_prompts() }
+        if about.pinned_instructions.is_some() && gateway.value.get(response, "instructions").is_some() {
+            fail wrong(
+                "instructions_locked",
+                "The session instructions were pinned when this session's client secret was created and cannot be overridden per response.",
+            )
+        }
+        if gateway.value.get(response, "tools").is_some() {
+            for step in accounts(about, scribe_in_use(s)) { steps.push(step) }
+            steps.push(.Tools)
+        }
+        if gateway.value.get(response, "input").is_some() {
+            for step in accounts(about, scribe_in_use(s)) { steps.push(step) }
+            steps.push(.Images)
+        }
+    }
+    steps.push(.Gate)
+    Work { then: .Answer, steps }
+}
+
+/// `turn_detection.idle_timeout_ms`, with which xAI starts to speak on its own.
+priv fn has_idle_timeout(session: gateway.value.Value, input: Option<view gateway.value.Value>) -> bool {
+    if input is .Some(found) && gateway.value.get(found, "turn_detection") is .Some(detection) && says_something(detection, "idle_timeout_ms") { return true }
+    if gateway.value.get(session, "turn_detection") is .Some(detection) { says_something(detection, "idle_timeout_ms") } else { false }
+}
+
+priv fn is_same(a: gateway.realtime_catalog.Entry, b: gateway.realtime_catalog.Entry) -> bool { a.provider_id == b.provider_id && a.external_id == b.external_id }
+
+/// The transcription a `session.update` asks for. The provider's default model could not be priced.
+priv fn check_scribe(s: Session, about: gateway.realtime.About, asked: gateway.value.Value, now_ms: i64) -> Scribe fails { Wrong } {
+    if !(asked is .Object(_) | .List(_)) { fail wrong("invalid_transcription_config", "input_audio_transcription must be an object or null.") }
+    let named = gateway.value.text_at(asked, "model")
+    if !(named is .Some(name) && !name.is_empty()) {
+        fail wrong("transcription_model_required", "Input audio transcription requires an explicit, supported transcription model.")
+    }
+    let requested: str = if named is .Some(name) { name.to_owned() } else { "" }
+    let .Some(at) = gateway.realtime_catalog.find_transcriber(about.transcribers, requested, about.own.provider_id, now_ms) else {
+        fail Wrong { code: "transcription_model_not_supported", message: "Transcription model not supported for realtime sessions: $requested" }
+    }
+    let found = about.entry(.Transcriber(at))
+    if about.pinned_transcriber is .Some(pinned) && !is_same(found, about.entry(.Transcriber(pinned))) {
+        fail wrong(
+            "transcription_model_locked",
+            if s.only_transcribes {
+                "The transcription model is pinned for this session and cannot be changed."
+            } else {
+                "The transcription model was pinned when this session's client secret was created and cannot be changed."
+            },
+        )
+    }
+    if s.scribe is .Some(known) && !is_same(found, about.entry(known.model)) {
+        fail wrong("transcription_model_locked", "The transcription model is pinned for this session and cannot be changed.")
+    }
+    if !about.allowed_transcribers.contains(found.model) {
+        fail Wrong { code: "transcription_model_not_allowed", message: "This API key is not allowed to use the transcription model ${found.model}." }
+    }
+    Scribe { model: .Transcriber(at), requested }
+}
+
+priv fn check_update(s: Session, about: gateway.realtime.About, message: gateway.value.Value, now_ms: i64) -> Work fails { Wrong } {
+    let nothing = gateway.value.Value.Null
+    let session: view gateway.value.Value = if object_at(message, "session") is .Some(found) { found } else { nothing }
+    let update = Update { names_model: false }
+    if gateway.value.text_at(session, "model") is .Some(name) {
+        if name != about.own.external_id && name != about.own.model && name != about.own.label() {
+            fail wrong("model_locked", "The session model is locked at connection time and cannot be changed via session.update.")
+        }
+        update.names_model = true
+    }
+    if about.pinned_instructions.is_some() && gateway.value.get(session, "instructions").is_some() {
+        fail wrong(
+            "instructions_locked",
+            "The session instructions were pinned when this session's client secret was created and cannot be changed via session.update.",
+        )
+    }
+    let audio = object_at(session, "audio")
+    let input: Option<view gateway.value.Value> = if audio is .Some(found) { object_at(found, "input") } else { .None }
+    update.is_nested = holds(input, "transcription")
+    let asked: Option<view gateway.value.Value> = if update.is_nested && input is .Some(found) {
+        gateway.value.get(found, "transcription")
+    } else {
+        gateway.value.get(session, "input_audio_transcription")
+    }
+    if asked is .Some(config) {
+        if config is .Null {
+            if s.only_transcribes { fail wrong("transcription_model_required", "A transcription session cannot disable input audio transcription.") }
+            update.transcribes = .Some(false)
+        } else {
+            update.scribe = .Some(check_scribe(s, about, config, now_ms)?)
+            update.transcribes = .Some(true)
+        }
+    }
+    if about.own.provider_id == "xai" && has_idle_timeout(session, input) {
+        fail wrong("idle_timeout_not_supported", "turn_detection.idle_timeout_ms is not supported for this realtime model on LLMGateway.")
+    }
+    if says_something(session, "prompt") { fail no_prompts() }
+    let scribe: Option<gateway.realtime.Which> = if update.transcribes is .Some(on) && !on {
+        .None
+    } else if update.scribe is .Some(next) {
+        .Some(next.model)
+    } else {
+        scribe_in_use(s)
+    }
+    let steps = accounts(about, scribe)
+    steps.push(.Tools)
+    Work { then: .Update(update), steps }
+}
+
+/// Takes the steps of the client's event as far as nobody has to be asked.
+priv fn go_on(mut s: Session, about: gateway.realtime.About, mut turn: gateway.realtime.Turn) {
+    loop {
+        let .Some(work) = s.work else { return }
+        if work.ask.is_some() { return }
+        if work.at >= work.steps.len() {
+            finish_work(mut s, about, mut turn)
+            return
+        }
+        let step = work.steps[work.at]
+        let job: Option<gateway.realtime.Job> = match step {
+            .Account(model) => {
+                if is_over(s) {
+                    drop_work(mut s)
+                    return
+                }
+                .Some(.Authorize { model })
+            },
+            .Tools => {
+                let tools = tools_of(work)
+                let seen = gateway.realtime_tools.survey(tools, about.own.provider_id)
+                if seen.hosts.is_empty() && seen.refusal is .Some(refused) {
+                    tell(mut s, mut turn, refused.code, refused.message)
+                    drop_work(mut s)
+                    return
+                }
+                if seen.hosts.is_empty() { .None } else { .Some(.Tools { tools }) }
+            },
+            .Images => {
+                let urls = gateway.realtime_images.addresses_in(pictures_of(work))
+                let refusal: Option<(str, str)> = if urls.is_empty() {
+                    .None
+                } else if !gateway.realtime_pricing.takes_images(about.own) {
+                    .Some(("image_input_not_supported", "This realtime model does not support metered image input."))
+                } else if !gateway.realtime_images.is_usable(urls[0]) {
+                    .Some((gateway.realtime_images.CODE, gateway.realtime_images.not_usable().message))
+                } else {
+                    .None
+                }
+                if refusal is .Some(refused) {
+                    tell(mut s, mut turn, refused.0, refused.1)
+                    drop_work(mut s)
+                    return
+                }
+                if urls.is_empty() { .None } else { .Some(.Images { urls }) }
+            },
+            .Gate => {
+                if !open_gate(mut s, about, mut turn, false) { drop_work(mut s) }
+                return
+            },
+        }
+        if move job is .Some(found) {
+            let ask = s.base.ask(mut turn, found)
+            wait_for(mut s, .Some(ask))
+            return
+        }
+        if is_over(s) {
+            drop_work(mut s)
+            return
+        }
+        step_done(mut s)
+    }
+}
+
+priv fn wait_for(mut s: Session, ask: Option<u64>) {
+    let .Some(work) = std.mem.replace(mut s.work, .None) else { return }
+    work.ask = ask
+    s.work = .Some(work)
+}
+
+priv fn step_done(mut s: Session) {
+    let .Some(work) = std.mem.replace(mut s.work, .None) else { return }
+    work.at += 1
+    work.ask = .None
+    s.work = .Some(work)
+}
+
+/// The event goes no further. Speech that was dropped must not be committed, even if the account can be read next time.
+priv fn drop_work(mut s: Session) {
+    let .Some(work) = std.mem.replace(mut s.work, .None) else { return }
+    if work.then is .Append(_, _) { s.commit_blocked = true }
+    if work.then is .Commit(_) { reset_audio(mut s) }
+}
+
+/// The tools the event brings.
+priv fn tools_of(work: Work) -> gateway.value.Value {
+    let owner = if work.then is .Update(_) { "session" } else { "response" }
+    if object_at(work.message, owner) is .Some(found) { gateway.value.or_undefined(gateway.value.get(found, "tools")) } else { .Undefined }
+}
+
+/// The items of a conversation the event brings.
+priv fn pictures_of(work: Work) -> gateway.value.Value {
+    if work.then is .CreateItem { return .List([gateway.value.or_undefined(gateway.value.get(work.message, "item"))]) }
+    if object_at(work.message, "response") is .Some(found) { gateway.value.or_undefined(gateway.value.get(found, "input")) } else { .Undefined }
+}
+
+/// The client's event has the answer it waited for.
+priv fn client_answered(mut s: Session, about: gateway.realtime.About, move answer: gateway.realtime.Answer, mut turn: gateway.realtime.Turn) {
+    let .Some(work) = s.work else { return }
+    let is_account = work.steps[work.at] is .Account(_)
+    let is_audio = work.then is .Append(_, _) | .Commit(_)
+    match move answer {
+        .Allowed { .. } | .Checked => {},
+        .Images(pictures) => put_pictures(mut s, pictures),
+        .Refused { code, message, severity, .. } => {
+            if !is_account {
+                tell(mut s, mut turn, code, message)
+            } else if !is_over(s) {
+                if is_audio { s.audio_denied = severity != .Transient }
+                refuse(mut s, mut turn, code, message)
+                if severity == .Close { drain_or_shut(mut s, about, mut turn, 1008, code) }
+            }
+            drop_work(mut s)
+            return
+        },
+        _ => {
+            drop_work(mut s)
+            shut(mut s, about, mut turn, 1011, "internal_error")
+            return
+        },
+    }
+    if is_over(s) { drop_work(mut s) } else { step_done(mut s) }
+}
+
+priv fn put_pictures(mut s: Session, pictures: Vec<str>) {
+    let .Some(work) = std.mem.replace(mut s.work, .None) else { return }
+    if work.then is .CreateItem {
+        let list = pictures_of(work)
+        gateway.realtime_images.put_into(mut list, pictures)
+        if move list is .List(items) && items.get_view(0) is .Some(item) { put(mut work.message, [], "item", item.to_owned()) }
+    } else {
+        let list = pictures_of(work)
+        gateway.realtime_images.put_into(mut list, pictures)
+        put(mut work.message, ["response"], "input", list)
+    }
+    s.work = .Some(work)
+}
+
+/// Sets `key` in the object `path` leads to, if there is one.
+priv fn put(mut value: gateway.value.Value, path: [str], key: str, move to: gateway.value.Value) {
+    if !(value is .Object(_)) { return }
+    let .Object(fields) = std.mem.replace(mut value, .Null) else { return }
+    if path.len() == 0 {
+        gateway.value.set(mut fields, key.clone(), to)
+    } else if gateway.value.find(fields, path[0]) is .Some(at) {
+        put(mut fields[at].value, path[1..], key, to)
+    }
+    value = .Object(move fields)
+}
+
+/// `isUserTextItem`: what providers that bill by time charge a price of its own for.
+priv fn is_text_of_user(item: gateway.value.Value) -> bool {
+    if gateway.value.get(item, "type").is_some() && !gateway.value.says(item, "type", "message") { return false }
+    if !gateway.value.says(item, "role", "user") { return false }
+    let .Some(content) = gateway.value.get(item, "content") else { return false }
+    let .List(parts) = content else { return false }
+    parts.any({ part => gateway.value.says(part, "type", "input_text") })
+}
+
+priv fn finish_work(mut s: Session, about: gateway.realtime.About, mut turn: gateway.realtime.Turn) {
+    let .Some(work) = std.mem.replace(mut s.work, .None) else { return }
+    match move work.then {
+        .CreateItem => {
+            if gateway.value.get(work.message, "item") is .Some(item) && is_text_of_user(item) { s.texts += 1 }
+            forward(mut s, mut turn, gateway.value.to_json(work.message))
+        },
+        .Append(data, audio) => {
+            s.audio_allowed = true
+            s.commit_blocked = false
+            if audio is .Some(sound) { hear(mut s, sound, turn.now_ms) }
+            forward(mut s, mut turn, data)
+        },
+        .Commit(data) => {
+            forward(mut s, mut turn, data)
+            s.open_commits += 1
+            reset_audio(mut s)
+        },
+        .PassOn(data) => forward(mut s, mut turn, data),
+        .Update(update) => apply(mut s, about, update, work.message, mut turn),
+        .Answer => {
+            if is_over(s) { return }
+            if object_at(work.message, "response") is .Some(response) && gateway.value.get(response, "input") is .Some(input) && input is .List(items) {
+                for item in items { if is_text_of_user(item) { s.texts += 1 } }
+            }
+            begin_answer(mut s, mut turn, gateway.value.to_json(work.message))
+        },
+    }
+}
+
+priv fn begin_answer(mut s: Session, mut turn: gateway.realtime.Turn, move data: std.bytes.Bytes) {
+    s.in_flight = .Some("pending")
+    s.started_at = .Some(turn.now_ms)
+    if std.mem.replace(mut s.meter, .None) is .Some(meter) {
+        let mine = meter
+        mine.start(turn.now_ms)
+        s.meter = .Some(mine)
+    }
+    forward(mut s, mut turn, data)
+}
+
+/// Carries out a `session.update` nothing speaks against, and passes it on in the provider's words.
+priv fn apply(mut s: Session, about: gateway.realtime.About, move update: Update, move given: gateway.value.Value, mut turn: gateway.realtime.Turn) {
+    let message = given
+    let scribe_name: Option<str> = if update.scribe is .Some(next) { .Some(about.entry(next.model).external_id.clone()) } else { .None }
+    if update.scribe.is_some() { s.scribe = update.scribe }
+    if update.transcribes is .Some(on) {
+        s.transcribes = on
+        reset_audio(mut s)
+    }
+    let session = gateway.value.or_undefined(gateway.value.get(message, "session"))
+    let audio = gateway.value.or_undefined(gateway.value.get(session, "audio"))
+    let input = gateway.value.or_undefined(gateway.value.get(audio, "input"))
+    if update.names_model { put(mut message, ["session"], "model", .Text(about.provider_model.clone())) }
+    let is_in_input = gateway.value.get(input, "turn_detection").is_some()
+    let detection = gateway.value.or_undefined(gateway.value.get(if is_in_input { input } else { session }, "turn_detection"))
+    // The provider never answers in a session that only transcribes, so its settings stay as they are.
+    if !s.only_transcribes {
+        if detection is .Null { s.hears_turns = false }
+        if detection is .Object(_) | .List(_) {
+            s.hears_turns = true
+            s.wants_answers = !(gateway.value.get(detection, "create_response") is .Some(flag) && flag is .Bool(on) && !on)
+            if !is_in_input && !(input is .Object(_) | .List(_)) && gateway.value.is_truthy(input) {
+                // TypeScript asks whether there is a key in something that is no object, which throws.
+                shut(mut s, about, mut turn, 1011, "internal_error")
+                return
+            }
+            let rewritten = fields_of(detection)
+            gateway.value.set(mut rewritten, "create_response", .Bool(false))
+            if is_in_input {
+                put(mut message, ["session", "audio", "input"], "turn_detection", .Object(rewritten))
+            } else {
+                put(mut message, ["session"], "turn_detection", .Object(rewritten))
+            }
+        }
+    }
+    if scribe_name is .Some(name) {
+        if update.is_nested {
+            put(mut message, ["session", "audio", "input", "transcription"], "model", .Text(name.clone()))
+        } else {
+            put(mut message, ["session", "input_audio_transcription"], "model", .Text(name.clone()))
+        }
+    }
+    if std.mem.replace(mut s.meter, .None) is .Some(meter) {
+        let mine = meter
+        mine.set_input_format(if gateway.value.get(input, "format") is .Some(format) { .Some(format) } else { gateway.value.get(session, "input_audio_format") })
+        s.meter = .Some(mine)
+    }
+    forward(mut s, mut turn, gateway.value.to_json(message))
+}
+
+/// `{ ...value }` of an object or a list.
+priv fn fields_of(value: gateway.value.Value) -> Vec<gateway.value.Field> {
+    match value {
+        .Object(fields) => fields.clone(),
+        .List(items) => {
+            let fields: Vec<gateway.value.Field> = Vec.with_capacity(items.len())
+            for at in 0..items.len() { fields.push(gateway.value.Field { key: "$at", value: items[at].clone() }) }
+            fields
+        },
+        _ => [],
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Before an answer
+// ---------------------------------------------------------------------------
+
+/// Starts an answer at the end of speech, if the client wants one.
+priv fn answer_by_itself(mut s: Session, about: gateway.realtime.About, mut turn: gateway.realtime.Turn) {
+    if s.only_transcribes || is_over(s) || !s.hears_turns || !s.wants_answers { return }
+    if s.in_flight.is_some() || s.tool_calls.len() > 0 { return }
+    let _ = open_gate(mut s, about, mut turn, true)
+}
+
+/// Begins `runGenerationGates`: one answer at a time, within the spend limit, for an account in order. False when it is
+/// refused already.
+priv fn open_gate(mut s: Session, about: gateway.realtime.About, mut turn: gateway.realtime.Turn, is_own: bool) -> bool {
+    if s.in_flight.is_some() || s.tool_calls.len() > 0 || s.gate.is_some() {
+        tell(mut s, mut turn, "response_in_flight", "Another response is already in progress for this session.")
+        return false
+    }
+    let .Some(is_spent) = s.base.is_spent(about) else {
+        // An answer nobody asked for fails without anybody noticing.
+        if !is_own { shut(mut s, about, mut turn, 1011, "internal_error") }
+        return false
+    }
+    if is_spent {
+        refuse(mut s, mut turn, "session_spend_limit", gateway.realtime_voice.spent_message(about))
+        return false
+    }
+    let ask = s.base.ask(mut turn, .Authorize { model: .Own })
+    s.gate = .Some(Gate { ask, is_own })
+    true
+}
+
+priv fn gate_answered(mut s: Session, about: gateway.realtime.About, move answer: gateway.realtime.Answer, mut turn: gateway.realtime.Turn) {
+    let .Some(gate) = s.gate else { return }
+    s.gate = .None
+    let next: Option<gateway.realtime.Job> = .None
+    let is_open = false
+    match move answer {
+        .Allowed { credits } => next = .Some(if about.uses_credits { .Credits { credits } } else { .RateLimit { model: .Own } }),
+        .Refused { code, message, severity, .. } => {
+            refuse(mut s, mut turn, code, message)
+            if severity == .Close { shut(mut s, about, mut turn, 1008, code) }
+        },
+        .Left(credits) => {
+            if credits is .Some(left) {
+                if left.is_positive() {
+                    next = .Some(.RateLimit { model: .Own })
+                } else {
+                    refuse(mut s, mut turn, "insufficient_credits", "Organization has insufficient credits for further responses.")
+                }
+            } else {
+                refuse(mut s, mut turn, "gate_unavailable", "Unable to verify account state; generation is temporarily unavailable.")
+            }
+        },
+        .Rate { allowed, retry_after } => {
+            if !allowed { refuse(mut s, mut turn, "rate_limit_exceeded", gateway.realtime_voice.rate_message(retry_after)) }
+            is_open = allowed
+        },
+        _ => { if !gate.is_own { shut(mut s, about, mut turn, 1011, "internal_error") } },
+    }
+    if move next is .Some(job) {
+        let ask = s.base.ask(mut turn, job)
+        s.gate = .Some(Gate { ask, is_own: gate.is_own })
+        return
+    }
+    if gate.is_own {
+        if is_open && !is_over(s) { begin_answer(mut s, mut turn, std.bytes.Bytes.from_vec(std.bytes.of_str("{\"type\":\"response.create\"}"))) }
+        return
+    }
+    if is_open { step_done(mut s) } else { drop_work(mut s) }
+}
+
+// ---------------------------------------------------------------------------
+// From the provider
+// ---------------------------------------------------------------------------
+
+/// What is left to do with an event once it was looked at.
+priv enum After {
+    Nothing,
+    Deliver,
+    /// In other words than the provider's.
+    DeliverAs(std.bytes.Bytes),
+    /// It may have been the last one waited for.
+    DeliverAndFinish,
+    DeliverAndShut(str),
+    /// Speech has ended.
+    DeliverAndAnswer,
+    Bill(Charge, Option<std.bytes.Bytes>),
+    Shut(str),
+}
+
+priv fn run_provider(mut s: Session, about: gateway.realtime.About, mut turn: gateway.realtime.Turn) {
+    while s.bill.is_none() && s.audit.is_none() {
+        let .Some(item) = s.provider_queue.take() else { break }
+        if move item is .Frame { data, .. } { provider_message(mut s, about, data, mut turn) }
+        // What the client sent before the provider was configured is let go now. The two take turns, as in Node.js.
+        let _ = next_of_client(mut s, about, mut turn)
+    }
+    run_client(mut s, about, mut turn)
+}
+
+priv fn provider_message(mut s: Session, about: gateway.realtime.About, move given: std.bytes.Bytes, mut turn: gateway.realtime.Turn) {
+    // Binary frames are read as text too, whatever they hold.
+    let data = if std.bytes.is_valid_utf8(given) { given } else { std.bytes.Bytes.from_vec(std.bytes.of_str(std.text.from_utf8_lossy(given))) }
+    s.base.bytes_out += gateway.js.utf16_len(data)
+    let after: After = if read(data) is .Some(doc) {
+        // There is nothing to ask of `null`, not even its type.
+        if doc.root().is_null() { .Shut("internal_error") } else { look_at(mut s, about, mut turn, doc.root(), data) }
+    } else {
+        // Without JSON nothing the provider says about its bill can be trusted any more.
+        .Shut("upstream_protocol_error")
+    }
+    match move after {
+        .Nothing => {},
+        .Deliver => s.base.to_client(mut turn, data),
+        .DeliverAs(other) => s.base.to_client(mut turn, other),
+        .DeliverAndFinish => {
+            s.base.to_client(mut turn, data)
+            maybe_finish(mut s, about, mut turn)
+        },
+        .DeliverAndShut(reason) => {
+            s.base.to_client(mut turn, data)
+            shut(mut s, about, mut turn, 1011, reason)
+        },
+        .DeliverAndAnswer => {
+            s.base.to_client(mut turn, data)
+            if s.in_flight.is_none() && s.tool_calls.len() == 0 {
+                answer_by_itself(mut s, about, mut turn)
+            } else if s.hears_turns && s.wants_answers {
+                // Speech into an answer gets one of its own, once the interrupted one is billed.
+                s.owes_answer = true
+            }
+        },
+        .Bill(charge, other) => {
+            let model: gateway.realtime.Which = if charge is .Transcript { .. } && s.scribe is .Some(scribe) { scribe.model } else { .Own }
+            let ask = s.base.ask(mut turn, .Discount { model })
+            s.bill = .Some(Bill { ask, charge, data: if other is .Some(changed) { changed } else { data } })
+        },
+        .Shut(reason) => shut(mut s, about, mut turn, 1011, reason),
+    }
+}
+
+/// An event as the client may see it, after `change`. `None` when it is nested too deep to be rewritten.
+priv fn rewritten(data: [u8], change: (mut gateway.value.Value) -> ()) -> Option<std.bytes.Bytes> {
+    let event = gateway.value.parse(data) catch { std.json.Bad { .. } => return .None }
+    change(mut event)
+    .Some(gateway.value.to_json(event))
+}
+
+priv fn object_in(node: std.json.DocNode, key: str) -> Option<std.json.DocNode> from { node } {
+    let .Some(found) = node.get(key) else { return .None }
+    if found.is_object() { .Some(found) } else { .None }
+}
+
+/// The id of a conversation item. One without letters counts as none.
+priv fn item_id(event: std.json.DocNode) -> Option<str> { if text_of(event, "item_id") is .Some(id) && !id.is_empty() { .Some(id) } else { .None } }
+
+priv fn is_live(s: Session, id: Option<str>) -> bool { if s.live_item is .Some(live) && id is .Some(item) { live == item } else { false } }
+
+priv fn look_at(mut s: Session, about: gateway.realtime.About, mut turn: gateway.realtime.Turn, event: std.json.DocNode, data: [u8]) -> After {
+    let kind = text_of(event, "type") ?? ""
+    follow_call(mut s, about, mut turn, kind, event)
+    match kind {
+        "session.created" => {
+            if object_in(event, "session") is .Some(session) && text_of(session, "id") is .Some(id) { turn.start(.Mark { provider_session: id }) }
+            let .Some(shown) = session_event(s, about, data) else { return .Shut("internal_error") }
+            s.base.to_client(mut turn, shown)
+            s.hidden_updates += 1
+            forward(mut s, mut turn, settings(s, about))
+            s.configured = true
+            .Nothing
+        },
+        "session.updated" => {
+            if s.hidden_updates > 0 {
+                s.hidden_updates -= 1
+                return .Nothing
+            }
+            if session_event(s, about, data) is .Some(shown) { .DeliverAs(shown) } else { .Shut("internal_error") }
+        },
+        "response.created" => {
+            let id: Option<str> = if object_in(event, "response") is .Some(response) { text_of(response, "id") } else { .None }
+            let name = id ?? "pending"
+            s.in_flight = if name.is_empty() { .None } else { .Some(name) }
+            if s.started_at.is_none() { s.started_at = .Some(turn.now_ms) }
+            if answer_event(about, data) is .Some(shown) { .DeliverAs(shown) } else { .Shut("internal_error") }
+        },
+        "response.done" => answer_done(mut s, about, event, data),
+        "conversation.item.input_audio_transcription.delta" => {
+            if item_id(event) is .Some(id) && !s.untranscribed.contains(id) {
+                let _ = s.untranscribed.insert(id.clone())
+                s.live_item = .Some(id)
+            }
+            .Deliver
+        },
+        "input_audio_buffer.speech_stopped" => {
+            reset_audio(mut s)
+            .Deliver
+        },
+        "input_audio_buffer.cleared" => {
+            if s.open_clears > 0 { s.open_clears -= 1 } else { reset_audio(mut s) }
+            if std.mem.replace(mut s.live_item, .None) is .Some(live) {
+                // Live speech is committed before every clear, so the provider has dropped it by itself.
+                turn.note(gateway.journal.error("Realtime live transcription audio cleared unbilled").text("sessionId", about.id).text("itemId", live))
+                let _ = s.untranscribed.remove(live)
+                maybe_finish(mut s, about, mut turn)
+            }
+            .Deliver
+        },
+        "input_audio_buffer.committed" => {
+            // An answer to an older commit says nothing about the speech since.
+            if s.open_commits > 0 { s.open_commits -= 1 } else { reset_audio(mut s) }
+            let id = item_id(event)
+            if is_live(s, id) { s.live_item = .None }
+            if s.transcribes && id is .Some(item) { let _ = s.untranscribed.insert(item) }
+            .DeliverAndAnswer
+        },
+        "conversation.item.input_audio_transcription.completed" => transcribed(mut s, about, event),
+        "conversation.item.input_audio_transcription.failed" => {
+            let is_null = if event.get("item_id") is .Some(node) { node.is_null() } else { false }
+            let id = item_id(event)
+            if is_live(s, id) || (is_null && s.live_item.is_none()) {
+                s.live_item = .None
+                reset_audio(mut s)
+            }
+            if id is .Some(item) { let _ = s.untranscribed.remove(item) }
+            .DeliverAndFinish
+        },
+        "error" => failed(mut s, about, mut turn, event),
+        _ => .Deliver,
+    }
+}
+
+/// An error of the provider's. Commits and clears it refuses are never answered, and an answer it refuses never ends.
+priv fn failed(mut s: Session, about: gateway.realtime.About, mut turn: gateway.realtime.Turn, event: std.json.DocNode) -> After {
+    s.open_commits = 0
+    s.open_clears = 0
+    reset_audio(mut s)
+    let about_event = if object_in(event, "error") is .Some(error) { text_of(error, "event_id") ?? "" } else { "" }
+    if about_event == PIN_ID {
+        turn.note(gateway.journal.error("Realtime transcription model pin rejected upstream; closing session").text("sessionId", about.id))
+        return .DeliverAndShut("transcription_pin_rejected")
+    }
+    if s.hidden_updates > 0 && about_event == CONTROL_ID { s.hidden_updates -= 1 }
+    if s.in_flight is .Some(id) && id == "pending" {
+        s.in_flight = .None
+        s.started_at = .None
+    }
+    .Deliver
+}
+
+/// The gateway's own `session.update`: the transcription model of a session that only transcribes, or no answers without
+/// being asked and what a client secret has pinned.
+priv fn settings(s: Session, about: gateway.realtime.About) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(512)
+    if s.only_transcribes {
+        out.push_str("{\"type\":\"session.update\",\"event_id\":\"$PIN_ID\",\"session\":{\"type\":\"transcription\",\"audio\":{\"input\":{\"transcription\":{\"model\":")
+        gateway.js.push_str(mut out, about.provider_model)
+        out.push_str("}}}}}")
+        return out
+    }
+    out.push_str("{\"type\":\"session.update\",\"event_id\":\"$CONTROL_ID\",\"session\":{\"type\":\"realtime\"")
+    if about.pinned_instructions is .Some(text) {
+        out.push_str(",\"instructions\":")
+        gateway.js.push_str(mut out, text)
+    }
+    out.push_str(",\"audio\":{\"input\":{\"turn_detection\":{\"type\":\"server_vad\",\"create_response\":false}}")
+    if about.pinned_voice is .Some(voice) {
+        out.push_str(",\"output\":{\"voice\":")
+        gateway.js.push_str(mut out, voice)
+        out.push_byte('}')
+    }
+    out.push_str("}}}")
+    out
+}
+
+/// An event with the state of the session, with the gateway's names of the models and without pinned instructions.
+priv fn session_event(s: Session, about: gateway.realtime.About, data: [u8]) -> Option<std.bytes.Bytes> {
+    let scribe: Option<str> = if s.scribe is .Some(known) {
+        .Some(about.entry(known.model).label())
+    } else if about.pinned_transcriber is .Some(pinned) {
+        .Some(about.entry(.Transcriber(pinned)).label())
+    } else {
+        .None
+    }
+    rewritten(data) { mut event =>
+        if !s.only_transcribes { put(mut event, ["session"], "model", .Text(about.own.label())) }
+        if scribe is .Some(name) {
+            put(mut event, ["session", "audio", "input", "transcription"], "model", .Text(name.clone()))
+            put(mut event, ["session", "input_audio_transcription"], "model", .Text(name.clone()))
+        }
+        if about.pinned_instructions.is_some() { forget_instructions(mut event) }
+    }
+}
+
+priv fn forget_instructions(mut event: gateway.value.Value) {
+    if !(event is .Object(_)) { return }
+    let .Object(fields) = std.mem.replace(mut event, .Null) else { return }
+    if gateway.value.find(fields, "session") is .Some(at) && fields[at].value is .Object(_) {
+        if std.mem.replace(mut fields[at].value, .Null) is .Object(session) {
+            let kept = session
+            gateway.value.drop_key(mut kept, "instructions")
+            fields[at].value = .Object(kept)
+        }
+    }
+    event = .Object(move fields)
+}
+
+/// An event with an answer, under the gateway's name of the model.
+priv fn answer_event(about: gateway.realtime.About, data: [u8]) -> Option<std.bytes.Bytes> {
+    rewritten(data) { mut event => put(mut event, ["response"], "model", .Text(about.own.label())) }
+}
+
+// ---------------------------------------------------------------------------
+// Tools the provider calls
+// ---------------------------------------------------------------------------
+
+/// Calls of MCP servers go on after their answer has ended. As long as one does, no other answer may start and the session may not end.
+priv fn follow_call(mut s: Session, about: gateway.realtime.About, mut turn: gateway.realtime.Turn, kind: str, event: std.json.DocNode) {
+    match kind {
+        "response.done" => { if event.get("item") is .Some(item) { note_call(mut s, item) } },
+        "response.mcp_call.in_progress" => {
+            if text_of(event, "item_id") is .Some(id) && !s.finished_calls.contains(id) { let _ = s.tool_calls.insert(id) }
+        },
+        "response.mcp_call.completed" | "response.mcp_call.failed" => {
+            let .Some(id) = text_of(event, "item_id") else { return }
+            let _ = s.tool_calls.remove(id)
+            let _ = s.finished_calls.insert(id)
+            maybe_finish(mut s, about, mut turn)
+            if s.owes_answer && s.tool_calls.len() == 0 && s.in_flight.is_none() {
+                s.owes_answer = false
+                answer_by_itself(mut s, about, mut turn)
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn is_finished_call(item: std.json.DocNode) -> bool {
+    if (text_of(item, "type") ?? "") != "mcp_call" { return false }
+    match text_of(item, "status") ?? "" {
+        "completed" | "failed" | "cancelled" => true,
+        _ => false,
+    }
+}
+
+/// Takes in a call that an answer lists.
+priv fn note_call(mut s: Session, item: std.json.DocNode) {
+    if (text_of(item, "type") ?? "") != "mcp_call" { return }
+    let .Some(id) = text_of(item, "id") else { return }
+    if is_finished_call(item) {
+        let _ = s.tool_calls.remove(id)
+        let _ = s.finished_calls.insert(id)
+    } else if !s.finished_calls.contains(id) {
+        let _ = s.tool_calls.insert(id)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Charges
+// ---------------------------------------------------------------------------
+
+/// Prices an answer that has ended. A cancelled one is billed like any other: the provider bills it too.
+priv fn answer_done(mut s: Session, about: gateway.realtime.About, event: std.json.DocNode, data: [u8]) -> After {
+    let response = object_in(event, "response")
+    let id: str = if response is .Some(node) { text_of(node, "id") ?? "" } else { "" }
+    if id.is_empty() { return .Shut("unbillable_response") }
+    let .Some(node) = response else { return .Shut("unbillable_response") }
+    let status = text_of(node, "status") ?? "completed"
+    if node.get("output") is .Some(output) && output.is_array() {
+        let items = output.elems()
+        while items.next(output) is .Some(item) { if status == "completed" || is_finished_call(item) { note_call(mut s, item) } }
+    }
+    let prices = gateway.realtime_pricing.snapshot(about.own.prices)
+    let seconds: Option<f64> = .None
+    let priced = try {
+        // Providers that bill by time report beside the answer and not in it.
+        if s.meter is .Some(meter) {
+            let timed = gateway.realtime_pricing.normalize_timed(event.get("usage"))?
+            seconds = .Some(timed.seconds)
+            (timed.counts, gateway.realtime_pricing.price_timed(timed.counts, meter.increase(timed.seconds), s.texts.to_f64(), prices)?)
+        } else {
+            let counts = gateway.realtime_pricing.normalize(node.get("usage"))?
+            (counts, gateway.realtime_pricing.price(counts, prices)?)
+        }
+    } catch {
+        gateway.realtime_pricing.Unpriceable { reason } => return .Shut("unpriceable_usage:$reason"),
+    }
+    let .Some(shown) = answer_event(about, data) else { return .Shut("internal_error") }
+    .Bill(.Answer { id, status, counts: priced.0, costs: priced.1, seconds, texts: s.texts }, .Some(shown))
+}
+
+/// Prices the transcript of a piece of speech.
+priv fn transcribed(mut s: Session, about: gateway.realtime.About, event: std.json.DocNode) -> After {
+    let id = item_id(event)
+    if is_live(s, id) {
+        s.live_item = .None
+        reset_audio(mut s)
+    }
+    // Where time is billed, transcripts come with it.
+    if s.scribe.is_none() && about.own.prices.are_by_the_hour() { return .Deliver }
+    let .Some(scribe) = s.scribe else { return .Shut("unbillable_transcription") }
+    let .Some(item) = id else { return .Shut("unbillable_transcription") }
+    let place: f64 = if event.get("content_index") is .Some(node) { node.as_f64() ?? 0.0 } else { 0.0 }
+    if place < 0.0 || place.floor() != place || place == std.f64.INFINITY { place = 0.0 }
+    let index = std.bytes.Bytes.with_capacity(24)
+    gateway.js.push_number(mut index, place)
+    let (usage, costs) = try {
+        let usage = gateway.realtime_transcription.normalize(event.get("usage"))?
+        (usage, gateway.realtime_transcription.price(usage, scribe_prices(about, scribe.model))?)
+    } catch {
+        gateway.realtime_pricing.Unpriceable { reason } => return .Shut("unpriceable_transcription:$reason"),
+    }
+    .Bill(.Transcript { item, index: index.to_str() ?? "0", usage, costs }, .None)
+}
+
+priv fn scribe_prices(about: gateway.realtime.About, model: gateway.realtime.Which) -> gateway.realtime_transcription.Prices {
+    let p: view gateway.realtime_catalog.Prices = about.entry(model).prices
+    gateway.realtime_transcription.Prices.of(p.input, p.input_audio, p.output, p.input_audio_hour, p.request)
+}
+
+priv fn bill_answered(mut s: Session, about: gateway.realtime.About, move answer: gateway.realtime.Answer, mut turn: gateway.realtime.Turn) {
+    let .Some(bill) = std.mem.replace(mut s.bill, .None) else { return }
+    if bill.total is .Some(total) {
+        let .Recorded { inserted } = answer else {
+            shut(mut s, about, mut turn, 1011, "billing_unavailable")
+            return
+        }
+        if inserted { s.base.spend = s.base.spend.plus(total) }
+        billed(mut s, about, bill, mut turn)
+        return
+    }
+    let .Discount(text) = answer else {
+        shut(mut s, about, mut turn, 1011, "billing_unavailable")
+        return
+    }
+    let share = gateway.realtime_voice.share(text)
+    let size = gateway.js.utf16_len(bill.data)
+    let (row, total) = match bill.charge {
+        .Answer { id, status, counts, costs, .. } => {
+            let left = gateway.realtime_pricing.discounted(costs, share)
+            let duration = if s.started_at is .Some(at) { turn.now_ms - at } else { 0 }
+            let prices = gateway.realtime_pricing.snapshot(about.own.prices)
+            (gateway.realtime_billing.answer(about, id, status, duration.to_f64(), size, counts, left, prices, share), left.total)
+        },
+        .Transcript { item, index, usage, costs } => {
+            let left = costs.after(share)
+            let model: gateway.realtime.Which = if s.scribe is .Some(scribe) { scribe.model } else { .Own }
+            let requested: str = if s.scribe is .Some(scribe) { scribe.requested.clone() } else { "" }
+            (gateway.realtime_billing.transcript(model, requested, "$item:$index", size, usage, left, scribe_prices(about, model), share), left.total)
+        },
+    }
+    let ask = s.base.ask(mut turn, .Record(row))
+    s.bill = .Some(Bill { ask, total: .Some(total), ..bill })
+}
+
+/// The row is written, so the client may hear of what it was for.
+priv fn billed(mut s: Session, about: gateway.realtime.About, move bill: Bill, mut turn: gateway.realtime.Turn) {
+    match move bill.charge {
+        .Answer { seconds, texts, .. } => {
+            if seconds is .Some(total) {
+                s.texts = s.texts.saturating_sub(texts)
+                if std.mem.replace(mut s.meter, .None) is .Some(meter) {
+                    let mine = meter
+                    mine.commit(total, turn.now_ms)
+                    s.meter = .Some(mine)
+                }
+            }
+            s.in_flight = .None
+            s.started_at = .None
+            s.base.to_client(mut turn, bill.data)
+            if s.draining {
+                maybe_finish(mut s, about, mut turn)
+            } else if s.owes_answer && s.tool_calls.len() == 0 {
+                s.owes_answer = false
+                answer_by_itself(mut s, about, mut turn)
+            }
+        },
+        .Transcript { item, .. } => {
+            let _ = s.untranscribed.remove(item)
+            s.base.to_client(mut turn, bill.data)
+            maybe_finish(mut s, about, mut turn)
+            begin_audit(mut s, about, mut turn)
+        },
+    }
+}
+
+/// `enforceLimitsAfterTranscription`. A session that only transcribes passes no other check, so it ends here when its account
+/// is used up. An account that cannot be read is let through.
+priv fn begin_audit(mut s: Session, about: gateway.realtime.About, mut turn: gateway.realtime.Turn) {
+    if s.base.finalized { return }
+    let .Some(is_spent) = s.base.is_spent(about) else {
+        shut(mut s, about, mut turn, 1011, "internal_error")
+        return
+    }
+    if is_spent {
+        give_up(mut s, about, mut turn, "session_spend_limit", gateway.realtime_voice.spent_message(about))
+        return
+    }
+    let model: gateway.realtime.Which = if s.scribe is .Some(scribe) { scribe.model } else { .Own }
+    let ask = s.base.ask(mut turn, .Authorize { model })
+    s.audit = .Some(Audit { ask, model })
+}
+
+/// Refuses to go on with the session as a whole.
+priv fn give_up(mut s: Session, about: gateway.realtime.About, mut turn: gateway.realtime.Turn, code: str, message: str) {
+    refuse(mut s, mut turn, code, message)
+    drain_or_shut(mut s, about, mut turn, 1008, code)
+}
+
+priv fn audit_answered(mut s: Session, about: gateway.realtime.About, move answer: gateway.realtime.Answer, mut turn: gateway.realtime.Turn) {
+    let .Some(audit) = std.mem.replace(mut s.audit, .None) else { return }
+    let credits = audit.credits.clone()
+    match move answer {
+        .Allowed { credits: found } => {
+            credits = found
+            if s.only_transcribes {
+                let ask = s.base.ask(mut turn, .RateLimit { model: audit.model })
+                s.audit = .Some(Audit { ask, credits, model: audit.model })
+                return
+            }
+        },
+        .Refused { code, message, severity, .. } => {
+            if severity != .Transient { give_up(mut s, about, mut turn, code, message) }
+            return
+        },
+        .Rate { allowed, retry_after } => {
+            if !allowed {
+                give_up(mut s, about, mut turn, "rate_limit_exceeded", gateway.realtime_voice.rate_message(retry_after))
+                return
+            }
+        },
+        .Left(found) => {
+            if found is .Some(left) && !left.is_positive() { give_up(mut s, about, mut turn, "insufficient_credits", gateway.realtime_voice.NO_CREDITS) }
+            return
+        },
+        _ => {
+            shut(mut s, about, mut turn, 1011, "internal_error")
+            return
+        },
+    }
+    if !about.uses_credits { return }
+    let ask = s.base.ask(mut turn, .Credits { credits: credits.clone() })
+    s.audit = .Some(Audit { ask, model: audit.model })
+}
+
+/// Hands an answer to whoever waits for it.
+priv fn answered(mut s: Session, about: gateway.realtime.About, id: u64, move answer: gateway.realtime.Answer, mut turn: gateway.realtime.Turn) {
+    if s.work is .Some(work) && work.ask is .Some(ask) && ask == id {
+        client_answered(mut s, about, answer, mut turn)
+        go_on(mut s, about, mut turn)
+        run_client(mut s, about, mut turn)
+    } else if s.gate is .Some(gate) && gate.ask == id {
+        gate_answered(mut s, about, answer, mut turn)
+        if s.gate.is_some() || gate.is_own { return }
+        go_on(mut s, about, mut turn)
+        run_client(mut s, about, mut turn)
+    } else if s.bill is .Some(bill) && bill.ask == id {
+        bill_answered(mut s, about, answer, mut turn)
+        run_provider(mut s, about, mut turn)
+    } else if s.audit is .Some(audit) && audit.ask == id {
+        audit_answered(mut s, about, answer, mut turn)
+        run_provider(mut s, about, mut turn)
+    } else if s.rest is .Some(rest) && rest.ask == id {
+        rest_answered(mut s, about, answer, mut turn)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The end
+// ---------------------------------------------------------------------------
+
+/// Ends a session that only waited for the last of its bills.
+priv fn maybe_finish(mut s: Session, about: gateway.realtime.About, mut turn: gateway.realtime.Turn) {
+    if !s.draining || s.in_flight.is_some() || s.tool_calls.len() > 0 || s.untranscribed.len() > 0 { return }
+    let reason = s.drain_reason.clone()
+    shut(mut s, about, mut turn, s.drain_code, reason)
+}
+
+/// Ends the session, but first waits for what the provider still has to report: the answer is cancelled and live speech
+/// committed, which makes it do so. The client is let go at once.
+priv fn drain_or_shut(mut s: Session, about: gateway.realtime.About, mut turn: gateway.realtime.Turn, code: u16, reason: str) {
+    if is_over(s) { return }
+    let is_owed = s.in_flight.is_some() || s.tool_calls.len() > 0 || s.untranscribed.len() > 0 || s.live_item.is_some()
+    if !is_owed || turn.provider != .Open {
+        shut(mut s, about, mut turn, code, reason)
+        return
+    }
+    s.draining = true
+    s.drain_code = code
+    s.drain_reason = reason.clone()
+    if s.in_flight.is_some() { forward_text(mut s, mut turn, "{\"type\":\"response.cancel\"}") }
+    if s.live_item.is_some() { forward_text(mut s, mut turn, COMMIT) }
+    turn.close(.Client, code, reason)
+    s.drain_until = .Some(turn.now_ms + about.limits.drain_ms)
+}
+
+/// Whether a session that ends for this reason could not be billed in full.
+priv fn is_failure(reason: str) -> bool {
+    if reason.starts_with("unpriceable_usage") || reason.starts_with("unpriceable_transcription") { return true }
+    match reason {
+        "billing_unavailable" | "upstream_protocol_error" | "unbillable_response" | "unbillable_transcription" | "transcription_pin_rejected" => true,
+        _ => false,
+    }
+}
+
+priv fn shut(mut s: Session, about: gateway.realtime.About, mut turn: gateway.realtime.Turn, code: u16, reason: str) {
+    if s.base.finalized { return }
+    s.client_queue = gateway.realtime_voice.Queue.new()
+    s.base.hang_up(mut turn, code, reason)
+    bill_rest(mut s, about, mut turn)
+    s.base.close_record(mut turn, reason, is_failure(reason))
+}
+
+/// `billUnreportedDuration`: the time and the texts since the last answer, which the provider bills and never reports.
+priv fn bill_rest(mut s: Session, about: gateway.realtime.About, mut turn: gateway.realtime.Turn) {
+    let .Some(meter) = s.meter else { return }
+    let seconds = meter.unreported(turn.now_ms)
+    if seconds == 0.0 && s.texts == 0 { return }
+    let prices = gateway.realtime_pricing.snapshot(about.own.prices)
+    let costs = gateway.realtime_pricing.price_timed(gateway.realtime_pricing.Counts {}, seconds, s.texts.to_f64(), prices) catch {
+        gateway.realtime_pricing.Unpriceable { reason } => {
+            turn.note(gateway.journal.error("Unpriceable unreported realtime time: $reason").text("sessionId", about.id))
+            return
+        },
+    }
+    let ask = s.base.ask(mut turn, .Discount { model: .Own })
+    s.rest = .Some(Rest { ask, seconds, costs })
+}
+
+priv fn rest_answered(mut s: Session, about: gateway.realtime.About, move answer: gateway.realtime.Answer, mut turn: gateway.realtime.Turn) {
+    let .Some(rest) = std.mem.replace(mut s.rest, .None) else { return }
+    match move answer {
+        .Discount(text) => {
+            let share = gateway.realtime_voice.share(text)
+            let row = gateway.realtime_billing.answer(
+                about,
+                "unreported-duration",
+                "completed",
+                rest.seconds * 1000.0,
+                0,
+                gateway.realtime_pricing.Counts {},
+                gateway.realtime_pricing.discounted(rest.costs, share),
+                gateway.realtime_pricing.snapshot(about.own.prices),
+                share,
+            )
+            let ask = s.base.ask(mut turn, .Record(row))
+            s.rest = .Some(Rest { ask, ..rest })
+        },
+        .Failed { message } => turn.note(gateway.journal.error("Failed to bill unreported realtime session time").cause(message).text("sessionId", about.id)),
+        _ => {},
+    }
+}

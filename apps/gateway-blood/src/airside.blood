@@ -1,0 +1,506 @@
+/// `POST /v1/internal/airside/inference` on the desk: the worker has a carrier asked for it, to check and to measure what the
+/// carrier serves. The deployment, the key and the prices come sealed in an envelope, so nothing of it may reach the process log, and no
+/// envelope that does not open is told from another. Mirrors `internal/airside-inference.ts`.
+namespace gateway.airside
+
+/// The most bytes of a request, and of an answer that is no stream.
+priv const MOST_BYTES: u64 = 33_554_432
+/// The most a carrier may stream, and the most that is read of an error.
+priv const MOST_STREAMED: u64 = 134_217_728
+priv const MOST_OF_ERROR: u64 = 1_048_576
+priv const LIMIT_MS: u64 = 300_000
+/// The most characters of an error a row keeps.
+priv const MOST_LOGGED: u64 = 10_000
+priv const EVENTS: str = "text/event-stream"
+
+priv struct Case {
+    ask: gateway.airside_call.Ask,
+    opened: gateway.airside_envelope.Opened,
+    key: gateway.account.Key,
+    project: gateway.account.Project,
+    organization: gateway.account.Organization,
+    /// The body of the call, and what it says about its cost.
+    body: gateway.value.Value,
+    asked: gateway.airside_usage.Asked,
+    request_id: str,
+    began_ms: i64,
+    until_ns: u64,
+}
+
+/// What came of the call.
+priv struct Course {
+    usage: gateway.airside_usage.Usage = gateway.airside_usage.Usage {},
+    status: u16 = 502,
+    size: u64 = 0,
+    first_ms: Option<i64> = .None,
+    is_stream: bool = false,
+    is_complete: bool = false,
+    has_failed: bool = false,
+    /// The client left, or the time was over.
+    is_aborted: bool = false,
+    /// The carrier's error, without its key.
+    error: Option<str> = .None,
+}
+
+/// Why there is no answer, or no more of it.
+priv struct Stop {
+    words: str,
+    is_aborted: bool = false,
+    /// The time was over.
+    is_late: bool = false,
+    has_left: bool = false,
+    /// It is this gateway's fault, not the carrier's.
+    is_ours: bool = false,
+}
+
+priv fn ours() -> Stop { Stop { words: "AirsideInferenceInfrastructureFailure", is_ours: true } }
+
+/// The client left, which is told in other words while an answer is read as a whole.
+priv fn left(in_body: bool = false) -> Stop { Stop { words: if in_body { "Client connection prematurely closed." } else { gateway.airside_call.left() }, is_aborted: true, has_left: true } }
+
+pub fn serve(mut d: gateway.desk.Desk, mut c: gateway.desk.Call)
+    needs { gateway.desk.Host }
+    fails { gateway.auth.Refusal, gateway.desk.Unavailable, gateway.desk.Rejected, gateway.desk.Left }
+{
+    let is_unread = !c.head.chunked && c.asked is .None
+    let size = if is_unread { c.head.content_length } else { gateway.desk.body(mut d, mut c)?.len() }
+    if size > MOST_BYTES { fail gateway.auth.Refusal { status: 413, message: "An error occurred" } }
+    let it = admitted(mut d, mut c)?
+    let course = Course {}
+    let headers = it.ask.sent_headers() catch {
+        gateway.airside_call.Wrong { message } => {
+            // The address is looked at first.
+            let why = unsafe_address(mut d, it) ?? Stop { words: message }
+            return unanswered(mut d, mut c, it, mut course, why, false)?
+        },
+    }
+    if unsafe_address(mut d, it) is .Some(why) { return unanswered(mut d, mut c, it, mut course, why, false)? }
+
+    let is_probe = gateway.airside_call.header(headers, "x-llmgateway-prove") is .Some("1")
+    let is_recorded = false
+    if is_probe || it.ask.mapping_id.is_some() || it.ask.wants_proof() {
+        let is_valid = is_probe && it.ask.wants_proof() && gateway.airside_call.is_seed(gateway.airside_call.header(headers, "x-llmgateway-proof-seed") ?? "")
+        let claim: Option<gateway.airside_proof.Claim> = .None
+        if is_valid {
+            claim = gateway.airside_proof.claim(mut d, it.ask) catch {
+                _ => return unanswered(mut d, mut c, it, mut course, Stop { words: "Postgres did not answer" }, false)?,
+            }
+        }
+        let .Some(claimed) = claim else {
+            return answer(mut d, mut c, 409, "application/json", "{\"error\":{\"message\":\"Inactive proof target\"}}", "")
+        }
+        is_recorded = claimed.is_recorded
+    }
+    if it.ask.unsendable(headers) is .Some(words) { return unanswered(mut d, mut c, it, mut course, Stop { words }, true)? }
+    let res = call(mut d, c, it, headers) catch { why => return unanswered(mut d, mut c, it, mut course, why, true)? }
+    course.status = std.num.min(res.status, 599)
+    let content_type = gateway.svc_errors.header(res.headers, "content-type") ?? "application/json"
+    if res.ok() && content_type.contains(EVENTS) { stream(mut d, mut c, it, mut course, move res)? } else { whole(mut d, mut c, it, mut course, move res, content_type, is_probe, is_recorded)? }
+}
+
+// Who asks for what
+
+priv fn refused(status: u16, message: str) -> gateway.auth.Refusal { gateway.auth.Refusal { status, message: message.clone() } }
+
+/// Everything that can refuse the request, in the order of TypeScript. The last of it spends the envelope.
+priv fn admitted(mut d: gateway.desk.Desk, mut c: gateway.desk.Call) -> Case
+    needs { gateway.desk.Host }
+    fails { gateway.auth.Refusal, gateway.desk.Unavailable, gateway.desk.Rejected, gateway.desk.Left }
+{
+    let began_ms = gateway.desk.now_ms(d)
+    let token = gateway.svc_account.extract_api_token(c)?
+    let key = gateway.svc_account.present(gateway.svc_account.find_api_key_by_token(mut d, token)?, 401, "Invalid gateway API key")?
+    if key.status != "active" { fail refused(401, "Invalid gateway API key") }
+    let project = gateway.svc_account.present(gateway.svc_account.find_project_by_id(mut d, key.project_id)?, 403, "Project is unavailable")?
+    if project.status == "deleted" { fail refused(403, "Project is unavailable") }
+    gateway.svc_account.assert_member_project_access(mut d, key, project.organization_id)?
+    gateway.svc_account.assert_member_within_budget(mut d, key.created_by, project.organization_id)?
+    gateway.svc_account.assert_api_key_within_usage_limits(d, key)?
+    gateway.svc_account.assert_project_within_budget(mut d, project, key)?
+    let organization = gateway.svc_account.present(gateway.svc_account.find_organization_by_id(mut d, project.organization_id)?, 403, "Organization is unavailable")?
+    gateway.svc_account.assert_organization_usable(organization)?
+    // Nobody's wallet or plan pays for this.
+    let has_plan = organization.kind != "default" || organization.dev_plan != "none" || organization.chat_plan != "none"
+    if key.session.is_some() || key.end_customer_wallet_id.is_some() || has_plan { fail refused(403, "Internal inference requires an operator project key") }
+
+    let all = gateway.desk.body(mut d, mut c, MOST_BYTES)?
+    let sent: gateway.value.Value = gateway.value.parse(all) catch { std.json.Bad { .. } => .Null }
+    let opened = gateway.airside_envelope.open(sent, token, d.cfg.hash_secrets, gateway.desk.now_ms(d)) catch {
+        gateway.airside_envelope.Invalid {} => fail refused(403, "Invalid internal inference envelope"),
+    }
+    let ask = gateway.airside_call.read(opened.payload) catch { gateway.airside_call.Invalid {} => fail refused(400, "Invalid internal inference payload") }
+    assert_deployment_allowed(mut d, c, key, project, organization, ask)?
+    let limit = gateway.svc_keys.check_provider_rate_limit(mut d, project.organization_id, ask.provider, ask.model)
+    if !limit.allowed { fail refused(429, "Provider rate limit exceeded") }
+
+    // Whoever has seen the envelope must not have it paid for again, so without Redis nothing goes out.
+    let rest = std.num.max(1i64, opened.expires_ms - gateway.desk.now_ms(d))
+    let spent = gateway.desk.redis(mut d, ["set", "airside-inference:${opened.key_hash}:${opened.nonce}", "1", "PX", "$rest", "NX"]) catch {
+        gateway.desk.Unavailable {} => fail gateway.refuse.unexpected(),
+    }
+    if spent is .Error(_) { fail gateway.refuse.unexpected() }
+    if !(spent.text() is .Some("OK")) { fail refused(409, "Internal inference was already submitted") }
+    let request_id = gateway.desk.short_id(mut d)
+    let until_ns = std.sys.Clock.now() + LIMIT_MS * 1_000_000
+    let body = gateway.value.parse(ask.body) catch { std.json.Bad { .. } => fail gateway.refuse.unexpected() }
+    let asked = gateway.airside_usage.asked(body)
+    Case { ask, opened, key, project, organization, body, asked, request_id, began_ms, until_ns }
+}
+
+/// Whether the organization may use that deployment and can pay for it, and whether the key that was named is one of ours.
+priv fn assert_deployment_allowed(mut d: gateway.desk.Desk, c: gateway.desk.Call, key: gateway.account.Key, project: gateway.account.Project, organization: gateway.account.Organization, ask: gateway.airside_call.Ask)
+    needs { gateway.desk.Host }
+    fails { gateway.auth.Refusal, gateway.desk.Unavailable, gateway.desk.Rejected }
+{
+    gateway.svc_account.assert_eu_resident_candidate(d, ask.model, ask.provider, ask.location)?
+    if d.cfg.is_eu && !gateway.eu.is_resident_request(ask.endpoint, .Some(std.bytes.of_str(ask.body)), d.catalogue.eu_hosts) { fail gateway.eu.no_deployment(ask.model) }
+    let model = gateway.types.Model { id: ask.model.clone(), name: "", family: "custom" }
+    model.providers.push(gateway.types.Mapping {
+        provider_id: ask.provider.clone(),
+        external_id: ask.external_id.clone(),
+        location: ask.location.clone(),
+        input_price: price(ask, "inputPrice"),
+        output_price: price(ask, "outputPrice"),
+        streaming: ask.streaming,
+    })
+    let wish = gateway.account.Wish { model: ask.model.clone(), stranger: .Some(model), requested_provider: .Some(ask.provider.clone()), client_ip: c.client_ip.clone() }
+    let _ = gateway.svc_account.assert_request_model_access(mut d, key, project.organization_id, organization, wish)?
+    let choice = gateway.svc_account.Choice { provider: ask.provider.clone(), model: ask.model.clone(), external_id: .Some(ask.external_id.clone()) }
+    gateway.svc_account.assert_provider_compliant(mut d, organization, project.organization_id, key, choice)?
+    gateway.svc_purse.assert_spend_limit(mut d, organization, false)?
+    if !(gateway.svc_purse.get_available_credits(organization).total > 0.0) { fail refused(402, "Insufficient operator credits") }
+    let .Some(key_id) = ask.key_id else { return }
+    let rows = gateway.desk.sql(
+        mut d,
+        "select 1 from \"provider_key\" where \"id\" = $$1 and \"managed\" and coalesce(\"organization_id\", '') = '' and \"provider\" = $$2 and coalesce(\"status\", '') not in ('deleted', 'pending_deletion')",
+        [.Text(key_id.clone()), .Text(ask.provider.clone())],
+    )?
+    if rows.root().len() == 0 { fail refused(403, "Invalid internal inference provider key") }
+}
+
+priv fn price(ask: gateway.airside_call.Ask, name: str) -> Option<str> { if gateway.value.text_at(ask.pricing, name) is .Some(found) { .Some(found.to_owned()) } else { .None } }
+
+// The call
+
+/// `assertSafeProviderUrl`: why the address must not be called.
+priv fn unsafe_address(mut d: gateway.desk.Desk, it: Case) -> Option<Stop> needs { gateway.desk.Host } {
+    if d.world.video.guards {
+        if gateway.url.unsafe_reason(it.ask.endpoint, "Provider base URL") is .Some(words) { return .Some(Stop { words }) }
+        let host = if gateway.url.parse(it.ask.endpoint) is .Some(url) { url.hostname() } else { "" }
+        let why: Option<gateway.desk.Unsafe> = (try gateway.desk.assert_resolved_host_safe(mut d, host, "Provider base URL")).err()
+        if why is .Some(found) {
+            let behind: str = if found.fault is .Some(code) { ": getaddrinfo $code $host" } else { "" }
+            return .Some(Stop { words: "${found.message}$behind" })
+        }
+    }
+    if gateway.desk.has_left(mut d) { .Some(left()) } else { .None }
+}
+
+/// Sends the request and waits for the head of the answer. A probe is only worth something in its hours, but once a carrier has
+/// begun to answer one, it is read to its end whether somebody waits for it or not.
+priv fn call(mut d: gateway.desk.Desk, c: gateway.desk.Call, it: Case, headers: Vec<gateway.desk.Header>) -> gateway.desk.Response needs { gateway.desk.Host } fails { Stop } {
+    let now_ns = std.sys.Clock.now()
+    let total_ms = it.until_ns.saturating_sub(now_ns) / 1_000_000
+    let is_proof = it.ask.mapping_id.is_some()
+    if is_proof {
+        let rest = gateway.airside_envelope.window(it.began_ms).ends_ms - gateway.desk.now_ms(d)
+        total_ms = std.num.min(total_ms, if rest > 0 { rest.to_u64() } else { 0 })
+    }
+    let request = gateway.desk.Request {
+        method: "POST",
+        url: it.ask.endpoint.clone(),
+        headers: headers.clone(),
+        body: .Bytes(std.bytes.Bytes.from_vec(std.bytes.of_str(gateway.halves.joined(it.ask.body)))),
+        guard: if d.world.video.guards { .Tenant } else { .Provider },
+        trace: .Some(gateway.door.trace_of(d, c)),
+        total_ms: .Some(total_ms),
+    }
+    let res = gateway.desk.fetch(mut d, move request) catch {
+        gateway.desk.Left {} => fail left(),
+        why => fail stop_of(why, it),
+    }
+    if is_proof {
+        res.until_ns = it.until_ns
+        res.heeds_client = false
+    }
+    res
+}
+
+priv fn stop_of(why: gateway.desk.Failed, it: Case) -> Stop needs { gateway.desk.Host } {
+    Stop { words: gateway.airside_call.words_of(why), is_aborted: why.is_late(), is_late: why.is_late() && std.sys.Clock.now() + 5_000_000 >= it.until_ns }
+}
+
+// Answers
+
+/// The headers every answer has once the carrier was asked: whose status it is can be told by its signature.
+priv fn signed(it: Case, status: u16) -> str { "x-airside-inference: ${it.opened.sign(status)}\r\nx-request-id: ${it.request_id}\r\n" }
+
+priv fn Course.note(mut course: Course, it: Case, words: str) {
+    if course.error.is_some() { return }
+    course.error = .Some(gateway.halves.first_units(gateway.airside_usage.redacted(words, it.ask.endpoint, it.ask.headers), MOST_LOGGED))
+}
+
+/// Sends an answer. TypeScript makes these itself instead of having Hono do it, so what the limits had to say is not on them.
+priv fn answer(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, status: u16, content_type: str, body: str, lines: str) needs { gateway.desk.Host } {
+    let kept: str = ""
+    for line in c.lines.split("\r\n") { if !line.is_empty() && !line.starts_with("ratelimit") && !line.starts_with("x-ratelimit-") { kept.push("$line\r\n") } }
+    c.lines = kept
+    gateway.desk.send(mut d, mut c, status, content_type, std.bytes.of_str(body), lines)
+}
+
+/// Tells the client that there is no answer.
+priv fn unanswered(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, it: Case, mut course: Course, why: Stop, was_asked: bool) needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.desk.Left } {
+    course.status = if why.is_aborted { 504 } else { 502 }
+    course.is_aborted = why.is_aborted
+    course.has_failed = true
+    course.note(it, why.words)
+    record(mut d, mut c, it, course)?
+    if why.has_left { fail gateway.desk.Left {} }
+    let lines = if was_asked { signed(it, course.status) } else { "" }
+    answer(mut d, mut c, course.status, "application/json", gateway.airside_call.failure_body(why.is_late), lines)
+}
+
+/// The bytes of an answer that is no stream.
+priv fn read_all(mut d: gateway.desk.Desk, it: Case, mut res: gateway.desk.Response) -> str needs { gateway.desk.Host } fails { Stop } {
+    let is_ok = res.ok()
+    if is_ok && is_declared_too_large(res) { fail Stop { words: gateway.airside_call.TOO_LARGE } }
+    let all = std.bytes.Bytes.new()
+    loop {
+        let piece = gateway.desk.read_some(mut d, mut res, mut all) catch {
+            gateway.desk.Left {} => fail left(true),
+            why => fail stop_of(why, it),
+        }
+        if piece is .End { break }
+        if is_ok && all.len() > MOST_BYTES { fail ours() }
+        if !is_ok && all.len() >= MOST_OF_ERROR {
+            all.truncate(MOST_OF_ERROR)
+            break
+        }
+    }
+    std.text.from_utf8_lossy(all)
+}
+
+priv fn is_declared_too_large(res: gateway.desk.Response) -> bool { gateway.js.number_of(gateway.svc_errors.header(res.headers, "content-length") ?? "0") > MOST_STREAMED.to_f64() }
+
+/// Passes on an answer as it is.
+priv fn whole(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, it: Case, mut course: Course, move res: gateway.desk.Response, content_type: str, is_probe: bool, is_recorded: bool)
+    needs { gateway.desk.Host }
+    fails { gateway.auth.Refusal, gateway.desk.Left }
+{
+    let from = res
+    let is_ok = from.ok()
+    let text = "{\"error\":{\"message\":\"Internal inference upstream failed\"}}"
+    let stop: Option<Stop> = .None
+    let read = try read_all(mut d, it, mut from)
+    gateway.desk.abandon(mut d, mut from)
+    match move read {
+        .Ok(said) => {
+            text = gateway.airside_usage.redacted(said, it.ask.endpoint, it.ask.headers)
+            course.usage = gateway.airside_usage.usage(text, it.ask.transport, content_type, if is_probe && is_ok { it.asked.token_ids } else { .None })
+            course.has_failed = course.usage.failed
+            if !is_ok || course.usage.failed { course.note(it, text) }
+            course.is_complete = true
+            course.size = text.len()
+        },
+        .Err(why) => {
+            course.has_failed = true
+            course.note(it, why.words)
+            course.is_aborted = why.is_aborted
+            course.status = if why.is_ours { 503 } else if why.is_aborted { 504 } else { 502 }
+            if !why.is_ours { text = gateway.airside_call.failure_body(why.is_late) }
+            stop = .Some(why)
+        },
+    }
+    record(mut d, mut c, it, course)?
+    if stop is .Some(why) && why.has_left { fail gateway.desk.Left {} }
+    let lines = if stop is .Some(why) && why.is_ours { "x-request-id: ${it.request_id}\r\n" } else { signed(it, course.status) }
+    if is_ok && !course.has_failed && is_probe && is_recorded && gateway.airside_call.proof_id(from.headers) is .Some(id) { lines.push("x-llmgateway-proof-id: $id\r\n") }
+    // An empty text still has a length, also where there can be no body.
+    if course.status is 204 | 304 { lines.push("content-length: 0\r\n") }
+    answer(mut d, mut c, course.status, content_type, text, lines)
+}
+
+/// Passes on a stream frame by frame, as chunks of chat completions if that was asked for.
+priv fn stream(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, it: Case, mut course: Course, move res: gateway.desk.Response) needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.desk.Left } {
+    let from = res
+    course.is_stream = true
+    // Nobody reads a stream to its end for a client that left.
+    from.heeds_client = true
+    let about = gateway.airside_stream.About {
+        provider: it.ask.transport.clone(),
+        is_known: d.catalogue.provider(it.ask.transport) is .Some(_),
+        model: it.ask.model.clone(),
+        reasons: it.ask.reasons,
+        now_ms: 0,
+    }
+    let memory = gateway.airside_stream.State {}
+    gateway.desk.start(mut d, mut c, 200, "content-type: $EVENTS\r\ncache-control: no-cache\r\nconnection: keep-alive\r\ntransfer-encoding: chunked\r\n${signed(it, course.status)}")
+    let stop: Option<Stop> = (try pass(mut d, mut c, it, mut course, mut from, mut about, mut memory)).err()
+    gateway.desk.abandon(mut d, mut from)
+    if stop is .Some(why) {
+        course.has_failed = true
+        course.is_aborted = why.is_aborted
+        course.note(it, why.words)
+        if why.is_ours { gateway.desk.event(mut d, mut c, it.opened.sign(0), "airside-infrastructure-error") }
+        if !why.is_ours && !why.is_aborted { gateway.desk.event(mut d, mut c, "{\"error\":{\"message\":\"Internal inference stream failed\"}}", "error") }
+    }
+    // A row that is lost says so itself.
+    let _: Option<()> = try record(mut d, mut c, it, course)
+    if stop is .Some(why) && why.has_left { fail gateway.desk.Left {} }
+    gateway.desk.finish(mut d, mut c)
+}
+
+priv fn pass(
+    mut d: gateway.desk.Desk, mut c: gateway.desk.Call, it: Case, mut course: Course, mut from: gateway.desk.Response, mut about: gateway.airside_stream.About,
+    mut memory: gateway.airside_stream.State,
+) needs { gateway.desk.Host } fails { Stop } {
+    if is_declared_too_large(from) { fail Stop { words: gateway.airside_call.TOO_LARGE } }
+    let frames = gateway.airside_frames.Frames {}
+    let received: u64 = 0
+    loop {
+        if gateway.desk.has_left(mut d) { fail left() }
+        let bytes = std.bytes.Bytes.new()
+        let piece = gateway.desk.read_some(mut d, mut from, mut bytes) catch {
+            gateway.desk.Left {} => fail left(),
+            why => {
+                let stop = stop_of(why, it)
+                // Of a stream the log only hears that it was ended, not that its time was over.
+                if stop.is_aborted { stop.words = gateway.airside_call.left() }
+                fail stop
+            },
+        }
+        if piece is .End { break }
+        received += bytes.len()
+        if received > MOST_STREAMED { fail Stop { words: gateway.airside_call.TOO_LARGE } }
+        course.size += bytes.len()
+        frames.add(bytes)
+        loop {
+            let next = frames.next() catch { gateway.airside_frames.TooLong {} => fail ours() }
+            let .Some(frame) = next else { break }
+            emit(mut d, mut c, it, mut course, mut about, mut memory, frame)?
+        }
+    }
+    if frames.rest() is .Some(frame) { emit(mut d, mut c, it, mut course, mut about, mut memory, frame)? }
+    course.is_complete = true
+    if it.ask.is_normalized() { gateway.desk.event(mut d, mut c, "[DONE]") }
+}
+
+priv fn emit(
+    mut d: gateway.desk.Desk, mut c: gateway.desk.Call, it: Case, mut course: Course, mut about: gateway.airside_stream.About, mut memory: gateway.airside_stream.State, frame: str,
+) needs { gateway.desk.Host } fails { Stop } {
+    let safe = gateway.airside_usage.redacted(frame, it.ask.endpoint, it.ask.headers)
+    let next = gateway.airside_usage.usage(safe, it.ask.transport, EVENTS)
+    course.usage.add(next)
+    if next.failed {
+        course.has_failed = true
+        course.note(it, safe)
+    }
+    if next.units > 0 && course.first_ms.is_none() { course.first_ms = .Some(gateway.desk.now_ms(d)) }
+    if !it.ask.is_normalized() { return gateway.desk.write(mut d, mut c, std.bytes.of_str("$safe\n\n")) }
+    if next.failed { return gateway.desk.event(mut d, mut c, "{\"error\":{\"type\":\"provider_error\",\"message\":\"Provider inference failed\"}}", "error") }
+    let data = gateway.airside_frames.data_of(safe)
+    if data.is_empty() || data == "[DONE]" { return }
+    let event = gateway.value.parse(data) catch { std.json.Bad { .. } => fail ours() }
+    if !(event is .Object(_) || event is .List(_)) { fail ours() }
+    let ids: Vec<str> = []
+    for _i in 0..gateway.airside_stream.calls_in(event) { ids.push(gateway.desk.short_id(mut d, 24)) }
+    about.now_ms = gateway.desk.now_ms(d)
+    let made = gateway.airside_stream.transform(mut memory, about, event, mut ids) catch { gateway.airside_stream.Odd {} => fail ours() }
+    if made is .Some(chunk) { gateway.desk.event(mut d, mut c, gateway.value.to_json(chunk).into_str_lossy()) }
+}
+
+// The log
+
+priv fn number_or_null(value: Option<f64>) -> gateway.value.Value { if value is .Some(x) { .Number(x) } else { .Null } }
+
+priv fn count_or_null(value: Option<f64>) -> gateway.value.Value { if value is .Some(x) { .Text(gateway.limits.number_text(x)) } else { .Null } }
+
+/// Writes the row, which bills the project whose key it is.
+priv fn record(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, it: Case, course: Course) needs { gateway.desk.Host } fails { gateway.auth.Refusal } {
+    let u = course.usage
+    let is_ok = course.status >= 200 && course.status < 300
+    let input = u.input ?? (if is_ok && !u.failed { gateway.completion.estimate_tokens(gateway.halves.len(gateway.airside_usage.text_asked(it.body))).to_f64() } else { 0.0 })
+    let output = u.output ?? (if is_ok && course.is_complete && !u.failed { gateway.completion.estimate_tokens(u.units).to_f64() } else { 0.0 })
+    let counts = gateway.airside_costs.Counts {
+        input, output,
+        cached: u.cached,
+        written: u.written,
+        written_1h: u.written_1h,
+        audio: u.audio,
+        cached_audio: u.cached_audio,
+        pictures: it.asked.images,
+        searches: u.billed_searches ?? std.num.max(u.searches, u.search_events),
+        caches: it.asked.caches,
+        is_rejected: (u.failed || !is_ok) && u.input.is_none() && u.output.is_none(),
+    }
+    let priced_ms = gateway.desk.now_ms(d)
+    let is_billed = gateway.airside_costs.is_billed(it.ask.pricing, input)
+    let discount = if is_billed { gateway.svc_purse.find_effective_discount(mut d, it.project.organization_id, it.ask.provider, it.ask.model) } else { gateway.types.Discount {} }
+    let costs = gateway.airside_costs.calculate(it.ask.pricing, counts, discount, priced_ms)
+    let retains = gateway.svc_account.retains(d, it.organization, it.key)
+    // It is what the operator had asked, so what came of it is kept for whoever looks into a check that failed.
+    let keeps = !gateway.svc_account.get_active_compliance_policy(it.organization, it.key).keeps_nothing()
+    let is_good = is_ok && !course.has_failed
+
+    let row = base_row(d, c, it)
+    gateway.value.set(mut row, "id", .Text(it.request_id.clone()))
+    gateway.value.set(mut row, "duration", .Number((gateway.desk.now_ms(d) - it.began_ms).to_f64()))
+    gateway.value.set(mut row, "timeToFirstToken", if course.first_ms is .Some(at) { .Number((at - it.began_ms).to_f64()) } else { .Null })
+    gateway.value.set(mut row, "timeToFirstReasoningToken", .Null)
+    gateway.value.set(mut row, "responseSize", .Number(course.size.to_f64()))
+    gateway.value.set(mut row, "messages", .Null)
+    gateway.value.set(mut row, "content", if keeps && !u.content.is_empty() { .Text(gateway.airside_usage.kept(u.content)) } else { .Null })
+    gateway.value.set(mut row, "reasoningContent", if keeps && !u.thoughts.is_empty() { .Text(gateway.airside_usage.kept(u.thoughts)) } else { .Null })
+    gateway.value.set(mut row, "finishReason", .Text(if is_good { "stop" } else { "upstream_error" }))
+    gateway.value.set(mut row, "promptTokens", count_or_null(.Some(input)))
+    gateway.value.set(mut row, "completionTokens", if u.output.is_none() && (!course.is_complete || u.failed) { .Null } else { count_or_null(.Some(output)) })
+    gateway.value.set(mut row, "totalTokens", count_or_null(.Some(input + output)))
+    gateway.value.set(mut row, "reasoningTokens", count_or_null(u.reasoning))
+    gateway.value.set(mut row, "audioInputTokens", count_or_null(u.audio))
+    gateway.value.set(mut row, "audioInputCost", number_or_null(costs.audio))
+    gateway.value.set(mut row, "imageInputTokens", count_or_null(if u.images.is_some() { u.images } else { costs.image_tokens }))
+    gateway.value.set(mut row, "imageInputCost", number_or_null(costs.images))
+    gateway.value.set(mut row, "cachedTokens", count_or_null(u.cached))
+    gateway.value.set(mut row, "hasError", .Bool(!is_good))
+    gateway.value.set(mut row, "streamed", .Bool(course.is_stream))
+    gateway.value.set(mut row, "canceled", .Bool(!course.is_complete && course.is_aborted))
+    let said = course.error.clone() ?? ""
+    gateway.value.set(mut row, "errorDetails", if is_good { .Null } else {
+        gateway.log_row.error_details(course.status.to_f64(), "Upstream error", if said.is_empty() { "Internal inference upstream failed" } else { said })
+    })
+    gateway.value.set(mut row, "inputCost", number_or_null(costs.input))
+    gateway.value.set(mut row, "outputCost", number_or_null(costs.output))
+    gateway.value.set(mut row, "cachedInputCost", number_or_null(costs.cached))
+    gateway.value.set(mut row, "cacheWriteInputCost", number_or_null(costs.written))
+    gateway.value.set(mut row, "requestCost", number_or_null(costs.request))
+    gateway.value.set(mut row, "webSearchCost", number_or_null(costs.web_search))
+    gateway.value.set(mut row, "cost", number_or_null(costs.total))
+    gateway.value.set(mut row, "estimatedCost", .Bool(is_ok && !u.failed && (u.input.is_none() || (course.is_complete && u.output.is_none()))))
+    gateway.value.set(mut row, "discount", number_or_null(costs.discount))
+    gateway.value.set(mut row, "pricingTier", if costs.tier is .Some(name) { .Text(name.clone()) } else { .Null })
+    gateway.value.set(mut row, "dataStorageCost", .Text(gateway.door.storage(retains, .Some(input), .Some(output))))
+    gateway.value.set(mut row, "cached", .Bool(false))
+    gateway.value.set(mut row, "toolResults", .Null)
+    gateway.svc_log.insert_log(mut d, mut c, move row, keeps || retains)?
+}
+
+/// `createLogEntry`: only the deployment and the run, nothing of the request.
+priv fn base_row(d: gateway.desk.Desk, c: gateway.desk.Call, it: Case) -> Vec<gateway.value.Field> {
+    let o = gateway.svc_log.options(d, c, it.project, it.key)
+    o.request_id = it.request_id.clone()
+    o.used_provider_key_id = it.ask.key_id.clone()
+    o.used_model = gateway.log_row.used_model(it.ask.provider, it.ask.model, it.ask.location)
+    o.used_model_mapping = .Some(it.ask.external_id.clone())
+    o.used_provider = it.ask.provider.clone()
+    o.requested_model = it.ask.model.clone()
+    o.requested_provider = .Some(it.ask.provider.clone())
+    o.api_origin = .Some(if it.ask.decisions { "decisions" } else { "chat-completions" })
+    o.custom_headers = [gateway.value.named("x-airside-run-id", .Text(it.ask.run_id.clone()))]
+    o.debug_mode = false
+    o.user_agent = .None
+    o.source = .None
+    let row = gateway.svc_log.create_log_entry(d, o)
+    // No client can call itself that.
+    gateway.value.set(mut row, "source", .Text("airside"))
+    row
+}

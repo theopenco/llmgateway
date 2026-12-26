@@ -422,15 +422,32 @@ test "the sample request reserves 8849 micros" {
 
 test "prices and discounts outside the exact range are refused" {
     let mapping = mini()
-    for bad in ["", "-1", "x", ".", "1e", "0.000000000000000000001", "1.2.3", "NaN", "1e999"] {
+    for bad in ["", "-1", "x", ".", "1e", "1.2.3", "NaN", "1e999"] {
         mapping.input_price = .Some(bad.clone())
         assert gateway.costs.Prices.from_mapping(mapping).is_none()
         assert gateway.costs.Multiplier.from_discount(gateway.types.Discount { percent: bad.clone() }).is_none()
     }
+    mapping.input_price = .Some("0.000000000000000000001")
+    assert gateway.costs.Prices.from_mapping(mapping).is_none()
     mapping.input_price = .None
     assert gateway.costs.Prices.from_mapping(mapping).is_none()
     assert gateway.costs.Multiplier.from_discount(gateway.types.Discount { percent: "1.01" }).is_none()
     assert gateway.costs.Multiplier.from_discount(gateway.types.Discount { percent: "1.0" }).is_some()
+}
+
+/// What `new Decimal(1).minus(discount).times(1e6)` gives for a discount with more places than anybody writes.
+test "a discount may have any number of decimal places" {
+    let .Some(price) = gateway.costs.Prices.flat(gateway.costs.Flat { request: .Some("1000000") }) else { fail Broken { what: "price" } }
+    let cases: Vec<(str, f64)> = [
+        ("0.5000000000000000000000000000000000000000000000000001", 500000.0),
+        ("0.33333333333333333333333333333333333333333333333333333", 666666.6666666666),
+        ("0.0000000000000000000000000000000000000000000000000001", 1000000.0),
+        ("1.0000000000000000000000000000000000000000000000000000", 0.0),
+    ]
+    for (percent, wanted) in cases {
+        let .Some(left) = gateway.costs.Multiplier.from_discount(gateway.types.Discount { percent: percent.clone() }) else { fail Broken { what: percent.clone() } }
+        std.test.assert_eq(percent, gateway.costs.estimate_max_cost(price, 1, 1.0, left) ?? 0.0, wanted)
+    }
 }
 
 test "storage costs a cent per million tokens" {

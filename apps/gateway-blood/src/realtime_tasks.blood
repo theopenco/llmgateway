@@ -1,0 +1,16 @@
+/// What realtime sessions ask of the desk.
+namespace gateway.realtime_tasks
+
+/// Does a job and says what came of it. The connection belongs to `Answer.Connected`.
+pub fn run(mut d: gateway.desk.Desk, task: gateway.realtime_loop.Task) -> (gateway.realtime.Answer, Option<gateway.realtime_socket.Link>) needs { gateway.desk.Host } {
+    if task.job is .Connect { query } {
+        let opened = try gateway.realtime_connect.open(mut d, task.about, task.access, query)
+        gateway.realtime_door.report(d, task.about, task.access, opened is .Ok(_))
+        return match opened {
+            .Ok(link) => (.Connected, .Some(link.clone())),
+            .Err(refusal) => (.Refused { code: refusal.code ?? "upstream_connect_failed", message: refusal.message.clone() }, .None),
+        }
+    }
+    let answer = gateway.realtime_jobs.run(mut d, task.about, task.job)
+    (answer ?? .Failed { message: "no thread does this" }, .None)
+}

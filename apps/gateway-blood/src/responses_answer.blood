@@ -21,7 +21,10 @@ priv struct Answer {
     texts: std.bytes.Bytes,
     /// Ids of the encrypted reasoning, to be pinned to the credential.
     bound: Vec<str> = [],
+    /// What the tool that draws has drawn, as data URLs.
+    pictures: Vec<str> = [],
     call_count: u64 = 0,
+    search_count: u64 = 0,
     message_count: u64 = 0,
     phase: str = "",
     /// Whether the first message came before the first call.
@@ -30,17 +33,33 @@ priv struct Answer {
     refuses_first: bool = false,
 }
 
-/// Reads the 2xx answer of a request that did not ask for a stream.
-pub fn read(body: [u8], route: gateway.types.Route, now_ms: i64) -> gateway.completion.Reply fails { gateway.completion.Fault } {
-    let .Some(traits) = route.mapping.responses else { fail .Unsupported }
+/// Reads the 2xx answer of a request that did not ask for a stream. `is_edit` tells whether pictures were sent.
+pub fn read(body: [u8], route: gateway.types.Route, now_ms: i64, is_edit: bool = false) -> gateway.completion.Reply fails { gateway.completion.Fault } {
+    // An endpoint of chat completions that answers in this shape has none of these habits.
+    let (adds_orchestration, shows_tier, reads_tier, binds_reasoning, draws_in_text) = if route.mapping.responses is .Some(traits) {
+        (traits.adds_orchestration, traits.shows_service_tier, traits.reads_service_tier, traits.binds_reasoning, traits.draws_in_text)
+    } else {
+        (false, false, false, false, false)
+    }
     let doc = std.json.Doc.parse_bytes_with(body, gateway.completion.STRICT) catch { std.json.Bad { .. } => fail .Malformed }
     let root = doc.root()
+    let draws = route.mapping.wire is .Image
+    let items = gateway.completion.present(root, "output")
+    let is_read = if items is .Some(list) { list.is_array() && (draws || !gateway.completion.is_truthy(root.get("error"))) } else { false }
+    if !is_read && draws {
+        if !root.is_object() { fail .Malformed }
+        fail .Unsupported
+    }
     // An error, or an answer in the shape of chat completions.
-    let .Some(output) = gateway.completion.present(root, "output") else { return gateway.completion.read(body, route.mapping.answers ?? route.traits, now_ms)? }
-    if !output.is_array() || gateway.completion.is_truthy(root.get("error")) { return gateway.completion.read(body, route.mapping.answers ?? route.traits, now_ms)? }
+    let .Some(output) = items else { return gateway.completion.read(body, route.mapping.answers ?? route.traits, now_ms)? }
+    if !is_read { return gateway.completion.read(body, route.mapping.answers ?? route.traits, now_ms)? }
     let answer = add_up(output)?
+    if !answer.pictures.is_empty() && answer.content.len() == 0 { answer.content.push_str(if is_edit { "Image edited" } else { "Image generated" }) }
+    if draws_in_text { answer.pictures = gateway.svg.pictures_in(std.text.from_utf8_lossy(answer.content)) }
     let usage = gateway.types.Usage {}
-    if root.get("usage") is .Some(node) && gateway.completion.is_truthy(.Some(node)) { usage = read_usage(node, false)? }
+    if root.get("usage") is .Some(node) && gateway.completion.is_truthy(.Some(node)) {
+        usage = if adds_orchestration { pooled(node)? } else { read_usage(node, false)? }
+    }
     let finish_reason = finish_reason_of(root, answer.call_count > 0)?
     let thoughts = if answer.summary.len() > 0 { std.mem.take(mut answer.summary) } else { std.mem.take(mut answer.thoughts) }
     let reasoning: Option<str> = if thoughts.len() > 0 { .Some(thoughts.into_str_lossy()) } else { .None }
@@ -53,7 +72,7 @@ pub fn read(body: [u8], route: gateway.types.Route, now_ms: i64) -> gateway.comp
     gateway.js.push_str(mut json, finish_reason ?? "stop")
     json.push_str("}],\"usage\":{},\"metadata\":null")
     let tier = tier_of(root)
-    if traits.shows_service_tier && tier is .Some(name) { push_text(mut json, "service_tier", name) }
+    if shows_tier && tier is .Some(name) { push_text(mut json, "service_tier", name) }
     if context_of(root) is .Some(context) && (context == "current_turn" || context == "all_turns") {
         push_text(mut json, "reasoning_context", context)
     }
@@ -73,8 +92,21 @@ pub fn read(body: [u8], route: gateway.types.Route, now_ms: i64) -> gateway.comp
         usage,
         gateway.js.utf16_len(body),
     )
-    if traits.binds_reasoning { reply.bound_reasoning = std.mem.take(mut answer.bound) }
-    if traits.reads_service_tier && tier is .Some(name) { reply.served_tier = gateway.completion.tier_named(name).name() }
+    reply.web_searches = gateway.search.billed_uses(root.get("usage"), route.mapping.search.reports_all) ?? answer.search_count
+    reply.images = answer.pictures.len()
+    reply.pictures = std.mem.take(mut answer.pictures)
+    if binds_reasoning { reply.bound_reasoning = std.mem.take(mut answer.bound) }
+    if reads_tier && tier is .Some(name) { reply.served_tier = gateway.completion.tier_named(name).name() }
+    reply
+}
+
+/// The answer to a chat completion that came in this API's shape.
+pub fn read_stray(body: [u8], route: gateway.types.Route, now_ms: i64, is_edit: bool) -> gateway.completion.Reply fails { gateway.completion.Fault } {
+    let doc = std.json.Doc.parse_bytes_with(body, gateway.completion.STRICT) catch { std.json.Bad { .. } => fail .Unsupported }
+    if !gateway.completion.has_output(doc.root()) { fail .Unsupported }
+    let straight = gateway.odd.answer(body, .Responses) catch { gateway.odd.Thrown { .. } => fail .Thrown }
+    let reply = read(straight, route, now_ms, is_edit) catch { _ => fail .Thrown }
+    reply.body_length = gateway.js.utf16_len(body)
     reply
 }
 
@@ -117,21 +149,54 @@ priv fn add_up(output: std.json.DocNode) -> Answer fails { gateway.completion.Fa
         if !item.is_object() { fail .Unsupported }
         let kind = text_at(item, "type")
         if kind == "message" {
-            add_message(mut a, item)
+            add_message(mut a, item)?
         } else if kind == "reasoning" {
             add_thoughts(mut a, item, index)
         } else if kind == "function_call" {
             if a.call_count > 0 { a.calls.push_byte(',') }
             a.call_count += 1
             push_result_call(mut a.calls, item)
-        } else if kind == "web_search_call" || kind == "image_generation_call" {
-            // Neither tool is ever offered.
-            fail .Unsupported
+        } else if kind == "web_search_call" {
+            a.search_count += 1
+        } else if kind == "image_generation_call" {
+            let drawn = text_at(item, "result")
+            if drawn != "" { a.pictures.push("data:image/webp;base64,$drawn") }
         }
         index += 1
     }
+    if a.search_count > 0 { add_sources(mut a, output) }
     a
 }
+
+/// Every page the searches read, behind those the text cites.
+priv fn add_sources(mut a: Answer, output: std.json.DocNode) {
+    let cited: Vec<str> = []
+    if a.annotations.len() > 0 {
+        let doc = std.json.Doc.parse("[${std.text.from_utf8_lossy(a.annotations)}]") catch { std.json.Bad { .. } => return }
+        let notes = doc.root().elems()
+        while notes.next(doc.root()) is .Some(note) { if note.get("url_citation") is .Some(citation) { cited.push(text_at(citation, "url")) } }
+    }
+    let items = output.elems()
+    while items.next(output) is .Some(item) {
+        if text_at(item, "type") != "web_search_call" { continue }
+        push_pages(mut a.annotations, item, mut cited, true)
+    }
+}
+
+/// Appends the pages a search read, with `once` only those not in `cited` yet.
+priv fn push_pages(mut out: std.bytes.Bytes, item: std.json.DocNode, mut cited: Vec<str>, once: bool) {
+    let .Some(action) = item.get("action") else { return }
+    let .Some(list) = action.get("sources") else { return }
+    if !list.is_array() { return }
+    let sources = list.elems()
+    while sources.next(list) is .Some(source) {
+        if !is_page(source) || (once && cited.contains(text_at(source, "url"))) { continue }
+        if once { cited.push(text_at(source, "url")) }
+        gateway.search.push_source(mut out, source.get("url"), .None)
+    }
+}
+
+priv fn is_page(source: std.json.DocNode) -> bool { text_at(source, "type") == "url" && (if source.get("url") is .Some(url) { url.is_str() } else { false }) }
 
 /// `{id, type, function}` for a call the model made.
 priv fn push_result_call(mut out: std.bytes.Bytes, item: std.json.DocNode) {
@@ -155,11 +220,13 @@ priv fn push_result_call(mut out: std.bytes.Bytes, item: std.json.DocNode) {
     out.push_str("}}")
 }
 
-priv fn add_message(mut a: Answer, item: std.json.DocNode) {
+priv fn add_message(mut a: Answer, item: std.json.DocNode) fails { gateway.completion.Fault } {
     let text = std.bytes.Bytes.with_capacity(256)
+    if a.message_count == 0 && item.get("content") is .Some(content) && gateway.completion.is_truthy(.Some(content)) && !content.is_array() && !content.is_str() { fail .Unsupported }
     if item.get("content") is .Some(content) && content.is_array() {
         let parts = content.elems()
         while parts.next(content) is .Some(part) {
+            if a.message_count == 0 && (part.is_null() || gateway.anthropic.has_null(part.get("annotations"))) { fail .Unsupported }
             let own = text_at(part, "text")
             text.push_str(own)
             if text_at(part, "type") == "refusal" && part.get("refusal") is .Some(node) && node.as_str_bytes() is .Some(refusal) {
@@ -262,6 +329,7 @@ priv fn push_answer(mut out: std.bytes.Bytes, a: Answer, reasoning: Option<str>)
     out.push_str("{\"role\":\"assistant\",\"content\":")
     if a.content.len() > 0 { gateway.js.push_bytes(mut out, a.content) } else { out.push_str("null") }
     if a.refusal.len() > 0 { push_text(mut out, "refusal", a.refusal) }
+    push_pictures(mut out, a.pictures)
     if reasoning is .Some(text) { push_text(mut out, "reasoning", text) }
     push_list(mut out, "tool_calls", a.calls)
     push_list(mut out, "annotations", a.annotations)
@@ -271,6 +339,16 @@ priv fn push_answer(mut out: std.bytes.Bytes, a: Answer, reasoning: Option<str>)
     if a.refusal.len() > 0 && a.refuses_first && a.saw_text { out.push_str(",\"refusal_before_content\":true") }
     if a.message_count > 1 || a.call_count > 0 { push_list(mut out, "message_items", a.texts) }
     out.push_byte('}')
+}
+
+priv fn push_pictures(mut out: std.bytes.Bytes, urls: Vec<str>) {
+    let list = std.bytes.Bytes.new()
+    for url in urls {
+        list.push_str(if list.len() > 0 { ",{\"type\":\"image_url\",\"image_url\":{\"url\":" } else { "{\"type\":\"image_url\",\"image_url\":{\"url\":" })
+        gateway.js.push_str(mut list, url)
+        list.push_str("}}")
+    }
+    push_list(mut out, "images", list)
 }
 
 /// A list given without its brackets, left out when it is empty.
@@ -311,6 +389,29 @@ priv fn tier_of(node: std.json.DocNode) -> Option<str> {
     .None
 }
 
+/// The counts of an answer with what the agents behind the model used added to them. The provider's total is left
+/// as it is.
+priv fn pooled(usage: std.json.DocNode) -> gateway.types.Usage fails { gateway.completion.Fault } {
+    let own = read_usage(usage, false)?
+    let more = gateway.types.Usage {}
+    if gateway.completion.present(usage, "input_tokens_details") is .Some(details) {
+        more.prompt_tokens = gateway.completion.count_in(details, "orchestration_input_tokens", false)?
+        more.cached_tokens = gateway.completion.count_in(details, "orchestration_input_cached_tokens", false)?
+    }
+    if gateway.completion.present(usage, "output_tokens_details") is .Some(details) {
+        more.completion_tokens = gateway.completion.count_in(details, "orchestration_output_tokens", false)?
+    }
+    let prompt: Option<u64> = .Some((own.prompt_tokens ?? 0).saturating_add(more.prompt_tokens ?? 0))
+    let written = gateway.completion.count_in(usage, "output_tokens", false)? ?? 0
+    let completion: Option<u64> = .Some(written.saturating_add(more.completion_tokens ?? 0))
+    gateway.types.Usage {
+        prompt_tokens: prompt,
+        completion_tokens: gateway.completion.with_reasoning(prompt, completion, own.reasoning_tokens, own.total_tokens),
+        cached_tokens: .Some((own.cached_tokens ?? 0).saturating_add(more.cached_tokens ?? 0)),
+        ..own
+    }
+}
+
 /// The token counts of an answer. Those of a stream know one more name for cache writes, and which of
 /// them are kept for five minutes.
 priv fn read_usage(usage: std.json.DocNode, streamed: bool) -> gateway.types.Usage fails { gateway.completion.Fault } {
@@ -347,12 +448,14 @@ priv fn read_usage(usage: std.json.DocNode, streamed: bool) -> gateway.types.Usa
 
 /// What a stream from `route` starts with. Set it as `Stream.responses` before the first event.
 pub fn start(route: gateway.types.Route) -> State {
+    if route.mapping.wire is .Agent { return State { keeps_calls: false, is_agent: true } }
     let .Some(traits) = route.mapping.responses else { return State {} }
     State {
         keeps_calls: traits.keeps_streamed_calls
         drops_filter_events: traits.drops_filter_events
         reads_tier: traits.reads_service_tier
         binds_reasoning: traits.binds_reasoning
+        draws_in_text: traits.draws_in_text
     }
 }
 
@@ -385,11 +488,14 @@ priv fn kind_of(name: [u8]) -> Kind {
 pub fn on_event(mut s: gateway.stream.Stream, event: std.json.DocNode, mut out: std.bytes.Bytes) fails { gateway.completion.Fault } {
     if !event.is_object() { fail .Unsupported }
     let response = gateway.completion.present(event, "response")
-    if response is .Some(node) && text_at(node, "status") == "completed" { s.responses.saw_completed = true }
+    note_event(mut s, event)
     if !gateway.completion.is_truthy(event.get("type")) {
         if s.responses.drops_filter_events && holds_nothing(event) { return }
         // Chat completions from an endpoint that does not speak them.
-        if !holds_nothing(event) || gateway.completion.is_truthy(event.get("delta")) { fail .Unsupported }
+        if !holds_nothing(event) || gateway.completion.is_truthy(event.get("delta")) {
+            gateway.stream.add_chat_event(mut s, event, mut out)?
+            return
+        }
         let empty = std.bytes.Bytes.with_capacity(256)
         empty.push_byte('{')
         push_head(mut empty, .None, s.now_ms, "chat.completion.chunk", gateway.stream.label_of(s))
@@ -399,7 +505,6 @@ pub fn on_event(mut s: gateway.stream.Stream, event: std.json.DocNode, mut out: 
     }
     let kind: Kind = .Other
     if event.get("type") is .Some(node) && node.as_str_bytes() is .Some(name) { kind = kind_of(name) }
-    if kind == .ItemEnd || kind == .End { s.responses.saw_item_end = true }
     if kind == .Silent { return }
     let usage: Option<gateway.types.Usage> = .None
     if response is .Some(node) && gateway.completion.is_truthy(node.get("usage")) && node.get("usage") is .Some(counts) {
@@ -414,13 +519,34 @@ pub fn on_event(mut s: gateway.stream.Stream, event: std.json.DocNode, mut out: 
         push_end(mut s, mut chunk, kind, response)?
     } else {
         push_delta(mut s, mut chunk, kind, event)?
-        chunk.push_str("},\"finish_reason\":null}],\"usage\":null")
+        chunk.push_str("},\"finish_reason\":null}]")
+        if kind == .ItemEnd { push_results(mut chunk, pages_in(gateway.completion.present(event, "item"))) }
+        chunk.push_str(",\"usage\":null")
     }
     chunk.push_byte('}')
     gateway.stream.push_chunk(mut s, chunk, mut out)
     s.responses.chunk = move chunk
     if s.responses.reads_tier && tier_of(event) is .Some(name) { s.served_tier = gateway.completion.tier_named(name).name() }
     count_usage(mut s, usage)
+    if s.responses.is_agent {
+        if response is .Some(node) && node.get("usage") is .Some(counts) && searches_run(counts) is .Some(searches) { s.web_searches = searches }
+        return
+    }
+    let billed: Option<u64> = if response is .Some(node) { gateway.search.billed_uses(node.get("usage"), s.reports_searches) } else { .None }
+    if billed is .Some(searches) {
+        s.web_searches = searches
+    } else if text_at(event, "type") == "response.web_search_call.completed" {
+        s.web_searches += 1
+    }
+}
+
+/// Remembers of an event read as another API's what [[finish_at_end]] asks for.
+pub fn note_event(mut s: gateway.stream.Stream, event: std.json.DocNode) {
+    if event.get("response") is .Some(response) && text_at(response, "status") == "completed" { s.responses.saw_completed = true }
+    if event.get("type") is .Some(node) && node.as_str_bytes() is .Some(name) {
+        let kind = kind_of(name)
+        if kind == .ItemEnd || kind == .End { s.responses.saw_item_end = true }
+    }
 }
 
 /// Whether an event has none of the fields a chunk of chat completions has.
@@ -533,8 +659,13 @@ priv fn push_call_piece(mut s: gateway.stream.Stream, mut out: std.bytes.Bytes, 
 /// The end of an item, which brings the encrypted reasoning.
 priv fn push_item_end(mut s: gateway.stream.Stream, mut out: std.bytes.Bytes, event: std.json.DocNode, item: Option<std.json.DocNode>) fails { gateway.completion.Fault } {
     let .Some(node) = item else { return }
-    // Never offered as a tool, and every call costs.
-    if is_item(item, "web_search_call") { fail .Unsupported }
+    if is_item(item, "web_search_call") {
+        let pages = std.bytes.Bytes.new()
+        let cited: Vec<str> = []
+        push_pages(mut pages, node, mut cited, false)
+        push_list(mut out, "annotations", pages)
+    }
+    push_list(mut out, "annotations", pages_in(item).notes)
     let sealed = text_at(node, "encrypted_content")
     if is_item(item, "reasoning") && sealed != "" {
         out.push_str(",\"reasoning_details\":[")
@@ -542,6 +673,19 @@ priv fn push_item_end(mut s: gateway.stream.Stream, mut out: std.bytes.Bytes, ev
         if gateway.completion.present(event, "output_index") is .Some(index) { gateway.completion.push_value(mut out, index) } else { out.push_byte('0') }
         out.push_str("}]")
         if s.responses.binds_reasoning { s.bound_reasoning.push(payload_id(sealed)) }
+    }
+    if s.responses.draws_in_text && is_item(item, "message") {
+        if text_at(node, "phase") == "commentary" {
+            // The drawing follows as a fenced block, which has to open on a line of its own.
+            out.push_str(",\"content\":\"\\n\\n\"")
+            gateway.stream.add_content(mut s, b"\n\n")
+        }
+        let written: str = ""
+        if node.get("content") is .Some(parts) {
+            let items = parts.elems()
+            while items.next(parts) is .Some(part) { written.push(text_at(part, "text")) }
+        }
+        push_pictures(mut out, gateway.svg.pictures_in(written))
     }
     push_phase(mut out, item)
 }
@@ -568,6 +712,10 @@ priv fn push_end(mut s: gateway.stream.Stream, mut out: std.bytes.Bytes, kind: K
     if kind == .Incomplete { reason = "incomplete" }
     if response is .Some(node) {
         if kind == .Incomplete && is_filtered(node) { reason = "content_filter" }
+        if kind == .Completed && gateway.anthropic.has_null(node.get("output")) {
+            s.thrown = "Cannot read properties of null (reading 'type')"
+            fail .Thrown
+        }
         if kind == .Completed && calls_function(node) { reason = "tool_calls" }
     }
     out.push_byte('}')
@@ -618,7 +766,7 @@ priv fn calls_function(response: std.json.DocNode) -> bool {
 priv fn count_usage(mut s: gateway.stream.Stream, usage: Option<gateway.types.Usage>) {
     let lacks_total = false
     if usage is .Some(counts) {
-        if counts.prompt_tokens is .Some(_) { s.usage.prompt_tokens = counts.prompt_tokens }
+        gateway.stream.take_prompt(mut s, counts.prompt_tokens)
         if counts.completion_tokens is .Some(_) { s.usage.completion_tokens = counts.completion_tokens }
         if counts.total_tokens is .Some(_) { s.usage.total_tokens = counts.total_tokens }
         if counts.reasoning_tokens is .Some(_) { s.usage.reasoning_tokens = counts.reasoning_tokens }

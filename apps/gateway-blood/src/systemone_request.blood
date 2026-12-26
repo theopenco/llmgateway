@@ -1,0 +1,244 @@
+/// `/v1/systemone`, which speaks the format of TypeSafe on both sides (`apps/gateway/src/systemone/systemone.ts`): what is asked,
+/// the pictures between the texts, which go out as assets under names of ours, and the answer.
+namespace gateway.systemone_request
+
+pub struct Ask {
+    pub model: str,
+    /// A text or anything structured, as the schema leaves it.
+    pub state: gateway.value.Value,
+    pub questions: Vec<gateway.value.Field>,
+    /// The caller's own pictures by the name the texts have for them.
+    pub assets: Vec<gateway.value.Field>,
+}
+
+/// What zod found wrong with the body, or what it asks for.
+pub enum Reading {
+    Right(Ask),
+    Wrong(Vec<gateway.zod.Issue>),
+}
+
+priv const MOST_OPTIONS: u64 = 255
+
+priv fn fits(name: str, value: gateway.value.Value) -> bool {
+    let count: u64 = if value is .Object(fields) { fields.len() } else { 0 }
+    match name {
+        "a question" => count > 0,
+        "two options" => count >= 2,
+        "few options" => count <= MOST_OPTIONS,
+        _ => false,
+    }
+}
+
+/// Reads the body with `systemOneRequestSchema`.
+pub fn read(body: gateway.value.Value) -> Reading fails { gateway.zod.Broken } {
+    let schema = gateway.zod.Schema.load(gateway.decisions_rules.SYSTEM_ONE)?
+    let hooks = gateway.zod.no_hooks()
+    hooks.refine = { name, value => fits(name, value) }
+    let found = gateway.zod.parse(schema, body, hooks)
+    if !found.issues.is_empty() { return .Wrong(found.issues.clone()) }
+    .Right(Ask {
+        model: if gateway.value.text_at(found.value, "model") is .Some(text) { text.to_owned() } else { "" },
+        state: gateway.value.or_null(gateway.value.get(found.value, "state")),
+        questions: fields_at(found.value, "questions"),
+        assets: fields_at(found.value, "assets"),
+    })
+}
+
+priv fn fields_at(value: gateway.value.Value, key: str) -> Vec<gateway.value.Field> { if gateway.value.get(value, key) is .Some(.Object(fields)) { fields.clone() } else { [] } }
+
+/// The endpoint is kept for the models it began with.
+pub fn is_served(candidate: gateway.decisions_find.Candidate) -> bool { candidate.provider == "typesafe" && candidate.facts.wire is .SystemOne }
+
+// Pictures between the texts
+
+/// The places of the fields in the order `Object.entries` has them: numbers first, by their size.
+priv fn order_of(fields: Vec<gateway.value.Field>) -> Vec<u64> {
+    let numbers: Vec<(u64, u64)> = []
+    let found: Vec<u64> = Vec.with_capacity(fields.len())
+    for i in 0..fields.len() { if gateway.value.array_index(fields[i].key) is .Some(number) { numbers.push((number, i)) } }
+    numbers.sort_by { a, b => a.0.cmp(b.0) }
+    for entry in numbers { found.push(entry.1) }
+    for i in 0..fields.len() { if numbers.is_empty() || gateway.value.array_index(fields[i].key).is_none() { found.push(i) } }
+    found
+}
+
+priv fn is_picture(value: gateway.value.Value) -> bool { gateway.value.says(value, "type", "image_url") }
+
+/// Adds the addresses of all pictures in `value`, at any depth: of parts `{ type: "image_url", image_url }`, where that is the
+/// address or has it as its `url` (`inlineImageUrl`).
+priv fn collect(value: gateway.value.Value, mut urls: Vec<str>) fails { gateway.auth.Refusal } {
+    if is_picture(value) {
+        let url: str = ""
+        if gateway.value.get(value, "image_url") is .Some(inner) {
+            if inner is .Text(text) { url = text.clone() } else if gateway.value.text_at(inner, "url") is .Some(text) { url = text.to_owned() }
+        }
+        if url.is_empty() { fail gateway.decisions_request.bad("An image_url part needs an image_url.url string.") }
+        urls.push(url)
+        return
+    }
+    match value {
+        .List(items) => for item in items { collect(item, mut urls)? },
+        .Object(fields) => for at in order_of(fields) { collect(fields[at].value, mut urls)? },
+        _ => {},
+    }
+}
+
+/// `value` with the names `refs` in the place of its pictures.
+priv fn replaced(value: gateway.value.Value, refs: Vec<str>, mut seen: u64) -> gateway.value.Value {
+    if is_picture(value) {
+        seen += 1
+        return .Text(refs.get_cloned(seen - 1) ?? "")
+    }
+    match value {
+        .List(items) => {
+            let found: Vec<gateway.value.Value> = Vec.with_capacity(items.len())
+            for item in items { found.push(replaced(item, refs, mut seen)) }
+            .List(move found)
+        },
+        .Object(fields) => {
+            let found: Vec<gateway.value.Field> = Vec.with_capacity(fields.len())
+            for at in order_of(fields) { found.push(gateway.value.named(fields[at].key, replaced(fields[at].value, refs, mut seen))) }
+            .Object(move found)
+        },
+        other => other.clone(),
+    }
+}
+
+/// The picture with this number in `value`, as the caller wrote it.
+priv fn part_in(value: gateway.value.Value, wanted: u64, mut seen: u64) -> Option<gateway.value.Value> {
+    if is_picture(value) {
+        seen += 1
+        return if seen == wanted + 1 { .Some(value.clone()) } else { .None }
+    }
+    match value {
+        .List(items) => for item in items { if part_in(item, wanted, mut seen) is .Some(found) { return .Some(found) } },
+        .Object(fields) => for at in order_of(fields) { if part_in(fields[at].value, wanted, mut seen) is .Some(found) { return .Some(found) } },
+        _ => {},
+    }
+    .None
+}
+
+/// Where a question may have pictures.
+priv const ILLUSTRATED: [str; 2] = ["instructions", "criteria"]
+
+/// The addresses of the pictures between the texts, in the order [[Moved]] takes names for them.
+pub fn Ask.pictures(ask: Ask) -> Vec<str> fails { gateway.auth.Refusal } {
+    let urls: Vec<str> = []
+    collect(ask.state, mut urls)?
+    for at in order_of(ask.questions) {
+        for key in ILLUSTRATED { if gateway.value.get(ask.questions[at].value, key) is .Some(found) { collect(found, mut urls)? } }
+    }
+    urls
+}
+
+/// A request whose pictures have gone out of its texts (`extractInlineImages`).
+pub struct Moved {
+    pub state: gateway.value.Value,
+    pub questions: Vec<gateway.value.Field>,
+    pub refs: Vec<str>,
+    pub draws_boxes: bool,
+    /// The caller's own assets and what is loaded, or none when there is no picture to load.
+    pub pictures: Option<gateway.decisions_pictures.Album>,
+}
+
+/// `refs` are names nobody can have guessed, as many as there are `urls`.
+pub fn Ask.moved(ask: Ask, urls: Vec<str>, refs: Vec<str>) -> Moved fails { gateway.auth.Refusal } {
+    let used = 0.0
+    for asset in ask.assets { if gateway.value.text_at(asset.value, "data_base64") is .Some(data) { used += gateway.halves.len(data).to_f64() / 1_048_576.0 } }
+    let album = gateway.decisions_pictures.Album.assets(urls, refs, used, ask.assets, ask.assets.len())?
+    let seen: u64 = 0
+    let state = replaced(ask.state, refs, mut seen)
+    let questions: Vec<gateway.value.Field> = Vec.with_capacity(ask.questions.len())
+    let draws_boxes = false
+    for at in order_of(ask.questions) {
+        let question = gateway.decisions_answer.fields_of(ask.questions[at].value)
+        if gateway.value.text_in(question, "type") is .Some("box") { draws_boxes = true }
+        for key in ILLUSTRATED {
+            let own: Option<gateway.value.Value> = if gateway.value.get_in(question, key) is .Some(found) { .Some(replaced(found, refs, mut seen)) } else { .None }
+            if move own is .Some(value) { gateway.value.set(mut question, key.clone(), value) }
+        }
+        questions.push(gateway.value.named(ask.questions[at].key, .Object(question)))
+    }
+    Moved { state, questions, refs: refs.clone(), draws_boxes, pictures: if urls.is_empty() { .None } else { .Some(album) } }
+}
+
+pub fn Ask.sees_pictures(ask: Ask, moved: Moved) -> bool { !ask.assets.is_empty() || moved.pictures.is_some() }
+
+/// What the log row shows as the message of the user.
+pub fn Moved.summary(m: Moved) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("state: ")
+    out.push_str(gateway.decisions_request.shortened(if m.state is .Text(text) { text.clone() } else { gateway.value.to_json(m.state).into_str_lossy() }))
+    out.push_str("\nquestions: ")
+    for i in 0..m.questions.len() {
+        if i > 0 { out.push_str(", ") }
+        out.push_str(m.questions[i].key)
+        out.push_str(" (")
+        out.push_str(gateway.value.text_at(m.questions[i].value, "type") ?? "")
+        out.push_byte(')')
+    }
+    out.into_str_lossy()
+}
+
+/// The request for `model`, the provider's name of it.
+pub fn upstream(ask: Ask, moved: Moved, model: str) -> gateway.decisions_request.Upstream {
+    let body: Vec<gateway.value.Field> = [
+        gateway.value.named("model", .Text(model.clone())),
+        gateway.value.named("state", moved.state.clone()),
+        gateway.value.named("questions", .Object(moved.questions.clone())),
+    ]
+    let headers = gateway.decisions_request.system_one_headers(body, ask.sees_pictures(moved), moved.draws_boxes)
+    if !ask.assets.is_empty() { body.push(gateway.value.named("assets", .Object(ask.assets.clone()))) }
+    gateway.decisions_request.Upstream { path: "/v1/systemone", body, headers, pictures: moved.pictures.clone() }
+}
+
+/// `normalizeResponse`: the provider's answer under our name of the model.
+pub fn answer(ask: Ask, moved: Moved, said: gateway.value.Value, model: str) -> gateway.decisions_answer.Answer {
+    let nothing: gateway.value.Value = .Undefined
+    let usage: view gateway.value.Value = gateway.value.get(said, "usage") ?? nothing
+    let answers = gateway.value.get(said, "answers")
+    let body = gateway.decisions_answer.fields_of(said)
+    gateway.value.set(mut body, "model", .Text(model.clone()))
+    if !moved.refs.is_empty() && answers is .Some(.Object(fields)) { gateway.value.set(mut body, "answers", restored(ask, moved, fields)) }
+    gateway.decisions_answer.Answer {
+        body,
+        input_tokens: gateway.decisions_answer.number_at(usage, "input_tokens"),
+        output_tokens: gateway.decisions_answer.number_at(usage, "output_tokens"),
+        content: gateway.value.or_null(answers),
+    }
+}
+
+/// `restoreLegendImages`: a legend repeats the levels, so a picture among them comes back as the caller wrote it.
+priv fn restored(ask: Ask, moved: Moved, answers: Vec<gateway.value.Field>) -> gateway.value.Value {
+    let found: Vec<gateway.value.Field> = Vec.with_capacity(answers.len())
+    for entry in answers {
+        let .Some(.Object(legend)) = gateway.value.get(entry.value, "legend") else {
+            found.push(entry.clone())
+            continue
+        }
+        let levels: Vec<gateway.value.Field> = Vec.with_capacity(legend.len())
+        for level in legend {
+            let part: Option<gateway.value.Value> = if level.value is .Text(name) { ask.part_of(moved.refs, name) } else { .None }
+            levels.push(gateway.value.named(level.key, part ?? level.value.clone()))
+        }
+        let answer = gateway.decisions_answer.fields_of(entry.value)
+        gateway.value.set(mut answer, "legend", .Object(levels))
+        found.push(gateway.value.named(entry.key, .Object(answer)))
+    }
+    .Object(move found)
+}
+
+/// The picture that went out as `name`.
+priv fn Ask.part_of(ask: Ask, refs: Vec<str>, name: str) -> Option<gateway.value.Value> {
+    let at: Option<u64> = .None
+    for i in 0..refs.len() { if refs[i] == name { at = .Some(i) } }
+    let .Some(wanted) = at else { return .None }
+    let seen: u64 = 0
+    if part_in(ask.state, wanted, mut seen) is .Some(found) { return .Some(found) }
+    for place in order_of(ask.questions) {
+        for key in ILLUSTRATED {
+            if gateway.value.get(ask.questions[place].value, key) is .Some(value) && part_in(value, wanted, mut seen) is .Some(found) { return .Some(found) }
+        }
+    }
+    .None
+}

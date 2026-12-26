@@ -8,14 +8,17 @@ pub struct Slot {
     pub ask: Option<gateway.limits.Admission> = .None,
     pub held: bool = false,
     is_full: bool = false,
+    /// The requests that hold one, when there was none left.
+    count: i64 = 0,
     is_raised: bool = false,
 }
 
 /// Asks for a slot. False when there is nothing to ask: the model writes text alone or nobody counts.
 pub fn begin(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) -> bool needs { std.sys.Random } {
-    if !gateway.choice.emits_images(r, c) || !gateway.chat.is_limited(c) { return false }
-    let limit = if gateway.chat.is_enterprise(c) { gateway.limits.enterprise_inflight(r.cfg.limits, .Images) } else { gateway.limits.inflight_base(r.cfg.limits, .Images) }
-    let .Some(most) = limit else { return false }
+    if !gateway.choice.emits_images(r, c) || c.image_slot.held { return false }
+    // The image endpoints had one before they asked for this chat.
+    if c.inner is .Some(inner) && inner.origin == "images" { return false }
+    let .Some(most) = gateway.chat.most_inflight(r, c, .Images) else { return false }
     let id = gateway.ids.uuid(mut r.entropy)
     let ask = gateway.limits.inflight_admission(r.cfg.limits, c.organization_id, most, r.now_ms, id, .Images)
     reserve(mut r, mut c, f, ask)
@@ -39,6 +42,7 @@ pub fn take_reply(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u6
     }
     c.image_slot.held = false
     c.image_slot.is_full = true
+    c.image_slot.count = reply.count
 }
 
 /// Past the base limit the trust tier decides. True while something is still asked for; the request goes on
@@ -51,8 +55,8 @@ pub fn advance(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) 
     if !c.image_slot.is_full { return false }
     c.image_slot.is_full = false
     // For a client that is gone TypeScript asks for no tier any more.
-    if c.image_slot.is_raised || gateway.chat.is_enterprise(c) || r.flights[f].conn == gateway.server.NONE {
-        turn_away(r, mut c)
+    if c.image_slot.is_raised || gateway.chat.is_flat(c) || r.flights[f].conn == gateway.server.NONE {
+        turn_away(mut r, mut c)
         return false
     }
     if c.tier_kept { return raise(mut r, mut c, f) }
@@ -68,7 +72,7 @@ priv fn raise(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) -
     let .Some(ask) = c.image_slot.ask.clone() else { return false }
     match gateway.limits.inflight_ceiling(r.cfg.limits, tier, .Images) {
         .Unlimited => c.image_slot.ask = .None,
-        .Full => turn_away(r, mut c),
+        .Full => turn_away(mut r, mut c),
         .Raise(limit) => {
             c.image_slot.is_raised = true
             reserve(mut r, mut c, f, gateway.limits.Admission { limit, ..ask })
@@ -78,9 +82,11 @@ priv fn raise(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) -
     false
 }
 
-priv fn turn_away(r: gateway.server.Reactor, mut c: gateway.chat.Chat) {
+priv fn turn_away(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat) {
     let limit: f64 = if c.image_slot.ask is .Some(ask) { ask.limit } else { 0.0 }
     c.image_slot.ask = .None
+    r.counted.push(.More { name: .Shed, values: "org", by: 1.0 })
+    gateway.chat_journal.tell(mut r, c, gateway.org_limits.slot_line(c.organization_id, gateway.chat.PATH_KEY, .Some(.Images), c.image_slot.count, 0.0, limit))
     gateway.chat.refuse(mut c, gateway.limits.image_inflight_refusal(limit, r.now_ms))
 }
 

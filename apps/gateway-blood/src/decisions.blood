@@ -1,0 +1,560 @@
+/// `POST /v1/decisions` and `POST /v1/systemone` on the desk. Mirrors `handleDecisionRequest`: who asks, the one deployment that
+/// answers for the model, a key and the next one when it fails, and the bill. What the two endpoints have to themselves is in
+/// [[gateway.decisions_request]] and [[gateway.systemone_request]].
+namespace gateway.decisions
+
+/// What an endpoint was asked.
+priv enum Asked {
+    Decision(gateway.decisions_request.Ask),
+    SystemOne(gateway.systemone_request.Ask, gateway.systemone_request.Moved),
+}
+
+/// What is known of a request before anybody asks who sent it.
+priv struct Entry {
+    asked: Asked,
+    requested: str,
+    /// What the log row says of the body: all of it, or only who the end user is.
+    raw: gateway.value.Value,
+    request_id: str,
+    /// When the handler began with it.
+    began_ms: i64,
+}
+
+/// What is known of it once it was let in.
+priv struct Case {
+    entry: Entry,
+    it: gateway.decisions_find.Candidate,
+    names_provider: bool,
+    upstream: gateway.decisions_request.Upstream,
+    /// Where a carrier outside of the catalogue is reached, and where the region is.
+    door: Option<str>,
+    region_base: Option<str>,
+    source: Option<str>,
+    summary: str,
+    key: gateway.account.Key,
+    payer: gateway.svc_account.Payer,
+    variant: gateway.credentials.Variant,
+    retains: bool,
+    discount: gateway.decimal.Decimal,
+    /// The id of the last log row, which earlier ones point to.
+    log_id: str,
+}
+
+/// A credential and where it leads.
+priv struct Attempt {
+    credential: gateway.credentials.Credential,
+    url: str,
+}
+
+/// `POST /v1/decisions`.
+pub fn serve(mut d: gateway.desk.Desk, mut c: gateway.desk.Call)
+    needs { gateway.desk.Host }
+    fails { gateway.auth.Refusal, gateway.desk.Unavailable, gateway.desk.Left }
+{
+    let raw = gateway.door.json_body(mut d, mut c)?
+    let reading = gateway.decisions_request.read(raw) catch { gateway.zod.Broken { .. } => fail gateway.refuse.unexpected() }
+    let ask = match move reading {
+        .Wrong(issues) => {
+            gateway.desk.send_json(mut d, mut c, 400, gateway.decisions_request.wrong_body(issues))
+            return
+        },
+        .Right(found) => found,
+    }
+    let began_ms = gateway.desk.now_ms(d)
+    let request_id = gateway.svc_log.request_id_of(mut d, mut c)
+    let requested = ask.model.clone()
+    go(mut d, mut c, Entry { asked: .Decision(ask), requested, raw: kept_of(d, c, move raw), request_id, began_ms })?
+}
+
+/// `POST /v1/systemone`.
+pub fn serve_system_one(mut d: gateway.desk.Desk, mut c: gateway.desk.Call)
+    needs { gateway.desk.Host }
+    fails { gateway.auth.Refusal, gateway.desk.Unavailable, gateway.desk.Left }
+{
+    let raw = gateway.door.json_body(mut d, mut c)?
+    let reading = gateway.systemone_request.read(raw) catch { gateway.zod.Broken { .. } => fail gateway.refuse.unexpected() }
+    let ask = match move reading {
+        .Wrong(issues) => {
+            gateway.door.refuse_body(mut d, mut c, issues)
+            return
+        },
+        .Right(found) => found,
+    }
+    let began_ms = gateway.desk.now_ms(d)
+    let request_id = gateway.svc_log.request_id_of(mut d, mut c)
+    let requested = ask.model.clone()
+    let urls = ask.pictures()?
+    let moved = ask.moved(urls, fresh_names(mut d, urls.len()))?
+    go(mut d, mut c, Entry { asked: .SystemOne(ask, moved), requested, raw: kept_of(d, c, move raw), request_id, began_ms })?
+}
+
+/// The body for the log row. Pictures make it large, so what nobody will read of it goes at once.
+priv fn kept_of(d: gateway.desk.Desk, c: gateway.desk.Call, move raw: gateway.value.Value) -> gateway.value.Value {
+    if d.cfg.keeps_bodies || gateway.svc_account.header(c, "x-debug") is .Some("true") { return raw }
+    let kept: Vec<gateway.value.Field> = []
+    for key in ["safety_identifier", "user"] { if gateway.value.get(raw, key) is .Some(found) { kept.push(gateway.value.named(key, found.to_owned())) } }
+    .Object(kept)
+}
+
+/// Names for pictures in texts that nobody can have written by chance or on purpose. More than any provider takes are refused, so
+/// they need none.
+priv fn fresh_names(mut d: gateway.desk.Desk, count: u64) -> Vec<str> needs { gateway.desk.Host } {
+    let found: Vec<str> = []
+    for _ in 0..std.num.min(count, 64) { found.push("image-${gateway.ids.uuid(mut d.entropy)}") }
+    found
+}
+
+priv fn go(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, move entry: Entry)
+    needs { gateway.desk.Host }
+    fails { gateway.auth.Refusal, gateway.desk.Unavailable, gateway.desk.Left }
+{
+    let admission = admitted(mut d, mut c, move entry)?
+    if move admission is .Some(it) {
+        let failed = gateway.calls.FailedKeys.new()
+        let first = resolve(mut d, it, failed)?
+        let case = it
+        // Pictures are fetched for a request that can be paid and sent.
+        if std.mem.take(mut case.upstream.pictures) is .Some(album) {
+            let full = album
+            load(mut d, mut c, mut full)?
+            full.fill(mut case.upstream.body)
+        }
+        run(mut d, mut c, case, move first, move failed)?
+    }
+}
+
+// Who asks
+
+/// Everything that can refuse the request before a key is looked for, in the order of TypeScript. None when it was answered.
+priv fn admitted(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, move entry: Entry) -> Option<Case>
+    needs { gateway.desk.Host }
+    fails { gateway.auth.Refusal, gateway.desk.Unavailable }
+{
+    let source = gateway.svc_account.validate_source(gateway.svc_account.header(c, "x-source"), gateway.svc_account.header(c, "http-referer"))?
+    let key = gateway.door.key_of(mut d, c)?
+    let payer = gateway.door.payer_of(mut d, c, key)?
+    let retains = gateway.svc_account.retains(d, payer.organization, key)
+    let organization_id = payer.project.organization_id.clone()
+    let requested = entry.requested.clone()
+    let is_system_one = entry.asked is .SystemOne(_, _)
+
+    let carriers = carriers_of(mut d, requested)?
+    let search = gateway.decisions_find.find(d.catalogue, requested, carriers, d.cfg.is_eu, { candidate => !is_system_one || gateway.systemone_request.is_served(candidate) })
+    let found = match move search {
+        .Found(one) => one,
+        other => {
+            gateway.desk.send_json(mut d, mut c, 400, gateway.decisions_request.no_such_model(requested, other is .Unsupported, is_system_one))
+            return .None
+        },
+    }
+    let it = found.candidate.clone()
+    gateway.svc_account.assert_eu_resident_candidate(d, requested, it.provider, it.location)?
+    if it.listed is .Some(model) {
+        gateway.svc_account.raise(gateway.calls.wrong_output(model, requested, ["decision"]))?
+        gateway.svc_account.raise(gateway.account.test_wallet_refusal(payer.wallet, model.free_of_charge))?
+    } else {
+        if d.catalogue.model(it.model) is .Some(model) { gateway.svc_account.raise(gateway.calls.wrong_output(model, requested, ["decision"]))? }
+        gateway.svc_account.assert_test_wallet_model_allowed(d, payer.wallet, it.model)?
+    }
+    gateway.svc_account.assert_no_coding_plan(payer.organization, "Typed decisions are")?
+
+    let wish = gateway.account.Wish {
+        model: it.model.clone(),
+        stranger: it.listed.clone(),
+        requested_provider: .Some(it.provider.clone()),
+        requested_alias: gateway.realtime_preflight.requested_alias(d, requested, it.model),
+        client_ip: c.client_ip.clone(),
+    }
+    let _ = gateway.svc_account.assert_request_model_access(mut d, key, organization_id, payer.organization, wish)?
+    let choice = gateway.svc_account.Choice { provider: it.provider.clone(), model: it.model.clone(), requested: .Some(requested.clone()) }
+    gateway.svc_account.assert_provider_compliant(mut d, payer.organization, organization_id, key, choice)?
+
+    let (sees, draws, summary) = match entry.asked {
+        .Decision(ask) => (ask.has_part("input_image"), false, ask.summary()),
+        .SystemOne(ask, moved) => (ask.sees_pictures(moved), moved.draws_boxes, moved.summary()),
+    }
+    gateway.svc_account.raise(gateway.decisions_request.unfit(it.facts, requested, sees, draws))?
+    // What the provider cannot take is refused before the request takes a place under a cap.
+    let count: u64 = if entry.asked is .Decision(ask) { ask.pictures().len() } else { 0 }
+    let fresh = fresh_names(mut d, count)
+    let upstream = match entry.asked {
+        .Decision(ask) => gateway.decisions_request.upstream(ask, it.provider, it.facts.model, payer.organization.safety_identifier, it.facts.wire, fresh)?,
+        .SystemOne(ask, moved) => gateway.systemone_request.upstream(ask, moved, it.facts.model),
+    }
+
+    let limit = gateway.svc_keys.check_provider_rate_limit(mut d, organization_id, it.provider, it.model)
+    if !limit.allowed {
+        let rejected = limit.peek.rejection(.None, it.model, false)
+        let refusal = rejected.refusal.clone()
+        if rejected.retry_after is .Some(seconds) && seconds > 0 { refusal.limited = .Some(gateway.limits.Limited { retry_after: .Some(seconds.to_f64()) }) }
+        fail refusal
+    }
+    let films: Vec<gateway.media_hashes.Film> = if entry.asked is .Decision(ask) { ask.films() } else { [] }
+    if !films.is_empty() { note_films(mut d, move films, entry.request_id, payer, key)? }
+
+    let discount = gateway.svc_purse.find_effective_discount(mut d, organization_id, it.provider, it.model)
+    let door: Option<str> = if it.listed.is_some() { door_of(mut d, it.provider)? } else { .None }
+    let region_base: Option<str> = if it.location is .Some(place) && d.catalogue.provider(it.provider) is .Some(known) { gateway.credentials.entry(known.call.region_base_urls, place) } else { .None }
+    if region_base is .Some(url) && url.contains("{workspaceId}") {
+        fail gateway.decisions_request.bad("Region '${it.location.clone() ?? ""}' of provider ${it.provider} is not available for decisions.")
+    }
+    .Some(Case {
+        entry, it, upstream, door, region_base, source, summary, key, payer, retains,
+        names_provider: found.names_provider,
+        variant: gateway.svc_account.get_licensed_organization_env_variant(d, payer.organization),
+        discount: gateway.decimal.parse(discount.percent) ?? gateway.decimal.zero(),
+        log_id: gateway.desk.short_id(mut d),
+    })
+}
+
+/// What carriers list under the name, or under the id of the model it is an alias of.
+priv fn carriers_of(mut d: gateway.desk.Desk, requested: str) -> gateway.decisions_find.Owned needs { gateway.desk.Host } fails { gateway.desk.Unavailable } {
+    let (_, name) = gateway.decisions_find.split(requested)
+    let now = gateway.desk.now_ms(d)
+    let rows = gateway.desk.rows(mut d, gateway.queries.airside_listings(name))?
+    let found = gateway.decisions_find.owned(d.catalogue, rows.root(), now)
+    if !found.pairs.is_empty() { return found }
+    let .Some(canonical) = d.catalogue.model_of_alias(name) else { return found }
+    let others = gateway.desk.rows(mut d, gateway.queries.airside_listings(canonical))?
+    gateway.decisions_find.owned(d.catalogue, others.root(), now)
+}
+
+/// `resolveAirsideProviderBaseUrl`: where a carrier is reached that is not of the catalogue.
+priv fn door_of(mut d: gateway.desk.Desk, provider: str) -> Option<str> needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.desk.Unavailable } {
+    if d.catalogue.provider(provider).is_some() { return .None }
+    let rows = gateway.desk.rows(mut d, gateway.queries.carrier_claim(provider))?
+    let url: str = if rows.root().at(0) is .Some(row) && row.at(2) is .Some(cell) { cell.as_str() ?? "" } else { "" }
+    if url.is_empty() { fail gateway.decisions_request.bad("Provider $provider is not active") }
+    .Some(url)
+}
+
+/// Remembers the hashes of the videos, where an administrator wants that.
+priv fn note_films(mut d: gateway.desk.Desk, move films: Vec<gateway.media_hashes.Film>, request_id: str, payer: gateway.svc_account.Payer, key: gateway.account.Key) needs { gateway.desk.Host } fails { gateway.desk.Unavailable } {
+    let settings = gateway.svc_safety.get_content_filter_settings(mut d)?
+    let keeps_nothing = gateway.account.policies(payer.organization, key).keeps_nothing()
+    if !settings.store_video_hashes || !gateway.media_hashes.may_store(d.cfg.is_eu, keeps_nothing, payer.organization.plan) { return }
+    let owner = gateway.media_hashes.Owner {
+        request_id: request_id.clone(),
+        organization_id: payer.organization.id.clone(),
+        project_id: payer.project.id.clone(),
+        api_key_id: key.id.clone(),
+        endpoint: "decisions",
+    }
+    gateway.desk.later(d, .Videos { owner, films })
+}
+
+// Keys
+
+/// `resolveAttempt`: the organization's own key if the project takes those, else one of the platform's.
+priv fn resolve(mut d: gateway.desk.Desk, case: Case, failed: gateway.calls.FailedKeys) -> Attempt needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.desk.Unavailable } {
+    let provider = case.it.provider.clone()
+    let model = case.it.model.clone()
+    let mode = case.payer.project.mode.clone()
+    let organization_id = case.payer.project.organization_id.clone()
+    let excluded_ids = failed.ids_for(provider, case.it.location)
+    let own: Option<gateway.credentials.KeyRow> = .None
+    if mode == "api-keys" || mode == "hybrid" {
+        let search = gateway.svc_keys.Search { scope: case.it.facts.model.clone(), excluded: excluded_ids.clone() }
+        own = gateway.svc_keys.find_provider_key(mut d, organization_id, provider, search, { row => gateway.credentials.allows(row, model) })?
+        if own.is_none() && mode == "api-keys" { fail gateway.refuse.no_provider_key(provider) }
+    } else if mode != "credits" {
+        fail gateway.door.wrong_mode(mode)
+    }
+    let credential = if own is .Some(row) {
+        gateway.svc_keys.read_provider_key(d, row)?
+    } else {
+        gateway.svc_purse.assert_credits_available(mut d, case.payer.organization, case.it.is_free, .Plain, mode == "hybrid")?
+        let options = gateway.svc_keys.Options {
+            scope: case.it.facts.model.clone(),
+            model: .Some(model),
+            variant: case.variant,
+            organization_id: .Some(organization_id),
+            zone: case.it.location.clone(),
+            excluded_indexes: failed.indexes_for(provider, case.it.location),
+            excluded_ids,
+        }
+        let platform = gateway.svc_keys.resolve_platform_credential(mut d, provider, options)?
+        platform.credential.clone()
+    }
+    if credential.key.is_empty() { fail gateway.auth.Refusal { status: 500, message: "No token" } }
+    let base = base_of(d, case, credential)?
+    Attempt { url: gateway.decisions_request.url_of(provider, base, case.upstream.path), credential }
+}
+
+/// Where the credential leads.
+priv fn base_of(d: gateway.desk.Desk, case: Case, credential: gateway.credentials.Credential) -> str needs { gateway.desk.Host } fails { gateway.auth.Refusal } {
+    let known = d.catalogue.provider(case.it.provider)
+    let environment = d.cfg.environment
+    let is_own = credential.kind is .Own
+    if case.it.provider == "azure" {
+        // Both ways to ask for decisions are on the resource's own host, whatever base URL its chats have.
+        let resource: Option<str> = if is_own { gateway.credentials.entry(credential.options, "azure_resource") } else { gateway.calls.setting(known, "resource", credential, environment) }
+        if resource is .Some(name) && !name.is_empty() {
+            return gateway.calls.azure_foundry_base_url(name) catch {
+                gateway.calls.Misconfigured { .. } => fail gateway.decisions_request.bad("Invalid Azure resource \"$name\": must be 1-64 letters, digits, or hyphens"),
+            }
+        }
+    }
+    let base: Option<str> = if is_own { credential.base_url.clone() } else { .None }
+    if base.is_none() { base = case.door.clone() }
+    if base.is_none() { base = gateway.calls.setting(known, "baseUrl", credential, environment) }
+    if base.is_none() { base = case.region_base.clone() }
+    if base.is_none() && case.it.provider == "cloudflare" {
+        let account: Option<str> = if is_own { gateway.credentials.entry(credential.options, "cloudflare_account_id") } else { gateway.calls.setting(known, "accountId", credential, environment) }
+        return gateway.calls.cloudflare_base_url(account) catch {
+            gateway.calls.Misconfigured { message } => {
+                if is_own { fail gateway.decisions_request.bad(message) }
+                fail gateway.desk.unexpected(d, message)
+            },
+        }
+    }
+    if base.is_none() && known is .Some(provider) { base = provider.call.base_url.clone() }
+    let url = base ?? ""
+    if url.is_empty() { fail gateway.calls.no_base_url(case.it.provider) }
+    url
+}
+
+/// `resolveNextAttempt`: another key of the same provider, if there is one that can be used.
+priv fn resolve_next(mut d: gateway.desk.Desk, case: Case, mut failed: gateway.calls.FailedKeys, after: Attempt) -> Option<Attempt> needs { gateway.desk.Host } {
+    failed.remember(case.it.provider, case.it.location, after.credential)
+    let next: Option<Attempt> = try resolve(mut d, case, failed)
+    if next is .Some(found) && gateway.calls.is_same_key(found.credential, after.credential) { return .None }
+    next
+}
+
+// Pictures
+
+/// For all pictures of a request.
+priv const LOAD_MS: i64 = 30_000
+
+/// Loads the pictures one after the other. A client that leaves meanwhile leaves no row: what TypeScript throws then is the text
+/// the server ended the request with, and Hono passes on what is no `Error`, by everything that would write one.
+priv fn load(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, mut album: gateway.decisions_pictures.Album) needs { gateway.desk.Host } fails { gateway.auth.Refusal, gateway.desk.Left } {
+    let settings = d.cfg.pictures
+    let ends = gateway.desk.now_ms(d) + LOAD_MS
+    while album.wants()? is .Some(wanted) {
+        if gateway.desk.has_left(mut d) {
+            c.is_logged = true
+            fail gateway.desk.Left {}
+        }
+        let left = ends - gateway.desk.now_ms(d)
+        if left <= 0 { fail too_slow() }
+        let limits = gateway.contents.Limits { max_mb: wanted.max_mb, plan: "", is_production: settings.is_production }
+        if gateway.contents.is_data_url(wanted.url) {
+            let image = gateway.contents.read_image(wanted.url, limits) catch { gateway.contents.Refused { message, .. } => fail unusable(message) }
+            album.take(image.mime, if image.encoded is .Some(text) { text.clone() } else { wanted.url[image.from..image.to].clone() })?
+            continue
+        }
+        gateway.contents.check_address(wanted.url, settings.is_production) catch { gateway.contents.Refused { message, .. } => fail unusable(message) }
+        let trace = gateway.trace.Trace { id: c.trace_id.clone(), is_sampled: gateway.ids.is_sampled(d.cfg.sampled_below, c.trace_id) }
+        let picture = gateway.contents_fetch.fetch(mut d, wanted.url, limits, std.num.min(settings.fetch_timeout_ms, left.to_u64()), if settings.guards { .Content } else { .Provider }, .Some(trace)) catch {
+            gateway.desk.Left {} => {
+                c.is_logged = true
+                fail gateway.desk.Left {}
+            },
+            gateway.contents.Refused { message, .. } => fail if gateway.desk.now_ms(d) >= ends { too_slow() } else { unusable(message) },
+        }
+        album.take(picture.mime, std.enc.base64_str(picture.bytes, .Standard))?
+    }
+}
+
+priv fn unusable(message: str) -> gateway.auth.Refusal { gateway.decisions_request.bad("Invalid image input: $message") }
+
+priv fn too_slow() -> gateway.auth.Refusal { unusable("downloading the images timed out") }
+
+// The log
+
+/// `createLogEntry` for an attempt that sends `body`.
+priv fn row_of(d: gateway.desk.Desk, c: gateway.desk.Call, case: Case, attempt: Attempt, body: Vec<gateway.value.Field>, client_request_id: Option<str>) -> Vec<gateway.value.Field> {
+    let o = gateway.svc_log.options(d, c, case.payer.project, case.key)
+    o.request_id = case.entry.request_id.clone()
+    if attempt.credential.kind is .Own { o.organization_provider_key_id = attempt.credential.row_id.clone() }
+    o.used_provider_key_id = attempt.credential.row_id.clone()
+    o.used_model = gateway.log_row.used_model(case.it.provider, case.it.model, case.it.location)
+    o.used_model_mapping = .Some(case.it.facts.model.clone())
+    o.used_provider = case.it.provider.clone()
+    o.requested_model = case.entry.requested.clone()
+    o.requested_provider = .Some(case.it.provider.clone())
+    o.messages = .List([.Object([gateway.value.named("role", .Text("user")), gateway.value.named("content", .Text(case.summary.clone()))])])
+    o.source = case.source.clone()
+    o.api_origin = .Some(if case.entry.asked is .Decision(_) { "decisions" } else { "systemone" })
+    o.raw_request = case.entry.raw.clone()
+    if o.debug_mode { o.upstream_request = .Object(body.clone()) }
+    o.upstream_client_request_id = client_request_id.clone()
+    gateway.svc_log.create_log_entry(d, o)
+}
+
+// The provider
+
+/// What came of asking the provider.
+priv enum Came {
+    Answer { status: u16, reason: str, text: str, headers: Vec<gateway.desk.Header> },
+    Broke(gateway.desk.Failed),
+    /// The client has left.
+    Left,
+}
+
+priv fn ask_provider(mut d: gateway.desk.Desk, move request: gateway.desk.Request) -> Came needs { gateway.desk.Host } {
+    let is_late = !request.heeds_client
+    try {
+        let res = gateway.desk.fetch(mut d, move request)?
+        if is_late {
+            gateway.desk.abandon(mut d, mut res)
+            return .Left
+        }
+        let text = gateway.desk.text(mut d, mut res)?
+        Came.Answer { status: res.status, reason: res.reason.clone(), text, headers: res.headers.clone() }
+    } catch {
+        gateway.desk.Left {} => .Left,
+        failed => if is_late { .Left } else { .Broke(failed) },
+    }
+}
+
+/// Asks the provider, with one key after the other until one works or none is left, and answers.
+priv fn run(mut d: gateway.desk.Desk, mut c: gateway.desk.Call, case: Case, move first: Attempt, move failed: gateway.calls.FailedKeys)
+    needs { gateway.desk.Host }
+    fails { gateway.auth.Refusal, gateway.desk.Left }
+{
+    let it: view gateway.decisions_find.Candidate = case.it
+    let attempt = first
+    let tried = failed
+    let attempts: Vec<gateway.choose.Attempt> = []
+    // TypeScript listens for the client only from here on. For one that left before, the provider is still asked, but not heard.
+    let heeds_client = !gateway.desk.has_left(mut d)
+    loop {
+        let own_log_id = gateway.desk.short_id(mut d)
+        let known: gateway.calls.Call = if d.catalogue.provider(it.provider) is .Some(provider) { provider.call.clone() } else { gateway.calls.Call {} }
+        let client_request_id = known.client_request_id(mut d.entropy)
+        let is_own = attempt.credential.kind is .Own
+        // The organization's identifier goes only to a provider the platform pays, unless its key says otherwise.
+        let sent = case.upstream.body.clone()
+        if is_own || !attempt.credential.forwards_safety_identifier { gateway.value.drop_key(mut sent, "safety_identifier") }
+        let row = row_of(d, c, case, attempt, sent, client_request_id)
+
+        let about = gateway.calls.About { request_id: case.entry.request_id.clone(), client_request_id: client_request_id.clone(), is_gemini_decision: it.facts.wire is .Gemini }
+        let headers: Vec<(str, str)> = [("Content-Type", "application/json")]
+        gateway.calls.spread_headers(mut headers, case.upstream.headers)
+        gateway.calls.spread_headers(mut headers, known.headers_for(attempt.credential.key, about))
+        let lines: Vec<gateway.desk.Header> = []
+        for (name, value) in headers { lines.push(gateway.desk.Header { name: name.clone(), value: value.clone() }) }
+        let request = gateway.door.request(d, c, attempt.url, lines, gateway.value.to_json(.Object(sent.clone())), attempt.credential)?
+        // The place a carrier has registered is one an outsider named.
+        if case.door.is_some() {
+            if d.world.video.guards { request.guard = .Tenant }
+            request.most_bytes = .Some(d.cfg.stream_buffer())
+            request.cuts_errors = true
+        }
+        request.heeds_client = heeds_client
+        let came = ask_provider(mut d, move request)
+        let duration_ms = (gateway.desk.now_ms(d) - case.entry.began_ms).to_f64()
+
+        let (code, reason, text, answered) = match came {
+            .Answer { status, reason, text, headers } => (status, reason.clone(), text.clone(), headers.clone()),
+            other => {
+                let why: Option<gateway.retry.Failed> = if other is .Broke(failure) { .Some(failure.as_failure()) } else { .None }
+                let next: Option<Attempt> = .None
+                if why.is_some() {
+                    gateway.svc_keys.report_key_error(d, attempt.credential, 0, "", it.facts.model)
+                    next = resolve_next(mut d, case, mut tried, attempt)
+                }
+                let row_id: str = if next.is_some() { own_log_id } else { case.log_id.clone() }
+                if why is .Some(failure) {
+                    attempts.push(gateway.calls.routing_attempt(it.provider, it.model, 0, if failure.timed_out { "upstream_timeout" } else { "network_error" }, false, attempt.credential, row_id))
+                }
+                gateway.log_row.finish(mut row, gateway.log_row.Outcome {
+                    id: row_id,
+                    routing_metadata: gateway.door.routing(it.provider, case.names_provider, attempt.credential, attempts),
+                    duration_ms,
+                    finish_reason: .Text(if why.is_some() { "upstream_error" } else { "canceled" }),
+                    has_error: why.is_some(),
+                    canceled: why.is_none(),
+                    error_details: if why is .Some(failure) { gateway.log_row.error_details(0.0, failure.status_text, failure.text) } else { .Null },
+                    data_storage_cost: gateway.door.storage(case.retains),
+                    retried_by: .Some(if next.is_some() { .Some(case.log_id.clone()) } else { .None }),
+                })
+                gateway.svc_log.insert_log(mut d, mut c, move row, case.retains)?
+                if move next is .Some(another) {
+                    attempt = another
+                    continue
+                }
+                let .Some(failure) = why else { fail gateway.desk.Left {} }
+                gateway.door.send_unreached(mut d, mut c, failure, !is_own, known.stealth)
+                return
+            },
+        }
+
+        let said: gateway.value.Value = if text.is_empty() { .Null } else { gateway.value.parse(text) catch { std.json.Bad { .. } => .Text(text.clone()) } }
+        let status = code.to_u64()
+        let upstream_request_id = gateway.door.upstream_request_id(d, it.provider, answered)
+        let response_size = gateway.halves.len(text).to_f64()
+        if it.provider == "cloudflare" && gateway.buffered.is_ok(status) && gateway.decisions_answer.is_empty_envelope(said) {
+            status = 502
+            reason = "Cloudflare answered without a result"
+        }
+
+        if gateway.buffered.is_ok(status) {
+            gateway.svc_keys.report_key_success(d, attempt.credential, it.facts.model)
+            let name = gateway.log_row.used_model(it.provider, it.model, it.location)
+            let a = match case.entry.asked {
+                .Decision(ask) => gateway.decisions_answer.answer(ask, it.provider, it.facts.wire, said, name),
+                .SystemOne(ask, moved) => gateway.systemone_request.answer(ask, moved, said, name),
+            }
+            let bill = gateway.decisions_answer.bill(it.facts, a, sent, case.discount)
+            attempts.push(gateway.calls.routing_attempt(it.provider, it.model, code, "none", true, attempt.credential, case.log_id))
+            let outcome = gateway.decisions_answer.logged_as(a, bill, case.discount)
+            outcome.id = case.log_id.clone()
+            outcome.upstream_request_id = .Some(upstream_request_id)
+            outcome.routing_metadata = gateway.door.routing(it.provider, case.names_provider, attempt.credential, attempts)
+            outcome.duration_ms = duration_ms
+            outcome.response_size = response_size
+            outcome.data_storage_cost = gateway.door.storage(case.retains, .Some(bill.input_tokens), a.output_tokens)
+            gateway.log_row.finish(mut row, outcome)
+            gateway.svc_log.insert_log(mut d, mut c, move row, case.retains)?
+            gateway.desk.send_json(mut d, mut c, 200, gateway.value.to_json(.Object(gateway.decisions_answer.client_body(a, bill, it.facts.wire))))
+            return
+        }
+
+        gateway.svc_keys.report_key_error(d, attempt.credential, status, text, it.facts.model)
+        let finish = gateway.retry.reason_of(status, text)
+        if gateway.svc_errors.has_blocked_safety_identifier_error(text) {
+            gateway.svc_errors.report_blocked_safety_identifier(mut d, gateway.svc_errors.Block {
+                organization_id: case.payer.project.organization_id.clone(),
+                project_id: case.payer.project.id.clone(),
+                api_key_id: case.key.id.clone(),
+                request_id: case.entry.request_id.clone(),
+                provider: it.provider.clone(),
+                model: it.facts.model.clone(),
+                // Only some providers get it.
+                was_sent: gateway.value.get_in(sent, "safety_identifier").is_some(),
+            })
+        }
+        let next: Option<Attempt> = if finish.may_retry() { resolve_next(mut d, case, mut tried, attempt) } else { .None }
+        let row_id: str = if next.is_some() { own_log_id } else { case.log_id.clone() }
+        attempts.push(gateway.calls.routing_attempt(it.provider, it.model, status.to_u16(), gateway.retry.error_type(status).to_owned(), false, attempt.credential, row_id))
+        gateway.log_row.finish(mut row, gateway.log_row.Outcome {
+            id: row_id,
+            upstream_request_id: .Some(upstream_request_id),
+            routing_metadata: gateway.door.routing(it.provider, case.names_provider, attempt.credential, attempts),
+            duration_ms,
+            response_size,
+            finish_reason: .Text(finish.name().to_owned()),
+            has_error: true,
+            error_details: gateway.log_row.error_details(status.to_f64(), reason, text),
+            data_storage_cost: gateway.door.storage(case.retains),
+            retried_by: .Some(if next.is_some() { .Some(case.log_id.clone()) } else { .None }),
+        })
+        gateway.svc_log.insert_log(mut d, mut c, move row, case.retains)?
+        if move next is .Some(another) {
+            attempt = another
+            continue
+        }
+        let refused = gateway.svc_errors.Refused { provider: it.provider.clone(), stealth: known.stealth, status, status_text: reason.clone(), text, reason: finish, is_platform: !is_own }
+        if gateway.door.send_account_error(mut d, mut c, refused, answered) { return }
+        // JavaScript cannot make an answer with these.
+        if status == 304 || status > 599 { fail gateway.refuse.unexpected() }
+        // What a provider that stays unnamed says is not passed on.
+        let body = if known.stealth { gateway.door.error_body(gateway.failure.redacted(status), "upstream_error", "upstream_error") } else { gateway.decisions_answer.refusal(it.provider, said, reason) }
+        gateway.desk.send_json(mut d, mut c, status.to_u16(), body)
+        return
+    }
+}

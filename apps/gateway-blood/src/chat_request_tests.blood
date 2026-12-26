@@ -6,8 +6,7 @@ const GOLDEN: str = "testdata/transform-requests.json"
 priv fn kind(parsed: gateway.chat_request.Parsed) -> str {
     match parsed {
         .Native(_) => "native",
-        .InvalidJson => "invalid json",
-        .Defer => "defer",
+        .Refused { refusal, .. } => if refusal.message == gateway.refuse.malformed_json().message { "invalid json" } else { "refused" },
     }
 }
 
@@ -67,18 +66,22 @@ test "upstream bodies match TypeScript byte for byte" {
     }
 }
 
-test "bodies with anything else in them are deferred" {
+test "bodies with anything else in them are refused" {
     provide { std.sys.Host } {
         let golden = std.sys.Fs.read_text(GOLDEN)?
         let doc = std.json.Doc.parse(golden)?
         let .Some(cases) = doc.root().get("refused") else { fail std.NotFound {} }
-        assert cases.len() >= 24
+        assert cases.len() >= 23
         let items = cases.elems()
         while items.next(cases) is .Some(item) {
+            let name = gateway.completion_tests.text(item, "name")
+            // JavaScript keeps the last of two values, and does not see a byte order mark. The schema lets a user say nothing.
+            let is_plain = ["duplicate model", "duplicate role", "bom", "lone surrogate", "null content", "missing content", "empty parts", "no messages", "deep"].any({ known => known == name })
             let got = kind(gateway.chat_request.parse(gateway.completion_tests.text(item, "body")))
-            gateway.completion_tests.check_same(gateway.completion_tests.text(item, "name"), got, "defer")
+            std.test.assert_eq("$name: $got", got == "native", is_plain)
         }
-        assert kind(gateway.chat_request.parse(b"{\"model\":\"\xff\"}")) == "defer"
+        assert kind(gateway.chat_request.parse(b"{\"model\":\"\xff\"}")) == "refused"
+        assert kind(gateway.chat_request.parse(b"{\"model\":\"\xff\",\"messages\":[{\"role\":\"user\",\"content\":\"\xe2\x82\"}]}")) == "native"
     }
 }
 
@@ -91,18 +94,9 @@ test "invalid JSON is what JSON.parse throws on" {
         let items = cases.elems()
         while items.next(cases) is .Some(item) {
             let text = gateway.completion_tests.text(item, "text")
-            let want = if gateway.completion.is_truthy(item.get("valid")) { "defer" } else { "invalid json" }
+            let want = if gateway.completion.is_truthy(item.get("valid")) { "refused" } else { "invalid json" }
             gateway.completion_tests.check_same(text, kind(gateway.chat_request.parse(text)), want)
         }
-    }
-}
-
-test "headers that change behaviour defer" {
-    for name in ["X-Debug", "Content-Encoding", "x-gateway-web-search-loop", "X-LLMGateway-Thinking-Type", "origin"] {
-        assert gateway.chat_request.header_defers(name)
-    }
-    for name in ["authorization", "content-type", "user-agent", "x-request-id", "x-api-key", "traceparent", "referer", "accept", "x-session", "x-llmgateway-anything", ""] {
-        assert !gateway.chat_request.header_defers(name)
     }
 }
 

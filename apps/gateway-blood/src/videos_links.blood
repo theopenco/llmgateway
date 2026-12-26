@@ -1,0 +1,35 @@
+/// Where a finished video can be fetched, as the API says it.
+namespace gateway.videos_links
+
+/// `getPublicVideoContentUrl`: a link through this gateway that carries its own permission, else the address the video has
+/// anyway. `row` is the job's row, whose two answers of the provider may hold the video. `log_id` is for a job whose row does
+/// not name its log yet.
+pub fn public_url(mut d: gateway.desk.Desk, job: gateway.videos_job.Job, row: std.json.DocNode, log_id: Option<str>) -> Option<str> needs { gateway.desk.Host } {
+    if job.status != "completed" { return .None }
+    let id = log_id ?? job.log_id ?? ""
+    let is_somewhere = is_filled(job.content_url) || is_filled(job.storage_uri) || gateway.videos_content.file_name(row, job.used_provider) is .Some(_) || gateway.videos_content.has_inline(row)
+    if !id.is_empty() && is_somewhere {
+        let now = gateway.desk.now_ms(d)
+        let link: Option<str> = if d.cfg.videos.link_secret is .Some(secret) { gateway.videos_tokens.log_url(d.cfg.videos.public_url, id, secret, now) } else { .None }
+        if link is .Some(_) { return link }
+        gateway.desk.tell(d, gateway.journal.warn("Falling back to direct video content URL").text("videoJobId", job.id).text("logId", id).text("error", "LLM_VIDEO_CONTENT_JWT_SECRET is not set"))
+    }
+    external_url(mut d, job)
+}
+
+/// `getExternalVideoContentUrl`: a signed URL of the bucket, or where the provider has put the video.
+pub fn external_url(mut d: gateway.desk.Desk, job: gateway.videos_job.Job) -> Option<str> needs { gateway.desk.Host } {
+    let uri = job.storage_uri ?? ""
+    if uri.is_empty() { return job.content_url.clone() }
+    let .Some(object) = gateway.gcs.parse_uri(uri) else { return .None }
+    let url: str = gateway.gcs_sign.read_url(mut d, object.bucket, object.path) catch {
+        gateway.gcs_sign.Unsigned { why } => {
+            gateway.desk.tell(d, gateway.journal.error("Failed to create signed URL for video job").cause(why).text("videoJobId", job.id).text("storageUri", uri))
+            return job.content_url.clone()
+        },
+        gateway.desk.Left {} => return .None,
+    }
+    .Some(url)
+}
+
+priv fn is_filled(text: Option<str>) -> bool { if text is .Some(found) { !found.is_empty() } else { false } }

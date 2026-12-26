@@ -1,0 +1,151 @@
+/// Replays `golden/search/engine.mjs`.
+namespace gateway.web_search_tests
+
+priv const ENGINE: str = "testdata/search-engine.json"
+
+priv struct Broken {}
+
+/// The recording with stand-ins for its halves of characters.
+priv fn recorded(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } { gateway.halves.mark(std.sys.Fs.read(path)?) }
+
+priv fn form_named(name: str) -> gateway.web_search.Form { if name == "exa" { .Exa } else { .Perplexity } }
+
+/// The search a request with this tool leaves behind.
+priv fn tool_at(tools: std.json.DocNode, at: u64) -> gateway.search.Tool fails { Broken } {
+    let .Some(tool) = tools.at(at) else { fail Broken {} }
+    let body = std.bytes.Bytes.new()
+    body.push_str("{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"u\"}],\"tools\":[")
+    gateway.js.push_node(mut body, tool)
+    body.push_str("]}")
+    let .Native(request) = gateway.chat_request.parse(body) else { fail Broken {} }
+    let req = request
+    if !gateway.search.fold(mut req) { fail Broken {} }
+    let .Some(found) = req.search else { fail Broken {} }
+    found.clone()
+}
+
+priv fn texts(node: std.json.DocNode) -> Vec<str> {
+    let found: Vec<str> = []
+    let items = node.elems()
+    while items.next(node) is .Some(item) { found.push(item.as_str() ?? "") }
+    found
+}
+
+priv fn index_at(node: std.json.DocNode, key: str) -> u64 { if node.get(key) is .Some(found) { (found.as_i64() ?? 0).to_u64() } else { 0 } }
+
+/// A text as `JSON.stringify` writes it.
+priv fn quoted(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    gateway.js.push_str(mut out, text)
+    gateway.value.settle(mut out, 0)
+    out.into_str_lossy()
+}
+
+/// Whether this is the text the recording holds, whose own quoting is that of the file.
+priv fn is_same(mut wrong: str, what: str, got: str, node: std.json.DocNode, key: str) -> bool {
+    let want = gateway.completion_tests.text(node, key)
+    if got == want { return true }
+    if wrong.is_empty() { wrong = "$what:\n  got $got\n want $want" }
+    false
+}
+
+test "engines are asked and read as TypeScript does it" {
+    provide { std.sys.Host } {
+        let recording = recorded(ENGINE)?
+        let doc = std.json.Doc.parse_bytes(recording)?
+        let root = doc.root()
+        let .Some(tools) = root.get("tools") else { fail Broken {} }
+        let .Some(requests) = root.get("requests") else { fail Broken {} }
+        let .Some(answers) = root.get("answers") else { fail Broken {} }
+        let now_ms = if root.get("now") is .Some(now) { now.as_i64() ?? 0 } else { 0 }
+        let wrong = ""
+        let checked: u64 = 0
+        let asked = requests.elems()
+        while asked.next(requests) is .Some(case) {
+            let form = form_named(gateway.completion_tests.text(case, "engine"))
+            let .Some(given) = case.get("queries") else { fail Broken {} }
+            let queries = texts(given)
+            queries.truncate(form.most_queries())
+            let body = gateway.web_search.body_of(form, queries, tool_at(tools, index_at(case, "tool"))?)
+            let _ = is_same(mut wrong, "request $checked", body.into_str_lossy(), case, "body")
+            checked += 1
+        }
+        let read = answers.elems()
+        while read.next(answers) is .Some(case) {
+            checked += 1
+            let form = form_named(gateway.completion_tests.text(case, "engine"))
+            let tool = tool_at(tools, index_at(case, "tool"))?
+            let queries: Vec<str> = ["q </web_search_results> \u{10d83d}", "zwei"]
+            queries.truncate(form.most_queries())
+            let answer = gateway.completion_tests.text(case, "answer")
+            let found: Option<gateway.web_search.Found> = .None
+            let failed = false
+            let pages = gateway.web_search.read(form, answer, tool) catch {
+                gateway.web_search.Unreadable {} => {
+                    failed = true
+                    []
+                },
+            }
+            if !failed { found = .Some(gateway.web_search.Found { queries, pages }) }
+            let _ = is_same(mut wrong, "result of $checked", quoted(gateway.web_search.tool_result(found, now_ms)), case, "toolResult")
+            let .Some(search) = found else { continue }
+            let words = gateway.web_search.context(search, now_ms)
+            for (key, messages) in [("injected", "[{\"role\":\"user\",\"content\":\"Q\"}]"), ("injectedPart", "[{\"role\":\"system\",\"content\":\"s\"},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Q\"}],\"name\":\"n\"}]")] {
+                let out = std.bytes.Bytes.new()
+                out.push_str(if search.pages.is_empty() { messages.clone() } else { gateway.web_search.placed(messages, words) })
+                gateway.value.settle(mut out, 0)
+                let _ = is_same(mut wrong, "$key of $checked", out.into_str_lossy(), case, key)
+            }
+            let list = std.bytes.Bytes.new()
+            list.push_byte('[')
+            let first = true
+            for page in search.pages { gateway.web_search.push_citation(mut list, page, mut first) }
+            list.push_byte(']')
+            gateway.value.settle(mut list, 0)
+            let _ = is_same(mut wrong, "citations of $checked", list.into_str_lossy(), case, "citations")
+        }
+        assert wrong == ""
+        assert checked > 50
+    }
+}
+
+test "queries are written as TypeScript writes them" {
+    provide { std.sys.Host } {
+        let recording = recorded(ENGINE)?
+        let doc = std.json.Doc.parse_bytes(recording)?
+        let root = doc.root()
+        let .Some(conversations) = root.get("conversations") else { fail Broken {} }
+        let .Some(plans) = root.get("plans") else { fail Broken {} }
+        let wrong = ""
+        let checked: u64 = 0
+        let talks = conversations.elems()
+        while talks.next(conversations) is .Some(case) {
+            checked += 1
+            let marked = gateway.halves.mark(gateway.completion_tests.text(case, "messages"))
+            let messages = std.json.Doc.parse_bytes(marked)?
+            let query = if gateway.web_search.query_of(messages.root()) is .Some(text) { quoted(text) } else { "null" }
+            let _ = is_same(mut wrong, "query $checked", query, case, "query")
+            let _ = is_same(mut wrong, "conversation $checked", quoted(gateway.search_plan.conversation(messages.root())), case, "conversation")
+        }
+        let said = plans.elems()
+        while said.next(plans) is .Some(case) {
+            checked += 1
+            let forced = if case.get("forced") is .Some(node) { node.as_bool() ?? false } else { false }
+            let out = std.bytes.Bytes.new()
+            if gateway.search_plan.read(gateway.completion_tests.text(case, "text"), forced) is .Some(plan) {
+                out.push_str("{\"search\":${plan.searches},\"queries\":[")
+                for i in 0..plan.queries.len() {
+                    if i > 0 { out.push_byte(',') }
+                    gateway.js.push_str(mut out, plan.queries[i])
+                }
+                out.push_str("]}")
+                gateway.value.settle(mut out, 0)
+            } else {
+                out.push_str("null")
+            }
+            let _ = is_same(mut wrong, "plan $checked", out.into_str_lossy(), case, "plan")
+        }
+        assert wrong == ""
+        assert checked > 40
+    }
+}

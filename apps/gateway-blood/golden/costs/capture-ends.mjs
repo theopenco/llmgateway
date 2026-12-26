@@ -721,7 +721,7 @@ const send = async (tenant, [name, model, scenario, over]) => {
 				? "cacheWriteTokens" in row
 					? "client error"
 					: "rejection"
-				: row.canceled && !("cacheWriteInputCost" in row)
+				: row.canceled && !("contentFilterCost" in row)
 					? "canceled"
 					: "cacheWriteTokens" in row
 						? "answer"

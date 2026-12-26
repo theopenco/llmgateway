@@ -1,30 +1,25 @@
 /// The caller's `POST /v1/chat/completions`: which bodies and headers the Blood path serves itself,
 /// and what it reads from them.
 ///
-/// Mirrors `completionsRequestSchema` and the start of `chat.ts`. A request with anything else in it is
-/// deferred, also when TypeScript would refuse it. Fields the schema does not know are dropped here as
-/// they are there. The bodies sent to providers are in `chat_body.blood`.
+/// Mirrors `completionsRequestSchema` and the start of `chat.ts`. Fields the schema does not know are dropped
+/// here as they are there. The bodies sent to providers are in `chat_body.blood`.
 namespace gateway.chat_request
 
 pub enum Parsed {
-    /// Every field is one this path handles exactly like TypeScript.
+    /// The request.
     Native(gateway.types.ChatRequest),
-    /// `JSON.parse` would throw. TypeScript answers 400 and logs the request.
-    InvalidJson,
-    /// Only TypeScript handles this body.
-    Defer,
+    /// TypeScript does not take the body. `issues` is what it writes to its own log about the shape, else empty.
+    Refused { refusal: gateway.auth.Refusal, issues: str },
 }
 
 /// TypeScript refuses JSON nested deeper than this before it looks at anything else.
 priv const MAX_DEPTH: u64 = 256
+priv const WHOLE: std.json.ParseOptions = std.json.ParseOptions { max_depth: MAX_DEPTH, surrogates: .Reject }
 
 priv const NUL_ESCAPE: str = "\\u0000"
 
 /// The largest whole number the schema takes.
 priv const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0
-
-/// Checking an object's keys against each other is quadratic; those with more are deferred.
-priv const MAX_KEYS: u64 = 64
 
 priv const EFFORTS: [str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
 
@@ -32,68 +27,222 @@ priv const EFFORTS: [str; 7] = ["none", "minimal", "low", "medium", "high", "xhi
 // Body
 // ---------------------------------------------------------------------------
 
-/// Reads a request body.
+/// Reads a request body, whatever it asks for.
 pub fn parse(body: [u8]) -> Parsed {
-    // Postgres cannot store NUL, so TypeScript refuses the escape wherever it stands.
-    if std.bytes.find(body, 0, body.len(), NUL_ESCAPE) != body.len() { return .Defer }
-    let doc = std.json.Doc.parse_bytes_with(body, gateway.completion.STRICT) catch { std.json.Bad { .. } => return classify(body) }
-    let request = read(doc.root(), body.len()) catch { Foreign { .. } => return .Defer }
+    if std.bytes.find(body, 0, body.len(), NUL_ESCAPE) != body.len() { return read_any(body) }
+    let doc = std.json.Doc.parse_bytes_with(body, WHOLE) catch { std.json.Bad { .. } => return read_any(body) }
+    let request = read(doc.root(), body.len(), false) catch { Foreign { .. } => return read_any(body) }
     .Native(move request)
 }
 
-/// Something in the request that only TypeScript handles.
+/// Reads a body that is not as clients write it, or not as they should: what is wrong with it, or the request.
+priv fn read_any(body: [u8]) -> Parsed {
+    if gateway.validate.unstorable(body) is .Some(refusal) { return .Refused { refusal: refusal.clone(), issues: "" } }
+    let text = gateway.bodies.tidy(body, MAX_DEPTH) catch { std.json.Bad { .. } => return .Refused { refusal: gateway.refuse.malformed_json(), issues: "" } }
+    let doc = std.json.Doc.parse_bytes_with(text, WHOLE) catch { std.json.Bad { .. } => return .Refused { refusal: gateway.refuse.malformed_json(), issues: "" } }
+    let request = read(doc.root(), text.len(), gateway.halves.has_stand_ins(text)) catch { Foreign { .. } => return refused(text) }
+    .Native(move request)
+}
+
+
+priv fn refused(text: [u8]) -> Parsed {
+    match move gateway.validate.shape(text) {
+        .Refused { refusal, issues } => .Refused { refusal, issues },
+        // Both read the same schema, which the tests hold against each other.
+        .Accepted => .Refused { refusal: gateway.refuse.invalid_parameters(), issues: "" },
+    }
+}
+
+/// The answer to a request that names an effort in both places.
+pub fn effort_twice() -> gateway.auth.Refusal {
+    gateway.auth.Refusal {
+        status: 400,
+        message: "Cannot specify both reasoning_effort and reasoning.effort. Use one or the other.",
+        code: .Some("invalid_request"),
+        has_param: false,
+        early: true,
+    }
+}
+
+/// The schema refuses the request, or JavaScript would write it down in another order.
 @derive(Copy)
 priv struct Foreign {}
 
-/// Tells broken JSON from JSON that Blood alone refuses: half a surrogate pair, broken UTF-8, a byte
-/// order mark or deep nesting.
-priv fn classify(body: [u8]) -> Parsed {
-    let mark: [u8; 3] = b"\xef\xbb\xbf"
-    if !std.bytes.is_valid_utf8(body) || std.bytes.starts_with(body, mark) || opens_deeper_than(body, MAX_DEPTH) { return .Defer }
-    let relaxed = std.json.ParseOptions { max_depth: MAX_DEPTH, surrogates: .Replace }
-    let _ = std.json.Doc.parse_bytes_with(body, relaxed) catch { std.json.Bad { .. } => return .InvalidJson }
-    .Defer
-}
-
-/// Whether the text nests deeper than `limit`, counted on broken JSON too (`jsonExceedsDepth`).
-priv fn opens_deeper_than(body: [u8], limit: u64) -> bool {
-    let depth: i64 = 0
-    let at: u64 = 0
-    while at < body.len() {
-        let c = body[at]
-        if c == '"' {
-            at += 1
-            while at < body.len() && body[at] != '"' { at += if body[at] == '\\' { 2 } else { 1 } }
-        } else if c == '{' || c == '[' {
-            depth += 1
-            if depth > limit.to_i64() { return true }
-        } else if c == '}' || c == ']' {
-            depth -= 1
-        }
-        at += 1
-    }
-    false
-}
-
-/// `size` is the length of the body, enough room for its messages.
-priv fn read(root: std.json.DocNode, size: u64) -> gateway.types.ChatRequest fails { Foreign } {
+/// `size` is the length of the body, enough room for its messages, and `has_halves` whether it holds stand-ins
+/// ([[gateway.halves]]).
+priv fn read(root: std.json.DocNode, size: u64, has_halves: bool) -> gateway.types.ChatRequest fails { Foreign } {
     check_object(root)?
-    let .Some(model) = text_of(root.get("model")) else { fail Foreign {} }
-    // `@prompt/name` expands a managed prompt.
-    if model.starts_with("@") { fail Foreign {} }
-    let .Some(messages) = root.get("messages") else { fail Foreign {} }
-    let req = gateway.types.ChatRequest { model: move model, messages_json: "", prompt_text: "" }
+    let model = ""
+    if root.get("model") is .Some(node) {
+        let .Some(name) = node.as_str() else { fail Foreign {} }
+        model = name
+    }
+    let req = gateway.types.ChatRequest { model: move model, messages_json: "[]", prompt_text: "", has_halves }
     let fields = root.fields()
     while fields.next(root) is .Some(field) { read_field(field, mut req)? }
+    if req.anthropic_safeguards_json is .Some(_) { req.wants_safeguards = gateway.safeguards.wanted(req) is .Some(_) }
     read_caller(root, mut req)?
     read_tools(root, mut req)?
+    if !req.models.is_empty() && !gateway.validate.is_chain(root) { fail Foreign {} }
+    req.is_indirect = !req.models.is_empty() || req.prompt_json is .Some(_) || gateway.validate.is_prompt(req.model)
+    let .Some(messages) = root.get("messages") else {
+        // A managed prompt brings its own.
+        if !req.is_indirect { fail Foreign {} }
+        return req
+    }
+    if root.get("model") is .None && !req.is_indirect { fail Foreign {} }
+    read_messages(messages, size, has_halves, mut req)?
+    req
+}
+
+priv fn read_messages(messages: std.json.DocNode, size: u64, has_halves: bool, mut req: gateway.types.ChatRequest) fails { Foreign } {
     let w = Written { json: std.bytes.Bytes.with_capacity(size), prompt: std.bytes.Bytes.with_capacity(size) }
     push_messages(messages, mut w, mut req)?
     if !w.dropped.is_empty() { req.history_json = .Some(without(w.json, w.dropped)?) }
+    // A stand-in is two units long and half a character one.
+    if has_halves { w.units -= gateway.js.utf16_len(w.prompt) - gateway.halves.len(w.prompt) }
     req.prompt_tokens_estimate = gateway.completion.estimate_tokens(w.units)
     req.messages_json = into_text(move w.json)?
     req.prompt_text = into_text(move w.prompt)?
-    req
+    if req.has_unnamed_calls {
+        let named = without_unnamed(req.messages_json)
+        let doc = std.json.Doc.parse_with(named, WHOLE) catch { std.json.Bad { .. } => fail Foreign {} }
+        let rest = gateway.types.ChatRequest { model: "", messages_json: "[]", prompt_text: "" }
+        read_messages(doc.root(), named.len(), has_halves, mut rest)?
+        req.ends_with_assistant = rest.ends_with_assistant
+        req.other_turns = .Some(gateway.types.Turns { messages_json: rest.messages_json.clone(), history_json: rest.history_json.clone(), call_ends: rest.call_ends.clone() })
+    }
+}
+
+/// Takes the calls without a name out of the conversation, or puts them back: from here on it is about what a provider
+/// gets.
+pub fn name_calls(mut req: gateway.types.ChatRequest) {
+    let .Some(turns) = std.mem.take(mut req.other_turns) else { return }
+    let other = gateway.types.Turns {
+        messages_json: std.mem.replace(mut req.messages_json, turns.messages_json.clone()),
+        history_json: std.mem.replace(mut req.history_json, turns.history_json.clone()),
+        call_ends: std.mem.replace(mut req.call_ends, turns.call_ends.clone()),
+    }
+    req.other_turns = .Some(other)
+    req.is_named = !req.is_named
+}
+
+/// The messages as the caller sent them.
+pub fn asked_messages(req: gateway.types.ChatRequest) -> view str from { req } {
+    if req.is_named && req.other_turns is .Some(turns) { turns.messages_json } else { req.messages_json }
+}
+
+/// `dropUnnamedToolCalls`: a call without a name goes, so do the results that answer it, and an answer that has nothing else.
+priv fn without_unnamed(messages_json: str) -> str {
+    let root = gateway.value.parse_again(messages_json) catch { std.json.Bad { .. } => return messages_json.clone() }
+    let .List(messages) = root else { return messages_json.clone() }
+    let left: Vec<gateway.value.Value> = []
+    let dropped: Option<Vec<str>> = .None
+    let kept_ids: Vec<str> = []
+    let kept_names: Vec<str> = []
+    for message in messages {
+        let role = gateway.value.text_at(message, "role") ?? ""
+        let call_id = gateway.value.text_at(message, "tool_call_id")
+        if role == "tool" || role == "function" || (role == "user" && call_id is .Some(_)) {
+            if dropped is .Some(gone) && answers(call_id, gateway.value.text_at(message, "name") ?? "", gone, kept_ids, kept_names) { continue }
+            left.push(message.clone())
+            continue
+        }
+        dropped = .None
+        kept_ids = []
+        kept_names = []
+        let .Some(.List(calls)) = gateway.value.get(message, "tool_calls") else {
+            left.push(message.clone())
+            continue
+        }
+        let kept: Vec<gateway.value.Value> = []
+        let gone: Vec<str> = []
+        let stays: Vec<bool> = []
+        for call in calls {
+            let id: str = (gateway.value.text_at(call, "id") ?? "").to_owned()
+            let name: str = if gateway.value.get(call, "function") is .Some(function) { (gateway.value.text_at(function, "name") ?? "").to_owned() } else { "" }
+            let is_named = !gateway.completion.is_blank(name)
+            stays.push(is_named)
+            if is_named {
+                kept.push(call.clone())
+                kept_ids.push(id)
+                kept_names.push(name)
+            } else {
+                gone.push(id)
+            }
+        }
+        if role != "assistant" || gone.is_empty() {
+            kept_ids = []
+            kept_names = []
+            left.push(message.clone())
+            continue
+        }
+        dropped = .Some(gone)
+        let .Object(fields) = message else { continue }
+        let rest = fields.clone()
+        if gateway.value.get_in(fields, "message_items") is .Some(.List(items)) { gateway.value.set(mut rest, "message_items", .List(recounted(items, stays))) }
+        if kept.is_empty() { gateway.value.drop_key(mut rest, "tool_calls") } else { gateway.value.set(mut rest, "tool_calls", .List(kept)) }
+        if gateway.value.get_in(rest, "tool_calls") is .Some(_) || says_something(rest) { left.push(.Object(rest)) }
+    }
+    let out = std.bytes.Bytes.with_capacity(messages_json.len())
+    gateway.value.push(mut out, .List(left))
+    out.into_str_lossy()
+}
+
+/// Whether a result answers a call that was dropped. One without an id goes by its name.
+priv fn answers(call_id: Option<view str>, name: str, dropped: Vec<str>, kept_ids: Vec<str>, kept_names: Vec<str>) -> bool {
+    if call_id is .None && !name.is_empty() { return !kept_names.contains(name) }
+    let id = call_id ?? ""
+    !kept_ids.contains(id) && (dropped.contains(id) || (id.is_empty() && kept_ids.is_empty()))
+}
+
+/// Items of an answer say how many calls came before them, of which only those count that stay.
+priv fn recounted(items: Vec<gateway.value.Value>, stays: Vec<bool>) -> Vec<gateway.value.Value> {
+    let list: Vec<gateway.value.Value> = []
+    for item in items {
+        if item is .Object(fields) && gateway.value.get_in(fields, "preceding_tool_calls") is .Some(.Number(count)) {
+            let left: f64 = 0.0
+            for i in 0..stays.len() { if stays[i] && i.to_f64() < count { left += 1.0 } }
+            let own = fields.clone()
+            gateway.value.set(mut own, "preceding_tool_calls", .Number(left))
+            list.push(.Object(own))
+        } else {
+            list.push(item.clone())
+        }
+    }
+    list
+}
+
+/// `hasAssistantOutput`.
+priv fn says_something(message: Vec<gateway.value.Field>) -> bool {
+    for key in ["anthropic_native_blocks", "reasoning_details", "message_items"] {
+        if gateway.value.get_in(message, key) is .Some(.List(items)) && !items.is_empty() { return true }
+    }
+    match gateway.value.or_undefined(gateway.value.get_in(message, "content")) {
+        .Text(text) => !gateway.completion.is_blank(text),
+        .List(parts) => parts.any { part => !gateway.value.says(part, "type", "text") || !gateway.completion.is_blank(gateway.value.text_at(part, "text") ?? "") },
+        _ => false,
+    }
+}
+
+/// Puts other texts into the messages of a request that was read, which is all that differs in `json`. What was found
+/// out about their shape stays.
+pub fn replace_messages(mut req: gateway.types.ChatRequest, json: str) {
+    let has_halves = gateway.value.may_hold_halves(json)
+    let marked = if has_halves { gateway.halves.mark(json) } else { std.bytes.Bytes.new() }
+    let text: [u8] = if has_halves { marked } else { json }
+    let doc = std.json.Doc.parse_bytes_with(text, WHOLE) catch { std.json.Bad { .. } => return }
+    let read = gateway.types.ChatRequest { model: "", messages_json: "[]", prompt_text: "", has_halves }
+    read_messages(doc.root(), text.len(), has_halves, mut read) catch { Foreign {} => return }
+    req.tokens_as_sent = .Some(req.prompt_tokens_estimate)
+    req.prompt_tokens_estimate = read.prompt_tokens_estimate
+    req.messages_json = std.mem.take(mut read.messages_json)
+    req.history_json = std.mem.take(mut read.history_json)
+    req.prompt_text = std.mem.take(mut read.prompt_text)
+    req.call_ends = std.mem.take(mut read.call_ends)
+    req.other_turns = std.mem.take(mut read.other_turns)
+    // Half a character may stand alone now.
+    req.has_halves = req.has_halves || read.has_halves
 }
 
 priv fn into_text(move bytes: std.bytes.Bytes) -> str fails { Foreign } {
@@ -104,6 +253,8 @@ priv fn into_text(move bytes: std.bytes.Bytes) -> str fails { Foreign } {
 priv fn read_field(field: std.json.DocField, mut req: gateway.types.ChatRequest) fails { Foreign } {
     let value = field.value
     match field.key_str() {
+        // Every body has these two, and they are read elsewhere.
+        "model" | "messages" => {},
         "stream" => req.stream = flag(value)?,
         "temperature" => req.temperature = number(value)?,
         "top_p" => req.top_p = number(value)?,
@@ -115,9 +266,11 @@ priv fn read_field(field: std.json.DocField, mut req: gateway.types.ChatRequest)
         "response_format" => read_format(value, mut req)?,
         "reasoning_effort" => {
             let asked = one_of(value, EFFORTS)?
-            // TypeScript refuses an effort given twice.
-            if asked is .Some(_) && req.reasoning_effort is .Some(_) { fail Foreign {} }
-            if asked is .Some(_) { req.reasoning_effort = move asked }
+            if asked is .Some(_) && req.reasoning_effort is .Some(_) {
+                req.names_effort_twice = true
+            } else if asked is .Some(_) {
+                req.reasoning_effort = move asked
+            }
         },
         "reasoning" => read_reasoning(value, mut req)?,
         "effort" => req.effort = one_of(value, ["low", "medium", "high"])?,
@@ -129,16 +282,24 @@ priv fn read_field(field: std.json.DocField, mut req: gateway.types.ChatRequest)
         },
         "preferred_max_latency" => req.preferred_max_latency = .Some(positive(value)?),
         "preferred_min_throughput" => req.preferred_min_throughput = .Some(positive(value)?),
-        "n" => if integer(value)? is .Some(n) && n != 1.0 { fail Foreign {} },
-        // The premium tiers have prices of their own; these two mean none.
-        "service_tier" => {
-            if value.is_null() { fail Foreign {} }
-            let _ = one_of(value, ["auto", "default"])?
+        "n" => {
+            req.n = integer(value)?
+            if req.n is .Some(n) && (n < 1.0 || n > 128.0) { fail Foreign {} }
         },
+        "service_tier" => req.service_tier = .Some(choice_of(value, ["auto", "default", "flex", "priority"])?),
         "onboarding" => { let _ = flag(value)? },
-        "free_models_only" | "no_reasoning" | "web_search" => if flag(value)? { fail Foreign {} },
-        "prompt_cache_options" => if !value.is_null() { fail Foreign {} },
-        "models" | "prompt" | "anthropic_safeguards" | "max_price" | "sensitive_word_check" | "image_config" | "web_search_options" | "plugins" => fail Foreign {},
+        "free_models_only" => req.free_models_only = flag(value)?,
+        "no_reasoning" => req.no_reasoning = flag(value)?,
+        "web_search" => req.web_search = flag(value)?,
+        "models" => req.models = read_models(value)?,
+        "plugins" => req.plugins = read_plugins(value)?,
+        "max_price" => read_max_price(value, mut req)?,
+        "prompt" => req.prompt_json = known(gateway.chat_options.prompt(value))?,
+        "prompt_cache_options" => if !value.is_null() { req.prompt_cache_options_json = known(gateway.chat_options.cache_options(value))? },
+        "anthropic_safeguards" => req.anthropic_safeguards_json = known(gateway.chat_options.safeguards(value))?,
+        "sensitive_word_check" => req.sensitive_word_check_json = known(gateway.chat_options.word_check(value))?,
+        "image_config" => req.image_config_json = known(gateway.chat_options.image_config(value))?,
+        "web_search_options" => req.web_search_options_json = known(gateway.chat_options.search_options(value))?,
         // The rest are read elsewhere, or unknown to the schema, which drops them.
         _ => {},
     }
@@ -177,6 +338,62 @@ priv fn one_of(value: std.json.DocNode, names: [str]) -> Option<str> fails { For
     fail Foreign {}
 }
 
+/// One of `names`.
+priv fn choice_of(value: std.json.DocNode, names: [str]) -> str fails { Foreign } {
+    let .Some(name) = one_of(value, names)? else { fail Foreign {} }
+    name
+}
+
+/// A setting as it was printed, unless the schema refuses it.
+priv fn known(move json: Option<str>) -> Option<str> fails { Foreign } {
+    if json is .None { fail Foreign {} }
+    json
+}
+
+/// One to three names of models, no two the same.
+priv fn read_models(value: std.json.DocNode) -> Vec<str> fails { Foreign } {
+    if !value.is_array() || value.len() == 0 || value.len() > 3 { fail Foreign {} }
+    let names: Vec<str> = []
+    let items = value.elems()
+    while items.next(value) is .Some(item) {
+        let .Some(bytes) = item.as_str_bytes() else { fail Foreign {} }
+        let name = std.bytes.to_str(gateway.completion.trimmed(bytes)) ?? ""
+        if name.is_empty() || code_points(name) > 256 { fail Foreign {} }
+        names.push(move name)
+    }
+    names
+}
+
+priv fn read_plugins(value: std.json.DocNode) -> Vec<str> fails { Foreign } {
+    if !value.is_array() { fail Foreign {} }
+    let ids: Vec<str> = []
+    let items = value.elems()
+    while items.next(value) is .Some(item) {
+        check_object(item)?
+        let .Some(id) = item.get("id") else { fail Foreign {} }
+        ids.push(choice_of(id, ["response-healing"])?)
+    }
+    ids
+}
+
+priv fn read_max_price(value: std.json.DocNode, mut req: gateway.types.ChatRequest) fails { Foreign } {
+    check_object(value)?
+    if value.len() == 0 { fail Foreign {} }
+    let fields = value.fields()
+    while fields.next(value) is .Some(field) {
+        let .Some(price) = field.value.as_f64() else { fail Foreign {} }
+        if !(price >= 0.0) || price == std.f64.INFINITY { fail Foreign {} }
+        // The one object of the schema that takes no keys it does not know.
+        if field.key_eq("input") {
+            req.max_input_price = .Some(price)
+        } else if field.key_eq("output") {
+            req.max_output_price = .Some(price)
+        } else {
+            fail Foreign {}
+        }
+    }
+}
+
 priv fn text_of(node: Option<std.json.DocNode>) -> Option<str> {
     let .Some(found) = node else { return .None }
     found.as_str()
@@ -198,11 +415,10 @@ priv fn read_stop(value: std.json.DocNode) -> Option<str> fails { Foreign } {
 
 priv fn read_reasoning(value: std.json.DocNode, mut req: gateway.types.ChatRequest) fails { Foreign } {
     check_object(value)?
-    // Only some models have modes, and TypeScript refuses it for the others.
-    if value.get("mode") is .Some(_) { fail Foreign {} }
+    if value.get("mode") is .Some(node) { req.reasoning_mode = .Some(choice_of(node, ["standard", "pro"])?) }
     if value.get("effort") is .Some(node) {
-        if node.is_null() || req.reasoning_effort is .Some(_) { fail Foreign {} }
-        req.reasoning_effort = one_of(node, EFFORTS)?
+        req.names_effort_twice = req.reasoning_effort is .Some(_)
+        req.reasoning_effort = .Some(choice_of(node, EFFORTS)?)
     }
     if value.get("max_tokens") is .Some(node) {
         let .Some(budget) = integer(node)? else { fail Foreign {} }
@@ -227,9 +443,9 @@ priv fn read_format(value: std.json.DocNode, mut req: gateway.types.ChatRequest)
         push_text(mut json, ",\"json_schema\":{\"name\":", name)?
         if named.get("description") is .Some(description) { push_text(mut json, ",\"description\":", description)? }
         let .Some(schema) = named.get("schema") else { fail Foreign {} }
-        check_schema(schema)?
+        check_object(schema)?
         json.push_str(",\"schema\":")
-        gateway.completion.push_value(mut json, schema)
+        gateway.chat_options.push_record(mut json, schema)
         if named.get("strict") is .Some(strict) { json.push_str(if flag(strict)? { ",\"strict\":true" } else { ",\"strict\":false" }) }
         json.push_byte('}')
     } else if kind != "text" && kind != "json_object" {
@@ -279,34 +495,49 @@ priv struct Written {
     prompt: std.bytes.Bytes,
     /// The UTF-16 length of all their text, which token estimates are based on.
     units: u64 = 0,
-    /// Where in `json` the messages stand that no provider gets.
-    dropped: Vec<(u64, u64)> = [],
+    /// Where in `json` stands what most providers do not get, in order.
+    dropped: Vec<Gap> = [],
+    /// The same within the message being written: Anthropic's blocks, and the marker on a result.
+    foreign: Vec<Gap> = [],
+}
+
+@derive(Copy)
+priv struct Gap {
+    from: u64,
+    to: u64,
+    /// A whole message, which takes a comma with it.
+    is_message: bool,
 }
 
 priv fn push_messages(messages: std.json.DocNode, mut w: Written, mut req: gateway.types.ChatRequest) fails { Foreign } {
-    if !messages.is_array() || messages.len() == 0 { fail Foreign {} }
+    if !messages.is_array() { fail Foreign {} }
+    if messages.len() == 0 { w.json.push_byte('[') }
     let items = messages.elems()
     let index: u64 = 0
     while items.next(messages) is .Some(message) {
         w.json.push_byte(if index == 0 { '[' } else { ',' })
         if index > 0 { w.prompt.push_byte('\n') }
         let from = w.json.len()
-        if push_message(message, mut w, mut req)? { w.dropped.push((from, w.json.len())) }
+        w.foreign.clear()
+        if push_message(message, mut w, mut req)? {
+            w.dropped.push(Gap { from, to: w.json.len(), is_message: true })
+        } else {
+            for gap in w.foreign { w.dropped.push(gap) }
+        }
         index += 1
     }
     w.json.push_byte(']')
 }
 
-/// `json` without the messages at `dropped`.
-priv fn without(json: std.bytes.Bytes, dropped: Vec<(u64, u64)>) -> str fails { Foreign } {
+/// `json` without what stands at `dropped`.
+priv fn without(json: std.bytes.Bytes, dropped: Vec<Gap>) -> str fails { Foreign } {
     let bytes = json.view_of()
     let end = bytes.len() - 1
     let left = std.bytes.Bytes.with_capacity(bytes.len())
     let at: u64 = 0
-    for (from, to) in dropped {
-        left.push_bytes(bytes[at..from])
-        // The comma behind it goes as well.
-        at = std.num.min(to + 1, end)
+    for gap in dropped {
+        left.push_bytes(bytes[at..gap.from])
+        at = if gap.is_message { std.num.min(gap.to + 1, end) } else { gap.to }
     }
     left.push_bytes(bytes[at..end])
     if left.len() > 0 && left.view_of()[left.len() - 1] == ',' { left.truncate(left.len() - 1) }
@@ -322,23 +553,29 @@ priv fn push_message(message: std.json.DocNode, mut w: Written, mut req: gateway
     let is_answer = role == "assistant"
     let is_result = role == "tool"
     if role == "developer" { req.has_developer_turn = true }
-    if role != "system" && role != "user" && role != "developer" && !is_answer && !is_result { fail Foreign {} }
+    if role != "system" && role != "user" && role != "developer" && !is_answer && !is_result {
+        if role != "function" { fail Foreign {} }
+        req.has_tool_results = true
+    }
     let calls = message.get("tool_calls")
     let call_id = message.get("tool_call_id")
-    if (calls is .Some(_) && !is_answer) || call_id.is_some() != is_result { fail Foreign {} }
     let refusal = read_refusal(message, is_answer)?
+    let images = req.images
     let content = message.get("content")
+    let from = w.json.len()
     w.json.push_str("{\"role\":\"")
     w.json.push_str(role)
     w.json.push_byte('"')
     let blank = true
     if content is .Some(node) {
         w.json.push_str(",\"content\":")
+        let had_images = std.mem.replace(mut req.has_images, false)
         blank = push_content(node, refusal, is_answer, mut w, mut req)?
         if is_result && node.is_array() { req.has_result_parts = true }
-    } else if !is_answer {
-        fail Foreign {}
+        req.has_result_images = req.has_result_images || (is_result && req.has_images)
+        req.has_images = req.has_images || had_images
     }
+    if role == "user" { req.last_user_images = req.images - images }
     if is_result { req.has_tool_results = true }
     if message.get("name") is .Some(name) { push_text(mut w.json, ",\"name\":", name)? }
     if call_id is .Some(id) { push_text(mut w.json, ",\"tool_call_id\":", id)? }
@@ -346,17 +583,23 @@ priv fn push_message(message: std.json.DocNode, mut w: Written, mut req: gateway
         push_calls(list, mut w.json, mut req)?
         blank = blank && list.len() == 0
     }
-    if (message.len() > 2 || content is .None) && push_extras(message, mut w.json, mut req)? { blank = false }
+    if (message.len() > 2 || content is .None) && push_extras(message, mut w.json, mut w.foreign, mut req)? { blank = false }
     // JavaScript puts a key that was not there at the end.
     if content is .None && refusal is .Some(text) {
         w.json.push_str(",\"content\":")
         push_plain(text, mut w)
         blank = false
     }
-    if calls is .Some(list) && list.len() > 0 { req.call_ends.push(w.json.len()) }
+    if is_answer && calls is .Some(list) && list.len() > 0 { req.call_ends.push(w.json.len()) }
     w.json.push_byte('}')
     if is_answer && blank { return true }
     req.ends_with_assistant = is_answer
+    // Without Anthropic's blocks nothing may be left of it, which only Anthropic's API then gets.
+    if !w.foreign.is_empty() && message.get("anthropic_native_blocks") is .Some(_) {
+        let has_calls = if calls is .Some(list) { list.len() > 0 } else { false }
+        let says = refusal is .Some(_) || (if content is .Some(node) { node.len() > 0 } else { false })
+        if !has_calls && !says { w.foreign = [Gap { from, to: w.json.len(), is_message: true }] }
+    }
     false
 }
 
@@ -390,7 +633,6 @@ priv fn push_content(node: std.json.DocNode, refusal: Option<str>, is_answer: bo
     }
     if !node.is_null() && !node.is_array() { fail Foreign {} }
     if node.len() == 0 || node.is_null() {
-        if !is_answer { fail Foreign {} }
         if refusal is .Some(refused) {
             push_plain(refused, mut w)
             return false
@@ -422,8 +664,7 @@ priv fn push_plain(text: [u8], mut w: Written) {
 
 /// Appends what an earlier answer carries besides its text and calls, and answers whether some of it
 /// keeps an answer without either in the conversation.
-priv fn push_extras(message: std.json.DocNode, mut json: std.bytes.Bytes, mut req: gateway.types.ChatRequest) -> bool fails { Foreign } {
-    if message.get("anthropic_native_blocks") is .Some(_) || message.get("tool_result_cache_control") is .Some(_) { fail Foreign {} }
+priv fn push_extras(message: std.json.DocNode, mut json: std.bytes.Bytes, mut foreign: Vec<Gap>, mut req: gateway.types.ChatRequest) -> bool fails { Foreign } {
     let keeps = false
     if message.get("reasoning") is .Some(node) {
         push_text(mut json, ",\"reasoning\":", node)?
@@ -452,6 +693,19 @@ priv fn push_extras(message: std.json.DocNode, mut json: std.bytes.Bytes, mut re
         keeps = keeps || node.len() > 0
         req.has_item_markers = true
     }
+    if message.get("anthropic_native_blocks") is .Some(node) {
+        let from = json.len()
+        json.push_str(",\"anthropic_native_blocks\":")
+        if !gateway.chat_options.push_typed(mut json, node) { fail Foreign {} }
+        keeps = keeps || node.len() > 0
+        req.has_native_blocks = true
+        foreign.push(Gap { from, to: json.len(), is_message: false })
+    }
+    // Whoever writes messages leaves it out, except for an own provider that wants the markers.
+    if message.get("tool_result_cache_control") is .Some(node) {
+        push_cache_control(node, ",\"tool_result_cache_control\":", mut json)?
+        req.has_result_markers = true
+    }
     keeps
 }
 
@@ -473,19 +727,15 @@ priv fn push_details(details: std.json.DocNode, mut json: std.bytes.Bytes) -> bo
         json.push_str(if first_item { "{" } else { ",{" })
         first_item = false
         let first = true
-        // The schema puts the fields it knows first.
+        // The schema puts the fields it knows first, and JavaScript array indexes before them.
+        gateway.chat_options.push_others(mut json, detail, true, mut first, [])
         for key in ["text", "type"] {
             if detail.get(key) is .Some(node) {
                 gateway.completion.push_key(mut json, key, mut first)
                 push_text(mut json, "", node)?
             }
         }
-        let fields = detail.fields()
-        while fields.next(detail) is .Some(field) {
-            if field.key_eq("text") || field.key_eq("type") { continue }
-            gateway.completion.push_key(mut json, field.key(), mut first)
-            gateway.completion.push_value(mut json, field.value)
-        }
+        gateway.chat_options.push_others(mut json, detail, false, mut first, ["text", "type"])
         json.push_byte('}')
         let is_encrypted = (text_of(detail.get("type")) ?? "") == "reasoning.encrypted" && holds_text(detail, "data")
         replayable = replayable || is_encrypted || holds_text(detail, "signature")
@@ -538,7 +788,7 @@ priv fn object_at(node: std.json.DocNode, key: str) -> std.json.DocNode from { n
 }
 
 priv fn check_object(node: std.json.DocNode) fails { Foreign } {
-    if !node.is_object() || node.len() > MAX_KEYS || !gateway.completion.is_regular(node) { fail Foreign {} }
+    if !node.is_object() || !gateway.completion.is_ordered(node) { fail Foreign {} }
 }
 
 priv fn is_function(node: std.json.DocNode) -> bool {
@@ -559,7 +809,7 @@ priv fn push_calls(calls: std.json.DocNode, mut json: std.bytes.Bytes, mut req: 
         let .Some(name) = function.get("name") else { fail Foreign {} }
         let .Some(arguments) = function.get("arguments") else { fail Foreign {} }
         // TypeScript drops a call without a name, and what answers it.
-        if gateway.completion.is_blank(name.as_str_bytes() ?? b"") { fail Foreign {} }
+        if gateway.completion.is_blank(name.as_str_bytes() ?? b"") { req.has_unnamed_calls = true }
         push_text(mut json, if first { "{\"id\":" } else { ",{\"id\":" }, id)?
         json.push_str(",\"type\":\"function\"")
         if call.get("extra_content") is .Some(extra) {
@@ -588,7 +838,63 @@ priv fn push_extra_content(extra: std.json.DocNode, mut json: std.bytes.Bytes) f
     json.push_byte('}')
 }
 
-/// Content given as a list of text parts.
+/// Appends a part that is no text.
+priv fn push_media(part: std.json.DocNode, kind: str, mut json: std.bytes.Bytes, mut req: gateway.types.ChatRequest) fails { Foreign } {
+    let source = object_at(part, kind)?
+    req.has_media = true
+    if kind == "image_url" {
+        let .Some(url) = source.get("url") else { fail Foreign {} }
+        push_text(mut json, "{\"type\":\"image_url\",\"image_url\":{\"url\":", url)?
+        if source.get("detail") is .Some(node) {
+            let _ = choice_of(node, ["low", "high", "auto"])?
+            push_text(mut json, ",\"detail\":", node)?
+        }
+        req.has_images = true
+        req.picture_parts += 1
+        if url.len() > 0 { req.images += 1 }
+    } else if kind == "input_audio" {
+        let .Some(data) = source.get("data") else { fail Foreign {} }
+        let .Some(node) = source.get("format") else { fail Foreign {} }
+        let format = choice_of(node, ["wav", "mp3", "aiff", "aac", "ogg", "flac", "m4a", "mpeg", "mpga", "mp4", "pcm", "webm"])?
+        push_text(mut json, "{\"type\":\"input_audio\",\"input_audio\":{\"data\":", data)?
+        push_text(mut json, ",\"format\":", node)?
+        if !req.audio_formats.any({ known => known == format }) { req.audio_formats.push(format) }
+        req.other_parts += 1
+    } else if kind == "file" {
+        if !holds_text(source, "file_data") && !holds_text(source, "file_id") { fail Foreign {} }
+        json.push_str("{\"type\":\"file\",\"file\":{")
+        let first = true
+        for key in ["filename", "file_data", "file_id"] {
+            if source.get(key) is .Some(node) {
+                gateway.completion.push_key(mut json, key, mut first)
+                push_text(mut json, "", node)?
+            }
+        }
+        req.has_documents = true
+        req.other_parts += 1
+        if source.get("file_data") is .Some(data) && gateway.contents.is_inline_video(data.as_str_bytes() ?? b"") { req.has_videos = true }
+    } else {
+        fail Foreign {}
+    }
+    json.push_byte('}')
+    if part.len() > 2 { push_breakpoint(part, mut json, mut req)? }
+    json.push_byte('}')
+}
+
+/// OpenAI's own way to mark what to cache, for its newest models alone.
+priv fn push_breakpoint(part: std.json.DocNode, mut json: std.bytes.Bytes, mut req: gateway.types.ChatRequest) fails { Foreign } {
+    let .Some(marker) = part.get("prompt_cache_breakpoint") else { return }
+    check_object(marker)?
+    json.push_str(",\"prompt_cache_breakpoint\":{")
+    if marker.get("mode") is .Some(mode) {
+        let _ = choice_of(mode, ["explicit"])?
+        push_text(mut json, "\"mode\":", mode)?
+    }
+    json.push_byte('}')
+    req.has_cache_breakpoints = true
+}
+
+/// Content given as a list of parts.
 priv fn push_parts(content: std.json.DocNode, mut json: std.bytes.Bytes, mut blank: bool, mut req: gateway.types.ChatRequest) -> u64 fails { Foreign } {
     let units: u64 = 0
     let parts = content.elems()
@@ -597,24 +903,27 @@ priv fn push_parts(content: std.json.DocNode, mut json: std.bytes.Bytes, mut bla
     while parts.next(content) is .Some(part) {
         check_object(part)?
         let .Some(kind) = part.get("type") else { fail Foreign {} }
-        let .Some(node) = part.get("text") else { fail Foreign {} }
-        let .Some(text) = node.as_str_bytes() else { fail Foreign {} }
-        if (kind.as_str() ?? "") != "text" { fail Foreign {} }
         if !first { json.push_byte(',') }
         first = false
+        if (kind.as_str() ?? "") != "text" {
+            push_media(part, kind.as_str() ?? "", mut json, mut req)?
+            blank = false
+            continue
+        }
+        let .Some(node) = part.get("text") else { fail Foreign {} }
+        let .Some(text) = node.as_str_bytes() else { fail Foreign {} }
         json.push_str("{\"type\":\"text\",\"text\":")
         gateway.js.push_bytes(mut json, text)
         if part.len() > 2 {
-            // OpenAI's own way to mark what to cache, for its newest models alone.
-            if part.get("prompt_cache_breakpoint") is .Some(_) { fail Foreign {} }
             if part.get("extra_content") is .Some(extra) {
                 push_extra_content(extra, mut json)?
                 req.has_extra_content = true
             }
             if part.get("cache_control") is .Some(marker) {
-                push_cache_control(marker, mut json)?
+                push_cache_control(marker, ",\"cache_control\":", mut json)?
                 req.has_cache_markers = true
             }
+            push_breakpoint(part, mut json, mut req)?
         }
         json.push_byte('}')
         units += gateway.js.utf16_len(text)
@@ -624,10 +933,12 @@ priv fn push_parts(content: std.json.DocNode, mut json: std.bytes.Bytes, mut bla
     units
 }
 
-priv fn push_cache_control(marker: std.json.DocNode, mut json: std.bytes.Bytes) fails { Foreign } {
+/// `name` ends in a colon.
+priv fn push_cache_control(marker: std.json.DocNode, name: str, mut json: std.bytes.Bytes) fails { Foreign } {
     check_object(marker)?
     if (text_of(marker.get("type")) ?? "") != "ephemeral" { fail Foreign {} }
-    json.push_str(",\"cache_control\":{\"type\":\"ephemeral\"")
+    json.push_str(name)
+    json.push_str("{\"type\":\"ephemeral\"")
     if marker.get("ttl") is .Some(ttl) {
         if ttl.is_null() { fail Foreign {} }
         let _ = one_of(ttl, ["5m", "1h"])?
@@ -647,13 +958,17 @@ priv fn read_tools(root: std.json.DocNode, mut req: gateway.types.ChatRequest) f
     // Without tools TypeScript ignores this.
     let parallel: Option<bool> = .None
     if gateway.completion.present(root, "parallel_tool_calls") is .Some(node) { parallel = .Some(flag(node)?) }
+    req.parallel_tool_calls = parallel
     let choice = root.get("tool_choice")
-    let .Some(tools) = root.get("tools") else {
-        if choice is .Some(_) { fail Foreign {} }
-        return
+    let given = if root.get("tools") is .Some(tools) { tools.len() } else { 0 }
+    if given == 0 && choice is .Some(node) {
+        let none = gateway.types.Tools { json: "" }
+        read_choice(node, mut none)?
+        req.stray_choice_json = std.mem.take(mut none.choice_json)
     }
-    if !tools.is_array() || (tools.len() == 0 && choice is .Some(_)) { fail Foreign {} }
-    if tools.len() == 0 {
+    let .Some(tools) = root.get("tools") else { return }
+    if !tools.is_array() { fail Foreign {} }
+    if given == 0 {
         req.empty_tools = true
         return
     }
@@ -669,10 +984,18 @@ priv fn read_tools(root: std.json.DocNode, mut req: gateway.types.ChatRequest) f
         json: into_text(move json)?
         completed_json: move completed
         parallel_tool_calls: parallel
+        has_functions: false
     }
     let items = tools.elems()
     while items.next(tools) is .Some(tool) {
-        found.has_extensions = found.has_extensions || TOOL_EXTENSIONS.any({ name => tool.get(name) is .Some(_) })
+        if is_function(tool) {
+            found.has_functions = true
+            found.has_extensions = found.has_extensions || TOOL_EXTENSIONS.any({ name => tool.get(name) is .Some(_) })
+        } else if (text_of(tool.get("type")) ?? "") == "web_search" {
+            found.has_search_tool = true
+        } else {
+            found.has_server_tools = true
+        }
     }
     if choice is .Some(node) { read_choice(node, mut found)? }
     req.tools = .Some(move found)
@@ -686,7 +1009,12 @@ priv fn read_choice(node: std.json.DocNode, mut tools: gateway.types.Tools) fail
         return
     }
     check_object(node)?
-    if !is_function(node) { fail Foreign {} }
+    if !is_function(node) {
+        if (text_of(node.get("type")) ?? "") != "web_search" { fail Foreign {} }
+        tools.choice_json = .Some("{\"type\":\"web_search\"}")
+        tools.choice_mode = "web_search"
+        return
+    }
     let .Some(name) = object_at(node, "function")?.get("name") else { fail Foreign {} }
     let json = std.bytes.Bytes.new()
     push_text(mut json, "{\"type\":\"function\",\"function\":{\"name\":", name)?
@@ -704,19 +1032,23 @@ priv fn push_tools(tools: std.json.DocNode, complete: bool, mut json: std.bytes.
     json.push_byte('[')
     while items.next(tools) is .Some(tool) {
         check_object(tool)?
-        if !is_function(tool) { fail Foreign {} }
+        if !first { json.push_byte(',') }
+        first = false
+        if !is_function(tool) {
+            if !gateway.chat_options.push_server_tool(mut json, tool, text_of(tool.get("type")) ?? "") { fail Foreign {} }
+            continue
+        }
         let function = object_at(tool, "function")?
         let .Some(name) = function.get("name") else { fail Foreign {} }
-        push_text(mut json, if first { "{\"type\":\"function\",\"function\":{\"name\":" } else { ",{\"type\":\"function\",\"function\":{\"name\":" }, name)?
-        first = false
+        push_text(mut json, "{\"type\":\"function\",\"function\":{\"name\":", name)?
         if function.get("description") is .Some(description) { push_text(mut json, ",\"description\":", description)? }
         let parameters = function.get("parameters")
         let typed = false
         if parameters is .Some(schema) {
-            check_schema(schema)?
+            check_object(schema)?
             typed = gateway.completion.present(schema, "type") is .Some(_)
             json.push_str(",\"parameters\":")
-            if complete && !typed { push_completed(schema, mut json)? } else { gateway.completion.push_value(mut json, schema) }
+            if complete && !typed { push_completed(schema, mut json)? } else { gateway.chat_options.push_record(mut json, schema) }
         }
         if function.get("strict") is .Some(strict) { json.push_str(if flag(strict)? { ",\"strict\":true" } else { ",\"strict\":false" }) }
         if complete && parameters is .None { json.push_str(",\"parameters\":{\"type\":\"object\",\"properties\":{}}") }
@@ -743,16 +1075,16 @@ priv fn push_extensions(tool: std.json.DocNode, mut json: std.bytes.Bytes) fails
     if tool.get("defer_loading") is .Some(node) {
         json.push_str(if flag(node)? { ",\"defer_loading\":true" } else { ",\"defer_loading\":false" })
     }
-    if tool.get("cache_control") is .Some(marker) { push_cache_control(marker, mut json)? }
+    if tool.get("cache_control") is .Some(marker) { push_cache_control(marker, ",\"cache_control\":", mut json)? }
 }
 
 /// The schema as `{ ...schema, type: "object", properties: schema.properties ?? {} }`.
 priv fn push_completed(schema: std.json.DocNode, mut json: std.bytes.Bytes) fails { Foreign } {
-    if !gateway.completion.is_regular(schema) { fail Foreign {} }
     json.push_byte('{')
     let first = true
     let fields = schema.fields()
     while fields.next(schema) is .Some(field) {
+        if field.key_eq(gateway.chat_options.PROTOTYPE) { continue }
         gateway.completion.push_key(mut json, field.key(), mut first)
         if field.key_eq("type") {
             json.push_str("\"object\"")
@@ -773,23 +1105,6 @@ priv fn push_completed(schema: std.json.DocNode, mut json: std.bytes.Bytes) fail
     json.push_byte('}')
 }
 
-/// A JSON schema the port prints like JavaScript does.
-priv fn check_schema(schema: std.json.DocNode) fails { Foreign } {
-    if !schema.is_object() || !is_modest(schema) || schema.get("__proto__") is .Some(_) { fail Foreign {} }
-}
-
-priv fn is_modest(node: std.json.DocNode) -> bool {
-    if node.is_object() {
-        if node.len() > MAX_KEYS { return false }
-        let fields = node.fields()
-        while fields.next(node) is .Some(field) { if !is_modest(field.value) { return false } }
-    } else if node.is_array() {
-        let items = node.elems()
-        while items.next(node) is .Some(item) { if !is_modest(item) { return false } }
-    }
-    true
-}
-
 /// `tools` as logged.
 pub fn tools_json(req: gateway.types.ChatRequest) -> Option<view str> from { req } {
     if req.empty_tools { return .Some("[]") }
@@ -798,34 +1113,58 @@ pub fn tools_json(req: gateway.types.ChatRequest) -> Option<view str> from { req
 
 /// `tool_choice` as logged.
 pub fn tool_choice_json(req: gateway.types.ChatRequest) -> Option<view str> from { req } {
-    if req.tools is .Some(tools) && tools.choice_json is .Some(choice) { .Some(choice) } else { .None }
+    if req.tools is .Some(tools) && tools.choice_json is .Some(choice) { return .Some(choice) }
+    if req.stray_choice_json is .Some(choice) { .Some(choice) } else { .None }
+}
+
+/// The mode of [[tool_choice_json]], empty when there is none.
+pub fn tool_choice_mode(req: gateway.types.ChatRequest) -> view str from { req } {
+    if req.tools is .Some(tools) && tools.choice_json is .Some(_) { return tools.choice_mode }
+    let .Some(choice) = req.stray_choice_json else { return "" }
+    if choice.starts_with("{") { return if choice.starts_with("{\"type\":\"function\"") { "function" } else { "web_search" } }
+    choice[1..(choice.len() - 1)]
+}
+
+/// Puts `words` behind the last message.
+pub fn place_at_end(mut req: gateway.types.ChatRequest, words: str) { put_messages(mut req, gateway.web_search.placed(req.messages_json, words)) }
+
+/// Puts messages of the gateway's own making into a request, and says again what depends on them. Deployments are still scored
+/// by those that were sent.
+pub fn put_messages(mut req: gateway.types.ChatRequest, json: str) {
+    let body = std.bytes.Bytes.with_capacity(json.len() + 32)
+    body.push_str("{\"model\":\"m\",\"messages\":")
+    body.push_str(json)
+    body.push_byte('}')
+    gateway.value.settle(mut body, 0)
+    let .Native(read) = parse(body) else { return }
+    if req.tokens_as_sent is .None { req.tokens_as_sent = .Some(req.prompt_tokens_estimate) }
+    req.messages_json = read.messages_json.clone()
+    req.history_json = read.history_json.clone()
+    req.prompt_text = read.prompt_text.clone()
+    req.prompt_tokens_estimate = read.prompt_tokens_estimate
+    req.call_ends = read.call_ends.clone()
+    req.has_halves = req.has_halves || read.has_halves
 }
 
 // ---------------------------------------------------------------------------
 // Size
 // ---------------------------------------------------------------------------
 
-/// `estimatedInputTokens`: what routing and the spend hold count, tools included.
-pub fn input_tokens_estimate(req: gateway.types.ChatRequest) -> u64 {
-    req.prompt_tokens_estimate + (if req.tools is .Some(tools) { tools.tokens_estimate } else { 0 })
+/// `routingPromptTokens`: what scores of deployments go by, tools included.
+pub fn input_tokens_estimate(req: gateway.types.ChatRequest) -> u64 { (req.tokens_as_sent ?? req.prompt_tokens_estimate) + tools_tokens(req) }
+
+priv fn tools_tokens(req: gateway.types.ChatRequest) -> u64 { if req.tools is .Some(tools) { tools.tokens_estimate } else { 0 } }
+
+/// What a picture counts for with a model whose providers do not say, and a recording or document with any.
+pub const TOKENS_PER_PART: u64 = 560
+
+/// The same with the pictures, recordings and documents counted as well (`encodeChatMessages` for a model), for
+/// what goes by the room a prompt takes. `per_picture` is [[gateway.types.Model.picture_tokens]].
+pub fn context_tokens_estimate(req: gateway.types.ChatRequest, per_picture: u64 = TOKENS_PER_PART) -> u64 {
+    (req.prompt_tokens_estimate + tools_tokens(req)).saturating_add(media_tokens(req, per_picture))
 }
 
-// ---------------------------------------------------------------------------
-// Headers
-// ---------------------------------------------------------------------------
-
-priv const DEFERRED_HEADERS: [str; 13] = [
-    // Request options.
-    "x-debug", "x-force-trace",
-    // Calls the gateway makes to itself, or that the platform API signs.
-    "x-responses-context-key", "x-gateway-web-search-loop", "x-internal-api-origin", "x-internal-client-cache-markers",
-    "x-internal-detached", "x-internal-json-slot", "x-onboarding-sponsor", "x-llmgateway-thinking-type",
-    // Compressed bodies, and browsers.
-    "content-encoding", "origin", "access-control-request-headers",
-]
-
-/// Whether a request header changes what TypeScript does in a way this path does not implement. For
-/// `content-encoding` that holds only when the value is not `identity`; its presence is enough here.
-pub fn header_defers(name: [u8]) -> bool {
-    DEFERRED_HEADERS.any({ known => known.len() == name.len() && std.bytes.eq_ignore_ascii_case(name, 0, name.len(), known) })
+/// What the pictures, recordings and documents count for in that.
+pub fn media_tokens(req: gateway.types.ChatRequest, per_picture: u64) -> u64 {
+    req.picture_parts.saturating_mul(per_picture).saturating_add(req.other_parts.saturating_mul(TOKENS_PER_PART))
 }

@@ -53,21 +53,27 @@ pub struct Setting {
 @derive(Copy, Eq, Show)
 pub enum Match { Present, Equal, Contains }
 
+@derive(Eq)
 pub struct Test {
     pub name: str,
     pub kind: Match,
     pub text: str = "",
 }
 
-/// Applies when all of `when` hold. Without a text TypeScript throws.
+/// Applies when all of `when` hold. Without a text TypeScript throws `error`.
+@derive(Eq)
 pub struct Case {
     pub when: Vec<Test> = [],
     pub text: Option<str> = .None,
     /// The API behind a URL.
     pub wire: gateway.types.Wire = .OpenAi,
+    pub error: str = "",
+    /// Whether the error blames a setting of the key (`ProviderConfigError`).
+    pub blames_setting: bool = false,
 }
 
 /// How to reach one mapping. In each list the first case that applies counts.
+@derive(Eq)
 pub struct Plan {
     pub hosts: Vec<Case>,
     pub urls: Vec<Case>,
@@ -77,6 +83,10 @@ pub struct Plan {
     pub models: Option<Vec<Case>> = .None,
     /// Header lines, each after its `\r\n`.
     pub headers: Vec<Case>,
+    /// By setting, what TypeScript throws when its value has another shape than it must have.
+    pub misshapen: Vec<(str, Case)> = [],
+    /// Whether an organization's base URL that already names `/chat/completions` is called as it is.
+    pub takes_whole_urls: bool = false,
     pub client_request_id_header: Option<str> = .None,
     /// Where an organization's own key runs, when that is not the mapping's `inference_location`.
     pub own_inference_location: Option<str> = .None,
@@ -107,6 +117,8 @@ pub struct Access {
     /// Whether the key is a service account that buys the token sent.
     pub service_account: bool,
     pub zones: Option<Zones> = .None,
+    /// Whether only credentials of the default region carry a processing tier.
+    pub binds_tiers: bool = false,
 }
 
 /// One attempt's destination.
@@ -122,12 +134,35 @@ pub struct Endpoint {
     pub headers: str,
     /// The header for the attempt's own id. Only with one is the provider's `x-request-id` logged.
     pub client_request_id_header: Option<str>,
+    /// Whether `headers` hold characters outside ASCII, which are sent as Latin-1.
+    pub is_wide: bool = false,
+    /// Set when nothing can be sent there.
+    pub fault: Option<Fault> = .None,
     /// The model name in the body.
     pub model: str,
     /// An organization named the host, so its address has to be checked before connecting.
     pub guarded: bool,
     /// The base URL at which TypeScript first asks for the project of this API key.
     pub projectless: Option<str>,
+}
+
+/// What `fetch` throws before it connects to anybody.
+@derive(Eq, Show)
+pub struct Fault {
+    pub text: str = "fetch failed",
+    /// The error behind it, as Node.js logs that.
+    pub why: Option<str> = .None,
+}
+
+/// There is no address: TypeScript throws `message`.
+@derive(Eq, Show)
+pub struct Astray {
+    pub message: str = "",
+    pub blames_setting: bool = false,
+    /// Instead of that, the settings ask for another API than the mapping's.
+    pub is_elsewhere: bool = false,
+    /// Instead of that, the address is outside the EU, where this gateway may not send anything (`EuResidencyError`).
+    pub is_abroad: bool = false,
 }
 
 /// What a case's tests and placeholders are answered from.
@@ -139,34 +174,53 @@ priv struct Lookup {
     environment: view gateway.credentials.Environment,
 }
 
-/// `None` when TypeScript would throw, when the settings ask for another API than the mapping's, or when
-/// the URL holds something a URL parser rewrites. TypeScript serves those requests.
+/// Where a request goes with `credential`.
 pub fn resolve(
     mapping: gateway.types.Mapping,
     access: Access,
     credential: gateway.credentials.Credential,
     environment: gateway.credentials.Environment,
     streaming: bool,
-) -> Option<Endpoint> {
-    let .Some(plan) = mapping.endpoint else { return .None }
+) -> Endpoint fails { Astray } {
+    let .Some(plan) = mapping.endpoint else { fail Astray {} }
     let with = Lookup { mapping, access, credential, environment }
     let brings_base = credential.base_url is .Some(_) || gateway.credentials.entry(credential.config, "baseUrl") is .Some(_)
     for setting in access.settings {
-        if setting.is_checked && !brings_base && picks_host(plan, setting.name) && look_up(setting.name, with) is .Some(value) && !fits(value, setting.shape) { return .None }
+        if setting.is_checked && !brings_base && picks_host(plan, setting.name) && look_up(setting.name, with) is .Some(value) && !fits(value, setting.shape) {
+            fail misshapen(plan, setting.name, value)
+        }
     }
-    let .Some(host) = first(plan.hosts, with, "") else { return .None }
-    let reaches: Option<str> = if streaming && plan.streams is .Some(streams) { reached(streams, with, host) } else { reached(plan.urls, with, host) }
-    let .Some(url) = reaches else { return .None }
-    let .Some(headers) = first(plan.headers, with, host) else { return .None }
-    if !headers.is_empty() && !fits_header(credential.sent()) { return .None }
+    let host = fill(plan, chosen(plan.hosts, with)?, with, "")?
+    let whole: Option<str> = if plan.takes_whole_urls && credential.base_url is .Some(given) && !given.is_empty() && is_chat_url(given)? { .Some(given.clone()) } else { .None }
+    let url: str = if whole is .Some(given) {
+        given.clone()
+    } else {
+        let case = chosen(if streaming && plan.streams is .Some(streams) { streams } else { plan.urls }, with)?
+        if case.text is .Some(_) && case.wire != mapping.wire { fail Astray { is_elsewhere: true } }
+        fill(plan, case, with, host)?
+    }
+    let lines = chosen(plan.headers, with)?
+    let secret = credential.sent()
+    let is_plain = fits_header(secret)
+    let odd = if is_plain { Odd {} } else { odd_headers(lines.text ?? "", secret) }
+    let headers = if is_plain { fill(plan, lines, with, host)? } else { odd.lines.clone() }
     let model = mapping.external_id.clone()
-    if plan.models is .Some(models) {
-        let .Some(renamed) = first(models, with, host) else { return .None }
-        model = renamed
+    if plan.models is .Some(models) { model = fill(plan, chosen(models, with)?, with, host)? }
+    let target = target_of(url)
+    let fault = if odd.unspeakable is .Some(_) {
+        odd.unspeakable.clone()
+    } else if target.fault is .Some(_) && (target.is_nowhere || odd.broken is .None) {
+        target.fault.clone()
+    } else if odd.broken is .Some(_) {
+        odd.broken.clone()
+    } else {
+        odd.late.clone()
     }
-    let .Some(target) = split_url(url) else { return .None }
-    Option.Some(Endpoint {
-        projectless: if url.contains("/v1/publishers/google/models/") && !is_regional(target.host) { .Some(host) } else { .None },
+    let asks_project = access.settings.any { setting => setting.from.any { source => source.place is .Found } }
+    Endpoint {
+        projectless: if asks_project && !target.is_nowhere && url.contains("/v1/publishers/google/models/") && !is_regional(target.host) { .Some(host) } else { .None },
+        is_wide: !is_plain,
+        fault,
         secure: target.secure,
         host: target.host.clone(),
         port: target.port,
@@ -175,8 +229,20 @@ pub fn resolve(
         headers,
         client_request_id_header: plan.client_request_id_header.clone(),
         model,
-        guarded: credential.kind is .Own && credential.base_url.is_some(),
-    })
+        guarded: credential.kind is .Own && !(credential.base_url ?? "").is_empty(),
+    }
+}
+
+/// `isChatCompletionsUrl`.
+priv fn is_chat_url(url: str) -> bool fails { Astray } {
+    let path: str = if split_url(url) is .Some(plain) {
+        plain.path[..std.text.find_byte_in(plain.path, 0, plain.path.len(), '?')].clone()
+    } else if gateway.url.parse(url) is .Some(found) {
+        found.path.clone()
+    } else {
+        fail Astray { message: "Invalid URL" }
+    }
+    path.ends_with("/chat/completions") || path.ends_with("/chat/completions/")
 }
 
 /// `getLogInferenceLocation`, for the log row.
@@ -185,23 +251,17 @@ pub fn inference_location(mapping: gateway.types.Mapping, own_key: bool) -> Opti
     if mapping.inference_location is .Some(place) { .Some(place) } else { .None }
 }
 
-/// The URL when it leads to the API the mapping's body is written for.
-priv fn reached(cases: Vec<Case>, with: Lookup, host: str) -> Option<str> {
-    let .Some(at) = find(cases, with) else { return .None }
-    if cases[at].wire != with.mapping.wire { return .None }
-    fill(cases[at], with, host)
+/// The first case that applies.
+priv fn chosen(cases: Vec<Case>, with: Lookup) -> Case fails { Astray } {
+    for case in cases { if holds(case.when, with) { return case.clone() } }
+    fail Astray {}
 }
 
-priv fn first(cases: Vec<Case>, with: Lookup, host: str) -> Option<str> {
-    let .Some(at) = find(cases, with) else { return .None }
-    fill(cases[at], with, host)
-}
-
-priv fn find(cases: Vec<Case>, with: Lookup) -> Option<u64> {
-    for i in 0..cases.len() {
-        if holds(cases[i].when, with) { return .Some(i) }
+priv fn misshapen(plan: Plan, name: str, value: str) -> Astray {
+    for (setting, case) in plan.misshapen {
+        if setting == name { return Astray { message: case.error.replace("{$name}", value), blames_setting: case.blames_setting } }
     }
-    .None
+    Astray {}
 }
 
 priv fn holds(tests: Vec<Test>, with: Lookup) -> bool {
@@ -217,10 +277,9 @@ priv fn holds(tests: Vec<Test>, with: Lookup) -> bool {
     true
 }
 
-/// Replaces `{name}` by the setting's value and `{%name}` by its percent-encoded form. `None` when a
-/// setting is missing or misshapen.
-priv fn fill(case: Case, with: Lookup, host: str) -> Option<str> {
-    let .Some(text) = case.text else { return .None }
+/// Replaces `{name}` by the setting's value and `{%name}` by its percent-encoded form.
+priv fn fill(plan: Plan, case: Case, with: Lookup, host: str) -> str fails { Astray } {
+    let .Some(text) = case.text else { fail Astray { message: case.error.clone(), blames_setting: case.blames_setting } }
     let out = std.bytes.Bytes.with_capacity(text.len() + 64)
     let src: [u8] = text
     let at: u64 = 0
@@ -229,7 +288,7 @@ priv fn fill(case: Case, with: Lookup, host: str) -> Option<str> {
         out.push_bytes(src[at..open])
         if open == src.len() { break }
         let close = std.text.find_byte_in(text, open, text.len(), '}')
-        if close == src.len() { return .None }
+        if close == src.len() { fail Astray {} }
         let encoded = src[open + 1] == '%'
         let name: view str = text[(if encoded { open + 2 } else { open + 1 })..close]
         if name == "host" {
@@ -239,13 +298,57 @@ priv fn fill(case: Case, with: Lookup, host: str) -> Option<str> {
         } else if name == "access" {
             out.push_str(with.credential.sent())
         } else {
-            let .Some(value) = look_up(name, with) else { return .None }
-            if !fits(value, shape_of(name, with)) { return .None }
+            let .Some(value) = look_up(name, with) else { fail Astray {} }
+            if !fits(value, shape_of(name, with)) { fail misshapen(plan, name, value) }
             if encoded { push_encoded(mut out, value) } else { out.push_str(value) }
         }
         at = close + 1
     }
-    (try out.into_str()).ok()
+    out.into_str_lossy()
+}
+
+/// Header lines with a secret that is no plain text, as `fetch` sends them.
+priv struct Odd {
+    lines: str = "",
+    /// What is thrown before `fetch` looks at the URL, after it has, and when the request is about to be sent.
+    unspeakable: Option<Fault> = .None,
+    broken: Option<Fault> = .None,
+    late: Option<Fault> = .None,
+}
+
+priv fn odd_headers(text: str, secret: str) -> Odd {
+    let odd = Odd {}
+    for line in text.split("\r\n") {
+        let colon = std.text.find_byte_in(line, 0, line.len(), ':')
+        if colon + 2 > line.len() { continue }
+        let name: view str = line[..colon]
+        let value: str = line[colon + 2..].clone().replace("{access}", secret)
+        let units: u64 = 0
+        for scalar in value.chars() {
+            let code = scalar.to_u64()
+            if code > 255 {
+                let unit = if code > 0xFFFF { 0xD800 + ((code - 0x10000) >> 10) } else { code }
+                odd.unspeakable = .Some(Fault { text: "Cannot convert argument to a ByteString because the character at index $units has a value of $unit which is greater than 255." })
+                return odd
+            }
+            units += 1
+        }
+        let bytes: [u8] = value
+        let from: u64 = 0
+        let to = bytes.len()
+        while from < to && is_one_of(bytes[from], b" \t\r\n") { from += 1 }
+        while to > from && is_one_of(bytes[to - 1], b" \t\r\n") { to -= 1 }
+        let kept: str = value[from..to].clone()
+        for b in bytes[from..to] {
+            if b == 0 || b == '\r' || b == '\n' {
+                odd.broken = .Some(Fault { text: "Headers.append: \"$kept\" is an invalid header value." })
+                return odd
+            }
+            if (b < ' ' && b != '\t') || b == 127 { odd.late = .Some(Fault { why: .Some("InvalidArgumentError: invalid $name header (code: UND_ERR_INVALID_ARG)") }) }
+        }
+        odd.lines = "${odd.lines}\r\n$name: $kept"
+    }
+    odd
 }
 
 /// Whether the host depends on a setting. That of a mapping with a region of its own does not.
@@ -326,7 +429,7 @@ priv fn is_alnum(b: u8) -> bool { (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z
 priv fn fits_header(value: str) -> bool { all(value, { b => b > ' ' && b < 127 }) }
 
 /// `encodeURIComponent`.
-priv fn push_encoded(mut out: std.bytes.Bytes, value: str) {
+pub fn push_encoded(mut out: std.bytes.Bytes, value: str) {
     let bytes: [u8] = value
     for b in bytes {
         if is_alnum(b) || is_one_of(b, "-_.!~*'()") {
@@ -347,11 +450,38 @@ priv fn is_regional(host: str) -> bool {
 }
 
 priv struct Target {
-    secure: bool,
-    host: str,
-    port: u16,
-    authority: str,
-    path: str,
+    secure: bool = false,
+    host: str = "",
+    port: u16 = 0,
+    authority: str = "",
+    path: str = "",
+    /// What is wrong with it, and whether it names no place at all.
+    fault: Option<Fault> = .None,
+    is_nowhere: bool = false,
+}
+
+/// Takes any URL apart.
+priv fn target_of(url: str) -> Target {
+    let target = Target {}
+    if split_url(url) is .Some(plain) {
+        target = plain
+    } else {
+        let .Some(found) = gateway.url.parse(url) else {
+            return Target { fault: .Some(Fault { text: "Failed to parse URL from $url", why: .Some("TypeError: Invalid URL (code: ERR_INVALID_URL)") }), is_nowhere: true }
+        }
+        if !found.username.is_empty() || !found.password.is_empty() {
+            return Target { fault: .Some(Fault { text: "Request cannot be constructed from a URL that includes credentials: $url" }), is_nowhere: true }
+        }
+        target.secure = found.scheme == "https"
+        if !target.secure && found.scheme != "http" { return Target { fault: .Some(Fault { why: .Some("Error: unknown scheme") }) } }
+        let host = found.hostname()
+        target.host = if host.starts_with("[") && host.ends_with("]") { host[1..host.len() - 1].clone() } else { host }
+        target.port = (found.port ?? (if target.secure { 443 } else { 80 })).to_u16()
+        target.authority = found.host_and_port()
+        target.path = if found.query is .Some(query) && !query.is_empty() { "${found.path}?$query" } else { found.path.clone() }
+    }
+    if gateway.failure.is_bad_port(target.port) { target.fault = .Some(Fault { why: .Some("Error: bad port") }) }
+    target
 }
 
 /// Takes a URL apart that a URL parser would leave as it is, but for the case of the host and a default
@@ -415,9 +545,21 @@ pub fn parse_plan(node: std.json.DocNode) -> Plan fails { gateway.catalogue.Inva
         streams: if node.get("streams").is_some() { .Some(parse_cases(node, "streams")?) } else { .None },
         models: if node.get("models").is_some() { .Some(parse_cases(node, "models")?) } else { .None },
         headers: parse_cases(node, "headers")?,
+        misshapen: parse_misshapen(node)?,
+        takes_whole_urls: node.get("takesWholeUrls").is_some(),
         client_request_id_header: gateway.catalogue.optional_text(node, "clientRequestIdHeader")?,
         own_inference_location: gateway.catalogue.optional_text(node, "ownInferenceLocation")?,
     }
+}
+
+priv fn parse_misshapen(node: std.json.DocNode) -> Vec<(str, Case)> fails { gateway.catalogue.Invalid } {
+    let found: Vec<(str, Case)> = []
+    let .Some(list) = node.get("misshapen") else { return found }
+    let fields = list.fields()
+    while fields.next(list) is .Some(field) {
+        found.push((field.key_str(), Case { error: gateway.catalogue.text(field.value, "error")?, blames_setting: field.value.get("isSetting").is_some() }))
+    }
+    found
 }
 
 priv fn parse_cases(node: std.json.DocNode, field: str) -> Vec<Case> fails { gateway.catalogue.Invalid } {
@@ -433,6 +575,8 @@ priv fn parse_cases(node: std.json.DocNode, field: str) -> Vec<Case> fails { gat
             when,
             text: gateway.catalogue.optional_text(item, "text")?,
             wire: if item.get("wire").is_some() { gateway.catalogue.parse_wire(gateway.catalogue.text(item, "wire")?)? } else { .OpenAi },
+            error: gateway.catalogue.optional_text(item, "error")? ?? "",
+            blames_setting: item.get("isSetting").is_some(),
         })
     }
     cases
@@ -474,6 +618,7 @@ pub fn parse_access(node: std.json.DocNode) -> Access fails { gateway.catalogue.
         settings,
         service_account: gateway.catalogue.flag(node, "serviceAccount")?,
         zones: if node.get("region") is .Some(zones) { .Some(parse_zones(zones)?) } else { .None },
+        binds_tiers: node.get("bindsTiers") is .Some(_),
     }
 }
 

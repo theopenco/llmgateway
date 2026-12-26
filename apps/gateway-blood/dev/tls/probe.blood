@@ -1,0 +1,89 @@
+/// Speaks to one server over gateway.tls_client, for dev/tls/check.mjs.
+///   probe <address> <port> <name> <authorities.pem | system> <seed as hex> <hybrids | any> [seconds since 1970]
+/// Sends what is on standard input, writes what comes back to standard output, and then one line of JSON to standard error:
+/// how it ended, and all bytes the server has sent if `record` follows.
+namespace probe
+
+priv fn digit(d: u8) -> u8 { if d >= 'a' { d - 'a' + 10 } else { d - '0' } }
+
+priv struct Broken { what: str }
+
+pub fn main() fails { std.sys.IoError, std.Malformed, Broken } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() < 6 { fail Broken { what: "too few arguments" } }
+        let port = std.num.parse_u64(args[1]) ?? 0
+        let pem = if args[3] == "system" { "" } else { std.sys.Fs.read_text(args[3])? }
+        let found: Option<tls.TrustStore> = try { if pem.is_empty() { tls.TrustStore.system()? } else { tls.TrustStore.from_pem(std.bytes.of_str(pem))? } }
+        let .Some(store) = found else { fail Broken { what: "no authorities" } }
+        let seed: [u8; 32] = [0; 32]
+        for i in 0..32 { seed[i] = (digit(args[4].byte(2 * i)) << 4) | digit(args[4].byte(2 * i + 1)) }
+        let name: tls.ServerName = tls.ServerName.parse(args[2]) catch { _ => fail Broken { what: "bad name" } }
+        let now = if args.len() > 6 && args[6] != "now" { std.time.Timestamp { ns: (std.num.parse_u64(args[6]) ?? 0).to_i64() * 1_000_000_000 } } else { std.sys.Clock.wall() }
+        let records = args.len() > 7
+        let request = std.sys.Stdio.read_all_bytes(std.u64.MAX)?
+        let addr = std.sys.SocketAddr.parse("${args[0]}:$port") catch { _ => fail Broken { what: "bad address" } }
+        let fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 8, nsec: 0 }))?
+        let c = gateway.tls_client.Conn.new(name, seed, now, args[5] == "hybrids")
+        let heard = std.bytes.Bytes.new()
+        let began = std.sys.Clock.now()
+        let took_us: u64 = 0
+        let is_open = false
+        let end: str = ""
+        let plain = std.bytes.Bytes.new()
+        while end.is_empty() {
+            if c.tx.len() > 0 {
+                std.sys.Net.send(fd, c.tx) catch { _ => end = "cannot send" }
+                c.tx.clear()
+            }
+            let mark = c.rx.len()
+            let n = std.sys.Net.recv_upto(fd, mut c.rx, 65_536) catch { _ => 0 }
+            if n == 0 {
+                if end.is_empty() { end = "cut" }
+                break
+            }
+            if records { heard.push_bytes(c.rx.view_range(mark, mark + n)) }
+            if !is_open {
+                match c.step(store) {
+                    .More => continue,
+                    .Stopped(fault) => {
+                        end = says(fault)
+                        std.sys.Net.send(fd, c.tx) ?? ()
+                        break
+                    },
+                    .Open => {
+                        is_open = true
+                        took_us = (std.sys.Clock.now() - began) / 1_000
+                        if request.len() == 0 {
+                            end = "open"
+                            c.goodbye()
+                            std.sys.Net.send(fd, c.tx) ?? ()
+                            break
+                        }
+                        let _ = c.seal(request)
+                    },
+                }
+            }
+            match c.open(mut plain) {
+                .More => {},
+                .Ended => end = "ended",
+                .Stopped(fault) => {
+                    end = says(fault)
+                    std.sys.Net.send(fd, c.tx) ?? ()
+                },
+            }
+        }
+        std.sys.Net.close_quiet(move fd)
+        std.sys.Stdio.write_out(plain)?
+        std.sys.Stdio.eprintln("{\"open\":$is_open,\"end\":\"$end\",\"us\":$took_us,\"heard\":\"${std.text.to_hex(heard.into_vec())}\"}")
+    }
+}
+
+priv fn says(fault: gateway.tls_client.Fault) -> str {
+    match fault {
+        .Told(alert) => "told $alert",
+        .Distrusted(why) => "distrusted $why",
+        .Broken(alert) => "broken $alert",
+        .Foreign => "foreign",
+    }
+}

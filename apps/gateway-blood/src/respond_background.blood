@@ -1,0 +1,420 @@
+/// Responses that run while nobody waits for them. Mirrors `responses/background.ts` and the half of `tools/billed-usage.ts` that waits.
+///
+/// A run is three jobs: [[begin]] asks the chat, one thread watches the chats of all runs together ([[watch]]), and [[end]]
+/// takes up the answer and stores it. So a run costs no thread while a model works on it.
+namespace gateway.respond_background
+
+/// How often a run looks whether another process has cancelled it.
+priv const CANCEL_POLL_NS: u64 = 2_000_000_000
+
+priv const BEAT_NS: u64 = 30_000_000_000
+
+/// How long the signs of life of all runs may keep the watching thread.
+priv const MARKS_MS: u64 = 2_000
+
+/// How often the end of a run is written before it is given up, and what lies between two tries.
+priv const TRIES: u64 = 3
+priv const RETRY_MS: u64 = 500
+
+/// How long a run waits for a log row that is written after the answer.
+priv const LATE_ROW_MS: u64 = 30_000
+
+/// Why a run was stopped.
+@derive(Copy, Eq)
+pub enum Reason {
+    Cancelled,
+    Deadline,
+    /// The process ends.
+    Interrupted,
+}
+
+priv fn Reason.failure(r: Reason) -> gateway.respond_state.Failure {
+    match r {
+        .Deadline => .TimedOut,
+        .Interrupted => .Interrupted,
+        .Cancelled => .Failed,
+    }
+}
+
+/// A response that runs in the background.
+pub struct Run {
+    pub id: str,
+    pub project_id: str,
+    pub model: str,
+    /// When it was queued. Its time counts from here.
+    pub queued_ms: i64,
+    pub headers: Vec<gateway.desk.Header>,
+    pub body: std.bytes.Bytes,
+    /// The request, for what the response repeats of it.
+    pub req: gateway.value.Value,
+    pub registry: gateway.respond_tools.Registry,
+    /// What was stored when it was queued.
+    pub queued: gateway.respond_state.Stored,
+    pub turn: Option<gateway.respond_talk.Turn> = .None,
+    /// What it claims its end with, once it has begun.
+    claim: str = "",
+}
+
+/// A run whose chat has not answered yet.
+priv struct Waiting {
+    run: Run,
+    asked: gateway.desk.Asked,
+    until_ns: u64,
+    poll_ns: u64,
+    beat_ns: u64,
+}
+
+/// The runs of this process.
+pub struct Board {
+    /// Every run that has not ended, and why it should.
+    runs: Map<str, Option<Reason>> = Map.new<str, Option<Reason>>(),
+    waiting: Vec<Waiting> = [],
+    /// The seat of the thread that watches.
+    watcher: Option<u64> = .None,
+}
+
+priv fn key_of(project_id: str, id: str) -> str { "$project_id:$id" }
+
+/// Leaves a queued response to other threads.
+pub fn start(d: gateway.desk.Desk, move run: Run) {
+    let key = key_of(run.project_id, run.id)
+    d.world.runs.with { mut b => b.runs.insert(key, .None) }
+    gateway.desk.later(d, .ResponseStart(run))
+}
+
+/// Cancels a response that has not ended, here or in another process. False when its end was claimed before.
+pub fn cancel(mut d: gateway.desk.Desk, project_id: str, id: str) -> bool needs { gateway.desk.Host } fails { gateway.respond_storage.Lost } {
+    if !gateway.respond_state.claim_cancelled(mut d, project_id, id)? { return false }
+    stop(d.world, key_of(project_id, id), .Cancelled)
+    true
+}
+
+/// Tells a run to stop. The first reason counts.
+priv fn stop(w: gateway.desk.World, key: str, reason: Reason) {
+    let watcher = w.runs.with { mut b =>
+        if b.runs.lookup(key) is .Some(.None) { b.runs.insert(key.clone(), .Some(reason)) }
+        b.watcher
+    }
+    if watcher is .Some(seat) { w.boxes[w.cfg.reactors + seat].ring() }
+}
+
+priv fn why_stopped(w: gateway.desk.World, key: str) -> Option<Reason> { w.runs.with { mut b => b.runs.lookup(key) ?? .None } }
+
+priv fn until_of(d: gateway.desk.Desk, run: Run) -> u64 needs { gateway.desk.Host } {
+    let left = run.queued_ms + d.cfg.whole_timeout_ms.to_i64() - gateway.desk.now_ms(d)
+    std.sys.Clock.now() + std.num.max(left, 0i64).to_u64() * 1_000_000
+}
+
+// ---------------------------------------------------------------------------
+// The first job
+// ---------------------------------------------------------------------------
+
+/// Marks a run as started and asks its chat, unless it was cancelled before.
+pub fn begin(mut d: gateway.desk.Desk, move run: Run) needs { gateway.desk.Host } {
+    run.claim = "finished:${gateway.ids.uuid(mut d.entropy)}"
+    let began = try { mark(mut d, run)? }
+    if began is .Ok(false) {
+        store_usage(mut d, run, gateway.respond_usage.zero())
+        leave(mut d, run)
+        return
+    }
+    let key = key_of(run.project_id, run.id)
+    let reason = why_stopped(d.world, key)
+    if reason is .None && until_of(d, run) <= std.sys.Clock.now() { reason = .Some(.Deadline) }
+    let has_failed = began is .Err(_)
+    if began is .Err(lost) { gateway.desk.tell(d, gateway.journal.error("Failed to start background response").text("responseId", run.id).fault("error", lost.what)) }
+    if has_failed || reason is .Some(_) {
+        // Nothing was sent, so nothing was billed.
+        store_usage(mut d, run, gateway.respond_usage.zero())
+        let failure: gateway.respond_state.Failure = if !has_failed && reason is .Some(why) { why.failure() } else { .Failed }
+        finish(mut d, mut run, failed(run, failure.error()), gateway.respond_usage.zero())
+        leave(mut d, run)
+        return
+    }
+    gateway.desk.watch_row(d.world, run.id)
+    let inner = gateway.desk.Inner { origin: "responses", is_detached: true, log_id: .Some(run.id.clone()) }
+    let asked: gateway.desk.Asked = gateway.desk.ask_chat(mut d, std.mem.take(mut run.headers), std.mem.take(mut run.body), inner) catch {
+        gateway.desk.Failed { .. } => {
+            settle(mut d, mut run, .None, .None)
+            return
+        },
+    }
+    let now = std.sys.Clock.now()
+    let next = Waiting { until_ns: until_of(d, run), poll_ns: now + CANCEL_POLL_NS, beat_ns: now + BEAT_NS, run, asked }
+    let seat = d.seat
+    d.world.begin()
+    let other = d.world.runs.with { mut b =>
+        b.waiting.push(next)
+        let other = b.watcher
+        if other is .None { b.watcher = .Some(seat) }
+        other
+    }
+    if other is .Some(at) { d.world.boxes[d.world.cfg.reactors + at].ring() } else { watch(mut d) }
+}
+
+/// Writes the first sign of life, then looks for a cancel. One that comes later is one of a run in progress. False when the run is not wanted any more.
+priv fn mark(mut d: gateway.desk.Desk, run: Run) -> bool needs { gateway.desk.Host } fails { gateway.respond_storage.Lost } {
+    gateway.respond_state.beat(mut d, run.project_id, run.id)?
+    gateway.respond_state.outcome(mut d, run.project_id, run.id)? is .None
+}
+
+// ---------------------------------------------------------------------------
+// The thread that watches
+// ---------------------------------------------------------------------------
+
+/// Takes over the runs of a thread that a trap has ended.
+pub fn take_over(w: gateway.desk.World, seat: u64) {
+    let is_left = w.runs.with { mut b =>
+        let was_mine = if b.watcher is .Some(at) { at == seat } else { false }
+        if was_mine { b.watcher = .None }
+        was_mine && b.waiting.len() > 0
+    }
+    if is_left {
+        w.begin()
+        let _ = w.later.send(.ResponseWatch)
+    }
+}
+
+/// Watches the runs somebody has left.
+pub fn watch_left(mut d: gateway.desk.Desk) needs { gateway.desk.Host } {
+    let seat = d.seat
+    let is_mine = d.world.runs.with { mut b =>
+        let is_free = b.watcher is .None
+        if is_free { b.watcher = .Some(seat) }
+        is_free
+    }
+    if is_mine { watch(mut d) }
+}
+
+/// Watches all chats of runs until there are none: for their answers, their time, cancels and the end of the process.
+priv fn watch(mut d: gateway.desk.Desk) needs { gateway.desk.Host } {
+    loop {
+        let is_over = d.world.is_stopping() && std.sys.Clock.now().saturating_sub(d.world.stopped_ns()) >= d.cfg.shutdown_grace_ms * 1_000_000
+        send_marks(mut d)
+        let now = std.sys.Clock.now()
+        let due: u64 = now + 1_000_000_000
+        let over: Vec<(Waiting, Option<Reason>)> = []
+        let sockets: Vec<i32> = []
+        let is_done = d.world.runs.with { mut b =>
+            let at: u64 = 0
+            while at < b.waiting.len() {
+                let key = key_of(b.waiting[at].run.project_id, b.waiting[at].run.id)
+                let reason = b.runs.lookup(key) ?? .None
+                if reason is .None && is_over { reason = .Some(.Interrupted) }
+                if reason is .None && now >= b.waiting[at].until_ns { reason = .Some(.Deadline) }
+                if reason is .Some(_) {
+                    if (try b.waiting.swap_remove(at)) is .Ok(one) { over.push((one, reason)) }
+                    continue
+                }
+                due = std.num.min(due, std.num.min(b.waiting[at].until_ns, std.num.min(b.waiting[at].poll_ns, b.waiting[at].beat_ns)))
+                sockets.push(b.waiting[at].asked.fd())
+                at += 1
+            }
+            if b.waiting.len() == 0 { b.watcher = .None }
+            b.waiting.len() == 0
+        }
+        for one in move over {
+            let (waiting, reason) = move one
+            hand_on(d, waiting, reason)
+        }
+        if is_done { return }
+        let ready = gateway.desk.wait_for_any(mut d, sockets, due)
+        for fd in ready {
+            let taken: Option<Waiting> = d.world.runs.with { mut b =>
+                if b.waiting.find_index({ one => one.asked.fd() == fd }) is .Some(at) { (try b.waiting.swap_remove(at)).ok() } else { .None }
+            }
+            if move taken is .Some(waiting) { hand_on(d, waiting, .None) }
+        }
+    }
+}
+
+/// Leaves the end of a run to another thread.
+priv fn hand_on(d: gateway.desk.Desk, move waiting: Waiting, reason: Option<Reason>) needs { gateway.desk.Host } {
+    let Waiting { run, asked, .. } = move waiting
+    let answer: Option<gateway.desk.Asked> = .Some(asked)
+    if reason is .Some(_) && answer is .Some(left) {
+        gateway.desk.give_up(left)
+        answer = .None
+    }
+    gateway.desk.later(d, .ResponseEnd { run, answer, reason })
+    d.world.end()
+}
+
+/// Writes the signs of life that are due and asks for cancels, for all runs at once.
+priv fn send_marks(mut d: gateway.desk.Desk) needs { gateway.desk.Host } {
+    let now = std.sys.Clock.now()
+    let polls: Vec<(str, str, str)> = []
+    let beats: Vec<(str, str)> = []
+    d.world.runs.with { mut b =>
+        for one in mut b.waiting {
+            if now >= one.poll_ns {
+                one.poll_ns = now + CANCEL_POLL_NS
+                polls.push((one.run.project_id.clone(), one.run.id.clone(), one.run.claim.clone()))
+            }
+            if now >= one.beat_ns {
+                one.beat_ns = now + BEAT_NS
+                beats.push((one.run.project_id.clone(), one.run.id.clone()))
+            }
+        }
+    }
+    if polls.is_empty() && beats.is_empty() { return }
+    let commands: Vec<Vec<str>> = []
+    for poll in polls { commands.push(gateway.respond_state.outcome_command(poll.0, poll.1)) }
+    let now_ms = gateway.desk.now_ms(d)
+    for beat in beats { commands.push(gateway.respond_state.beat_command(beat.0, beat.1, now_ms)) }
+    let replies: Vec<gateway.desk.Reply> = gateway.desk.storage_batch_within(mut d, commands, MARKS_MS) catch {
+        gateway.desk.Unavailable {} => {
+            let why = "the storage Redis is away"
+            for beat in beats { gateway.desk.tell(d, gateway.journal.warn("Failed to write background response heartbeat").text("responseId", beat.1).fault("error", why)) }
+            for poll in polls { gateway.desk.tell(d, gateway.journal.warn("Failed to check background response cancel").text("responseId", poll.1).fault("error", why)) }
+            return
+        },
+    }
+    for at in 0..polls.len() {
+        let held: Option<str> = if replies.get_view(at) is .Some(reply) { reply.text() } else { .None }
+        if held is .Some(claim) && claim != polls[at].2 { stop(d.world, key_of(polls[at].0, polls[at].1), .Cancelled) }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The last job
+// ---------------------------------------------------------------------------
+
+/// Takes up the answer of a run, or stores why there is none.
+pub fn end(mut d: gateway.desk.Desk, move run: Run, move answer: Option<gateway.desk.Asked>, reason: Option<Reason>) needs { gateway.desk.Host } { settle(mut d, mut run, move answer, reason) }
+
+/// The chat has answered with an error, which the response repeats.
+priv struct Refused {
+    error: gateway.value.Value,
+}
+
+priv fn settle(mut d: gateway.desk.Desk, mut run: Run, move answer: Option<gateway.desk.Asked>, reason: Option<Reason>) needs { gateway.desk.Host } {
+    let outcome: gateway.respond_state.Stored = failed(run, (if reason is .Some(why) { why.failure() } else { gateway.respond_state.Failure.Failed }).error())
+    let usage: Option<gateway.value.Value> = .None
+    let has_answer = false
+    if move answer is .Some(asked) {
+        outcome = try {
+            let done = execute(mut d, run, move asked)?
+            has_answer = true
+            done
+        } catch {
+            Refused { error } => failed(run, error),
+            _ => {
+                gateway.desk.tell(d, gateway.journal.error("Background response failed").text("responseId", run.id).fault("error", "the chat broke off or has an answer of no known form"))
+                // An answer that breaks off while the process stops was cut by it.
+                if d.world.is_stopping() { failed(run, gateway.respond_state.Failure.Interrupted.error()) } else { outcome }
+            },
+        }
+    }
+    if has_answer && gateway.value.get(outcome.usage, "cost") is .Some(.Number(_)) { usage = .Some(outcome.usage.clone()) } else {
+        usage = match gateway.desk.row_of(mut d, run.id, LATE_ROW_MS) {
+            .Row(row) => .Some(gateway.respond_usage.from_log_row(row)),
+            _ if has_answer => if gateway.value.is_nullish(outcome.usage) { .None } else { .Some(outcome.usage.clone()) },
+            .Unknown => {
+                gateway.desk.tell(d, gateway.journal.error("Background response billed usage is unknown").text("responseId", run.id).text("reason", "its log row was still being written"))
+                .None
+            },
+            .Nothing => .Some(gateway.respond_usage.zero()),
+        }
+    }
+    gateway.desk.unwatch_row(d.world, run.id)
+    if usage is .Some(known) { store_usage(mut d, run, known) }
+    finish(mut d, mut run, outcome, if usage is .Some(known) { known.clone() } else { .Undefined })
+    leave(mut d, run)
+}
+
+/// Reads the answer of the chat and makes the response of it that is stored.
+priv fn execute(mut d: gateway.desk.Desk, run: Run, move asked: gateway.desk.Asked) -> gateway.respond_state.Stored
+    needs { gateway.desk.Host }
+    fails { Refused, gateway.desk.Failed, gateway.desk.Left, gateway.respond_answer.Thrown, std.json.Bad }
+{
+    let res = gateway.desk.take_answer(mut d, move asked)?
+    let body = gateway.desk.bytes(mut d, mut res)?
+    if !res.ok() { fail Refused { error: chat_error(body, res.status) } }
+    let chat = gateway.value.parse(body)?
+    let response = gateway.respond_answer.response(chat, run.model, run.id, run.req, run.registry, gateway.desk.now_ms(d) / 1_000, mut d.entropy)?
+    gateway.respond_state.of_response(response, run.queued.input, gateway.respond_state.list_at(response, "output"), run.req)
+}
+
+/// The `error` of a chat that was refused, as the response has it.
+pub fn chat_error(body: [u8], status: u16) -> gateway.value.Value {
+    let code = "server_error"
+    let message = "Request failed with status $status"
+    let parsed = try gateway.value.parse(body)
+    if parsed is .Ok(value) && gateway.value.get(value, "error") is .Some(error) {
+        if gateway.value.text_at(error, "code") is .Some(text) { code = text.to_owned() }
+        if gateway.value.text_at(error, "message") is .Some(text) { message = text.to_owned() }
+    }
+    gateway.respond_state.error_of(code, message)
+}
+
+/// The failed response that is stored for an error.
+priv fn failed(run: Run, move error: gateway.value.Value) -> gateway.respond_state.Stored {
+    let stored = run.queued.clone()
+    stored.status = "failed"
+    if stored.response is .Object(fields) {
+        let changed = fields.clone()
+        gateway.value.set(mut changed, "status", .Text("failed"))
+        gateway.value.set(mut changed, "error", error.clone())
+        stored.response = .Object(move changed)
+    }
+    stored.error = error
+    stored
+}
+
+/// Whether something that failed `tries` times is tried again, after half a second or a whole one.
+priv fn tries_again(tries: u64) -> bool needs { std.sys.Clock } {
+    if tries >= TRIES { return false }
+    std.sys.Clock.sleep(std.time.millis((RETRY_MS * tries).to_i64()))
+    true
+}
+
+/// Keeps what the run was billed, whoever claims its end: a cancel stores no record of its own.
+priv fn store_usage(mut d: gateway.desk.Desk, run: Run, usage: gateway.value.Value) needs { gateway.desk.Host } {
+    let tries: u64 = 1
+    while (try gateway.respond_state.store_usage(mut d, run.project_id, run.id, usage)) is .Err(lost) {
+        if !tries_again(tries) {
+            gateway.desk.tell(d, gateway.journal.error("Failed to store background response usage").text("responseId", run.id).fault("error", lost.what))
+            return
+        }
+        tries += 1
+    }
+}
+
+/// Stores how a run ended, unless a cancel or a reader that found it dead has claimed its end.
+priv fn finish(mut d: gateway.desk.Desk, mut run: Run, move outcome: gateway.respond_state.Stored, usage: gateway.value.Value) needs { gateway.desk.Host } {
+    outcome.usage = usage.clone()
+    let tries: u64 = 1
+    let is_mine = loop {
+        match try gateway.respond_state.claim_run(mut d, run.project_id, run.id, run.claim) {
+            .Ok(mine) => break mine,
+            .Err(lost) => if !tries_again(tries) {
+                gateway.desk.tell(d, gateway.journal.error("Background response run failed").text("responseId", run.id).fault("error", lost.what))
+                return
+            },
+        }
+        tries += 1
+    }
+    if !is_mine { return }
+    // First, so that a client that sees the response end finds it in the conversation.
+    if gateway.respond_state.is_finished(outcome.status) && move std.mem.replace(mut run.turn, .None) is .Some(turn) { turn.finish(mut d, outcome.output) }
+    tries = 1
+    // Without a record it reads as failed once its signs of life are too old.
+    while !gateway.respond_state.store(mut d, run.project_id, outcome, gateway.respond_state.all_made) {
+        if !tries_again(tries) {
+            gateway.desk.tell(d, gateway.journal.error("Failed to store background response").text("responseId", run.id).fault("error", "The background response could not be stored."))
+            break
+        }
+        tries += 1
+    }
+    gateway.respond_state.delete_again(mut d, run.project_id, run.id) catch {
+        gateway.respond_storage.Lost { what } => gateway.desk.tell(d, gateway.journal.error("Background response run failed").text("responseId", run.id).fault("error", what)),
+    }
+}
+
+/// The run is over, whatever came of it.
+priv fn leave(mut d: gateway.desk.Desk, run: Run) needs { gateway.desk.Host } {
+    let key = key_of(run.project_id, run.id)
+    d.world.runs.with { mut b => let _ = b.runs.remove(key) }
+    if run.turn is .Some(turn) { turn.give_up(mut d) }
+}

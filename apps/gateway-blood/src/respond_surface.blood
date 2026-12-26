@@ -1,0 +1,268 @@
+/// What `/v1/responses` makes of the answer of its chat: the second half of the handlers in `responses.ts`. A reactor hears
+/// the chat ([[State.hear]]) and turns its stream into events. A whole answer, and whatever has to be stored, goes to a
+/// thread as an errand ([[run]]), since storing waits for Redis.
+namespace gateway.respond_surface
+
+/// What a response is made from besides its chat.
+pub struct About {
+    pub id: str,
+    pub model: str,
+    pub project_id: str,
+    pub req: gateway.value.Value,
+    pub registry: gateway.respond_tools.Registry = gateway.respond_tools.Registry {},
+    /// The items the chat was made from.
+    pub input: Vec<gateway.value.Value>,
+    pub stores: bool,
+    /// The turn of a conversation, which ends with the response.
+    pub turn: Option<gateway.respond_talk.Turn> = .None,
+    /// The answer is the summary of a conversation (`/v1/responses/compact`).
+    pub is_compaction: bool = false,
+}
+
+// ---------------------------------------------------------------------------
+// In the reactor
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv enum Phase {
+    /// The chat has not answered yet.
+    Asked,
+    /// Its answer is one text, or a refusal.
+    Whole,
+    Events,
+    /// Everything but the last event is written, the thread is storing.
+    Storing,
+    /// A thread makes the answer.
+    Answering,
+    /// The stream has failed, the thread gives the room in the conversation back.
+    Failing,
+    Over,
+}
+
+pub struct State {
+    phase: Phase = .Asked,
+    status: u16 = 0,
+    lines: str = "",
+    held: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// One when the client has asked for events.
+    stream: Vec<gateway.respond_stream.Stream>,
+    /// Until a thread gets it.
+    about: Option<About>,
+    /// Whether Redis is to have the response, or its turn of a conversation, before the client has its end.
+    pub keeps: bool,
+}
+
+pub fn State.new(move about: About, move stream: Vec<gateway.respond_stream.Stream> = []) -> State {
+    let keeps = about.stores || about.turn is .Some(_)
+    State { stream, about: .Some(about), keeps }
+}
+
+/// What the chat says about the prompt and the sessions it has used.
+priv const PASSED: [str; 4] = ["x-llmgateway-prompt-id", "x-llmgateway-prompt-version", "x-llmgateway-prompt-label", "x-llmgateway-shared-sessions"]
+
+priv const CACHE: str = "x-llmgateway-cache"
+
+/// Header lines of the chat that hold for the response as well.
+priv fn passed_lines(headers: Vec<gateway.desk.Header>, is_compaction: bool, is_good: bool) -> str {
+    let lines: str = ""
+    for header in headers {
+        let is_passed = (!is_compaction && PASSED.any({ name => name == header.name })) || (is_good && header.name == CACHE)
+        if (is_passed && !header.value.is_empty()) || gateway.messages.is_limit_header(header.name) { lines.push("${header.name}: ${header.value}\r\n") }
+    }
+    lines
+}
+
+/// Sends a thread on its way with what is known of the response. Answers false when one has it already.
+priv fn send(mut s: State, mut out: gateway.surface.Out, move what: What) -> bool {
+    let .Some(about) = std.mem.replace(mut s.about, .None) else { return false }
+    out.errand = .Some(.Respond(Task { about, what }))
+    true
+}
+
+priv fn holds_room(s: State) -> bool { if s.about is .Some(about) { about.turn.is_some() } else { false } }
+
+priv fn stores(s: State) -> bool { if s.about is .Some(about) { about.stores } else { false } }
+
+priv fn unexpected(mut s: State, mut out: gateway.surface.Out) { out.answer(500, s.lines, gateway.desk.error_body("/v1/responses", gateway.refuse.unexpected())) }
+
+pub fn State.hear(mut s: State, news: gateway.surface.News, mut entropy: gateway.ids.Entropy, mut out: gateway.surface.Out) needs { std.sys.Random } {
+    match news {
+        .Head { status, headers } => {
+            let is_good = status >= 200 && status < 300
+            s.status = status
+            let is_compaction = if s.about is .Some(about) { about.is_compaction } else { false }
+            s.lines = passed_lines(headers, is_compaction, is_good)
+            // An answer that never saw the network has no words for its status.
+            if !is_good { out.notes.push(gateway.journal.warn(if is_compaction { "Compaction -> chat completions request failed" } else { "Responses API -> chat completions request failed" }).count("status", status.to_u64()).text("statusText", "")) }
+            s.phase = if is_good && !s.stream.is_empty() { .Events } else { .Whole }
+            if s.phase is .Events {
+                out.head = .Some(gateway.surface.Head { status: 200, lines: "${s.lines}cache-control: no-cache\r\ncontent-type: text/event-stream\r\n", is_stream: true })
+                out.wake_ms = .Some(gateway.respond_stream.KEEP_ALIVE_MS.to_u64())
+            }
+        },
+        .Piece(bytes) => if s.phase is .Events {
+            let step = gateway.respond_stream.feed(mut s.stream[0], bytes, mut entropy, mut out.body)
+            go_on(mut s, step, mut out)
+        } else if s.phase is .Whole {
+            s.held.push_bytes(bytes)
+        },
+        .Whole => if s.phase is .Events {
+            let step = gateway.respond_stream.end(mut s.stream[0], mut entropy, mut out.body)
+            go_on(mut s, step, mut out)
+        } else if s.phase is .Whole {
+            let body = std.mem.replace(mut s.held, std.bytes.Bytes.new())
+            let _ = send(mut s, mut out, .Answer { status: s.status, body })
+            s.phase = .Answering
+        },
+        .Broken(why) => if s.phase is .Events {
+            gateway.respond_stream.break_off(mut s.stream[0], why, mut out.body)
+            go_on(mut s, .Failed, mut out)
+        } else if s.phase is .Asked && holds_room(s) {
+            let _ = send(mut s, mut out, .Nothing)
+            s.phase = .Answering
+        } else if s.phase is .Asked | .Whole {
+            unexpected(mut s, mut out)
+        },
+        .Tick => if s.phase is .Events | .Storing {
+            out.body.push_str(gateway.respond_stream.KEEP_ALIVE)
+            out.wake_ms = .Some(gateway.respond_stream.KEEP_ALIVE_MS.to_u64())
+        },
+        .Errand(outcome) => come_back(mut s, outcome, mut out),
+    }
+    if out.is_over { s.phase = .Over }
+}
+
+/// The stream has come this far.
+priv fn go_on(mut s: State, step: gateway.respond_stream.Step, mut out: gateway.surface.Out) {
+    match step {
+        .More => {},
+        .Completed => if stores(s) {
+            // Before the last event, so that a client that goes on at once finds this response.
+            let turn = gateway.respond_stream.turn(s.stream[0])
+            let _ = send(mut s, mut out, .Stream(turn))
+            s.phase = .Storing
+        } else {
+            gateway.respond_stream.push_last(s.stream[0], mut out.body)
+            out.is_over = true
+        },
+        .Failed => {
+            if move std.mem.replace(mut s.stream[0].told, .None) is .Some(line) { out.notes.push(line) }
+            if holds_room(s) {
+                let _ = send(mut s, mut out, .Nothing)
+                s.phase = .Failing
+            } else {
+                out.is_over = true
+            }
+        },
+    }
+}
+
+priv fn come_back(mut s: State, outcome: gateway.errands.Outcome, mut out: gateway.surface.Out) {
+    match s.phase {
+        .Storing => {
+            if outcome is .Response(_) { gateway.respond_stream.push_last(s.stream[0], mut out.body) }
+            out.is_over = true
+        },
+        .Failing => out.is_over = true,
+        .Answering => if outcome is .Response(.Said { status, body }) { out.answer(status, s.lines, body) } else { unexpected(mut s, mut out) },
+        _ => {},
+    }
+}
+
+// ---------------------------------------------------------------------------
+// On a thread
+// ---------------------------------------------------------------------------
+
+pub struct Task {
+    pub about: About,
+    pub what: What,
+}
+
+/// What came of the chat.
+pub enum What {
+    /// A whole answer, good or not.
+    Answer { status: u16, body: std.bytes.Bytes },
+    /// A stream that ended well.
+    Stream(gateway.respond_stream.Turn),
+    Nothing,
+}
+
+pub enum Outcome {
+    /// What the client gets.
+    Said { status: u16, body: std.bytes.Bytes },
+    Done,
+}
+
+pub fn run(mut d: gateway.desk.Desk, task: Task) -> Outcome needs { gateway.desk.Host } {
+    let about: view About = task.about
+    match task.what {
+        .Nothing => {
+            settle(mut d, about, .None)
+            .Done
+        },
+        .Stream(turn) => {
+            let stored = gateway.respond_state.of_response(turn.response, about.input, turn.output, about.req)
+            if gateway.value.get(turn.response, "usage") is .Some(.Null) { stored.usage = .Null }
+            let _ = gateway.respond_state.store(mut d, about.project_id, stored, gateway.respond_state.all_made)
+            settle(mut d, about, if gateway.respond_state.is_finished(stored.status) { .Some(turn.output.clone()) } else { .None })
+            .Done
+        },
+        .Answer { status, body } => {
+            if status < 200 || status > 299 {
+                settle(mut d, about, .None)
+                return .Said { status, body: refusal(body) }
+            }
+            let made: Option<gateway.value.Value> = try { if about.is_compaction { summary(mut d, about, body)? } else { whole(mut d, about, body)? } }
+            if made is .Some(response) { return .Said { status: 200, body: gateway.value.to_json(response) } }
+            .Said { status: 500, body: gateway.desk.error_body("/v1/responses", gateway.desk.unexpected(d, "the chat has an answer of no known form")) }
+        },
+    }
+}
+
+/// Appends the turn with its output to its conversation, or gives its room back.
+priv fn settle(mut d: gateway.desk.Desk, about: About, output: Option<Vec<gateway.value.Value>>) needs { gateway.desk.Host } {
+    let .Some(turn) = about.turn else { return }
+    if output is .Some(items) { turn.finish(mut d, items) } else { turn.give_up(mut d) }
+}
+
+/// The chat was refused, and so is the response, in the same words.
+priv fn refusal(body: std.bytes.Bytes) -> std.bytes.Bytes {
+    let said = try gateway.value.parse(body)
+    if said is .Ok(value) { return gateway.value.to_json(value) }
+    gateway.value.to_json(gateway.respond_route.error_value("Request failed: ${std.text.from_utf8_lossy(body)}", "internal_error", "api_error"))
+}
+
+priv fn whole(mut d: gateway.desk.Desk, about: About, body: std.bytes.Bytes) -> gateway.value.Value needs { gateway.desk.Host } fails { gateway.respond_answer.Thrown, std.json.Bad } {
+    let answer = gateway.value.parse(body)?
+    let response = gateway.respond_answer.response(answer, about.model, about.id, about.req, about.registry, gateway.desk.now_ms(d) / 1_000, mut d.entropy)?
+    let output = gateway.respond_state.list_at(response, "output")
+    if about.stores { let _ = gateway.respond_state.store(mut d, about.project_id, gateway.respond_state.of_response(response, about.input, output, about.req), gateway.respond_state.all_made) }
+    let status: str = if gateway.value.text_at(response, "status") is .Some(found) { found.to_owned() } else { "" }
+    settle(mut d, about, if gateway.respond_state.is_finished(status) { .Some(move output) } else { .None })
+    if !gateway.respond_answer.shows_encrypted(about.req) { gateway.respond_answer.strip(mut response) }
+    response
+}
+
+priv fn is_summary(item: gateway.value.Value) -> bool { gateway.value.says(item, "type", "compaction") }
+
+priv fn summary(mut d: gateway.desk.Desk, about: About, body: std.bytes.Bytes) -> gateway.value.Value needs { gateway.desk.Host } fails { gateway.respond_answer.Thrown, std.json.Bad } {
+    let answer = gateway.value.parse(body)?
+    let created_s = gateway.desk.now_ms(d) / 1_000
+    let made = gateway.respond_compact.compaction(answer, about.input, about.id, created_s, mut d.entropy)?
+    if about.stores {
+        let model: str = if gateway.value.text_at(answer, "model") is .Some(found) { found.to_owned() } else { "" }
+        if model.trim().is_empty() { model = about.model.clone() }
+        // The output takes the place of the history, so whoever goes on from here must not get the input as well.
+        let stored = gateway.respond_state.Stored {
+            id: about.id.clone(),
+            output: gateway.respond_state.list_at(made, "output"),
+            instructions: gateway.value.or_undefined(gateway.value.get(about.req, "instructions")),
+            model,
+            status: "completed",
+            usage: gateway.value.or_undefined(gateway.value.get(made, "usage")),
+            created_at: .Number(created_s.to_f64()),
+        }
+        let _ = gateway.respond_state.store(mut d, about.project_id, stored, is_summary)
+    }
+    made
+}

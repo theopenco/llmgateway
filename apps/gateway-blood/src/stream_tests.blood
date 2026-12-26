@@ -141,7 +141,7 @@ test "streams TypeScript treats specially stop with a reason" {
             let upstream = gateway.completion_tests.text(item, "upstream")
             let whole = run(upstream, [], 7, 1)
             // Only a stream that begins with the error may go elsewhere.
-            let expected = if whole.stream.rejection is .Some(_) { "Progress.Defer" } else { "Progress.Failed" }
+            let expected = if whole.stream.rejection is .Some(_) { "Progress.Rejected" } else { "Progress.Failed" }
             gateway.completion_tests.check_same(name, "${whole.last}", expected)
             std.test.assert_eq(name, whole.stream.rejection is .Some(_), name == "error first")
             let .Some(fault) = whole.stream.fault else { fail std.NotFound {} }
@@ -161,7 +161,7 @@ test "a stream that breaks after output ends with TypeScript's error event" {
             // The first event arrives alone, so the client already has it when the rest goes wrong.
             let ran = run(upstream, [upstream.find("\n\n")? + 2], 7, 1)
             gateway.completion_tests.check_same(name, "${ran.last}", "Progress.Failed")
-            gateway.stream.push_failure(mut ran.stream, mut ran.client)
+            gateway.stream.push_failure(mut ran.stream, mut ran.client, false, true)
             gateway.completion_tests.check_same(name, ran.client, gateway.completion_tests.text(item, "client"))
         }
     }
@@ -215,11 +215,13 @@ test "bytes that are none of Amazon's frames end a framed stream" {
         let s = gateway.stream.Stream.new("aws-bedrock/m", 1)
         s.wire = .Converse
         s.framed = true
+        // Ten bytes: more of them than may wait are still no frames.
+        s.buffer_mb = 0.00001
         let out = std.bytes.Bytes.new()
         let last = gateway.stream.feed(mut s, upstream, mut out)
         if last is .More { last = gateway.stream.end(mut s, mut out) }
         assert last == .Failed && out.is_empty()
-        gateway.stream.push_failure(mut s, mut out)
+        gateway.stream.push_failure(mut s, mut out, false, true)
         let message = "Upstream sent a malformed AWS EventStream frame"
         gateway.completion_tests.check_same(upstream, out, "event: error\ndata: {\"error\":{\"message\":\"$message\",\"type\":\"upstream_error\",\"code\":\"malformed_event_stream\",\"param\":null,\"responseText\":\"$message\"}}\nid: 0\n\nevent: done\ndata: [DONE]\nid: 1\n\n")
         let verdict = gateway.stream.judge(s, 200, "aws-bedrock", "m", 1, true)
@@ -252,6 +254,15 @@ test "an odd count does not end a stream" {
         assert ran.last == .Done
         assert ran.stream.usage.prompt_tokens == .Some(9)
     }
+}
+
+test "a choice and a call keep an index that is a text" {
+    let upstream = "data: {\"id\":\"c\",\"choices\":[{\"index\":\"0\",\"delta\":{\"tool_calls\":[{\"index\":\"1\",\"id\":\"t\",\"function\":{\"name\":\"f\",\"arguments\":\"{\"}}]}}]}\n\ndata: {\"id\":\"c\",\"choices\":[{\"index\":\"0\",\"delta\":{\"tool_calls\":[{\"index\":\"1\",\"function\":{\"arguments\":\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"
+    let ran = run(upstream, [], 1, 1)
+    assert ran.last == .Done
+    let client = std.text.from_utf8_lossy(ran.client)
+    assert client.contains("\"index\":\"0\"") && client.contains("\"index\":\"1\"")
+    assert (gateway.stream.tool_calls(ran.stream) ?? "").contains("\"arguments\":\"{}\"")
 }
 
 test "half a character is written as JavaScript does after any number of plain events" {

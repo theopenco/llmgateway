@@ -1,0 +1,105 @@
+/// What went in and out of a request, for its log row (`debugMode` in chat.ts): with `x-debug: true`, `FORCE_DEBUG_MODE`, or
+/// outside of production. Only rows of organizations that keep their payloads have it, so for others nothing is gathered.
+namespace gateway.raw_log
+
+pub struct State {
+    /// Somebody asked for it.
+    pub is_wanted: bool = false,
+    /// The body the provider was sent, and whether it was a form, of which JavaScript prints nothing.
+    priv sent: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv is_form: bool = false,
+    /// The events the client was sent.
+    priv told: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv units: u64 = 0,
+}
+
+pub fn State.new() -> State { State {} }
+
+/// The four bodies as JSON. `None` is null in the row.
+pub struct Bodies {
+    pub request: Option<str> = .None,
+    pub response: Option<str> = .None,
+    pub upstream_request: Option<str> = .None,
+    pub upstream_response: Option<str> = .None,
+}
+
+/// `MAX_RAW_DATA_SIZE`: nothing is added to a text of so many UTF-16 units.
+pub const MOST_UNITS: u64 = 1_048_576
+
+pub fn is_on(c: gateway.chat.Chat) -> bool { c.raw.is_wanted && gateway.ending.retains(c) }
+
+/// Notes the body in `r.scratch`, which goes to the provider.
+pub fn keep_sent(r: gateway.server.Reactor, mut c: gateway.chat.Chat, is_form: bool) {
+    if !is_on(c) { return }
+    c.raw.sent.clear()
+    c.raw.is_form = is_form
+    if !is_form { c.raw.sent.push_bytes(r.scratch) }
+}
+
+/// Another attempt begins.
+pub fn forget_sent(mut c: gateway.chat.Chat) {
+    c.raw.sent.clear()
+    c.raw.is_form = false
+}
+
+/// Whether the attempt ended before its body was written, which TypeScript does first.
+pub fn lacks_sent(c: gateway.chat.Chat) -> bool { is_on(c) && !c.raw.is_form && c.raw.sent.len() == 0 }
+
+/// Notes the events in `r.scratch`, which go to the client. An error the provider sent in the middle of its stream is noted
+/// among them in its own words, although the client hears of it in others.
+pub fn keep_told(r: gateway.server.Reactor, mut c: gateway.chat.Chat) {
+    if !is_on(c) { return }
+    let at: u64 = 0
+    if std.mem.replace(mut c.attempt.stream.confessed, .None) is .Some((before, json)) {
+        at = std.num.min(before, r.scratch.len())
+        tell(mut c.raw, r.scratch.view_of()[..at])
+        if c.raw.units < MOST_UNITS { tell(mut c.raw, gateway.halves.first_units("data: $json\n\n", MOST_UNITS - c.raw.units)) }
+    }
+    tell(mut c.raw, r.scratch.view_of()[at..])
+}
+
+priv fn tell(mut s: State, events: [u8]) {
+    if s.units >= MOST_UNITS || events.len() == 0 { return }
+    s.told.push_bytes(events)
+    s.units += gateway.js.utf16_len(events)
+}
+
+/// What the row of any attempt has: the request as it came and as it went out.
+pub fn asked(r: gateway.server.Reactor, c: gateway.chat.Chat, f: u64) -> Bodies {
+    if !is_on(c) { return Bodies {} }
+    Bodies {
+        request: same(gateway.attempt.sent_body(r, c, f)),
+        upstream_request: if c.raw.is_form { .Some("{}") } else { same(c.raw.sent) },
+    }
+}
+
+/// Adds the answer of a stream. `thrown` is the error that ended it, which takes the place of both texts.
+pub fn add_stream(mut b: Bodies, c: gateway.chat.Chat, move thrown: Option<str>) {
+    b.response = if thrown is .Some(error) { .Some(error.clone()) } else { .Some(text_of(c.raw.told)) }
+    b.upstream_response = if thrown is .Some(_) { thrown } else { .Some(text_of(c.attempt.stream.heard)) }
+}
+
+/// JSON as `JSON.stringify(JSON.parse(json))` prints it.
+pub fn same(json: [u8]) -> Option<str> {
+    let value = gateway.value.parse(json) catch { std.json.Bad { .. } => return .None }
+    .Some(gateway.value.to_json(value).into_str_lossy())
+}
+
+/// A text as JSON.
+pub fn text_of(text: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 16)
+    gateway.js.push_bytes(mut out, text)
+    out.into_str_lossy()
+}
+
+/// The bodies for a row.
+pub fn Bodies.extras(b: view Bodies, others: gateway.log_entry.Extras) -> gateway.log_entry.Extras from { b, others } {
+    let extras = others
+    extras.raw_request_json = view_of(b.request)
+    extras.raw_response_json = view_of(b.response)
+    extras.upstream_request_json = view_of(b.upstream_request)
+    extras.upstream_response_json = view_of(b.upstream_response)
+    extras
+}
+
+priv fn view_of(json: Option<str>) -> Option<view str> from { json } { if json is .Some(text) { .Some(text) } else { .None } }

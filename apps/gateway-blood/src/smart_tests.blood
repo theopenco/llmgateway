@@ -1,0 +1,327 @@
+/// `smart` and dynamic routes against the compiled TypeScript, as golden/routes/smart.mjs recorded it in
+/// testdata/routes-smart.json and testdata/routes-graphs.json.
+namespace gateway.smart_tests
+
+priv struct Broken { what: str }
+
+priv fn golden(name: str) -> std.json.Doc needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let doc = std.json.Doc.new()
+    doc.parse_into_with(std.sys.Fs.read_text("testdata/routes-$name.json")?, std.json.ParseOptions { max_depth: 512 })?
+    doc
+}
+
+priv fn field(node: std.json.DocNode, key: str) -> std.json.DocNode from { node } fails { Broken } {
+    let .Some(found) = node.get(key) else { fail Broken { what: "missing $key" } }
+    found
+}
+
+priv fn item(node: std.json.DocNode, index: u64) -> std.json.DocNode from { node } fails { Broken } {
+    let .Some(found) = node.at(index) else { fail Broken { what: "missing $index" } }
+    found
+}
+
+priv fn text(node: std.json.DocNode, key: str) -> Option<str> { if node.get(key) is .Some(found) { found.as_str() } else { .None } }
+
+priv fn number(node: std.json.DocNode, key: str) -> Option<f64> { if node.get(key) is .Some(found) { found.as_f64() } else { .None } }
+
+priv fn is_set(node: std.json.DocNode, key: str) -> bool { if node.get(key) is .Some(found) { found.as_bool() ?? false } else { false } }
+
+priv fn texts(node: std.json.DocNode, key: str) -> Option<Vec<str>> {
+    let .Some(list) = node.get(key) else { return .None }
+    let found: Vec<str> = []
+    let items = list.elems()
+    while items.next(list) is .Some(one) { found.push(one.as_str() ?? "") }
+    .Some(found)
+}
+
+priv fn fields_of(json: Option<str>) -> Option<Vec<gateway.value.Field>> fails { std.json.Bad } {
+    let .Some(raw) = json else { return .None }
+    if gateway.value.parse_again(raw)? is .Object(fields) { .Some(fields.clone()) } else { .None }
+}
+
+priv fn joined(list: Vec<str>, between: str) -> str {
+    let out = ""
+    for i in 0..list.len() {
+        if i > 0 { out.push(between) }
+        out.push(list[i])
+    }
+    out
+}
+
+priv fn printed(value: gateway.value.Value) -> str { gateway.value.to_json(value).into_str_lossy() }
+
+priv fn candidates_of(scene: std.json.DocNode) -> Vec<gateway.smart.Candidate> fails { Broken } {
+    let listed: Vec<gateway.smart.Candidate> = []
+    let prices: Vec<f64> = []
+    let list = field(scene, "candidates")?
+    for i in 0..list.len() {
+        let node = item(list, i)?
+        let id = text(node, "modelId") ?? ""
+        let model = field(node, "modelDef")?
+        let deployments: Vec<gateway.smart.Priced> = []
+        let mappings = field(node, "providers")?
+        for j in 0..mappings.len() {
+            let mapping = item(mappings, j)?
+            deployments.push(gateway.smart.Priced {
+                provider: text(mapping, "providerId") ?? "",
+                input: text(mapping, "inputPrice"),
+                output: text(mapping, "outputPrice"),
+                cached: text(mapping, "cachedInputPrice"),
+                cache_write: text(mapping, "cacheWriteInputPrice"),
+            })
+        }
+        prices.push(number(node, "price") ?? 0.0)
+        listed.push(gateway.smart.Candidate { id: id.clone(), name: text(model, "name") ?? id, description: text(model, "description"), price: number(node, "price") ?? 0.0, deployments })
+    }
+    let sorted: Vec<gateway.smart.Candidate> = []
+    for at in gateway.smart.by_price(prices) { sorted.push(listed[at].clone()) }
+    sorted
+}
+
+priv fn activity_of(scene: std.json.DocNode) -> Option<gateway.smart.Activity> {
+    let .Some(node) = scene.get("activity") else { return .None }
+    if node.is_null() { return .None }
+    .Some(gateway.smart.Activity {
+        last_at_ms: number(node, "lastActivityAt") ?? 0.0,
+        last_finish_reason: text(node, "lastFinishReason") ?? "",
+        last_provider: text(node, "lastProvider") ?? "",
+        last_prompt_tokens: number(node, "lastPromptTokens") ?? 0.0,
+        used_extended_cache: is_set(node, "usedExtendedCache"),
+        requests: number(node, "requests") ?? 0.0,
+        prompt_tokens: number(node, "promptTokens") ?? 0.0,
+        cached_tokens: number(node, "cachedTokens") ?? 0.0,
+        output_tokens: number(node, "outputTokens") ?? 0.0,
+    })
+}
+
+priv fn caches_of(root: std.json.DocNode) -> Vec<(str, gateway.smart.Cache)> fails { Broken } {
+    let found: Vec<(str, gateway.smart.Cache)> = []
+    let caches = field(root, "caches")?
+    for name in ["anthropic", "openai", "groq"] {
+        let node = field(caches, name)?
+        found.push((name.clone(), gateway.smart.Cache {
+            idle_seconds: number(node, "cacheIdleSeconds"),
+            extended_idle_seconds: number(node, "cacheExtendedIdleSeconds"),
+            survives_effort: is_set(node, "keepsCacheOnEffortChange"),
+        }))
+    }
+    found
+}
+
+/// What is the same in every body, as golden/routes/smart.mjs leaves it out.
+priv fn repeated(root: std.json.DocNode) -> Vec<str> fails { Broken } {
+    let questions = field(field(root, "smart")?, "questions")?
+    let parts: Vec<str> = []
+    for node in [field(questions, "always")?, field(questions, "effort")?, field(field(questions, "workChange")?, "criteria")?] {
+        let json = printed(gateway.value.from_node(node))
+        parts.push(json[1..(json.len() - 1)].clone())
+    }
+    parts
+}
+
+/// The classifier and Redis of a scene, which say what golden/routes/smart.mjs had them say and note what they were asked.
+priv struct Stage {
+    kind: gateway.smart.Kind,
+    repeated: Vec<str>,
+    messages: gateway.value.Value,
+    facts: gateway.smart_ask.Facts,
+    has_credential: bool,
+    status: Option<f64>,
+    body: str,
+    stored: Option<str>,
+    calls: Vec<str> = [],
+}
+
+priv fn Stage.classify(mut s: Stage, recheck: Option<gateway.smart_ask.Recheck>) -> gateway.smart.Rating {
+    if !s.has_credential { return gateway.smart.Rating { skipped: .Some("no-credential") } }
+    let nothing = gateway.smart.Rating { attempted: true }
+    let state = gateway.smart_ask.state_of(s.messages, recheck.is_some())
+    if state.conversation.is_empty() { return nothing }
+    s.facts.recheck = recheck.clone()
+    let body = gateway.smart_ask.body_of(s.kind, state, s.facts).into_str_lossy()
+    for part in s.repeated { if (try body.find(part)).ok() is .Some(at) { body = "${body[..at]}@${body[(at + part.len())..]}" } }
+    s.calls.push("fetch $body")
+    if s.status == .Some(200.0) {
+        let answer = gateway.value.parse(s.body) catch { std.json.Bad { .. } => return nothing }
+        let (_, _, cost) = gateway.smart_ask.cost_of(s.kind, gateway.smart_ask.usage_of(answer))
+        return gateway.smart.Rating { attempted: true, verdict: gateway.smart_ask.verdict_of(answer, s.facts, 0.0, cost) }
+    }
+    nothing
+}
+
+test "smart picks the model, the effort and the words for the log that TypeScript picks" {
+    provide { std.sys.Host } {
+        let doc = golden("smart")?
+        let root = doc.root()
+        let kind = gateway.smart.parse_kind(field(root, "smart")?)?
+        let scenes = field(root, "selections")?
+        for i in 0..scenes.len() {
+            let scene = item(scenes, i)?
+            let want = field(scene, "want")?
+            let config = gateway.smart.Config.parse(text(scene, "config") ?? "") ?? gateway.smart.Config { classifier: "", models: [] }
+            let candidates = candidates_of(scene)?
+            let options: Vec<gateway.smart_ask.Choosable> = gateway.smart.choosable(candidates)
+            let messages = gateway.value.parse(text(scene, "messages") ?? "")?
+            let stage = Stage {
+                kind: kind.clone(),
+                repeated: repeated(root)?,
+                messages: messages.clone(),
+                facts: gateway.smart_ask.Facts {
+                    tools: texts(scene, "tools") ?? [],
+                    has_images: is_set(scene, "hasImages"),
+                    input_tokens: number(scene, "estimatedInputTokens") ?? 0.0,
+                    options,
+                },
+                has_credential: is_set(scene, "credential"),
+                status: number(field(scene, "response")?, "status"),
+                body: text(field(scene, "response")?, "body") ?? "",
+                stored: text(scene, "stored"),
+            }
+            let knows_session = is_set(scene, "session") && config.classifies()
+            let picks = gateway.smart.Selection.new(gateway.smart.Ask {
+                candidates,
+                config,
+                in_session: knows_session,
+                is_allowed: is_set(scene, "allowed"),
+                is_billable: is_set(scene, "billable"),
+                caller_effort: is_set(scene, "callerEffort"),
+                now_ms: (number(root, "now") ?? 0.0).to_i64(),
+                rubric: kind.rubric,
+                ends_with_user: gateway.smart_ask.ends_with_user(messages),
+                caches: caches_of(root)?,
+            })
+            let next = picks.begin(if knows_session { fields_of(text(scene, "saved"))? } else { .None }, if knows_session { activity_of(scene) } else { .None })
+            loop {
+                match next {
+                    .Classify(recheck) => {
+                        let rating = stage.classify(recheck)
+                        next = picks.rated(rating)
+                    },
+                    .Claim(entry) => {
+                        stage.calls.push("claim $entry")
+                        if fields_of(stage.stored)? is .Some(stored) { picks.claimed(stored) }
+                        break
+                    },
+                    .Replace { version, entry } => {
+                        stage.calls.push("replace ${printed(.Number(version))} $entry")
+                        picks.replaced((if stage.stored is .Some(_) { fields_of(stage.stored)? } else { fields_of(.Some(entry))? }) ?? [])
+                        break
+                    },
+                    .Touch => {
+                        stage.calls.push("touch")
+                        break
+                    },
+                    .Done => break,
+                }
+            }
+            let calls: Vec<str> = []
+            let recorded = field(want, "calls")?
+            for j in 0..recorded.len() {
+                let call = item(recorded, j)?
+                let line = ""
+                for k in 0..call.len() {
+                    if k > 0 { line.push(" ") }
+                    let part = item(call, k)?
+                    line.push(part.as_str() ?? printed(gateway.value.from_node(part)))
+                }
+                calls.push(line)
+            }
+            let got = picks.outcome()
+            std.test.assert_eq_str("$i: calls", joined(stage.calls, "\n"), joined(calls, "\n"))
+            std.test.assert_eq_str("$i: decision", got.decision_json, text(want, "decision") ?? "")
+            std.test.assert_eq_str("$i: model", picks.model_id(got.at), text(want, "candidate") ?? "")
+            std.test.assert_eq_str("$i: effort", if got.effort is .Some(level) { gateway.smart.LEVELS[level].clone() } else { "" }, text(want, "effort") ?? "")
+            std.test.assert_eq_str("$i: change", got.change ?? "", text(want, "change") ?? "")
+            assert got.is_hard == is_set(want, "hard")
+        }
+        assert scenes.len() > 40
+    }
+}
+
+test "what the classifier's call costs and what its row says" {
+    provide { std.sys.Host } {
+        let doc = golden("smart")?
+        let root = doc.root()
+        let kind = gateway.smart.parse_kind(field(root, "smart")?)?
+        let scenes = field(root, "selections")?
+        for i in 0..scenes.len() {
+            let scene = item(scenes, i)?
+            let .Some(row) = field(scene, "want")?.get("row") else { continue }
+            let body = text(field(scene, "response")?, "body") ?? ""
+            let answer = gateway.value.parse(body) catch { std.json.Bad { .. } => gateway.value.Value.Text(body.clone()) }
+            let usage = gateway.smart_ask.usage_of(answer)
+            let (input, request, total) = gateway.smart_ask.cost_of(kind, usage)
+            let costs = field(row, "costs")?
+            assert number(costs, "inputCost") == .Some(input) && number(costs, "requestCost") == .Some(request) && number(costs, "totalCost") == .Some(total)
+            assert usage.input == number(field(row, "usage")?, "inputTokens") && usage.output == number(field(row, "usage")?, "outputTokens")
+            std.test.assert_eq_str("$i: content", gateway.smart_ask.content_of(answer), text(row, "answers") ?? "")
+            assert number(row, "size") == .Some(gateway.halves.len(body).to_f64())
+        }
+    }
+}
+
+test "dynamic routes lead where TypeScript goes" {
+    provide { std.sys.Host } {
+        let doc = golden("graphs")?
+        let root = doc.root()
+        let most_hops = (number(root, "mostHops") ?? 0.0).to_u64()
+        let graphs = field(root, "graphs")?
+        for i in 0..graphs.len() {
+            let scene = item(graphs, i)?
+            let graph = gateway.value.from_node(field(scene, "graph")?)
+            let headers: Vec<(str, str)> = []
+            if text(field(scene, "headers")?, "x-tier") is .Some(tier) { headers.push(("x-tier", tier)) }
+            let metadata = field(scene, "metadata")?
+            let verdict: Option<Vec<gateway.value.Field>> = if gateway.value.from_node(field(scene, "classification")?) is .Object(fields) { .Some(fields.clone()) } else { .None }
+            let facts = gateway.dynamic.Facts {
+                body: gateway.value.from_node(field(scene, "body")?),
+                headers,
+                organization_id: text(metadata, "orgId") ?? "",
+                project_id: text(metadata, "projectId") ?? "",
+                api_key_id: text(metadata, "apiKeyId") ?? "",
+                plan: text(metadata, "plan") ?? "",
+                split_key: text(scene, "splitKey") ?? "",
+                verdict,
+            }
+            let want = field(scene, "want")?
+            match gateway.dynamic.walk(graph, facts, most_hops) {
+                .Model { model, providers, path } => {
+                    std.test.assert_eq_str("$i: status", "model", text(want, "status") ?? "")
+                    std.test.assert_eq_str("$i: model", model, text(want, "model") ?? "")
+                    std.test.assert_eq_str("$i: path", joined(path, " "), joined(texts(want, "path") ?? [], " "))
+                    std.test.assert_eq_str("$i: providers", if providers is .Some(list) { "some ${joined(list, " ")}" } else { "none" }, if texts(want, "providers") is .Some(list) { "some ${joined(list, " ")}" } else { "none" })
+                },
+                .End => std.test.assert_eq_str("$i: status", "end", text(want, "status") ?? ""),
+                .Broken(why) => std.test.assert_eq_str("$i: broken", why, text(want, "broken") ?? ""),
+            }
+            assert gateway.dynamic.asks_classifier(graph) == is_set(scene, "classifies")
+        }
+        assert graphs.len() > 100
+    }
+}
+
+test "a target of a dynamic route can be the organization's own model" {
+    provide { std.sys.Host } {
+        let doc = golden("graphs")?
+        let root = doc.root()
+        let providers: Vec<gateway.types.Provider> = [gateway.types.Provider { id: "openai", name: "" }]
+        let catalogue = gateway.catalogue.Catalogue.of([], providers, [])
+        let list = field(root, "references")?
+        for i in 0..list.len() {
+            let pair = item(list, i)?
+            let input = item(pair, 0)?.as_str() ?? ""
+            let want = item(pair, 1)?
+            let got: str = if gateway.dynamic.custom_target(catalogue, texts(root, "reserved") ?? [], input) is .Some((provider, model)) { "$provider $model" } else { "none" }
+            std.test.assert_eq_str(input, got, if want.is_null() { "none" } else { "${text(want, "providerName") ?? ""} ${text(want, "modelName") ?? ""}" })
+        }
+    }
+}
+
+test "the end of a text by its UTF-16 units" {
+    std.test.assert_eq_str("whole", gateway.halves.last_units("abc", 5), "abc")
+    std.test.assert_eq_str("tail", gateway.halves.last_units("aé\u{1f600}b", 3), "\u{1f600}b")
+    let cut = std.bytes.Bytes.new()
+    gateway.value.push(mut cut, .Text(gateway.halves.last_units("a\u{1f600}b", 2)))
+    gateway.value.settle(mut cut, 0)
+    std.test.assert_eq_str("cut", cut.into_str_lossy(), "\"\\ude00b\"")
+}

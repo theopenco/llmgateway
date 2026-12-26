@@ -1,0 +1,166 @@
+/// Clients that wait for whatever may come: the streams of older MCP clients, on which the gateway sends the answers to requests that
+/// arrive on other connections. Nobody serves them in between, so the ferry holds their sockets and no thread waits. Any
+/// thread may send on one, by the name of its session.
+///
+/// The ferry also sees calls through that nobody waits for any more, see [[Request.goes_on]].
+namespace gateway.desk
+
+/// An open stream, as those who want to use it see it.
+pub struct Parked {
+    /// Whose it is: only requests with the same key get at it.
+    pub api_key: str,
+    /// The credential it was opened with. Nothing is sent once that is not good any more.
+    pub bearer: str,
+    /// Tells it from the others of its session's name.
+    serial: u64,
+    /// See [[Ends]].
+    is_bare: bool = false,
+}
+
+/// What the ferry is to do with one.
+priv struct Letter {
+    serial: u64,
+    bytes: std.bytes.Bytes,
+    is_last: bool,
+}
+
+/// A client that leaves more than this unread is hung up on, or whoever writes to its session could fill the memory.
+priv const MOST_UNREAD: u64 = 16_777_216
+
+/// Every stream of this process.
+priv struct Harbour {
+    streams: Map<str, Parked> = Map.new<str, Parked>(),
+    serial: u64 = 0,
+}
+
+/// The stream of a session, if one is open.
+pub fn parked(d: Desk, session: str) -> Option<Parked> { d.world.harbour.with { mut h => if h.streams.get_view_str(session) is .Some(found) { .Some(found.to_owned()) } else { .None } } }
+
+/// Forgets a stream. It stays open until its client leaves, but nothing is sent on it.
+pub fn forget_parked(d: Desk, session: str) { d.world.harbour.with { mut h => { let _ = h.streams.remove(session) } } }
+
+/// Begins an answer with the header lines `lines` that stays open, sends the pieces in `first`, and frees this thread. Whoever had the
+/// name of the session before is not found under it any more.
+pub fn park(mut d: Desk, mut c: Call, session: str, api_key: str, bearer: str, lines: str, first: [str]) needs { Host } {
+    start(mut d, mut c, 200, lines)
+    for piece in first { write(mut d, mut c, std.bytes.of_str(piece)) }
+    c.told = .Everything
+    if c.method == "HEAD" || d.client.is_gone { return }
+    let serial: u64 = d.world.harbour.with { mut h =>
+        h.serial += 1
+        h.streams.insert(session.clone(), Parked { api_key: api_key.clone(), bearer: bearer.clone(), serial: h.serial, is_bare: c.is_bare })
+        h.serial
+    }
+    let Handed { fd, reactor, rx, is_counted, slots } = take(mut d)
+    let role = Role.Parked { serial, session: session.clone() }
+    let _ = d.world.passages.send(Passage { role, client: Client { fd, reactor, rx }, is_counted, slots, is_kept: c.is_kept, is_chunked: true, res: nowhere() })
+    ring_ferry(d)
+}
+
+/// Whether a stream with this number can still be found.
+priv fn World.has_parked(w: World, serial: u64) -> bool { w.harbour.with { mut h => h.streams.values_view().any { stream => stream.serial == serial } } }
+
+/// Sends pieces on a stream, or ends it.
+pub fn send_parked(d: Desk, stream: Parked, pieces: [str], is_last: bool = false) {
+    let bytes = std.bytes.Bytes.new()
+    for piece in pieces { if stream.is_bare { bytes.push_str(piece) } else { push_chunk(mut bytes, std.bytes.of_str(piece)) } }
+    if is_last && !stream.is_bare { bytes.push_str("0\r\n\r\n") }
+    let _ = d.world.letters.send(Letter { serial: stream.serial, bytes, is_last })
+    ring_ferry(d)
+}
+
+/// A response that comes from nobody.
+priv fn nowhere() -> Response { Response { status: 200, reason: "", headers: [], url: "", is_done: true } }
+
+/// Leaves a connection whose answer nobody waits for to the ferry, which closes it once the answer has come.
+priv fn let_drift(d: Desk, move link: gateway.upstream.Link, until_ns: u64) needs { Host } {
+    disown(d, link)
+    d.world.begin()
+    let res = nowhere()
+    res.link = link
+    let _ = d.world.passages.send(Passage { client: Client {}, res, role: .Drifting { until_ns }, moved_ns: std.sys.Clock.now() })
+    ring_ferry(d)
+}
+
+priv fn ring_ferry(d: Desk) { d.world.boxes[d.world.cfg.reactors + d.world.threads.ferry()].ring() }
+
+/// What a passage that is no relay does when it is looked at.
+priv fn tend(mut d: Desk, mut poll: std.sys.Poller, mut p: Passage, slot: u64) needs { Host } {
+    if p.role is .Drifting { until_ns } {
+        drift(mut d, mut poll, mut p, slot, until_ns)
+        return
+    }
+    if !p.client.is_gone {
+        match gateway.net.drain(p.client.fd, mut p.client.tx, mut p.sent) {
+            .Moved(_) | .Blocked => {},
+            _ => p.client.is_gone = true,
+        }
+    }
+    if p.client.is_gone || (p.is_over && p.client.tx.len() == 0) {
+        // JavaScript deletes what the name stands for by then, also when that is a newer stream.
+        if p.client.is_gone && p.role is .Parked { session, .. } { forget_parked(d, session) }
+        arrive(mut d, mut poll, mut p)
+        return
+    }
+    let wanted = Watch { to_client: p.client.tx.len() > 0, from_client: p.client.rx.len() < MOST_AHEAD && !p.is_half }
+    if wanted.to_client != p.watch.to_client || wanted.from_client != p.watch.from_client {
+        gateway.net.rewatch(mut poll, p.client.fd, gateway.net.token(gateway.net.CLIENT, p.gen, slot), wanted.from_client, wanted.to_client, mut p.hears_client)
+    }
+    p.watch = wanted
+}
+
+/// Reads an answer for nobody. All of it is there a moment after its first bytes.
+priv fn drift(mut d: Desk, mut poll: std.sys.Poller, mut p: Passage, slot: u64, until_ns: u64) needs { Host } {
+    let now = std.sys.Clock.now()
+    let is_open = loop {
+        match read_link(mut p.res.link) {
+            .Moved(_) => {
+                p.res.link.rx.clear()
+                p.is_over = true
+                p.moved_ns = now
+            },
+            .Blocked => break true,
+            _ => break false,
+        }
+    }
+    if is_open && now < until_ns && !(p.is_over && now - p.moved_ns >= SWEEP_NS) {
+        if !p.watch.from_link { gateway.net.rewatch(mut poll, p.res.link.fd, gateway.net.token(gateway.net.LINK, p.gen, slot), true, false, mut p.hears_link) }
+        p.watch.from_link = true
+        return
+    }
+    if p.hears_link { gateway.net.unwatch(mut poll, p.res.link.fd) }
+    p.hears_link = false
+    p.is_live = false
+    hold(d) { mut h => h.passengers -= 1 }
+    abandon(mut d, mut p.res)
+    d.world.end()
+}
+
+/// Puts what others want to send into the buffers of its streams. Gives back which ones have something new. `letters` keeps what is
+/// for a stream that has not got here yet.
+priv fn deliver(d: Desk, mut letters: Vec<Letter>, mut boats: Vec<Passage>) -> Vec<u64> {
+    while move d.world.letters.try_recv() is .Ok(letter) { letters.push(letter) }
+    let touched: Vec<u64> = []
+    if letters.is_empty() { return touched }
+    let early: Vec<Letter> = []
+    for letter in letters {
+        let found: Option<u64> = .None
+        for slot in 0..boats.len() { if boats[slot].is_live && boats[slot].role is .Parked { serial, .. } && serial == letter.serial { found = .Some(slot) } }
+        if found is .Some(slot) {
+            if boats[slot].is_over { continue }
+            boats[slot].client.tx.consume(boats[slot].sent)
+            boats[slot].sent = 0
+            if boats[slot].client.tx.len() + letter.bytes.len() > MOST_UNREAD {
+                boats[slot].client.is_gone = true
+            } else {
+                boats[slot].client.tx.push_bytes(letter.bytes)
+                boats[slot].is_over = letter.is_last
+            }
+            touched.push(slot)
+        } else if d.world.has_parked(letter.serial) {
+            early.push(letter.clone())
+        }
+    }
+    letters = early
+    touched
+}

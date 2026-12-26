@@ -1,3 +1,5 @@
+import { effortsOf } from "./smart.mjs";
+
 /**
  * What `src/names.blood`, `src/choose.blood` and `src/scores.blood` have to know about a mapping to
  * route to it or past it. The rules live in TypeScript; here its functions are called for every
@@ -112,21 +114,19 @@ function unitPrice(mapping) {
 const isRealtime = (mapping) =>
 	mapping.realtime === true || mapping.realtimeTranscription === true;
 
-/** Whether a model answers chats, with text or with text and images, and is not reached over an image API. */
-const answersChats = ({ output = ["text"], providers: mappings }) =>
-	output[0] === "text" &&
-	output.slice(1).every((kind) => kind === "image") &&
-	!(
-		output.length > 1 &&
-		mappings.some(({ imageGenerations }) => imageGenerations === true)
-	);
+/** Models for sessions only. No chat may name them, and yet `auto` comes to them when somebody sends it a recording. */
+export const isLive = (model) =>
+	model.providers.every(isRealtime) &&
+	(model.output ?? ["text"]).includes("text");
+
+/** Whether a model answers chats, with text, images or both. */
+const answersChats = ({ output = ["text"] }) =>
+	output.length > 0 &&
+	output.every((kind) => kind === "text" || kind === "image");
 
 /** Whether requests for the model reach chat completions with text alone. */
 const isRoutable = (model) =>
-	answersChats(model) &&
-	!model.imageInputRequired &&
-	!model.enterpriseOnly &&
-	!model.providers.every(isRealtime) &&
+	(answersChats(model) || isLive(model)) &&
 	model.providers.every(({ providerId }) => providerId !== "llmgateway");
 
 /**
@@ -137,7 +137,7 @@ export function describe(model, mapping) {
 	if (!isRoutable(model)) {
 		return undefined;
 	}
-	const { regionConfig } = providersById.get(mapping.providerId);
+	const regionConfig = providersById.get(mapping.providerId)?.regionConfig;
 	const isStable = (stability) =>
 		stability !== "unstable" && stability !== "experimental";
 	const isAuto = DEFAULT_SMART_ROUTING_MODELS.includes(model.id);
@@ -168,5 +168,7 @@ export function describe(model, mapping) {
 			mapping.reasoningEfforts,
 			"low",
 		),
+		autoEfforts: effortsOf(model.id, mapping),
+		cacheWritePrice: mapping.cacheWriteInputPrice,
 	};
 }

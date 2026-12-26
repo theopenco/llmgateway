@@ -1,0 +1,163 @@
+/// What becomes of a chat whose client has left while the provider was at work: its prompt is priced by
+/// [[gateway.prompt_usage]] when the provider had not counted it. And what every other chat leaves behind for that.
+namespace gateway.canceled
+
+pub struct State {
+    /// The attempt has reached the provider. One canceled before costs nothing.
+    pub is_called: bool = false,
+    /// What stands in for the counts the provider never sent.
+    pub prompt: Option<gateway.prompt_usage.Estimate> = .None,
+}
+
+/// Longer prompts are digested on a thread, so that the reactor goes on.
+priv const MOST_AT_ONCE: u64 = 32_768
+
+/// Begins the bill of a canceled request.
+pub fn begin(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    c.canceled.prompt = .None
+    if !r.cfg.bills_canceled {
+        gateway.ending.bill_nothing(mut c)
+        gateway.ending.ask_margins(mut r, mut c, f, .Margins)
+        return
+    }
+    if !c.canceled.is_called {
+        let nothing = gateway.costs.Settled.nothing()
+        nothing.usage.completion_tokens = .Some(0)
+        c.bill.settled = .Some(nothing)
+        gateway.ending.ask_margins(mut r, mut c, f, .Margins)
+        return
+    }
+    if c.attempt.streaming && c.attempt.stream.prompt_reported {
+        gateway.ending.ask_discounts(mut r, mut c, f, .LogDiscounts)
+        return
+    }
+    let scope = scope_of(r, c)
+    let ask = gateway.prompt_usage.Ask {
+        prompt: prompt_of(r, c),
+        body: if scope.wants_body() { gateway.attempt.body_again(mut r, mut c) } else { std.bytes.Bytes.new() },
+        searches: gateway.search.live(c.request) is .Some(_),
+        picture_tokens: gateway.chat_request.media_tokens(c.request, r.catalogue.models[c.choice.model].picture_tokens),
+        scope,
+    }
+    gateway.chat.to(r, mut c, .LeftPrompt)
+    gateway.errands.send(mut r, f, .LeftPrompt(ask))
+}
+
+/// The estimate is back.
+pub fn take(mut r: gateway.server.Reactor, mut c: gateway.chat.Chat, f: u64, move estimate: gateway.prompt_usage.Estimate) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if estimate.command is .Some(command) { gateway.chat.send(mut r, command) }
+    c.canceled.prompt = .Some(estimate)
+    gateway.ending.ask_discounts(mut r, mut c, f, .LogDiscounts)
+}
+
+/// The tier a canceled request is priced at. Without word from the provider that is the cheaper one, if it was asked for.
+pub fn tier_of(r: gateway.server.Reactor, c: gateway.chat.Chat, move served: Option<str>) -> Option<str> {
+    if served is .Some(_) { return served }
+    if gateway.options.forwarded(r, c) is .Some(tier) && tier == "flex" { .Some(tier) } else { .None }
+}
+
+/// Keeps the counts of a turn the provider has finished, for one of the same conversation that is canceled. `asker` is the
+/// flight the chat was made for, see [[gateway.ride.asker_of]].
+pub fn remember(mut r: gateway.server.Reactor, c: gateway.chat.Chat, asker: (u64, u32)) {
+    let .Some(turn) = turn_of(r, c) else { return }
+    if turn.is_long() {
+        let Turn { scope, prompt, usage, searched } = turn
+        r.outbox.push(.Later(.RememberPrompt { scope, prompt, usage, searched }))
+    } else if turn.command() is .Some(command) {
+        gateway.ride.send_behind(mut r, asker, !c.request.stream, command)
+    }
+}
+
+/// The same for a chat a thread waits for: it hears of the command ahead of the answer, and sends it when it has given back
+/// what the request had. `false` when that is not possible and [[remember]] has to do it.
+pub fn lend(mut r: gateway.server.Reactor, c: gateway.chat.Chat, f: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if c.request.stream || !gateway.ride.is_called(c) { return false }
+    let .Some(turn) = turn_of(r, c) else { return false }
+    if turn.is_long() { return false }
+    let .Some(command) = turn.command() else { return false }
+    gateway.ride.lend(mut r, c, f, command)
+}
+
+/// A turn whose prompt the provider has counted.
+priv struct Turn {
+    scope: gateway.prompt_usage.Scope,
+    prompt: gateway.prompt_usage.Prompt,
+    usage: gateway.prompt_usage.Usage,
+    searched: bool,
+}
+
+priv fn Turn.is_long(t: Turn) -> bool { t.prompt.messages.len() + t.prompt.tools.len() > MOST_AT_ONCE }
+
+priv fn Turn.command(t: Turn) -> Option<Vec<str>> { gateway.prompt_usage.remembered(t.scope, t.prompt, t.usage, t.searched) }
+
+priv fn turn_of(r: gateway.server.Reactor, c: gateway.chat.Chat) -> Option<Turn> {
+    if !r.cfg.bills_canceled || gateway.drawing.draws(r.routes[c.attempt.route].mapping) || c.attempt.broken is .Some(_) { return .None }
+    if !c.attempt.canceled && c.attempt.verdict is .Some(verdict) && verdict.failed { return .None }
+    let .Some(settled) = c.bill.settled else { return .None }
+    if (settled.costs.total ?? 0.0) <= 0.0 { return .None }
+    let counts: gateway.types.Usage = if c.request.stream {
+        if c.attempt.streaming && c.attempt.stream.prompt_reported { c.attempt.stream.usage.clone() } else { return .None }
+    } else if c.attempt.reply is .Some(reply) {
+        reply.usage.clone()
+    } else {
+        return .None
+    }
+    if (counts.prompt_tokens ?? 0) == 0 { return .None }
+    let usage = gateway.prompt_usage.Usage {
+        prompt: counts.prompt_tokens ?? 0,
+        cached: counts.cached_tokens ?? 0,
+        written: counts.cache_write_tokens ?? 0,
+        written_1h: counts.cache_write_1h_tokens ?? 0,
+    }
+    // What the gateway has found itself stands in the messages, so the next turn sends it again.
+    let searched = c.search.bill is .None && settled.costs.searches > 0
+    .Some(Turn { scope: scope_of(r, c), prompt: prompt_of(r, c), usage, searched })
+}
+
+priv fn scope_of(r: gateway.server.Reactor, c: gateway.chat.Chat) -> gateway.prompt_usage.Scope {
+    let route = r.routes[c.attempt.route]
+    let model = gateway.attempt.model_of(r, c)
+    gateway.prompt_usage.Scope {
+        secret: r.cfg.hash_secrets[0].clone(),
+        organization_id: c.organization_id.clone(),
+        provider_key_id: if c.purse.key is .Some(key) && key.credential.kind is .Own { key.credential.row_id.clone() } else { .None },
+        session_id: session_of(c),
+        provider: route.provider_id.clone(),
+        location: route.location.clone(),
+        // Whoever takes over from the organization's own provider is measured by what that one says, which is not about it.
+        caching: if c.purse.first == "custom" && route.provider_id != "custom" {
+            gateway.prompt_usage.Caching {}
+        } else {
+            route.mapping.caching
+        },
+        keeps_more: r.catalogue.keep_more.contains(model),
+        is_marked: c.request.has_cache_markers,
+        model,
+    }
+}
+
+/// The id of the session as the caller gave it: [[gateway.chat.Chat.session_id]] has U+FFFD for half a character.
+priv fn session_of(c: gateway.chat.Chat) -> Option<str> {
+    let id = c.session_id.clone()?
+    if c.request.has_halves && c.request.session_id is .Some(given) && gateway.halves.joined(given) == id { return .Some(given.clone()) }
+    .Some(marked(c, id))
+}
+
+/// A text in which nothing but a half looks like the stand-in for one.
+priv fn marked(c: gateway.chat.Chat, text: str) -> str {
+    if c.request.has_halves || !gateway.halves.has_stand_ins(text) { return text.clone() }
+    let safe = std.bytes.Bytes.with_capacity(text.len() + 4)
+    safe.push_str(text)
+    gateway.halves.protect(mut safe)
+    safe.into_str_lossy()
+}
+
+priv fn prompt_of(r: gateway.server.Reactor, c: gateway.chat.Chat) -> gateway.prompt_usage.Prompt {
+    let tools: str = if gateway.chat_request.tools_json(c.request) is .Some(json) { json.to_owned() } else { "" }
+    gateway.prompt_usage.Prompt {
+        messages: marked(c, gateway.ending.logged_messages(r, c)),
+        tools,
+        format: c.request.response_format_json.clone() ?? "",
+        search: if c.request.search is .Some(tool) { tool.json() } else { "" },
+    }
+}

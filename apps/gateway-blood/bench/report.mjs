@@ -44,9 +44,11 @@ const CPU_METRICS = {
 	instructions_per_request: (run) => run.gateway?.instructions_per_request,
 };
 
+/** What a cell is read for, by the first part of its name. */
 const metricsOf = (cell) =>
 	({
 		json: JSON_METRICS,
+		endpoint: { ...JSON_METRICS, ...CPU_METRICS },
 		overhead: JSON_METRICS,
 		stream: STREAM_METRICS,
 		paced: PACED_METRICS,
@@ -201,6 +203,7 @@ export function summarize({ runs, sides, details }) {
 		});
 	const summary = {
 		json: group("json", ["rps", "p50_ms", "p95_ms", "p99_ms"]),
+		endpoint: group("endpoint", ["rps", "p99_ms", "cpu_us_per_request"]),
 		stream: medians("stream", [
 			"streams_per_s",
 			"ttft_p50_ms",

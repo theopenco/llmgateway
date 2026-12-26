@@ -1,0 +1,85 @@
+namespace gateway.desk
+
+priv fn opened_to(w: World, url: str, is_guarded: bool) -> str needs { Host } {
+    let .Some(d) = Desk.open(w, 0) else { return "no desk" }
+    try {
+        let link = open_socket_to(mut d, url, [Header { name: "Authorization", value: "Bearer k" }], is_guarded, 300)?
+        let deflate: str = if link.deflate is .Some(is_fresh) { "$is_fresh" } else { "none" }
+        link.drop()
+        "open $deflate ${link.ahead.len()}"
+    } catch {
+        Unopened.Late => "late",
+        Unopened.Private => "private",
+        Unopened.Declined(status) => "declined $status",
+        Unopened.Broken(message) => "broken $message",
+    }
+}
+
+/// Lets one provider answer a handshake with `answer`, in which ACCEPT stands for the right key: what it was asked, and what
+/// came of it. `through` goes over a proxy instead of `url`, in which PORT is the provider's.
+priv fn dial(answer: str, url: str = "ws://127.0.0.1:PORT/v1/x?model=a%20b", through_proxy: bool = false, is_guarded: bool = false) -> (str, str) needs { Host, std.tasks.Tasks } {
+    let opened = try std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})
+    let .Ok(listener) = opened else { return ("", "cannot listen") }
+    let port = std.sys.Net.local_port(listener) ?? 0
+    let cfg = settings()
+    if through_proxy { cfg.provider_proxy = (try http.parse_url("http://127.0.0.1:$port")).ok() }
+    let w = World.new(cfg, gateway.video_source.settings { _ => .None }, gateway.catalogue.Catalogue.of([], [], []), gateway.route.Table {}, ONE_EACH, -1)
+    let result = scope {
+        let asked = fork { shake_once(listener, answer) }
+        let said: str = opened_to(w, url.replace("PORT", "$port"), is_guarded)
+        // One that was never called is let go.
+        if (try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)) is .Ok(fd) { std.sys.Net.close_quiet(move fd) }
+        (asked.join_ok(), said)
+    }
+    std.sys.Net.close_quiet(move listener)
+    w.close()
+    result
+}
+
+priv fn shake_once(listener: std.os.Fd, answer: str) -> str needs { std.sys.Net, std.sys.Clock } {
+    let taken = try std.sys.Net.accept(listener)
+    let .Ok(fd) = taken else { return "" }
+    let rx = std.bytes.Bytes.new()
+    loop {
+        let got = std.sys.Net.recv(fd, mut rx) ?? 0
+        if got == 0 || std.bytes.find(rx, 0, rx.len(), "\r\n\r\n") < rx.len() { break }
+    }
+    let asked = rx.into_str_lossy()
+    let from = (asked.find("Sec-WebSocket-Key: ") ?? 0) + 19
+    let key: str = if from + 24 <= asked.len() { asked[from..(from + 24)].clone() } else { "" }
+    std.sys.Net.send(fd, std.bytes.of_str(answer.replace("ACCEPT", http.websocket_accept_key(key)))) ?? ()
+    // Silence is only silence while the connection stands.
+    if !answer.ends_with("gone") { std.sys.Clock.sleep(std.time.millis(400)) }
+    std.sys.Net.close_quiet(move fd)
+    if key.is_empty() { asked } else { asked.replace(key, "KEY") }
+}
+
+priv const SWITCH: str = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ACCEPT\r\n"
+
+test "a WebSocket to a provider opens as with ws, and fails in its ways" {
+    provide { Host, std.tasks.PoolTasks } {
+        let (asked, said) = dial("${SWITCH}\r\nmore")
+        assert said == "open none 4"
+        assert asked.starts_with("GET /v1/x?model=a%20b HTTP/1.1\r\nAuthorization: Bearer k\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: KEY\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Extensions: permessage-deflate; client_max_window_bits\r\nHost: 127.0.0.1:")
+        assert dial("HTTP/1.1 103 Early Hints\r\nlink: x\r\n\r\n${SWITCH}Sec-WebSocket-Extensions: permessage-deflate; server_no_context_takeover\r\n\r\n").1 == "open true 0"
+        assert dial("HTTP/1.1 403 Forbidden\r\nContent-Length: 2\r\n\r\nno").1 == "declined 403"
+        assert dial("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: nonsense\r\n\r\n").1 == "broken Invalid Sec-WebSocket-Accept header"
+        assert dial("").1 == "late"
+        assert dial("HTTP/1.1 101 Switching Protocols\r\n\r\n").1 == "late"
+        assert dial("SSH-2.0-gone").1.starts_with("broken ")
+        assert dial("", "ws://127.0.0.1:1/").1.contains("connect ECONNREFUSED 127.0.0.1:1")
+        assert dial("", "ws://127.0.0.1:PORT/#part").1 == "broken The URL contains a fragment identifier"
+        assert dial("", "ftp://127.0.0.1/").1.starts_with("broken The URL's protocol")
+        assert dial("", "ws://127.0.0.1:PORT/", false, true).1 == "private"
+    }
+}
+
+test "a proxy is asked for the whole address, and names in it become a header" {
+    provide { Host, std.tasks.PoolTasks } {
+        let (asked, said) = dial("${SWITCH}\r\n", "wss://api.example.com/v1/x?a=1", true)
+        assert said == "open none 0"
+        assert asked.starts_with("GET https://api.example.com/v1/x?a=1 HTTP/1.1\r\n") && asked.ends_with("\r\nHost: api.example.com\r\n\r\n")
+        let (from_url, _) = dial("${SWITCH}\r\n", "ws://us%20er:p@127.0.0.1:PORT")
+        assert from_url.starts_with("GET / HTTP/1.1\r\nAuthorization: Bearer k\r\n") && !from_url.contains("Basic")
+    }
+}
