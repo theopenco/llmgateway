@@ -35,8 +35,9 @@ export function resolveUserOrganizationLimit(
 /**
  * Organizations counted toward each user's limit, in any role. DevPass and Chat
  * organizations are created automatically and have no other members, so they do
- * not count. Neither does a blocked one while it is blocked. Unblocking it checks
- * no limit: its members keep their membership, over the limit if need be.
+ * not count. Neither does a blocked or disabled one (status `deleted`); one
+ * suspended for a review (`inactive`) does. Restoring one checks no limit: its
+ * members keep their membership, over the limit if need be.
  */
 export async function countUserOrganizations(
 	client: Pick<DbTransaction, "select">,

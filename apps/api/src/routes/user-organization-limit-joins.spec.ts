@@ -346,6 +346,34 @@ describe("an account held back until its email is verified", () => {
 	);
 });
 
+// The company's own login vouches for them, so verification is not asked for.
+test("an account from the company's login joins unverified, but only with a free slot", async () => {
+	await setSignInProtection({ unverifiedActions: "all" });
+	const address = "contractor@elsewhere.example";
+	await createUnverifiedUser(PERSON, address);
+	await db.delete(tables.account).where(eq(tables.account.userId, PERSON));
+	await db.insert(tables.account).values({
+		accountId: address,
+		providerId: `${TEAM}-sso`,
+		userId: PERSON,
+	});
+	await fillSlots(3);
+
+	const refused = await signInThroughCompany(address, TEAM);
+	expect(await membership()).toBeUndefined();
+	expect(await limitAlerts()).toHaveLength(1);
+	// Not a member, so no company vouches for them: still held back.
+	await expectRefused(await createOrganization(refused));
+
+	await setLimit(4);
+	await signInThroughCompany(address, TEAM);
+	expect((await membership())?.role).toBe("developer");
+	const person = await db.query.user.findFirst({
+		where: { id: { eq: PERSON } },
+	});
+	expect(person?.emailVerified).toBe(false);
+});
+
 describe("a member removed on the Team page", () => {
 	beforeEach(async () => {
 		await createPerson(true);
@@ -396,7 +424,8 @@ describe("a member removed on the Team page", () => {
 			await expectPushRefused(await joins[name](), "organization limit");
 			expect(await membership()).toBeUndefined();
 			expect(await inviteStatus(TEAM)).toBe("pending");
-			expect((await limitAlerts()).length).toBeGreaterThan(0);
+			// A push reports the invite and itself: each is retried differently.
+			expect(await limitAlerts()).toHaveLength(name.startsWith("SCIM") ? 2 : 1);
 
 			await setLimit(4);
 			await joins[name]();
