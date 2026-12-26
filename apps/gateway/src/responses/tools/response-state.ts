@@ -822,7 +822,18 @@ async function resolveBundledItems(
 	const readNext = async () => {
 		for (let next = queue.shift(); next; next = queue.shift()) {
 			const [responseId, wanted] = next;
-			const bundle = await readBundle(responseId, projectId);
+			let bundle: ResponseBundle | null;
+			try {
+				bundle = await readBundle(responseId, projectId);
+			} catch (error) {
+				// A conversation may keep its own copy of the same item in Redis.
+				const copies = await readStandaloneItems(wanted, projectId);
+				if (!copies) {
+					throw error;
+				}
+				copies.forEach((item, id) => found.set(id, item));
+				continue;
+			}
 			bundle?.output.forEach((item, index) => {
 				const id = ownItemId(item);
 				if (id !== null && bundle.generated[index] && wanted.includes(id)) {
@@ -838,6 +849,32 @@ async function resolveBundledItems(
 		),
 	);
 	return found;
+}
+
+/** Generated items stored on their own, or null unless all of them are. */
+async function readStandaloneItems(
+	itemIds: string[],
+	projectId: string,
+): Promise<Map<string, unknown> | null> {
+	try {
+		const values = await getResponsesStorage().getMany(
+			itemIds.map((id) => itemStorageKey(projectId, generatedItemRef(id))),
+		);
+		const items = new Map<string, unknown>();
+		for (const [index, value] of values.entries()) {
+			if (!value) {
+				return null;
+			}
+			items.set(itemIds[index]!, JSON.parse(value));
+		}
+		return items;
+	} catch (error) {
+		logger.warn("Failed to read items stored on their own", {
+			projectId,
+			error,
+		});
+		return null;
+	}
 }
 
 /** Whether a DELETE hides the response, whatever else is stored for it. */
@@ -930,6 +967,11 @@ async function readBundle(
 				Math.ceil(remainingMs / 1000),
 			);
 			await storage.setBufferIfAbsent(key, data, ARCHIVED_HOT_TTL_SECONDS);
+			// A DELETE that ran meanwhile must not leave this copy behind.
+			if (await isDeleted(storage, responseId, projectId)) {
+				await storage.delete([key]);
+				return null;
+			}
 		} catch (error) {
 			logger.warn("Failed to cache an archived response", {
 				responseId,
@@ -1372,12 +1414,16 @@ export async function deleteStoredResponse(
 	} = {},
 ): Promise<boolean> {
 	const storage = getResponsesStorage();
-	// The setting is cached: a bundle in Redis shows it was just turned on.
+	// A record in Redis was never archived: storing a bundle removes it. The
+	// setting is cached, so a bundle in Redis counts even if it says "never".
+	const raw = await storage.get(responseStorageKey(projectId, responseId));
+	const isRecord = raw !== null && !("deleted" in JSON.parse(raw));
 	const archived =
-		(await mayHaveArchivedResponses()) ||
-		(isResponsesArchiveConfigured() &&
-			(await storage.getBuffer(bundleStorageKey(projectId, responseId))) !==
-				null);
+		!isRecord &&
+		((await mayHaveArchivedResponses()) ||
+			(isResponsesArchiveConfigured() &&
+				(await storage.getBuffer(bundleStorageKey(projectId, responseId))) !==
+					null));
 	const stopBackgroundRun = async () => {
 		await (options.cancelBackground ?? cancelBackgroundOutcome)(
 			responseId,

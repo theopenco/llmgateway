@@ -4,8 +4,8 @@ import {
 	eq,
 	gt,
 	gte,
+	isOrganizationBlocked,
 	or,
-	organizationHasNoOpenBlock,
 	organizationNotOnLegalHold,
 	tables,
 } from "@llmgateway/db";
@@ -17,7 +17,7 @@ import { deleteGcsPrefix } from "@llmgateway/shared/gcs";
 const LOOKBACK_MS = 32 * 24 * 60 * 60 * 1000;
 const PAGE_SIZE = 500;
 const REQUEST_TIMEOUT_MS = 30_000;
-/** Failures in a row that end a pass: the bucket is down, tomorrow retries. */
+/** Failures in a row that skip a bucket for the pass; the next one retries. */
 const MAX_FAILURES = 3;
 
 /**
@@ -52,70 +52,82 @@ export async function purgeDeletedProjectResponses(
 	}
 	const since = new Date(now.getTime() - LOOKBACK_MS);
 	const { organization, project } = tables;
-	const mayPurge = () =>
+	const deletedAndNotHeld = () =>
 		and(
+			or(
+				and(eq(project.status, "deleted"), gte(project.updatedAt, since)),
+				and(
+					eq(organization.status, "deleted"),
+					gte(organization.updatedAt, since),
+				),
+			),
 			organizationNotOnLegalHold(project.organizationId),
-			organizationHasNoOpenBlock(project.organizationId),
 		);
+	const failures = new Map<string, number>();
+	const isDown = (bucket: string) =>
+		(failures.get(bucket) ?? 0) >= MAX_FAILURES;
 	let purged = 0;
-	let failures = 0;
 	let after = "";
 	while (!isStopRequested()) {
 		const rows = await db
-			.select({ id: project.id })
+			.select({ id: project.id, organizationId: project.organizationId })
 			.from(project)
 			.innerJoin(organization, eq(project.organizationId, organization.id))
-			.where(
-				and(
-					gt(project.id, after),
-					or(
-						and(eq(project.status, "deleted"), gte(project.updatedAt, since)),
-						and(
-							eq(organization.status, "deleted"),
-							gte(organization.updatedAt, since),
-						),
-					),
-					mayPurge(),
-				),
-			)
+			.where(and(gt(project.id, after), deletedAndNotHeld()))
 			.orderBy(project.id)
 			.limit(PAGE_SIZE);
-		for (const { id } of rows) {
-			if (isStopRequested()) {
-				return purged;
-			}
-			// Asked again before every batch, so a hold or block placed meanwhile
-			// stops it.
-			const shouldContinue = async () => {
+		for (const { id, organizationId } of rows) {
+			// Asked again before every batch: a hold, a block or a restored
+			// organization stops the deletion.
+			const mayPurge = async () => {
 				if (isStopRequested()) {
 					return false;
 				}
-				const allowed = await db
+				const current = await db
 					.select({ id: project.id })
 					.from(project)
-					.where(and(eq(project.id, id), mayPurge()));
-				return allowed.length > 0;
+					.innerJoin(organization, eq(project.organizationId, organization.id))
+					.where(and(eq(project.id, id), deletedAndNotHeld()));
+				return (
+					current.length > 0 &&
+					!(await isOrganizationBlocked(db, organizationId))
+				);
 			};
-			try {
-				let done = true;
-				for (const bucket of buckets) {
-					done &&= await deleteGcsPrefix(bucket, responsesArchivePrefix(id), {
-						timeoutMs: REQUEST_TIMEOUT_MS,
-						shouldContinue,
+			if (isStopRequested() || buckets.every(isDown)) {
+				return purged;
+			}
+			if (!(await mayPurge())) {
+				continue;
+			}
+			let done = true;
+			for (const bucket of buckets) {
+				if (isDown(bucket)) {
+					done = false;
+					continue;
+				}
+				try {
+					const finished = await deleteGcsPrefix(
+						bucket,
+						responsesArchivePrefix(id),
+						{ timeoutMs: REQUEST_TIMEOUT_MS, shouldContinue: mayPurge },
+					);
+					failures.set(bucket, 0);
+					if (!finished) {
+						done = false;
+						break;
+					}
+				} catch (error) {
+					done = false;
+					failures.set(bucket, (failures.get(bucket) ?? 0) + 1);
+					logger.error("Failed to purge a deleted project's stored responses", {
+						projectId: id,
+						bucket,
+						error,
 					});
 				}
-				failures = 0;
-				if (done) {
-					purged++;
-				}
-			} catch (error) {
-				logger.error("Failed to purge a deleted project's stored responses", {
-					projectId: id,
-					error,
-				});
-				if (++failures >= MAX_FAILURES) {
-					return purged;
-				}
+			}
+			if (done) {
+				purged++;
 			}
 		}
 		if (rows.length < PAGE_SIZE) {

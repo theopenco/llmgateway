@@ -25,6 +25,8 @@ export const ARCHIVED_HOT_TTL_SECONDS = 60 * 60;
 
 /** No request waits longer than this for the admin setting. */
 const SETTING_TIMEOUT_MS = 100;
+const SETTING_WARNING_INTERVAL_MS = 60_000;
+let lastSettingWarningAt = 0;
 const WRITE_TIMEOUT_MS = 10_000;
 // Reads and their retry share one deadline: a customer is waiting.
 const READ_DEADLINE_MS = 5_000;
@@ -63,7 +65,11 @@ async function readSetting(): Promise<ResponsesArchiveSetting | null> {
 			}),
 		]);
 	} catch (error) {
-		logger.warn("Responses archive setting unavailable", { error });
+		const now = Date.now();
+		if (now - lastSettingWarningAt >= SETTING_WARNING_INTERVAL_MS) {
+			lastSettingWarningAt = now;
+			logger.warn("Responses archive setting unavailable", { error });
+		}
 		return null;
 	} finally {
 		clearTimeout(timer);

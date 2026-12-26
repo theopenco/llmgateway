@@ -13,6 +13,7 @@ import {
 	getStoredResponse,
 	resolveItemReferences,
 	RESPONSES_TTL_SECONDS,
+	storeItems,
 	storeResponse,
 	type StoredResponseData,
 } from "./tools/response-state.js";
@@ -345,6 +346,39 @@ describe("responses archive", () => {
 		expect(await getStoredResponse("resp_1", PROJECT)).not.toBeNull();
 		expect(await deleteStoredResponse("resp_1", PROJECT)).toBe(true);
 		expect(gcs.objects.size).toBe(0);
+	});
+
+	it("deletes a response that was never archived without the bucket", async () => {
+		setting.mockResolvedValue("off");
+		await storeAndArchive();
+		gcs.deleteGcsObject.mockRejectedValue(new Error("down"));
+		expect(await deleteStoredResponse("resp_1", PROJECT)).toBe(true);
+		expect(gcs.deleteGcsObject).not.toHaveBeenCalled();
+	});
+
+	it("uses an item's own copy while the bucket is unreachable", async () => {
+		await storeAndArchive();
+		await storeItems(PROJECT, [{ item: output[0], generated: true }]);
+		expireFromRedis();
+		gcs.readGcsObject.mockRejectedValue(new Error("down"));
+		expect(
+			await resolveItemReferences(
+				[{ type: "item_reference", id: "msg_1" }],
+				PROJECT,
+			),
+		).toEqual(output);
+	});
+
+	it("leaves no Redis copy when a delete overtakes a read", async () => {
+		await storeAndArchive();
+		expireFromRedis();
+		const object = gcs.objects.get(OBJECT)!;
+		gcs.readGcsObject.mockImplementationOnce(async () => {
+			await deleteStoredResponse("resp_1", PROJECT);
+			return object;
+		});
+		expect(await getStoredResponse("resp_1", PROJECT)).toBeNull();
+		expect(memory.buffers.size).toBe(0);
 	});
 
 	it("asks the bucket when the setting cannot be read", async () => {

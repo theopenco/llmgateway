@@ -113,7 +113,47 @@ test("leaves a blocked organization alone until the block is lifted", async () =
 	expect(purgedPrefixes("one")).toContain(prefix);
 });
 
-test("ends the pass when the bucket keeps failing", async () => {
+test("leaves an organization blocked before block records alone", async () => {
+	await db
+		.update(tables.organization)
+		.set({ blockReason: "Terms of service" })
+		.where(eq(tables.organization.id, "rap-deleted-org"));
+	await purgeDeletedProjectResponses();
+	expect(purgedPrefixes("one")).toEqual(["responses/v1/rap-deleted/"]);
+});
+
+test("stops when the organization is restored during the purge", async () => {
+	const answers: (boolean | undefined)[] = [];
+	deletePrefix.mockImplementation(async (_bucket, prefix, options) => {
+		if (!prefix.includes("/rap-of-deleted-org/")) {
+			return true;
+		}
+		await db
+			.update(tables.organization)
+			.set({ status: "active" })
+			.where(eq(tables.organization.id, "rap-deleted-org"));
+		answers.push(await options.shouldContinue?.());
+		return false;
+	});
+	await purgeDeletedProjectResponses();
+	expect(answers).toEqual([false]);
+	expect(purgedPrefixes("two")).not.toContain(
+		"responses/v1/rap-of-deleted-org/",
+	);
+});
+
+test("goes on in a healthy bucket while another one fails", async () => {
+	deletePrefix.mockImplementation(async (bucket) => {
+		if (bucket === "one") {
+			throw new Error("down");
+		}
+		return true;
+	});
+	await purgeDeletedProjectResponses();
+	expect(purgedPrefixes("two")).toHaveLength(2);
+});
+
+test("skips a bucket that keeps failing", async () => {
 	await db
 		.update(tables.organizationBlock)
 		.set({ unblockedAt: new Date() })
@@ -125,7 +165,8 @@ test("ends the pass when the bucket keeps failing", async () => {
 	});
 	deletePrefix.mockRejectedValue(new Error("down"));
 	expect(await purgeDeletedProjectResponses()).toBe(0);
-	expect(deletePrefix).toHaveBeenCalledTimes(3);
+	// Three per bucket, although there are four projects.
+	expect(deletePrefix).toHaveBeenCalledTimes(6);
 });
 
 test("goes on after a project fails", async () => {
@@ -136,7 +177,10 @@ test("goes on after a project fails", async () => {
 		return true;
 	});
 	await purgeDeletedProjectResponses();
-	expect(purgedPrefixes("two")).toEqual(["responses/v1/rap-of-deleted-org/"]);
+	expect(purgedPrefixes("two")).toEqual([
+		"responses/v1/rap-deleted/",
+		"responses/v1/rap-of-deleted-org/",
+	]);
 });
 
 test("stops at a legal hold placed during the purge, and on shutdown", async () => {
