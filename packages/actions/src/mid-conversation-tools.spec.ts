@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vitest";
 
-import { placeAnthropicToolAdditions } from "./mid-conversation-tools.js";
+import { dropEmptyAssistantTurns } from "./drop-empty-assistant-turns.js";
+import {
+	filterToolLoads,
+	placeAnthropicToolAdditions,
+} from "./mid-conversation-tools.js";
 import { prepareRequestBody } from "./prepare-request-body.js";
 
 import type {
@@ -196,6 +200,31 @@ describe("tools added mid-conversation", () => {
 			);
 		},
 	);
+});
+
+describe("tool load markers", () => {
+	it("ignores a tool the conversation already called", () => {
+		const messages = conversation.map((message, index) =>
+			index === conversation.length - 1
+				? { ...message, loads_tools: ["lookup", "other"] }
+				: message,
+		);
+		expect(filterToolLoads(messages, () => true).at(-1)?.loads_tools).toEqual([
+			"other",
+		]);
+	});
+
+	it("move off a dropped empty turn", () => {
+		const { messages } = dropEmptyAssistantTurns([
+			{ role: "user", content: "a", loads_tools: ["x"] },
+			{ role: "assistant", content: "", loads_tools: ["y"] },
+			{ role: "user", content: "b" },
+		]);
+		expect(messages).toEqual([
+			{ role: "user", content: "a", loads_tools: ["x", "y"] },
+			{ role: "user", content: "b" },
+		]);
+	});
 });
 
 describe("placeAnthropicToolAdditions", () => {
