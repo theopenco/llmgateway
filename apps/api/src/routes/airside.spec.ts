@@ -5,6 +5,7 @@ import { apiAuth } from "@/auth/config.js";
 import { app } from "@/index.js";
 import { resolveVerificationCredential } from "@/lib/model-verification.js";
 import { resetModelSearchRowsMemo } from "@/routes/internal-models.js";
+import { whileSwitchingOff } from "@/testing-credential-lock.js";
 import { createTestUser, deleteAll } from "@/testing.js";
 import * as discordUtils from "@/utils/discord.js";
 import * as emailUtils from "@/utils/email.js";
@@ -633,6 +634,15 @@ describe("airside provider portal", () => {
 					"mistral",
 					"acme-sky",
 					"retired-catalogue",
+					"kinds-alone",
+					"kinds-old",
+					"kinds-stray",
+					"kinds-replaced",
+					"kinds-replaced-list",
+					"kinds-picked",
+					"kinds-locked",
+					"kinds-relinked",
+					"kinds-discarded",
 				]),
 			);
 		await deleteAll();
@@ -1395,6 +1405,45 @@ describe("airside provider portal", () => {
 			expect(serialized).not.toHaveProperty(field);
 		}
 		expect(JSON.stringify(listed)).not.toContain("obsolete-");
+	});
+
+	it("approves a first model while its provider gets a credential from an admin", async () => {
+		process.env.ADMIN_FULL_ACCESS_EMAILS = "ops@mistral.ai";
+		await setUserEmail("ops@mistral.ai");
+		const company = await createCompany(cookie);
+		const { id } = await claimProvider(cookie, company.id);
+		await activateClaim();
+		const { model } = await (await createModel(cookie, company.id)).json();
+		const claim = await db.query.providerClaim.findFirst({
+			where: { id: { eq: id } },
+		});
+		// The fixture links the key: put it back to await the approval.
+		const pendingId = claim!.providerKeyId!;
+		await db
+			.update(tables.providerClaim)
+			.set({ providerKeyId: null, pendingProviderKeyId: pendingId })
+			.where(eq(tables.providerClaim.id, id));
+		const approved = await whileSwitchingOff(
+			claim!.providerId,
+			pendingId,
+			async () =>
+				await app.request(
+					`/admin/airside/filings/${model.pendingFiling.id}/approve`,
+					json(cookie),
+				),
+			// Adding one links it to the claim last: the approval must not hold
+			// the claim while it waits, or neither gets on.
+			async (tx) =>
+				await tx
+					.select({ id: tables.providerClaim.id })
+					.from(tables.providerClaim)
+					.where(eq(tables.providerClaim.id, id))
+					.for("update", { noWait: true }),
+		);
+		expect(approved.status).toBe(200);
+		expect(
+			await db.query.providerClaim.findFirst({ where: { id: { eq: id } } }),
+		).toMatchObject({ providerKeyId: pendingId, pendingProviderKeyId: null });
 	});
 
 	it("approves descriptive and narrowing metadata after credential rotation without a new proof", async () => {
@@ -4606,6 +4655,146 @@ describe("airside provider portal", () => {
 			json(cookie, {}),
 		);
 		expect(again.status).toBe(409);
+	});
+
+	it("approves a carrier's key without taking kinds from unconverted ones", async () => {
+		process.env.ADMIN_FULL_ACCESS_EMAILS = "admin@example.com";
+		const company = await createCompany(cookie);
+		const everyKind = ["default", "enterprise", "plans"] as const;
+		type Audience = (typeof everyKind)[number][] | null;
+		const approve = async (
+			providerId: string,
+			others: { status?: "active" | "inactive"; audience: Audience }[],
+			options: {
+				submitted?: Audience;
+				replaced?: Audience;
+				switchingOff?: string;
+				/** What the save that holds the lock does to the claim or its key. */
+				meanwhile?: Parameters<typeof whileSwitchingOff>[3];
+			} = {},
+		) => {
+			await db
+				.insert(tables.provider)
+				.values({ id: providerId, name: "Test Carrier", description: "" });
+			const row = (
+				id: string,
+				values: Partial<typeof tables.providerKey.$inferInsert>,
+			) => ({
+				id,
+				provider: providerId,
+				managed: true,
+				...encryptProviderKeyForStorage("managed-provider-test-key", id, null),
+				...values,
+			});
+			const pendingId = `${providerId}-pending`;
+			const replacedId =
+				options.replaced === undefined ? null : `${providerId}-replaced`;
+			await db.insert(tables.providerKey).values([
+				row(pendingId, {
+					status: "inactive",
+					carrierSubmitted: true,
+					audience: options.submitted ?? [...everyKind],
+				}),
+				...others.map((values, index) => row(`${providerId}-${index}`, values)),
+				...(replacedId
+					? [row(replacedId, { audience: options.replaced })]
+					: []),
+			]);
+			const [claim] = await db
+				.insert(tables.providerClaim)
+				.values({
+					providerCompanyId: company.id,
+					providerId,
+					kind: "catalogue",
+					status: "active",
+					matchedDomain: "example.com",
+					customBaseUrl: "https://carrier.example.com",
+					providerKeyId: replacedId,
+					pendingProviderKeyId: pendingId,
+				})
+				.returning();
+			const send = async () =>
+				await app.request(
+					`/admin/airside/claims/${claim.id}/provider-key/approve`,
+					json(cookie, {}),
+				);
+			const res = options.switchingOff
+				? await whileSwitchingOff(
+						providerId,
+						options.switchingOff,
+						send,
+						options.meanwhile,
+					)
+				: await send();
+			if (options.meanwhile) {
+				return res.status;
+			}
+			expect(res.status).toBe(200);
+			const key = await db.query.providerKey.findFirst({
+				where: { id: { eq: pendingId } },
+			});
+			expect(key?.status).toBe("active");
+			return key?.audience;
+		};
+		expect(await approve("kinds-alone", [])).toEqual(everyKind);
+		expect(await approve("kinds-old", [{ audience: null }])).toBeNull();
+		expect(
+			await approve("kinds-stray", [
+				{ audience: null },
+				{ audience: [...everyKind] },
+			]),
+		).toEqual(everyKind);
+		// The key it replaces does not count, whichever rule that one followed.
+		expect(await approve("kinds-replaced", [], { replaced: null })).toEqual(
+			everyKind,
+		);
+		expect(
+			await approve("kinds-replaced-list", [{ audience: null }], {
+				replaced: [...everyKind],
+			}),
+		).toBeNull();
+		// Kinds an admin picked before the approval stay.
+		expect(
+			await approve("kinds-picked", [{ audience: null }], {
+				submitted: ["default"],
+			}),
+		).toEqual(["default"]);
+		// Another save switches the list off, and is not committed yet.
+		expect(
+			await approve(
+				"kinds-locked",
+				[{ audience: null }, { audience: [...everyKind] }],
+				{ switchingOff: "kinds-locked-1" },
+			),
+		).toBeNull();
+		// An admin sets another key meanwhile: approving would leave that one in
+		// service, unlinked and counted.
+		expect(
+			await approve(
+				"kinds-relinked",
+				[{ audience: null }, { audience: [...everyKind] }],
+				{
+					replaced: [...everyKind],
+					switchingOff: "kinds-relinked-replaced",
+					meanwhile: async (tx) =>
+						await tx
+							.update(tables.providerClaim)
+							.set({ providerKeyId: "kinds-relinked-1" })
+							.where(eq(tables.providerClaim.providerId, "kinds-relinked")),
+				},
+			),
+		).toBe(409);
+		// Or deletes the filed key: approving would put it back into service.
+		expect(
+			await approve("kinds-discarded", [{ audience: null }], {
+				switchingOff: "kinds-discarded-0",
+				meanwhile: async (tx) =>
+					await tx
+						.update(tables.providerKey)
+						.set({ status: "deleted" })
+						.where(eq(tables.providerKey.id, "kinds-discarded-pending")),
+			}),
+		).toBe(409);
 	});
 
 	it("preserves catalogue-owned credentials and identity after removal and revocation", async () => {
