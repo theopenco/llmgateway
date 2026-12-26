@@ -193,6 +193,11 @@ function Composer({
 				body: body || null,
 				confirmsAttempt,
 				sentTo,
+				seen: {
+					contactEmail: prospect.contactEmail,
+					step: prospect.sequenceStep + 1,
+					campaignId: prospect.campaignId,
+				},
 			},
 		});
 	const sendNow = (next: boolean) => {
@@ -229,6 +234,9 @@ function Composer({
 	const unconfirmed =
 		refusal && "attemptId" in refusal && refusal.attemptId ? refusal : null;
 
+	// Marking by hand logs this address, so it is always on screen.
+	const recipient = prospect.contactEmail ? ` to ${prospect.contactEmail}` : "";
+
 	if (!step) {
 		return (
 			<div className="flex flex-col gap-2 rounded-lg border border-border/60 p-3 text-sm">
@@ -244,7 +252,7 @@ function Composer({
 					disabled={log.isPending}
 					onClick={() => markSent()}
 				>
-					<Send className="mr-1.5 h-4 w-4" /> Log outreach
+					<Send className="mr-1.5 h-4 w-4" /> Log outreach{recipient}
 				</Button>
 			</div>
 		);
@@ -285,7 +293,7 @@ function Composer({
 			<div className="grid gap-1.5">
 				<div className="flex items-center justify-between">
 					<Label htmlFor="gp-subject" className="text-xs">
-						Email
+						Email{recipient}
 					</Label>
 					{draft ? (
 						<button
