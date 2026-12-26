@@ -61,8 +61,9 @@ export function cleanAddressReference(reference: string): string {
 	}
 	// Also an address without a host, such as `file:///a.js`.
 	const [, path, search] = /^([^?#]*)(\?[^#]*)?/.exec(reference) ?? [];
-	// `//name:password@host` names credentials without a scheme.
-	const target = path?.replace(/(^|[^\w:/.])\/\/[^/]*@/, "$1//");
+	// `//name:password@host` names credentials without a scheme. Only the first
+	// slashes can start a host; a later `//` belongs to the path.
+	const target = path?.replace(/^((?:[^/]*[^\w:/.])?)\/\/[^/]*@/, "$1//");
 	return `${target ?? ""}${allowedQuery(search ?? "")}`;
 }
 

@@ -73,6 +73,7 @@ describe("cleanAddressReference", () => {
 		["//app.example/a?x=MARKER", "//app.example/a"],
 		["//MARKER:MARKER@app.example/a?x=MARKER", "//app.example/a"],
 		["//app.example/@team/a", "//app.example/@team/a"],
+		["/a-//team@b/c?x=MARKER", "/a-//team@b/c"],
 		["https://app.example/a?x=one MARKER", "https://app.example/a"],
 		["mailto:team@app.example?subject=MARKER", "mailto:team@app.example"],
 		["file:///a/b.js?x=MARKER", "file:///a/b.js"],
