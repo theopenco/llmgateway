@@ -115,7 +115,7 @@ export async function validateRealtimeTools(
 			);
 		} catch (error) {
 			if (validationSignal.aborted) {
-				return validationAborted(signal);
+				return validationAborted(signal, new URL(config.server_url).hostname);
 			}
 			return refuseServerUrl(error);
 		}
@@ -123,13 +123,18 @@ export async function validateRealtimeTools(
 	return validationSignal.aborted ? validationAborted(signal) : null;
 }
 
-function validationAborted(signal: AbortSignal): RealtimeToolValidationError {
+function validationAborted(
+	signal: AbortSignal,
+	host?: string,
+): RealtimeToolValidationError {
 	return signal.aborted
 		? {
 				code: "tools_validation_canceled",
 				message: "Realtime tool validation was canceled.",
 			}
-		: refuseServerUrl(new RefusedUrlError({ reason: "DNS lookup failed" }));
+		: refuseServerUrl(
+				new RefusedUrlError({ reason: "DNS lookup failed", host }),
+			);
 }
 
 function refuseServerUrl(error: unknown): RealtimeToolValidationError {

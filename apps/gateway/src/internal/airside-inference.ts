@@ -70,6 +70,7 @@ import { REQUEST_API_FORMATS } from "@llmgateway/models";
 import {
 	estimateTokensFromText,
 	estimateTokensFromTextLength,
+	isRefusedUrlError,
 } from "@llmgateway/shared";
 import { getClientIpFromRequest } from "@llmgateway/shared/client-ip";
 import { assertSafeProviderUrl } from "@llmgateway/shared/url-safety-node";
@@ -365,14 +366,16 @@ function capLoggedOutput(text: string): string {
 }
 
 /** Names the provider endpoint as the failing side, not the gateway. */
-function upstreamFailureBody(signal: AbortSignal): string {
+function upstreamFailureBody(signal: AbortSignal, error?: unknown): string {
 	const timedOut =
 		signal.reason instanceof Error && signal.reason.name === "TimeoutError";
 	return JSON.stringify({
 		error: {
 			message: timedOut
 				? `The provider endpoint did not respond within ${UPSTREAM_TIMEOUT_MS / 1000} seconds.`
-				: "The request to the provider endpoint failed.",
+				: isRefusedUrlError(error)
+					? error.message
+					: "The request to the provider endpoint failed.",
 		},
 	});
 }
@@ -870,18 +873,20 @@ async function handleAirsideInference(c: Context<ServerTypes>) {
 		logRefusedUrl(error);
 		noteUpstreamError(errorText(error));
 		await recordResult();
-		return new Response(upstreamFailureBody(signal), {
+		return new Response(upstreamFailureBody(signal, error), {
 			status,
-			headers: attempted
-				? {
-						"content-type": "application/json",
-						"x-request-id": requestId,
-						"x-airside-inference": signAirsideInferenceResponse(
-							opened.envelope,
-							status,
-						),
-					}
-				: { "content-type": "application/json" },
+			// A refused endpoint is the carrier's to fix, not a gateway outage.
+			headers:
+				attempted || isRefusedUrlError(error)
+					? {
+							"content-type": "application/json",
+							"x-request-id": requestId,
+							"x-airside-inference": signAirsideInferenceResponse(
+								opened.envelope,
+								status,
+							),
+						}
+					: { "content-type": "application/json" },
 		});
 	}
 	const contentType =

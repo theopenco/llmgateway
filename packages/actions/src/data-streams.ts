@@ -177,7 +177,14 @@ export function validateDataStreamConfig(
 		throw new DataStreamConfigError("Webhook URL is required");
 	}
 	if (isProviderUrlGuardEnabled() && !config.url.startsWith("https://")) {
-		logRefusedUrl(new RefusedUrlError({ reason: "not https" }));
+		logRefusedUrl(
+			new RefusedUrlError({
+				reason: "not https",
+				host: URL.canParse(config.url)
+					? new URL(config.url).hostname
+					: undefined,
+			}),
+		);
 		throw new DataStreamConfigError(REFUSED_URL_MESSAGE);
 	}
 	if (!secret.signingSecret || secret.signingSecret.length < 16) {

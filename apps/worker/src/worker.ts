@@ -4128,9 +4128,7 @@ export async function processWebhookDeliveries(): Promise<void> {
 
 			const attempts = delivery.attempts + 1;
 			try {
-				// Checked at delivery time: https and literal checks, addresses
-				// checked when the socket connects (no DNS rebinding window), and no
-				// redirects.
+				// Checks the URL now and its address when the socket connects.
 				const res = await fetchSafeUserUrl(delivery.endpoint.url, {
 					method: "POST",
 					headers: {

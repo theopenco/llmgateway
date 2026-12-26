@@ -580,7 +580,6 @@ const META_MAX_REFERENCE_IMAGES = 20;
 const MAX_REFERENCE_IMAGES = 30;
 const MAX_REFERENCE_MEDIA = 10;
 const DEFAULT_MAX_REFERENCE_VIDEOS = 3;
-/** Bound on DNS validation of input video URLs before their scan. */
 const GEMINI_OMNI_MAX_SOURCE_VIDEO_SECONDS = 10;
 
 const videoReferenceImagesSchema = z

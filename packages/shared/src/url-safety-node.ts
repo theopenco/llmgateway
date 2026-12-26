@@ -43,11 +43,12 @@ async function resolvePublicAddresses(
 	host: string,
 	resolve: () => Promise<LookupAddress[]>,
 ): Promise<LookupAddress[]> {
+	let expired = false;
 	const ask = async () => {
 		try {
 			return await resolve();
 		} catch (error) {
-			if (NO_DNS_RECORD_CODES.has(getErrorCode(error) ?? "")) {
+			if (expired || NO_DNS_RECORD_CODES.has(getErrorCode(error) ?? "")) {
 				throw error;
 			}
 			return await resolve();
@@ -59,10 +60,10 @@ async function resolvePublicAddresses(
 		addresses = await Promise.race([
 			ask(),
 			new Promise<never>((_resolve, reject) => {
-				timer = setTimeout(
-					() => reject(new Error("DNS lookup timed out")),
-					LOOKUP_TIMEOUT_MS,
-				);
+				timer = setTimeout(() => {
+					expired = true;
+					reject(new Error("DNS lookup timed out"));
+				}, LOOKUP_TIMEOUT_MS);
 			}),
 		]);
 	} catch (error) {

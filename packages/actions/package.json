@@ -19,6 +19,11 @@
 			"types": "./dist/image-format.d.ts",
 			"import": "./dist/image-format.js",
 			"default": "./dist/image-format.js"
+		},
+		"./refused-url-log": {
+			"types": "./dist/refused-url-log.d.ts",
+			"import": "./dist/refused-url-log.js",
+			"default": "./dist/refused-url-log.js"
 		}
 	},
 	"module": "./dist/index.js",
